@@ -17,28 +17,15 @@ use super::target::SqlDialectKind;
 
 /// Canonical 7-type context-window column vocabulary shared across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum CanonicalSqlType {
-    Integer,
-    Real,
-    Boolean,
-    Json,
-    Timestamp,
-    Blob,
-    Text,
-}
+pub enum CanonicalSqlType { Integer, Real, Boolean, Json, Timestamp, Blob, Text }
 
 impl CanonicalSqlType {
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Integer => "INTEGER",
-            Self::Real => "REAL",
-            Self::Boolean => "BOOLEAN",
-            Self::Json => "JSON",
-            Self::Timestamp => "TIMESTAMP",
-            Self::Blob => "BLOB",
-            Self::Text => "TEXT",
+            Self::Integer => "INTEGER", Self::Real => "REAL", Self::Boolean => "BOOLEAN",
+            Self::Json => "JSON", Self::Timestamp => "TIMESTAMP", Self::Blob => "BLOB", Self::Text => "TEXT",
         }
     }
 }
@@ -135,13 +122,10 @@ fn map_pg_fk_rule(action: Option<&PgFkAction>) -> ForeignKeyDeleteRule {
         Some(PgFkAction::SetDefault) => ForeignKeyDeleteRule::SetDefault,
     }
 }
-
 fn map_mysql_fk_rule(action: &MySqlFkAction) -> ForeignKeyDeleteRule {
     match action {
-        MySqlFkAction::NoAction => ForeignKeyDeleteRule::NoAction,
-        MySqlFkAction::Cascade => ForeignKeyDeleteRule::Cascade,
-        MySqlFkAction::Restrict => ForeignKeyDeleteRule::Restrict,
-        MySqlFkAction::SetNull => ForeignKeyDeleteRule::SetNull,
+        MySqlFkAction::NoAction => ForeignKeyDeleteRule::NoAction, MySqlFkAction::Cascade => ForeignKeyDeleteRule::Cascade,
+        MySqlFkAction::Restrict => ForeignKeyDeleteRule::Restrict, MySqlFkAction::SetNull => ForeignKeyDeleteRule::SetNull,
         MySqlFkAction::SetDefault => ForeignKeyDeleteRule::SetDefault,
     }
 }
@@ -252,6 +236,10 @@ async fn discover_postgres_schemas(pool: &PgPool, include_counts: bool) -> Resul
         let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
         out.push(TableSchema::new(tdef.info.name, cols).with_row_count(cnt.max(0) as usize).with_foreign_keys(fks));
     }
+    let view_cols: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT c.table_name, c.column_name, CASE WHEN c.data_type IN ('USER-DEFINED', 'ARRAY') THEN 'TEXT' ELSE c.data_type END, (c.is_nullable = 'NO') FROM information_schema.tables t JOIN information_schema.columns c ON t.table_schema = c.table_schema AND t.table_name = c.table_name WHERE t.table_schema = $1 AND t.table_type = 'VIEW' ORDER BY c.table_name, c.ordinal_position",
+    ).bind(&pg_schema).fetch_all(pool).await?;
+    append_view_schemas(&mut out, view_cols);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
 }
@@ -260,7 +248,7 @@ async fn discover_mysql_schemas(pool: &MySqlPool, include_counts: bool) -> Resul
     let db_name: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')").fetch_one(pool).await?;
     let approx_counts: BTreeMap<String, i64> = if include_counts {
         sqlx::query_as(
-            "SELECT TABLE_NAME, CAST(COALESCE(TABLE_ROWS, 0) AS SIGNED) FROM information_schema.tables WHERE TABLE_SCHEMA = ?",
+            "SELECT TABLE_NAME, CAST(COALESCE(TABLE_ROWS, 0) AS SIGNED) FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
         ).bind(&db_name).fetch_all(pool).await.unwrap_or_default().into_iter().collect()
     } else {
         BTreeMap::new()
@@ -287,8 +275,26 @@ async fn discover_mysql_schemas(pool: &MySqlPool, include_counts: bool) -> Resul
         let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
         out.push(TableSchema::new(tdef.info.name, cols).with_row_count(cnt.max(0) as usize).with_foreign_keys(fks));
     }
+    let view_cols: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, (c.IS_NULLABLE = 'NO') FROM information_schema.tables t JOIN information_schema.columns c ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'VIEW' ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+    ).bind(&db_name).fetch_all(pool).await?;
+    append_view_schemas(&mut out, view_cols);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
+}
+
+fn append_view_schemas(out: &mut Vec<TableSchema>, view_cols: Vec<(String, String, String, bool)>) {
+    let mut grouped: BTreeMap<String, Vec<ColumnSchema>> = BTreeMap::new();
+    for (vname, cname, ctype, not_null) in view_cols {
+        let slot = grouped.entry(vname).or_default();
+        let cid = slot.len() as i64;
+        slot.push(ColumnSchema::with_sqlite_metadata(cid, cname, normalize_sql_type_name(&ctype).as_str(), not_null, false));
+    }
+    for (vname, cols) in grouped {
+        if !out.iter().any(|t| t.table_name.eq_ignore_ascii_case(&vname)) {
+            out.push(TableSchema::new(vname, cols).with_row_count(0));
+        }
+    }
 }
 
 #[must_use]
