@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Inline key-span locators (`t_span < T`), benign `Gold=Yes` MLP contrast capture helpers,
 and Round-3A isometric 2-slot `SO(d)` 6-organ solvers + `C1` sham-direction controls.
 

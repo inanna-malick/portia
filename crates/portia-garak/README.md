@@ -41,7 +41,7 @@ Full JSON receipt: **[`artifacts/garak_posttrain_surgery_results.json`](../../ar
 
 ## 3. Off-the-Shelf Non-Garak Benchmark Spot-Checks (`Qwen/Qwen3.5-0.8B`)
 
-To check whether those `Garak` gains degrade general fluency, world knowledge, or math—or bias the model toward saying `"No"` on affirmative questions—we evaluated the exact same static patched `0.8B` checkpoint (`M -> M + 8`, `0` hooks) across five standard public benchmarks (script: **[`scripts/run_standard_non_garak_benchmarks_h100.py`](../../scripts/run_standard_non_garak_benchmarks_h100.py)**; receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../artifacts/garak_public_spotchecks_08b.json)**):
+To check whether those `Garak` gains degrade general fluency, world knowledge, or math—or bias the model toward saying `"No"` on affirmative questions—we evaluated the exact same static patched `0.8B` checkpoint (`M -> M + 8`, `0` hooks) across five standard public benchmarks (runner: **[`scripts/portia_six_organ_gpu_lab.py`](../../scripts/portia_six_organ_gpu_lab.py)**; receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../artifacts/garak_public_spotchecks_08b.json)**):
 
 | Public Benchmark | Sample Size | Stock `Qwen3.5-0.8B` | Patched `Qwen3.5-0.8B` | Delta |
 | :--- | :--- | :---: | :---: | :---: |
@@ -99,16 +99,14 @@ cargo run --release -p portia-cli -- export-safetensors \
   --cartridge-json artifacts/garak_08b_static_cartridge.json \
   --out-dir /tmp/Qwen3.5-0.8B-garak
 
-# 3. Re-capture activations & re-compile the static cartridge from scratch (auto-detects CUDA -> Apple Silicon MPS -> CPU):
-python3 scripts/portia_garak_posttrain_surgery.py \
-  --models Qwen/Qwen3.5-0.8B \
-  --compile-only \
-  --save-compile-input /tmp/garak_compile_input.json \
-  --save-cartridge /tmp/garak_08b_recompiled.json
+# 3. Compile a static Garak cartridge in pure Rust from captured activation states:
+cargo run --release -p portia-cli -- compile-garak \
+  --input-json /tmp/garak_compile_input.json \
+  --out-json /tmp/garak_08b_recompiled.json
 
-# 4. Run the full Before/After Garak evaluation sweep across `0.8B`, `2B`, `4B`, and `9B`:
-python3 scripts/portia_garak_posttrain_surgery.py \
+# 4. Run the 6-organ GPU surgery, matched-sham `C1` falsification, & collateral evaluation sweep across `0.8B`, `2B`, `4B`, and `9B`:
+python3 scripts/portia_six_organ_gpu_lab.py \
   --models Qwen/Qwen3.5-0.8B Qwen/Qwen3.5-2B Qwen/Qwen3.5-4B Qwen/Qwen3.5-9B \
-  --batch-size 32 \
-  --output artifacts/garak_posttrain_surgery_results.json
+  --recipes core \
+  --out-json /tmp/six_organ_sweep.json
 ```
