@@ -300,3 +300,66 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
         assert!(parse_read_or_probe_tables(bad).is_err(), "parse_read_or_probe_tables accepted `{bad}`");
     }
 }
+
+#[test]
+fn pass4_unused_ctes_ast_pragma_whitelist_and_schema_qualified_write_targets() {
+    let conn = Connection::open_in_memory().unwrap();
+    configure_hardened_sqlite(&conn).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE actual (id INTEGER PRIMARY KEY);
+         CREATE TABLE protected (id INTEGER PRIMARY KEY);
+         INSERT INTO actual VALUES (1);
+         INSERT INTO protected VALUES (9);",
+    )
+    .unwrap();
+
+    // #11: Unused CTEs do NOT count as observed/referenced tables, matching SQLite's bytecode authorizer,
+    // while lexical CTE definition-site scopes, schema-qualified base tables, and reserved words hold:
+    let unused_sql = "WITH unused AS (SELECT id FROM protected) SELECT id FROM actual;";
+    let ast_unused = parse_read_or_probe_tables(unused_sql).unwrap();
+    let auth_unused = collect_read_tables_via_sqlite_authorizer(&conn, unused_sql).unwrap();
+    assert_eq!(ast_unused, BTreeSet::from(["actual".to_string()]));
+    assert_eq!(ast_unused, auth_unused);
+
+    let lexical_sql = "WITH helper AS (SELECT id FROM protected) SELECT * FROM (WITH protected AS (SELECT 1 AS id) SELECT * FROM helper);";
+    assert_eq!(
+        parse_read_or_probe_tables(lexical_sql).unwrap(),
+        BTreeSet::from(["protected".to_string()])
+    );
+    assert_eq!(
+        parse_read_or_probe_tables("WITH actual AS (SELECT 1 AS id) SELECT * FROM main.actual;").unwrap(),
+        BTreeSet::from(["actual".to_string()])
+    );
+    assert!(
+        parse_read_or_probe_tables("WITH unused AS (SELECT * FROM order) SELECT 1;").is_err(),
+        "unquoted reserved word inside unused CTE must still fail closed"
+    );
+
+    // #3: AST-only PRAGMA in `parse_read_or_probe_tables` rejects comment-smuggled mutators & `is_eq`:
+    assert_eq!(
+        parse_read_or_probe_tables("/* c */ PRAGMA main.table_xinfo(actual);").unwrap(),
+        BTreeSet::from(["actual".to_string()])
+    );
+    for bad_pragma in [
+        "PRAGMA ignore_check_constraints(ON) /* table_info */",
+        "/* c */ PRAGMA ignore_check_constraints = ON;",
+        "/* c */ PRAGMA foreign_keys = OFF;",
+        "PRAGMA table_info = actual;",
+        "PRAGMA table_list;",
+        "PRAGMA user_version;",
+    ] {
+        let err = parse_read_or_probe_tables(bad_pragma).unwrap_err();
+        assert!(err.contains("SQLReadAuthorizerDenied"), "{bad_pragma}: {err}");
+    }
+
+    // #2: Schema-qualified DML target preservation & multi-target DELETE rejection:
+    assert_eq!(
+        parse_single_write_statement_target_and_op(
+            "UPDATE other.accounts SET value = 'changed' WHERE id = 1;"
+        )
+        .unwrap(),
+        ("other.accounts".to_string(), SqlWriteOp::Update)
+    );
+    assert!(parse_single_write_statement_target_and_op("INSERT INTO a.b.c VALUES (1);").is_err());
+    assert!(parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err());
+}

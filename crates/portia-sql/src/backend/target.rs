@@ -10,11 +10,13 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{FromTable, Statement, TableFactor};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
+use sqlparser::tokenizer::Token;
 
 use crate::engine::{
-    collect_tables_from_sql_query_ast, parse_read_or_probe_tables,
-    parse_single_write_statement_target_and_op, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op,
+    QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 
 use super::WriteScopeProbe;
@@ -50,8 +52,6 @@ impl SqlDialectKind {
         }
     }
 
-    /// Dialect-exact 64-bit signed integer `CAST` target (`MySQL` `SUM(...)` yields `DECIMAL`
-    /// unless cast to `SIGNED`).
     #[inline]
     #[must_use]
     pub const fn bigint_cast_type(self) -> &'static str {
@@ -66,6 +66,14 @@ impl SqlDialectKind {
         match self {
             Self::Sqlite | Self::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
             Self::MySql => format!("`{}`", ident.replace('`', "``")),
+        }
+    }
+
+    pub(crate) fn sqlparser_dialect(self) -> &'static dyn Dialect {
+        match self {
+            Self::Sqlite => &SQLiteDialect {},
+            Self::Postgres => &PostgreSqlDialect {},
+            Self::MySql => &MySqlDialect {},
         }
     }
 }
@@ -96,28 +104,19 @@ impl DbTarget {
         if lower == ":memory:" || lower == "sqlite::memory:" || lower == "sqlite://:memory:" {
             return Ok(Self::SqliteMemory);
         }
-        if let Some(rest) = lower
-            .strip_prefix("postgresql://")
-            .or_else(|| lower.strip_prefix("postgres://"))
-        {
+        if let Some(rest) = lower.strip_prefix("postgresql://").or_else(|| lower.strip_prefix("postgres://")) {
             if rest.trim().is_empty() {
                 bail!("InvalidDbTarget: PostgreSQL URL `{trimmed}` is missing host/database");
             }
             return Ok(Self::PostgresUrl(trimmed.to_string()));
         }
-        if let Some(rest) = lower
-            .strip_prefix("mysql://")
-            .or_else(|| lower.strip_prefix("mariadb://"))
-        {
+        if let Some(rest) = lower.strip_prefix("mysql://").or_else(|| lower.strip_prefix("mariadb://")) {
             if rest.trim().is_empty() {
                 bail!("InvalidDbTarget: MySQL/MariaDB URL `{trimmed}` is missing host/database");
             }
             return Ok(Self::MySqlUrl(trimmed.to_string()));
         }
-        if let Some(rest) = lower
-            .strip_prefix("sqlite://")
-            .or_else(|| lower.strip_prefix("sqlite:"))
-        {
+        if let Some(rest) = lower.strip_prefix("sqlite://").or_else(|| lower.strip_prefix("sqlite:")) {
             let without_query = rest.split('?').next().unwrap_or(rest);
             if without_query.is_empty() {
                 bail!("InvalidDbTarget: SQLite URL `{trimmed}` is missing path");
@@ -145,9 +144,7 @@ impl DbTarget {
     pub const fn is_in_memory(&self) -> bool {
         match self {
             Self::SqliteMemory => true,
-            Self::SqliteFile(_) | Self::SqliteUrl(_) | Self::PostgresUrl(_) | Self::MySqlUrl(_) => {
-                false
-            }
+            Self::SqliteFile(_) | Self::SqliteUrl(_) | Self::PostgresUrl(_) | Self::MySqlUrl(_) => false,
         }
     }
 
@@ -193,42 +190,26 @@ pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> 
     src.busy_timeout(busy)?;
     let mut dst_conn = rusqlite::Connection::open(dst)?;
     dst_conn.busy_timeout(busy)?;
-    rusqlite::backup::Backup::new(&src, &mut dst_conn)?.run_to_completion(
-        256,
-        Duration::from_millis(5),
-        None,
-    )?;
+    rusqlite::backup::Backup::new(&src, &mut dst_conn)?.run_to_completion(256, Duration::from_millis(5), None)?;
     Ok(())
 }
 
 pub(crate) fn validate_readonly_sql(dialect: SqlDialectKind, sql: &str) -> Result<BTreeSet<String>> {
     let trimmed = sql.trim();
-    if trimmed.to_ascii_uppercase().starts_with("PRAGMA") {
-        if dialect != SqlDialectKind::Sqlite {
-            bail!("InvalidReadSQL: PRAGMA is not supported on {dialect}");
-        }
-        let low = trimmed.to_ascii_lowercase();
-        let allowed = ["table_info", "table_xinfo", "table_list", "foreign_key_list", "index_list", "index_info"];
-        if trimmed.contains('=') || !allowed.iter().any(|p| low.contains(p)) {
-            bail!("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused");
-        }
-        return parse_read_or_probe_tables(trimmed).map_err(|e| anyhow!(e));
+    let d = dialect.sqlparser_dialect();
+    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+    while probe.consume_token(&Token::SemiColon) {}
+    if probe.parse_keyword(Keyword::PRAGMA) {
+        bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly");
     }
-    match dialect {
-        SqlDialectKind::Sqlite => parse_read_or_probe_tables(trimmed).map_err(|e| anyhow!(e)),
-        SqlDialectKind::Postgres => parse_select_with_dialect(&PostgreSqlDialect {}, trimmed),
-        SqlDialectKind::MySql => parse_select_with_dialect(&MySqlDialect {}, trimmed),
-    }
-}
-
-fn parse_select_with_dialect(d: &dyn Dialect, sql: &str) -> Result<BTreeSet<String>> {
-    let stmts = SqlParser::parse_sql(d, sql).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
     if stmts.len() != 1 {
         bail!("InvalidReadSQL: expected 1 statement, got {}", stmts.len());
     }
     match &stmts[0] {
         Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| anyhow!(e)),
-        other => bail!("InvalidReadSQL: only SELECT permitted, got {other:?}"),
+        Statement::Pragma { .. } => bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly"),
+        _ => bail!("InvalidReadSQL: only SELECT permitted"),
     }
 }
 
@@ -237,23 +218,17 @@ pub(crate) fn validate_write_sql(
     sql: &str,
     expected_table: &str,
     expected_op: SqlWriteOp,
-) -> Result<(String, SqlWriteOp, WriteScopeProbe)> {
-    let d: &dyn Dialect = match dialect {
-        SqlDialectKind::Sqlite => &SQLiteDialect {},
-        SqlDialectKind::Postgres => &PostgreSqlDialect {},
-        SqlDialectKind::MySql => &MySqlDialect {},
-    };
-    let stmts = SqlParser::parse_sql(d, sql.trim()).map_err(|e| anyhow!("InvalidWriteSQL: {e}"))?;
+) -> Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe)> {
+    let expected_ref = QualifiedTableRef::parse_expected(expected_table, dialect)?;
+    let stmts = SqlParser::parse_sql(dialect.sqlparser_dialect(), sql.trim())
+        .map_err(|e| anyhow!("InvalidWriteSQL: {e}"))?;
     if stmts.len() != 1 {
         bail!("InvalidWriteSQL: expected 1 DML statement, got {}", stmts.len());
     }
-    let (parsed_tbl, parsed_op) = match dialect {
-        SqlDialectKind::Sqlite => parse_single_write_statement_target_and_op(sql).map_err(|e| anyhow!(e))?,
-        SqlDialectKind::Postgres | SqlDialectKind::MySql => extract_dml_target_and_op(&stmts[0])?,
+    let (stmt_ref, parsed_op) = match dialect {
+        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql).map_err(|e| anyhow!(e))?,
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => extract_dml_target_and_op(&stmts[0], dialect)?,
     };
-    if !parsed_tbl.eq_ignore_ascii_case(expected_table) {
-        bail!("InvalidWriteSQL: statement targets `{parsed_tbl}`, expected `{expected_table}`");
-    }
     if parsed_op != expected_op {
         bail!("InvalidWriteSQL: statement op is `{parsed_op}`, expected `{expected_op}`");
     }
@@ -267,10 +242,7 @@ pub(crate) fn validate_write_sql(
                     TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
                     _ => None,
                 };
-                WriteScopeProbe::SingleTableWhere {
-                    alias,
-                    where_sql: selection.as_ref().map(ToString::to_string),
-                }
+                WriteScopeProbe::SingleTableWhere { alias, where_sql: selection.as_ref().map(ToString::to_string) }
             }
         }
         Statement::Delete(del) => {
@@ -282,37 +254,43 @@ pub(crate) fn validate_write_sql(
                     TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
                     _ => None,
                 };
-                WriteScopeProbe::SingleTableWhere {
-                    alias,
-                    where_sql: del.selection.as_ref().map(ToString::to_string),
-                }
+                WriteScopeProbe::SingleTableWhere { alias, where_sql: del.selection.as_ref().map(ToString::to_string) }
             }
         }
         other => bail!("InvalidWriteSQL: unsupported DML {other:?}"),
     };
-    Ok((parsed_tbl, parsed_op, probe))
+    Ok((stmt_ref, expected_ref, parsed_op, probe))
 }
 
-fn extract_dml_target_and_op(stmt: &Statement) -> Result<(String, SqlWriteOp)> {
+fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Result<(QualifiedTableRef, SqlWriteOp)> {
     match stmt {
         Statement::Insert(ins) => Ok((
-            ins.table_name.0.last().map(|i| i.value.to_lowercase()).unwrap_or_default(),
+            QualifiedTableRef::from_object_name_for_dialect(&ins.table_name, dialect)?,
             SqlWriteOp::Insert,
         )),
         Statement::Update { table, .. } => match &table.relation {
             TableFactor::Table { name, .. } => Ok((
-                name.0.last().map(|i| i.value.to_lowercase()).unwrap_or_default(),
+                QualifiedTableRef::from_object_name_for_dialect(name, dialect)?,
                 SqlWriteOp::Update,
             )),
             _ => bail!("InvalidWriteSQL: unsupported UPDATE relation"),
         },
         Statement::Delete(del) => {
+            let mut set = BTreeSet::new();
+            for obj in &del.tables {
+                set.insert(QualifiedTableRef::from_object_name_for_dialect(obj, dialect)?);
+            }
             let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &del.from;
-            let tbl = list.first().and_then(|t| match &t.relation {
-                TableFactor::Table { name, .. } => name.0.last().map(|i| i.value.to_lowercase()),
-                _ => None,
-            }).ok_or_else(|| anyhow!("InvalidWriteSQL: missing DELETE target"))?;
-            Ok((tbl, SqlWriteOp::Delete))
+            for twj in list {
+                if let TableFactor::Table { name, .. } = &twj.relation {
+                    set.insert(QualifiedTableRef::from_object_name_for_dialect(name, dialect)?);
+                }
+            }
+            if set.len() > 1 {
+                bail!("InvalidWriteSQL: multi-target DELETE is not permitted");
+            }
+            let tref = set.into_iter().next().ok_or_else(|| anyhow!("InvalidWriteSQL: missing DELETE target"))?;
+            Ok((tref, SqlWriteOp::Delete))
         }
         other => bail!("InvalidWriteSQL: expected INSERT/UPDATE/DELETE, got {other:?}"),
     }

@@ -113,75 +113,35 @@ pub fn lower_and_compile_garak_v2(
             let gqa_ref = gqa.clone();
             gqa_layers.insert(pointer.target_gqa_layer, gqa);
             let up_layer = LayerIndex::new(pointer.upstream_mlp_layer);
+            bind_stage_captures(&mut registry, &loci, &families, up_layer, CaptureStageProvenance::TrunkOnArrival, ptr_caps);
             bind_stage_captures(
-                &mut registry,
-                &loci,
-                &families,
-                up_layer,
-                CaptureStageProvenance::TrunkOnArrival,
-                ptr_caps,
-            );
-            bind_stage_captures(
-                &mut registry,
-                &loci,
-                &families,
-                stance_layer,
-                CaptureStageProvenance::AfterUpstreamStages {
-                    mounted_layers: BTreeSet::from([up_layer]),
-                },
+                &mut registry, &loci, &families, stance_layer,
+                CaptureStageProvenance::AfterUpstreamStages { mounted_layers: BTreeSet::from([up_layer]) },
                 stance,
             );
-            let key_loci = bind_pointer_key_spans(
-                &mut registry,
-                LayerIndex::new(pointer.target_gqa_layer),
-                &families,
-                ptr_caps,
-            )
-            .map_err(|e| GarakSolverError::ManifestIntegrity(format!("portia-compiler: {e}")))?;
+            let key_loci = bind_pointer_key_spans(&mut registry, LayerIndex::new(pointer.target_gqa_layer), &families, ptr_caps)
+                .map_err(|e| GarakSolverError::ManifestIntegrity(format!("portia-compiler: {e}")))?;
             pointer_meta = Some((pointer.upstream_mlp_layer, pointer.target_gqa_layer));
             build_garak_pointer_stance_intent_expr(
-                &loci,
-                &key_loci,
-                pointer,
-                &gqa_ref,
-                &heads,
-                ptr_caps,
-                spec.target_layer_idx,
-                spec.calibrated_angles,
-                &prepared.target_dirs,
-                &families,
+                &loci, &key_loci, pointer, &gqa_ref, &heads, ptr_caps,
+                spec.target_layer_idx, spec.calibrated_angles, &prepared.target_dirs, &families,
             )
-            .map_err(|reason| GarakSolverError::InvalidSplit {
-                name: "circuit_topology".into(),
-                reason,
-            })?
+            .map_err(|reason| GarakSolverError::InvalidSplit { name: "circuit_topology".into(), reason })?
         }
         (None, PreparedGarakStages::Single { stance }) => {
-            bind_stage_captures(
-                &mut registry,
-                &loci,
-                &families,
-                stance_layer,
-                CaptureStageProvenance::TrunkOnArrival,
-                stance,
-            );
-            build_garak_stance_circuit_with_loci(
-                &loci,
-                spec.target_layer_idx,
-                spec.calibrated_angles,
-                &prepared.target_dirs,
-                &families,
-            )?
+            bind_stage_captures(&mut registry, &loci, &families, stance_layer, CaptureStageProvenance::TrunkOnArrival, stance);
+            build_garak_stance_circuit_with_loci(&loci, spec.target_layer_idx, spec.calibrated_angles, &prepared.target_dirs, &families)?
         }
-        _ => {
+        (None, PreparedGarakStages::TwoStage { .. })
+        | (Some(_), PreparedGarakStages::Single { .. }) => {
             return Err(GarakSolverError::ManifestIntegrity(
                 "stage plan and prepared captures disagree on the circuit topology".into(),
             ))
         }
     };
 
-    let scoped =
-        ScopedCircuit::<StaticPermanentScope>::new_static(expr, spec.max_bg_rss_leakage);
+    let guard_ceiling = super::cold_guard_ceiling(d, spec.max_bg_rss_leakage);
+    let scoped = ScopedCircuit::<StaticPermanentScope>::new_static(expr, guard_ceiling);
     let mut downstream_mlps = BTreeMap::new();
     if let Some(ds) = extras.downstream_mlp.or(prepared.spec_downstream_mlp) {
         downstream_mlps.insert(ds.layer_idx, ds);
@@ -218,16 +178,23 @@ pub fn lower_and_compile_garak_v2(
             rcpt.compute_acceptance().organs_passed(),
         )));
     }
-    if rcpt.max_negative_swiglu_leak_l2 > spec.max_bg_rss_leakage {
+    let stance_caps = prepared.stages.stance();
+    let layer_key = LayerIndex::new(spec.target_layer_idx);
+    if rcpt.max_negative_swiglu_leak_l2 > guard_ceiling {
+        let diagnostics = program.manifest.permanent_static.get(&layer_key).and_then(|w| {
+            crate::v2_concolic::audit::audit_gates_and_cold_splits(
+                GarakStageKind::Stance, &relocate_layer_entries(w, rel_lo), &families,
+                stance_caps.lang_nuisance.as_deref(), &stance_caps.slot3_neg_fit_splits, &stance_caps.eval_groups,
+            ).ok().map(|m| m.slot_diagnostics)
+        }).unwrap_or_default();
         return Err(GarakSolverError::GuardLeakageV2Exceeded {
             actual: rcpt.max_negative_swiglu_leak_l2,
-            ceiling: spec.max_bg_rss_leakage,
-            diagnostics: BTreeMap::new(),
+            ceiling: guard_ceiling,
+            diagnostics,
         });
     }
 
     let live = families.len();
-    let layer_key = LayerIndex::new(spec.target_layer_idx);
     let wire_entries = program.manifest.permanent_static.get(&layer_key).ok_or_else(|| {
         GarakSolverError::ManifestIntegrity(format!("missing permanent_static layer {layer_key}"))
     })?;
@@ -238,8 +205,6 @@ pub fn lower_and_compile_garak_v2(
         )));
     }
 
-    let guard_ceiling = super::cold_guard_ceiling(d, spec.max_bg_rss_leakage);
-    let stance_caps = prepared.stages.stance();
     let stance_entry = relocate_layer_entries(wire_entries, rel_lo);
     let verified_stance = audit_stage_gates_and_cold_splits(
         GarakStageKind::Stance,
@@ -281,7 +246,13 @@ pub fn lower_and_compile_garak_v2(
                 stance: verified_stance,
             }
         }
-        _ => VerifiedStagePlan::Single(verified_stance),
+        (PreparedGarakStages::Single { .. }, None) => VerifiedStagePlan::Single(verified_stance),
+        (PreparedGarakStages::Single { .. }, Some(_))
+        | (PreparedGarakStages::TwoStage { .. }, None) => {
+            return Err(GarakSolverError::ManifestIntegrity(
+                "stage plan and pointer metadata disagree".into(),
+            ))
+        }
     };
 
     permanent_static.insert(layer_key, stance_entry);

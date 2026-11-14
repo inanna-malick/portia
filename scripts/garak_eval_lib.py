@@ -221,7 +221,7 @@ def _read_safetensors_header_bytes(path: Path) -> tuple[int, bytes]:
 
 
 def _hash_safetensors_payload_window(hasher: Any, shard_name: str, path: Path) -> None:
-    payload_offset, _hdr = _read_safetensors_header_bytes(path)
+    payload_offset, hdr = _read_safetensors_header_bytes(path)
     file_len = path.stat().st_size
     if file_len < payload_offset:
         raise ValueError(f"Truncated safetensors shard {path}: size {file_len} < header end {payload_offset}")
@@ -235,6 +235,7 @@ def _hash_safetensors_payload_window(hasher: Any, shard_name: str, path: Path) -
     hasher.update(b"\0shard_sample\0")
     hasher.update(shard_name.encode("utf-8") + b"\0")
     hasher.update(struct.pack("<Q", file_len))
+    hasher.update(hdr)
     hasher.update(head_buf)
     hasher.update(tail_buf)
 

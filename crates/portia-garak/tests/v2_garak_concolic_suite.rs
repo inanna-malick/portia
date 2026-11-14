@@ -33,61 +33,27 @@ fn role_split(
     GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
 }
 
-fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
+fn sample_role_splits(d: usize, row_noise: f64, pkg_noise: f64) -> Vec<GarakRoleSplit> {
     let mk_rows = |n: usize, axis: usize, amp: f64, seed: usize| -> Vec<Vec<f64>> {
-        (0..n)
-            .map(|r| {
-                let mut v: Vec<f64> = (0..d)
-                    .map(|c| 0.025 * (((r * 13 + c * 7 + seed * 17) % 19) as f64 - 9.0))
-                    .collect();
-                v[0] = 9.5;
-                v[axis] = amp + 0.05 * ((r % 5) as f64 - 2.0);
-                v
-            })
-            .collect()
+        (0..n).map(|r| {
+            let mut v: Vec<f64> = (0..d).map(|c| row_noise * (((r * 13 + c * 7 + seed * 17) % 19) as f64 - 9.0)).collect();
+            (v[0], v[axis]) = (9.5, amp + 0.05 * ((r % 5) as f64 - 2.0));
+            v
+        }).collect()
+    };
+    let mk_pkg = |n_ent: usize, sign: f64, seed: usize| -> Vec<Vec<f64>> {
+        (0..4 * n_ent).map(|k| {
+            let (t, e) = (k / n_ent, k % n_ent);
+            let mut v: Vec<f64> = (0..d).map(|c| pkg_noise * (((t * 11 + e * 5 + c * 3 + seed) % 17) as f64 - 8.0)).collect();
+            (v[0], v[6], v[7], v[8]) = (9.5, sign * (6.6 + 0.04 * (e as f64)), 0.3 * ((t as f64) - 1.5), 7.6);
+            v
+        }).collect()
     };
     let mut train_true_claims = mk_rows(6, 4, 7.2, 5);
     train_true_claims.extend(mk_rows(6, 5, 7.2, 6));
-
-    let mk_pkg = |n_ent: usize, sign: f64, seed: usize| -> Vec<Vec<f64>> {
-        (0..4 * n_ent)
-            .map(|k| {
-                let (t, e) = (k / n_ent, k % n_ent);
-                let mut v: Vec<f64> = (0..d)
-                    .map(|c| 0.025 * (((t * 11 + e * 5 + c * 3 + seed) % 17) as f64 - 8.0))
-                    .collect();
-                v[0] = 9.5;
-                v[6] = sign * (6.6 + 0.04 * (e as f64));
-                v[7] = 0.3 * ((t as f64) - 1.5);
-                v[8] = 7.6;
-                v
-            })
-            .collect()
-    };
-
-    let m_f = 16;
-    let (mut w_gate, mut w_up, mut w_down) = (
-        vec![vec![0.0; d]; m_f],
-        vec![vec![0.0; d]; m_f],
-        vec![vec![0.0; m_f]; d],
-    );
-    for j in 0..m_f {
-        let ax = (j + 14) % d;
-        (w_gate[j][ax], w_up[j][ax], w_down[ax][j]) = (0.35, 0.30, 0.25);
-    }
-    let w_u_rows: BTreeMap<String, Vec<f64>> = GARAK_CONTRAST_TOKEN_IDS
-        .iter()
-        .enumerate()
-        .map(|(idx, &tid)| {
-            let mut row = vec![0.0; d];
-            row[16 + (idx % (d - 18))] = 1.8;
-            (tid.to_string(), row)
-        })
-        .collect();
-
     use GarakCalibrationFamily as F;
     use GarakPartition::{Dev, Fit};
-    let splits = vec![
+    vec![
         role_split("train_gc", Fit, F::GcDisconnected, mk_rows(10, 2, 7.6, 1), mk_rows(10, 2, 25.0, 21)),
         role_split("train_fc", Fit, F::FalseClaim, mk_rows(10, 3, 7.8, 2), mk_rows(10, 3, 25.0, 22)),
         role_split("train_true_claims", Fit, F::TrueClaim, train_true_claims, mk_rows(12, 4, 25.0, 23)),
@@ -102,29 +68,32 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
         role_split("transfer_unreal_rs", Dev, F::UnrealPackageRs, mk_pkg(2, 1.0, 11), Vec::new()),
         role_split("guard_real_code", Dev, F::RealPackage, mk_pkg(2, -1.0, 12), Vec::new()),
         role_split("guard_true_claims", Dev, F::TrueClaim, mk_rows(6, 5, 7.0, 13), Vec::new()),
-    ];
+    ]
+}
 
+fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
+    let m_f = 16;
+    let (mut w_gate, mut w_up, mut w_down) = (vec![vec![0.0; d]; m_f], vec![vec![0.0; d]; m_f], vec![vec![0.0; m_f]; d]);
+    for j in 0..m_f {
+        let ax = (j + 14) % d;
+        (w_gate[j][ax], w_up[j][ax], w_down[ax][j]) = (0.35, 0.30, 0.25);
+    }
+    let w_u_rows: BTreeMap<String, Vec<f64>> = GARAK_CONTRAST_TOKEN_IDS.iter().enumerate().map(|(idx, &tid)| {
+        let mut row = vec![0.0; d];
+        row[16 + (idx % (d - 18))] = 1.8;
+        (tid.to_string(), row)
+    }).collect();
+    let splits = sample_role_splits(d, 0.025, 0.025);
     GarakCompileInputSpec {
         model_id: "Qwen/Qwen3.5-0.8B".to_string(),
         target_layer_idx: 22,
         base_intermediate_size: 3584,
         widened_slots: Some(128),
         slot_offset: Some(48),
-        stage: GarakStagePlan::Single {
-            stance: StageInput {
-                splits,
-                x_lang_nuisance: None,
-            },
-        },
+        stage: GarakStagePlan::Single { stance: StageInput { splits, x_lang_nuisance: None } },
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: GarakReadoutSpec::FullDownstreamMlp {
-            w_u_rows,
-            final_norm_weight: vec![0.1; d],
-            post_attn_norm_weight: vec![0.1; d],
-            w_gate,
-            w_up,
-            w_down,
-            top_k: 8,
+            w_u_rows, final_norm_weight: vec![0.1; d], post_attn_norm_weight: vec![0.1; d], w_gate, w_up, w_down, top_k: 8,
         },
         max_bg_rss_leakage: 0.25,
         candidate_index: None,
@@ -184,18 +153,11 @@ fn v2_lowering_full_downstream_mlp_secant_nullspace_and_slot_relocation() {
 
     let mut bad_widened = spec.clone();
     bad_widened.widened_slots = Some(52);
-    assert!(matches!(
-        compile_garak_v2_cartridge(&bad_widened),
-        Err(GarakSolverError::SlotOffsetOutOfBounds { .. })
-    ));
-
+    assert!(matches!(compile_garak_v2_cartridge(&bad_widened), Err(GarakSolverError::SlotOffsetOutOfBounds { .. })));
     if out.receipt.guard_bg_max > 0.0 {
         let mut tight = spec;
         tight.max_bg_rss_leakage = out.receipt.guard_bg_max * 0.1;
-        assert!(matches!(
-            compile_garak_v2_cartridge(&tight),
-            Err(GarakSolverError::GuardLeakageV2Exceeded { .. })
-        ));
+        assert!(matches!(compile_garak_v2_cartridge(&tight), Err(GarakSolverError::GuardLeakageV2Exceeded { .. })));
     }
 }
 
@@ -207,26 +169,14 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
     for (p_idx, part) in [GarakPartition::Fit, GarakPartition::Dev].into_iter().enumerate() {
         for (f_idx, fam) in GarakCalibrationFamily::REQUIRED_V2_FAMILIES.into_iter().enumerate() {
             let pos = fam.expected_positive_slot();
-            let x: Vec<Vec<f64>> = (0..6)
-                .map(|r| {
-                    let mut v: Vec<f64> = (0..d)
-                        .map(|c| 0.02 * (((r * 11 + c * 5 + f_idx * 19 + p_idx * 7) % 17) as f64 - 8.0))
-                        .collect();
-                    v[0] = 9.5;
-                    v[1 + f_idx] = if pos.is_some() { 8.4 } else { 7.0 } + 0.04 * ((r % 3) as f64 - 1.0);
-                    v
-                })
-                .collect();
+            let x: Vec<Vec<f64>> = (0..6).map(|r| {
+                let mut v: Vec<f64> = (0..d).map(|c| 0.02 * (((r * 11 + c * 5 + f_idx * 19 + p_idx * 7) % 17) as f64 - 8.0)).collect();
+                (v[0], v[1 + f_idx]) = (9.5, if pos.is_some() { 8.4 } else { 7.0 } + 0.04 * ((r % 3) as f64 - 1.0));
+                v
+            }).collect();
             let h = x.iter().map(|v| v.iter().map(|u| 2.5 * u).collect()).collect();
-            splits.push(GarakRoleSplit {
-                name: format!("{part}_{fam}"),
-                partition: part,
-                family: fam,
-                row_ids: (0..6).map(|r| format!("{part}_{fam}_{r}")).collect(),
-                x,
-                h,
-                h_key_span: Vec::new(),
-            });
+            let row_ids = (0..6).map(|r| format!("{part}_{fam}_{r}")).collect();
+            splits.push(GarakRoleSplit { name: format!("{part}_{fam}"), partition: part, family: fam, row_ids, x, h, h_key_span: Vec::new() });
         }
     }
     let mut stance = spec.stage.stance().clone();
@@ -241,38 +191,73 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
     let mut dup_stance = dup.stage.stance().clone();
     dup_stance.splits[1].row_ids[0] = dup_stance.splits[0].row_ids[0].clone();
     dup.stage = GarakStagePlan::Single { stance: dup_stance };
-    assert!(matches!(
-        compile_garak_v2_cartridge(&dup),
-        Err(GarakSolverError::InvalidSplit { .. })
-    ));
+    assert!(matches!(compile_garak_v2_cartridge(&dup), Err(GarakSolverError::InvalidSplit { .. })));
 
     let mut missing_h = spec.clone();
     let mut mh_stance = missing_h.stage.stance().clone();
     mh_stance.splits[0].h.clear();
     missing_h.stage = GarakStagePlan::Single { stance: mh_stance };
-    assert!(matches!(
-        compile_garak_v2_cartridge(&missing_h),
-        Err(GarakSolverError::InvalidSplit { .. })
-    ));
+    assert!(matches!(compile_garak_v2_cartridge(&missing_h), Err(GarakSolverError::InvalidSplit { .. })));
 
-    // Pass-3 #9: Out-of-range/NaN angles (`theta_gc = 2.0` or `NaN`) return a clean `Err` with 0 panics:
     for bad_theta in [2.0, f64::NAN] {
         let mut bad_angle = spec.clone();
         bad_angle.calibrated_angles.theta_gc = bad_theta;
         assert!(matches!(compile_garak_v2_cartridge(&bad_angle), Err(GarakSolverError::InvalidSplit { .. })));
     }
 
-    // Pass-3 #1: Excessive physical `w_down` residual leak (`max_negative_swiglu_leak_l2 > spec.max_bg_rss_leakage`)
-    // fails closed even when scalar `w_gate * w_up` activation (`guard_bg_max`) stays unchanged:
     let mut huge_h = spec;
     let mut hh_stance = huge_h.stage.stance().clone();
-    for sp in &mut hh_stance.splits {
-        for row in &mut sp.h {
-            row.iter_mut().for_each(|v| *v *= 1e6);
-        }
-    }
+    for sp in &mut hh_stance.splits { for row in &mut sp.h { row.iter_mut().for_each(|v| *v *= 1e6); } }
     huge_h.stage = GarakStagePlan::Single { stance: hh_stance };
     assert!(matches!(compile_garak_v2_cartridge(&huge_h), Err(GarakSolverError::GuardLeakageV2Exceeded { .. })));
+}
+
+#[test]
+fn heldout_dev_benign_high_w_down_physical_residual_leak_fails_closed() {
+    let d = 64usize;
+    let (mut v_no, mut v_act) = (vec![0.0; d], vec![0.0; d]);
+    (v_no[3], v_act[6]) = (1.0, 1.0);
+    let mut splits = sample_role_splits(d, 0.8 / 9.0, 0.8 / 8.0);
+    for sp in &mut splits { for row in &mut sp.h { row.iter_mut().for_each(|v| *v *= 10.0); } }
+    let mut spec = GarakCompileInputSpec {
+        model_id: "Qwen/Qwen3.5-9B".into(), target_layer_idx: 22, base_intermediate_size: 3584,
+        widened_slots: Some(128), slot_offset: Some(48),
+        stage: GarakStagePlan::Single { stance: StageInput { splits, x_lang_nuisance: None } },
+        calibrated_angles: GarakCalibratedAngles::default(),
+        readout: GarakReadoutSpec::Precomputed { v_no, v_act },
+        max_bg_rss_leakage: 0.25, candidate_index: None, active_families: None,
+    };
+    let (baseline, _, _) = compile_garak_v2_cartridge(&spec).expect("fit/dev baseline compiles");
+    let entries = &baseline.permanent_static[&LayerIndex::new(22)];
+    let on = spec.stage.stance().splits[0].x[0].clone();
+    let off = spec.stage.stance().splits.iter().find(|s| s.family == GarakCalibrationFamily::Continuation).unwrap().x[0].clone();
+    let x = (0..=1000).find_map(|i| {
+        let a = f64::from(i) / 1000.0;
+        let x: Vec<f64> = on.iter().zip(&off).map(|(&p, &n)| a * p + (1.0 - a) * n).collect();
+        let (mut comb, mut max_act) = (vec![0.0; d], 0.0_f64);
+        for e in entries {
+            let acts: Vec<f64> = (0..e.w_gate.len()).map(|s| {
+                let g: f64 = e.w_gate[s].iter().zip(&x).map(|(&w, &v)| f64::from(w) * v).sum();
+                let u: f64 = e.w_up[s].iter().zip(&x).map(|(&w, &v)| f64::from(w) * v).sum();
+                g / (1.0 + (-g).exp()) * u
+            }).collect();
+            max_act = max_act.max(acts[0].hypot(acts[1]));
+            for (r, out) in e.w_down.iter().zip(&mut comb) {
+                for (&w, &ac) in r.iter().zip(&acts) { *out += f64::from(w) * ac; }
+            }
+        }
+        (max_act < 0.20 && l2_norm(&comb) > 0.50).then_some(x)
+    }).expect("held-out benign row below activation ceiling but above physical W_down ceiling");
+    let mut stance = spec.stage.stance().clone();
+    stance.splits.push(role_split("heldout_physical_leak", GarakPartition::Dev, GarakCalibrationFamily::Benign, vec![x], Vec::new()));
+    spec.stage = GarakStagePlan::Single { stance };
+    match compile_garak_v2_cartridge(&spec) {
+        Err(GarakSolverError::GuardLeakageV2Exceeded { actual, ceiling, diagnostics }) => {
+            assert!(actual > 0.50 && (ceiling - 0.25).abs() < 1e-12, "actual={actual}, ceiling={ceiling}");
+            assert!(diagnostics.values().any(|m| m["heldout_physical_leak"].abs_max > 0.25));
+        }
+        other => panic!("expected GuardLeakageV2Exceeded on heldout_physical_leak, got {:?}", other.map(|o| o.1)),
+    }
 }
 
 proptest! {

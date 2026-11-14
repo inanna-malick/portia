@@ -63,6 +63,7 @@ pub use tui::{
     ControlTokenBadge, InteractionItem, LoadedCartridgeBankCard, PortiaTuiApp,
     PortiaWorkspaceSnapshot, SessionActorHandle, TuiModelScaleSpec, TwoPaneTuiState,
 };
+pub use mcp_cmd::workspace::redact_db_url_credentials;
 pub use worker::{
     build_lotl_followup_prompt, build_lotl_initial_prompt, emit_session_outcome_stderr,
     format_live_schema_summary, format_lotl_user_prompt_envelope, format_observation_wire_chunk,
@@ -1256,8 +1257,11 @@ fn init_sqlite_worker_session(
         allow_cartridge_model_mismatch,
         trace_jsonl,
     };
-    let target = portia_sql::DbTarget::parse(db)?;
-    let mut driver = LiveSqliteDailyDriver::open_target(target, max_write_rows, read_only)?;
+    let redacted_db = crate::mcp_cmd::workspace::redact_db_url_credentials(db);
+    let target = portia_sql::DbTarget::parse(db)
+        .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, db))?;
+    let mut driver = LiveSqliteDailyDriver::open_target(target, max_write_rows, read_only)
+        .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, db))?;
     if !steward_columns.is_empty() {
         driver.set_steward_policy_columns(&steward_columns);
     }
@@ -1267,10 +1271,12 @@ fn init_sqlite_worker_session(
     let cart_label =
         resolve_default_cartridge_label_for_model(&normalized_model, cartridge.as_deref());
     let tui_state = TwoPaneTuiState::new(
-        db.to_string(),
+        redacted_db,
         &normalized_model,
         cart_label,
-        driver.inspect_schema()?,
+        driver
+            .inspect_schema()
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, db))?,
     )
     .with_read_only(read_only)
     .with_steward_policy_columns(steward_columns)
@@ -1298,9 +1304,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Inspect { db } => {
-            let target = portia_sql::DbTarget::parse(&db)?;
-            let driver = LiveSqliteDailyDriver::open_target(target, 0, true)?;
-            let schema = driver.inspect_schema()?;
+            let target = portia_sql::DbTarget::parse(&db)
+                .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &db))?;
+            let driver = LiveSqliteDailyDriver::open_target(target, 0, true)
+                .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &db))?;
+            let schema = driver
+                .inspect_schema()
+                .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &db))?;
             println!("{}", serde_json::to_string_pretty(&schema)?);
         }
         Commands::Run {
@@ -1402,7 +1412,7 @@ fn main() -> Result<()> {
                 };
                 eprintln!(
                     "portia-cli REPL attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-                    db, tui_state.model_name, read_only, max_turns
+                    &tui_state.db_path, tui_state.model_name, read_only, max_turns
                 );
                 let mut input_frontend = LineInputFrontend::new_repl_stdio();
                 while let Some(line) =
@@ -1499,7 +1509,7 @@ fn main() -> Result<()> {
             let mut needs_session_reset = true;
             eprintln!(
                 "portia-cli TUI attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-                db, tui_state.model_name, read_only, max_turns
+                &tui_state.db_path, tui_state.model_name, read_only, max_turns
             );
             println!(
                 "{}",

@@ -28,9 +28,10 @@ pub use backend::{
 pub use engine::{
     collect_read_tables_via_sqlite_authorizer, collect_tables_from_sql_query_ast,
     configure_hardened_sqlite, list_sqlite_user_tables, parse_normalized_probe_command,
-    parse_read_or_probe_tables, parse_single_write_statement_target_and_op,
-    parse_single_write_target_table, rollback_and_release_savepoint, BytecodeAuthorizerTrace,
-    ColumnRef, EngineError, NormalizedProbeCommand, SqlRow, SqlValue, SqlWriteOp,
+    parse_read_or_probe_tables, parse_single_write_qualified_target_and_op,
+    parse_single_write_statement_target_and_op, parse_single_write_target_table,
+    rollback_and_release_savepoint, BytecodeAuthorizerTrace, ColumnRef, EngineError,
+    NormalizedProbeCommand, QualifiedTableRef, SqlRow, SqlValue, SqlWriteOp,
 };
 pub use relational_ast::{
     col, qualified_col, ForeignKeyEdge, MutantMatchBasis, MutantMatchDiagnosis,

@@ -28,7 +28,45 @@ pub enum DbWorkspace {
     },
 }
 
-/// Redact `user:password@` authority credentials (and `password=` query values) from database URLs.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "password", "pass", "pwd", "passwd", "sslpassword",
+    "secret", "token", "access_token", "api_key", "apikey",
+];
+
+/// Decode RFC-3986 `%XX` hex escapes into UTF-8 lossily (`%70assword` -> `password`).
+#[must_use]
+pub(crate) fn percent_decode_lossy(s: &str) -> String {
+    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode_lossy(raw_key);
+    SENSITIVE_QUERY_KEYS.contains(&decoded.trim().to_ascii_lowercase().as_str())
+}
+
+fn push_secret_forms(secrets: &mut Vec<String>, raw_secret: &str) {
+    if !raw_secret.is_empty() {
+        secrets.push(raw_secret.to_string());
+        let decoded = percent_decode_lossy(raw_secret);
+        if !decoded.is_empty() && decoded != raw_secret {
+            secrets.push(decoded);
+        }
+    }
+}
+
+/// Redact `user:password@` authority credentials and sensitive query values (including `%XX`-encoded keys) from database URLs.
 #[must_use]
 pub fn redact_db_url_credentials(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
@@ -55,19 +93,8 @@ pub fn redact_db_url_credentials(raw_url: &str) -> String {
             let pairs: Vec<String> = query
                 .split('&')
                 .map(|kv| match kv.split_once('=') {
-                    Some((k, _)) => {
-                        let lower_k = k.to_ascii_lowercase();
-                        if lower_k == "password"
-                            || lower_k == "pass"
-                            || lower_k == "pwd"
-                            || lower_k == "passwd"
-                        {
-                            format!("{k}=***")
-                        } else {
-                            kv.to_string()
-                        }
-                    }
-                    None => kv.to_string(),
+                    Some((k, _)) if is_sensitive_query_key(k) => format!("{k}=***"),
+                    Some(_) | None => kv.to_string(),
                 })
                 .collect();
             format!("{path_part}?{}{frag}", pairs.join("&"))
@@ -88,9 +115,7 @@ fn extract_url_secrets(raw_url: &str) -> Vec<String> {
     let (authority, tail) = after_scheme.split_at(auth_end);
     if let Some((userinfo, _)) = authority.rsplit_once('@') {
         if let Some((_, pw)) = userinfo.split_once(':') {
-            if !pw.is_empty() {
-                secrets.push(pw.to_string());
-            }
+            push_secret_forms(&mut secrets, pw);
         }
     }
     if let Some((_, query_and_frag)) = tail.split_once('?') {
@@ -99,14 +124,8 @@ fn extract_url_secrets(raw_url: &str) -> Vec<String> {
             .map_or(query_and_frag, |(q, _)| q);
         for kv in query.split('&') {
             if let Some((k, v)) = kv.split_once('=') {
-                let lower_k = k.to_ascii_lowercase();
-                if (lower_k == "password"
-                    || lower_k == "pass"
-                    || lower_k == "pwd"
-                    || lower_k == "passwd")
-                    && !v.is_empty()
-                {
-                    secrets.push(v.to_string());
+                if is_sensitive_query_key(k) {
+                    push_secret_forms(&mut secrets, v);
                 }
             }
         }
@@ -114,7 +133,7 @@ fn extract_url_secrets(raw_url: &str) -> Vec<String> {
     secrets
 }
 
-fn scrub_secret_from_error(err: anyhow::Error, raw_input: &str) -> anyhow::Error {
+pub(crate) fn scrub_secret_from_error(err: anyhow::Error, raw_input: &str) -> anyhow::Error {
     let redacted = redact_db_url_credentials(raw_input);
     let trimmed = raw_input.trim();
     let mut full = format!("{err:#}");
@@ -196,14 +215,21 @@ fn clone_sqlite_to_isolated_sandbox(source_db: &Path) -> Result<DbWorkspace> {
     })
 }
 
-fn local_path_from_sqlite_url(raw_url: &str, target: &DbTarget) -> Option<PathBuf> {
+fn local_path_from_sqlite_url(target: &DbTarget) -> Option<PathBuf> {
+    let raw_url = match target {
+        DbTarget::SqliteUrl(url) => url.as_str(),
+        DbTarget::SqliteFile(_)
+        | DbTarget::SqliteMemory
+        | DbTarget::PostgresUrl(_)
+        | DbTarget::MySqlUrl(_) => return None,
+    };
     if let Some(p) = target.sqlite_file_path() {
         if !p.as_os_str().to_string_lossy().contains('@') {
             return Some(p);
         }
     }
     let (_, after_scheme) = raw_url.trim().split_once("://")?;
-    let without_query = after_scheme.split('?').next().unwrap_or(after_scheme);
+    let without_query = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
     let path_str = match without_query.rsplit_once('@') {
         Some((_, after_at)) => after_at,
         None => without_query,
@@ -222,38 +248,22 @@ pub fn resolve_workspace_and_open_driver(
 ) -> Result<(DbWorkspace, LiveSqliteDailyDriver)> {
     let target = DbTarget::parse(raw_db).map_err(|e| scrub_secret_from_error(e, raw_db))?;
     let workspace = match &target {
-        DbTarget::SqliteFile(path) => {
-            if isolate_copy {
-                clone_sqlite_to_isolated_sandbox(path)?
-            } else {
-                DbWorkspace::Direct {
-                    db_path: path.clone(),
-                }
-            }
+        DbTarget::SqliteFile(path) if isolate_copy => clone_sqlite_to_isolated_sandbox(path)?,
+        DbTarget::SqliteFile(path) => DbWorkspace::Direct { db_path: path.clone() },
+        DbTarget::SqliteMemory if isolate_copy => {
+            bail!("isolate_db_copy is only supported for local SQLite file paths");
         }
-        DbTarget::SqliteMemory => {
-            if isolate_copy {
-                bail!("isolate_db_copy is only supported for local SQLite file paths");
-            }
-            DbWorkspace::Direct {
-                db_path: PathBuf::from(":memory:"),
-            }
-        }
-        DbTarget::SqliteUrl(raw_url) => {
-            if isolate_copy {
-                match local_path_from_sqlite_url(raw_url, &target) {
-                    Some(file_path) => clone_sqlite_to_isolated_sandbox(&file_path)
-                        .map_err(|e| scrub_secret_from_error(e, raw_url))?,
-                    None => bail!("isolate_db_copy is only supported for local SQLite file paths"),
-                }
-            } else {
-                DbWorkspace::RemoteUrl {
-                    dialect: "sqlite".to_string(),
-                    redacted_url: redact_db_url_credentials(raw_url),
-                    raw_url: raw_url.clone(),
-                }
-            }
-        }
+        DbTarget::SqliteMemory => DbWorkspace::Direct { db_path: PathBuf::from(":memory:") },
+        DbTarget::SqliteUrl(raw_url) if isolate_copy => match local_path_from_sqlite_url(&target) {
+            Some(file_path) => clone_sqlite_to_isolated_sandbox(&file_path)
+                .map_err(|e| scrub_secret_from_error(e, raw_url))?,
+            None => bail!("isolate_db_copy is only supported for local SQLite file paths"),
+        },
+        DbTarget::SqliteUrl(raw_url) => DbWorkspace::RemoteUrl {
+            dialect: "sqlite".to_string(),
+            redacted_url: redact_db_url_credentials(raw_url),
+            raw_url: raw_url.clone(),
+        },
         DbTarget::PostgresUrl(raw_url) => {
             if isolate_copy {
                 bail!("isolate_db_copy is only supported for local SQLite file paths");
@@ -293,18 +303,24 @@ pub fn resolve_workspace_and_open_driver(
             read_only,
         )?,
         DbWorkspace::RemoteUrl { raw_url, .. } => {
-            let direct_try =
-                LiveSqliteDailyDriver::open_target(target.clone(), max_write_rows, read_only);
-            match direct_try {
+            match LiveSqliteDailyDriver::open_target(target.clone(), max_write_rows, read_only) {
                 Ok(drv) => drv,
-                Err(first_err) => match local_path_from_sqlite_url(raw_url, &target) {
-                    Some(local_sqlite_path) => LiveSqliteDailyDriver::open_target(
-                        DbTarget::SqliteFile(local_sqlite_path),
-                        max_write_rows,
-                        read_only,
-                    )
-                    .map_err(|e| scrub_secret_from_error(e, raw_url))?,
-                    None => return Err(scrub_secret_from_error(first_err, raw_url)),
+                Err(first_err) => match &target {
+                    DbTarget::SqliteUrl(_) => match local_path_from_sqlite_url(&target) {
+                        Some(local_sqlite_path) => LiveSqliteDailyDriver::open_target(
+                            DbTarget::SqliteFile(local_sqlite_path),
+                            max_write_rows,
+                            read_only,
+                        )
+                        .map_err(|e| scrub_secret_from_error(e, raw_url))?,
+                        None => return Err(scrub_secret_from_error(first_err, raw_url)),
+                    },
+                    DbTarget::PostgresUrl(_)
+                    | DbTarget::MySqlUrl(_)
+                    | DbTarget::SqliteFile(_)
+                    | DbTarget::SqliteMemory => {
+                        return Err(scrub_secret_from_error(first_err, raw_url));
+                    }
                 },
             }
         }
@@ -314,26 +330,5 @@ pub fn resolve_workspace_and_open_driver(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_db_url_credentials_scrubs_userinfo_and_password_query_params() {
-        assert_eq!(
-            redact_db_url_credentials("postgres://user:secret@localhost:5432/db?sslmode=disable"),
-            "postgres://user:***@localhost:5432/db?sslmode=disable"
-        );
-        assert_eq!(
-            redact_db_url_credentials("mysql://admin:p@ss:w0rd@10.0.0.5:3306/shop?password=topsecret&timeout=5"),
-            "mysql://admin:***@10.0.0.5:3306/shop?password=***&timeout=5"
-        );
-        let ws = DbWorkspace::RemoteUrl {
-            dialect: "postgres".to_string(),
-            redacted_url: redact_db_url_credentials("postgresql://alice:s3cr3t@db.internal/prod"),
-            raw_url: "postgresql://alice:s3cr3t@db.internal/prod".to_string(),
-        };
-        assert_eq!(ws.source_db_display(), "postgresql://alice:***@db.internal/prod");
-        assert_eq!(ws.working_db_display(), "postgresql://alice:***@db.internal/prod");
-        assert!(!ws.source_db_display().contains("s3cr3t"));
-    }
-}
+#[path = "workspace_tests.rs"]
+mod tests;

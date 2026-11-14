@@ -2,9 +2,11 @@
 //!
 //! `collect_tables_from_sql_query_ast` composes [`sqlparser::ast::Visit`] as a 1-step scope coalgebra
 //! driven by [`portia_core::hylo::try_expand_and_collapse`], walking all `Expr` / `WindowType` /
-//! `TableFactor` variants while tracking exact lexical CTE scopes downward per `Query`.
+//! `TableFactor` variants while expanding only referenced CTEs in their definition-site lexical scope.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -12,10 +14,82 @@ use portia_core::hylo::{try_expand_and_collapse, PartiallyApplied, RoseFrame};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{FromTable, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::SQLiteDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::grammar_trie::is_sqlite_reserved_keyword;
+
+/// Schema-aware SQL relation reference (`[schema.]table`) preserving schema qualification across
+/// `INSERT`, `UPDATE`, `DELETE`, and Steward precheck queries (`Stụd #122`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct QualifiedTableRef {
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+impl QualifiedTableRef {
+    pub fn from_object_name(name: &ObjectName) -> Result<Self, String> {
+        match name.0.as_slice() {
+            [] => Err("InvalidWriteSQL: empty table identifier".to_string()),
+            [tbl] if !tbl.value.is_empty() => Ok(Self {
+                schema: None,
+                table: tbl.value.clone(),
+            }),
+            [sch, tbl] if !sch.value.is_empty() && !tbl.value.is_empty() => Ok(Self {
+                schema: Some(sch.value.clone()),
+                table: tbl.value.clone(),
+            }),
+            [_] | [_, _] => Err("InvalidWriteSQL: empty schema or table identifier".to_string()),
+            parts => Err(format!(
+                "InvalidWriteSQL: expected [schema.]table, got {} identifier parts",
+                parts.len()
+            )),
+        }
+    }
+
+    pub(crate) fn from_sqlite_object_name(name: &ObjectName, err_prefix: &str) -> Result<Self, String> {
+        for ident in &name.0 {
+            if ident.quote_style.is_none() && is_sqlite_reserved_keyword(&ident.value) {
+                return Err(format!(
+                    "{err_prefix}: reserved SQLite keyword `{}` must be quoted",
+                    ident.value
+                ));
+            }
+        }
+        let mut qref = Self::from_object_name(name)?;
+        if let Some(s) = &mut qref.schema {
+            *s = s.to_lowercase();
+        }
+        qref.table = qref.table.to_lowercase();
+        if qref.table.starts_with("sqlite_") {
+            return Err(format!("{err_prefix}: SQLite system table `{}` is not writable", qref.table));
+        }
+        Ok(qref)
+    }
+
+    /// Lowercase wire representation (`"table"` when unqualified, `"schema.table"` when qualified,
+    /// quoting `"\"a.b\""` only if an unqualified table identifier literally contains `.`).
+    #[must_use]
+    pub fn to_wire_target(&self) -> String {
+        match &self.schema {
+            Some(s) => format!("{}.{}", s.to_lowercase(), self.table.to_lowercase()),
+            None if self.table.contains('.') => {
+                format!("\"{}\"", self.table.to_lowercase().replace('"', "\"\""))
+            }
+            None => self.table.to_lowercase(),
+        }
+    }
+}
+
+impl fmt::Display for QualifiedTableRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.schema {
+            Some(s) if !s.is_empty() => write!(f, "{s}.{}", self.table),
+            Some(_) | None => f.write_str(&self.table),
+        }
+    }
+}
 
 fn validated_table_leaf_lower(name: &ObjectName, err_prefix: &str) -> Result<String, String> {
     for ident in &name.0 {
@@ -26,16 +100,42 @@ fn validated_table_leaf_lower(name: &ObjectName, err_prefix: &str) -> Result<Str
     Ok(name.0.last().map(|i| i.value.to_lowercase()).unwrap_or_default())
 }
 
+struct AstRelationValidator;
+
+impl Visitor for AstRelationValidator {
+    type Break = String;
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let mut sink = BTreeSet::new();
+        if let Err(e) = collect_set_expr_table_shorthand(&query.body, &mut sink) {
+            return ControlFlow::Break(e);
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        match validated_table_leaf_lower(relation, "InvalidReadSQL") {
+            Ok(_) => ControlFlow::Continue(()),
+            Err(err) => ControlFlow::Break(err),
+        }
+    }
+}
+
+struct CteDef {
+    query: Query,
+    lexical_env: Rc<BTreeMap<String, usize>>,
+}
+
 #[derive(Clone)]
 struct QueryScopeSeed {
     query: Query,
-    ctes_in_scope: Rc<BTreeSet<String>>,
+    ctes_in_scope: Rc<BTreeMap<String, usize>>,
+    registry: Rc<RefCell<Vec<CteDef>>>,
+    expanded: Rc<RefCell<BTreeSet<usize>>>,
 }
 
 #[derive(Default)]
 struct DirectQueryScopeVisitor {
     nested_query_depth: usize,
-    direct_tables: BTreeSet<String>,
+    direct_refs: BTreeSet<(bool, String)>,
     child_queries: Vec<Query>,
 }
 
@@ -56,7 +156,7 @@ impl Visitor for DirectQueryScopeVisitor {
         if self.nested_query_depth == 0 {
             match validated_table_leaf_lower(relation, "InvalidReadSQL") {
                 Ok(leaf) if !leaf.is_empty() && !leaf.starts_with("sqlite_") => {
-                    self.direct_tables.insert(leaf);
+                    self.direct_refs.insert((relation.0.len() == 1, leaf));
                 }
                 Ok(_) => {}
                 Err(err) => return ControlFlow::Break(err),
@@ -66,16 +166,24 @@ impl Visitor for DirectQueryScopeVisitor {
     }
 }
 
-fn collect_set_expr_table_shorthand(set_expr: &SetExpr, out: &mut BTreeSet<String>) -> Result<(), String> {
+fn collect_set_expr_table_shorthand(
+    set_expr: &SetExpr,
+    out: &mut BTreeSet<(bool, String)>,
+) -> Result<(), String> {
     match set_expr {
         SetExpr::Table(tbl) => {
+            if let Some(sch) = &tbl.schema_name {
+                if is_sqlite_reserved_keyword(sch) {
+                    return Err(format!("InvalidReadSQL: reserved SQLite keyword `{sch}` must be quoted"));
+                }
+            }
             if let Some(raw_name) = &tbl.table_name {
                 if is_sqlite_reserved_keyword(raw_name) {
                     return Err(format!("InvalidReadSQL: reserved SQLite keyword `{raw_name}` must be quoted"));
                 }
                 let lower = raw_name.to_lowercase();
                 if !lower.is_empty() && !lower.starts_with("sqlite_") {
-                    out.insert(lower);
+                    out.insert((tbl.schema_name.is_none(), lower));
                 }
             }
             Ok(())
@@ -92,19 +200,30 @@ fn expand_query_scope(seed: QueryScopeSeed) -> Result<RoseFrame<BTreeSet<String>
     let Query {
         with, body, order_by, limit, limit_by, offset, fetch, locks, for_clause, settings, format_clause,
     } = seed.query;
-    let mut scoped_ctes: BTreeSet<String> = (*seed.ctes_in_scope).clone();
-    let mut children: Vec<QueryScopeSeed> = Vec::new();
-    if let Some(with_clause) = with {
-        for cte in &with_clause.cte_tables {
-            scoped_ctes.insert(cte.alias.name.value.to_lowercase());
+    let body_env = if let Some(with_clause) = with {
+        let mut scoped: BTreeMap<String, usize> = (*seed.ctes_in_scope).clone();
+        let base_idx = seed.registry.borrow().len();
+        let mut pending = Vec::with_capacity(with_clause.cte_tables.len());
+        for (offset_idx, cte) in with_clause.cte_tables.into_iter().enumerate() {
+            let cte_id = base_idx + offset_idx;
+            scoped.insert(cte.alias.name.value.to_lowercase(), cte_id);
+            pending.push(*cte.query);
         }
-        let cte_env = Rc::new(scoped_ctes.clone());
-        for cte in with_clause.cte_tables {
-            children.push(QueryScopeSeed { query: *cte.query, ctes_in_scope: Rc::clone(&cte_env) });
+        let shared_env = Rc::new(scoped);
+        let mut reg = seed.registry.borrow_mut();
+        for cte_query in pending {
+            reg.push(CteDef {
+                query: cte_query,
+                lexical_env: Rc::clone(&shared_env),
+            });
         }
-    }
+        shared_env
+    } else {
+        Rc::clone(&seed.ctes_in_scope)
+    };
+
     let mut visitor = DirectQueryScopeVisitor::default();
-    collect_set_expr_table_shorthand(&body, &mut visitor.direct_tables)?;
+    collect_set_expr_table_shorthand(&body, &mut visitor.direct_refs)?;
     let visit_flow = (|| -> ControlFlow<String> {
         body.visit(&mut visitor)?;
         order_by.visit(&mut visitor)?;
@@ -120,18 +239,53 @@ fn expand_query_scope(seed: QueryScopeSeed) -> Result<RoseFrame<BTreeSet<String>
     if let ControlFlow::Break(err) = visit_flow {
         return Err(err);
     }
-    visitor.direct_tables.retain(|tbl| !scoped_ctes.contains(tbl));
-    let body_env = Rc::new(scoped_ctes);
-    for child_query in visitor.child_queries {
-        children.push(QueryScopeSeed { query: child_query, ctes_in_scope: Rc::clone(&body_env) });
+
+    let mut base_tables = BTreeSet::new();
+    let mut children: Vec<QueryScopeSeed> = Vec::new();
+    for (is_unqualified, leaf) in visitor.direct_refs {
+        if is_unqualified {
+            if let Some(&cte_id) = body_env.get(&leaf) {
+                if seed.expanded.borrow_mut().insert(cte_id) {
+                    let (cte_query, cte_env) = {
+                        let reg = seed.registry.borrow();
+                        let def = &reg[cte_id];
+                        (def.query.clone(), Rc::clone(&def.lexical_env))
+                    };
+                    children.push(QueryScopeSeed {
+                        query: cte_query,
+                        ctes_in_scope: cte_env,
+                        registry: Rc::clone(&seed.registry),
+                        expanded: Rc::clone(&seed.expanded),
+                    });
+                }
+                continue;
+            }
+        }
+        base_tables.insert(leaf);
     }
-    Ok(RoseFrame { label: visitor.direct_tables, children })
+    for child_query in visitor.child_queries {
+        children.push(QueryScopeSeed {
+            query: child_query,
+            ctes_in_scope: Rc::clone(&body_env),
+            registry: Rc::clone(&seed.registry),
+            expanded: Rc::clone(&seed.expanded),
+        });
+    }
+    Ok(RoseFrame { label: base_tables, children })
 }
 
 /// Stack-safely extract all referenced base user tables from a parsed [`sqlparser::ast::Query`],
-/// preserving lexical CTE shadowing (`WITH users AS (SELECT * FROM users)`) and excluding `sqlite_*`.
+/// expanding only referenced CTEs in their definition-site lexical scope and excluding `sqlite_*`.
 pub fn collect_tables_from_sql_query_ast(query: &Query) -> Result<BTreeSet<String>, String> {
-    let root = QueryScopeSeed { query: query.clone(), ctes_in_scope: Rc::new(BTreeSet::new()) };
+    if let ControlFlow::Break(err) = query.visit(&mut AstRelationValidator) {
+        return Err(err);
+    }
+    let root = QueryScopeSeed {
+        query: query.clone(),
+        ctes_in_scope: Rc::new(BTreeMap::new()),
+        registry: Rc::new(RefCell::new(Vec::new())),
+        expanded: Rc::new(RefCell::new(BTreeSet::new())),
+    };
     try_expand_and_collapse::<RoseFrame<BTreeSet<String>, PartiallyApplied>, QueryScopeSeed, BTreeSet<String>, String>(
         root,
         expand_query_scope,
@@ -156,8 +310,8 @@ impl SqlWriteOp {
     }
 }
 
-impl std::fmt::Display for SqlWriteOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+impl fmt::Display for SqlWriteOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 fn strip_leading_sql_comments(mut s: &str) -> &str {
@@ -173,42 +327,6 @@ fn strip_leading_sql_comments(mut s: &str) -> &str {
             return s;
         }
     }
-}
-
-fn unquote_sqlite_pragma_ident(raw: &str) -> String {
-    let t = raw.trim();
-    for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('[', ']')] {
-        if t.len() >= 2 && t.starts_with(open) && t.ends_with(close) {
-            let body = &t[1..t.len() - 1];
-            return if open == '[' { body.to_string() } else { body.replace(&format!("{open}{open}"), &open.to_string()) };
-        }
-    }
-    t.to_string()
-}
-
-fn extract_pragma_target_table(pragma_sql: &str) -> Result<Option<String>, String> {
-    let body = pragma_sql.trim().trim_end_matches(';').trim();
-    let Some(after_pragma) = body.get("PRAGMA".len()..).map(str::trim_start) else { return Ok(None) };
-    let lower = after_pragma.to_ascii_lowercase();
-    let Some((pos, len)) = lower
-        .find("table_info").map(|i| (i, "table_info".len()))
-        .or_else(|| lower.find("table_xinfo").map(|i| (i, "table_xinfo".len())))
-    else {
-        return Ok(None);
-    };
-    let prefix = after_pragma[..pos].trim();
-    if !prefix.is_empty() && !prefix.ends_with('.') {
-        return Ok(None);
-    }
-    let tail = after_pragma[pos + len..].trim_start();
-    let Some(arg) = tail.strip_prefix('(').and_then(|s| s.strip_suffix(')').map(str::trim)).or_else(|| tail.strip_prefix('=').map(str::trim)) else {
-        return Ok(None);
-    };
-    if !matches!(arg.chars().next(), Some('"' | '\'' | '`' | '[')) && is_sqlite_reserved_keyword(arg) {
-        return Err(format!("InvalidReadSQL: reserved SQLite keyword `{arg}` must be quoted in PRAGMA"));
-    }
-    let unquoted = unquote_sqlite_pragma_ident(arg).to_lowercase();
-    Ok((!unquoted.is_empty()).then_some(unquoted))
 }
 
 fn has_interior_semicolon_token(dialect: &SQLiteDialect, sql: &str) -> bool {
@@ -271,6 +389,39 @@ pub fn parse_normalized_probe_command(sql: &str) -> Result<Option<NormalizedProb
     }
 }
 
+fn is_allowed_introspection_pragma_name(name: &ObjectName) -> bool {
+    let is_info = |s: &str| s.eq_ignore_ascii_case("table_info") || s.eq_ignore_ascii_case("table_xinfo");
+    match name.0.as_slice() {
+        [p] => p.quote_style.is_none() && is_info(&p.value),
+        [sch, p] => sch.quote_style.is_none() && p.quote_style.is_none()
+            && sch.value.eq_ignore_ascii_case("main") && is_info(&p.value),
+        _ => false,
+    }
+}
+
+fn parse_sqlite_pragma_ast_table(parser: &mut SqlParser<'_>) -> Result<BTreeSet<String>, String> {
+    let name = parser.parse_object_name(false).map_err(|e| format!("InvalidReadSQL: {e}"))?;
+    if !is_allowed_introspection_pragma_name(&name) || !parser.consume_token(&Token::LParen) {
+        return Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string());
+    }
+    let tbl = match parser.next_token().token {
+        Token::Word(w) => {
+            if w.quote_style.is_none() && is_sqlite_reserved_keyword(&w.value) {
+                return Err(format!("InvalidReadSQL: reserved SQLite keyword `{}` must be quoted in PRAGMA", w.value));
+            }
+            w.value
+        }
+        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => s,
+        _ => return Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string()),
+    };
+    parser.expect_token(&Token::RParen).map_err(|e| format!("InvalidReadSQL: {e}"))?;
+    while parser.consume_token(&Token::SemiColon) {}
+    if parser.peek_token().token != Token::EOF {
+        return Err("InvalidReadSQL: multi-statement PRAGMA is not permitted".to_string());
+    }
+    Ok((!tbl.is_empty()).then(|| tbl.to_lowercase()).into_iter().collect())
+}
+
 /// Parse a `READ` or `PROBE` SQL string and extract all referenced base tables.
 pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String> {
     let trimmed = strip_leading_sql_comments(sql).trim();
@@ -280,13 +431,11 @@ pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String>
             NormalizedProbeCommand::DescribeTable(tbl) => BTreeSet::from([tbl.to_lowercase()]),
         });
     }
-    let upper = trimmed.to_ascii_uppercase();
     let dialect = SQLiteDialect {};
-    if upper.starts_with("PRAGMA ") || upper.starts_with("PRAGMA\t") || upper.starts_with("PRAGMA\n") {
-        if has_interior_semicolon_token(&dialect, trimmed) {
-            return Err("InvalidReadSQL: multi-statement PRAGMA is not permitted".to_string());
-        }
-        return Ok(extract_pragma_target_table(trimmed)?.into_iter().collect());
+    let mut parser = SqlParser::new(&dialect).try_with_sql(trimmed).map_err(|e| format!("InvalidReadSQL: {e}"))?;
+    while parser.consume_token(&Token::SemiColon) {}
+    if parser.parse_keyword(Keyword::PRAGMA) {
+        return parse_sqlite_pragma_ast_table(&mut parser);
     }
     let stmts = SqlParser::parse_sql(&dialect, trimmed).map_err(|e| format!("InvalidReadSQL: {e}"))?;
     if stmts.len() != 1 {
@@ -294,16 +443,16 @@ pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String>
     }
     match &stmts[0] {
         Statement::Query(q) => collect_tables_from_sql_query_ast(q),
+        Statement::Pragma { .. } => {
+            Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string())
+        }
         other => Err(format!("InvalidReadSQL: only SELECT or PRAGMA allowed, got {other:?}")),
     }
 }
 
-fn extract_dml_target_from_table_factor(factor: &TableFactor) -> Result<Option<String>, String> {
+fn extract_dml_target_from_table_factor(factor: &TableFactor) -> Result<Option<QualifiedTableRef>, String> {
     match factor {
-        TableFactor::Table { name, .. } => {
-            let leaf = validated_table_leaf_lower(name, "InvalidWriteSQL")?;
-            Ok((!leaf.is_empty() && !leaf.starts_with("sqlite_")).then_some(leaf))
-        }
+        TableFactor::Table { name, .. } => Ok(Some(QualifiedTableRef::from_sqlite_object_name(name, "InvalidWriteSQL")?)),
         TableFactor::NestedJoin { table_with_joins, .. } => {
             extract_dml_target_from_table_factor(&table_with_joins.relation)
         }
@@ -311,35 +460,47 @@ fn extract_dml_target_from_table_factor(factor: &TableFactor) -> Result<Option<S
     }
 }
 
-/// Parse a single `WRITE` statement (`INSERT`, `UPDATE`, `DELETE`) and extract `(target_table_lower, write_op)`.
-pub fn parse_single_write_statement_target_and_op(sql: &str) -> Result<(String, SqlWriteOp), String> {
+/// Parse a single SQLite `WRITE` statement and extract `(QualifiedTableRef, SqlWriteOp)`.
+pub fn parse_single_write_qualified_target_and_op(sql: &str) -> Result<(QualifiedTableRef, SqlWriteOp), String> {
     let trimmed = strip_leading_sql_comments(sql).trim();
     let stmts = SqlParser::parse_sql(&SQLiteDialect {}, trimmed).map_err(|e| format!("InvalidWriteSQL: {e}"))?;
     if stmts.len() != 1 {
         return Err(format!("InvalidWriteSQL: expected 1 DML statement, got {}", stmts.len()));
     }
     match &stmts[0] {
-        Statement::Insert(ins) => Ok((validated_table_leaf_lower(&ins.table_name, "InvalidWriteSQL")?, SqlWriteOp::Insert)),
+        Statement::Insert(ins) => Ok((
+            QualifiedTableRef::from_sqlite_object_name(&ins.table_name, "InvalidWriteSQL")?,
+            SqlWriteOp::Insert,
+        )),
         Statement::Update { table, .. } => {
-            let tbl = extract_dml_target_from_table_factor(&table.relation)?.ok_or("InvalidWriteSQL: missing UPDATE target table")?;
-            Ok((tbl, SqlWriteOp::Update))
+            let tref = extract_dml_target_from_table_factor(&table.relation)?
+                .ok_or("InvalidWriteSQL: missing UPDATE target table")?;
+            Ok((tref, SqlWriteOp::Update))
         }
         Statement::Delete(del) => {
             let mut set = BTreeSet::new();
-            for twj in &del.tables {
-                set.insert(validated_table_leaf_lower(twj, "InvalidWriteSQL")?);
+            for obj in &del.tables {
+                set.insert(QualifiedTableRef::from_sqlite_object_name(obj, "InvalidWriteSQL")?);
             }
             let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &del.from;
             for twj in list {
-                if let Some(leaf) = extract_dml_target_from_table_factor(&twj.relation)? {
-                    set.insert(leaf);
+                if let Some(tref) = extract_dml_target_from_table_factor(&twj.relation)? {
+                    set.insert(tref);
                 }
             }
-            let tbl = set.into_iter().next().ok_or("InvalidWriteSQL: missing DELETE target table")?;
-            Ok((tbl, SqlWriteOp::Delete))
+            if set.len() > 1 {
+                return Err("InvalidWriteSQL: multi-target DELETE is not permitted".to_string());
+            }
+            let tref = set.into_iter().next().ok_or("InvalidWriteSQL: missing DELETE target table")?;
+            Ok((tref, SqlWriteOp::Delete))
         }
         other => Err(format!("InvalidWriteSQL: only INSERT/UPDATE/DELETE permitted, got {other:?}")),
     }
+}
+
+/// Parse a single `WRITE` statement (`INSERT`, `UPDATE`, `DELETE`) and extract `(target_table_lower, write_op)`.
+pub fn parse_single_write_statement_target_and_op(sql: &str) -> Result<(String, SqlWriteOp), String> {
+    parse_single_write_qualified_target_and_op(sql).map(|(tref, op)| (tref.to_wire_target(), op))
 }
 
 /// Parse a single `WRITE` statement (`INSERT`, `UPDATE`, `DELETE`) and extract the lowercase target table name.

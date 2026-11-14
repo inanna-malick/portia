@@ -3,6 +3,7 @@
 use crate::DriverObservation;
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -22,7 +23,7 @@ impl ExportFormat {
         match ext.as_deref() {
             Some("csv") => Ok(Self::Csv),
             Some("json") => Ok(Self::Json),
-            _ => bail!(
+            Some(_) | None => bail!(
                 "Unsupported export extension on {:?}; pass a .csv or .json file path (e.g. /export results.csv or /export results.json)",
                 path
             ),
@@ -98,21 +99,39 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
     String::from_utf8(bytes).expect("UTF-8 CSV output")
 }
 
+fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
+    let literal_set: BTreeSet<&str> = cols.iter().map(String::as_str).collect();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    cols.iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            if used.insert(col.clone()) {
+                col.clone()
+            } else {
+                let mut suffix = idx + 1;
+                loop {
+                    let cand = format!("{col}#{suffix}");
+                    if !literal_set.contains(cand.as_str()) && used.insert(cand.clone()) {
+                        break cand;
+                    }
+                    suffix += 1;
+                }
+            }
+        })
+        .collect()
+}
+
 /// Serialize `obs` as a pretty JSON array of `{column: value}` row objects, disambiguating
 /// duplicate column names (`SELECT 1 AS x, 2 AS x` -> `"x"`, `"x#2"`) so zero cells are lost.
 pub fn format_observation_json(obs: &DriverObservation) -> Result<String> {
     let cols = resolved_column_names(obs);
+    let unique_keys = allocate_unique_json_column_keys(&cols);
     let mut objects = Vec::with_capacity(obs.rows.len());
     for row in &obs.rows {
-        let mut map = Map::with_capacity(cols.len());
-        for (idx, col) in cols.iter().enumerate() {
+        let mut map = Map::with_capacity(unique_keys.len());
+        for (idx, key) in unique_keys.iter().enumerate() {
             let val = row.get(idx).cloned().unwrap_or(Value::Null);
-            let key = if !map.contains_key(col) {
-                col.clone()
-            } else {
-                format!("{col}#{}", idx + 1)
-            };
-            map.insert(key, val);
+            map.insert(key.clone(), val);
         }
         objects.push(Value::Object(map));
     }
@@ -177,5 +196,19 @@ mod tests {
         let rendered = format_observation_json(&obs).unwrap();
         let parsed: Vec<Value> = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed, vec![json!({ "x": 1, "x#2": 2, "x#3": 3 })]);
+
+        let mut collide_after = obs.clone();
+        collide_after.columns = vec!["x".to_string(), "x#3".to_string(), "x".to_string()];
+        let parsed_after: Vec<Value> =
+            serde_json::from_str(&format_observation_json(&collide_after).unwrap()).unwrap();
+        assert_eq!(parsed_after[0].as_object().unwrap().len(), 3);
+        assert_eq!(parsed_after, vec![json!({ "x": 1, "x#3": 2, "x#4": 3 })]);
+
+        let mut collide_before = obs;
+        collide_before.columns = vec!["x".to_string(), "x".to_string(), "x#2".to_string()];
+        let parsed_before: Vec<Value> =
+            serde_json::from_str(&format_observation_json(&collide_before).unwrap()).unwrap();
+        assert_eq!(parsed_before[0].as_object().unwrap().len(), 3);
+        assert_eq!(parsed_before, vec![json!({ "x": 1, "x#3": 2, "x#2": 3 })]);
     }
 }

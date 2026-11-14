@@ -41,20 +41,44 @@ pub(crate) fn relocate_layer_entries(
         .collect()
 }
 
-fn eval_coupled_pair_activations(entry: &WireSlotEntryJson, x_row: &[f64]) -> (f64, f64) {
-    let g0: f64 = entry.w_gate[0].iter().zip(x_row).map(|(&w, &x)| (w as f64) * x).sum();
-    let u_rad: f64 = entry.w_up[0].iter().zip(x_row).map(|(&w, &x)| (w as f64) * x).sum();
-    let u_tan: f64 = entry
-        .w_up
-        .get(1)
-        .unwrap_or(&entry.w_up[0])
+fn eval_slot_activations(entry: &WireSlotEntryJson, x_row: &[f64]) -> Vec<f64> {
+    entry
+        .w_gate
         .iter()
-        .zip(x_row)
-        .map(|(&w, &x)| (w as f64) * x)
-        .sum();
-    let sg = silu_f64(g0);
-    let (act_rad, act_tan) = (sg * u_rad, sg * u_tan);
-    (act_tan, act_rad.hypot(act_tan))
+        .zip(&entry.w_up)
+        .map(|(wg, wu)| {
+            let g: f64 = wg.iter().zip(x_row).map(|(&w, &x)| f64::from(w) * x).sum();
+            let u: f64 = wu.iter().zip(x_row).map(|(&w, &x)| f64::from(w) * x).sum();
+            silu_f64(g) * u
+        })
+        .collect()
+}
+
+fn eval_entry_activations_and_phys_l2(
+    entry: &WireSlotEntryJson,
+    x_row: &[f64],
+) -> (f64, f64, f64) {
+    let acts = eval_slot_activations(entry, x_row);
+    let signed_tan = acts
+        .get(1)
+        .copied()
+        .or_else(|| acts.first().copied())
+        .unwrap_or(0.0);
+    let pair_mag = acts.iter().map(|a| a * a).sum::<f64>().sqrt();
+    let entry_phys_l2 = entry
+        .w_down
+        .iter()
+        .map(|row| {
+            let delta_j: f64 = row
+                .iter()
+                .zip(&acts)
+                .map(|(&w, &a)| f64::from(w) * a)
+                .sum();
+            delta_j * delta_j
+        })
+        .sum::<f64>()
+        .sqrt();
+    (signed_tan, pair_mag, entry_phys_l2)
 }
 
 #[derive(Debug, Clone)]
@@ -139,7 +163,7 @@ pub(crate) fn audit_gates_and_cold_splits(
                 .fold(f64::NEG_INFINITY, f64::max);
             Some(round_dec(worst, 4))
         }
-        _ => None,
+        (None, _) | (Some(_), true) => None,
     };
 
     let mut slot_diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>> =
@@ -153,20 +177,26 @@ pub(crate) fn audit_gates_and_cold_splits(
         let canonical = family.obligation_index();
         let mut cells = BTreeMap::new();
         for grp in eval_groups {
+            let is_cold = grp.cold_for_slot[canonical];
             let n_rows = grp.mat.nrows().max(1);
             let (mut sum_signed, mut fire_cnt, mut max_mag, mut worst_idx, mut worst_signed) =
                 (0.0, 0usize, 0.0_f64, 0usize, 0.0_f64);
             for r in 0..grp.mat.nrows() {
-                let (signed_tan, pair_mag) = eval_coupled_pair_activations(entry, grp.mat.row(r));
+                let (signed_tan, pair_mag, entry_phys_l2) =
+                    eval_entry_activations_and_phys_l2(entry, grp.mat.row(r));
                 sum_signed += signed_tan;
                 if signed_tan > 0.25 {
                     fire_cnt += 1;
                 }
-                if pair_mag >= max_mag {
-                    (max_mag, worst_idx, worst_signed) = (pair_mag, r, signed_tan);
+                let row_leak = if is_cold {
+                    pair_mag.max(entry_phys_l2)
+                } else {
+                    pair_mag
+                };
+                if row_leak >= max_mag {
+                    (max_mag, worst_idx, worst_signed) = (row_leak, r, signed_tan);
                 }
             }
-            let is_cold = grp.cold_for_slot[canonical];
             if is_cold {
                 guard_bg_max = guard_bg_max.max(max_mag);
             }
@@ -184,6 +214,27 @@ pub(crate) fn audit_gates_and_cold_splits(
             );
         }
         slot_diagnostics.insert(slot_key(stage, *family), cells);
+    }
+
+    for grp in eval_groups {
+        if !live.is_empty() && live.iter().all(|f| grp.cold_for_slot[f.obligation_index()]) {
+            let mut combined = vec![0.0_f64; grp.mat.hidden_dim()];
+            for r in 0..grp.mat.nrows() {
+                combined.fill(0.0);
+                let x_row = grp.mat.row(r);
+                for entry in relocated_entries {
+                    let acts = eval_slot_activations(entry, x_row);
+                    for (out_j, down_row) in combined.iter_mut().zip(&entry.w_down) {
+                        *out_j += down_row
+                            .iter()
+                            .zip(&acts)
+                            .map(|(&w, &a)| f64::from(w) * a)
+                            .sum::<f64>();
+                    }
+                }
+                guard_bg_max = guard_bg_max.max(l2_norm(&combined));
+            }
+        }
     }
 
     Ok(AuditedGarakMetrics {

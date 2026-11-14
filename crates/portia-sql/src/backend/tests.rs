@@ -18,31 +18,22 @@ use sea_schema::postgres::def::{
 use crate::engine::SqlWriteOp;
 
 use super::{
-    clone_sqlite_via_sqlx_or_backup, format_describe_table_rows, format_show_tables_rows,
-    format_sql_blob_cell, normalize_sea_mysql_type, normalize_sea_postgres_type,
-    normalize_sql_type_name, CanonicalSqlType, DbTarget, SqlDialectKind, SqlQueryBudget,
-    SqlStreamLimitHit, SqlxMultiDbBackend,
+    build_steward_tier_count_sql, clone_sqlite_via_sqlx_or_backup, format_describe_table_rows,
+    format_show_tables_rows, format_sql_blob_cell, normalize_sea_mysql_type,
+    normalize_sea_postgres_type, normalize_sql_type_name, CanonicalSqlType, DbTarget,
+    QualifiedTableRef, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 
 fn unique_temp_sqlite_path(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "portia_sqlx_backend_{tag}_{}_{nanos}.sqlite",
-        std::process::id()
-    ))
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    std::env::temp_dir().join(format!("portia_sqlx_backend_{tag}_{}_{nanos}.sqlite", std::process::id()))
 }
 
 #[test]
 fn db_target_parses_memory_files_and_three_dialect_urls() {
     assert_eq!(DbTarget::parse(":memory:").unwrap(), DbTarget::SqliteMemory);
     assert_eq!(DbTarget::parse("sqlite::memory:").unwrap(), DbTarget::SqliteMemory);
-    assert_eq!(
-        DbTarget::parse("examples/bgp_incidents.sqlite").unwrap(),
-        DbTarget::SqliteFile(PathBuf::from("examples/bgp_incidents.sqlite"))
-    );
+    assert_eq!(DbTarget::parse("examples/bgp_incidents.sqlite").unwrap(), DbTarget::SqliteFile(PathBuf::from("examples/bgp_incidents.sqlite")));
     let sqlite_url = DbTarget::parse("sqlite:///tmp/demo.db?mode=rwc").unwrap();
     assert_eq!(sqlite_url.dialect(), SqlDialectKind::Sqlite);
     assert_eq!(sqlite_url.sqlite_file_path(), Some(PathBuf::from("/tmp/demo.db")));
@@ -107,33 +98,17 @@ fn context_window_type_normalization_converges_across_sqlite_postgres_and_mysql(
 fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
-        "CREATE TABLE accounts (
-            account_id INTEGER PRIMARY KEY,
-            email VARCHAR(120) NOT NULL,
-            active BOOLEAN NOT NULL,
-            meta JSONB,
-            created_at TIMESTAMPTZ
-        );
-        CREATE TABLE ledger_entries (
-            entry_id INTEGER PRIMARY KEY,
-            account_id INT4 NOT NULL REFERENCES accounts ON DELETE CASCADE,
-            amount NUMERIC(10,2) NOT NULL,
-            payload BYTEA
-        );
-        CREATE VIEW v_ledger AS SELECT entry_id, amount FROM ledger_entries;
-        INSERT INTO accounts VALUES (1, 'ada@ Lovelace.org', 1, '{\"tier\":\"pro\"}', '2026-11-14T19:58:00Z');
-        INSERT INTO ledger_entries VALUES (10, 1, 42.5, X'DEADBEEF');
-        INSERT INTO ledger_entries VALUES (11, 1, 7.25, X'');",
-    )
-    .unwrap();
+        "CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, email VARCHAR(120) NOT NULL, active BOOLEAN NOT NULL, meta JSONB, created_at TIMESTAMPTZ);
+         CREATE TABLE ledger_entries (entry_id INTEGER PRIMARY KEY, account_id INT4 NOT NULL REFERENCES accounts ON DELETE CASCADE, amount NUMERIC(10,2) NOT NULL, payload BYTEA);
+         CREATE VIEW v_ledger AS SELECT entry_id, amount FROM ledger_entries;
+         INSERT INTO accounts VALUES (1, 'ada@ Lovelace.org', 1, '{\"tier\":\"pro\"}', '2026-11-14T19:58:00Z');
+         INSERT INTO ledger_entries VALUES (10, 1, 42.5, X'DEADBEEF'), (11, 1, 7.25, X'');",
+    ).unwrap();
 
     let schemas = db.discover_schemas().unwrap();
     let (show_cols, show_rows) = format_show_tables_rows(&schemas);
     assert_eq!(show_cols, vec!["table_name"]);
-    assert_eq!(
-        show_rows,
-        vec![vec![serde_json::json!("accounts")], vec![serde_json::json!("ledger_entries")], vec![serde_json::json!("v_ledger")]]
-    );
+    assert_eq!(show_rows, vec![vec![serde_json::json!("accounts")], vec![serde_json::json!("ledger_entries")], vec![serde_json::json!("v_ledger")]]);
     assert_eq!(schemas.iter().find(|s| s.table_name == "v_ledger").unwrap().row_count, 0);
 
     let acct = schemas.iter().find(|s| s.table_name == "accounts").unwrap();
@@ -152,29 +127,18 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     assert_eq!(ledger.foreign_keys[0].parent_pk_column, "account_id");
     assert_eq!(ledger.foreign_keys[0].on_delete, ForeignKeyDeleteRule::Cascade);
 
-    let out = db
-        .query_readonly(
-            "SELECT entry_id, amount, payload FROM ledger_entries ORDER BY entry_id",
-            SqlQueryBudget::default(),
-            None,
-        )
-        .unwrap();
+    let out = db.query_readonly("SELECT entry_id, amount, payload FROM ledger_entries ORDER BY entry_id", SqlQueryBudget::default(), None).unwrap();
     assert_eq!(out.columns, vec!["entry_id", "amount", "payload"]);
     assert_eq!(out.rows[0], vec![serde_json::json!(10), serde_json::json!(42.5), serde_json::json!("<blob: 4 bytes, hex=deadbeef>")]);
     assert_eq!(out.rows[1][2], serde_json::json!("<blob: 0 bytes>"));
     assert!(format_sql_blob_cell(&[0xAB; 64]).starts_with("<blob: 64 bytes, sha256_prefix="));
 
-    // Zero-row SELECT preserves column names; mutating SQL and FK violations fail closed.
-    let zero = db
-        .query_readonly("SELECT entry_id, amount FROM ledger_entries WHERE entry_id < 0", SqlQueryBudget::default(), None)
-        .unwrap();
+    let zero = db.query_readonly("SELECT entry_id, amount FROM ledger_entries WHERE entry_id < 0", SqlQueryBudget::default(), None).unwrap();
     assert_eq!(zero.columns, vec!["entry_id", "amount"]);
     assert!(zero.rows.is_empty());
     assert!(db.query_readonly("DELETE FROM ledger_entries", SqlQueryBudget::default(), None).is_err());
     assert!(db.query_readonly("PRAGMA foreign_keys = OFF", SqlQueryBudget::default(), None).is_err());
-
-    let fk_err = db.execute_guarded_write("INSERT INTO ledger_entries VALUES (99, 999, 1.0, NULL)", "ledger_entries", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None);
-    assert!(fk_err.is_err(), "FOREIGN KEY violation must fail closed");
+    assert!(db.execute_guarded_write("INSERT INTO ledger_entries VALUES (99, 999, 1.0, NULL)", "ledger_entries", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None).is_err());
 }
 
 #[test]
@@ -184,43 +148,23 @@ fn streaming_budgets_enforce_max_rows_max_bytes_deadline_and_atomic_cancel() {
         "CREATE TABLE logs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
          WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM seq WHERE x < 100)
          INSERT INTO logs SELECT x, printf('%064d', x) FROM seq;",
-    )
-    .unwrap();
+    ).unwrap();
 
-    let row_capped = db
-        .query_readonly(
-            "SELECT id, body FROM logs ORDER BY id",
-            SqlQueryBudget { max_materialized_rows: 3, max_materialized_bytes: 1_000_000, max_elapsed: Duration::from_secs(5) },
-            None,
-        )
-        .unwrap();
+    let row_capped = db.query_readonly("SELECT id, body FROM logs ORDER BY id", SqlQueryBudget { max_materialized_rows: 3, max_materialized_bytes: 1_000_000, max_elapsed: Duration::from_secs(5) }, None).unwrap();
     assert_eq!(row_capped.rows.len(), 3);
     assert_eq!(row_capped.limit_hit, Some(SqlStreamLimitHit::MaxRows { limit: 3 }));
 
-    let byte_capped = db
-        .query_readonly(
-            "SELECT id, body FROM logs ORDER BY id",
-            SqlQueryBudget { max_materialized_rows: 100, max_materialized_bytes: 150, max_elapsed: Duration::from_secs(5) },
-            None,
-        )
-        .unwrap();
+    let byte_capped = db.query_readonly("SELECT id, body FROM logs ORDER BY id", SqlQueryBudget { max_materialized_rows: 100, max_materialized_bytes: 150, max_elapsed: Duration::from_secs(5) }, None).unwrap();
     assert_eq!(byte_capped.rows.len(), 2);
     assert!(matches!(byte_capped.limit_hit, Some(SqlStreamLimitHit::MaxBytes { limit_bytes: 150, .. })));
 
     let started = Instant::now();
-    let timed_out = db
-        .query_readonly(
-            "WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM r WHERE x < 5000000) SELECT x FROM r",
-            SqlQueryBudget { max_materialized_rows: 10_000_000, max_materialized_bytes: usize::MAX, max_elapsed: Duration::from_millis(25) },
-            None,
-        )
-        .unwrap();
+    let timed_out = db.query_readonly("WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM r WHERE x < 5000000) SELECT x FROM r", SqlQueryBudget { max_materialized_rows: 10_000_000, max_materialized_bytes: usize::MAX, max_elapsed: Duration::from_millis(25) }, None).unwrap();
     assert!(started.elapsed() < Duration::from_millis(500));
     assert!(matches!(timed_out.limit_hit, Some(SqlStreamLimitHit::MaxElapsed { limit_ms: 25, .. })));
 
     let cancel = Arc::new(AtomicBool::new(true));
-    let cancelled = db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel));
-    assert!(cancelled.is_err());
+    assert!(db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)).is_err());
     assert!(db.execute_guarded_write("INSERT INTO logs VALUES (101, 'x')", "logs", SqlWriteOp::Insert, 5, &[], StewardAuthState::NotRequired, Some(&cancel)).is_err());
     cancel.store(false, Ordering::SeqCst);
     assert_eq!(db.query_readonly("SELECT COUNT(*) FROM logs", SqlQueryBudget::default(), Some(&cancel)).unwrap().rows[0][0], serde_json::json!(100));
@@ -238,43 +182,33 @@ fn steward_sql_governance_max_write_rows_and_wal_backup_clone_work_end_to_end() 
     ).unwrap();
     let pcols = vec!["policy_state".to_string()];
 
-    // 1. DENY row cannot be updated or deleted even WITH StewardAuthState::Granted; inserting DENY is rejected.
     assert!(db.execute_guarded_write("UPDATE incidents SET status = 'closed' WHERE id = 3", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::Granted, None).is_err());
     assert!(db.execute_guarded_write("DELETE FROM incidents WHERE id = 3", "incidents", SqlWriteOp::Delete, 5, &pcols, StewardAuthState::Granted, None).is_err());
     assert!(db.execute_guarded_write("INSERT INTO incidents VALUES (4, 'open', 'DENY')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::Granted, None).is_err());
 
-    // 2. ASK row rolls back without grant, then commits cleanly once StewardAuthState::Granted.
     assert!(db.execute_guarded_write("UPDATE incidents SET status = 'mitigated' WHERE id = 2", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::PendingAsk, None).is_err());
     let granted = db.execute_guarded_write("UPDATE incidents SET status = 'mitigated' WHERE id = 2", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::Granted, None).unwrap();
     assert_eq!(granted.rows_affected, 1);
 
-    // 3. ALLOW row commits without grant; max_write_rows rolls back bulk mutation cleanly.
     db.execute_guarded_write("UPDATE incidents SET status = 'resolved' WHERE id = 1", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::NotRequired, None).unwrap();
     assert!(db.execute_guarded_write("UPDATE incidents SET status = 'bulk' WHERE id IN (1, 2)", "incidents", SqlWriteOp::Update, 1, &pcols, StewardAuthState::Granted, None).is_err());
 
-    // 4. Clone live WAL DB via online backup and verify durable rows on read-only clone.
     clone_sqlite_via_sqlx_or_backup(&src_path, &dst_path).unwrap();
     let ro_clone = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(dst_path.clone()), true).unwrap();
     let check = ro_clone.query_readonly("SELECT id, status, policy_state FROM incidents ORDER BY id", SqlQueryBudget::default(), None).unwrap();
-    assert_eq!(
-        check.rows,
-        vec![
-            vec![serde_json::json!(1), serde_json::json!("resolved"), serde_json::json!("ALLOW")],
-            vec![serde_json::json!(2), serde_json::json!("mitigated"), serde_json::json!("ASK")],
-            vec![serde_json::json!(3), serde_json::json!("open"), serde_json::json!("DENY")],
-        ]
-    );
+    assert_eq!(check.rows, vec![
+        vec![serde_json::json!(1), serde_json::json!("resolved"), serde_json::json!("ALLOW")],
+        vec![serde_json::json!(2), serde_json::json!("mitigated"), serde_json::json!("ASK")],
+        vec![serde_json::json!(3), serde_json::json!("open"), serde_json::json!("DENY")],
+    ]);
     assert!(ro_clone.execute_guarded_write("DELETE FROM incidents WHERE id = 1", "incidents", SqlWriteOp::Delete, 5, &pcols, StewardAuthState::Granted, None).is_err());
 
-    // 5. Failing `query_readonly` must never leave either pooled SQLite connection poisoned with `query_only = ON`.
     for _ in 0..2 {
         assert!(db.query_readonly("SELECT no_such_col FROM incidents", SqlQueryBudget::default(), None).is_err());
     }
     db.execute_guarded_write("UPDATE incidents SET status = 'rechecked_a' WHERE id = 1", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::NotRequired, None).unwrap();
     db.execute_guarded_write("UPDATE incidents SET status = 'rechecked_b' WHERE id = 1", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::NotRequired, None).unwrap();
 
-    // 6. `UPDATE ... FROM` multi-table write on a DENY row fails closed (`StewardUnsupportedMultiTableWrite`) and rolls back;
-    //    alternate `PolicyState::parse_flexible` encodings (`RED_VETO`/`AMBER_STEWARD`) match server-side SQL aggregate.
     db.execute_raw_setup("CREATE TABLE other (target_id INTEGER PRIMARY KEY); INSERT INTO other VALUES (3);").unwrap();
     let join_err = db.execute_guarded_write("UPDATE incidents SET status = 'hijacked' FROM other WHERE incidents.id = other.target_id", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::Granted, None).unwrap_err();
     assert!(join_err.to_string().contains("StewardUnsupportedMultiTableWrite"), "{join_err:#}");
@@ -290,4 +224,49 @@ fn steward_sql_governance_max_write_rows_and_wal_backup_clone_work_end_to_end() 
         let _ = std::fs::remove_file(format!("{}-wal", p.display()));
         let _ = std::fs::remove_file(format!("{}-shm", p.display()));
     }
+}
+
+#[test]
+fn pass4_multiset_upserts_triggers_cascades_schema_qualification_and_pragma_ban() {
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT, policy TEXT);
+         INSERT INTO items VALUES(1,'original','DENY'),(2,'original','ASK'),(3,'original','ALLOW');",
+    ).unwrap();
+    let cols = vec!["policy".to_string()];
+
+    // #1a & #1b: DENY upsert fails even with grant; ASK upsert fails without grant and commits with grant.
+    let deny_up = db.execute_guarded_write("INSERT INTO items VALUES(1,'changed','DENY') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap_err();
+    assert!(deny_up.to_string().contains("StewardRowDenied"), "{deny_up:#}");
+    let ask_up = db.execute_guarded_write("INSERT INTO items VALUES(2,'changed','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    assert!(ask_up.to_string().contains("StewardApprovalRequired"), "{ask_up:#}");
+    db.execute_guarded_write("INSERT INTO items VALUES(2,'approved','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap();
+
+    // #1c: AFTER UPDATE trigger mutating a DENY row rolls back cleanly.
+    db.execute_raw_setup("CREATE TRIGGER touch_protected AFTER UPDATE OF value ON items WHEN NEW.id=3 BEGIN UPDATE items SET value='triggered' WHERE id=1; END;").unwrap();
+    let trig_err = db.execute_guarded_write("UPDATE items SET value='allowed-trigger' WHERE id=3", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    assert!(trig_err.to_string().contains("StewardRowDenied"), "{trig_err:#}");
+    assert_eq!(db.query_readonly("SELECT value FROM items WHERE id = 1", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!("original")]]);
+
+    // #1d & #5: ON DELETE CASCADE touching a DENY child row in `children` rolls back; cascade row cap enforced.
+    db.execute_raw_setup("CREATE TABLE parents(id INTEGER PRIMARY KEY, policy TEXT); CREATE TABLE children(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE, policy TEXT); INSERT INTO parents VALUES(1,'ALLOW'),(2,'ALLOW'); INSERT INTO children VALUES(1,1,'DENY'),(2,2,'ALLOW'),(3,2,'ALLOW');").unwrap();
+    let casc_err = db.execute_guarded_write("DELETE FROM parents WHERE id=1", "parents", SqlWriteOp::Delete, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    assert!(casc_err.to_string().contains("StewardRowDenied"), "{casc_err:#}");
+    assert_eq!(db.query_readonly("SELECT COUNT(*) FROM children WHERE parent_id = 1", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!(1)]]);
+    let cap_err = db.execute_guarded_write("DELETE FROM parents WHERE id=2", "parents", SqlWriteOp::Delete, 1, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    assert!(cap_err.to_string().contains("WriteRowCapExceeded"), "{cap_err:#}");
+
+    // #2: Schema-qualified write target mismatch fails closed; resolved QualifiedTableRef quotes schema+table.
+    let sch_err = db.execute_guarded_write("UPDATE other.items SET value='x' WHERE id=3", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    assert!(sch_err.to_string().contains("InvalidWriteSQL: statement targets other.items, expected main.items"), "{sch_err:#}");
+    let qref = QualifiedTableRef::parse_expected("other.accounts", SqlDialectKind::Postgres).unwrap();
+    assert!(build_steward_tier_count_sql(SqlDialectKind::Postgres, &qref, &cols, None, None).contains("FROM \"other\".\"accounts\""));
+
+    // #3: ALL PRAGMAs (including comment-disguised & leading-comment) are banned in `query_readonly`.
+    db.execute_raw_setup("CREATE TABLE checks(id INTEGER PRIMARY KEY, val INTEGER CHECK(val>0));").unwrap();
+    for bad_pragma in ["PRAGMA ignore_check_constraints(ON) /* table_info */", "/* c */ PRAGMA table_info(items)", "/* c */ PRAGMA foreign_keys = OFF"] {
+        let err = db.query_readonly(bad_pragma, SqlQueryBudget::default(), None).unwrap_err();
+        assert!(err.to_string().contains("SQLReadAuthorizerDenied"), "{bad_pragma}: {err:#}");
+    }
+    assert!(db.execute_guarded_write("INSERT INTO checks VALUES(1,-9)", "checks", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None).is_err());
 }

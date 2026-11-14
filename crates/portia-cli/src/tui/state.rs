@@ -190,7 +190,7 @@ impl TwoPaneTuiState {
         tables: Vec<TableSchemaInfo>,
     ) -> Self {
         Self {
-            db_path: db_path.into(),
+            db_path: crate::mcp_cmd::workspace::redact_db_url_credentials(&db_path.into()),
             model_name: model_name.into(),
             cartridge_label: cartridge_label.into(),
             tables,

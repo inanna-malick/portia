@@ -66,9 +66,10 @@ fn test_sqlite_bytecode_authorizer_table_provenance_and_write_guard() {
         BTreeSet::from(["a;b".to_string()])
     );
     assert_eq!(
-        parse_read_or_probe_tables("/* block */ PRAGMA table_info = [Instruments];").unwrap(),
+        parse_read_or_probe_tables("/* block */ PRAGMA table_info([Instruments]);").unwrap(),
         BTreeSet::from(["instruments".to_string()])
     );
+    assert!(parse_read_or_probe_tables("/* block */ PRAGMA table_info = [Instruments];").is_err());
 
     // 4. `SqlColumnRef::parse_sql_binding` distinguishes `"\"a.b\""` from `t."a.b"`
     let dotted_unqual = SqlColumnRef::parse_sql_binding("\"a.b\"").unwrap();

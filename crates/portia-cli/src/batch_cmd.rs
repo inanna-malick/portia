@@ -166,8 +166,15 @@ pub fn run_batch_command(
                 .map(|d| AskDecision::as_str(d).to_string()),
         };
 
+        let raw_db_str = spec.db.to_string_lossy().into_owned();
+        let display_db = if raw_db_str.contains("://") {
+            PathBuf::from(crate::mcp_cmd::workspace::redact_db_url_credentials(&raw_db_str))
+        } else {
+            spec.db.clone()
+        };
         let mut driver = LiveSqliteDailyDriver::open_with_mode(&spec.db, max_write_rows, read_only)
-            .with_context(|| format!("failed opening SQLite db {:?}", spec.db))?;
+            .with_context(|| format!("failed opening database {:?}", display_db))
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
         if !steward_cols.is_empty() {
             driver.set_steward_policy_columns(&steward_cols);
         }
@@ -201,14 +208,17 @@ pub fn run_batch_command(
             db_ver_before,
             driver.db_version(),
         );
-        attach_session_error(&mut summary, session_res.as_ref().err());
+        let scrubbed_err = session_res
+            .err()
+            .map(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str));
+        attach_session_error(&mut summary, scrubbed_err.as_ref());
         summary.provenance = worker.provenance.clone();
 
         let receipt = BatchTaskReceipt {
             case_id: spec.case_id,
-            db: spec.db,
+            db: display_db,
             summary,
-            error: session_res.err().map(|e| format!("{e:#}")),
+            error: scrubbed_err.map(|e| format!("{e:#}")),
         };
 
         let mut line_json = serde_json::to_string(&receipt)?;
