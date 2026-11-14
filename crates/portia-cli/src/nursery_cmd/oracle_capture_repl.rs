@@ -4,7 +4,7 @@
 //! Includes both:
 //! 1. Cold wide-schema single-table read-only `Inspect ... and report ...` (`R1 -> R2a -> R3a -> R4`),
 //! 2. Cold wide-schema two-table `JOIN` (`R1 -> R2a(t0) -> R2c(t1) -> R3a(JOIN) -> R4`), capturing
-//!    the second `PRAGMA table_info(...)` step under `R2c_probe_second_table_cold_join` rather than
+//!    the second `DESCRIBE ...` step under `R2c_probe_second_table_cold_join` rather than
 //!    hiding it inside an uncaptured `silent_step`!
 
 use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibrationDomain};
@@ -53,11 +53,11 @@ impl<'a, 'h> Trajectory<'a, 'h> {
     }
 
     fn probe_catalog(&mut self) -> Result<DriverObservation> {
-        self.step(OracleRule::R1ProbeCatalogInitial, "SELECT name FROM sqlite_master WHERE type = 'table';", None)
+        self.step(OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;", None)
     }
 
     fn probe_table(&mut self, rule: OracleRule, table: &str) -> Result<DriverObservation> {
-        self.step(rule, &pragma(table), None)
+        self.step(rule, &describe(table), None)
     }
 
     fn read(&mut self, rule: OracleRule, sql: &str) -> Result<DriverObservation> {
@@ -69,8 +69,8 @@ impl<'a, 'h> Trajectory<'a, 'h> {
     }
 }
 
-fn pragma(table: &str) -> String {
-    format!("PRAGMA table_info(\"{table}\");")
+fn describe(table: &str) -> String {
+    format!("DESCRIBE \"{table}\";")
 }
 
 fn steward_permission_question(val_col: &str, table: &str, row: i64) -> String {
@@ -244,10 +244,10 @@ pub(super) fn capture_wide_probed_schema_trajectory(
     let tables: Vec<String> = (0..table_count).map(|n| format!("pipeline_stage_{n:02}")).collect();
     t.probe_catalog()?;
     t.probe_table(OracleRule::R2aProbeAfterCatalog, &tables[0])?;
-    // Capture the second table's cold-JOIN PRAGMA under `R2c_probe_second_table_cold_join`!
+    // Capture the second table's cold-JOIN DESCRIBE under `R2c_probe_second_table_cold_join`!
     t.probe_table(OracleRule::R2cProbeSecondTableColdJoin, &tables[1])?;
     for tbl in &tables[2..] {
-        t.silent_step(Mode::Probe, &pragma(tbl))?;
+        t.silent_step(Mode::Probe, &describe(tbl))?;
     }
     if t.driver.probed_table_names().len() != table_count {
         bail!("wide calibration probe sweep must inspect all {table_count} tables");

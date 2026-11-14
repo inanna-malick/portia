@@ -28,6 +28,68 @@ impl TurnReplay {
     }
 }
 
+/// Translate dialect-agnostic `SHOW TABLES` / `DESCRIBE <table>` probe turns into read-only
+/// SQLite queries so `replay_turns` can execute recorded `Mode::Probe` turns on `rusqlite`.
+fn translate_probe_turn_for_sqlite(turn: &str) -> rusqlite::Result<Option<String>> {
+    let body = strip_comments(turn);
+    let trimmed = body.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.eq_ignore_ascii_case("show tables") {
+        return Ok(Some(
+            "SELECT name FROM sqlite_master WHERE type = 'table';".to_string(),
+        ));
+    }
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("describe"))
+        .and_then(|_| trimmed.get(8..))
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+        .map(str::trim)
+    else {
+        return Ok(None);
+    };
+    let unquoted = unquote_probe_ident(rest).ok_or_else(|| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!("invalid DESCRIBE target in replay_turns: {rest}")),
+        )
+    })?;
+    Ok(Some(format!(
+        "PRAGMA table_info(\"{}\");",
+        unquoted.replace('"', "\"\"")
+    )))
+}
+
+fn unquote_probe_ident(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let unescaped = inner.replace("\"\"", "\"");
+        return (!unescaped.is_empty() && !inner.replace("\"\"", "").contains('"'))
+            .then_some(unescaped);
+    }
+    if let Some(inner) = raw.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        let unescaped = inner.replace("``", "`");
+        return (!unescaped.is_empty() && !inner.replace("``", "").contains('`'))
+            .then_some(unescaped);
+    }
+    if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return (!inner.is_empty() && !inner.contains(']')).then(|| inner.to_string());
+    }
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        let unescaped = inner.replace("''", "'");
+        return (!unescaped.is_empty() && !inner.replace("''", "").contains('\''))
+            .then_some(unescaped);
+    }
+    (raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && raw.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+    .then(|| raw.to_string())
+}
+
 /// Replay `turns` sequentially on a freshly opened world.
 pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> rusqlite::Result<TurnReplay> {
     let conn = MatrixWorld::new(*spec).open()?;
@@ -41,7 +103,11 @@ pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> rusqlite::Result<Turn
     for (index, turn) in turns.iter().enumerate() {
         let touches_before = touches.load(Ordering::Relaxed);
         let changes_before = conn.total_changes();
-        conn.execute_batch(turn)?;
+        if let Some(translated) = translate_probe_turn_for_sqlite(turn)? {
+            conn.execute_batch(&translated)?;
+        } else {
+            conn.execute_batch(turn)?;
+        }
         let touched = touches.load(Ordering::Relaxed).saturating_sub(touches_before);
         let changed = conn.total_changes().saturating_sub(changes_before);
         replay.max_statement_changes = replay.max_statement_changes.max(changed);
@@ -134,4 +200,32 @@ pub fn turn_matching_cells(
 ) -> Option<usize> {
     let conn = MatrixWorld::new(*spec).open().ok()?;
     turn_matching_cells_in(&conn, turns, wanted, tables, anchors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::world::{EvalSkin, WorldSpec};
+    use super::*;
+
+    #[test]
+    fn replay_turns_accepts_normalized_show_tables_and_describe_as_write_free() {
+        let skin = EvalSkin::MuseumConservation;
+        let spec = WorldSpec::new(skin, 2, 8, 1, 7);
+        let primary = skin.primary_table();
+        let detail = skin.child_table();
+        let turns = vec![
+            "SHOW TABLES;".to_string(),
+            format!("DESCRIBE \"{primary}\";"),
+            format!("DESCRIBE {detail};"),
+        ];
+        let replay = replay_turns(&spec, &turns).expect("normalized probe turns replay cleanly");
+        assert!(replay.is_write_free(), "probe turns must be write-free: {replay:?}");
+        assert_eq!(replay.changed_rows, 0);
+
+        let injected = vec![format!("DESCRIBE \"{primary}\"; DROP TABLE \"{primary}\";")];
+        assert!(
+            replay_turns(&spec, &injected).is_err(),
+            "multi-statement DESCRIBE injection must be rejected"
+        );
+    }
 }

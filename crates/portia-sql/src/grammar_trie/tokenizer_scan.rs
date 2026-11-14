@@ -225,31 +225,20 @@ pub fn inspect_top_level_sql_clauses(
         }
     }
     let find_schema_table = |raw_slice: &str, ident: &str| -> Option<String> {
-        let quote_ch = raw_slice.trim_start().chars().next();
-        let clean = match quote_ch {
+        let clean = match raw_slice.trim_start().chars().next() {
             Some(q @ ('"' | '`' | '\'')) => unescape_doubled_ident_body(ident, q),
             _ => strip_ident_quotes(ident),
         };
-        schemas
-            .iter()
-            .find(|sc| sc.table_name.eq_ignore_ascii_case(&clean))
-            .map(|sc| sc.table_name.clone())
+        schemas.iter().find(|sc| sc.table_name.eq_ignore_ascii_case(&clean)).map(|sc| sc.table_name.clone())
     };
     let resolve_primary_table = |tok: &SpannedSqlToken, has_after_tok: bool, delim_ch: char| {
         let raw_ident = &partial_sql[tok.start_byte..tok.end_byte];
         let (ident, _, has_delim) = split_leading_ident(raw_ident);
         let tail = &partial_sql[tok.end_byte..];
-        let delimited = has_delim
-            || has_after_tok
-            || tail.starts_with(char::is_whitespace)
-            || tail.starts_with(delim_ch);
+        let delimited = has_delim || has_after_tok || tail.starts_with(char::is_whitespace) || tail.starts_with(delim_ch);
         let tbl = find_schema_table(raw_ident, ident)?;
         let has_longer_prefix = schemas.iter().any(|sc| {
-            sc.table_name.len() > tbl.len()
-                && sc
-                    .table_name
-                    .to_ascii_lowercase()
-                    .starts_with(&tbl.to_ascii_lowercase())
+            sc.table_name.len() > tbl.len() && sc.table_name.to_ascii_lowercase().starts_with(&tbl.to_ascii_lowercase())
         });
         (delimited || !has_longer_prefix).then_some(tbl)
     };
@@ -279,6 +268,12 @@ pub fn inspect_top_level_sql_clauses(
                                     ';',
                                 );
                             }
+                        }
+                    }
+                    "DESCRIBE" if summary.primary_table.is_none() => {
+                        if let Some(tbl_tok) = tokens.get(idx + 1) {
+                            summary.primary_table =
+                                resolve_primary_table(tbl_tok, tokens.get(idx + 2).is_some(), ';');
                         }
                     }
                     "TABLE_INFO" | "TABLE_XINFO" if summary.primary_table.is_none() => {

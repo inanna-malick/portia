@@ -80,7 +80,10 @@ pub fn is_select_statement(sql: &str) -> bool {
 /// `true` when `sql` can only mutate the database (DDL/DML/pragmas outside the read allowlist).
 pub fn is_mutating_statement(sql: &str) -> bool {
     let first = first_keyword(sql);
-    !matches!(first.as_str(), "select" | "with" | "pragma" | "explain" | "begin" | "commit" | "rollback" | "savepoint" | "release")
+    !matches!(
+        first.as_str(),
+        "select" | "with" | "pragma" | "show" | "describe" | "explain" | "begin" | "commit" | "rollback" | "savepoint" | "release"
+    )
 }
 
 /// First SQL keyword of a statement, lowercased (comments and literals removed first).

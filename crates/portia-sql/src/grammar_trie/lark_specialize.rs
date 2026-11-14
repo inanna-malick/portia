@@ -200,6 +200,23 @@ pub(super) fn specialize_sqlite_lark_for_schemas(
     // token 1; binding `table_name` strictly to discovered `SCHEMA_TABLE_IDENT` keeps every
     // qualified column reference (`Accounts_Ledger_2.record_id`) causally sound left-to-right.
     const SQLITE_BUILTIN_FUNC_RULE: &str = "function_name\t\t: /(?i-u:(?:abs|avg|coalesce|count|date|datetime|group_concat|hex|ifnull|iif|instr|json_extract|julianday|length|lower|ltrim|max|min|nullif|printf|quote|replace|round|rtrim|sign|strftime|substr|substring|sum|time|total|trim|typeof|unicode|upper|zeroblob))/";
+    // Prefix-disjoint non-literal projection grammar banning degenerate bare-literal `SELECT 1`,
+    // `SELECT 'ok'`, `SELECT NULL`, `SELECT -1`, `SELECT (1)`, and `SELECT 1 + 2` projections while
+    // preserving `*`, `t.*`, columns, functions/aggregates, `CASE`, `CAST`, subqueries, `(col + 1)`,
+    // `col + 1`, and `1 + col` with zero Earley ambiguity.
+    const NON_LITERAL_RESULT_COLUMN_RULE: &str = concat!(
+        "result_column : \"*\" | table_name \".\" \"*\" | proj_expr ( K_AS? column_alias )?\n",
+        "proj_expr : proj_or_expr | proj_lit_lhs ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" | \"||\" | \"<<\" | \">>\" | \"&\" | \"|\" ) proj_expr\n",
+        "proj_lit_lhs : ( \"-\" | \"+\" | \"~\" )* ( literal_value | BIND_PARAMETER )\n",
+        "proj_or_expr : proj_and_expr ( K_OR and_expr )*\n",
+        "proj_and_expr : proj_not_expr ( K_AND not_expr )*\n",
+        "proj_not_expr : K_NOT proj_not_expr | proj_cmp_expr\n",
+        "proj_cmp_expr : proj_add_expr ( ( \"=\" | \"==\" | \"!=\" | \"<>\" | \"<\" | \"<=\" | \">\" | \">=\" ) add_expr | K_IS K_NOT? add_expr | ( K_ISNULL | K_NOTNULL | K_NOT K_NULL ) | K_NOT? ( K_LIKE | K_GLOB | K_REGEXP | K_MATCH ) add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN add_expr K_AND add_expr | K_NOT? K_IN ( \"(\" ( select_stmt | expr ( \",\" expr )* )? \")\" | ( database_name \".\" )? table_name ) )?\n",
+        "proj_add_expr : proj_mul_expr ( ( \"+\" | \"-\" | \"||\" | \"<<\" | \">>\" | \"&\" | \"|\" ) mul_expr )*\n",
+        "proj_mul_expr : proj_unary_expr ( ( \"*\" | \"/\" | \"%\" ) unary_expr )*\n",
+        "proj_unary_expr : ( \"-\" | \"+\" | \"~\" ) proj_unary_expr | proj_atom ( K_COLLATE collation_name )*\n",
+        "proj_atom : function_name \"(\" ( K_DISTINCT? expr ( \",\" expr )* | \"*\" )? \")\" | ( ( database_name \".\" )? table_name \".\" )? column_name | \"(\" proj_expr \")\" | K_CAST \"(\" expr K_AS type_name \")\" | ( K_NOT? K_EXISTS )? \"(\" select_stmt \")\" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END | raise_function"
+    );
 
     let mut lark = UPSTREAM_SQLITE_LARK_GRAMMAR
         .replacen("start\t\t: parse", start_rule, 1)
@@ -209,6 +226,11 @@ pub(super) fn specialize_sqlite_lark_for_schemas(
             1,
         )
         .replacen("function_name\t\t: any_name", SQLITE_BUILTIN_FUNC_RULE, 1)
+        .replacen(
+            "result_column : \"*\" | table_name \".\" \"*\" | expr ( K_AS? column_alias )?",
+            NON_LITERAL_RESULT_COLUMN_RULE,
+            1,
+        )
         .replacen(
             "STRING_LITERAL \t: /('([^']|'')*')/",
             "STRING_LITERAL \t: /'(?:[^'\\r\\n]|''){0,120}'/",
@@ -246,7 +268,7 @@ pub fn compile_sqlite_lark_grammar_for_schemas(
         return portia_core::GrammarCartridgeSpec::Unconstrained;
     }
     let start_rule = match mode {
-        portia_core::Mode::Probe => "start: pragma_stmt \";\"?",
+        portia_core::Mode::Probe => "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?",
         portia_core::Mode::Read => {
             "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\"?"
         }

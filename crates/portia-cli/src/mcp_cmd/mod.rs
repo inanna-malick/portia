@@ -11,6 +11,7 @@ pub mod server;
 mod span_recorder;
 pub mod subagent;
 pub mod types;
+pub mod workspace;
 
 pub use server::McpFleetServer;
 pub use types::McpServerCliArgs;

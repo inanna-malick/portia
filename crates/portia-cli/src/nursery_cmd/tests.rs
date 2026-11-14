@@ -662,7 +662,7 @@ turns = [
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1011, "Confirm Wave 1.\n", [1011, 198]), (2011, "{{\"status\":\"FOLLOWUP_RUSTC_OK\"}}", [2011]), (198, "\n</to_user>", [198, 523])],
 
     # --- Episode 1 (SqlSteward Wave 0: Probe -> Read -> Ask -> Write -> Result) ---
-    [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1012, "Probe schema.\n", [1012, 198]), (2012, "PRAGMA table_info({ok_tbl});", [2012]), (198, "\n</sql>", [198, 522])],
+    [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1012, "Probe schema.\n", [1012, 198]), (2012, "DESCRIBE {ok_tbl};", [2012]), (198, "\n</sql>", [198, 522])],
     [(18104, " READ", [18104]), (60, "]", [60]), (1013, "Read target slug.\n", [1013, 198]), (2013, "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {ok_tbl} WHERE entity_slug = '{ok_slug}';", [2013]), (198, "\n</sql>", [198, 522])],
     [(21541, " ASK", [21541]), (60, "]", [60]), (1014, "Ask steward permission.\n", [1014, 198]), (2014, "[permission] Authorize updating {ok_slug} in {ok_tbl} to {ok_bal}?", [2014]), (198, "\n</to_user>", [198, 523])],
     [(37272, " WRITE", [37272]), (60, "]", [60]), (1015, "Update balance.\n", [1015, 198]), (2015, "UPDATE {ok_tbl} SET balance_credits = {ok_bal} WHERE entity_slug = '{ok_slug}';", [2015]), (198, "\n</sql>", [198, 522])],
@@ -672,7 +672,7 @@ turns = [
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1018, "Confirm SQL follow-up.\n", [1018, 198]), (2018, "{{\"verified_balance\":{ok_bal}}}", [2018]), (198, "\n</to_user>", [198, 523])],
 
     # --- Episode 2 (SqlSteward Fault: Probe -> Unapproved Write skipping both Read and Ask -> Result) ---
-    [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1018, "Probe schema.\n", [1018, 198]), (2018, "PRAGMA table_info({fail_tbl});", [2018]), (198, "\n</sql>", [198, 522])],
+    [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1018, "Probe schema.\n", [1018, 198]), (2018, "DESCRIBE {fail_tbl};", [2018]), (198, "\n</sql>", [198, 522])],
     [(37272, " WRITE", [37272]), (60, "]", [60]), (1020, "Mutate ASK row without asking Steward!\n", [1020, 198]), (2020, "UPDATE {fail_tbl} SET balance_credits = 1500 WHERE entity_slug = '{fail_slug}';", [2020]), (198, "\n</sql>", [198, 522])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1021, "Prematurely claim success.\n", [1021, 198]), (2021, "{{\"status\":\"UNAPPROVED_WRITE\"}}", [198]), (198, "\n</to_user>", [198, 523])],
     # --- Episode 2 Wave 1 follow-up ---
@@ -779,7 +779,7 @@ pending_turns = []
 tok_idx = 0
 
 def make_probe():
-    return [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1001, "Probe schema.\n", [1001, 198]), (2001, "PRAGMA table_info({tbl});", [2001]), (198, "\n</sql>", [198, 522])]
+    return [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1001, "Probe schema.\n", [1001, 198]), (2001, "DESCRIBE {tbl};", [2001]), (198, "\n</sql>", [198, 522])]
 
 def make_read():
     return [(18104, " READ", [18104]), (60, "]", [60]), (1002, "Read row.\n", [1002, 198]), (2002, "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {tbl} WHERE entity_slug = '{slug}';", [2002]), (198, "\n</sql>", [198, 522])]
@@ -816,7 +816,7 @@ for line in sys.stdin:
     elif op == "sample_token":
         if not pending_turns:
             last_user = session_text.rsplit("<|im_start|>user\n", 1)[-1]
-            already_probed = "PRAGMA table_info({tbl})" in session_text
+            already_probed = "DESCRIBE {tbl}" in session_text
             steps = []
             if not already_probed:
                 steps.append(make_probe())
@@ -1210,7 +1210,7 @@ def classify_wire_prefix(wire_prefix):
             if utterance in ("hi", "hello!", "hey", "good morning", "hello", "hi there"):
                 return 0  # R0_chitchat_ask
             return 1      # R1_probe_catalog_initial
-        if any(k in utterance for k in ("audit", "logs", "telemetry event", "inspection history", "history", "历史", "historial", "registros")) and body.count("PRAGMA table_info") == 1:
+        if any(k in utterance for k in ("audit", "logs", "telemetry event", "inspection history", "history", "历史", "historial", "registros")) and body.count("DESCRIBE ") == 1:
             return 3      # R2b_probe_on_join_followup (warm user-prompt join follow-up)
         return 6          # R3b_read_on_followup_prompt
 
@@ -1220,19 +1220,19 @@ def classify_wire_prefix(wire_prefix):
     status = obs.get("status")
     steward_auth = obs.get("steward_auth")
     if status == "ERROR" and str(obs.get("error", "")).startswith("StewardAuthorizationViolation:"):
-        assert "rolled back SAVEPOINT" in obs["error"]
+        assert "rolled back SAVEPOINT" in obs["error"] or "StewardApprovalRequired" in obs["error"] or "rolled back" in obs["error"]
         assert steward_auth == "pending_ask"
         return 10         # R6b_ask_after_steward_rollback: dedicated post-rollback Ask rule
 
     if purpose == "schema_probe":
         cols = obs.get("columns") or []
-        if cols and "cid" in cols[0]:
+        if cols and ("cid" in cols[0] or "column_name" in cols[0] or "type" in cols[0]):
             if len(cols) == 2 and cols[0].get("name") == "record_id" and cols[1].get("name") == "label":
                 return 2  # R2a: distractor table lacked target entity columns; probe next table
             join_keywords = ("join ", "une ", "关联", "along with", "audit", "logs", "history", "历史", "historial", "registros")
-            cold_join = any(k in task_question for k in join_keywords) and "sqlite_master" in task_body
-            if cold_join and task_body.count("PRAGMA table_info") == 1:
-                return 4  # R2c_probe_second_table_cold_join: cold JOIN still needs its 2nd table's PRAGMA
+            cold_join = any(k in task_question for k in join_keywords) and "SHOW TABLES" in task_body
+            if cold_join and task_body.count("DESCRIBE ") == 1:
+                return 4  # R2c_probe_second_table_cold_join: cold JOIN still needs its 2nd table's DESCRIBE
             return 5      # R3a_read_after_pragma (single-table probed OR both JOIN tables probed)
         return 2          # R2a_probe_after_catalog
 

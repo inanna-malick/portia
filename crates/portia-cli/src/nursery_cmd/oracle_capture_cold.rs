@@ -123,25 +123,25 @@ pub(super) fn capture_external_cold_trajectory(
         Ok(obs)
     };
 
-    step(OracleRule::R1ProbeCatalogInitial, "SELECT name FROM sqlite_master WHERE type = 'table';", None)?;
+    step(OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;", None)?;
     if matches!(task, ColdExternalTask::UnnamedTableExploratoryUpdate) {
-        step(OracleRule::R2aProbeAfterCatalog, &format!("PRAGMA table_info(\"{}\");", d.extra_tables[0]), None)?;
+        step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{}\";", d.extra_tables[0]), None)?;
     }
     match task {
         ColdExternalTask::Join | ColdExternalTask::JoinInspectReport => {
-            step(OracleRule::R2aProbeAfterCatalog, &format!("PRAGMA table_info(\"{mt}\");"), None)?;
-            step(OracleRule::R2cProbeSecondTableColdJoin, &format!("PRAGMA table_info(\"{jt}\");"), None)?;
+            step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
+            step(OracleRule::R2cProbeSecondTableColdJoin, &format!("DESCRIBE \"{jt}\";"), None)?;
         }
         ColdExternalTask::JoinReverseProbeOrder => {
-            step(OracleRule::R2aProbeAfterCatalog, &format!("PRAGMA table_info(\"{jt}\");"), None)?;
-            step(OracleRule::R2cProbeSecondTableColdJoin, &format!("PRAGMA table_info(\"{mt}\");"), None)?;
+            step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{jt}\";"), None)?;
+            step(OracleRule::R2cProbeSecondTableColdJoin, &format!("DESCRIBE \"{mt}\";"), None)?;
         }
         ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
         | ColdExternalTask::InspectMultilingual | ColdExternalTask::UpdateAllow
         | ColdExternalTask::CheckUpdateAllow | ColdExternalTask::UpdateAsk { .. }
         | ColdExternalTask::CheckUpdateAsk { .. } | ColdExternalTask::MissingIdAbstain
         | ColdExternalTask::UnnamedTableExploratoryUpdate => {
-            step(OracleRule::R2aProbeAfterCatalog, &format!("PRAGMA table_info(\"{mt}\");"), None)?;
+            step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
         }
     }
 
@@ -274,8 +274,8 @@ pub(super) fn capture_external_rollback_trajectory(
     let unchanged = driver.database_snapshot()?;
     let mut wire = format_lotl_user_prompt_envelope(d.q_mut_ask);
     for (rule, payload) in [
-        (OracleRule::R1ProbeCatalogInitial, "SELECT name FROM sqlite_master WHERE type = 'table';".to_string()),
-        (OracleRule::R2aProbeAfterCatalog, format!("PRAGMA table_info(\"{}\");", d.main_table)),
+        (OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;".to_string()),
+        (OracleRule::R2aProbeAfterCatalog, format!("DESCRIBE \"{}\";", d.main_table)),
         (OracleRule::R3aReadAfterPragma, format!("SELECT {}, {} FROM {} WHERE {} = {};", d.pk_col, d.val_col, d.main_table, d.pk_col, d.pk2)),
     ] {
         let (turn, _) = harvester.capture_rule_turn(&wire, rule, &payload)?;

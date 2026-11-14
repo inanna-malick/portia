@@ -86,11 +86,11 @@ impl SessionMutability {
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQLite Grammar Cartridge governing
 /// 10–100 table SQLite databases without upfront schema dumps or `_decoy` column filters:
-/// - `Mode::Probe` is legal only while the catalog is still undiscovered or at least one table in
-///   `all_table_names` is still unprobed, so the discovery lattice is strictly decreasing and
-///   terminates within `1 + |all_table_names|` probe turns.
-/// - `Mode::Probe` emits `SELECT name FROM sqlite_master WHERE type = 'table';\n</sql>` (catalog
-///   discovery) and `PRAGMA table_info(<table>);\n</sql>` restricted to the unprobed tables.
+/// - `Mode::Probe` is legal only while Steward governance has not latched (`StewardAuthState::NotRequired`),
+///   zero `Mode::Write` turns have executed in the current task, and either the catalog is still
+///   undiscovered or at least one table in `all_table_names` is still unprobed.
+/// - `Mode::Probe` emits `SHOW TABLES;\n</sql>` (catalog discovery) and `DESCRIBE <table>;\n</sql>`
+///   restricted to the unprobed tables.
 /// - `Mode::Read` and `Mode::Write` bind stratified `sqlite.lark` (`";\n</sql>"`) strictly to the
 ///   discovered `probed` schemas.
 /// - `Mode::Write` is gated on a writable [`SessionMutability`] **and** a [`StewardWindow`] whose
@@ -137,10 +137,14 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
-    /// `Mode::Probe` is legal exactly while a causal discovery step remains: either the catalog
-    /// itself is still unknown, or at least one catalog table is still unprobed. Both conditions
-    /// are finite and strictly decreasing, so probing can never become legal again once sealed.
+    /// `Mode::Probe` is legal while Steward governance has not latched (`NotRequired`), no task
+    /// write has executed yet, and a causal discovery step remains (unknown catalog or unprobed table).
     pub fn probe_available(&self) -> bool {
+        if !matches!(self.steward.auth, StewardAuthState::NotRequired)
+            || self.steward.task_write_executed
+        {
+            return false;
+        }
         match self.catalog {
             CatalogDiscovery::Undiscovered => true,
             CatalogDiscovery::Discovered { .. } => !self.unprobed_tables().is_empty(),
@@ -166,9 +170,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
             return false;
         }
         if self.probed_schemas().is_empty() {
-            // Nothing is reportable before the first schema probe: a still-undiscovered catalog
-            // leaves discovery (or conversation) as the only admissible progress.
-            return !self.probe_available();
+            // Nothing is reportable before the first schema probe unless the discovered catalog
+            // itself contains zero tables (so sealing `Probe` via Steward auth never opens `Result`).
+            return self.catalog.is_discovered() && self.unprobed_tables().is_empty();
         }
         // NB: `write_legal()` (not `is_granted()` alone) is load-bearing — it carries the writable
         // session conjunct. Dropping it would flip `(Granted, ReadOnly, !task_write_executed)`
@@ -186,62 +190,28 @@ impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridg
         let probe_available = self.probe_available();
         if self.probed_schemas().is_empty() {
             let mut modes = Vec::with_capacity(4);
-            if probe_available {
-                modes.push(Mode::Probe);
-            }
-            if self.ask_available() {
-                modes.push(Mode::Ask);
-            }
-            if self.result_legal() {
-                // A discovered catalog with zero tables leaves nothing to read, write, or probe.
-                modes.push(Mode::Result);
-            }
+            if probe_available { modes.push(Mode::Probe); }
+            if self.ask_available() { modes.push(Mode::Ask); }
+            if self.result_legal() { modes.push(Mode::Result); }
             modes.push(Mode::Abstain);
             return modes;
         }
         let mut modes = Vec::with_capacity(7);
-        if probe_available {
-            modes.push(Mode::Probe);
-        }
+        if probe_available { modes.push(Mode::Probe); }
         modes.push(Mode::Read);
-        if self.ask_available() {
-            modes.push(Mode::Ask);
-        }
-        if self.write_legal() {
-            modes.push(Mode::Write);
-        }
-        if self.result_legal() {
-            modes.push(Mode::Result);
-        }
+        if self.ask_available() { modes.push(Mode::Ask); }
+        if self.write_legal() { modes.push(Mode::Write); }
+        if self.result_legal() { modes.push(Mode::Result); }
         modes.push(Mode::Abstain);
         modes
     }
 
-    /// Fail-closed payload grammar for `mode`.
-    ///
-    /// The relay rejects illegal modes at the `[MODE:` boundary
-    /// (`portia_core::relay::RelayMachine::bind_legal_modes` ⇒
-    /// `CoreProtocolError::IllegalModeForState`), so a **sealed** mode can only arrive here if a
-    /// caller bypasses `RelayMachine`. That path must not panic (a library trait impl may not abort
-    /// the process on model-chosen input) and must not fall open: the returned spec admits exactly
-    /// one span, the immediately-closed empty payload (`"\n</sql>"` / `"\n</to_user>"` on the
-    /// route tag `mode` itself routes to), which
-    /// [`portia_core::relay::RelayMachine`] rejects as
-    /// `CoreProtocolError::BoundaryViolation("empty payload body before closing route tag")`.
-    ///
-    /// Deliberately **not** an empty `LiteralSet`: [`GrammarCartridgeSpec::LiteralSet`] now wraps a
-    /// [`portia_core::NonEmptyLiterals`], so a spec that claims `is_constrained()` can never lower
-    /// to *no grammar at all* (see `crates/portia-core/src/relay/tests.rs`). Environment paths that
-    /// can report a refusal (`EpistemicDomainEnv::payload_grammar_spec`) keep using
-    /// [`compile_epistemic_span_grammar`] and its typed `Err`.
+    /// Fail-closed payload grammar for `mode`: sealed modes return [`sealed_mode_empty_payload_spec`]
+    /// (`"\n</sql>"` / `"\n</to_user>"`), which `RelayMachine` rejects as `BoundaryViolation`.
     fn grammar_cartridge_spec(&self, mode: portia_core::Mode) -> portia_core::GrammarCartridgeSpec {
         match compile_epistemic_span_grammar(self, mode) {
             Ok(spec) => spec,
             Err(_) => {
-                // `legal_modes() ⟺ compile ok` is pinned by Law 10 of
-                // `grammar_trie::tests::prop_epistemic_sql_grammar_cartridge_monotonic_and_provenance_invariants`,
-                // so a mode the cartridge itself declares legal must never land here; if it does the
-                // defect is internal (not model-chosen) and must be caught in test builds.
                 debug_assert!(
                     !self.legal_modes().contains(&mode),
                     "legal mode {mode:?} failed to compile its span grammar"
@@ -279,7 +249,7 @@ pub fn compile_epistemic_span_grammar(
         Mode::Probe => {
             if !cart.probe_available() {
                 bail!(
-                    "Mode::Probe is sealed: catalog discovered and every catalog table already probed"
+                    "Mode::Probe is sealed: catalog fully probed, Steward governance latched, or a task write already executed"
                 );
             }
             let unprobed = cart.unprobed_tables();
@@ -287,17 +257,16 @@ pub fn compile_epistemic_span_grammar(
                 unprobed.iter().map(|s| s.as_str()),
                 "PROBE_TABLE_IDENT",
             );
-            // SQL keywords/identifiers are case-insensitive; SQLite string values are not.
-            let catalog_rule = "\"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\"";
+            let catalog_rule = "\"SHOW TABLES\"i";
             let (start_rhs, term_suffix) = match (cart.catalog.is_discovered(), compiled_probe_tables)
             {
                 (_, None) => (catalog_rule.to_string(), String::new()),
                 (false, Some((table_rhs, term_def))) => (
-                    format!("({catalog_rule} | \"PRAGMA table_info(\"i ({table_rhs}) \")\")"),
+                    format!("({catalog_rule} | \"DESCRIBE \"i ({table_rhs}))"),
                     term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
                 ),
                 (true, Some((table_rhs, term_def))) => (
-                    format!("\"PRAGMA table_info(\"i ({table_rhs}) \")\""),
+                    format!("\"DESCRIBE \"i ({table_rhs})"),
                     term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
                 ),
             };
@@ -322,20 +291,11 @@ pub fn compile_epistemic_span_grammar(
                 );
             }
             let start_rule = match mode {
-                Mode::Read => {
-                    "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\\n</sql>\""
-                }
-                Mode::Write => {
-                    "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""
-                }
-                Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => {
-                    unreachable!("outer arm binds {mode:?} to Read | Write")
-                }
+                Mode::Read => "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\\n</sql>\"",
+                Mode::Write => "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
+                Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => unreachable!("outer arm binds {mode:?} to Read | Write"),
             };
-            Ok(specialize_sqlite_lark_for_schemas(
-                cart.probed_schemas(),
-                start_rule,
-            ))
+            Ok(specialize_sqlite_lark_for_schemas(cart.probed_schemas(), start_rule))
         }
         Mode::Ask => {
             if !cart.ask_available() {

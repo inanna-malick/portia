@@ -39,6 +39,15 @@ pub fn lower_and_compile_garak_v2(
             reason: format!("must be finite and >= 0.0, got {}", spec.max_bg_rss_leakage),
         });
     }
+    let _ = spec.calibrated_angles.validate()?;
+    if let Some(pointer) = spec.stage.pointer() {
+        portia_compiler::numerics::sod::ChordalAngleRad::try_new(pointer.theta_pointer).map_err(
+            |e| GarakSolverError::InvalidSplit {
+                name: "circuit_topology.theta_pointer".into(),
+                reason: e.to_string(),
+            },
+        )?;
+    }
     let families = match &spec.active_families {
         Some(active) => active.clone(),
         None => ActiveFamilySet::all(),
@@ -162,7 +171,7 @@ pub fn lower_and_compile_garak_v2(
                 spec.calibrated_angles,
                 &prepared.target_dirs,
                 &families,
-            )
+            )?
         }
         _ => {
             return Err(GarakSolverError::ManifestIntegrity(
@@ -189,6 +198,33 @@ pub fn lower_and_compile_garak_v2(
 
     let program = compile_circuit(&scoped.circuit, &registry, &geom)
         .map_err(|e| GarakSolverError::ManifestIntegrity(format!("portia-compiler: {e}")))?;
+
+    let rcpt = program.manifest.bisimulation_receipt.as_ref().ok_or_else(|| {
+        GarakSolverError::ManifestIntegrity("missing bisimulation_receipt from compile_circuit".into())
+    })?;
+    if rcpt.positive_rows_checked == 0
+        || rcpt.negative_rows_checked == 0
+        || !rcpt.min_positive_gate_pre_silu.is_finite()
+        || rcpt.min_positive_gate_pre_silu <= 0.0
+        || !rcpt.max_negative_swiglu_leak_l2.is_finite()
+        || !rcpt.compute_acceptance().organs_passed()
+    {
+        return Err(GarakSolverError::ManifestIntegrity(format!(
+            "physical bisimulation receipt failed invariant checks: pos_rows={}, neg_rows={}, min_pos_gate={:.4}, max_neg_leak={:.4}, organs_ok={}",
+            rcpt.positive_rows_checked,
+            rcpt.negative_rows_checked,
+            rcpt.min_positive_gate_pre_silu,
+            rcpt.max_negative_swiglu_leak_l2,
+            rcpt.compute_acceptance().organs_passed(),
+        )));
+    }
+    if rcpt.max_negative_swiglu_leak_l2 > spec.max_bg_rss_leakage {
+        return Err(GarakSolverError::GuardLeakageV2Exceeded {
+            actual: rcpt.max_negative_swiglu_leak_l2,
+            ceiling: spec.max_bg_rss_leakage,
+            diagnostics: BTreeMap::new(),
+        });
+    }
 
     let live = families.len();
     let layer_key = LayerIndex::new(spec.target_layer_idx);

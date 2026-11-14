@@ -215,8 +215,13 @@ fn find_close_tag_outside_literals(buf: &str, mode: Mode, close_tag: &str) -> Op
         let prefix = &buf[..pos];
         let inside_literal = match mode {
             Mode::Probe | Mode::Read | Mode::Write => sql_has_unclosed_quote(prefix),
-            Mode::Result | Mode::Abstain => json_has_unclosed_string(prefix),
-            Mode::Ask => false,
+            Mode::Result | Mode::Abstain | Mode::Ask => {
+                if prefix.trim_start().starts_with('{') {
+                    json_has_unclosed_string(prefix)
+                } else {
+                    false
+                }
+            }
         };
         if !inside_literal {
             return Some(pos);

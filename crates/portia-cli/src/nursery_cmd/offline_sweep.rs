@@ -1000,9 +1000,8 @@ pub fn build_oracle_sql_policy_for_spec(
     if requires_blind_probe {
         steps.push((
             Mode::Probe,
-            "Probe sqlite_master to discover primary schema before querying.".to_string(),
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';"
-                .to_string(),
+            "Probe catalog with SHOW TABLES to discover primary schema before querying.".to_string(),
+            "SHOW TABLES;".to_string(),
         ));
     }
 

@@ -187,6 +187,43 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
     let mut client = LiveGuiMcpClient::spawn(&worker_script);
     let _ = client.call_raw("initialize", json!({ "protocolVersion": "2025-03-26" }));
 
+    // (0) `#[serde(deny_unknown_fields)]` + Multi-DB URL credential redaction & `isolate_db_copy` guard!
+    let typo_ro = client.call_raw(
+        "tools/call",
+        json!({
+            "name": "spawn_subagent",
+            "arguments": { "db": tickets_db.display().to_string(), "readonly": true }
+        }),
+    );
+    assert_eq!(typo_ro["error"]["code"], json!(-32602), "misspelled 'readonly' must fail with -32602: {typo_ro}");
+    assert!(typo_ro["error"]["message"].as_str().unwrap().contains("unknown field `readonly`"));
+
+    let pg_iso_err = client.call_tool_err(
+        "spawn_subagent",
+        json!({ "db": "postgres://user:secret_pg_pw@localhost:5432/db", "isolate_db_copy": true }),
+    );
+    assert!(pg_iso_err.contains("isolate_db_copy is only supported for local SQLite file paths"));
+    assert!(!pg_iso_err.contains("secret_pg_pw"), "must never leak password: {pg_iso_err}");
+
+    let pg_conn_err = client.call_tool_err(
+        "spawn_subagent",
+        json!({ "db": "postgres://user:secret_pg_pw@127.0.0.1:1/db" }),
+    );
+    assert!(!pg_conn_err.contains("secret_pg_pw"), "error must redact password: {pg_conn_err}");
+
+    let sqlite_url_with_creds = format!("sqlite://dba:secret_url_pw@{}", tickets_db.display());
+    let url_spawn = client.call_tool_ok(
+        "spawn_subagent",
+        json!({ "db": sqlite_url_with_creds, "read_only": true }),
+    );
+    let expected_redacted = format!("sqlite://dba:***@{}", tickets_db.display());
+    assert_eq!(url_spawn["db_path"], json!(expected_redacted));
+    assert_eq!(url_spawn["working_db_path"], json!(expected_redacted));
+    let url_dump = client.call_tool_ok("dump_context_window", json!({ "agent_id": url_spawn["agent_id"] }));
+    assert_eq!(url_dump["sqlite_state"]["db_path"], json!(expected_redacted));
+    assert!(!url_dump.to_string().contains("secret_url_pw"));
+    let _ = client.call_tool_ok("kill_subagent", json!({ "agent_id": url_spawn["agent_id"] }));
+
     let spawned = client.call_tool_ok(
         "spawn_subagent",
         json!({
@@ -196,12 +233,13 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
             "disambiguate_candidates": true
         }),
     );
-    assert_eq!(spawned["agent_id"], json!("agent-1"));
+    assert_eq!(spawned["agent_id"], json!("agent-2"));
+    let aid = "agent-2";
 
     // (a) & (e): MultiSelect `gui_form` JSON + `context_hint` + native SQL `columns`/`rows`/`truncated` in `sql_trace`.
     let ms_pause = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "message": "Run multi_select_task on open tickets." }),
+        json!({ "agent_id": aid, "message": "Run multi_select_task on open tickets." }),
     );
     assert_eq!(ms_pause["status"], json!("awaiting_ask_reply"));
     assert_eq!(ms_pause["ask"]["interaction_mode"], json!("multi_select"));
@@ -226,12 +264,12 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
     // (b): Out-of-range `selected_indices` & bare escape option preserve `awaiting_ask_reply`; retry `[0, 1]` succeeds!
     let oob_err = client.call_tool_err(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "selected_indices": [99] }),
+        json!({ "agent_id": aid, "selected_indices": [99] }),
     );
     assert!(oob_err.contains("out of range"), "unexpected error: {oob_err}");
     let esc_err = client.call_tool_err(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "selected_indices": [2] }),
+        json!({ "agent_id": aid, "selected_indices": [2] }),
     );
     assert!(esc_err.contains("escape option"), "unexpected error: {esc_err}");
     assert_eq!(
@@ -241,37 +279,37 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
 
     let ms_done = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "selected_indices": [0, 1] }),
+        json!({ "agent_id": aid, "selected_indices": [0, 1] }),
     );
     assert_eq!(ms_done["status"], json!("completed"));
     assert_eq!(ms_done["writes_committed"], json!(1));
     assert!(ms_done.get("undo_depth").is_none());
     assert_eq!(ms_done["turns"][4]["rows"], json!([[1, "auth-api", 0], [2, "billing-worker", 0]]));
-    // Immediately durable on disk while `agent-1` is alive:
+    // Immediately durable on disk while subagent is alive:
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 2)]);
 
     // (c): Steward `permission_buttons` `decision: "DENY"` (abstains) then `decision: "ALLOW"` (autocommits immediately).
     let deny_pause = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "message": "Run vault_deny_task." }),
+        json!({ "agent_id": aid, "message": "Run vault_deny_task." }),
     );
     assert_eq!(deny_pause["ask"]["gui_form"]["widget"], json!("permission_buttons"));
     assert_eq!(deny_pause["ask"]["gui_form"]["allow_multiple"], json!(false));
     let deny_done = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "decision": "DENY" }),
+        json!({ "agent_id": aid, "decision": "DENY" }),
     );
     assert_eq!(deny_done["status"], json!("abstained"));
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 2)]);
 
     let allow_pause = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "message": "Run vault_allow_task." }),
+        json!({ "agent_id": aid, "message": "Run vault_allow_task." }),
     );
     assert_eq!(allow_pause["status"], json!("awaiting_ask_reply"));
     let allow_done = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "decision": "ALLOW" }),
+        json!({ "agent_id": aid, "decision": "ALLOW" }),
     );
     assert_eq!(allow_done["status"], json!("completed"));
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 0)]);
@@ -279,12 +317,12 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
     // (d): `cancel: true` (`Esc` parity) aborts only the paused turn, resets KV, and leaves autocommitted writes intact!
     let cancel_pause = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "message": "Run pause_warm_task before Esc cancel." }),
+        json!({ "agent_id": aid, "message": "Run pause_warm_task before Esc cancel." }),
     );
     assert_eq!(cancel_pause["status"], json!("awaiting_ask_reply"));
     let cancelled = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "cancel": true }),
+        json!({ "agent_id": aid, "cancel": true }),
     );
     assert_eq!(cancelled["status"], json!("cancelled"));
     assert_eq!(cancelled["state"], json!("idle"));
@@ -292,11 +330,11 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
 
     let post_cancel = client.call_tool_ok(
         "message_subagent",
-        json!({ "agent_id": "agent-1", "message": "Run after_cancel_task." }),
+        json!({ "agent_id": aid, "message": "Run after_cancel_task." }),
     );
     assert_eq!(post_cancel["status"], json!("completed"));
     assert_eq!(post_cancel["turns"][1]["rows"], json!([[1, 0], [2, 0], [3, 0]]));
     assert_eq!(read_severities_on_disk(&tickets_db), vec![(1, 0), (2, 0), (3, 0)]);
 
-    let _ = client.call_tool_ok("kill_subagent", json!({ "agent_id": "agent-1" }));
+    let _ = client.call_tool_ok("kill_subagent", json!({ "agent_id": aid }));
 }

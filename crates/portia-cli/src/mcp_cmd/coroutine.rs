@@ -159,12 +159,14 @@ impl ManagedSqlSubagent {
             ask_interaction_mode: Some(suspended.interaction_mode.clone()),
         });
         suspended.task.cycles.new_input();
-        self.prefill_tool_obs_span(
+        if let Err(err) = self.prefill_tool_obs_span(
             suspended.tui_turn_idx,
             suspended.pending_ask_turn.route,
             &obs,
             &mut suspended.task.task_mounted_banks,
-        )?;
+        ) {
+            return self.abort_failed_task(err);
+        }
         suspended.task.next_turn_idx += 1;
         if let Some(override_turns) = max_turns_override {
             suspended.task.max_turns = suspended

@@ -246,3 +246,57 @@ fn configure_hardened_sqlite_enforces_fk_and_trusted_schema_on_rw_readonly_and_s
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
+    assert_eq!(
+        parse_normalized_probe_command("SHOW TABLES;").unwrap(),
+        Some(NormalizedProbeCommand::ShowTables)
+    );
+    assert_eq!(
+        parse_normalized_probe_command("  -- catalog\n  show   tables  ").unwrap(),
+        Some(NormalizedProbeCommand::ShowTables)
+    );
+    assert_eq!(parse_read_or_probe_tables("SHOW TABLES;").unwrap(), BTreeSet::new());
+
+    for (sql, expected_ident, expected_lower) in [
+        ("DESCRIBE bgp_incidents;", "bgp_incidents", "bgp_incidents"),
+        ("describe \"order\";", "order", "order"),
+        ("DESCRIBE `Accounts_Ledger_2`;", "Accounts_Ledger_2", "accounts_ledger_2"),
+        ("DESCRIBE [v_order_summary];", "v_order_summary", "v_order_summary"),
+        ("/* c */ DESCRIBE \"a;b\";", "a;b", "a;b"),
+        ("DESCRIBE \"a\"\"b\";", "a\"b", "a\"b"),
+        ("DESCRIBE 'loose';", "loose", "loose"),
+    ] {
+        assert_eq!(
+            parse_normalized_probe_command(sql).unwrap(),
+            Some(NormalizedProbeCommand::DescribeTable(expected_ident.to_string())),
+            "unexpected command for {sql}"
+        );
+        assert_eq!(
+            parse_read_or_probe_tables(sql).unwrap(),
+            BTreeSet::from([expected_lower.to_string()]),
+            "unexpected table set for {sql}"
+        );
+    }
+
+    // Non-probe SQL returns `Ok(None)`:
+    assert_eq!(parse_normalized_probe_command("SELECT * FROM show_logs;").unwrap(), None);
+    assert_eq!(parse_normalized_probe_command("PRAGMA table_info(bgp_incidents);").unwrap(), None);
+
+    // Malformed SHOW/DESCRIBE, interior semicolons, and unquoted reserved keywords fail closed:
+    for bad in [
+        "SHOW;",
+        "SHOW COLUMNS;",
+        "SHOW TABLES EXTRA;",
+        "SHOW TABLES; DROP TABLE x;",
+        "DESCRIBE;",
+        "DESCRIBE order;",
+        "DESCRIBE group;",
+        "DESCRIBE a b;",
+        "DESCRIBE a; DESCRIBE b;",
+    ] {
+        assert!(parse_normalized_probe_command(bad).is_err(), "accepted bad probe `{bad}`");
+        assert!(parse_read_or_probe_tables(bad).is_err(), "parse_read_or_probe_tables accepted `{bad}`");
+    }
+}

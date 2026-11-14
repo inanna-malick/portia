@@ -107,7 +107,7 @@ fn scripted_wave_stops_at_the_turn_budget() {
     let spec = WorldSpec::new(EvalSkin::BotanicalSeedbank, 2, 8, 2, 0xA11CE);
     let (_dir, path, _before) = temp_world(&spec, "portia_sql_matrix_budget_").expect("temp world");
     let mut driver = LiveSqliteDailyDriver::open(&path, 100).expect("open driver");
-    let wide: Vec<(Mode, String)> = (0..26).map(|index| (Mode::Probe, format!("PRAGMA table_info(\"t{index:02}\");"))).collect();
+    let wide: Vec<(Mode, String)> = (0..26).map(|index| (Mode::Probe, format!("DESCRIBE \"t{index:02}\";"))).collect();
     let mut events = Vec::new();
     run_scripted_wave(&mut driver, &wide, "ALLOW", 8, &mut events).expect("budgeted wave");
     assert_eq!(events.len(), 8, "the per-episode horizon must cap the executed turns");

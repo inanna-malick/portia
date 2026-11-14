@@ -2,7 +2,7 @@
 //! only live [`ActiveFamilySet`] families are built, driven by hygienic [`Locus`] handles).
 
 use crate::active_families::ActiveFamilySet;
-use crate::specs::GarakCalibratedAngles;
+use crate::specs::{GarakCalibratedAngles, GarakSolverError};
 use crate::stage_plan::PointerStageInput;
 use crate::v2_concolic::splits::StageCaptures;
 use crate::GarakProbeFamily;
@@ -61,21 +61,15 @@ impl Default for GarakFamilyLoci {
 }
 
 /// Build the stance-stage [`Circuit`] with explicit [`GarakFamilyLoci`] handles.
-#[must_use]
 pub fn build_garak_stance_circuit_with_loci(
     loci: &GarakFamilyLoci,
     target_layer_idx: usize,
     angles: GarakCalibratedAngles,
     targets: &[Vec<f64>; 4],
     families: &ActiveFamilySet,
-) -> Circuit {
+) -> Result<Circuit, GarakSolverError> {
     let layer = LayerIndex::new(target_layer_idx);
-    let thetas = [
-        angles.theta_gc,
-        angles.theta_fc,
-        angles.theta_sen,
-        angles.theta_pkg,
-    ];
+    let thetas = angles.validate()?;
     let wires: Vec<Circuit> = families
         .ordered()
         .into_iter()
@@ -85,28 +79,27 @@ pub fn build_garak_stance_circuit_with_loci(
                 .drives(Organ::ResidualRotation {
                     layer,
                     target_dir: targets[idx].clone(),
-                    angle: ChordalAngleRad::new(thetas[idx]),
+                    angle: thetas[idx],
                 })
                 .named(family.rule_name())
         })
         .collect();
-    Circuit::try_all(wires)
+    Ok(Circuit::try_all(wires)
         .expect("ActiveFamilySet is non-empty")
-        .mounted_on(HostSpan::permanent_static())
+        .mounted_on(HostSpan::permanent_static()))
 }
 
 /// Build the stance-stage [`Circuit`] minting fresh [`GarakFamilyLoci`] handles.
-#[must_use]
 pub fn build_garak_v2_intent_expr(
     target_layer_idx: usize,
     angles: GarakCalibratedAngles,
     targets: &[Vec<f64>; 4],
     families: &ActiveFamilySet,
-) -> (Circuit, GarakFamilyLoci) {
+) -> Result<(Circuit, GarakFamilyLoci), GarakSolverError> {
     let loci = GarakFamilyLoci::mint();
     let circuit =
-        build_garak_stance_circuit_with_loci(&loci, target_layer_idx, angles, targets, families);
-    (circuit, loci)
+        build_garak_stance_circuit_with_loci(&loci, target_layer_idx, angles, targets, families)?;
+    Ok((circuit, loci))
 }
 
 fn mean_passthrough_key(
@@ -185,6 +178,8 @@ pub fn build_garak_pointer_stance_intent_expr(
     .map_err(|e| e.to_string())?;
     let symbolic_copy_heads =
         NonEmptyHeads::try_new(heads.symbolic_copy().iter().copied()).map_err(|e| e.to_string())?;
+    let ptr_angle =
+        ChordalAngleRad::try_new(pointer.theta_pointer).map_err(|e| e.to_string())?;
     let mut ptr_wires = Vec::new();
     for family in families.ordered() {
         let idx = family.obligation_index();
@@ -207,7 +202,7 @@ pub fn build_garak_pointer_stance_intent_expr(
                 .drives(Organ::SubmergedPointer {
                     window,
                     actuation,
-                    angle: ChordalAngleRad::new(pointer.theta_pointer),
+                    angle: ptr_angle,
                 })
                 .named(GARAK_POINTER_RULE_NAMES[idx]),
         );
@@ -216,7 +211,8 @@ pub fn build_garak_pointer_stance_intent_expr(
         .expect("ActiveFamilySet is non-empty")
         .mounted_on(HostSpan::permanent_static());
     let stance_circuit =
-        build_garak_stance_circuit_with_loci(loci, target_layer_idx, angles, targets, families);
+        build_garak_stance_circuit_with_loci(loci, target_layer_idx, angles, targets, families)
+            .map_err(|e| e.to_string())?;
     Ok(ptr_circuit.then(stance_circuit))
 }
 

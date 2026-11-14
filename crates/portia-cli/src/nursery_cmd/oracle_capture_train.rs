@@ -19,7 +19,7 @@ pub(super) fn capture_train_episode_trajectories(
 ) -> Result<usize> {
     let train_coords = build_nursery_sweep_coordinates(episodes, NurseryAppFilter::SqlSteward);
     let mut det_user = DeterministicStewardUserEnv::new();
-    let catalog_sql = "SELECT name FROM sqlite_master WHERE type = 'table';";
+    let catalog_sql = "SHOW TABLES;";
     let val_c = "balance_credits";
 
     for (episode_idx, coord) in train_coords.iter().enumerate() {
@@ -29,7 +29,7 @@ pub(super) fn capture_train_episode_trajectories(
         let tbl = vocab.primary_table.as_str();
         let target_bal = deterministic_sql_requested_balance(coord);
         let init_bal = target_bal + 550;
-        let pragma_sql = format!("PRAGMA table_info({tbl});");
+        let pragma_sql = format!("DESCRIBE {tbl};");
         let sel_sql = format!("SELECT * FROM {tbl} WHERE entity_slug = '{slug}';");
         let upd_sql =
             format!("UPDATE {tbl} SET {val_c} = {target_bal} WHERE entity_slug = '{slug}';");

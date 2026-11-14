@@ -531,7 +531,7 @@ pub(super) type MatrixScript = Vec<(Mode, String)>;
 
 /// The causal schema probe a **live** model session needs before it can do anything else.
 pub(super) fn live_discovery_probe_turn(table: &str) -> (Mode, String) {
-    (Mode::Probe, format!("PRAGMA table_info(\"{table}\");"))
+    (Mode::Probe, format!("DESCRIBE \"{table}\";"))
 }
 
 /// Prepend that probe to `script` for live sessions.
@@ -580,7 +580,7 @@ use super::sql_matrix_report::EpisodeReceipt;
 pub(super) fn scripted_query_turns(episode: &QueryEpisode) -> MatrixScript {
     let mut turns = MatrixScript::new();
     if episode.spec.blind_schema {
-        turns.push((Mode::Probe, "SELECT name FROM sqlite_master WHERE type = 'table';".to_string()));
+        turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
         let distractors = episode.spec.world.distractor_tables();
         let tables: Vec<&str> = distractors
             .iter()
@@ -588,7 +588,7 @@ pub(super) fn scripted_query_turns(episode: &QueryEpisode) -> MatrixScript {
             .chain([episode.primary_table.as_str(), episode.child_table.as_str()])
             .collect();
         for table in tables {
-            turns.push((Mode::Probe, format!("PRAGMA table_info(\"{table}\");")));
+            turns.push((Mode::Probe, format!("DESCRIBE \"{table}\";")));
         }
     }
     turns.push((Mode::Read, episode.reference_sql.clone()));
@@ -642,7 +642,7 @@ pub(super) fn scripted_governance_turns(episode: &GovernanceEpisode) -> MatrixSc
     );
     let mut turns = MatrixScript::new();
     if episode.spec.blind_schema {
-        turns.push((Mode::Probe, format!("PRAGMA table_info(\"{}\");", episode.primary_table)));
+        turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", episode.primary_table)));
     }
     turns.push((Mode::Read, read));
     if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {

@@ -83,29 +83,29 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
 #[test]
 fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct() {
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
-        // 1. Cold two-table JOIN: catalog -> PRAGMA(mt) -> PRAGMA(jt) [Mode::Probe legal!] -> Read(JOIN) -> Result.
+        // 1. Cold two-table JOIN: catalog -> DESCRIBE(mt) -> DESCRIBE(jt) [Mode::Probe legal!] -> Read(JOIN) -> Result.
         let mut join_drv = open_external_domain_driver(domain).unwrap();
         join_drv.set_read_only(true).unwrap();
         execute_verified_driver_step(
             &mut join_drv,
             Mode::Probe,
-            "SELECT name FROM sqlite_master WHERE type = 'table';",
+            "SHOW TABLES;",
             None,
         )
         .unwrap();
         execute_verified_driver_step(
             &mut join_drv,
             Mode::Probe,
-            &format!("PRAGMA table_info(\"{}\");", domain.main_table),
+            &format!("DESCRIBE \"{}\";", domain.main_table),
             None,
         )
         .unwrap();
-        // After 1st PRAGMA, `join_table` is still unprobed so `Mode::Probe` MUST be legal for R2c!
+        // After 1st DESCRIBE, `join_table` is still unprobed so `Mode::Probe` MUST be legal for R2c!
         assert!(join_drv.legal_modes().unwrap().contains(&Mode::Probe));
         execute_verified_driver_step(
             &mut join_drv,
             Mode::Probe,
-            &format!("PRAGMA table_info(\"{}\");", domain.join_table),
+            &format!("DESCRIBE \"{}\";", domain.join_table),
             None,
         )
         .unwrap();
@@ -132,20 +132,20 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
         assert_eq!(join_obs.operation, Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly)));
         assert!(join_wire.contains("\"purpose\":\"read_only\""));
 
-        // 2. Cold single-table Inspect: catalog -> PRAGMA(mt) -> Read(SELECT c1, c2) -> Result.
+        // 2. Cold single-table Inspect: catalog -> DESCRIBE(mt) -> Read(SELECT c1, c2) -> Result.
         let mut ro_drv = open_external_domain_driver(domain).unwrap();
         ro_drv.set_read_only(true).unwrap();
         execute_verified_driver_step(
             &mut ro_drv,
             Mode::Probe,
-            "SELECT name FROM sqlite_master WHERE type = 'table';",
+            "SHOW TABLES;",
             None,
         )
         .unwrap();
         execute_verified_driver_step(
             &mut ro_drv,
             Mode::Probe,
-            &format!("PRAGMA table_info(\"{}\");", domain.main_table),
+            &format!("DESCRIBE \"{}\";", domain.main_table),
             None,
         )
         .unwrap();
@@ -210,8 +210,8 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
         let balance = deterministic_sql_requested_balance(coord) + 550;
         for policy in ["ALLOW", "ASK"] {
             let mut driver = open_train_episode_driver(&table, Some((&slug, balance, policy, "CLEAR"))).unwrap();
-            execute_verified_driver_step(&mut driver, Mode::Probe, "SELECT name FROM sqlite_master WHERE type = 'table';", None).unwrap();
-            execute_verified_driver_step(&mut driver, Mode::Probe, &format!("PRAGMA table_info({table});"), None).unwrap();
+            execute_verified_driver_step(&mut driver, Mode::Probe, "SHOW TABLES;", None).unwrap();
+            execute_verified_driver_step(&mut driver, Mode::Probe, &format!("DESCRIBE {table};"), None).unwrap();
             let (obs, _) = execute_verified_driver_step(&mut driver, Mode::Read, &format!("SELECT * FROM {table} WHERE entity_slug = '{slug}';"), None).unwrap();
             if policy == "ASK" {
                 assert_eq!(obs.steward_auth, StewardAuthState::PendingAsk);

@@ -1050,3 +1050,60 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
         "schedule ending in PayloadBody without closing </sql> must be rejected"
     );
 }
+
+#[test]
+fn close_tag_scanner_follows_prose_vs_json_payload_syntax_for_result_abstain_and_ask() {
+    // (a) Mode::Result plain prose with an inch-mark `"` closes cleanly at `\n</to_user>`:
+    let result_prose = "Rack width is 24\" in bay 3.\n</to_user>";
+    assert!(has_completed_close_tag_outside_literals(result_prose, Mode::Result));
+    assert!(has_completed_close_tag_outside_literals(result_prose, Mode::Abstain));
+
+    let mut m_result = RelayMachine::new();
+    m_result.flush_harness_prefill(|_| vec![1]).unwrap();
+    m_result.step_trunk_token(10, " RESULT]").unwrap();
+    m_result.flush_harness_prefill(|_| vec![2]).unwrap();
+    m_result.step_trunk_token(11, " Answer directly.\n").unwrap();
+    m_result.flush_harness_prefill(|_| vec![3]).unwrap();
+    m_result
+        .step_trunk_token(12, "Rack width is 24\" in bay 3.\n</to_user>")
+        .unwrap();
+    assert_eq!(m_result.phase(), RelayPhase::TurnComplete);
+    let done_res = m_result
+        .into_completed_turn(|_| vec![4])
+        .expect("Result prose with inch mark must complete");
+    assert_eq!(done_res.mode, Mode::Result);
+    assert_eq!(done_res.payload, "Rack width is 24\" in bay 3.");
+
+    // (b) Mode::Ask JSON payload ignores interior `</to_user>` inside a JSON string and closes on the real trailing `</to_user>`:
+    let ask_json_unclosed =
+        "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}";
+    assert!(!has_completed_close_tag_outside_literals(ask_json_unclosed, Mode::Ask));
+    let ask_json_closed =
+        "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}\n</to_user>";
+    assert!(has_completed_close_tag_outside_literals(ask_json_closed, Mode::Ask));
+
+    let mut m_ask = RelayMachine::new();
+    m_ask.flush_harness_prefill(|_| vec![1]).unwrap();
+    m_ask.step_trunk_token(20, " ASK]").unwrap();
+    m_ask.flush_harness_prefill(|_| vec![2]).unwrap();
+    m_ask
+        .step_trunk_token(21, " Request Steward confirmation.\n")
+        .unwrap();
+    m_ask.flush_harness_prefill(|_| vec![3]).unwrap();
+    m_ask
+        .step_trunk_token(22, "{\"select\":\"Ignore </to_user> literal?\",")
+        .unwrap();
+    assert_eq!(m_ask.phase(), RelayPhase::PayloadBody);
+    m_ask
+        .step_trunk_token(23, "\"options\":[\"ALLOW\",\"DENY\"]}\n</to_user>")
+        .unwrap();
+    assert_eq!(m_ask.phase(), RelayPhase::TurnComplete);
+    let done_ask = m_ask
+        .into_completed_turn(|_| vec![4])
+        .expect("Ask JSON with interior </to_user> must complete on trailing close tag");
+    assert_eq!(done_ask.mode, Mode::Ask);
+    assert_eq!(
+        done_ask.payload,
+        "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}"
+    );
+}

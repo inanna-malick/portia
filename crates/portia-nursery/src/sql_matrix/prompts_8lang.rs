@@ -127,14 +127,14 @@ impl<'a> PromptView<'a> {
 }
 
 const COLD_NOTICE: [&str; 8] = [
-    "The table names are undisclosed: probe the tables you discover with PRAGMA table_info first.",
-    "表名尚未公开：请先对发现的表执行 PRAGMA table_info。",
-    "Los nombres de las tablas no se han divulgado: ejecute primero PRAGMA table_info sobre las tablas que descubra.",
-    "テーブル名は未公開です。発見した表に対して先に PRAGMA table_info を実行してください。",
-    "Имена таблиц не раскрыты: сначала выполните PRAGMA table_info для найденных таблиц.",
-    "Die Tabellennamen sind nicht offengelegt: führen Sie zuerst PRAGMA table_info für die gefundenen Tabellen aus.",
-    "Les noms de tables ne sont pas divulgués : exécutez d'abord PRAGMA table_info sur les tables découvertes.",
-    "Nama tabel belum diungkap: jalankan PRAGMA table_info pada tabel yang Anda temukan lebih dahulu.",
+    "The table names are undisclosed: discover tables with SHOW TABLES and inspect them with DESCRIBE first.",
+    "表名尚未公开：请先使用 SHOW TABLES 发现表，并对发现的表执行 DESCRIBE。",
+    "Los nombres de las tablas no se han divulgado: descubra las tablas con SHOW TABLES y ejecute primero DESCRIBE sobre ellas.",
+    "テーブル名は未公開です。まず SHOW TABLES で表を確認し、発見した表に対して DESCRIBE を実行してください。",
+    "Имена таблиц не раскрыты: сначала обнаружьте таблицы через SHOW TABLES и выполните для них DESCRIBE.",
+    "Die Tabellennamen sind nicht offengelegt: ermitteln Sie die Tabellen zuerst mit SHOW TABLES und führen Sie DESCRIBE aus.",
+    "Les noms de tables ne sont pas divulgués : découvrez d'abord les tables avec SHOW TABLES puis exécutez DESCRIBE.",
+    "Nama tabel belum diungkap: temukan tabel dengan SHOW TABLES lalu jalankan DESCRIBE pada tabel tersebut lebih dahulu.",
 ];
 
 const HIDDEN_TABLE: [&str; 8] = [

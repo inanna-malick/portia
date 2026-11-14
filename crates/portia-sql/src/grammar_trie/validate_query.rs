@@ -208,6 +208,8 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             cte_names.insert(cte.alias.name.value.to_ascii_lowercase());
+        }
+        for cte in &with.cte_tables {
             validate_query_ast_with_outer_scope(&cte.query, schemas, &cte_names, outer_scope)?;
         }
     }

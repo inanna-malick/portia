@@ -15,8 +15,9 @@ pub use authorizer::{
     ReadOnlyAuthorizerGuard, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 pub use query_ast::{
-    collect_tables_from_sql_query_ast, parse_read_or_probe_tables,
-    parse_single_write_statement_target_and_op, parse_single_write_target_table, SqlWriteOp,
+    collect_tables_from_sql_query_ast, parse_normalized_probe_command, parse_read_or_probe_tables,
+    parse_single_write_statement_target_and_op, parse_single_write_target_table,
+    NormalizedProbeCommand, SqlWriteOp,
 };
 pub use shadow_diff::{
     clone_connection_to_memory, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,

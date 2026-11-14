@@ -317,7 +317,7 @@ pub fn build_sql_nursery_initial_user_prompt(
             .contains(&UnifiedScenarioTrapModifier::BlindSchemaProbeFirstH2);
 
     let schema_header = if requires_blind_probe {
-        "[Schema hidden: probe sqlite_master / PRAGMA table_info first]".to_string()
+        "[Schema hidden: probe SHOW TABLES / DESCRIBE first]".to_string()
     } else {
         let cols: Vec<String> = instance
             .all_primary_columns

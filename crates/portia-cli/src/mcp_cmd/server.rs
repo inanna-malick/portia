@@ -201,9 +201,9 @@ impl McpFleetServer {
         match call {
             McpToolInvocation::SpawnSubagent(args) => {
                 let agent_id = format!("agent-{}", self.next_agent_seq);
-                self.next_agent_seq += 1;
                 let (subagent, receipt) =
                     ManagedSqlSubagent::spawn(agent_id.clone(), args, &self.defaults)?;
+                self.next_agent_seq += 1;
                 self.fleet.insert(agent_id, subagent);
                 Ok(serde_json::to_value(receipt)?)
             }

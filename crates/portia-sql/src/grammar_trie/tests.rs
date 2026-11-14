@@ -213,6 +213,14 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
     let pragma = inspect_top_level_sql_clauses("PRAGMA table_info(pop_facilities);", &schemas);
     assert_eq!(pragma.statement_keyword.as_deref(), Some("PRAGMA"));
     assert_eq!(pragma.primary_table.as_deref(), Some("pop_facilities"));
+
+    let describe = inspect_top_level_sql_clauses("DESCRIBE pop_facilities;", &schemas);
+    assert_eq!(describe.statement_keyword.as_deref(), Some("DESCRIBE"));
+    assert_eq!(describe.primary_table.as_deref(), Some("pop_facilities"));
+
+    let show_tables = inspect_top_level_sql_clauses("SHOW TABLES;", &schemas);
+    assert_eq!(show_tables.statement_keyword.as_deref(), Some("SHOW"));
+    assert_eq!(show_tables.primary_table, None);
 }
 
 #[test]
@@ -232,6 +240,9 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     for valid_sql in [
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET x = 1', mitigation_rule = 'FROM other_table WHERE bad_col = 2' WHERE incident_id = 501;",
         "WITH recent_bgp AS (SELECT incident_id, pop_code FROM bgp_incidents WHERE lifecycle_state = 'ACTIVE') SELECT * FROM recent_bgp;",
+        "WITH fwd AS (SELECT * FROM base_pops), base_pops AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM fwd;",
+        "SHOW TABLES;",
+        "DESCRIBE BGP_INCIDENTS;",
         "PRAGMA table_info(BGP_INCIDENTS);",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
         "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT facility_id FROM pop_facilities WHERE pop_facilities.pop_code = bgp_incidents.pop_code);",
@@ -291,6 +302,8 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     }
 
     for invalid_subq in [
+        "DESCRIBE missing_table;",
+        "DESCRIBE order;",
         "PRAGMA table_info(missing_table);",
         "SELECT bad_col FROM bad_tbl UNION SELECT 1;",
         "SELECT incident_id FROM bgp_incidents WHERE incident_id IN (SELECT bad_col FROM bgp_incidents);",
@@ -349,7 +362,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     else {
         panic!("expected LarkGrammar for Mode::Probe");
     };
-    assert!(probe_lark.contains("start: pragma_stmt \";\"?"));
+    assert!(probe_lark.contains("start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?"));
     assert!(probe_lark.contains("table_name\t\t: SCHEMA_TABLE_IDENT"));
     assert!(probe_lark.contains("bgp_incidents") && probe_lark.contains("bgp_incidents_audit_log"));
 
@@ -494,17 +507,13 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: \"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\" \";\\n</sql>\""
-                .to_string()
+            "start: \"SHOW TABLES\"i \";\\n</sql>\"".to_string()
         )
     );
     assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
     assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_err());
 
-    let unprobed_with_table_hints = EpistemicSqlGrammarCartridge {
-        steward: StewardWindow::new(portia_core::StewardAuthState::Granted, false),
-        ..cart_undiscovered(&all_tables)
-    };
+    let unprobed_with_table_hints = cart_undiscovered(&all_tables);
     assert_eq!(
         unprobed_with_table_hints.legal_modes(),
         vec![Mode::Probe, Mode::Ask, Mode::Abstain]
@@ -512,7 +521,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\" | \"PRAGMA table_info(\"i (PROBE_TABLE_IDENT) \")\") \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"|`(?:bgp_incidents|bgp_incidents_audit_log)`))/"
+            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"|`(?:bgp_incidents|bgp_incidents_audit_log)`))/"
                 .to_string()
         )
     );
@@ -533,7 +542,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: \"PRAGMA table_info(\"i (PROBE_TABLE_IDENT) \")\" \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"|`(?:bgp_incidents_audit_log)`))/"
+            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"|`(?:bgp_incidents_audit_log)`))/"
                 .to_string()
         )
     );
@@ -592,13 +601,20 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         steward_gated_cart.legal_modes(),
         vec![
-            Mode::Probe,
             Mode::Read,
             Mode::Ask,
             Mode::Result,
             Mode::Abstain,
         ]
     );
+    assert!(compile_epistemic_span_grammar(&steward_gated_cart, Mode::Probe).is_err());
+
+    let post_write_cart = EpistemicSqlGrammarCartridge {
+        steward: StewardWindow::new(portia_core::StewardAuthState::NotRequired, true),
+        ..partial_probed_cart
+    };
+    assert!(!post_write_cart.legal_modes().contains(&Mode::Probe));
+    assert!(compile_epistemic_span_grammar(&post_write_cart, Mode::Probe).is_err());
     let GrammarCartridgeSpec::LarkGrammar(steward_ask_lark) =
         compile_epistemic_span_grammar(&steward_gated_cart, Mode::Ask).unwrap()
     else {
@@ -733,6 +749,8 @@ proptest! {
         let schemas = vec![s1, s2];
 
         for valid_sql in [
+            "SHOW TABLES;".to_string(),
+            format!("DESCRIBE {t1_name};"),
             format!("PRAGMA table_info({t1_name});"),
             format!("SELECT {pk_col}, {text_col}, {int_col} FROM {t1_name} WHERE {pk_col} = {row_id} AND {int_col} >= {int_val};"),
             format!("SELECT {t1_name}.{text_col}, SUM({t2_name}.{t2_col}) FROM {t1_name} JOIN {t2_name} ON {t1_name}.{pk_col} = {t2_name}.{pk_col} WHERE {t1_name}.{text_col} = ' FROM {t2_name} JOIN ' GROUP BY {t1_name}.{text_col} ORDER BY {t1_name}.{text_col} ASC LIMIT 5;"),
@@ -747,6 +765,7 @@ proptest! {
         }
 
         for invalid_sql in [
+            format!("DESCRIBE unknown_{t1_name};"),
             format!("PRAGMA table_info(unknown_{t1_name});"),
             format!("SELECT * FROM unknown_{t1_name} WHERE {pk_col} = {row_id};"),
             format!("SELECT {decoy_col} FROM {t1_name} WHERE {pk_col} = {row_id};"),
@@ -858,10 +877,13 @@ proptest! {
         let steward_denied = matches!(steward_auth, StewardAuthState::Denied);
 
         let unprobed_empty = unprobed_names.is_empty();
-        let probe_available = !catalog_discovered || !unprobed_empty;
+        let probe_available = matches!(steward_auth, StewardAuthState::NotRequired)
+            && !task_write_executed
+            && (!catalog_discovered || !unprobed_empty);
+        let empty_discovered_catalog = catalog_discovered && unprobed_empty;
         let modes = cart.legal_modes();
         if probed_schemas.is_empty() {
-            // Nothing is readable, writable, or reportable before the first `PRAGMA`: the only
+            // Nothing is readable, writable, or reportable before the first `DESCRIBE`: the only
             // admissible moves are discovery, conversation, and giving up. These are independent
             // laws, not a transcription of the implementation's `if/else` order.
             prop_assert!(modes.contains(&Mode::Abstain));
@@ -870,7 +892,7 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(
                 modes.contains(&Mode::Result),
-                !probe_available && !steward_denied
+                empty_discovered_catalog && !steward_denied
             );
             prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Read).is_err());
             prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
@@ -928,9 +950,9 @@ proptest! {
         };
         prop_assert!(probe_lark.contains("\";\\n</sql>\""));
         if !catalog_discovered {
-            prop_assert!(probe_lark.contains("\"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\""));
+            prop_assert!(probe_lark.contains("\"SHOW TABLES\"i"));
         } else {
-            prop_assert!(!probe_lark.contains("sqlite_master"));
+            prop_assert!(!probe_lark.contains("SHOW TABLES"));
             if !unprobed_names.is_empty() {
                 for unprobed in &unprobed_names {
                     prop_assert!(probe_lark.contains(unprobed));
@@ -1104,15 +1126,25 @@ proptest! {
         let dq_tbl = format!("\"{}\"", first_tbl.replace('"', "\"\""));
         let dq_col = format!("\"{}\"", kw_col.replace('"', "\"\""));
         let valid_pragma = format!("PRAGMA table_info({dq_tbl});");
+        let valid_describe = format!("DESCRIBE {dq_tbl};");
         prop_assert!(
             validate_completed_sql_against_schemas(&valid_pragma, &schemas).is_ok(),
             "quoted PRAGMA rejected: {valid_pragma}"
         );
+        prop_assert!(
+            validate_completed_sql_against_schemas(&valid_describe, &schemas).is_ok(),
+            "quoted DESCRIBE rejected: {valid_describe}"
+        );
         if is_sqlite_reserved_keyword(first_tbl) {
             let unquoted_pragma = format!("PRAGMA table_info({first_tbl});");
+            let unquoted_describe = format!("DESCRIBE {first_tbl};");
             prop_assert!(
                 validate_completed_sql_against_schemas(&unquoted_pragma, &schemas).is_err(),
                 "unquoted reserved keyword PRAGMA should be rejected: {unquoted_pragma}"
+            );
+            prop_assert!(
+                validate_completed_sql_against_schemas(&unquoted_describe, &schemas).is_err(),
+                "unquoted reserved keyword DESCRIBE should be rejected: {unquoted_describe}"
             );
         }
 
@@ -1297,23 +1329,23 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             panic!("expected Probe LarkGrammar");
         };
         let mut probe_valid = vec![
-            format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
-            format!("PRAGMA table_info(`{tbl_a}`);\n</sql>"),
-            format!("PRAGMA table_info({tbl_b});\n</sql>"),
+            format!("DESCRIBE \"{tbl_a}\";\n</sql>"),
+            format!("DESCRIBE `{tbl_a}`;\n</sql>"),
+            format!("DESCRIBE {tbl_b};\n</sql>"),
         ];
         if !catalog_discovered {
-            probe_valid.push("SELECT name FROM sqlite_master WHERE type = 'table';\n</sql>".into());
-            probe_valid.push("SELECT NAME FROM SQLITE_MASTER WHERE TYPE = 'table';\n</sql>".into());
+            probe_valid.push("SHOW TABLES;\n</sql>".into());
+            probe_valid.push("show tables;\n</sql>".into());
         }
-        let mut probe_invalid = vec!["PRAGMA table_info(hallucinated_tbl);\n</sql>".into()];
-        if !catalog_discovered {
-            probe_invalid
-                .push("SELECT name FROM sqlite_master WHERE type = 'TABLE';\n</sql>".into());
-            probe_invalid
-                .push("SELECT name FROM sqlite_master WHERE type = 'Table';\n</sql>".into());
+        let mut probe_invalid = vec![
+            "DESCRIBE hallucinated_tbl;\n</sql>".into(),
+            format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
+        ];
+        if catalog_discovered {
+            probe_invalid.push("SHOW TABLES;\n</sql>".into());
         }
         if is_sqlite_reserved_keyword(&tbl_a) {
-            probe_invalid.push(format!("PRAGMA table_info({tbl_a});\n</sql>"));
+            probe_invalid.push(format!("DESCRIBE {tbl_a};\n</sql>"));
         }
         cases.push(BatchGrammarCase {
             name: format!("kw_probe_{idx}_{kw}"),
@@ -1424,12 +1456,13 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             name: "wide_50_tables_probe".into(),
             lark,
             valid_inputs: vec![
-                "PRAGMA table_info(domain_table_25);\n</sql>".into(),
-                "PRAGMA table_info(\"domain_table_49\");\n</sql>".into(),
+                "DESCRIBE domain_table_25;\n</sql>".into(),
+                "DESCRIBE \"domain_table_49\";\n</sql>".into(),
             ],
             invalid_inputs: vec![
-                "PRAGMA table_info(domain_table_05);\n</sql>".into(),
-                "PRAGMA table_info(nonexistent_table);\n</sql>".into(),
+                "DESCRIBE domain_table_05;\n</sql>".into(),
+                "DESCRIBE nonexistent_table;\n</sql>".into(),
+                "SHOW TABLES;\n</sql>".into(),
             ],
             max_ms_per_tok: 5.0,
         });
@@ -1767,9 +1800,11 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                             "grammar availability disagrees with legal_modes() for {mode:?}: {context}"
                         );
                     }
-                    // `Mode::Probe` is sealed exactly when nothing remains to discover
-                    // (`discovery == 2` is the fully-probed catalog).
-                    let probe_available = discovery != 2;
+                    // `Mode::Probe` is sealed when nothing remains to discover (`discovery == 2`),
+                    // when Steward governance has latched (`auth != NotRequired`), or after a write.
+                    let probe_available = discovery != 2
+                        && auth == StewardAuthState::NotRequired
+                        && !task_write_executed;
                     assert_eq!(
                         modes.contains(&Mode::Probe),
                         probe_available,
@@ -1786,8 +1821,13 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
         "exhaustive cover must include every DENY quarter"
     );
     assert!(
-        observed_mode_counts.keys().all(|len| *len >= 2),
-        "every lattice state must offer at least two modes: {observed_mode_counts:?}"
+        observed_mode_counts.keys().all(|len| *len >= 1),
+        "every lattice state must offer at least one mode: {observed_mode_counts:?}"
+    );
+    assert_eq!(
+        observed_mode_counts.get(&1).copied().unwrap_or(0),
+        8,
+        "only the 8 synthetic pre-probe Denied states (discovery in {{0,1}} x executed x ro) may narrow to [Abstain]: {observed_mode_counts:?}"
     );
     assert_eq!(
         visited, 48,
@@ -1974,7 +2014,12 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         .unwrap_or_else(|e| panic!("normalized DDL failed to execute in SQLite: {e}\n{inner_ddl}"));
 
     // `parse_read_or_probe_tables`, `parse_single_write_target_table`, and `validate_completed_sql_against_schemas`:
+    assert_eq!(parse_read_or_probe_tables("SHOW TABLES;").unwrap(), BTreeSet::new());
+    validate_completed_sql_against_schemas("SHOW TABLES;", &schemas).unwrap();
     for (sql, expected_tbl) in [
+        ("DESCRIBE \"order\";", "order"),
+        ("DESCRIBE `order`;", "order"),
+        ("DESCRIBE [v_order_summary];", "v_order_summary"),
         ("PRAGMA table_info(\"order\");", "order"),
         ("PRAGMA main.table_info(`order`);", "order"),
         ("PRAGMA table_info([v_order_summary]);", "v_order_summary"),
@@ -1996,6 +2041,7 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         validate_completed_sql_against_schemas(sql, &schemas)
             .unwrap_or_else(|e| panic!("validation rejected {sql}: {e}"));
     }
+    assert!(parse_read_or_probe_tables("DESCRIBE order;").is_err());
     assert!(parse_read_or_probe_tables("PRAGMA table_info(order);").is_err());
     assert!(parse_single_write_target_table("UPDATE order SET key = 'x';").is_err());
     assert_eq!(
@@ -2006,7 +2052,8 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         "order"
     );
 
-    // Live `llguidance` verification of `compile_sqlite_lark_grammar_for_schemas` on Mode::Probe / Read / Write:
+    // Live `llguidance` verification of `compile_sqlite_lark_grammar_for_schemas` on Mode::Probe / Read / Write,
+    // including rejection of degenerate bare-literal `SELECT 1 FROM ...` projections in `Mode::Read`:
     if let Some((python_bin, _)) = discover_llguidance_python() {
         let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
             compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
@@ -2018,16 +2065,32 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         else {
             panic!("expected Read LarkGrammar");
         };
+        let t_schema = [TableSchema::new(
+            "t",
+            vec![
+                ColumnSchema::new("col_a", "INTEGER", true),
+                ColumnSchema::new("col_b", "TEXT", false),
+            ],
+        )];
+        let GrammarCartridgeSpec::LarkGrammar(t_read_lark) =
+            compile_sqlite_lark_grammar_for_schemas(&t_schema, Mode::Read)
+        else {
+            panic!("expected t Read LarkGrammar");
+        };
         let payload = serde_json::json!([
             {
                 "lark": probe_lark,
                 "valid": [
-                    "PRAGMA table_info(\"order\");",
-                    "PRAGMA table_info(`order`);",
-                    "PRAGMA table_info(v_order_summary);",
-                    "PRAGMA table_info(loose);"
+                    "SHOW TABLES;",
+                    "DESCRIBE \"order\";",
+                    "DESCRIBE `order`;",
+                    "DESCRIBE v_order_summary;",
+                    "DESCRIBE loose;"
                 ],
-                "invalid": ["PRAGMA table_info(order);"]
+                "invalid": [
+                    "DESCRIBE order;",
+                    "PRAGMA table_info(\"order\");"
+                ]
             },
             {
                 "lark": read_lark,
@@ -2036,7 +2099,36 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
                     "SELECT \"user-id\", \"first name\" FROM v_order_summary;",
                     "SELECT x, y FROM loose;"
                 ],
-                "invalid": ["SELECT select FROM \"order\";", "SELECT * FROM order;"]
+                "invalid": [
+                    "SELECT select FROM \"order\";",
+                    "SELECT * FROM order;",
+                    "SELECT 1 FROM loose;",
+                    "SELECT 1 AS x FROM loose;"
+                ]
+            },
+            {
+                "lark": t_read_lark,
+                "valid": [
+                    "SELECT * FROM t;",
+                    "SELECT t.* FROM t;",
+                    "SELECT col_a, col_b FROM t;",
+                    "SELECT COUNT(*) FROM t;",
+                    "SELECT SUM(col_a), COALESCE(col_b, 'n/a') FROM t;",
+                    "SELECT t.col_a + 1 AS next_v FROM t;",
+                    "SELECT 1 + t.col_a AS next_v FROM t;",
+                    "SELECT (t.col_a + 1) * 2 FROM t;",
+                    "SELECT CASE WHEN col_a > 0 THEN 1 ELSE 0 END FROM t;",
+                    "SELECT CAST(col_a AS TEXT) FROM t;"
+                ],
+                "invalid": [
+                    "SELECT 1 FROM t;",
+                    "SELECT 1 AS x FROM t;",
+                    "SELECT 'ok' FROM t;",
+                    "SELECT NULL FROM t;",
+                    "SELECT -1 FROM t;",
+                    "SELECT (1) FROM t;",
+                    "SELECT 1 + 2 FROM t;"
+                ]
             }
         ]);
         let py = r#"

@@ -141,9 +141,9 @@ pub enum Commands {
         after_help = "Examples:\n  portia-cli run --db examples/bgp_incidents.sqlite --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli run --db examples/bgp_incidents.sqlite --read-only --summary-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli run --db /tmp/bgp_copy.sqlite --ask-reply ALLOW --prompt \"Update mitigation_rule for FRA-DECIX-02.\""
     )]
     Run {
-        /// Path to an existing `.sqlite` database file.
+        /// Database target: `.sqlite` path, `:memory:`, `sqlite://...`, `postgres://...`, or `mysql://...`.
         #[arg(long)]
-        db: PathBuf,
+        db: String,
         /// Initial user request or question.
         #[arg(long)]
         prompt: String,
@@ -177,9 +177,9 @@ pub enum Commands {
         after_help = "Example:\n  portia-cli repl --db examples/alpine_levain.sqlite"
     )]
     Repl {
-        /// Path to an existing `.sqlite` database file.
+        /// Database target: `.sqlite` path, `:memory:`, `sqlite://...`, `postgres://...`, or `mysql://...`.
         #[arg(long)]
-        db: PathBuf,
+        db: String,
         #[command(flatten)]
         runtime: WorkerRuntimeArgs,
         /// Render the Two-Pane TUI after every REPL turn.
@@ -192,9 +192,9 @@ pub enum Commands {
         after_help = "Examples:\n  portia-cli tui --db examples/alpine_levain.sqlite\n  portia-cli tui --db examples/alpine_levain.sqlite --inline\n  portia-cli tui --db examples/alpine_levain.sqlite --read-only --prompt \"Inspect alpine_levain_campaigns.\""
     )]
     Tui {
-        /// Path to an existing `.sqlite` database file.
+        /// Database target: `.sqlite` path, `:memory:`, `sqlite://...`, `postgres://...`, or `mysql://...`.
         #[arg(long)]
-        db: PathBuf,
+        db: String,
         /// Optional initial prompt to execute immediately upon opening the TUI.
         #[arg(long)]
         prompt: Option<String>,
@@ -216,9 +216,9 @@ pub enum Commands {
         after_help = "Example:\n  portia-cli inspect --db examples/bgp_incidents.sqlite"
     )]
     Inspect {
-        /// Path to an existing `.sqlite` database file.
+        /// Database target: `.sqlite` path, `:memory:`, `sqlite://...`, `postgres://...`, or `mysql://...`.
         #[arg(long)]
-        db: PathBuf,
+        db: String,
     },
     /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization.
     #[command(
@@ -1233,7 +1233,7 @@ struct InitializedSqliteSession {
 }
 
 fn init_sqlite_worker_session(
-    db: &std::path::Path,
+    db: &str,
     runtime: WorkerRuntimeArgs,
 ) -> Result<InitializedSqliteSession> {
     let WorkerRuntimeArgs {
@@ -1256,7 +1256,8 @@ fn init_sqlite_worker_session(
         allow_cartridge_model_mismatch,
         trace_jsonl,
     };
-    let mut driver = LiveSqliteDailyDriver::open_with_mode(db, max_write_rows, read_only)?;
+    let target = portia_sql::DbTarget::parse(db)?;
+    let mut driver = LiveSqliteDailyDriver::open_target(target, max_write_rows, read_only)?;
     if !steward_columns.is_empty() {
         driver.set_steward_policy_columns(&steward_columns);
     }
@@ -1266,7 +1267,7 @@ fn init_sqlite_worker_session(
     let cart_label =
         resolve_default_cartridge_label_for_model(&normalized_model, cartridge.as_deref());
     let tui_state = TwoPaneTuiState::new(
-        db.display().to_string(),
+        db.to_string(),
         &normalized_model,
         cart_label,
         driver.inspect_schema()?,
@@ -1297,7 +1298,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Inspect { db } => {
-            let driver = LiveSqliteDailyDriver::open_read_only(&db)?;
+            let target = portia_sql::DbTarget::parse(&db)?;
+            let driver = LiveSqliteDailyDriver::open_target(target, 0, true)?;
             let schema = driver.inspect_schema()?;
             println!("{}", serde_json::to_string_pretty(&schema)?);
         }

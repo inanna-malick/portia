@@ -59,40 +59,13 @@ pub enum SnapshotProvenanceError {
     },
 }
 
-/// Lightweight cartridge identity probe skipping `banks` and `permanent_static` weight matrices.
+/// Optional provenance attestation fields layered alongside [`WireCartridgeManifestJson`].
 #[derive(Deserialize)]
-struct CartridgeIdentityProbe {
-    #[serde(default)]
-    header: Option<portia_compiler::wire::WireCartridgeHeader>,
-    #[serde(default)]
-    model_id: Option<String>,
+struct CartridgeCompatibilityEnvelope {
     #[serde(default)]
     provenance_record: Option<ArtifactProvenanceRecord>,
     #[serde(default)]
     checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
-    #[allow(dead_code)]
-    widened_slots: usize,
-    #[allow(dead_code)]
-    banks: serde::de::IgnoredAny,
-}
-
-impl CartridgeIdentityProbe {
-    fn model_family(&self) -> Result<Option<&str>, portia_compiler::error::V2CompilerError> {
-        let identities = [
-            self.header.as_ref().map(|h| h.model_family.as_str()),
-            self.model_id.as_deref(),
-        ];
-        let mut family = None;
-        for identity in identities.into_iter().flatten() {
-            if identity.trim().is_empty() || family.is_some_and(|previous| previous != identity) {
-                return Err(portia_compiler::error::V2CompilerError::WireIntegrity(
-                    "conflicting or empty cartridge model identities (header.model_family, model_id)".into(),
-                ));
-            }
-            family = Some(identity);
-        }
-        Ok(family)
-    }
 }
 
 fn infer_snapshot_revision(path: &Path) -> Option<String> {
@@ -129,13 +102,17 @@ pub fn inspect_runtime_provenance(
     }
     let bytes = std::fs::read(cartridge)
         .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
-    let probe: CartridgeIdentityProbe = serde_json::from_slice(&bytes).map_err(|e| {
+    let raw_str = std::str::from_utf8(&bytes)
+        .with_context(|| format!("cartridge {} is not valid UTF-8", cartridge.display()))?;
+    let manifest = portia_compiler::wire::WireCartridgeManifestJson::from_json_str(raw_str)
+        .with_context(|| format!("invalid cartridge manifest at {}", cartridge.display()))?;
+    let probe: CartridgeCompatibilityEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
         portia_compiler::error::V2CompilerError::WireIntegrity(format!(
-            "Failed to deserialize cartridge identity header at {}: {e}",
+            "Failed to deserialize cartridge provenance envelope at {}: {e}",
             cartridge.display()
         ))
     })?;
-    let artifact_family = probe.model_family()?.map(str::to_string);
+    let artifact_family = manifest.model_family()?.map(str::to_string);
     if !options.allow_cartridge_model_mismatch {
         if family.is_none() {
             return Err(ModelIdentityError::UnknownModelFamily { model: model.into() }.into());
@@ -150,7 +127,7 @@ pub fn inspect_runtime_provenance(
         }
         if let (Some(runtime_rev), Some(cart_rev)) = (
             local_revision.as_deref(),
-            probe.header.as_ref().and_then(|h| h.checkpoint_revision.as_deref()),
+            manifest.header.as_ref().and_then(|h| h.checkpoint_revision.as_deref()),
         ) {
             if !cart_rev.trim().is_empty() && !runtime_rev.eq_ignore_ascii_case(cart_rev.trim()) {
                 return Err(SnapshotProvenanceError::CartridgeRevisionMismatch {
@@ -188,7 +165,7 @@ fn read_validated_safetensors_header_bytes(path: &Path) -> Result<(u64, Vec<u8>)
 }
 
 fn hash_safetensors_payload_window(hasher: &mut Sha256, shard_name: &str, path: &Path) -> Result<()> {
-    let (payload_offset, _hdr) = read_validated_safetensors_header_bytes(path)?;
+    let (payload_offset, hdr) = read_validated_safetensors_header_bytes(path)?;
     let mut f = File::open(path).with_context(|| format!("opening safetensors shard {}", path.display()))?;
     let file_len = f.metadata()?.len();
     let sample_len = file_len.saturating_sub(payload_offset).min(SHARD_SAMPLE_WINDOW_BYTES as u64) as usize;
@@ -201,6 +178,7 @@ fn hash_safetensors_payload_window(hasher: &mut Sha256, shard_name: &str, path: 
     hasher.update(shard_name.as_bytes());
     hasher.update(b"\0");
     hasher.update(file_len.to_le_bytes());
+    hasher.update(&hdr);
     hasher.update(&head_buf);
     hasher.update(&tail_buf);
     Ok(())
@@ -326,5 +304,28 @@ mod tests {
         let prov = inspect_runtime_provenance(dir_a.path().to_str().unwrap(), &cart_ok, &super::super::WorkerLaunchOptions::default()).unwrap();
         assert_eq!(prov.compatibility_key.as_deref(), Some(&key_mut));
         assert!(inspect_runtime_provenance(dir_a.path().to_str().unwrap(), &cart_stale, &super::super::WorkerLaunchOptions::default()).is_err());
+
+        let cart_bad = dir_a.path().join("bad_manifest.json");
+        std::fs::write(&cart_bad, r#"{"model_id":"Qwen/Qwen3.5-0.8B","widened_slots":0,"banks":{}}"#).unwrap();
+        assert!(inspect_runtime_provenance(dir_a.path().to_str().unwrap(), &cart_bad, &super::super::WorkerLaunchOptions::default()).is_err());
+    }
+
+    #[test]
+    fn indexed_shard_key_detects_swapped_tensor_header_offsets_with_identical_payload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B"}"#).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+        std::fs::write(dir.path().join("model.safetensors.index.json"), r#"{"weight_map":{"a":"s1.safetensors","b":"s1.safetensors"}}"#).unwrap();
+        let write_shard = |hdr: &[u8]| {
+            let mut buf = (hdr.len() as u64).to_le_bytes().to_vec();
+            buf.extend_from_slice(hdr);
+            buf.extend_from_slice(&[0x11; 16]);
+            std::fs::write(dir.path().join("s1.safetensors"), buf).unwrap();
+        };
+        write_shard(br#"{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}"#);
+        let k1 = compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None).unwrap();
+        write_shard(br#"{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]},"b":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#);
+        let k2 = compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None).unwrap();
+        assert_ne!(k1.checkpoint_config_sha256(), k2.checkpoint_config_sha256());
     }
 }

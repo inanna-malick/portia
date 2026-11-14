@@ -1,9 +1,9 @@
-//! Stateful `ManagedSqlSubagent` lifecycle, WAL-safe `rusqlite::backup::Backup` isolated
-//! sandbox cloning, and warm-KV session reset.
+//! Stateful `ManagedSqlSubagent` lifecycle, multi-DB [`DbWorkspace`] binding, and warm-KV reset.
 
 use super::types::{
     DbWorkspace, McpServerCliArgs, SpawnSubagentArgs, SubagentRunState, SubagentSpawnReceipt,
 };
+use super::workspace::resolve_workspace_and_open_driver;
 use crate::driver::{EpistemicDomainEnv, LiveSqliteDailyDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::spawn_configured_worker;
@@ -12,13 +12,10 @@ use crate::worker::{
     is_unpatched_base_cartridge_sentinel, resolve_default_cartridge_label_for_model,
     StdioQwenWorkerClient,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use portia_core::CartridgeBank;
-use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
 
 /// One stateful Portia SQL subagent owned by the MCP server's fleet table.
 pub struct ManagedSqlSubagent {
@@ -38,77 +35,8 @@ pub struct ManagedSqlSubagent {
     pub span_captured_norms: Vec<Vec<f64>>,
 }
 
-/// Clone `source_db` into an isolated temporary SQLite database via SQLite's online page-backup
-/// API (`rusqlite::backup::Backup`), preserving uncheckpointed `-wal` frames atomically without
-/// string-interpolated `VACUUM INTO` or raw-file `std::fs::copy` corruption.
-fn clone_sqlite_to_isolated_sandbox(source_db: &Path) -> Result<DbWorkspace> {
-    if !source_db.exists() {
-        bail!("SQLite database file not found: {:?}", source_db);
-    }
-    if !source_db.is_file() {
-        bail!(
-            "SQLite database path is not a regular file: {:?}",
-            source_db
-        );
-    }
-    let sandbox_dir = tempfile::Builder::new()
-        .prefix("portia_mcp_db_")
-        .tempdir()
-        .context("failed to create isolated SQLite sandbox directory")?;
-    let file_name = source_db
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("working.sqlite");
-    let working_db_path = sandbox_dir.path().join(file_name);
-
-    {
-        let src_conn = Connection::open_with_flags(
-            source_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| {
-            format!(
-                "failed to open source SQLite database {:?} for online backup",
-                source_db
-            )
-        })?;
-        let mut dst_conn = Connection::open_with_flags(
-            &working_db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| {
-            format!(
-                "failed to create isolated sandbox SQLite database {:?}",
-                working_db_path
-            )
-        })?;
-        let backup = Backup::new(&src_conn, &mut dst_conn).with_context(|| {
-            format!(
-                "failed to initialize SQLite online backup from {:?} to {:?}",
-                source_db, working_db_path
-            )
-        })?;
-        backup
-            .run_to_completion(256, Duration::from_millis(5), None)
-            .with_context(|| {
-                format!(
-                    "SQLite online backup failed copying {:?} to {:?}",
-                    source_db, working_db_path
-                )
-            })?;
-    }
-
-    Ok(DbWorkspace::IsolatedCopy {
-        source_db_path: source_db.to_path_buf(),
-        working_db_path,
-        _sandbox_dir: sandbox_dir,
-    })
-}
-
 impl ManagedSqlSubagent {
-    /// Spawn a warm worker + open `LiveSqliteDailyDriver` (directly or on a WAL-safe isolated copy).
+    /// Spawn a warm worker + open `LiveSqliteDailyDriver` across local SQLite, `:memory:`, or URL targets.
     pub fn spawn(
         agent_id: String,
         args: SpawnSubagentArgs,
@@ -121,16 +49,9 @@ impl ManagedSqlSubagent {
         let disambiguate = args.disambiguate_candidates.unwrap_or(false);
         let steward_cols = args.steward_columns.unwrap_or_default();
 
-        let workspace = if isolate_copy {
-            clone_sqlite_to_isolated_sandbox(&args.db)?
-        } else {
-            DbWorkspace::Direct {
-                db_path: args.db.clone(),
-            }
-        };
-
-        let mut driver = LiveSqliteDailyDriver::open_with_mode(
-            workspace.working_db_path(),
+        let (workspace, mut driver) = resolve_workspace_and_open_driver(
+            &args.db,
+            isolate_copy,
             max_write_rows,
             read_only,
         )?;
@@ -158,8 +79,9 @@ impl ManagedSqlSubagent {
             cartridge_path_buf.as_deref(),
         );
         let tables = driver.inspect_schema()?;
+        let working_db_display = workspace.working_db_display();
         let tui_state = TwoPaneTuiState::new(
-            workspace.working_db_path().display().to_string(),
+            working_db_display.clone(),
             &normalized_model,
             cart_label.clone(),
             tables.clone(),
@@ -202,8 +124,8 @@ impl ManagedSqlSubagent {
         let receipt = SubagentSpawnReceipt {
             agent_id: agent_id.clone(),
             label: label.clone(),
-            db_path: workspace.source_db_path().display().to_string(),
-            working_db_path: workspace.working_db_path().display().to_string(),
+            db_path: workspace.source_db_display(),
+            working_db_path: working_db_display,
             isolated_db_copy: workspace.is_isolated_copy(),
             model: normalized_model,
             cartridge: cart_label,
@@ -238,8 +160,9 @@ impl ManagedSqlSubagent {
             "label": self.label,
             "model": self.tui_state.model_name,
             "cartridge": self.tui_state.cartridge_label,
-            "db_path": self.workspace.source_db_path().display().to_string(),
-            "working_db_path": self.workspace.working_db_path().display().to_string(),
+            "dialect": self.workspace.dialect_str(),
+            "db_path": self.workspace.source_db_display(),
+            "working_db_path": self.workspace.working_db_display(),
             "isolated_db_copy": self.workspace.is_isolated_copy(),
             "read_only": self.driver.is_read_only(),
             "state": self.state.slug(),
@@ -252,14 +175,17 @@ impl ManagedSqlSubagent {
     /// Clear KV/DeltaNet conversation memory while keeping the worker warm and committed DB intact.
     pub fn reset_session_context(&mut self) -> Result<Value> {
         let _ = std::mem::take(&mut self.state);
+        // Latch `needs_session_reset = true` and clear local KV tracking BEFORE the worker RPC so
+        // an I/O or timeout failure during `worker.reset_session()` never leaves stale KV metadata
+        // paired with `needs_session_reset == false`.
+        self.needs_session_reset = true;
+        self.clear_kv_tracking();
+        self.tui_state.reset_conversation_context();
+        self.task_count = 0;
         self.driver.begin_new_task();
         self.driver.reset_epistemic_session();
         self.driver.clear_session_candidate_rows();
         self.worker.reset_session()?;
-        self.tui_state.reset_conversation_context();
-        self.clear_kv_tracking();
-        self.task_count = 0;
-        self.needs_session_reset = true;
         self.tui_state.tables = self.driver.inspect_schema()?;
 
         Ok(json!({

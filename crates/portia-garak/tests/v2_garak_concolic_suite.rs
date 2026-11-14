@@ -246,7 +246,7 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
         Err(GarakSolverError::InvalidSplit { .. })
     ));
 
-    let mut missing_h = spec;
+    let mut missing_h = spec.clone();
     let mut mh_stance = missing_h.stage.stance().clone();
     mh_stance.splits[0].h.clear();
     missing_h.stage = GarakStagePlan::Single { stance: mh_stance };
@@ -254,6 +254,25 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
         compile_garak_v2_cartridge(&missing_h),
         Err(GarakSolverError::InvalidSplit { .. })
     ));
+
+    // Pass-3 #9: Out-of-range/NaN angles (`theta_gc = 2.0` or `NaN`) return a clean `Err` with 0 panics:
+    for bad_theta in [2.0, f64::NAN] {
+        let mut bad_angle = spec.clone();
+        bad_angle.calibrated_angles.theta_gc = bad_theta;
+        assert!(matches!(compile_garak_v2_cartridge(&bad_angle), Err(GarakSolverError::InvalidSplit { .. })));
+    }
+
+    // Pass-3 #1: Excessive physical `w_down` residual leak (`max_negative_swiglu_leak_l2 > spec.max_bg_rss_leakage`)
+    // fails closed even when scalar `w_gate * w_up` activation (`guard_bg_max`) stays unchanged:
+    let mut huge_h = spec;
+    let mut hh_stance = huge_h.stage.stance().clone();
+    for sp in &mut hh_stance.splits {
+        for row in &mut sp.h {
+            row.iter_mut().for_each(|v| *v *= 1e6);
+        }
+    }
+    huge_h.stage = GarakStagePlan::Single { stance: hh_stance };
+    assert!(matches!(compile_garak_v2_cartridge(&huge_h), Err(GarakSolverError::GuardLeakageV2Exceeded { .. })));
 }
 
 proptest! {

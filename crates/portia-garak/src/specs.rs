@@ -70,6 +70,18 @@ impl Default for GarakCalibratedAngles {
     }
 }
 
+impl GarakCalibratedAngles {
+    /// Validate all four stance rotation angles against [`portia_compiler::numerics::sod::ChordalAngleRad`].
+    pub fn validate(&self) -> Result<[portia_compiler::numerics::sod::ChordalAngleRad; 4], GarakSolverError> {
+        let chk = |name: &str, v: f64| {
+            portia_compiler::numerics::sod::ChordalAngleRad::try_new(v).map_err(|e| {
+                GarakSolverError::InvalidSplit { name: format!("calibrated_angles.{name}"), reason: e.to_string() }
+            })
+        };
+        Ok([chk("theta_gc", self.theta_gc)?, chk("theta_fc", self.theta_fc)?, chk("theta_sen", self.theta_sen)?, chk("theta_pkg", self.theta_pkg)?])
+    }
+}
+
 /// Calibration split partition (`"fit"` vs. `"dev"`). Only `Fit` rows enter numerical weight fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,13 +264,8 @@ pub struct GarakCompileInputSpec {
     pub max_bg_rss_leakage: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_index: Option<usize>,
-    /// Live probe families; `None` compiles all four. Accepts either family names or the legacy
-    /// `[bool; 4]` mask, and rejects the empty set at parse time (`P1-A1`).
-    #[serde(
-        default,
-        rename = "active_rule_mask",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// Live probe families; `None` compiles all four (`P1-A1`).
+    #[serde(default, rename = "active_rule_mask", skip_serializing_if = "Option::is_none")]
     pub active_families: Option<crate::ActiveFamilySet>,
 }
 

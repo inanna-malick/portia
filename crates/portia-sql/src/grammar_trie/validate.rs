@@ -65,6 +65,18 @@ pub fn validate_completed_sql_against_schemas(
     if trimmed.is_empty() {
         return Err("Empty SQL statement".to_string());
     }
+    if let Some(probe_cmd) = crate::engine::parse_normalized_probe_command(trimmed)? {
+        return match probe_cmd {
+            crate::engine::NormalizedProbeCommand::ShowTables => Ok(()),
+            crate::engine::NormalizedProbeCommand::DescribeTable(tbl) => {
+                if !schemas.is_empty() && find_table_schema(schemas, &tbl).is_none() {
+                    Err(format!("Unknown table `{tbl}` in DESCRIBE"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+    }
     if schemas.is_empty() {
         return Ok(());
     }

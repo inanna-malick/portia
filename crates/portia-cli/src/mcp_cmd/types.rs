@@ -13,7 +13,7 @@ use portia_core::{Mode, PenOwner, StewardAuthState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// CLI-level defaults passed to `portia-cli mcp`.
 #[derive(Debug, Clone)]
@@ -25,46 +25,7 @@ pub struct McpServerCliArgs {
     pub allow_cartridge_model_mismatch: bool,
 }
 
-/// Backing SQLite file ownership for a [`super::subagent::ManagedSqlSubagent`].
-#[derive(Debug)]
-pub enum DbWorkspace {
-    /// Operates directly against the caller's live `.sqlite` path.
-    Direct { db_path: PathBuf },
-    /// Operates against an isolated temporary clone removed when the subagent is killed.
-    IsolatedCopy {
-        source_db_path: PathBuf,
-        working_db_path: PathBuf,
-        _sandbox_dir: tempfile::TempDir,
-    },
-}
-
-impl DbWorkspace {
-    #[must_use]
-    pub fn source_db_path(&self) -> &Path {
-        match self {
-            Self::Direct { db_path } => db_path,
-            Self::IsolatedCopy { source_db_path, .. } => source_db_path,
-        }
-    }
-
-    #[must_use]
-    pub fn working_db_path(&self) -> &Path {
-        match self {
-            Self::Direct { db_path } => db_path,
-            Self::IsolatedCopy {
-                working_db_path, ..
-            } => working_db_path,
-        }
-    }
-
-    #[must_use]
-    pub const fn is_isolated_copy(&self) -> bool {
-        match self {
-            Self::Direct { .. } => false,
-            Self::IsolatedCopy { .. } => true,
-        }
-    }
-}
+pub use super::workspace::{redact_db_url_credentials, DbWorkspace};
 
 /// Cycle detector preserved across `[MODE: ASK]` coroutine pause/resume boundaries.
 #[derive(Debug, Default)]
@@ -182,8 +143,9 @@ pub const fn ask_interaction_mode_slug(mode: &AskInteractionMode) -> &'static st
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpawnSubagentArgs {
-    pub db: PathBuf,
+    pub db: String,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -207,6 +169,7 @@ pub struct SpawnSubagentArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageSubagentArgs {
     pub agent_id: String,
     #[serde(default)]
@@ -224,6 +187,7 @@ pub struct MessageSubagentArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DumpContextWindowArgs {
     pub agent_id: String,
     #[serde(default)]
@@ -233,6 +197,7 @@ pub struct DumpContextWindowArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentIdArgs {
     pub agent_id: String,
 }

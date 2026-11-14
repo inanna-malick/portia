@@ -183,16 +183,16 @@ pub fn mcp_tools_catalog() -> Value {
         "tools": [
             {
                 "name": "spawn_subagent",
-                "description": "Spawn a stateful Portia SQL-OODA subagent backed by a warm Qwen worker and LiveSqliteDailyDriver against a .sqlite database.",
+                "description": "Spawn a stateful Portia SQL-OODA subagent backed by a warm Qwen worker against a SQLite file, ':memory:', 'sqlite://...', 'postgres://...', or 'mysql://...' database target.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "db": { "type": "string", "description": "Path to an existing .sqlite database file." },
+                        "db": { "type": "string", "description": "Database target parsed via DbTarget::parse: local .sqlite file path, ':memory:', 'sqlite://...', 'postgres://...', or 'mysql://...'." },
                         "label": { "type": "string", "description": "Optional human-readable label for this subagent." },
                         "model": { "type": "string", "description": "Model identifier or scale alias (0.8b-base, 2b-base, 4b-base, 9b-base)." },
                         "cartridge": { "type": "string", "description": "Compiled cartridge JSON path, or 'none' for unpatched Base W_0 trunk." },
-                        "read_only": { "type": "boolean", "description": "Open SQLite in strict read-only mode (default false)." },
-                        "isolate_db_copy": { "type": "boolean", "description": "Clone the .sqlite file to an isolated temp sandbox copy (default false)." },
+                        "read_only": { "type": "boolean", "description": "Open database in strict read-only mode (default false)." },
+                        "isolate_db_copy": { "type": "boolean", "description": "Clone local SQLite file to an isolated temp sandbox copy via online backup (default false; local SQLite files only)." },
                         "steward_columns": { "type": "array", "items": { "type": "string" }, "description": "Explicit Steward governance column bindings (e.g. ['policy', 'wallets.steward_policy'])." },
                         "disambiguate_candidates": { "type": "boolean", "description": "Enable multi-row candidate disambiguation checkboxes on [MODE: ASK]." },
                         "max_turns": { "type": "integer", "minimum": 1, "description": "Default maximum OODA turns per message (default 64)." },

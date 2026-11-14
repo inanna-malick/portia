@@ -98,7 +98,8 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
     String::from_utf8(bytes).expect("UTF-8 CSV output")
 }
 
-/// Serialize `obs` as a pretty JSON array of `{column: value}` row objects.
+/// Serialize `obs` as a pretty JSON array of `{column: value}` row objects, disambiguating
+/// duplicate column names (`SELECT 1 AS x, 2 AS x` -> `"x"`, `"x#2"`) so zero cells are lost.
 pub fn format_observation_json(obs: &DriverObservation) -> Result<String> {
     let cols = resolved_column_names(obs);
     let mut objects = Vec::with_capacity(obs.rows.len());
@@ -106,7 +107,12 @@ pub fn format_observation_json(obs: &DriverObservation) -> Result<String> {
         let mut map = Map::with_capacity(cols.len());
         for (idx, col) in cols.iter().enumerate() {
             let val = row.get(idx).cloned().unwrap_or(Value::Null);
-            map.insert(col.clone(), val);
+            let key = if !map.contains_key(col) {
+                col.clone()
+            } else {
+                format!("{col}#{}", idx + 1)
+            };
+            map.insert(key, val);
         }
         objects.push(Value::Object(map));
     }
@@ -140,4 +146,36 @@ pub fn export_observation_to_path(
         .with_context(|| format!("failed writing export payload to {:?}", path))?;
     file.flush()?;
     Ok((format, obs.rows.len(), cols.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::{Mode, StewardAuthState};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn format_observation_json_disambiguates_duplicate_column_names_without_cell_loss() {
+        let obs = DriverObservation {
+            event_id: "evt_1".to_string(),
+            mode: Mode::Read,
+            ok: true,
+            db_version: 0,
+            table_versions: BTreeMap::new(),
+            columns: vec!["x".to_string(), "x".to_string(), "x".to_string()],
+            rows: vec![vec![json!(1), json!(2), json!(3)]],
+            rows_affected: 0,
+            message: None,
+            error: None,
+            operation: None,
+            ask_reply: None,
+            steward_auth: StewardAuthState::NotRequired,
+            is_chat_continuation: false,
+            execution_limit_hit: None,
+        };
+        let rendered = format_observation_json(&obs).unwrap();
+        let parsed: Vec<Value> = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed, vec![json!({ "x": 1, "x#2": 2, "x#3": 3 })]);
+    }
 }

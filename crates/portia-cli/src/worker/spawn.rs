@@ -129,16 +129,23 @@ fn parse_manifest_mode_key(raw_key: &str) -> Option<Mode> {
 
 fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
-) -> (
+) -> Result<(
     BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
     BTreeSet<String>,
-) {
-    let Ok(raw) = std::fs::read_to_string(cartridge_path) else {
-        return (BTreeMap::new(), BTreeSet::new());
-    };
-    let Ok(bundle) = portia_compiler::wire::WireCartridgeManifestJson::from_json_str(&raw) else {
-        return (BTreeMap::new(), BTreeSet::new());
-    };
+)> {
+    let raw = std::fs::read_to_string(cartridge_path).with_context(|| {
+        format!(
+            "failed to read cartridge manifest JSON at {}",
+            cartridge_path.display()
+        )
+    })?;
+    let bundle = portia_compiler::wire::WireCartridgeManifestJson::from_json_str(&raw)
+        .with_context(|| {
+            format!(
+                "invalid cartridge manifest JSON at {}",
+                cartridge_path.display()
+            )
+        })?;
     let mut grammars = BTreeMap::new();
     for (raw_mode, spec) in bundle.mode_grammars {
         if let Some(mode) = parse_manifest_mode_key(&raw_mode) {
@@ -150,7 +157,7 @@ fn load_manifest_mode_grammars_and_banks(
         .keys()
         .filter_map(|k| CartridgeBank::from_wire_key(k).map(|b| b.wire_key().to_string()))
         .collect();
-    (grammars, banks)
+    Ok((grammars, banks))
 }
 
 fn apply_runtime_ld_library_path(cmd: &mut Command) {
@@ -257,7 +264,7 @@ impl StdioQwenWorkerClient {
             if let Some(cart_arg) = args.get(idx + 1) {
                 let cart_path = Path::new(cart_arg);
                 if !is_unpatched_base_cartridge_sentinel(cart_path) && cart_path.is_file() {
-                    let (grammars, banks) = load_manifest_mode_grammars_and_banks(cart_path);
+                    let (grammars, banks) = load_manifest_mode_grammars_and_banks(cart_path)?;
                     manifest_mode_grammars = grammars;
                     manifest_available_banks = banks;
                 }
@@ -392,7 +399,7 @@ impl StdioQwenWorkerClient {
         }
         let resolved = resolve_explicit_cartridge_against_roots(cartridge_path);
         validate_explicit_cartridge_path(&resolved)?;
-        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved);
+        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
         self.unpatched_base_trunk = false;
         self.manifest_mode_grammars = grammars;
         self.manifest_available_banks = banks;

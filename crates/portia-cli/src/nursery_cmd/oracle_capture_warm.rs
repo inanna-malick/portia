@@ -24,16 +24,16 @@ pub(super) fn capture_external_warm_repl_prompts(
         "Hi! How can I help you today?",
     )?;
 
-    // Prompt 2 (after chitchat): R1 Probe(catalog) -> R2a Probe(PRAGMA) -> R3a Read -> R4 Result.
+    // Prompt 2 (after chitchat): R1 Probe(catalog) -> R2a Probe(DESCRIBE) -> R3a Read -> R4 Result.
     driver.begin_new_task();
-    let catalog_sql = "SELECT name FROM sqlite_master WHERE type = 'table';";
+    let catalog_sql = "SHOW TABLES;";
     let p2_open = format!("{w_chit}{}", format_lotl_user_prompt_envelope(d.q_list));
     let (w_p2_t1_turn, _) =
         harvester.capture_rule_turn(&p2_open, OracleRule::R1ProbeCatalogInitial, catalog_sql)?;
     let (_, cat_obs) = execute_verified_driver_step(&mut driver, Mode::Probe, catalog_sql, None)?;
     let w_p2_t1 = format!("{w_p2_t1_turn}{cat_obs}");
 
-    let pragma_main_sql = format!("PRAGMA table_info(\"{mt}\");");
+    let pragma_main_sql = format!("DESCRIBE \"{mt}\";");
     let (w_p2_t2_turn, _) =
         harvester.capture_rule_turn(&w_p2_t1, OracleRule::R2aProbeAfterCatalog, &pragma_main_sql)?;
     let (_, pragma_main_obs) =
@@ -61,7 +61,7 @@ pub(super) fn capture_external_warm_repl_prompts(
 
     // Prompt 3 (warm JOIN follow-up with unprobed audit table): R2b -> R3a -> R4.
     driver.begin_new_task();
-    let pragma_join_sql = format!("PRAGMA table_info(\"{jt}\");");
+    let pragma_join_sql = format!("DESCRIBE \"{jt}\";");
     let p3_open = format!("{w_p2_done}{}", format_lotl_user_prompt_envelope(d.q_join));
     let (w_p3_t1_turn, _) = harvester.capture_rule_turn(
         &p3_open,

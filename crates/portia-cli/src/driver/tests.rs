@@ -1114,21 +1114,14 @@ fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
     assert!(!blocked.ok);
     assert!(driver.has_pending_steward_ask_row());
     assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    let snap_blocked = driver.database_snapshot().unwrap();
+    assert_eq!(snap_blocked["audit"].len(), 1);
     assert_eq!(
-        driver
-            .conn
-            .query_row("SELECT count(*) FROM audit;", [], |row| row
-                .get::<_, u64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        driver
-            .conn
-            .query_row("SELECT value FROM entries WHERE id = 2;", [], |row| row
-                .get::<_, u64>(0))
-            .unwrap(),
-        20
+        snap_blocked["entries"]
+            .iter()
+            .find(|r| r.get("id") == Some(&portia_sql::SqlValue::Integer(2)))
+            .and_then(|r| r.get("value")),
+        Some(&portia_sql::SqlValue::Integer(20))
     );
     let question = r#"{"select":"Authorize the requested change?","options":["ALLOW","DENY"]}"#;
     assert!(matches!(
@@ -1216,13 +1209,10 @@ fn invalid_sql_and_constraint_failures_are_observations() {
         Ok(String::new())
     });
     assert!(!read.ok && read.error.is_some());
+    let snap_invalid = driver.database_snapshot().unwrap();
     assert_eq!(
-        driver
-            .conn
-            .query_row("SELECT value FROM entries WHERE id = 1;", [], |row| row
-                .get::<_, u64>(0))
-            .unwrap(),
-        10
+        snap_invalid["entries"][0].get("value"),
+        Some(&portia_sql::SqlValue::Integer(10))
     );
 }
 
@@ -2940,4 +2930,53 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
         post_verify.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
+}
+
+#[test]
+fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
+    let mem_driver =
+        LiveSqliteDailyDriver::open_target(portia_sql::DbTarget::SqliteMemory, 5, false).unwrap();
+    assert_eq!(mem_driver.dialect(), portia_sql::SqlDialectKind::Sqlite);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
+         CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
+    )
+    .unwrap();
+    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
+    assert!(!driver.catalog_discovered());
+
+    let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert!(show.ok, "{show:?}");
+    assert!(driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+    assert_eq!(show.columns, vec!["table_name".to_string()]);
+    assert_eq!(
+        show.rows,
+        vec![
+            vec![serde_json::json!("pop_facilities")],
+            vec![serde_json::json!("v_pops")],
+        ]
+    );
+
+    let unknown = driver.execute_turn(Mode::Probe, "DESCRIBE missing_tbl;", |_| unreachable!());
+    assert!(!unknown.ok);
+    assert!(unknown
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Unknown table"));
+
+    let desc = driver.execute_turn(Mode::Probe, "DESCRIBE POP_FACILITIES;", |_| unreachable!());
+    assert!(desc.ok, "{desc:?}");
+    assert!(driver.probed_table_names().contains("pop_facilities"));
+    assert_eq!(desc.columns, vec!["cid", "name", "type", "notnull", "pk"]);
+    assert_eq!(desc.rows.len(), 2);
+
+    let full_schema = driver.inspect_schema().unwrap();
+    let pop_info = full_schema.iter().find(|s| s.table_name == "pop_facilities").unwrap();
+    let view_info = full_schema.iter().find(|s| s.table_name == "v_pops").unwrap();
+    assert_eq!(pop_info.row_count, 2);
+    assert_eq!(view_info.row_count, 0);
 }
