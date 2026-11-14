@@ -13,7 +13,10 @@ mod checkpoint;
 mod mmap;
 mod output;
 mod plan;
+mod read;
 mod tensor;
+
+pub use read::read_checkpoint_tensor_f64;
 
 use safetensors::Dtype;
 use serde::{Deserialize, Serialize};

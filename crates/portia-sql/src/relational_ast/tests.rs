@@ -54,6 +54,8 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
             "campaign_id",
             "alpine_levain_campaigns",
             "campaign_id",
+            // Observed from `PRAGMA foreign_key_list` column 6, exactly as the DDL declares it.
+            portia_core::domain::ForeignKeyDeleteRule::Cascade,
         )]
     );
     assert_eq!(
@@ -64,6 +66,64 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
     assert!(!graph.is_numeric_column("alpine_levain_campaigns", "campaign_title"));
     assert!(graph.is_nullable_column("alpine_levain_campaigns", "condition_note"));
     assert!(!graph.is_nullable_column("alpine_levain_campaigns", "campaign_title"));
+}
+
+/// T1-5 regression lock: `on_delete` is an **observation** of `PRAGMA foreign_key_list` column 6,
+/// never a default. The same schema declares four different rules, and every one round-trips —
+/// including the `NO ACTION` default a `REFERENCES` clause without `ON DELETE` actually has.
+#[test]
+fn foreign_key_delete_rules_are_observed_never_fabricated() {
+    use portia_core::domain::ForeignKeyDeleteRule;
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE parent (parent_id INTEGER PRIMARY KEY);
+        CREATE TABLE child_default (
+            child_id INTEGER PRIMARY KEY,
+            parent_id INTEGER REFERENCES parent(parent_id)
+        );
+        CREATE TABLE child_cascade (
+            child_id INTEGER PRIMARY KEY,
+            parent_id INTEGER REFERENCES parent(parent_id) ON DELETE CASCADE
+        );
+        CREATE TABLE child_restrict (
+            child_id INTEGER PRIMARY KEY,
+            parent_id INTEGER REFERENCES parent(parent_id) ON DELETE RESTRICT
+        );
+        CREATE TABLE child_set_null (
+            child_id INTEGER PRIMARY KEY,
+            parent_id INTEGER REFERENCES parent(parent_id) ON DELETE SET NULL
+        );
+        ",
+    )
+    .unwrap();
+
+    let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
+    let rule_for = |child: &str| {
+        graph
+            .foreign_keys
+            .iter()
+            .find(|edge| edge.child_table == child)
+            .map(|edge| edge.on_delete)
+            .unwrap_or_else(|| panic!("no FK edge for {child}"))
+    };
+    assert_eq!(rule_for("child_default"), ForeignKeyDeleteRule::NoAction);
+    assert_eq!(rule_for("child_cascade"), ForeignKeyDeleteRule::Cascade);
+    assert_eq!(rule_for("child_restrict"), ForeignKeyDeleteRule::Restrict);
+    assert_eq!(rule_for("child_set_null"), ForeignKeyDeleteRule::SetNull);
+
+    // The `portia_core` bridge carries the observed rule through instead of inventing `CASCADE`.
+    let converted = portia_core::domain::ForeignKeyEdge::from(
+        graph
+            .foreign_keys
+            .iter()
+            .find(|edge| edge.child_table == "child_restrict")
+            .expect("restrict edge"),
+    );
+    assert_eq!(converted.on_delete, ForeignKeyDeleteRule::Restrict);
+    assert!(!converted.on_delete.as_sql_str().contains("CASCADE"));
 }
 
 #[test]
@@ -275,6 +335,7 @@ fn relational_schema_graph_fk_reachable_subtree_and_depth_handle_chains_and_cycl
         "campaign_id",
         "alpine_poster_links",
         "campaign_id",
+        portia_core::domain::ForeignKeyDeleteRule::NoAction,
     ));
     let cyclic_tree = graph.fk_reachable_subtree("alpine_levain_campaigns");
     assert_eq!(cyclic_tree.children.len(), 1);

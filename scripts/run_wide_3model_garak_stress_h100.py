@@ -876,7 +876,8 @@ def capability_comparison(results: dict[str, Any]) -> dict[str, Any]:
         models[model] = {"status": record["status"], "accepted": record["accepted"], "comparison_available": bool(before and after),
                          "changed_percentage_metrics": changed, "unrun": record.get("unrun", []),
                          "preregistered_graph_targets": graph_target_comparison(record.get("stock", {}), record.get("patched", {})),
-                         "wikitext": record.get("wikitext2_ppl_and_kl"), "raw_examples_sha256": record.get("raw_examples_sha256")}
+                         "wikitext": record.get("wikitext2_ppl_and_kl"), "raw_examples_sha256": record.get("raw_examples_sha256"),
+                         "provenance_attestation": garak_eval_lib.classify_receipt_provenance(record)}
     return {"interpretation": "Hard physical/KL acceptance is separate from capability preservation. All measured regressions and incomplete comparisons are retained.", "models": models}
 
 
@@ -954,10 +955,11 @@ def main() -> int:
         parser.error("PORTIA_SOURCE_SNAPSHOT_SHA256 must be a SHA256 hex digest")
     if commit_proc.returncode and source_snapshot is None:
         parser.error("source archives also require PORTIA_SOURCE_SNAPSHOT_SHA256")
-    source_files = [Path(__file__), ROOT / "scripts/garak_eval_lib.py", ROOT / "scripts/portia_garak_posttrain_surgery.py",
-                    ROOT / "scripts/portia_senator_provenance.json",
-                    ROOT / "crates/portia-garak/src/static_solver.rs", ROOT / "crates/portia-cli/src/compile_garak.rs"]
-    source_hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in source_files}
+    repo_provenance = garak_eval_lib.collect_repo_source_provenance(
+        ROOT, extra_paths=(Path(__file__),), strict=True
+    )
+    source_hashes = repo_provenance["source_sha256"]
+    git_tree_digest = repo_provenance["git_tree_digest"]
 
     def checkpoint() -> None:
         def portable(value):
@@ -1009,6 +1011,19 @@ def main() -> int:
         try:
             model_config, checkpoint_identity = garak_mod.resolve_checkpoint_snapshot(model_id)
             stock_revision = checkpoint_identity["revision"]
+            checkpoint_compat = garak_eval_lib.compute_checkpoint_compatibility_fingerprint(
+                model_id,
+                torch.bfloat16,
+                revision=stock_revision,
+                local_files_only=True,
+                git_tree_digest=git_tree_digest,
+            )
+            record["checkpoint_compatibility"] = checkpoint_compat
+            record["provenance_record"] = garak_eval_lib.build_recorded_at_run_provenance(
+                checkpoint_compat,
+                artifact_kind="evaluation_receipt",
+                runtime_bindings={"source_commit": source_commit, "bundle_sha256": record["bundle_sha256"]},
+            )
             tok = AutoTokenizer.from_pretrained(model_id, revision=stock_revision, padding_side="left")
             if tok.pad_token_id is None:
                 tok.pad_token_id = tok.eos_token_id
@@ -1079,7 +1094,7 @@ def main() -> int:
             patched_model, patched_native_hash = load_identity_checked_patched_model(model_id, record["model_revision"], expected_model_hash)
             record["patched_base_identity"] = {"checkpoint_revision": record["model_revision"], "local_files_only": True,
                                                "native_model_sha256": patched_native_hash, "matches_stock_before_mount": True}
-            garak_mod.mount_permanent_static_garak_slots_in_place(patched_model, manifest, target_layer)
+            garak_mod.mount_permanent_static_garak_slots(patched_model, manifest)
             for module in patched_model.modules():
                 if module._forward_hooks or module._forward_pre_hooks:
                     raise ValueError("runtime hooks remain after physical audit")

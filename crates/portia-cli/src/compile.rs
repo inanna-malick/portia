@@ -3,18 +3,20 @@
 
 pub mod bisimulation;
 pub mod input_specs;
+pub mod slot_mount;
 
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use input_specs::{
-    BackgroundActivationsSpec, CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec,
-    DownstreamMlpAntiEchoSpec, PipeSlotObligationSpec, QkLayerVectorsSpec,
+    BackgroundActivationsSpec, CaptureStatus, CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec,
+    DownstreamMlpAntiEchoSpec, ExplicitObligationOrgan, PipeSlotObligationSpec, QkLayerVectorsSpec,
     TensorPipeCaptureResponse, TokenReadoutContrastSpec, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
     DEFAULT_RESIDUAL_RADIUS_SCALE,
 };
+pub use slot_mount::{MountTarget, SlotRange, SlotSpan};
 
 use crate::driver::LiveSqliteDailyDriver;
 use anyhow::{Context, Result};
-use portia_compiler::wire::WireCartridgeManifestJson;
+use portia_compiler::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
 use portia_core::pocket_dsl::{
     canonical_pocket_regime_dsl, GuardedModeRule, GuardedRuleStateBinding, PocketObsState,
     RegimeExpr,
@@ -27,8 +29,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompileCartridgeInputSpec {
-    #[serde(default = "default_capture_status")]
-    pub status: String,
+    #[serde(default)]
+    pub status: CaptureStatus,
     pub activations: BTreeMap<String, Vec<Vec<f64>>>,
     #[serde(default)]
     pub residuals: Option<BTreeMap<String, Vec<Vec<f64>>>>,
@@ -66,10 +68,6 @@ pub struct CompileCartridgeInputSpec {
     pub schema_disclosed: bool,
     #[serde(default)]
     pub allow_synthetic_fixture_targets: bool,
-}
-
-fn default_capture_status() -> String {
-    "activations".to_string()
 }
 
 /// Explicit governance column bindings (`--steward-col` / `--lock-col` / `--schema-disclosed` or
@@ -123,24 +121,12 @@ impl SchemaGovernanceColumns {
     }
 }
 
-/// Detailed `bf16` SwiGLU forward-pass bisimulation receipt over a compiled [`WireCartridgeManifestJson`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CartridgeBisimulationSummary {
-    pub bisimulation_verified: bool,
-    pub min_positive_gate_pre_silu: f64,
-    pub max_negative_gate_pre_silu: f64,
-    pub min_positive_chordal_cosine: f64,
-    pub max_negative_swiglu_leak_l2: f64,
-    pub decoded_mode_matches: usize,
-    pub residual_source: String,
-}
-
 /// Provenance & schema-specialization receipt produced by `portia-cli compile`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompileProvenanceReceipt {
     pub regime_source: String,
     pub capture_source: String,
-    pub obligation_source: String,
+    pub obligation_source: crate::compile_v2::sources::ObligationSource,
     pub hidden_dim: usize,
     pub matched_steward_columns: Vec<String>,
     pub matched_lock_columns: Vec<String>,
@@ -148,33 +134,10 @@ pub struct CompileProvenanceReceipt {
     pub active_modes: Vec<Mode>,
     pub guarded_rules: Vec<GuardedModeRule>,
     pub rule_state_bindings: Vec<GuardedRuleStateBinding>,
-    pub bisimulation_verified: bool,
-    pub min_positive_gate_pre_silu: f64,
-    pub max_negative_gate_pre_silu: f64,
-    pub min_positive_chordal_cosine: f64,
-    pub max_negative_swiglu_leak_l2: f64,
-    pub decoded_mode_matches: usize,
-    pub residual_source: String,
-}
-
-/// Verify pure-Rust `bf16` SwiGLU forward-pass bisimulation on a compiled [`WireCartridgeManifestJson`]
-/// against the captured activation batch `capture` and obligation specs `obligations`.
-pub fn verify_compiled_cartridge_bisimulation(
-    cartridge: &WireCartridgeManifestJson,
-    capture: &TensorPipeCaptureResponse,
-    obligations: &[PipeSlotObligationSpec],
-    _base_intermediate_size: usize,
-) -> Result<CartridgeBisimulationSummary> {
-    let receipt = verify_wire_cartridge_bisimulation(cartridge, capture, obligations)?;
-    Ok(CartridgeBisimulationSummary {
-        bisimulation_verified: receipt.bisimulation_holds,
-        min_positive_gate_pre_silu: receipt.min_positive_gate_pre_silu,
-        max_negative_gate_pre_silu: receipt.max_negative_gate_pre_silu,
-        min_positive_chordal_cosine: receipt.min_positive_chordal_cosine,
-        max_negative_swiglu_leak_l2: receipt.max_negative_swiglu_leak_l2,
-        decoded_mode_matches: receipt.decoded_mode_matches,
-        residual_source: receipt.residual_source,
-    })
+    /// The single authoritative `bf16` bisimulation receipt (flattened on the wire so every
+    /// pre-existing flat key — `min_positive_gate_pre_silu`, `decoded_mode_matches`, … — survives).
+    #[serde(flatten)]
+    pub bisim: WireBisimulationReceipt,
 }
 
 /// Intermediate summary of Futamura-1 regime specialization over a target database schema.
@@ -346,7 +309,7 @@ mod tests {
         let reg_path = tmp.path().join("uncovered_regime.json");
 
         let no_states_json = serde_json::json!({
-            "status": "ok",
+            "status": "activations",
             "activations": {
                 "22": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
             }
@@ -521,7 +484,7 @@ mod tests {
         .unwrap();
         assert!(obs_with_payload
             .iter()
-            .any(|ob| ob.bank_name == "ModePayload:Read"));
+            .any(|ob| ob.mount.is_bank("ModePayload:Read")));
     }
 
     #[test]

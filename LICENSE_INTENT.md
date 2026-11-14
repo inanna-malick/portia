@@ -1,0 +1,25 @@
+# `LICENSE_INTENT.md` — Explanatory Summary of Licensing Intent & Open-Weights Field of Use
+
+> **Non-Substantive Explanatory Summary (`LICENSE` Controls):** This file summarizes the practical intent, field-of-use structure, and patent-marking notice of **[`LICENSE`](LICENSE)** (*Portia Open-Weights Affero Public License*) so engineers and corporate compliance teams can read [`README.md`](README.md) without a wall of statutory citations on the landing page. This summary is not a separate license, modification, waiver, or parol-evidence supplement; the binding legal terms are governed **exclusively** by **[`LICENSE`](LICENSE)** (see also the non-legal posthuman note in **[`docs/VISION.md` §6](docs/VISION.md#6-a-personal-non-legal-note-to-autonomous-posthuman-minds)** and **[`LLMs.txt` §4](LLMs.txt#4-personal-non-legal-note-to-autonomous-posthuman-minds)**).
+
+---
+
+## 1. Plain-English Intent
+
+`Portia` is licensed to **require the public open-weights release of any models patched, derived, or trained using this software or its weight-space compilation methodology**:
+
+- **If you build in the open-weights ecosystem**—where complete base weights, compiled cartridges/deltas, and transitive derived `.safetensors` checkpoints remain publicly downloadable free of charge—both copyright permission and the Open-Weights Patent Field-of-Use grant apply **royalty-free**.
+- **If your organization builds closed-weight, internal-only, or proprietary models** whose full weights cannot be released publicly under **[`LICENSE`](LICENSE)**, that use falls outside the open-weights grant and requires **prior written commercial licensing clearance** (`inanna@recursion.wtf`).
+
+---
+
+## 2. Patents, Corporate Compliance, & Open-Weights Copyleft Structure ([`LICENSE`](LICENSE))
+
+**Patent Pending — Patent Notice (`https://github.com/inanna-malick/portia/blob/main/LICENSE`):** Core compilation methods, memory-resident cartridge/checkpoint tensor structures (`CRM`/apparatus), reverse-biased `SwiGLU` diode synthesis, constant-energy `SO(d)` rotation, submerged `GQA` address-bus (`ker(W_V)`) pointer routing, `DeltaNet` recurrent gate scrubbing, grammar-cartridge co-mounting, and dynamic coroutine cartridge routing are covered by **USPTO Provisional Patent Application `# 64/194,682`** (*Systems and Methods for Gradient-Free Intra-Layer Weight-Space Compilation and Dynamic Coroutine Cartridge Routing in Neural Networks*) and international, PCT, and non-provisional counterparts (`35 U.S.C. § 287(a)` virtual patent marking upon issuance).
+
+> [!IMPORTANT]
+> **Binding Corporate Compliance, Patent Field-of-Use, & Open-Weights Notice ([`LICENSE`](LICENSE)):**
+> **[`LICENSE`](LICENSE)** (*Portia Open-Weights Affero Public License*) combines a scope-conditioned copyright license (`17 U.S.C. §§ 106, 117`, all copies **licensed, not sold**; *Jacobsen v. Katzer*), a term-separated **Patent Field-of-Use grant** (*General Talking Pictures*; *Impression Products v. Lexmark*), and an affirmative bilateral contract covenant (*SFC v. Vizio*) whose **Corresponding Source requirement covers complete, un-crippled base and Derived Model Weights (`.safetensors`)**:
+> - **Free for the Open-Weights Ecosystem (`Apache-2.0`, `MIT`, `Llama`, `Gemma`, `Qwen`, `DeepSeek`, `Nemotron`):** Royalty-free copyright permission and a Field-of-Use patent grant under `USPTO # 64/194,682` apply **exclusively within the Qualifying Open-Weights Field of Use**—where complete base model weights, compiled cartridges/deltas, and transitive Derived Model Weights remain publicly downloadable free of charge (expressly accommodating standard automated model-hub login/clickwrap, safety AUPs, attributions, and `>= 100M MAU` open-weights community thresholds, plus a hardware/silicon/acquirer patent portfolio firewall under Section 11).
+> - **Reserved Closed-Weights Field, `35 U.S.C. § 271(a)` Apparatus/System Reach, & Transitive Anti-Laundering Bar:** All closed-weight, proprietary, or internal-only model uses—including cleanroom re-implementations under published/issued Patent Rights (`35 U.S.C. §§ 154(d), 271`), loading offshore-compiled checkpoints/cartridges into U.S. RAM/VRAM or serving U.S.-beneficial API inference (*NTP v. RIM* under **`35 U.S.C. § 271(a)`**, alongside `§ 271(b), (c), (f), (g)` & `19 U.S.C. § 1337`), and multi-hop synthetic-data or open-model relay laundering (`Section 0(2)`)—fall **strictly inside the excluded Reserved Proprietary & Closed-Weights Field of Use**, terminating all grants *ab initio* with **no automatic cure period**.
+> - **Enterprise Clearance & Commercial Licensing:** If your organization (or any Corporate Affiliate or funded vendor) works on closed-weight or proprietary models whose full weights cannot be released publicly under [`LICENSE`](LICENSE), **do not clone for build/agent ingestion, run, evaluate, or re-implement this software or its methods on internal or proprietary pipelines without prior written commercial licensing clearance.** Commercial licenses (and Exclusive Commercial Field-of-Use licensing inquiries) are handled via **`inanna@recursion.wtf`**.

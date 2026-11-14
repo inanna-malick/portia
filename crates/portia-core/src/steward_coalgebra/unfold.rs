@@ -62,8 +62,8 @@ pub fn unfold_regime_into_free_agent(
                     AgentActionStep::ReadAdditional {
                         predicate: format!("PRAGMA table_info({})", st.obs.table_name),
                     },
-                    EnvObservation::AdditionalRow {
-                        predicate: format!("PRAGMA table_info({})", st.obs.table_name),
+                    EnvObservation::SchemaProbeResult {
+                        table_name: st.obs.table_name.clone(),
                         satisfied: true,
                     },
                 ),

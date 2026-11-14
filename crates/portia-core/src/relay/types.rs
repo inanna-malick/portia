@@ -2,6 +2,68 @@
 
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Authoritative bank-availability and fallback resolution policy bound onto [`super::RelayMachine`].
+///
+/// Ensures [`super::RelayMachine`], `StdioQwenWorkerClient`, [`PenSpanRecord`] traces, and
+/// [`super::verify_single_pen_schedule`] derive every requested and resolved [`CartridgeBank`]
+/// from a single execution plan (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BankResolutionPolicy {
+    /// Pure protocol mode: every requested [`CartridgeBank`] is mounted as-is (`resolved == requested`).
+    AllRequestedMounted,
+    /// Manifest-backed mode: optional phase-specialized banks (`PrefillSegment(_)`, `ModePlan(_)`)
+    /// resolve to themselves when present in the mounted set and fall back to [`CartridgeBank::Base`]
+    /// when absent; core dynamic banks (`OrientTrunk`, `ModePayload(_)`, `Base`) resolve to themselves.
+    ManifestMounted(BTreeSet<CartridgeBank>),
+    /// Unpatched base trunk (`--cartridge none`): every requested bank resolves to [`CartridgeBank::Base`].
+    UnpatchedBaseTrunk,
+}
+
+impl Default for BankResolutionPolicy {
+    fn default() -> Self {
+        Self::ManifestMounted(BTreeSet::new())
+    }
+}
+
+impl BankResolutionPolicy {
+    /// Construct [`Self::ManifestMounted`] from raw manifest wire keys (e.g. `"ModePlan:Read"`, `"Prefill:Schema"`).
+    #[must_use]
+    pub fn from_manifest_wire_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let mounted = keys
+            .into_iter()
+            .filter_map(CartridgeBank::from_wire_key)
+            .collect();
+        Self::ManifestMounted(mounted)
+    }
+
+    /// Resolve a `requested` [`CartridgeBank`] to the actual runtime [`CartridgeBank`] executed by the worker.
+    #[must_use]
+    pub fn resolve(&self, requested: CartridgeBank) -> CartridgeBank {
+        match self {
+            Self::AllRequestedMounted => requested,
+            Self::ManifestMounted(mounted) => requested.resolve_runtime_bank(mounted),
+            Self::UnpatchedBaseTrunk => CartridgeBank::Base,
+        }
+    }
+
+    /// Pair a `requested` [`CartridgeBank`] with its resolved runtime bank under `self`.
+    #[must_use]
+    pub fn resolve_mount(&self, requested: CartridgeBank) -> BankMount {
+        BankMount {
+            requested,
+            resolved: self.resolve(requested),
+        }
+    }
+}
+
+/// Explicit `(requested, resolved)` [`CartridgeBank`] pair for a relay phase or span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BankMount {
+    pub requested: CartridgeBank,
+    pub resolved: CartridgeBank,
+}
 
 /// Exhaustive phase state of a single assistant turn inside [`super::RelayMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -11,9 +73,9 @@ pub enum RelayPhase {
     /// `RouterPen` is emitting the mode label and closing `]` under `CartridgeBank::OrientTrunk`.
     ModeLabel,
     /// `]` has been consumed under `OrientTrunk`; `HarnessPen` now fast-forwards `\nPlan:`
-    /// starting at `\n` (`tid = 198`) under `CartridgeBank::Base`.
+    /// starting at `\n` (`tid = 198`) under `CartridgeBank::ModePlan(mode)` (falling back to `Base` when absent).
     PostModePrefill,
-    /// `PayloadPen` is generating the single-line `Plan:` text up to `\n` under `CartridgeBank::Base`.
+    /// `PayloadPen` is generating the single-line `Plan:` text up to `\n` under `CartridgeBank::ModePlan(mode)` (falling back to `Base` when absent).
     PlanBody,
     /// `Plan:` newline reached; `HarnessPen` fast-forwards `</think>\n<sql>\n` or `</think>\n<to_user>\n` under `ModePayload(mode)`.
     PostPlanPrefill,
@@ -29,28 +91,123 @@ pub struct PenSpanRecord {
     pub step_index: usize,
     pub phase: RelayPhase,
     pub pen: PenOwner,
-    /// Cartridge bank under which the model produced this chunk (for `RouterPen`/`PayloadPen`)
+    /// Resolved cartridge bank under which the model produced this chunk (for `RouterPen`/`PayloadPen`)
     /// or `None` for deterministic `H = 0` `HarnessPen` prefill.
     pub producer_bank: Option<CartridgeBank>,
-    /// Cartridge bank mounted when consuming these tokens into the KV / DeltaNet state.
+    /// Resolved cartridge bank mounted when consuming these tokens into the KV / DeltaNet state.
     pub consumer_bank: CartridgeBank,
     pub text: String,
     pub token_ids: Vec<u32>,
+}
+
+impl PenSpanRecord {
+    /// Resolved producer bank executed by the worker (`None` on `HarnessPen` prefill spans).
+    #[must_use]
+    pub const fn resolved_producer_bank(&self) -> Option<CartridgeBank> {
+        self.producer_bank
+    }
+
+    /// Resolved consumer bank executed by the worker when forwarding tokens into KV/DeltaNet state.
+    #[must_use]
+    pub const fn resolved_consumer_bank(&self) -> CartridgeBank {
+        self.consumer_bank
+    }
+
+    /// Canonical requested producer bank for this span's phase and `turn_mode` before manifest resolution.
+    #[must_use]
+    pub const fn requested_producer_bank(&self, turn_mode: Mode) -> Option<CartridgeBank> {
+        match self.phase {
+            RelayPhase::TurnOpenPrefill
+            | RelayPhase::PostModePrefill
+            | RelayPhase::PostPlanPrefill
+            | RelayPhase::TurnComplete => None,
+            RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
+            RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
+            RelayPhase::PayloadBody => Some(CartridgeBank::ModePayload(turn_mode)),
+        }
+    }
+
+    /// Canonical requested consumer bank for this span's phase and `turn_mode` before manifest resolution.
+    #[must_use]
+    pub fn requested_consumer_bank(&self, turn_mode: Mode) -> CartridgeBank {
+        match self.phase {
+            RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+                CartridgeBank::ModePlan(turn_mode)
+            }
+            RelayPhase::PostPlanPrefill => CartridgeBank::ModePayload(turn_mode),
+            RelayPhase::PayloadBody => {
+                let detached_on_close = matches!(self.consumer_bank, CartridgeBank::Base)
+                    && (matches!(self.producer_bank, Some(CartridgeBank::ModePayload(_)))
+                        || super::has_completed_close_tag_outside_literals(&self.text, turn_mode));
+                if detached_on_close {
+                    CartridgeBank::Base
+                } else {
+                    CartridgeBank::ModePayload(turn_mode)
+                }
+            }
+            RelayPhase::TurnComplete => CartridgeBank::Base,
+        }
+    }
+
+    /// `(requested, resolved)` producer [`BankMount`] for this span (`None` on `HarnessPen` prefill spans).
+    #[must_use]
+    pub const fn producer_mount(&self, turn_mode: Mode) -> Option<BankMount> {
+        match (self.requested_producer_bank(turn_mode), self.producer_bank) {
+            (Some(requested), Some(resolved)) => Some(BankMount {
+                requested,
+                resolved,
+            }),
+            _ => None,
+        }
+    }
+
+    /// `(requested, resolved)` consumer [`BankMount`] for this span.
+    #[must_use]
+    pub fn consumer_mount(&self, turn_mode: Mode) -> BankMount {
+        BankMount {
+            requested: self.requested_consumer_bank(turn_mode),
+            resolved: self.consumer_bank,
+        }
+    }
 }
 
 /// Executable two-phase handoff decision produced by [`super::RelayMachine::plan_sampled_trunk_token`]
 /// **after** a trunk token is sampled from `last_logits` (under `producer_bank`) and **before**
 /// that token is forwarded into the runtime KV / DeltaNet cache (`consume_bank`).
 ///
-/// When `token_piece` completes a closing route tag (`</sql>` or `</to_user>`), `consume_bank`
-/// transitions immediately to [`CartridgeBank::Base`] so the worker detaches `ModePayload(mode)`
-/// *before* running the forward pass that consumes the closing token.
+/// Carries both the canonical `requested_*_bank` for the phase (`OrientTrunk`, `ModePlan(mode)`,
+/// `ModePayload(mode)`, `Base`) and the `producer_bank` / `consume_bank` resolved through
+/// [`BankResolutionPolicy`]. When `token_piece` completes a closing route tag (`</sql>` or
+/// `</to_user>`), `requested_consume_bank` and `consume_bank` transition immediately to
+/// [`CartridgeBank::Base`] so the worker detaches `ModePayload(mode)` *before* running the forward
+/// pass that consumes the closing token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedTrunkStep {
+    pub requested_producer_bank: CartridgeBank,
     pub producer_bank: CartridgeBank,
+    pub requested_consume_bank: CartridgeBank,
     pub consume_bank: CartridgeBank,
     pub phase_after: RelayPhase,
     pub span: PenSpanRecord,
+}
+
+impl PlannedTrunkStep {
+    #[must_use]
+    pub const fn producer_mount(&self) -> BankMount {
+        BankMount {
+            requested: self.requested_producer_bank,
+            resolved: self.producer_bank,
+        }
+    }
+
+    #[must_use]
+    pub const fn consume_mount(&self) -> BankMount {
+        BankMount {
+            requested: self.requested_consume_bank,
+            resolved: self.consume_bank,
+        }
+    }
 }
 
 /// Semantic sum type (`TypedTurnAction`) binding each [`Mode`] to its parsed domain payload

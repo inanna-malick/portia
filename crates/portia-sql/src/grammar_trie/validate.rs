@@ -26,7 +26,7 @@ fn validate_pragma_table_info_sql(
 ) -> Result<(), String> {
     if let Some(rest) = strip_pragma_table_info_prefix(trimmed, upper) {
         let quote_ch = rest.trim_start().chars().next();
-        let is_quoted = matches!(quote_ch, Some('"' | '`' | '\''));
+        let is_quoted = matches!(quote_ch, Some('"' | '`' | '\'' | '['));
         let (raw_tbl, after_tbl, _) = split_leading_ident(rest);
         let tbl = match quote_ch {
             Some(q @ ('"' | '`' | '\'')) => unescape_doubled_ident_body(raw_tbl, q),

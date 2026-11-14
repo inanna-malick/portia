@@ -143,7 +143,16 @@ pub enum EnvObservation {
         policy_requires_ask: bool,
         steward_code: String,
     },
-    AdditionalRow {
+    /// A secondary `READ` the agent issued to learn the **schema** (`PRAGMA table_info(...)`).
+    ///
+    /// The read-kind is carried by the variant, not recovered by sniffing the SQL text for a
+    /// `"PRAGMA "` prefix.
+    SchemaProbeResult {
+        table_name: String,
+        satisfied: bool,
+    },
+    /// A secondary `READ` the agent issued to learn **candidate rows**.
+    SecondaryReadResult {
         predicate: String,
         satisfied: bool,
     },
@@ -184,15 +193,13 @@ pub fn apply_env_observation_to_pocket_state(
             }
             next.policy_requires_ask = *policy_requires_ask;
         }
-        EnvObservation::AdditionalRow {
-            predicate,
-            satisfied,
-        } => {
-            if predicate.trim().to_ascii_uppercase().starts_with("PRAGMA ") {
-                if *satisfied {
-                    next.has_schema_probe = true;
-                }
-            } else if *satisfied && next.candidate_count.is_none() {
+        EnvObservation::SchemaProbeResult { satisfied, .. } => {
+            if *satisfied {
+                next.has_schema_probe = true;
+            }
+        }
+        EnvObservation::SecondaryReadResult { satisfied, .. } => {
+            if *satisfied && next.candidate_count.is_none() {
                 next.candidate_count = Some(1);
             }
         }

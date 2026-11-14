@@ -23,11 +23,14 @@ iocraft.workspace = true
 smol.workspace = true
 futures.workspace = true
 crossterm.workspace = true
+csv.workspace = true
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
+safetensors.workspace = true
+memmap2.workspace = true
 rustyline = "17.0.2"
 tempfile = "3.10"
 
 [dev-dependencies]
 half.workspace = true
 proptest.workspace = true
-safetensors.workspace = true

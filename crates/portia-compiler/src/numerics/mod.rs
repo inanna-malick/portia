@@ -5,7 +5,9 @@
 
 pub mod safetensors_io;
 pub mod sod;
+pub mod stratify;
 pub mod subspace;
+pub mod wu_svd;
 
 use crate::error::V2CompilerError;
 use faer::Mat;
@@ -191,7 +193,11 @@ pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 #[must_use]
 pub fn l2_norm(v: &[f64]) -> f64 {
-    dot_f64(v, v).sqrt()
+    if v.is_empty() {
+        0.0
+    } else {
+        faer::ColRef::from_slice(v).norm_l2()
+    }
 }
 
 #[must_use]

@@ -1,11 +1,13 @@
 //! Interactive composer buffer, prompt history (`Up` / `Down` with live draft preservation),
-//! and UTF-8 char-boundary line-editing operations (`Ctrl+A`, `Ctrl+E`, `Ctrl+U`, `Ctrl+W`,
+//! and extended-grapheme-cluster line-editing operations (`Ctrl+A`, `Ctrl+E`, `Ctrl+U`, `Ctrl+W`,
 //! `Left`, `Right`, `Backspace`, `Delete`, bracketed paste).
 
-/// Single-line UTF-8 text + byte-cursor state for the TUI natural-language composer.
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Single-line UTF-8 text + extended-grapheme-boundary byte cursor for the TUI composer.
 ///
-/// Keeping character insertion, cursor motion, history recall, `Esc`, and `Enter` in one
-/// sequential state machine prevents split-queue ordering races when fast typing or SSH/paste
+/// Keeping character insertion, grapheme-cluster cursor motion, history recall, `Esc`, and `Enter`
+/// in one sequential state machine prevents split-queue ordering races when fast typing or SSH/paste
 /// bursts deliver printable characters and `Enter`/`Esc` in the same frame tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerBuffer {
@@ -51,10 +53,9 @@ impl ComposerBuffer {
                 }
             })
             .collect();
-        let trimmed = normalized.replace("  ", " ");
         let pos = clamp_char_boundary(&self.text, self.cursor);
-        self.text.insert_str(pos, &trimmed);
-        self.cursor = pos + trimmed.len();
+        self.text.insert_str(pos, &normalized);
+        self.cursor = pos + normalized.len();
     }
 
     pub fn backspace(&mut self) {
@@ -62,10 +63,7 @@ impl ComposerBuffer {
         if pos == 0 {
             return;
         }
-        let prev = self.text[..pos]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx);
+        let prev = prev_grapheme_boundary(&self.text, pos);
         self.text.replace_range(prev..pos, "");
         self.cursor = prev;
     }
@@ -75,29 +73,22 @@ impl ComposerBuffer {
         if pos >= self.text.len() {
             return;
         }
-        let next = self.text[pos..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| pos + c.len_utf8());
+        let next = next_grapheme_boundary(&self.text, pos);
         self.text.replace_range(pos..next, "");
+        self.cursor = clamp_grapheme_boundary(&self.text, pos);
     }
 
     pub fn move_left(&mut self) {
         let pos = clamp_char_boundary(&self.text, self.cursor);
         if pos > 0 {
-            self.cursor = self.text[..pos]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(idx, _)| idx);
+            self.cursor = prev_grapheme_boundary(&self.text, pos);
         }
     }
 
     pub fn move_right(&mut self) {
         let pos = clamp_char_boundary(&self.text, self.cursor);
         if pos < self.text.len() {
-            if let Some(ch) = self.text[pos..].chars().next() {
-                self.cursor = pos + ch.len_utf8();
-            }
+            self.cursor = next_grapheme_boundary(&self.text, pos);
         }
     }
 
@@ -208,27 +199,60 @@ fn clamp_char_boundary(text: &str, byte_offset: usize) -> usize {
     idx
 }
 
+pub(crate) fn clamp_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
+    let clamped = clamp_char_boundary(text, byte_offset);
+    if clamped >= text.len() {
+        return text.len();
+    }
+    text.grapheme_indices(true)
+        .take_while(|&(idx, _)| idx <= clamped)
+        .last()
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn prev_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
+    let clamped = clamp_char_boundary(text, byte_offset);
+    text[..clamped]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(idx, _)| idx)
+}
+
+pub(crate) fn next_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
+    let clamped = clamp_char_boundary(text, byte_offset);
+    if clamped >= text.len() {
+        return text.len();
+    }
+    for (idx, g) in text.grapheme_indices(true) {
+        let end = idx + g.len();
+        if end > clamped {
+            return end;
+        }
+    }
+    text.len()
+}
+
 /// Delete from `cursor_byte_offset` back to byte `0` (`Ctrl+U`), returning `(new_text, new_cursor)`.
 #[must_use]
 pub fn delete_to_line_start(text: &str, cursor_byte_offset: usize) -> (String, usize) {
-    let cut = clamp_char_boundary(text, cursor_byte_offset);
+    let cut = clamp_grapheme_boundary(text, cursor_byte_offset);
     (text[cut..].to_string(), 0)
 }
 
 /// Delete the word immediately preceding `cursor_byte_offset` (`Ctrl+W`), returning `(new_text, new_cursor)`.
 #[must_use]
 pub fn delete_prev_word(text: &str, cursor_byte_offset: usize) -> (String, usize) {
-    let end = clamp_char_boundary(text, cursor_byte_offset);
+    let end = clamp_grapheme_boundary(text, cursor_byte_offset);
     if end == 0 {
         return (text.to_string(), 0);
     }
     let head = &text[..end];
     let trimmed_ws = head.trim_end_matches(char::is_whitespace);
     let cut = trimmed_ws
-        .char_indices()
+        .grapheme_indices(true)
         .rev()
-        .find(|&(_, ch)| ch.is_whitespace())
-        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+        .find(|&(_, g)| g.chars().all(char::is_whitespace))
+        .map_or(0, |(idx, g)| idx + g.len());
     let mut out = String::with_capacity(text.len() - (end - cut));
     out.push_str(&text[..cut]);
     out.push_str(&text[end..]);

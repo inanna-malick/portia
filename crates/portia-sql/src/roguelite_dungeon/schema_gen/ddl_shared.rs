@@ -8,7 +8,8 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::Connection;
 
 use crate::engine::{
-    configure_hardened_sqlite, ColumnRef, EngineError, FogOfWarPageMetadata, SqlRow, SqlValue,
+    configure_hardened_sqlite, ColumnRef, EngineError, FogOfWarPageMetadata, PageContinuation,
+    SqlRow, SqlValue,
 };
 
 use super::fk_graph::FkEdgeAction;
@@ -285,25 +286,22 @@ pub(super) fn build_fog_page_metadata(
     max_page_rows: usize,
 ) -> FogOfWarPageMetadata {
     let total_matching_rows = rows.len();
-    let has_more = total_matching_rows > max_page_rows;
-    if has_more {
+    let continuation = if total_matching_rows > max_page_rows {
         rows.truncate(max_page_rows);
-    }
-    let returned_rows = rows.len();
-    let next_offset = if has_more { Some(returned_rows) } else { None };
-    let hint = if has_more {
-        Some(format!(
-            "Use WHERE predicate or LIMIT {} OFFSET {}",
-            max_page_rows, returned_rows
-        ))
+        PageContinuation::More {
+            next_offset: rows.len(),
+            hint: format!(
+                "Use WHERE predicate or LIMIT {} OFFSET {}",
+                max_page_rows,
+                rows.len()
+            ),
+        }
     } else {
-        None
+        PageContinuation::Complete
     };
     FogOfWarPageMetadata {
         total_matching_rows,
-        returned_rows,
-        has_more,
-        next_offset,
-        hint,
+        returned_rows: rows.len(),
+        continuation,
     }
 }

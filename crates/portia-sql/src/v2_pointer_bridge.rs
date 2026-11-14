@@ -1,19 +1,15 @@
-//! `portia-sql` `v2` Submerged Pointer-ISA & Paired `ASID` Symbol-Table Bridge (`v2_pointer_bridge`).
+//! `portia-sql` `v2` Submerged Pointer-ISA & First-Class `EpistemicBridge` (`v2_pointer_bridge`).
 //!
 //! Bridges live SQLite relational schemas ([`crate::relational_ast::RelationalSchemaGraph`],
-//! [`crate::relational_ast::ForeignKeyEdge`]) to `portia-compiler`'s declarative [`IntentExpr`] ISA:
-//! 1. **Paired `ASID` Symbol-Table Coloring ([`HardwareIntentKind::AsidSegmentColor`]):**
-//!    - Write-side ([`MountPolicy::PermanentStatic`]) stamps [`MemorySegmentAsid::AuthoritativeSchema`]
-//!      onto `<schema>`/`CREATE TABLE` tokens and [`MemorySegmentAsid::EphemeralScratchpad`] onto
-//!      `<think>` scratchpad tokens inside $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$
-//!      (`0.000` `W_V` KV-value payload corruption!).
-//!    - Read-side (`MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read))`) queries
-//!      `+1.0 * AuthoritativeSchema - 0.75 * EphemeralScratchpad - 0.35 * others`.
-//! 2. **Submerged Foreign-Key Pointer Routing ([`HardwareIntentKind::SubmergedPointerRoute`]):**
-//!    - Opens polymorphic `copy_heads` (`W_Q_gate` sigmoid) and closes `distractor_heads`
-//!      (prompt-noun / recency echo heads) while aligning `query_passthrough_delta` in
-//!      `[rotary_dim .. head_dim)` strictly inside $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$
-//!      (`GCAD` zero KV-value contamination, zero `v_ov_role` training-token leak!).
+//! [`crate::relational_ast::ForeignKeyEdge`]) to `portia-compiler`'s compositional [`Circuit`] ISA:
+//! 1. **First-Class `EpistemicBridge` ([`Circuit::epistemic_bridge`]):**
+//!    - Stamps [`EpistemicAxis::Provenance`] (`<schema>`/`CREATE TABLE`) and
+//!      [`EpistemicAxis::Verification`] (`<think>` scratchpad) inside
+//!      $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$ (`0.000` KV-value leak),
+//!    - Queries signed [`EpistemicAxis`] operator expressions (`Provenance - 0.75 * Verification`)
+//!      across `symbolic_copy_heads` with automatic co-mounted reader-cursor self-stamp inhibition.
+//! 2. **Submerged Foreign-Key Pointer Routing ([`Organ::SubmergedPointer`]):**
+//!    - Steers typed [`PointerActuation`] (`CoupledGazeAndGate`) across validated [`GqaWindow`]s.
 
 mod dual_span;
 mod fk_route;
@@ -22,8 +18,7 @@ mod qwen_loader;
 
 pub use dual_span::{
     build_bank_foreign_key_pointer_route_intent, build_dual_span_plan_and_sql_pointer_program,
-    build_dynamic_scratchpad_write_asid_intent, build_orient_trunk_schema_read_asid_intent,
-    build_per_mode_think_and_sql_pointer_programs, PerModeThinkAndSqlPrograms,
+    build_per_mode_think_and_sql_pointer_programs, DualSpanSqlHandles, PerModeThinkAndSqlPrograms,
 };
 pub use fk_route::{
     build_foreign_key_pointer_route_intent, build_relational_schema_pointer_program,
@@ -35,20 +30,50 @@ pub use qwen_loader::{
     rotate_chordal_submerged,
 };
 
-use portia_compiler::discovery::gqa_bus::MemorySegmentAsid;
-use portia_compiler::ir::{HardwareIntentKind, IntentExpr, IntentRule};
+use portia_compiler::discovery::gqa_bus::EpistemicAxis;
+use portia_compiler::ir::{
+    Circuit, EpistemicBus, GqaWindow, HeadPartition, HostSpan, Locus, NonEmptyHeads,
+    PointerActuation,
+};
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::V2CompilerError;
-use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode};
 use serde::{Deserialize, Serialize};
 
-/// Hardware layer & head-routing parameters for SQLite `ASID` + Submerged Pointer compilation.
+/// Hygienic [`Locus`] handles minted for a SQL `EpistemicBridge` (`Provenance` stamp,
+/// `Verification` stamp, and `ModePayload` SQL reader).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlBridgeHandles {
+    pub schema_stamp: Locus,
+    pub scratchpad_stamp: Locus,
+    pub sql_reader: Locus,
+}
+
+impl SqlBridgeHandles {
+    #[must_use]
+    #[track_caller]
+    pub fn mint() -> Self {
+        Self {
+            schema_stamp: Locus::new(),
+            scratchpad_stamp: Locus::new(),
+            sql_reader: Locus::new(),
+        }
+    }
+}
+
+impl Default for SqlBridgeHandles {
+    fn default() -> Self {
+        Self::mint()
+    }
+}
+
+/// Hardware window & head-routing parameters for SQLite `EpistemicBridge` + Pointer compilation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlPointerBridgeConfig {
-    pub upstream_mlp_layer: usize,
-    pub target_gqa_layer: usize,
+    pub window: GqaWindow,
+    #[serde(alias = "symbolic_copy_heads")]
     pub copy_heads: Vec<usize>,
+    #[serde(alias = "broad_semantic_heads")]
     pub distractor_heads: Vec<usize>,
     pub write_asid_angle: ChordalAngleRad,
     pub read_asid_angle: ChordalAngleRad,
@@ -61,8 +86,7 @@ impl SqlPointerBridgeConfig {
     #[must_use]
     pub fn qwen35_08b_l14_to_l15(copy_heads: Vec<usize>, distractor_heads: Vec<usize>) -> Self {
         Self {
-            upstream_mlp_layer: 14,
-            target_gqa_layer: 15,
+            window: GqaWindow::qwen35_window(LayerIndex::new(15), 24).expect("valid L14->L15"),
             copy_heads,
             distractor_heads,
             write_asid_angle: ChordalAngleRad::new(0.42),
@@ -72,13 +96,11 @@ impl SqlPointerBridgeConfig {
         }
     }
 
-    /// Canonical `Qwen3.5-0.8B-Base` (`d=1024`, `24`L) `L18 -> L19` (`83%` depth) penultimate GQA
-    /// copy-head homolog (`H1, H5, H7, H3` direct token-copy readout; `0% -> 97.5%` unseen hex FK).
+    /// Canonical `Qwen3.5-0.8B-Base` (`d=1024`, `24`L) `L18 -> L19` (`83%` depth) GQA configuration.
     #[must_use]
     pub fn qwen35_08b_l18_to_l19(copy_heads: Vec<usize>, distractor_heads: Vec<usize>) -> Self {
         Self {
-            upstream_mlp_layer: 18,
-            target_gqa_layer: 19,
+            window: GqaWindow::qwen35_window(LayerIndex::new(19), 24).expect("valid L18->L19"),
             copy_heads,
             distractor_heads,
             write_asid_angle: ChordalAngleRad::new(0.45),
@@ -92,8 +114,7 @@ impl SqlPointerBridgeConfig {
     #[must_use]
     pub fn qwen35_4b_l22_to_l23(copy_heads: Vec<usize>, distractor_heads: Vec<usize>) -> Self {
         Self {
-            upstream_mlp_layer: 22,
-            target_gqa_layer: 23,
+            window: GqaWindow::qwen35_window(LayerIndex::new(23), 32).expect("valid L22->L23"),
             copy_heads,
             distractor_heads,
             write_asid_angle: ChordalAngleRad::new(0.42),
@@ -103,13 +124,11 @@ impl SqlPointerBridgeConfig {
         }
     }
 
-    /// Canonical `Qwen3.5-4B-Base` (`d=2560`, `32`L) `L26 -> L27` (`87.5%` depth) penultimate GQA
-    /// copy-head homolog (`H8 = +4.865, H6 = +3.066` direct token-copy readout).
+    /// Canonical `Qwen3.5-4B-Base` (`d=2560`, `32`L) `L26 -> L27` (`87.5%` depth) GQA configuration.
     #[must_use]
     pub fn qwen35_4b_l26_to_l27(copy_heads: Vec<usize>, distractor_heads: Vec<usize>) -> Self {
         Self {
-            upstream_mlp_layer: 26,
-            target_gqa_layer: 27,
+            window: GqaWindow::qwen35_window(LayerIndex::new(27), 32).expect("valid L26->L27"),
             copy_heads,
             distractor_heads,
             write_asid_angle: ChordalAngleRad::new(0.45),
@@ -119,123 +138,70 @@ impl SqlPointerBridgeConfig {
         }
     }
 
-    /// Validate causal layer hop (`upstream < downstream`), non-empty `copy_heads`, and disjoint head sets.
+    pub fn head_partition(&self) -> Result<HeadPartition, V2CompilerError> {
+        HeadPartition::disjoint(self.copy_heads.clone(), self.distractor_heads.clone())
+    }
+
+    pub fn non_empty_copy_heads(&self) -> Result<NonEmptyHeads, V2CompilerError> {
+        NonEmptyHeads::try_new(self.copy_heads.iter().copied())
+    }
+
+    #[track_caller]
+    pub fn mint_epistemic_bus(&self) -> Result<EpistemicBus, V2CompilerError> {
+        Ok(EpistemicBus::new(self.window, self.non_empty_copy_heads()?))
+    }
+
+    pub fn pointer_actuation(&self, passthrough_delta: Vec<f64>) -> Result<PointerActuation, V2CompilerError> {
+        PointerActuation::coupled_default(&self.head_partition()?, passthrough_delta)
+    }
+
     pub fn validate(&self) -> Result<(), V2CompilerError> {
-        if self.upstream_mlp_layer >= self.target_gqa_layer {
-            return Err(V2CompilerError::NonCausalLayerHop {
-                rule: "SqlPointerBridgeConfig".to_string(),
-                upstream: self.upstream_mlp_layer,
-                downstream: self.target_gqa_layer,
-            });
-        }
-        if self.copy_heads.is_empty() {
-            return Err(V2CompilerError::InvalidConfig {
-                context: "SqlPointerBridgeConfig::validate",
-                reason: "copy_heads must contain >= 1 GQA head".to_string(),
-            });
-        }
-        if self
-            .copy_heads
-            .iter()
-            .any(|h| self.distractor_heads.contains(h))
-        {
-            return Err(V2CompilerError::InvalidConfig {
-                context: "SqlPointerBridgeConfig::validate",
-                reason: "copy_heads and distractor_heads must be disjoint".to_string(),
-            });
-        }
+        let _ = self.non_empty_copy_heads()?;
+        let _ = self.head_partition()?;
         Ok(())
     }
 }
 
-/// Write-side (`MountPolicy::PermanentStatic`) `ASID` key-stamp rule coloring `<schema>` / `CREATE TABLE`
-/// tokens with [`MemorySegmentAsid::AuthoritativeSchema`] inside $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$.
-pub fn build_schema_write_asid_intent(
-    config: &SqlPointerBridgeConfig,
-    rule_name: impl Into<String>,
-) -> Result<IntentExpr, V2CompilerError> {
-    config.validate()?;
-    Ok(IntentExpr::rule(IntentRule {
-        name: rule_name.into(),
-        guard: RegimeExpr::ConstBool(true),
-        mount_policy: MountPolicy::PermanentStatic,
-        grammar: GrammarCartridgeSpec::Unconstrained,
-        kind: HardwareIntentKind::AsidSegmentColor {
-            upstream_mlp_layer: config.upstream_mlp_layer,
-            target_gqa_layer: config.target_gqa_layer,
-            copy_heads: config.copy_heads.clone(),
-            segment: MemorySegmentAsid::AuthoritativeSchema,
-            is_write_side_key_stamp: true,
-            angle: config.write_asid_angle,
-        },
-    }))
-}
-
-/// Write-side (`MountPolicy::PermanentStatic`) `ASID` key-stamp rule coloring `<think>` scratchpad
-/// tokens with [`MemorySegmentAsid::EphemeralScratchpad`] inside $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$.
-pub fn build_scratchpad_write_asid_intent(
-    config: &SqlPointerBridgeConfig,
-    rule_name: impl Into<String>,
-) -> Result<IntentExpr, V2CompilerError> {
-    config.validate()?;
-    Ok(IntentExpr::rule(IntentRule {
-        name: rule_name.into(),
-        guard: RegimeExpr::ConstBool(true),
-        mount_policy: MountPolicy::PermanentStatic,
-        grammar: GrammarCartridgeSpec::Unconstrained,
-        kind: HardwareIntentKind::AsidSegmentColor {
-            upstream_mlp_layer: config.upstream_mlp_layer,
-            target_gqa_layer: config.target_gqa_layer,
-            copy_heads: config.copy_heads.clone(),
-            segment: MemorySegmentAsid::EphemeralScratchpad,
-            is_write_side_key_stamp: true,
-            angle: config.write_asid_angle,
-        },
-    }))
-}
-
-/// Read-side (`DynamicBank(ModePayload(read_mode))`) `ASID` query selector rule driving
-/// `+AuthoritativeSchema - 0.75 * EphemeralScratchpad` across `copy_heads` inside $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$.
-pub fn build_schema_read_asid_intent(
-    config: &SqlPointerBridgeConfig,
-    rule_name: impl Into<String>,
-    guard: RegimeExpr,
-    grammar: GrammarCartridgeSpec,
-) -> Result<IntentExpr, V2CompilerError> {
-    config.validate()?;
-    Ok(IntentExpr::rule(IntentRule {
-        name: rule_name.into(),
-        guard,
-        mount_policy: MountPolicy::DynamicBank(CartridgeBank::ModePayload(config.read_mode)),
-        grammar,
-        kind: HardwareIntentKind::AsidSegmentColor {
-            upstream_mlp_layer: config.upstream_mlp_layer,
-            target_gqa_layer: config.target_gqa_layer,
-            copy_heads: config.copy_heads.clone(),
-            segment: MemorySegmentAsid::AuthoritativeSchema,
-            is_write_side_key_stamp: false,
-            angle: config.read_asid_angle,
-        },
-    }))
-}
-
-/// Build the complete Paired `ASID` Symbol-Table Coloring program:
-/// `(write_authoritative_schema & write_ephemeral_scratchpad) >> read_authoritative_schema`.
-pub fn build_paired_asid_coloring_intent(
+/// Build an [`EpistemicBus`] leaf-fusion circuit stamping `Provenance` (`<schema>`) and
+/// `Verification` (`<think>` scratchpad) while reading `Provenance - 0.75 * Verification`
+/// during `ModePayload(read_mode)`.
+pub fn build_sql_epistemic_bridge_intent(
+    bus: &EpistemicBus,
+    handles: &SqlBridgeHandles,
     config: &SqlPointerBridgeConfig,
     name_prefix: &str,
-    read_guard: RegimeExpr,
     read_grammar: GrammarCartridgeSpec,
-) -> Result<IntentExpr, V2CompilerError> {
-    let w_schema =
-        build_schema_write_asid_intent(config, format!("{name_prefix}_asid_write_schema"))?;
-    let w_think =
-        build_scratchpad_write_asid_intent(config, format!("{name_prefix}_asid_write_scratchpad"))?;
-    let r_schema = build_schema_read_asid_intent(
-        config,
-        format!("{name_prefix}_asid_read_schema"),
-        read_guard,
-        read_grammar,
-    )?;
-    Ok((w_schema & w_think) >> r_schema)
+) -> Result<Circuit, V2CompilerError> {
+    config.validate()?;
+    let mut read_span = HostSpan::dynamic_bank(CartridgeBank::ModePayload(config.read_mode));
+    if read_grammar.is_constrained() {
+        read_span = read_span.with_mode_grammar(config.read_mode, read_grammar);
+    }
+    let stamps = bus
+        .stamp(
+            EpistemicAxis::Provenance,
+            handles.schema_stamp,
+            config.write_asid_angle,
+        )
+        .named("stamp_provenance")
+        .and(
+            bus.stamp(
+                EpistemicAxis::Verification,
+                handles.scratchpad_stamp,
+                config.write_asid_angle,
+            )
+            .named("stamp_verification"),
+        )
+        .mounted_on(HostSpan::permanent_static());
+    let sql_read = bus
+        .try_read(
+            EpistemicAxis::Provenance - 0.75 * EpistemicAxis::Verification,
+            handles.sql_reader,
+            config.read_asid_angle,
+        )?
+        .mounted_on(read_span)
+        .named("sql_read");
+    Ok(stamps
+        .and(sql_read)
+        .scoped(format!("{name_prefix}_epistemic_bus")))
 }

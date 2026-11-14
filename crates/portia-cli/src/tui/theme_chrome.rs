@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Default placeholder shown when the natural-language prompt composer is empty.
 pub const COMPOSER_PLACEHOLDER: &str =
-    "Ask a question or give a task in English, or type /help (/model 2b-base, /x, /export, /undo, /schema)...";
+    "Ask a question or give a task in English, or type /help (/x, /rows, /export, /status, /trace)...";
 
 /// Extract a compact human-readable database or module basename for header/title chrome.
 #[must_use]
@@ -32,7 +32,6 @@ pub fn db_basename(db_path: &str) -> &str {
 pub const fn sidebar_split_percentages(mode: SidebarMode) -> Option<(f32, f32)> {
     match mode {
         SidebarMode::Hidden => None,
-        SidebarMode::SchemaInspector => Some((70.0, 30.0)),
         SidebarMode::RawTokenTrace => Some((46.0, 54.0)),
     }
 }
@@ -74,11 +73,12 @@ pub fn steward_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
 /// Build the dynamic header title for the Left Interaction Pane.
 #[must_use]
 pub fn build_left_pane_title(state: &TwoPaneTuiState) -> String {
-    if state.effective_sidebar_mode() == SidebarMode::RawTokenTrace {
-        "PANE 1: INTERACTION & SQLITE ENGINE".to_string()
-    } else {
-        let base = db_basename(&state.db_path);
-        format!("Workspace · {base}")
+    match state.effective_sidebar_mode() {
+        SidebarMode::RawTokenTrace => "PANE 1: INTERACTION & SQLITE ENGINE".to_string(),
+        SidebarMode::Hidden => {
+            let base = db_basename(&state.db_path);
+            format!("Workspace · {base}")
+        }
     }
 }
 
@@ -90,11 +90,7 @@ pub fn build_right_pane_title(state: &TwoPaneTuiState) -> (String, Color) {
             "PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES".to_string(),
             Color::Magenta,
         ),
-        SidebarMode::SchemaInspector | SidebarMode::Hidden => {
-            let n = state.tables.len();
-            let noun = if n == 1 { "table" } else { "tables" };
-            (format!("Schema ({n} {noun})"), Color::Cyan)
-        }
+        SidebarMode::Hidden => (String::new(), Color::Grey),
     }
 }
 
@@ -109,21 +105,16 @@ pub fn build_prompt_bar_title(state: &TwoPaneTuiState, active_label: Option<&str
         } else {
             "portia>"
         });
-    let schema_hint = match state.effective_sidebar_mode() {
-        SidebarMode::SchemaInspector => "Tab: full-width",
-        SidebarMode::Hidden | SidebarMode::RawTokenTrace => "Tab: schema",
-    };
-    let trace_hint = if state.effective_sidebar_mode() == SidebarMode::RawTokenTrace {
-        "Ctrl+T: hide trace"
-    } else {
-        "Ctrl+T: trace"
+    let trace_hint = match state.effective_sidebar_mode() {
+        SidebarMode::RawTokenTrace => "Ctrl+T: hide trace",
+        SidebarMode::Hidden => "Ctrl+T: trace",
     };
     let esc_hint = if state.is_streaming {
         "Esc/Ctrl+C: cancel turn"
     } else {
         "Ctrl+D: exit"
     };
-    format!("{prefix} · Enter: send · {schema_hint} · {trace_hint} · {esc_hint}")
+    format!("{prefix} · Enter: send · {trace_hint} · {esc_hint}")
 }
 
 /// Props for [`HeaderStatusBar`].
@@ -133,7 +124,7 @@ pub struct HeaderStatusBarProps {
 }
 
 /// Top status bar rendering active DB, multi-scale `Qwen3.5` badge (`0.8B` / `2B` / `4B` / `9B`),
-/// Steward governance, `/x` & `/undo` counters, and active drawer telemetry.
+/// Steward governance, `/x` indicator, and active drawer telemetry.
 #[component]
 pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'static>> {
     let state = &props.state;
@@ -177,17 +168,15 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
     if state.expanded_display {
         left_spans.push(MixedTextContent::new("│ /x ").color(Color::Cyan));
     }
-    if state.undo_depth > 0 {
-        left_spans.push(
-            MixedTextContent::new(format!("│ UNDO:{} ", state.undo_depth)).color(Color::Yellow),
-        );
-    }
 
     let (right_text, right_color) = match mode {
         SidebarMode::RawTokenTrace => {
             let bank_str = match state.last_mounted_bank {
                 Some(CartridgeBank::OrientTrunk) => "OrientTrunk",
                 Some(CartridgeBank::ModePayload(m)) => m.as_str(),
+                Some(bank @ (CartridgeBank::ModePlan(_) | CartridgeBank::PrefillSegment(_))) => {
+                    bank.wire_key()
+                }
                 Some(CartridgeBank::Base) | None => "Base W_0",
             };
             (
@@ -198,10 +187,6 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
                 Color::Magenta,
             )
         }
-        SidebarMode::SchemaInspector => (
-            format!("[{mode_indicator}] │ [Drawer: Schema]"),
-            Color::Cyan,
-        ),
         SidebarMode::Hidden => (
             format!("[{mode_indicator}] │ [View: Full-Width]"),
             Color::Grey,

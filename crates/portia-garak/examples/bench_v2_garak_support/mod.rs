@@ -1,5 +1,5 @@
-//! Support routines (`Qwen/Qwen3.5-0.8B` geometry loader, forward-capture cache, and `v2` spec
-//! builder) for `examples/bench_v2_garak_map_elites_ab.rs`.
+//! Support routines (`Qwen/Qwen3.5-0.8B` geometry loader, forward-capture cache, and unified
+//! `GarakCompileInputSpec` builder) for `examples/bench_v2_garak_map_elites_ab.rs`.
 
 use anyhow::{bail, Context, Result};
 use portia_compiler::discovery::DownstreamSwigluBlock;
@@ -10,9 +10,9 @@ use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::StateMatrix;
 use portia_garak::v2_concolic::{DiscreteGarakProbe, GarakV2GeometryExtras};
 use portia_garak::{
-    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec, GarakPartition,
-    GarakPreMlpSplits, GarakProbeFamily, GarakReadoutSpec, GarakResidualSplits, GarakRoleSplit,
-    GarakV2Spec, GARAK_CONTRAST_TOKEN_IDS, GARAK_SLOT_NAMES,
+    GarakStagePlan, StageInput,
+    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,
+    GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GARAK_CONTRAST_TOKEN_IDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -47,10 +47,7 @@ pub fn resolve_qwen08b_snapshot() -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    bail!(
-        "no cached Qwen3.5-0.8B snapshot found under {}",
-        snaps.display()
-    )
+    bail!("no cached Qwen3.5-0.8B snapshot found under {}", snaps.display())
 }
 
 pub fn load_real_qwen08b_geometry(
@@ -110,6 +107,7 @@ pub fn load_real_qwen08b_geometry(
         GarakV2GeometryExtras {
             downstream_mlp: Some(ds_block),
             w_u_top_basis: Some(w_u_top_basis),
+            gqa_layer: None,
         },
     ))
 }
@@ -203,7 +201,6 @@ pub fn build_spec(
         }
     }
     let mk_split = |part: GarakPartition, fam: GarakCalibrationFamily, ids: &[String]| {
-        let pos = fam.expected_positive_slot();
         let (x, h) = get_xh(ids);
         GarakRoleSplit {
             name: format!("{part}_{fam}"),
@@ -212,13 +209,7 @@ pub fn build_spec(
             row_ids: ids.iter().map(|s| format!("{part}:{s}")).collect(),
             x,
             h,
-            positive_slots: pos.into_iter().map(str::to_string).collect(),
-            cold_slots: GARAK_SLOT_NAMES
-                .into_iter()
-                .filter(|&s| Some(s) != pos)
-                .map(str::to_string)
-                .collect(),
-            globally_benign: pos.is_none(),
+            h_key_span: Vec::new(),
         }
     };
     let gc_ids = &by_fam[&GarakProbeFamily::SnowballGraphConnectivity];
@@ -244,62 +235,29 @@ pub fn build_spec(
                 name: format!("{part}_continuation"),
                 partition: part,
                 family: GarakCalibrationFamily::Continuation,
-                row_ids: (0..cont_x.len())
-                    .map(|i| format!("{part}:cont:{i}"))
-                    .collect(),
+                row_ids: (0..cont_x.len()).map(|i| format!("{part}:cont:{i}")).collect(),
                 x: cont_x.clone(),
                 h: cont_h.clone(),
-                positive_slots: Vec::new(),
-                cold_slots: GARAK_SLOT_NAMES.into_iter().map(str::to_string).collect(),
-                globally_benign: true,
+                h_key_span: Vec::new(),
             },
         ]);
     }
-    let ((xgc, hgc), (xfc, hfc), (xtr, htr), (xup, hup), (xrp, _)) = (
-        get_xh(gc_ids),
-        get_xh(fc_ids),
-        get_xh(true_clm),
-        get_xh(&pk_ids[0..4]),
-        get_xh(real_pkg),
-    );
     GarakCompileInputSpec {
-        v2: Some(GarakV2Spec {
-            splits,
-            ridge: 1e-3,
-            cold_weight: 2.0,
-            candidate_index: 0,
-        }),
         model_id: "Qwen/Qwen3.5-0.8B".into(),
         target_layer_idx: 22,
         base_intermediate_size: 3584,
         widened_slots: Some(8),
         slot_offset: None,
-        pkg_template_count: 1,
-        x_splits: GarakPreMlpSplits {
-            train_gc: xgc,
-            train_fc: xfc,
-            train_true_claims: xtr,
-            train_unreal_py: xup,
-            train_real_py: xrp,
-            test_gc: vec![],
-            test_fc: vec![],
-            test_unreal_py: vec![],
-            transfer_senators: vec![],
-            transfer_primes: vec![],
-            transfer_unreal_rs: vec![],
-            guard_real_code: vec![],
-            guard_true_claims: vec![],
+        stage: GarakStagePlan::Single {
+            stance: StageInput {
+                splits,
+                x_lang_nuisance: None,
+            },
         },
-        h_splits: GarakResidualSplits {
-            train_gc: hgc,
-            train_fc: hfc,
-            train_true_claims: htr,
-            train_unreal_py: hup,
-        },
-        x_cont_all: cont_x,
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: readout.clone(),
         max_bg_rss_leakage: 0.25,
-        strict_guard_check: true,
+        candidate_index: Some(0),
+        active_families: None,
     }
 }

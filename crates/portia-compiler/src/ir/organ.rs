@@ -1,0 +1,318 @@
+//! Unified 6-Organ All-Isometric 2-Slot `SO(d)` [`Organ`] Algebra & [`HostSpan`] Scopes (`ir::organ`).
+//!
+//! Every [`Organ`] denotes a tangent generator in $T_{\mathbf{h}} S^{d-1}$ lowered via a 2-slot
+//! isometric `SO(d)` Stiefel rotation, so both unipolar [`Locus`] (`0 / +θ`) and bipolar [`Axis`]
+//! (`-θ / 0 / +θ`) drive all 6 organs uniformly (`|WireLeaf| == |ValidStates|`).
+
+use crate::discovery::gqa_bus::{EpistemicAxis, EpistemicProjection};
+use crate::error::V2CompilerError;
+use crate::ir::epistemic_bus::{EpistemicBus, Sign};
+use crate::ir::gqa_window::{GqaWindow, PointerActuation};
+use crate::ir::handles::Locus;
+use crate::numerics::sod::ChordalAngleRad;
+use portia_core::{
+    CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, PrefillSegmentKind,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct RawDeltaNetWindow {
+    upstream_mlp: LayerIndex,
+    target_deltanet: LayerIndex,
+}
+
+/// Sealed causal `(MLP u -> DeltaNet d)` window enforcing `upstream_mlp < target_deltanet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawDeltaNetWindow")]
+pub struct DeltaNetWindow {
+    upstream_mlp: LayerIndex,
+    target_deltanet: LayerIndex,
+}
+
+impl DeltaNetWindow {
+    pub fn new(
+        upstream_mlp: LayerIndex,
+        target_deltanet: LayerIndex,
+    ) -> Result<Self, V2CompilerError> {
+        if upstream_mlp >= target_deltanet {
+            return Err(V2CompilerError::NonCausalLayerHop {
+                rule: "DeltaNetWindow".to_string(),
+                upstream: upstream_mlp.get(),
+                downstream: target_deltanet.get(),
+            });
+        }
+        Ok(Self {
+            upstream_mlp,
+            target_deltanet,
+        })
+    }
+
+    pub fn before_deltanet(target_deltanet: LayerIndex) -> Result<Self, V2CompilerError> {
+        let d = target_deltanet.get();
+        if d == 0 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "DeltaNetWindow::before_deltanet",
+                reason: "target_deltanet must be >= 1".to_string(),
+            });
+        }
+        Self::new(LayerIndex::new(d - 1), target_deltanet)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn upstream_mlp(self) -> LayerIndex {
+        self.upstream_mlp
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn target_deltanet(self) -> LayerIndex {
+        self.target_deltanet
+    }
+}
+
+impl TryFrom<RawDeltaNetWindow> for DeltaNetWindow {
+    type Error = V2CompilerError;
+    fn try_from(raw: RawDeltaNetWindow) -> Result<Self, Self::Error> {
+        Self::new(raw.upstream_mlp, raw.target_deltanet)
+    }
+}
+
+/// Typed actuation for [`Organ::DeltaNetControl`]: `DecayScrub` (`in_proj_a`, `A_log`/`dt_bias`-weighted)
+/// and `WriteShield` (`in_proj_b`, shielded against `in_proj_a`, `in_proj_z`, and unshielded heads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeltaNetActuation {
+    DecayScrub {
+        flush_heads: Vec<usize>,
+        lock_heads: Vec<usize>,
+    },
+    WriteShield {
+        shield_heads: Vec<usize>,
+    },
+}
+
+#[derive(Deserialize)]
+struct RawDownstreamMlpTarget {
+    upstream_mlp: LayerIndex,
+    target_mlp: LayerIndex,
+}
+
+/// Sealed causal `(MLP u -> MLP m)` target enforcing `upstream_mlp < target_mlp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawDownstreamMlpTarget")]
+pub struct DownstreamMlpTarget {
+    upstream_mlp: LayerIndex,
+    target_mlp: LayerIndex,
+}
+
+impl DownstreamMlpTarget {
+    pub fn new(upstream_mlp: LayerIndex, target_mlp: LayerIndex) -> Result<Self, V2CompilerError> {
+        if upstream_mlp >= target_mlp {
+            return Err(V2CompilerError::NonCausalLayerHop {
+                rule: "DownstreamMlpTarget".to_string(),
+                upstream: upstream_mlp.get(),
+                downstream: target_mlp.get(),
+            });
+        }
+        Ok(Self {
+            upstream_mlp,
+            target_mlp,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn adjacent_after(upstream_mlp: LayerIndex) -> Self {
+        Self {
+            upstream_mlp,
+            target_mlp: LayerIndex::new(upstream_mlp.get() + 1),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn upstream_mlp(self) -> LayerIndex {
+        self.upstream_mlp
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn target_mlp(self) -> LayerIndex {
+        self.target_mlp
+    }
+}
+
+impl TryFrom<RawDownstreamMlpTarget> for DownstreamMlpTarget {
+    type Error = V2CompilerError;
+    fn try_from(raw: RawDownstreamMlpTarget) -> Result<Self, Self::Error> {
+        Self::new(raw.upstream_mlp, raw.target_mlp)
+    }
+}
+
+/// All-isometric 2-slot `SO(d)` 6-Organ hardware mechanism algebra (`OneSlotOrgan` eliminated).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Organ {
+    /// 1. 2-slot `SO(d)` residual tangent rotation (`0 / +θ` on `Locus`; `-θ / 0 / +θ` on `Axis`).
+    #[serde(alias = "SignedTernaryFork")]
+    ResidualRotation {
+        #[serde(alias = "layer_idx")]
+        layer: LayerIndex,
+        #[serde(alias = "branch_axis_dir")]
+        target_dir: Vec<f64>,
+        angle: ChordalAngleRad,
+    },
+    /// 2. 2-slot `SO(d)` submerged GQA pointer-bus query / head-gate steering (`∈ ker(W_V ∪ W_U)`).
+    #[serde(alias = "SubmergedPointerRoute")]
+    SubmergedPointer {
+        window: GqaWindow,
+        actuation: PointerActuation,
+        angle: ChordalAngleRad,
+    },
+    /// 3. 2-slot `SO(d)` submerged `W_K` epistemic axis stamp on a shared [`EpistemicBus`].
+    EpistemicStamp {
+        bus: EpistemicBus,
+        axis: EpistemicAxis,
+        polarity_sign: Sign,
+        angle: ChordalAngleRad,
+    },
+    /// 4. 2-slot `SO(d)` submerged biorthogonal `W_Q` epistemic projection reader on [`EpistemicBus`].
+    EpistemicRead {
+        bus: EpistemicBus,
+        projection: EpistemicProjection,
+        angle: ChordalAngleRad,
+    },
+    /// 5. 2-slot `SO(d)` Gated-DeltaNet controller (`DecayScrub` or `WriteShield`).
+    DeltaNetControl {
+        window: DeltaNetWindow,
+        actuation: DeltaNetActuation,
+        angle: ChordalAngleRad,
+    },
+    /// 6. 2-slot `SO(d)` contrastive cotangent downstream `SwiGLU` reflex-neuron gate clamp.
+    ReflexGateClamp {
+        target: DownstreamMlpTarget,
+        reflex_readout_dir: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        benign_contrast: Option<Locus>,
+        top_k_neurons: usize,
+        angle: ChordalAngleRad,
+    },
+}
+
+impl Organ {
+    /// Physical MLP layer hosting the compiled 2-slot `SO(d)` SwiGLU pair.
+    #[inline]
+    #[must_use]
+    pub const fn host_mlp_layer(&self) -> LayerIndex {
+        match self {
+            Self::ResidualRotation { layer, .. } => *layer,
+            Self::SubmergedPointer { window, .. } => window.upstream_mlp(),
+            Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => {
+                bus.host_mlp_layer()
+            }
+            Self::DeltaNetControl { window, .. } => window.upstream_mlp(),
+            Self::ReflexGateClamp { target, .. } => target.upstream_mlp(),
+        }
+    }
+
+    /// Geodesic chordal rotation angle $\theta \in (0, 1.40]$ of this organ leaf.
+    #[inline]
+    #[must_use]
+    pub const fn angle(&self) -> ChordalAngleRad {
+        match self {
+            Self::ResidualRotation { angle, .. }
+            | Self::SubmergedPointer { angle, .. }
+            | Self::EpistemicStamp { angle, .. }
+            | Self::EpistemicRead { angle, .. }
+            | Self::DeltaNetControl { angle, .. }
+            | Self::ReflexGateClamp { angle, .. } => *angle,
+        }
+    }
+
+    /// Every `Organ` lowers to a 2-slot isometric `SO(d)` Stiefel pair (`required_slot_span == 2`).
+    #[inline]
+    #[must_use]
+    pub const fn required_slot_span(&self) -> usize {
+        2
+    }
+}
+
+/// Paired `(Mode, GrammarCartridgeSpec)` binding inside [`HostSpan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeGrammarBinding {
+    pub mode: Mode,
+    pub grammar: GrammarCartridgeSpec,
+}
+
+impl ModeGrammarBinding {
+    #[must_use]
+    pub const fn new(mode: Mode, grammar: GrammarCartridgeSpec) -> Self {
+        Self { mode, grammar }
+    }
+}
+
+/// Compositional mounting scope attached to a [`super::Circuit`] subtree via `.mounted_on(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSpan {
+    pub mount: MountPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_grammar: Option<ModeGrammarBinding>,
+}
+
+impl Default for HostSpan {
+    fn default() -> Self {
+        Self::permanent_static()
+    }
+}
+
+impl HostSpan {
+    #[must_use]
+    pub const fn permanent_static() -> Self {
+        Self {
+            mount: MountPolicy::PermanentStatic,
+            mode_grammar: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn new(mount: MountPolicy) -> Self {
+        Self {
+            mount,
+            mode_grammar: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn dynamic_bank(bank: CartridgeBank) -> Self {
+        Self::new(MountPolicy::DynamicBank(bank))
+    }
+
+    #[must_use]
+    pub const fn orient_trunk() -> Self {
+        Self::dynamic_bank(CartridgeBank::OrientTrunk)
+    }
+
+    #[must_use]
+    pub const fn prefill_segment(segment: PrefillSegmentKind) -> Self {
+        Self::dynamic_bank(CartridgeBank::PrefillSegment(segment))
+    }
+
+    #[must_use]
+    pub const fn mode_plan(mode: Mode) -> Self {
+        Self::dynamic_bank(CartridgeBank::ModePlan(mode))
+    }
+
+    #[must_use]
+    pub const fn mode_payload(mode: Mode) -> Self {
+        Self::dynamic_bank(CartridgeBank::ModePayload(mode))
+    }
+
+    #[must_use]
+    pub fn with_mode_grammar(mut self, mode: Mode, grammar: GrammarCartridgeSpec) -> Self {
+        self.mode_grammar = if grammar.is_constrained() {
+            Some(ModeGrammarBinding { mode, grammar })
+        } else {
+            None
+        };
+        self
+    }
+}

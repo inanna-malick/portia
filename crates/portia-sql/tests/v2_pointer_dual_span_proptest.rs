@@ -2,9 +2,10 @@
 //! grounding and register disjointness across arbitrary `OpaqueGibberishDungeonSpec` worlds.
 
 use portia_compiler::discovery::gqa_bus::{
-    synthesize_asid_codebook, GqaPointerLayer, MemorySegmentAsid,
+    synthesize_epistemic_codebook, EpistemicAxis, GqaPointerLayer,
 };
 use portia_compiler::ir::regalloc::allocate_neural_registers;
+use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_core::pocket_dsl::RegimeExpr;
@@ -105,7 +106,7 @@ proptest! {
         let cfg = SqlPointerBridgeConfig::qwen35_08b_l18_to_l19(vec![0, 1], vec![2, 3]);
         let fk_deltas = BTreeMap::from([(edge, vec![0.25; gqa.passthrough_dim()])]);
 
-        let dual_prog = build_dual_span_plan_and_sql_pointer_program(
+        let (dual_prog, _) = build_dual_span_plan_and_sql_pointer_program(
             &schema_graph,
             &cfg,
             &fk_deltas,
@@ -114,14 +115,15 @@ proptest! {
         )
         .unwrap();
         let plan = allocate_neural_registers(&dual_prog, 64).unwrap();
-        prop_assert_eq!(plan.allocated_rules.len(), 6);
+        prop_assert_eq!(plan.allocated_wires.len(), 6);
+        prop_assert_eq!(plan.coalesced_groups.len(), 4);
         let mut static_s = BTreeSet::new();
         let mut dyn_s = BTreeSet::new();
-        for r in &plan.allocated_rules {
-            if r.wire_bank_key == "UnifiedStatic" {
-                static_s.extend(r.rel_slot_lo..r.rel_slot_hi);
+        for g in &plan.coalesced_groups {
+            if g.wire_bank_key == "UnifiedStatic" {
+                static_s.extend(g.rel_slot_lo..g.rel_slot_hi);
             } else {
-                dyn_s.extend(r.rel_slot_lo..r.rel_slot_hi);
+                dyn_s.extend(g.rel_slot_lo..g.rel_slot_hi);
             }
         }
         prop_assert!(static_s.is_disjoint(&dyn_s));
@@ -157,8 +159,10 @@ proptest! {
             }
         }
         let v_ptr = normalize_unit_vec(&q_forbid.project_out(&raw_ptr)).unwrap();
-        let codebook = synthesize_asid_codebook(&gqa, &[0, 1], &q_forbid).unwrap();
+        let copy_heads = NonEmptyHeads::validated([0, 1], gqa.num_q_heads).unwrap();
+        let codebook = synthesize_epistemic_codebook(&gqa, &copy_heads, &q_forbid).unwrap();
         prop_assert!(codebook.max_wv_leakage < 1e-12);
+        prop_assert!(codebook.max_cross_axis_crosstalk < 1e-12);
 
         let lex_dim = (seed as usize + inst.true_fk_col.bytes().map(usize::from).sum::<usize>()) % 24;
         let mut h_schema_fk = vec![0.0; d];
@@ -170,9 +174,18 @@ proptest! {
         h_user_comp[60] = 2.2;
         let h_think_decoy = h_schema_fk.clone();
 
-        let w_schema = &codebook.write_key_tags[MemorySegmentAsid::AuthoritativeSchema as usize];
-        let w_think = &codebook.write_key_tags[MemorySegmentAsid::EphemeralScratchpad as usize];
-        let r_schema = &codebook.read_query_selectors[MemorySegmentAsid::AuthoritativeSchema as usize];
+        let w_schema = codebook.write_key_tag(EpistemicAxis::Provenance);
+        let w_think = codebook.write_key_tag(EpistemicAxis::Verification);
+        let r_schema = codebook
+            .project_read_query(
+                &gqa,
+                &copy_heads,
+                &(EpistemicAxis::Provenance - 0.75 * EpistemicAxis::Verification)
+                    .into_projection()
+                    .unwrap(),
+                &q_forbid,
+            )
+            .unwrap();
 
         let h_schema_stamped: Vec<f64> = h_schema_fk.iter().zip(w_schema).map(|(a, b)| a + 4.5 * b).collect();
         let h_think_stamped: Vec<f64> = h_think_decoy.iter().zip(w_think).map(|(a, b)| a + 4.5 * b).collect();

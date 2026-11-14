@@ -1,50 +1,153 @@
-//! Model geometry & activation capture tables consumed by the `v2` lowering pass (`lowering::tables`).
+//! Model geometry, [`CaptureRegistry`], & [`CompiledCircuit`] (`lowering::tables`).
+
+pub use crate::lowering::captures::{
+    AxisCapture, CaptureStageProvenance, KeySpanCapture, LocusCapture, RuleCaptureData,
+};
 
 use crate::concolic::ConcolicDiodeLens;
 use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::discovery::DownstreamSwigluBlock;
-use crate::ir::regalloc::AllocatedIntentRule;
+use crate::error::V2CompilerError;
+use crate::ir::regalloc::{AllocatedCoalescedGroup, AllocatedWireLeaf};
+use crate::ir::{Axis, EpistemicBridgeAudit, KeySpanLocus, Locus, TriggerHandle};
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::StateMatrix;
 use crate::solvers::clarabel_ternary::CursorPolarity;
+use crate::solvers::deltanet_control::DeltaNetControlAudit;
 use crate::solvers::deltanet_scrub::DeltaNetGateLayer;
-use crate::solvers::V2SolverConfig;
+use crate::solvers::mlp_control::ReflexClampAudit;
 use crate::wire::WireCartridgeManifestJson;
-use std::collections::BTreeMap;
+use portia_core::LayerIndex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
-/// Captured activations & polarities for a single declarative rule.
-#[derive(Debug, Clone)]
-pub struct RuleCaptureData {
-    pub on_cursor_pre_mlp: StateMatrix,
-    pub polarities: Vec<CursorPolarity>,
-    pub pos_residuals: StateMatrix,
-    pub off_cursor_pre_mlp: StateMatrix,
-    pub q_preserve_gate: Option<OrthonormalSubspace>,
-    pub solver_config: V2SolverConfig,
+/// Linker table binding `(handle_id, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureRegistry {
+    fibers: BTreeMap<(NonZeroU64, LayerIndex), RuleCaptureData>,
+    layers_by_id: BTreeMap<NonZeroU64, BTreeSet<usize>>,
+    key_spans: BTreeMap<(NonZeroU64, LayerIndex), KeySpanCapture>,
 }
 
-impl RuleCaptureData {
-    /// Convenience constructor for standard `+1` positive rules (`StanceRoute`, `AsidSegmentColor`, etc.).
+impl CaptureRegistry {
     #[must_use]
-    pub fn standard_positive(
-        on_cursor_pre_mlp: StateMatrix,
-        pos_residuals: StateMatrix,
-        off_cursor_pre_mlp: StateMatrix,
-        solver_config: V2SolverConfig,
-    ) -> Self {
-        let n = on_cursor_pre_mlp.nrows();
-        Self {
-            on_cursor_pre_mlp,
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind_locus(&mut self, locus: Locus, capture: LocusCapture) -> &mut Self {
+        let n = capture.on_cursor_pre_mlp.nrows();
+        let data = RuleCaptureData {
+            on_cursor_pre_mlp: capture.on_cursor_pre_mlp,
             polarities: vec![CursorPolarity::PlusOne; n],
-            pos_residuals,
-            off_cursor_pre_mlp,
-            q_preserve_gate: None,
-            solver_config,
+            pos_residuals: capture.pos_residuals,
+            off_cursor_pre_mlp: capture.off_cursor_pre_mlp,
+            q_preserve_gate: capture.q_preserve_gate,
+            solver_config: capture.solver_config,
+            stage_provenance: capture.stage_provenance,
+        };
+        self.insert_raw(locus.id(), capture.layer, data);
+        self
+    }
+
+    pub fn bind_axis(&mut self, axis: Axis, capture: AxisCapture) -> &mut Self {
+        let data = RuleCaptureData {
+            on_cursor_pre_mlp: capture.on_cursor_pre_mlp,
+            polarities: capture.polarities,
+            pos_residuals: capture.pos_residuals,
+            off_cursor_pre_mlp: capture.off_cursor_pre_mlp,
+            q_preserve_gate: capture.q_preserve_gate,
+            solver_config: capture.solver_config,
+            stage_provenance: capture.stage_provenance,
+        };
+        self.insert_raw(axis.id(), capture.layer, data);
+        self
+    }
+
+    pub fn bind_key_span(&mut self, key_span: KeySpanLocus, capture: KeySpanCapture) -> &mut Self {
+        self.key_spans
+            .insert((key_span.id(), capture.gqa_layer), capture);
+        self
+    }
+
+    pub fn bind_locus_slice(
+        &mut self,
+        locus: Locus,
+        layer: LayerIndex,
+        data: RuleCaptureData,
+    ) -> &mut Self {
+        self.bind_locus(locus, data.at_layer_locus(layer))
+    }
+
+    pub fn bind_axis_slice(
+        &mut self,
+        axis: Axis,
+        layer: LayerIndex,
+        data: RuleCaptureData,
+    ) -> Result<&mut Self, V2CompilerError> {
+        let cap = data.at_layer_axis(layer)?;
+        Ok(self.bind_axis(axis, cap))
+    }
+
+    fn insert_raw(&mut self, id: NonZeroU64, layer: LayerIndex, data: RuleCaptureData) {
+        self.fibers.insert((id, layer), data);
+        self.layers_by_id.entry(id).or_default().insert(layer.get());
+    }
+
+    pub(crate) fn stamp_stage_provenance_if_arrival(
+        &mut self,
+        trigger: TriggerHandle,
+        layer: LayerIndex,
+        upstream_layers: &BTreeSet<LayerIndex>,
+    ) {
+        if upstream_layers.is_empty() {
+            return;
         }
+        if let Some(cap) = self.fibers.get_mut(&(trigger.raw_id(), layer)) {
+            if matches!(cap.stage_provenance, CaptureStageProvenance::TrunkOnArrival) {
+                cap.stage_provenance = CaptureStageProvenance::AfterUpstreamStages {
+                    mounted_layers: upstream_layers.clone(),
+                };
+            }
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        trigger: TriggerHandle,
+        layer: LayerIndex,
+    ) -> Result<&RuleCaptureData, V2CompilerError> {
+        let id = trigger.raw_id();
+        if let Some(cap) = self.fibers.get(&(id, layer)) {
+            return Ok(cap);
+        }
+        if let Some(bound) = self.layers_by_id.get(&id) {
+            return Err(V2CompilerError::WrongLayerCapture {
+                trigger: trigger.to_string(),
+                requested_layer: layer.get(),
+                bound_layers: bound.iter().copied().collect(),
+            });
+        }
+        Err(V2CompilerError::UnlinkedTrigger {
+            trigger: trigger.to_string(),
+            layer: layer.get(),
+        })
+    }
+
+    pub fn resolve_key_span(
+        &self,
+        key_span: KeySpanLocus,
+        gqa_layer: LayerIndex,
+    ) -> Result<&KeySpanCapture, V2CompilerError> {
+        self.key_spans
+            .get(&(key_span.id(), gqa_layer))
+            .ok_or_else(|| V2CompilerError::UnlinkedKeySpan {
+                key_span: key_span.to_string(),
+                gqa_layer: gqa_layer.get(),
+            })
     }
 }
 
-/// Model hardware geometry tables provided to the `v2` lowering pass.
+/// Model hardware geometry tables provided to `compile_circuit`.
 #[derive(Debug, Clone, Default)]
 pub struct ModelGeometryTables {
     pub model_id: String,
@@ -56,10 +159,16 @@ pub struct ModelGeometryTables {
     pub deltanet_layers: BTreeMap<usize, DeltaNetGateLayer>,
 }
 
-/// Complete compiled `v2` output carrying the wire manifest and white-box concolic `MAP-Elites` lenses.
+/// Complete compiled `v2` output carrying the wire manifest, coalesced groups, audits, & lenses.
 #[derive(Debug, Clone)]
 pub struct CompiledProgramV2 {
-    pub allocated: Vec<AllocatedIntentRule>,
+    pub allocated: Vec<AllocatedWireLeaf>,
+    pub coalesced_groups: Vec<AllocatedCoalescedGroup>,
+    pub epistemic_bridges: Vec<EpistemicBridgeAudit>,
+    pub deltanet_controls: Vec<DeltaNetControlAudit>,
+    pub reflex_clamps: Vec<ReflexClampAudit>,
     pub manifest: WireCartridgeManifestJson,
     pub concolic_lenses: BTreeMap<String, ConcolicDiodeLens>,
 }
+
+pub type CompiledCircuit = CompiledProgramV2;

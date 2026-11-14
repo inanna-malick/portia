@@ -52,7 +52,6 @@ fn simulate_iocraft_keys_and_render(
         if let UiToWorkerMsg::UiMutation(m) = msg {
             match m {
                 UiLocalMutation::SetSidebarMode(mode) => state.set_sidebar_mode(mode),
-                UiLocalMutation::ToggleSchemaDrawer => state.toggle_schema_drawer(),
                 UiLocalMutation::ToggleRawTokenTrace => state.toggle_raw_token_trace(),
                 UiLocalMutation::ToggleInlineTokens => {
                     state.show_inline_token_ids = !state.show_inline_token_ids;
@@ -156,17 +155,19 @@ fn make_obs(
         ask_reply: None,
         steward_auth,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     }
 }
 
 #[test]
-fn default_workspace_launches_in_schema_inspector_or_hidden_without_bpe_noise() {
+fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_drawer_clutter() {
     let empty_state = new_test_state("/var/db/empty.sqlite", vec![]);
     assert!(!empty_state.show_debug_sidebar);
     assert_eq!(empty_state.effective_sidebar_mode(), SidebarMode::Hidden);
     let empty_frame = render_two_pane_tui_frame(&empty_state, 120, 28, false);
     assert!(empty_frame.contains("Workspace · empty.sqlite"));
-    assert!(empty_frame.contains("Enter: send · Tab: schema · Ctrl+T: trace · Ctrl+D: exit"));
+    assert!(empty_frame.contains("Enter: send · Ctrl+T: trace · Ctrl+D: exit"));
+    assert!(!empty_frame.contains("Tab:"));
     assert!(!empty_frame.contains("Esc: quit"));
     assert!(!empty_frame.contains("Schema ("));
     assert!(!empty_frame.contains("PANE 2: CONTEXT WINDOW"));
@@ -174,29 +175,29 @@ fn default_workspace_launches_in_schema_inspector_or_hidden_without_bpe_noise() 
     let mut populated = new_test_state("/srv/data/treasury.sqlite", sample_schema())
         .with_steward_policy_columns(["policy_decision"])
         .with_read_only(true);
+    let welcome_frame = render_two_pane_tui_frame(&populated, 148, 36, false);
+    assert!(welcome_frame.contains("campaigns (3), ledger_entries (42)"));
+
     attach_sample_bpe_spans(&mut populated);
 
     assert!(!populated.show_debug_sidebar);
-    assert_eq!(
-        populated.effective_sidebar_mode(),
-        SidebarMode::SchemaInspector
-    );
+    assert_eq!(populated.effective_sidebar_mode(), SidebarMode::Hidden);
 
     let frame = render_two_pane_tui_frame(&populated, 148, 36, false);
     for expected in [
         "treasury.sqlite",
         "2 tables",
+        "0.8B-Base",
+        "(L22)",
         "READ-ONLY",
-        "Schema (2 tables)",
-        "ledger_entries",
-        "42 rows",
-        "[PK]",
-        "-> campaigns.campaign_id",
-        "[STEWARD]",
-        "[LOCK]",
+        "[View: Full-Width]",
+        "Workspace · treasury.sqlite",
+        "Inspect ledger_entries",
     ] {
         assert!(frame.contains(expected), "missing {expected}");
     }
+    assert!(!frame.contains("Schema (2 tables)"));
+    assert!(!frame.contains("Tab:"));
     assert!(!frame.contains("248045"));
     assert!(!frame.contains("PANE 2: CONTEXT WINDOW"));
 }
@@ -379,33 +380,28 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
 }
 
 #[test]
-fn keyboard_shortcuts_tab_ctrl_b_and_ctrl_t_toggle_schema_and_raw_token_trace() {
+fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema())
         .with_steward_policy_columns(["policy_decision"]);
     attach_sample_bpe_spans(&mut state);
 
     let initial = simulate_iocraft_keys_and_render(&mut state, &[], 144, 32);
-    assert_eq!(state.effective_sidebar_mode(), SidebarMode::SchemaInspector);
-    assert!(initial.contains("Schema (2 tables)"));
+    assert_eq!(state.effective_sidebar_mode(), SidebarMode::Hidden);
+    assert!(initial.contains("[View: Full-Width]"));
     assert!(!initial.contains("248045"));
 
-    let after_tab = simulate_iocraft_keys_and_render(
+    let after_tab_and_ctrl_b = simulate_iocraft_keys_and_render(
         &mut state,
-        &[(KeyCode::Tab, KeyModifiers::NONE)],
+        &[
+            (KeyCode::Tab, KeyModifiers::NONE),
+            (KeyCode::Char('b'), KeyModifiers::CONTROL),
+        ],
         144,
         32,
     );
     assert_eq!(state.effective_sidebar_mode(), SidebarMode::Hidden);
-    assert!(!after_tab.contains("Schema (2 tables)") && !after_tab.contains("248045"));
-
-    let after_ctrl_b = simulate_iocraft_keys_and_render(
-        &mut state,
-        &[(KeyCode::Char('b'), KeyModifiers::CONTROL)],
-        144,
-        32,
-    );
-    assert_eq!(state.effective_sidebar_mode(), SidebarMode::SchemaInspector);
-    assert!(after_ctrl_b.contains("Schema (2 tables)"));
+    assert!(after_tab_and_ctrl_b.contains("[View: Full-Width]"));
+    assert!(!after_tab_and_ctrl_b.contains("248045"));
 
     let after_ctrl_t = simulate_iocraft_keys_and_render(
         &mut state,
@@ -427,14 +423,12 @@ fn keyboard_shortcuts_tab_ctrl_b_and_ctrl_t_toggle_schema_and_raw_token_trace() 
         );
     }
 
-    let back_to_schema = simulate_iocraft_keys_and_render(
+    let back_to_hidden = simulate_iocraft_keys_and_render(
         &mut state,
         &[(KeyCode::Char('t'), KeyModifiers::CONTROL)],
         144,
         32,
     );
-    assert!(
-        !state.show_debug_sidebar && state.effective_sidebar_mode() == SidebarMode::SchemaInspector
-    );
-    assert!(back_to_schema.contains("Schema (2 tables)") && !back_to_schema.contains("248045"));
+    assert!(!state.show_debug_sidebar && state.effective_sidebar_mode() == SidebarMode::Hidden);
+    assert!(back_to_hidden.contains("[View: Full-Width]") && !back_to_hidden.contains("248045"));
 }

@@ -192,26 +192,26 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
         .map(String::from)
         .collect();
     assert_eq!(
-        MountPolicy::ModePlan(Mode::Read).resolve_fallback_wire_key(&legacy_banks),
+        MountPolicy::mode_plan(Mode::Read).resolve_fallback_wire_key(&legacy_banks),
         "ModePayload:Read"
     );
     assert_eq!(
-        MountPolicy::PrefillSegment(PrefillSegmentKind::Schema)
+        MountPolicy::prefill_segment(PrefillSegmentKind::Schema)
             .resolve_fallback_wire_key(&legacy_banks),
         "Base"
     );
     let v2_banks: BTreeSet<String> = verified.banks.keys().cloned().collect();
     assert_eq!(
-        MountPolicy::ModePlan(Mode::Read).resolve_fallback_wire_key(&v2_banks),
+        MountPolicy::mode_plan(Mode::Read).resolve_fallback_wire_key(&v2_banks),
         "ModePlan:Read"
     );
     assert_eq!(
-        MountPolicy::PrefillSegment(PrefillSegmentKind::ToolObs)
+        MountPolicy::prefill_segment(PrefillSegmentKind::ToolObs)
             .resolve_fallback_wire_key(&v2_banks),
         "Prefill:ToolObs"
     );
     assert!(
-        !MountPolicy::ModePlan(Mode::Read).co_mounted_with(MountPolicy::DynamicBank(
+        !MountPolicy::mode_plan(Mode::Read).co_mounted_with(MountPolicy::DynamicBank(
             CartridgeBank::ModePayload(Mode::Read)
         ))
     );
@@ -319,6 +319,15 @@ fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
     assert!(receipt.bisimulation_holds);
     assert!(receipt.min_positive_gate_pre_silu >= 2.8);
     assert!(receipt.max_negative_gate_pre_silu <= -7.99);
+    // Honesty contract: this path performs no mode decode, so no decode may be claimed, and the
+    // chordal cosine must be a measurement rather than the old hardcoded `1.0`.
+    assert_eq!(receipt.mode_decode.matches(), 0);
+    assert_eq!(receipt.mode_decode.checked(), 0);
+    assert!(
+        receipt.min_positive_chordal_cosine > 0.99 && receipt.min_positive_chordal_cosine <= 1.0,
+        "measured chordal cosine out of range: {}",
+        receipt.min_positive_chordal_cosine
+    );
     assert!(
         receipt.max_negative_swiglu_leak_l2 < 5e-2,
         "non-cursor SQL syntax tokens must remain unperturbed, got {}",

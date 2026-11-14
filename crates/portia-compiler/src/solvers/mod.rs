@@ -5,7 +5,10 @@ pub mod clarabel_ternary;
 pub mod conic_active_set;
 pub mod conic_qp;
 pub mod conic_subspace;
+pub mod deltanet_control;
 pub mod deltanet_scrub;
+pub mod mlp_control;
+pub mod scale;
 
 use clarabel::algebra::CscMatrix;
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,12 @@ pub struct V2SolverConfig {
     pub lambda_ridge: f64,
     /// Within-class covariance / nuisance dampening weight (default: `15.0`).
     pub gamma_within_cov: f64,
+    /// Cross-lingual / template nuisance directions penalized via diagonal-`P` KKT auxiliary variables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nuisance_cov_rows: Vec<Vec<f64>>,
+    /// Quadratic covariance suppression weight on `nuisance_cov_rows` (default: `0.0`).
+    #[serde(default)]
+    pub gamma_nuisance: f64,
     /// Nullspace policy (`StrictZeroCone` vs. `AlphaEdit+` `BoundedSocSlack`).
     pub nullspace_policy: NullspacePolicy,
 }
@@ -56,6 +65,8 @@ impl Default for V2SolverConfig {
             trust_radius: 28.0,
             lambda_ridge: 2e-3,
             gamma_within_cov: 15.0,
+            nuisance_cov_rows: Vec::new(),
+            gamma_nuisance: 0.0,
             nullspace_policy: NullspacePolicy::StrictZeroCone,
         }
     }

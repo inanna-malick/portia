@@ -20,7 +20,7 @@ use crate::solvers::{NullspacePolicy, V2SolverConfig};
 /// Minimum `n_neg` row count before activating outer KKT cutting-plane generation.
 pub const ACTIVE_SET_MIN_NEG_ROWS: usize = 96;
 const ACTIVE_SET_BATCH_SIZE: usize = 64;
-const ACTIVE_SET_MAX_ROUNDS: usize = 8;
+const ACTIVE_SET_MAX_ROUNDS: usize = 24;
 const INACTIVE_VIOLATION_TOL: f64 = 1e-9;
 
 #[allow(clippy::too_many_arguments)]

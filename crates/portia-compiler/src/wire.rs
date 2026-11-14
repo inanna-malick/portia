@@ -1,7 +1,14 @@
 //! Runtime JSON wire format (`wire`) consumed by `scripts/portia_qwen_stdio_worker.py` and `portia-cli`.
 
 use crate::error::V2CompilerError;
+use crate::ir::EpistemicBridgeAudit;
 use crate::numerics::{dot_f64, silu_f64};
+use crate::solvers::deltanet_control::DeltaNetControlAudit;
+use crate::solvers::mlp_control::ReflexClampAudit;
+use crate::wire_layer::LayerMap;
+pub use crate::wire_receipt::{
+    ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,
+};
 use half::bf16;
 use portia_core::{GrammarCartridgeSpec, Mode, MountPolicy, PenOwner};
 use serde::{Deserialize, Serialize};
@@ -135,47 +142,28 @@ impl WireSlotEntryJson {
         base_intermediate_size: usize,
     ) -> Result<Self, V2CompilerError> {
         let Some(first) = slots.first() else {
-            return Err(V2CompilerError::WireIntegrity(
-                "cannot pack empty CompiledSlotBf16 slice".to_string(),
-            ));
+            return Err(V2CompilerError::WireIntegrity("cannot pack empty CompiledSlotBf16 slice".to_string()));
         };
-        let d = first.hidden_dim();
-        let span = slots.len();
+        let (d, span) = (first.hidden_dim(), slots.len());
         for (i, s) in slots.iter().enumerate() {
             if s.slot_offset != first.slot_offset + i {
                 return Err(V2CompilerError::WireIntegrity(format!(
-                    "non-contiguous slot offsets: expected {}, got {}",
-                    first.slot_offset + i,
-                    s.slot_offset
+                    "non-contiguous slot offsets: expected {}, got {}", first.slot_offset + i, s.slot_offset
                 )));
             }
             if s.hidden_dim() != d || s.w_up.len() != d || s.w_down.len() != d {
                 return Err(V2CompilerError::DimensionMismatch {
-                    context: "WireSlotEntryJson::from_contiguous_slots",
-                    expected: d,
-                    actual: s.hidden_dim(),
+                    context: "WireSlotEntryJson::from_contiguous_slots", expected: d, actual: s.hidden_dim(),
                 });
             }
         }
-
-        let w_gate = slots
-            .iter()
-            .map(|s| s.w_gate.iter().map(|v| v.to_f32()).collect())
-            .collect();
-        let w_up = slots
-            .iter()
-            .map(|s| s.w_up.iter().map(|v| v.to_f32()).collect())
-            .collect();
-        let w_down = (0..d)
-            .map(|row_i| slots.iter().map(|s| s.w_down[row_i].to_f32()).collect())
-            .collect();
-
+        let w_gate = slots.iter().map(|s| s.w_gate.iter().map(|v| v.to_f32()).collect()).collect();
+        let w_up = slots.iter().map(|s| s.w_up.iter().map(|v| v.to_f32()).collect()).collect();
+        let w_down = (0..d).map(|r| slots.iter().map(|s| s.w_down[r].to_f32()).collect()).collect();
         Ok(Self {
             slot_lo: base_intermediate_size + first.slot_offset,
             slot_hi: base_intermediate_size + first.slot_offset + span,
-            w_gate,
-            w_up,
-            w_down,
+            w_gate, w_up, w_down,
         })
     }
 }
@@ -198,9 +186,24 @@ pub struct WireBisimulationReceipt {
     pub max_negative_gate_pre_silu: f64,
     pub max_negative_swiglu_leak_l2: f64,
     pub min_positive_chordal_cosine: f64,
-    pub decoded_mode_matches: usize,
-    pub residual_source: String,
+    #[serde(flatten)]
+    pub mode_decode: ModeDecodeAudit,
+    pub residual_source: ResidualSource,
     pub bisimulation_holds: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epistemic_bridges: Vec<EpistemicBridgeAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltanet_controls: Vec<DeltaNetControlAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflex_clamps: Vec<ReflexClampAudit>,
+}
+
+impl WireBisimulationReceipt {
+    /// Compute the authoritative acceptance summary across gate, leakage, mode-decode, and all organ sub-audits.
+    #[must_use]
+    pub fn compute_acceptance(&self) -> ReceiptAcceptanceSummary {
+        crate::wire_receipt::compute_receipt_acceptance(self)
+    }
 }
 
 fn default_base_inter() -> usize {
@@ -217,10 +220,14 @@ pub struct WireCartridgeManifestJson {
     #[serde(default = "default_base_inter")]
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
-    #[serde(default)]
-    pub banks: BTreeMap<String, BTreeMap<String, Vec<WireSlotEntryJson>>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub permanent_static: BTreeMap<String, Vec<WireSlotEntryJson>>,
+    #[serde(default, with = "crate::wire_layer::banks_keyed_by_layer")]
+    pub banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::wire_layer::keyed_by_layer"
+    )]
+    pub permanent_static: LayerMap<Vec<WireSlotEntryJson>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mode_grammars: BTreeMap<String, GrammarCartridgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +271,7 @@ impl WireCartridgeManifestJson {
         Ok(parsed)
     }
 
-    /// Verify bounds, non-overlapping slot intervals, and consistent hidden dimension across all banks.
+    /// Verify bounds, non-overlapping slot intervals, a self-consistent receipt, and a consistent `d`.
     pub fn verify_schema_integrity(&self) -> Result<(), V2CompilerError> {
         self.model_family()?;
         if self.widened_slots == 0 || self.base_intermediate_size == 0 {
@@ -275,15 +282,10 @@ impl WireCartridgeManifestJson {
         let base_m = self.base_intermediate_size;
         let max_slot = base_m + self.widened_slots;
         let mut inferred_d: Option<usize> = None;
-        let mut static_by_layer: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut static_by_layer: LayerMap<BTreeSet<usize>> = BTreeMap::new();
 
         for (l_key, entries) in &self.permanent_static {
-            if l_key.parse::<usize>().is_err() {
-                return Err(V2CompilerError::WireIntegrity(format!(
-                    "non-numeric layer key {l_key:?}"
-                )));
-            }
-            let used = static_by_layer.entry(l_key.clone()).or_default();
+            let used = static_by_layer.entry(*l_key).or_default();
             for e in entries {
                 if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
                     return Err(V2CompilerError::WireIntegrity(format!(
@@ -306,11 +308,6 @@ impl WireCartridgeManifestJson {
         for (bank_key, layers) in &self.banks {
             let _ = parse_mount_policy_and_pen(bank_key)?;
             for (l_key, entries) in layers {
-                if l_key.parse::<usize>().is_err() {
-                    return Err(V2CompilerError::WireIntegrity(format!(
-                        "non-numeric layer key {l_key:?}"
-                    )));
-                }
                 let mut used = BTreeSet::new();
                 let st_slots = static_by_layer.get(l_key);
                 for e in entries {
@@ -330,6 +327,13 @@ impl WireCartridgeManifestJson {
                         }
                     }
                 }
+            }
+        }
+        if let Some(rcpt) = &self.bisimulation_receipt {
+            if rcpt.bisimulation_holds && !rcpt.compute_acceptance().all_passed() {
+                return Err(V2CompilerError::WireIntegrity(
+                    "bisimulation_receipt claims bisimulation_holds=true while compute_acceptance() failed".to_string(),
+                ));
             }
         }
         Ok(())

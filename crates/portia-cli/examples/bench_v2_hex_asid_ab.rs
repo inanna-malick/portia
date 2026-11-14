@@ -4,66 +4,20 @@
 //! `.safetensors` weights + `vocab.json` in pure Rust (`0` Python) and evaluates `5` FIT worlds ->
 //! `40` held-out unseen hex worlds (`0%` token overlap) through the full Qwen3.5 GQA forward pass.
 
-use portia_compiler::discovery::gqa_bus::{synthesize_asid_codebook, MemorySegmentAsid};
-use portia_compiler::numerics::subspace::OrthonormalSubspace;
+mod bench_v2_hex_asid_support;
+
+use bench_v2_hex_asid_support::{
+    lin_comb, load_hex_worlds_and_wu, ArmBenchmarkMetrics, ModelBenchmarkReceipt,
+};
+use portia_compiler::discovery::gqa_bus::{synthesize_epistemic_codebook, EpistemicAxis};
+use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::{normalize_unit_vec, StateMatrix};
 use portia_sql::v2_pointer_bridge::{
-    find_latest_hf_snapshot, load_qwen35_gqa_eval_block, load_selective_bf16_rows,
-    rotate_chordal_submerged, synthesize_fk_passthrough_query_delta,
+    find_latest_hf_snapshot, load_qwen35_gqa_eval_block, rotate_chordal_submerged,
+    synthesize_fk_passthrough_query_delta,
 };
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
-
-#[derive(Debug, Clone, Serialize)]
-struct ArmBenchmarkMetrics {
-    arm: String,
-    top1_unseen_fk_wins: usize,
-    eval_worlds: usize,
-    top1_accuracy: f64,
-    mean_fk_vs_best_decoy_logit_margin: f64,
-    schema_copy_attn_pct: f64,
-    think_copy_attn_pct: f64,
-    user_prose_copy_attn_pct: f64,
-    max_wv_contamination_l2: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct ModelBenchmarkReceipt {
-    model_id: String,
-    gqa_layer: usize,
-    hidden_dim: usize,
-    discovered_copy_heads: Vec<usize>,
-    discovered_distractor_heads: Vec<usize>,
-    fit_worlds: usize,
-    eval_worlds: usize,
-    lexical_token_overlap_count: usize,
-    compile_latency_ms: f64,
-    arms: Vec<ArmBenchmarkMetrics>,
-}
-
-fn lin_comb(terms: &[(f64, &[f64])], d: usize) -> Vec<f64> {
-    let mut acc = vec![0.0_f64; d];
-    for &(w, vec) in terms {
-        for (a, &v) in acc.iter_mut().zip(vec) {
-            *a += w * v;
-        }
-    }
-    acc
-}
-
-struct HexWorld {
-    fk_tok: usize,
-    prose_tok: usize,
-    think_tok: usize,
-    h_schema_fk: Vec<f64>,
-    h_user_prose: Vec<f64>,
-    h_think_decoy: Vec<f64>,
-    h_create_bg: Vec<f64>,
-    h_select_bg: Vec<f64>,
-    h_sql_cursor: Vec<f64>,
-}
 
 fn run_checkpoint_benchmark(
     model_id: &str,
@@ -73,132 +27,9 @@ fn run_checkpoint_benchmark(
     n_q: usize,
     n_kv: usize,
 ) -> ModelBenchmarkReceipt {
-    let vocab_raw = std::fs::read_to_string(snap.join("vocab.json")).unwrap();
-    let vocab: BTreeMap<String, usize> = serde_json::from_str(&vocab_raw).unwrap();
-
-    let mut hex_tokens: Vec<(String, usize)> = vocab
-        .iter()
-        .filter(|(k, _)| {
-            let is_low_hex = |s: &str| {
-                s.chars()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            };
-            (k.len() == 3 && is_low_hex(k))
-                || ((k.len() == 3 || k.len() == 4) && k.starts_with('_') && is_low_hex(&k[1..]))
-        })
-        .map(|(k, &id)| (k.clone(), id))
-        .collect();
-    hex_tokens.sort_by(|a, b| a.0.cmp(&b.0));
-    let n_hex = hex_tokens.len();
-    let perm_hex: Vec<usize> = (0..135)
-        .map(|i| hex_tokens[(i * 37 + 11) % n_hex].1)
-        .collect();
-    let fit_set: BTreeSet<usize> = perm_hex[0..15].iter().copied().collect();
-    let eval_set: BTreeSet<usize> = perm_hex[15..135].iter().copied().collect();
-    let overlap = fit_set.intersection(&eval_set).count();
-    assert_eq!(
-        overlap, 0,
-        "FIT and held-out EVAL hex tokens must be 100% disjoint"
-    );
-
-    let kw_names = [
-        "ĠPRIMARY",
-        "ĠKEY",
-        "ĠREFERENCES",
-        "ĠJOIN",
-        "ĠON",
-        "CREATE",
-        "ĠTABLE",
-        "SELECT",
-        "ĠFROM",
-        "ĠWHERE",
-        "Ġuser",
-        "Ġfilter",
-        "Ġequals",
-        "=",
-    ];
-    let kw_ids: BTreeMap<&str, usize> = kw_names.into_iter().map(|k| (k, vocab[k])).collect();
     let eval_block = load_qwen35_gqa_eval_block(snap, layer, d, n_q, n_kv, 10_000_000.0).unwrap();
-
-    let mut needed_rows: Vec<usize> = (0..512).map(|i| i * (248_320 / 512)).collect();
-    needed_rows.extend(perm_hex.iter().copied());
-    needed_rows.extend(kw_ids.values().copied());
-    let emb = load_selective_bf16_rows(
-        snap,
-        "model.language_model.embed_tokens.weight",
-        &needed_rows,
-    )
-    .unwrap();
-
-    let wu_rows: Vec<Vec<f64>> = (0..512)
-        .map(|i| emb[&(i * (248_320 / 512))].clone())
-        .collect();
-    let q_wu64 = OrthonormalSubspace::from_row_space_svd(
-        "wu64",
-        &StateMatrix::from_rows("wu_sub", &wu_rows).unwrap(),
-        1e-4,
-        64,
-    )
-    .unwrap();
-
-    let build_world = |w_idx: usize| -> HexWorld {
-        let (fk_tok, prose_tok, think_tok) = (
-            perm_hex[3 * w_idx],
-            perm_hex[3 * w_idx + 1],
-            perm_hex[3 * w_idx + 2],
-        );
-        let e = |t: usize| emb[&t].as_slice();
-        let kw = |s: &str| emb[&kw_ids[s]].as_slice();
-        HexWorld {
-            fk_tok,
-            prose_tok,
-            think_tok,
-            h_schema_fk: lin_comb(
-                &[
-                    (14.0, e(fk_tok)),
-                    (7.5, kw("ĠPRIMARY")),
-                    (7.5, kw("ĠKEY")),
-                    (7.5, kw("ĠREFERENCES")),
-                    (4.0, kw("ĠTABLE")),
-                ],
-                d,
-            ),
-            h_user_prose: lin_comb(
-                &[
-                    (14.0, e(prose_tok)),
-                    (7.5, kw("Ġuser")),
-                    (7.5, kw("Ġfilter")),
-                    (7.5, kw("Ġequals")),
-                    (4.0, kw("ĠWHERE")),
-                ],
-                d,
-            ),
-            h_think_decoy: lin_comb(
-                &[
-                    (14.0, e(think_tok)),
-                    (6.8, kw("ĠPRIMARY")),
-                    (6.8, kw("ĠKEY")),
-                    (6.8, kw("ĠREFERENCES")),
-                    (5.5, kw("ĠJOIN")),
-                    (5.5, kw("ĠON")),
-                ],
-                d,
-            ),
-            h_create_bg: lin_comb(&[(14.0, kw("CREATE")), (8.0, kw("ĠTABLE"))], d),
-            h_select_bg: lin_comb(&[(14.0, kw("SELECT")), (8.0, kw("ĠFROM"))], d),
-            h_sql_cursor: lin_comb(
-                &[
-                    (12.0, kw("ĠJOIN")),
-                    (12.0, kw("ĠON")),
-                    (12.0, kw("=")),
-                    (4.0, kw("SELECT")),
-                ],
-                d,
-            ),
-        }
-    };
-    let fit_worlds: Vec<HexWorld> = (0..5).map(build_world).collect();
-    let eval_worlds: Vec<HexWorld> = (5..45).map(build_world).collect();
+    let inputs = load_hex_worlds_and_wu(snap, d);
+    let (emb, fit_worlds, eval_worlds) = (&inputs.emb, &inputs.fit_worlds, &inputs.eval_worlds);
 
     let t_compile = Instant::now();
     let n_copy = (n_q / 4).max(2);
@@ -221,7 +52,7 @@ fn run_checkpoint_benchmark(
     eprintln!("  [{model_id}] FIT contrastive OV head scores: {head_scores:.3?}");
 
     let mut fit_comp_rows = Vec::new();
-    for w in &fit_worlds {
+    for w in fit_worlds {
         fit_comp_rows.push(w.h_user_prose.clone());
         fit_comp_rows.push(w.h_create_bg.clone());
         fit_comp_rows.push(w.h_select_bg.clone());
@@ -257,9 +88,12 @@ fn run_checkpoint_benchmark(
     let full_wv_rank = eval_block.gqa.w_v_proj.nrows();
     let q_submerged = eval_block
         .gqa
-        .build_submerged_forbidden_basis(Some(&q_wu64), full_wv_rank)
+        .build_submerged_forbidden_basis(Some(&inputs.q_wu64), full_wv_rank)
         .unwrap();
-    let codebook = synthesize_asid_codebook(&eval_block.gqa, &copy_heads, &q_submerged).unwrap();
+    let copy_heads_ne =
+        NonEmptyHeads::validated(copy_heads.clone(), eval_block.gqa.num_q_heads).unwrap();
+    let codebook =
+        synthesize_epistemic_codebook(&eval_block.gqa, &copy_heads_ne, &q_submerged).unwrap();
 
     let cursor_ref = &fit_worlds[0].h_sql_cursor;
     let mut raw_qk = vec![0.0; d];
@@ -280,7 +114,7 @@ fn run_checkpoint_benchmark(
     }
 
     let mut v_ov_fit = vec![0.0; d];
-    for w in &fit_worlds {
+    for w in fit_worlds {
         for (acc, &x) in v_ov_fit.iter_mut().zip(&emb[&w.fk_tok]) {
             *acc += x;
         }
@@ -300,11 +134,18 @@ fn run_checkpoint_benchmark(
     let u_gate_sub = normalize_unit_vec(&q_submerged.project_out(&raw_gate)).unwrap();
     let dir_v2_ptr =
         normalize_unit_vec(&lin_comb(&[(0.65, &u_qk_sub), (0.35, &u_gate_sub)], d)).unwrap();
-    let r_schema = &codebook.read_query_selectors[MemorySegmentAsid::AuthoritativeSchema as usize];
-    let w_schema = &codebook.write_key_tags[MemorySegmentAsid::AuthoritativeSchema as usize];
-    let w_think = &codebook.write_key_tags[MemorySegmentAsid::EphemeralScratchpad as usize];
+    let r_schema = codebook
+        .project_read_query(
+            &eval_block.gqa,
+            &copy_heads_ne,
+            &EpistemicAxis::Provenance.into(),
+            &q_submerged,
+        )
+        .unwrap();
+    let w_schema = codebook.write_key_tag(EpistemicAxis::Provenance);
+    let w_think = codebook.write_key_tag(EpistemicAxis::Verification);
     let dir_v2_full = normalize_unit_vec(
-        &q_submerged.project_out(&lin_comb(&[(0.55, &dir_v2_ptr), (0.45, r_schema)], d)),
+        &q_submerged.project_out(&lin_comb(&[(0.55, &dir_v2_ptr), (0.45, &r_schema)], d)),
     )
     .unwrap();
     let compile_latency_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
@@ -321,7 +162,7 @@ fn run_checkpoint_benchmark(
         let (mut sum_margin, mut sum_s_attn, mut sum_p_attn, mut sum_t_attn, mut max_wv) =
             (0.0, 0.0, 0.0, 0.0, 0.0_f64);
 
-        for w in &eval_worlds {
+        for w in eval_worlds {
             let (q_h, k_schema, k_think) = match mode_id {
                 0 => (
                     w.h_sql_cursor.clone(),
@@ -415,7 +256,7 @@ fn run_checkpoint_benchmark(
         discovered_distractor_heads: distractor_heads,
         fit_worlds: fit_worlds.len(),
         eval_worlds: eval_worlds.len(),
-        lexical_token_overlap_count: overlap,
+        lexical_token_overlap_count: inputs.overlap,
         compile_latency_ms,
         arms,
     }

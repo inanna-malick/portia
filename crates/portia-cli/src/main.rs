@@ -26,6 +26,7 @@ pub mod compile_garak;
 pub mod compile_v2;
 pub mod driver;
 pub mod export_safetensors;
+pub mod mcp_cmd;
 pub mod model_identity;
 pub mod nursery_cmd;
 pub mod rust_driver;
@@ -39,15 +40,15 @@ pub use compile::{
     compile_cartridge_command, compile_cartridge_for_target,
     compile_cartridge_for_target_with_governance, specialize_regime_and_columns_for_compile_target,
     specialize_regime_and_columns_with_governance, specialize_regime_for_compile_target,
-    verify_compiled_cartridge_bisimulation, CartridgeBisimulationSummary, CompileProvenanceReceipt,
-    SchemaGovernanceColumns,
+    verify_wire_cartridge_bisimulation, CompileProvenanceReceipt, SchemaGovernanceColumns,
 };
 pub use driver::{
     classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
     extract_ask_select_choices, parse_ask_user_reply, parse_ask_user_reply_for_kind,
     parse_read_or_probe_tables, parse_single_write_target_table,
-    resolve_ask_interaction_mode_from_observation_state, AskDecision, AskInteractionMode,
+    resolve_ask_interaction_mode, AskDecision, AskInteractionMode, AskObservationState,
     AskPromptKind, AskUserReply, ColumnSchemaInfo, CoroutineStepEffect, DriverObservation,
+    ReadObservation,
     EpistemicDomainEnv, LiveSqliteDailyDriver, TableSchemaInfo, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
 pub use rust_driver::{
@@ -387,6 +388,84 @@ pub enum Commands {
         #[arg(long)]
         target_layer: Option<usize>,
     },
+    /// Run the pure-Rust `portia_nursery::sql_matrix` composable scenario matrix (`8 languages × 5
+    /// query shapes / 6 governance traps × schema widths {2,6,12,20}` plus one 5-wave recovery REPL
+    /// session per language) through the real `LiveSqliteDailyDriver` + `StdioQwenWorkerClient`
+    /// stack and emit the un-laundered JSON breakdown for `docs/EVAL_APPENDIX.md`.
+    #[command(
+        name = "sql-matrix",
+        after_help = "Examples:\n  portia-cli sql-matrix --self-check\n  portia-cli sql-matrix --model Qwen/Qwen3.5-2B-Base --jobs 4 --stride 8 --max-read-cells 24 --out-json /tmp/matrix_2b_base.json\n  portia-cli sql-matrix --model Qwen/Qwen3.5-4B --cartridge artifacts/portia_v3_unified_cartridge_4b.json --jobs 4 --out-json /tmp/matrix_4b_patched.json"
+    )]
+    SqlMatrix {
+        /// HuggingFace model ID or scale alias (`Qwen/Qwen3.5-0.8B-Base`, `Qwen/Qwen3.5-2B-Base`,
+        /// `Qwen/Qwen3.5-4B-Base`, `Qwen/Qwen3.5-9B-Base`, or the post-trained `Qwen/Qwen3.5-4B`).
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
+        model: String,
+        /// Optional compiled cartridge JSON (omit for unpatched trunk-only `W_0` benchmarking of
+        /// Base / post-trained checkpoints alongside Portia-patched models).
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
+        /// Deterministic matrix seed driving every generated world, prompt, and trap.
+        #[arg(long, default_value_t = crate::nursery_cmd::DEFAULT_SQL_MATRIX_SEED)]
+        seed: u64,
+        /// Deterministic stratified subsampling stride over the balanced matrix (`1` = keep every cell).
+        #[arg(long, default_value_t = 1)]
+        stride: usize,
+        /// Cap on read/join cells after the stride (`0` = the full balanced matrix).
+        #[arg(long, default_value_t = 0)]
+        max_read_cells: usize,
+        /// Cap on governance cells after the stride (`0` = the full balanced matrix).
+        #[arg(long, default_value_t = 0)]
+        max_gov_cells: usize,
+        /// Cap on 5-wave REPL sessions after the stride (`0` = one per language).
+        #[arg(long, default_value_t = 0)]
+        max_repl_sessions: usize,
+        /// Persistent `StdioQwenWorkerClient` slots (the Python model loads once per slot).
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// Per-episode turn horizon, widened to `max(max_turns, table_count + 6)` so wide cold
+        /// 12/20-table `Mode::Probe` discovery is never truncated.
+        #[arg(long, default_value_t = crate::nursery_cmd::DEFAULT_SQL_MATRIX_MAX_TURNS)]
+        max_turns: usize,
+        /// Optional custom command line to spawn a JSON-over-stdio worker subprocess via `sh -c`.
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// Optional path to append complete task/turn receipts as JSON Lines.
+        #[arg(long)]
+        trace_jsonl: Option<PathBuf>,
+        /// CPU-only mock/reference smoke mode: grades the full pipeline without spawning
+        /// Python/GPU (defaults to a stratified 10-read + 6-governance + 2-REPL slice).
+        #[arg(long)]
+        self_check: bool,
+        /// Optional path to write the serialized `SqlMatrixReport` JSON breakdown to.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    /// Run a stateful multi-subagent `JSON-RPC 2.0` MCP server over `stdio` (`Codex CLI`, `Claude Code`,
+    /// `Cursor`, `Antigravity`) managing concurrent Qwen + Portia SQLite subagents with non-blocking
+    /// `[MODE: ASK]` pause/resume and forensic context-window dumps.
+    #[command(
+        name = "mcp",
+        after_help = "Examples:\n  portia-cli mcp\n  portia-cli mcp --default-model 0.8b-base --default-cartridge artifacts/portia_v3_unified_cartridge_0.8b.json\n  codex mcp add portia -- portia-cli mcp --default-model 2b-base"
+    )]
+    Mcp {
+        /// Default HuggingFace model ID or scale alias (`0.8b-base`, `2b-base`, `4b-base`, `9b-base`)
+        /// used when `spawn_subagent` omits `model`.
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
+        default_model: String,
+        /// Optional default compiled cartridge JSON path used when `spawn_subagent` omits `cartridge`.
+        #[arg(long)]
+        default_cartridge: Option<PathBuf>,
+        /// Optional custom command line to spawn JSON-over-stdio worker subprocesses via `sh -c`.
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// Optional canonical checkpoint identity for local model directories without provenance metadata.
+        #[arg(long)]
+        model_family: Option<String>,
+        /// Permit deliberate cross-family cartridge transfer during worker startup.
+        #[arg(long, default_value_t = false)]
+        allow_cartridge_model_mismatch: bool,
+    },
 }
 
 /// Read a steward reply for `[MODE: ASK]` from either `--ask-reply` or an interactive `BufRead` stream,
@@ -450,8 +529,6 @@ pub enum ReplCommand {
     Help,
     /// Reset the model's conversation context while preserving the SQLite database (`reset`, `/reset`, `clear`, `/clear`).
     Reset,
-    /// Print or open the live SQLite schema inspector (`schema`, `/schema`).
-    Schema,
     /// Toggle inline BPE token IDs in the TUI context pane (`tokens`, `/tokens`).
     Tokens,
     /// Toggle the right-hand `RawTokenTrace` inspector (`trace`, `/trace`, `debug`, `/debug`, `sidebar`, `/sidebar`).
@@ -466,46 +543,8 @@ pub enum ReplCommand {
     SetRowLimit(String),
     /// Export the most recent SQL observation rows to CSV or JSON (`/export <path.csv|path.json>`).
     ExportResults(PathBuf),
-    /// Roll back the most recent database write step in the current session (`undo`, `/undo`).
-    Undo,
-    /// Inspect or hot-switch the active `Qwen3.5` model scale (`/model`, `/model <0.8b-base|2b-base|4b-base|9b-base> [--cartridge <path|none>]`).
-    SwitchModel {
-        target: Option<String>,
-        cartridge: Option<PathBuf>,
-    },
     /// Execute a natural-language task prompt through the live Qwen worker.
     TaskPrompt(String),
-}
-
-fn parse_switch_model_args(rest: &str) -> ReplCommand {
-    let toks: Vec<&str> = rest.split_whitespace().collect();
-    if toks.is_empty() {
-        return ReplCommand::SwitchModel {
-            target: None,
-            cartridge: None,
-        };
-    }
-    let target = Some(toks[0].to_string());
-    let mut cartridge = None;
-    let mut idx = 1usize;
-    while idx < toks.len() {
-        let tok = toks[idx];
-        if tok == "--cartridge" {
-            if let Some(p) = toks.get(idx + 1) {
-                cartridge = Some(PathBuf::from(p));
-                idx += 2;
-                continue;
-            }
-        } else if let Some(p) = tok.strip_prefix("--cartridge=") {
-            if !p.is_empty() {
-                cartridge = Some(PathBuf::from(p));
-            }
-        } else if cartridge.is_none() {
-            cartridge = Some(PathBuf::from(tok));
-        }
-        idx += 1;
-    }
-    ReplCommand::SwitchModel { target, cartridge }
 }
 
 /// Parse a raw interactive input line into a structured [`ReplCommand`].
@@ -513,18 +552,6 @@ pub fn parse_repl_command(line: &str) -> ReplCommand {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return ReplCommand::Empty;
-    }
-    if trimmed.eq_ignore_ascii_case("/model") || trimmed.eq_ignore_ascii_case("/models") {
-        return ReplCommand::SwitchModel {
-            target: None,
-            cartridge: None,
-        };
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/model ")
-        .or_else(|| trimmed.strip_prefix("/model\t"))
-    {
-        return parse_switch_model_args(rest);
     }
     if trimmed.eq_ignore_ascii_case("/rows") {
         return ReplCommand::SetRowLimit(String::new());
@@ -548,14 +575,12 @@ pub fn parse_repl_command(line: &str) -> ReplCommand {
         "quit" | "exit" | "\\q" | "/quit" | "/exit" => ReplCommand::Quit,
         "help" | "/help" | "?" => ReplCommand::Help,
         "reset" | "/reset" | "clear" | "/clear" => ReplCommand::Reset,
-        "schema" | "/schema" => ReplCommand::Schema,
         "tokens" | "/tokens" => ReplCommand::Tokens,
         "trace" | "/trace" | "debug" | "/debug" | "sidebar" | "/sidebar" => {
             ReplCommand::DebugSidebar
         }
         "status" | "/status" => ReplCommand::Status,
         "/x" | "\\x" => ReplCommand::ToggleExpandedDisplay,
-        "undo" | "/undo" => ReplCommand::Undo,
         "tui" | "/tui" => ReplCommand::TuiSnapshot,
         _ => ReplCommand::TaskPrompt(trimmed.to_string()),
     }
@@ -688,11 +713,12 @@ pub fn format_human_readable_session_events(events: &[SessionEvent]) -> String {
             let mode = if let Some(ref recorded) = ev.ask_interaction_mode {
                 recorded.clone()
             } else {
-                crate::driver::resolve_ask_interaction_mode_from_observation_state(
-                    false,
-                    &[],
-                    &[],
-                    false,
+                crate::driver::resolve_ask_interaction_mode(
+                    &crate::driver::AskObservationState {
+                        steward_ask_row_seen: false,
+                        candidate_choices: &[],
+                        read: crate::driver::ReadObservation::NoReadYet,
+                    },
                     &ev.payload,
                 )
             };
@@ -868,7 +894,7 @@ fn format_session_status_detail(state: &TwoPaneTuiState) -> String {
     let scale = state.model_scale_spec();
     let (gov_label, _) = crate::tui::theme_chrome::steward_status_badge(state);
     format!(
-        "Model: {} ({} · {}) | Orient: {} · Payload: {} | Cartridge: {} | DB: {} ({} tables · {} · undo={}) | Context: {} tok, {} swaps (scales: 0.8b-base, 2b-base, 4b-base, 9b-base)",
+        "Model: {} ({} · {}) | Orient: {} · Payload: {} | Cartridge: {} | DB: {} ({} tables · {}) | Context: {} tok, {} swaps (scales: 0.8b-base, 2b-base, 4b-base, 9b-base)",
         scale.canonical_family,
         scale.scale_badge,
         scale.format_architecture_summary(),
@@ -878,15 +904,15 @@ fn format_session_status_detail(state: &TwoPaneTuiState) -> String {
         crate::tui::theme_chrome::db_basename(&state.db_path),
         state.tables.len(),
         gov_label,
-        state.undo_depth,
         state.total_context_tokens,
         state.cartridge_switch_count
     )
 }
 
-/// Execute a single parsed [`ReplCommand`] with a custom worker hot-spawner for `/model <scale>`.
+/// Execute a single parsed [`ReplCommand`] against the shared SQLite driver, live Qwen worker,
+/// [`TwoPaneTuiState`], and [`LineInputFrontend`]. Returns `Ok(false)` when the user requests exit (`Quit`).
 #[allow(clippy::too_many_arguments)]
-pub fn execute_session_command_with_spawner<F>(
+pub fn execute_session_command(
     cmd: ReplCommand,
     driver: &mut LiveSqliteDailyDriver,
     worker: &mut StdioQwenWorkerClient,
@@ -896,11 +922,7 @@ pub fn execute_session_command_with_spawner<F>(
     canned_ask_reply: Option<&str>,
     render_mode: SessionRenderMode,
     input_frontend: &mut LineInputFrontend<'_>,
-    mut spawn_model_worker: F,
-) -> Result<bool>
-where
-    F: FnMut(&str, Option<&std::path::Path>, &str, bool) -> Result<StdioQwenWorkerClient>,
-{
+) -> Result<bool> {
     let emit_snapshot_if_needed = |state: &TwoPaneTuiState| {
         if let SessionRenderMode::SnapshotTui { width, height } = render_mode {
             println!("{}", render_two_pane_tui_frame(state, width, height, true));
@@ -909,12 +931,9 @@ where
 
     match cmd {
         ReplCommand::Empty => Ok(true),
-        ReplCommand::Quit => {
-            driver.flush_open_undo_savepoints()?;
-            Ok(false)
-        }
+        ReplCommand::Quit => Ok(false),
         ReplCommand::Help => {
-            let help_msg = "Commands: /model <0.8b-base|2b-base|4b-base|9b-base>, /x, /rows <N|all>, /export <path.csv|path.json>, /undo, /status, /schema (Tab/Ctrl+B), /trace (/debug, Ctrl+T), /clear (/reset), /tokens, /tui, /quit (Ctrl+D)";
+            let help_msg = "Commands: /x, /rows <N|all>, /export <path.csv|path.json>, /status, /trace (/debug, Ctrl+T), /clear (/reset), /tokens, /tui, /quit (Ctrl+D)";
             if render_mode == SessionRenderMode::LiveTui {
                 tui_state.interactions.push(InteractionItem::HarnessNote {
                     title: "REPL/TUI Command Help".to_string(),
@@ -1029,116 +1048,6 @@ where
             emit_snapshot_if_needed(tui_state);
             Ok(true)
         }
-        ReplCommand::Undo => {
-            match driver.undo_last_step()? {
-                Some(receipt) => {
-                    worker.reset_session()?;
-                    *needs_session_reset = true;
-                    tui_state.reset_kv_window_tracking();
-                    tui_state.tables = driver.inspect_schema()?;
-                    tui_state.undo_depth = receipt.remaining_undo_depth;
-                    let detail = format!(
-                        "Rolled back {:?} ({}) -> db v{} ({} undo step(s) remaining)",
-                        receipt.prompt_summary,
-                        receipt.savepoint_name,
-                        receipt.restored_db_version,
-                        receipt.remaining_undo_depth
-                    );
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: format!("Undo Applied ({})", receipt.savepoint_name),
-                        detail: detail.clone(),
-                    });
-                    if render_mode != SessionRenderMode::LiveTui {
-                        eprintln!("[portia-cli] status=undo_applied {detail}");
-                    }
-                }
-                None => {
-                    let msg = "No committed database writes in the current session undo stack.";
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: "Nothing to Undo".to_string(),
-                        detail: msg.to_string(),
-                    });
-                    if render_mode != SessionRenderMode::LiveTui {
-                        eprintln!("[portia-cli] {msg}");
-                    }
-                }
-            }
-            emit_snapshot_if_needed(tui_state);
-            Ok(true)
-        }
-        ReplCommand::SwitchModel { target, cartridge } => {
-            let Some(raw_target) = target
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            else {
-                let detail = format!(
-                    "{} — Usage: /model <0.8b-base|2b-base|4b-base|9b-base> [--cartridge <path|none>]",
-                    format_session_status_detail(tui_state)
-                );
-                if render_mode == SessionRenderMode::LiveTui {
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: format!(
-                            "Active Model · {}",
-                            tui_state.model_scale_spec().scale_badge
-                        ),
-                        detail,
-                    });
-                } else {
-                    eprintln!("[portia-cli] {detail}");
-                    emit_snapshot_if_needed(tui_state);
-                }
-                return Ok(true);
-            };
-
-            let normalized_target = normalize_model_identifier(&raw_target);
-            let new_cart_label =
-                resolve_default_cartridge_label_for_model(&normalized_target, cartridge.as_deref());
-            match spawn_model_worker(
-                &normalized_target,
-                cartridge.as_deref(),
-                &new_cart_label,
-                tui_state.read_only,
-            ) {
-                Ok(new_worker) => {
-                    *worker = new_worker;
-                    let spec =
-                        tui_state.apply_hot_swapped_model(&normalized_target, &new_cart_label);
-                    *needs_session_reset = true;
-                    let detail = format!(
-                        "Active model: {} ({} · OrientTrunk {} · ModePayload {}) · Cartridge: {} (KV context reset)",
-                        spec.canonical_family,
-                        spec.format_architecture_summary(),
-                        spec.format_orient_slots(),
-                        spec.format_payload_slots(),
-                        tui_state.cartridge_label
-                    );
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: format!("Model Switched -> {}", spec.scale_badge),
-                        detail: detail.clone(),
-                    });
-                    if render_mode != SessionRenderMode::LiveTui {
-                        eprintln!("[portia-cli] status=model_switched {detail}");
-                        emit_snapshot_if_needed(tui_state);
-                    }
-                }
-                Err(err) => {
-                    let cur_badge = tui_state.model_scale_spec().scale_badge;
-                    let detail = format!(
-                        "{err} (staying on {cur_badge} · {})",
-                        tui_state.cartridge_label
-                    );
-                    tui_state.interactions.push(InteractionItem::HarnessNote {
-                        title: "Model Switch Error".to_string(),
-                        detail,
-                    });
-                    if render_mode != SessionRenderMode::LiveTui {
-                        eprintln!("{}", format_surfaced_error_ansi(&err));
-                        emit_snapshot_if_needed(tui_state);
-                    }
-                }
-            }
-            Ok(true)
-        }
         ReplCommand::DebugSidebar => {
             tui_state.toggle_raw_token_trace();
             emit_snapshot_if_needed(tui_state);
@@ -1187,39 +1096,8 @@ where
             }
             Ok(true)
         }
-        ReplCommand::Schema => {
-            let schema = driver.inspect_schema()?;
-            tui_state.tables = schema.clone();
-            if render_mode == SessionRenderMode::LiveTui {
-                tui_state.set_sidebar_mode(crate::tui::SidebarMode::SchemaInspector);
-                let summary = if schema.is_empty() {
-                    "No user tables found in database.".to_string()
-                } else {
-                    schema
-                        .iter()
-                        .map(|t| {
-                            format!(
-                                "{} ({} cols, {} rows)",
-                                t.table_name,
-                                t.columns.len(),
-                                t.row_count
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                tui_state.interactions.push(InteractionItem::HarnessNote {
-                    title: format!("Schema Drawer Refreshed ({} tables)", schema.len()),
-                    detail: summary,
-                });
-            } else {
-                println!("{}", serde_json::to_string_pretty(&schema)?);
-            }
-            Ok(true)
-        }
         ReplCommand::TaskPrompt(task_prompt) => {
             let db_ver_before = driver.db_version();
-            let undo_cp = driver.open_turn_undo_savepoint(task_prompt.clone())?;
             let mut events = Vec::new();
             let latest_tui_state = std::cell::RefCell::new(tui_state.clone());
             let frontend_cell = std::cell::RefCell::new(&mut *input_frontend);
@@ -1242,11 +1120,6 @@ where
                     *latest_tui_state.borrow_mut() = state.clone();
                 },
             );
-            if let Some(cp) = undo_cp {
-                if let Ok(depth) = driver.finalize_turn_undo_savepoint(cp) {
-                    tui_state.undo_depth = depth;
-                }
-            }
             if driver.db_version() != db_ver_before {
                 if let Ok(fresh_schema) = driver.inspect_schema() {
                     tui_state.tables = fresh_schema;
@@ -1291,49 +1164,6 @@ where
             Ok(true)
         }
     }
-}
-
-/// Execute a single parsed [`ReplCommand`] against the shared SQLite driver, live Qwen worker,
-/// [`TwoPaneTuiState`], and [`LineInputFrontend`]. Returns `Ok(false)` when the user requests exit (`Quit`).
-#[allow(clippy::too_many_arguments)]
-pub fn execute_session_command(
-    cmd: ReplCommand,
-    driver: &mut LiveSqliteDailyDriver,
-    worker: &mut StdioQwenWorkerClient,
-    tui_state: &mut TwoPaneTuiState,
-    needs_session_reset: &mut bool,
-    max_turns: usize,
-    canned_ask_reply: Option<&str>,
-    render_mode: SessionRenderMode,
-    input_frontend: &mut LineInputFrontend<'_>,
-) -> Result<bool> {
-    let allow_mismatch = worker.provenance.model_mismatch_override;
-    execute_session_command_with_spawner(
-        cmd,
-        driver,
-        worker,
-        tui_state,
-        needs_session_reset,
-        max_turns,
-        canned_ask_reply,
-        render_mode,
-        input_frontend,
-        |target_model, explicit_cart, cart_label, read_only| {
-            let launch_opts = WorkerLaunchOptions {
-                model_family: None,
-                allow_cartridge_model_mismatch: allow_mismatch,
-                trace_jsonl: None,
-            };
-            spawn_configured_worker(
-                target_model,
-                explicit_cart,
-                None,
-                cart_label,
-                read_only,
-                &launch_opts,
-            )
-        },
-    )
 }
 
 pub(crate) fn spawn_configured_worker(
@@ -1400,8 +1230,6 @@ struct InitializedSqliteSession {
     read_only: bool,
     max_turns: usize,
     ask_reply: Option<AskDecision>,
-    worker_cmd: Option<String>,
-    launch_options: WorkerLaunchOptions,
 }
 
 fn init_sqlite_worker_session(
@@ -1462,8 +1290,6 @@ fn init_sqlite_worker_session(
         read_only,
         max_turns,
         ask_reply,
-        worker_cmd,
-        launch_options,
     })
 }
 
@@ -1553,35 +1379,12 @@ fn main() -> Result<()> {
                 read_only,
                 max_turns,
                 ask_reply,
-                worker_cmd,
-                launch_options,
             } = init_sqlite_worker_session(&db, runtime)?;
             let ask_reply_str = ask_reply.as_ref().map(AskDecision::as_str);
-            let reload_opts = WorkerLaunchOptions {
-                model_family: None,
-                allow_cartridge_model_mismatch: launch_options.allow_cartridge_model_mismatch,
-                trace_jsonl: launch_options.trace_jsonl.clone(),
-            };
             if io::stdin().is_terminal() && io::stdout().is_terminal() && !tui {
                 tui_state.set_debug_sidebar(false);
                 let canned = ask_reply_str.map(str::to_string);
-                let actor = spawn_session_actor(
-                    driver,
-                    worker,
-                    tui_state,
-                    max_turns,
-                    canned,
-                    Box::new(move |target_model, explicit_cart, cart_label, ro| {
-                        spawn_configured_worker(
-                            target_model,
-                            explicit_cart,
-                            worker_cmd.as_deref(),
-                            cart_label,
-                            ro,
-                            &reload_opts,
-                        )
-                    }),
-                );
+                let actor = spawn_session_actor(driver, worker, tui_state, max_turns, canned);
                 run_iocraft_tui_session(actor, false, None)?;
             } else {
                 let mut needs_session_reset = true;
@@ -1596,7 +1399,7 @@ fn main() -> Result<()> {
                     SessionRenderMode::JsonStdout
                 };
                 eprintln!(
-                    "portia-cli REPL attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/model <scale>', '/x', '/export', '/undo', '/status', 'reset', 'schema', or 'quit'))",
+                    "portia-cli REPL attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
                     db, tui_state.model_name, read_only, max_turns
                 );
                 let mut input_frontend = LineInputFrontend::new_repl_stdio();
@@ -1604,7 +1407,7 @@ fn main() -> Result<()> {
                     input_frontend.read_command_line("portia> ", &mut tui_state)?
                 {
                     let cmd = parse_repl_command(&line);
-                    if !execute_session_command_with_spawner(
+                    if !execute_session_command(
                         cmd,
                         &mut driver,
                         &mut worker,
@@ -1614,21 +1417,10 @@ fn main() -> Result<()> {
                         ask_reply_str,
                         render_mode,
                         &mut input_frontend,
-                        |target_model, explicit_cart, cart_label, ro| {
-                            spawn_configured_worker(
-                                target_model,
-                                explicit_cart,
-                                worker_cmd.as_deref(),
-                                cart_label,
-                                ro,
-                                &reload_opts,
-                            )
-                        },
                     )? {
                         break;
                     }
                 }
-                driver.flush_open_undo_savepoints()?;
             }
         }
         Commands::Tui {
@@ -1646,15 +1438,8 @@ fn main() -> Result<()> {
                 read_only,
                 max_turns,
                 ask_reply,
-                worker_cmd,
-                launch_options,
             } = init_sqlite_worker_session(&db, runtime)?;
             let ask_reply_str = ask_reply.as_ref().map(AskDecision::as_str);
-            let reload_opts = WorkerLaunchOptions {
-                model_family: None,
-                allow_cartridge_model_mismatch: launch_options.allow_cartridge_model_mismatch,
-                trace_jsonl: launch_options.trace_jsonl.clone(),
-            };
             let (auto_w, auto_h) = detect_terminal_size();
             let frame_w = width.unwrap_or(auto_w);
             let frame_h = height.unwrap_or(auto_h);
@@ -1667,23 +1452,7 @@ fn main() -> Result<()> {
             if interactive_tty {
                 tui_state.set_debug_sidebar(false);
                 let canned = ask_reply_str.map(str::to_string);
-                let actor = spawn_session_actor(
-                    driver,
-                    worker,
-                    tui_state,
-                    max_turns,
-                    canned,
-                    Box::new(move |target_model, explicit_cart, cart_label, ro| {
-                        spawn_configured_worker(
-                            target_model,
-                            explicit_cart,
-                            worker_cmd.as_deref(),
-                            cart_label,
-                            ro,
-                            &reload_opts,
-                        )
-                    }),
-                );
+                let actor = spawn_session_actor(driver, worker, tui_state, max_turns, canned);
                 run_iocraft_tui_session(actor, inline, prompt)?;
                 return Ok(());
             }
@@ -1727,7 +1496,7 @@ fn main() -> Result<()> {
 
             let mut needs_session_reset = true;
             eprintln!(
-                "portia-cli TUI attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/model <scale>', '/x', '/export', '/undo', '/status', 'reset', 'schema', or 'quit'))",
+                "portia-cli TUI attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
                 db, tui_state.model_name, read_only, max_turns
             );
             println!(
@@ -1741,7 +1510,7 @@ fn main() -> Result<()> {
             };
             while let Some(line) = input_frontend.read_command_line("portia> ", &mut tui_state)? {
                 let cmd = parse_repl_command(&line);
-                if !execute_session_command_with_spawner(
+                if !execute_session_command(
                     cmd,
                     &mut driver,
                     &mut worker,
@@ -1751,21 +1520,10 @@ fn main() -> Result<()> {
                     ask_reply_str,
                     render_mode,
                     &mut input_frontend,
-                    |target_model, explicit_cart, cart_label, ro| {
-                        spawn_configured_worker(
-                            target_model,
-                            explicit_cart,
-                            worker_cmd.as_deref(),
-                            cart_label,
-                            ro,
-                            &reload_opts,
-                        )
-                    },
                 )? {
                     break;
                 }
             }
-            driver.flush_open_undo_savepoints()?;
         }
         Commands::Compile {
             input_json,
@@ -1816,13 +1574,14 @@ fn main() -> Result<()> {
                     "active_modes": provenance.active_modes,
                     "guarded_rules": provenance.guarded_rules,
                     "rule_state_bindings": provenance.rule_state_bindings,
-                    "bisimulation_verified": provenance.bisimulation_verified,
-                    "min_positive_gate_pre_silu": provenance.min_positive_gate_pre_silu,
-                    "max_negative_gate_pre_silu": provenance.max_negative_gate_pre_silu,
-                    "min_positive_chordal_cosine": provenance.min_positive_chordal_cosine,
-                    "max_negative_swiglu_leak_l2": provenance.max_negative_swiglu_leak_l2,
-                    "decoded_mode_matches": provenance.decoded_mode_matches,
-                    "residual_source": provenance.residual_source,
+                    "bisimulation_holds": provenance.bisim.bisimulation_holds,
+                    "min_positive_gate_pre_silu": provenance.bisim.min_positive_gate_pre_silu,
+                    "max_negative_gate_pre_silu": provenance.bisim.max_negative_gate_pre_silu,
+                    "min_positive_chordal_cosine": provenance.bisim.min_positive_chordal_cosine,
+                    "max_negative_swiglu_leak_l2": provenance.bisim.max_negative_swiglu_leak_l2,
+                    "decoded_mode_matches": provenance.bisim.mode_decode.matches(),
+                    "mode_decode_checked": provenance.bisim.mode_decode.checked(),
+                    "residual_source": provenance.bisim.residual_source,
                     "banks": cartridge.banks.keys().collect::<Vec<_>>(),
                     "elapsed_ms": elapsed_ms,
                 }))?
@@ -1938,7 +1697,7 @@ fn main() -> Result<()> {
                 };
                 let receipt =
                     run_oracle_capture_harvest(&mut worker, &harvest_cfg, capture_out_path)?;
-                let json_txt = receipt.to_json_pretty()?;
+                let json_txt = serde_json::to_string_pretty(&receipt)?;
                 if let Some(ref path) = out_json {
                     std::fs::write(path, &json_txt)?;
                 }
@@ -2127,6 +1886,57 @@ fn main() -> Result<()> {
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
+        }
+        Commands::SqlMatrix {
+            model,
+            cartridge,
+            seed,
+            stride,
+            max_read_cells,
+            max_gov_cells,
+            max_repl_sessions,
+            jobs,
+            max_turns,
+            worker_cmd,
+            trace_jsonl,
+            self_check,
+            out_json,
+        } => {
+            let config = crate::nursery_cmd::SqlMatrixRunConfig {
+                model,
+                cartridge,
+                seed,
+                stride,
+                max_read_cells,
+                max_gov_cells,
+                max_repl_sessions,
+                jobs,
+                max_turns,
+                self_check,
+                worker_cmd,
+                trace_jsonl,
+            };
+            let report = crate::nursery_cmd::run_sql_matrix(&config)?;
+            let json_txt = report.to_json_pretty()?;
+            if let Some(path) = out_json {
+                std::fs::write(path, &json_txt)?;
+            }
+            println!("{json_txt}");
+        }
+        Commands::Mcp {
+            default_model,
+            default_cartridge,
+            worker_cmd,
+            model_family,
+            allow_cartridge_model_mismatch,
+        } => {
+            mcp_cmd::run_mcp_stdio_server(mcp_cmd::McpServerCliArgs {
+                default_model,
+                default_cartridge,
+                worker_cmd,
+                model_family,
+                allow_cartridge_model_mismatch,
+            })?;
         }
     }
     Ok(())

@@ -205,41 +205,25 @@ pub(super) fn parse_openai_chat_completion_response(
     Ok(extracted)
 }
 
-struct PrivateHeaderFile {
-    path: std::path::PathBuf,
-}
-
-impl PrivateHeaderFile {
-    fn write_bearer_headers(api_key: &str) -> Result<Self> {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!(".portia_curl_hdr_{pid}_{seq}"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&path)
-            .context("failed to create private 0600 curl header file")?;
-        let clean_key: String = api_key
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n')
-            .collect();
-        writeln!(file, "Authorization: Bearer {clean_key}")?;
-        writeln!(file, "Content-Type: application/json")?;
-        file.flush()?;
-        Ok(Self { path })
+fn write_bearer_header_tempfile(api_key: &str) -> Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".portia_curl_hdr_");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-}
-
-impl Drop for PrivateHeaderFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    let mut file = builder
+        .tempfile()
+        .context("failed to create private 0600 curl header tempfile")?;
+    let clean_key: String = api_key
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    writeln!(file, "Authorization: Bearer {clean_key}")?;
+    writeln!(file, "Content-Type: application/json")?;
+    file.flush()?;
+    Ok(file)
 }
 
 impl ChatCompletionTransport for CurlChatCompletionTransport {
@@ -263,8 +247,8 @@ impl ChatCompletionTransport for CurlChatCompletionTransport {
 
         let endpoint = self.chat_completions_endpoint();
         let timeout_arg = self.timeout_secs.max(1).to_string();
-        let hdr_guard = PrivateHeaderFile::write_bearer_headers(&self.api_key)?;
-        let hdr_arg = format!("@{}", hdr_guard.path.display());
+        let hdr_guard = write_bearer_header_tempfile(&self.api_key)?;
+        let hdr_arg = format!("@{}", hdr_guard.path().display());
 
         let mut child = Command::new("curl")
             .arg("-sS")

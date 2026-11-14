@@ -4,6 +4,9 @@
 //! **only true suppressor neurons** whose response to a candidate residual write $+\delta\mathbf{h}$
 //! actively opposes the target readout ($\Delta\text{logit} < 0$).
 
+pub mod epistemic_codebook;
+pub mod epistemic_ops;
+pub mod epistemic_types;
 pub mod gqa_bus;
 
 use crate::error::V2CompilerError;

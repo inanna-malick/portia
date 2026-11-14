@@ -3,14 +3,14 @@
 //!   `MixedText` + `TextInput` + `Button` + `Checkbox` component tree supporting both `.fullscreen()`
 //!   split-drawer mode and `--inline` native terminal scrollback mode.
 //! - **Decoupled Background Worker & SQLite Actor ([`session_actor`])**: Runs stdio Qwen inference
-//!   and `rusqlite` transactions on a dedicated OS thread with atomic token-boundary `Esc` / `Ctrl+C`
-//!   cancellation, automatic post-write schema refresh, and SQLite session `/undo` savepoints.
+//!   and `rusqlite` autocommitted writes on a dedicated OS thread with atomic token-boundary
+//!   `Esc` / `Ctrl+C` cancellation and automatic post-write schema refresh.
 //! - **Practical Result Inspection ([`result_table_view`], [`export_data`])**: Aligned Unicode box
 //!   grids, `psql`-style `/x` expanded vertical record cards (`─[ RECORD k ]─`), `/rows <N|all>`,
 //!   and `/export <path.csv|path.json>`.
 //! - **Multi-Scale `Qwen3.5` Geometry ([`model_scale`], [`drawer_view`], [`trace_drawer`])**:
-//!   `0.8B-Base`, `2B-Base`, `4B-Base`, `9B-Base`, and `27B` header badges, `SchemaInspector`
-//!   (`Tab` / `Ctrl+B`), and `RawTokenTrace` (`Ctrl+T` / `/trace`).
+//!   `0.8B-Base`, `2B-Base`, `4B-Base`, `9B-Base`, and `27B` header badges and `RawTokenTrace`
+//!   (`Ctrl+T` / `/trace`).
 
 pub mod app;
 pub mod drawer_view;
@@ -38,7 +38,7 @@ pub mod transcript_view;
 pub use app::{
     compute_pane_column_widths, run_iocraft_tui_session, PortiaTuiApp, PortiaWorkspaceSnapshot,
 };
-pub use drawer_view::{build_right_drawer_lines, build_schema_inspector_lines, RightDrawerPane};
+pub use drawer_view::{build_right_drawer_lines, RightDrawerPane};
 pub use export_data::{
     export_observation_to_path, format_observation_csv, format_observation_json,
     parse_row_display_limit_arg, ExportFormat,
@@ -48,8 +48,7 @@ pub use model_scale::{
     format_cartridge_bank_badge, format_cartridge_bank_badge_for_scale, TuiModelScaleSpec,
 };
 pub use session_actor::{
-    spawn_session_actor, SessionActorHandle, UiLocalMutation, UiToWorkerMsg, WorkerSpawner,
-    WorkerToUiEvent,
+    spawn_session_actor, SessionActorHandle, UiLocalMutation, UiToWorkerMsg, WorkerToUiEvent,
 };
 pub use snapshot::{
     detect_terminal_size, format_surfaced_error_ansi, format_surfaced_error_note,

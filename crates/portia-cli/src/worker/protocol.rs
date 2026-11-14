@@ -139,7 +139,8 @@ pub enum WorkerRequest {
     /// force `" <ORACLE_MODE>]\nPlan:"`, and generate genuine on-policy `Plan:` tokens under `Base`.
     CaptureAndGenerateOnPolicyPlan {
         wire_prefix: String,
-        oracle_mode: String,
+        /// Canonical `[MODE: …]` label (`"PROBE"`, `"RESULT"`, …) — a string on the JSON edge only.
+        oracle_mode: portia_core::WireModeLabel,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_layer: Option<usize>,
         max_plan_tokens: usize,
@@ -305,6 +306,38 @@ pub enum WorkerResponse {
     },
 }
 
+/// Maximum number of `Mode::Read` rows serialized into a single `<tool_response>` wire chunk so a
+/// `SELECT *` against a 50,000-row real-world `.sqlite` table cannot blow out the subagent KV cache.
+pub const MAX_WIRE_OBSERVATION_ROWS: usize = 50;
+
+/// Maximum number of `Mode::Probe` metadata rows serialized into a single `<tool_response>` wire chunk
+/// (large enough for 500-column `PRAGMA table_info` / 500-table `sqlite_master` catalogs).
+pub const MAX_WIRE_PROBE_ROWS: usize = 500;
+
+/// Maximum Unicode scalar values (`char`s) emitted for any single string cell in `<tool_response>`.
+pub const MAX_WIRE_CELL_CHARS: usize = 512;
+
+/// Truncate oversized string cells cleanly on an exact UTF-8 `char` boundary while leaving
+/// numbers, booleans, `null`, and strings of `<= MAX_WIRE_CELL_CHARS` chars untouched.
+#[must_use]
+pub fn truncate_wire_cell_value(val: &serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::String(s) = val else {
+        return val.clone();
+    };
+    if s.len() <= MAX_WIRE_CELL_CHARS {
+        return val.clone();
+    }
+    let mut chars = s.char_indices();
+    let Some((byte_cut, _)) = chars.nth(MAX_WIRE_CELL_CHARS) else {
+        return val.clone();
+    };
+    let total_chars = MAX_WIRE_CELL_CHARS + 1 + chars.count();
+    serde_json::Value::String(format!(
+        "{}… [truncated, total {total_chars} chars]",
+        &s[..byte_cut]
+    ))
+}
+
 /// Format an environment or inquirer observation into the exact `<|im_start|>user\n<tool_response>...`
 /// wire chunk consumed by the worker under `CartridgeBank::Base`.
 ///
@@ -322,21 +355,37 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
         }
     }
 
-    let row_maps: Vec<BTreeMap<String, serde_json::Value>> = obs
-        .rows
+    let total_rows = obs.rows.len();
+    let wire_row_cap = match obs.mode {
+        Mode::Read => MAX_WIRE_OBSERVATION_ROWS,
+        Mode::Probe => MAX_WIRE_PROBE_ROWS,
+        _ => total_rows,
+    };
+    let wire_rows = &obs.rows[..total_rows.min(wire_row_cap)];
+    let rows_exceed_wire_cap = total_rows > wire_rows.len();
+    let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
+
+    let row_maps: Vec<BTreeMap<String, serde_json::Value>> = wire_rows
         .iter()
         .map(|r| {
             let mut map = BTreeMap::new();
             for (col_idx, (col_name, val)) in obs.columns.iter().zip(r.iter()).enumerate() {
+                let wire_val = truncate_wire_cell_value(val);
                 if !map.contains_key(col_name) {
-                    map.insert(col_name.clone(), val.clone());
+                    map.insert(col_name.clone(), wire_val);
                 } else {
-                    map.insert(format!("{}#{}", col_name, col_idx + 1), val.clone());
+                    map.insert(format!("{}#{}", col_name, col_idx + 1), wire_val);
                 }
             }
             map
         })
         .collect();
+    let wire_row_cells = || -> Vec<Vec<serde_json::Value>> {
+        wire_rows
+            .iter()
+            .map(|r| r.iter().map(truncate_wire_cell_value).collect())
+            .collect()
+    };
     let mut env_payload = if !obs.ok {
         serde_json::json!({
             "error": obs.error,
@@ -347,12 +396,12 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
     } else {
         match obs.mode {
             Mode::Probe => {
-                if has_duplicate_columns {
+                let mut payload = if has_duplicate_columns {
                     serde_json::json!({
                         "column_names": obs.columns,
                         "columns": row_maps,
                         "purpose": "schema_probe",
-                        "row_cells": obs.rows,
+                        "row_cells": wire_row_cells(),
                         "status": "OK",
                     })
                 } else {
@@ -361,7 +410,21 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
                         "purpose": "schema_probe",
                         "status": "OK",
                     })
+                };
+                if rows_truncated {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("rows_truncated".into(), serde_json::Value::Bool(true));
+                        obj.insert("returned_rows".into(), serde_json::Value::from(wire_rows.len()));
+                        if rows_exceed_wire_cap {
+                            obj.insert("total_rows_matched".into(), serde_json::Value::from(total_rows));
+                        }
+                        if let Some(ref hit) = obs.execution_limit_hit {
+                            obj.insert("execution_truncated".into(), serde_json::Value::Bool(true));
+                            obj.insert("execution_limit".into(), serde_json::to_value(hit)?);
+                        }
+                    }
                 }
+                payload
             }
             Mode::Read => {
                 let purpose = match obs.operation {
@@ -376,12 +439,12 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
                         }
                     }
                 };
-                if has_duplicate_columns {
+                let mut payload = if has_duplicate_columns {
                     serde_json::json!({
                         "column_names": obs.columns,
                         "purpose": purpose,
-                        "row_cells": obs.rows,
-                        "row_count": row_maps.len(),
+                        "row_cells": wire_row_cells(),
+                        "row_count": total_rows,
                         "rows": row_maps,
                         "status": "OK",
                         "steward_auth": obs.steward_auth.as_wire_str(),
@@ -389,12 +452,40 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
                 } else {
                     serde_json::json!({
                         "purpose": purpose,
-                        "row_count": row_maps.len(),
+                        "row_count": total_rows,
                         "rows": row_maps,
                         "status": "OK",
                         "steward_auth": obs.steward_auth.as_wire_str(),
                     })
+                };
+                if rows_truncated {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("rows_truncated".into(), serde_json::Value::Bool(true));
+                        obj.insert("returned_rows".into(), serde_json::Value::from(wire_rows.len()));
+                        if rows_exceed_wire_cap {
+                            obj.insert("total_rows_matched".into(), serde_json::Value::from(total_rows));
+                            obj.insert(
+                                "hint".into(),
+                                serde_json::Value::String(format!(
+                                    "Showing first {} of {} rows; add WHERE / ORDER BY / LIMIT / OFFSET or aggregate functions",
+                                    wire_rows.len(),
+                                    total_rows
+                                )),
+                            );
+                        }
+                        if let Some(ref hit) = obs.execution_limit_hit {
+                            obj.insert("execution_truncated".into(), serde_json::Value::Bool(true));
+                            obj.insert("execution_limit".into(), serde_json::to_value(hit)?);
+                            if !rows_exceed_wire_cap {
+                                obj.insert(
+                                    "hint".into(),
+                                    serde_json::Value::String(hit.describe(total_rows)),
+                                );
+                            }
+                        }
+                    }
                 }
+                payload
             }
             Mode::Write => {
                 let status_str = if obs.rows_affected == 0 {

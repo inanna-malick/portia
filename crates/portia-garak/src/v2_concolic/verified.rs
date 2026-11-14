@@ -1,0 +1,197 @@
+//! Fail-closed Cold Seam Audit witnesses (`P1-A3`).
+//!
+//! The audit used to cover only the stance stage while its single number was published as the
+//! cartridge's background-leakage guarantee. [`VerifiedStage`] is a private-field witness minted
+//! **only** by [`audit_stage_gates_and_cold_splits`], and [`GarakCompileReceipt::from_verified_plan`]
+//! is the only way to build a receipt — so "ship a receipt without auditing a stage" is a compile
+//! error rather than an omission.
+
+use crate::specs::{
+    GarakCalibratedAngles, GarakCompileReceipt, GarakSlotDiagnosticCell, GarakSolverError,
+};
+use crate::v2_concolic::audit::{audit_gates_and_cold_splits, AuditedGarakMetrics};
+use crate::v2_concolic::splits::EvalSplitGroup;
+use crate::ActiveFamilySet;
+use portia_compiler::numerics::StateMatrix;
+use portia_compiler::wire::WireSlotEntryJson;
+use std::collections::BTreeMap;
+
+/// Which stage of the circuit a witness attests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GarakStageKind {
+    /// Upstream `MLP -> GQA` pointer stage.
+    Pointer,
+    /// Downstream stances (`MLP SO(d)` fork) stage.
+    Stance,
+}
+
+impl GarakStageKind {
+    /// Diagnostic-name prefix; the two stages reuse the same 4 family names, so an unprefixed
+    /// merge of their `slot_diagnostics` would silently overwrite one stage's rows with the other's.
+    #[must_use]
+    pub const fn slot_name_prefix(self) -> &'static str {
+        match self {
+            Self::Pointer => "Pointer",
+            Self::Stance => "",
+        }
+    }
+}
+
+/// One audited stage. Fields are private: only [`audit_stage_gates_and_cold_splits`] mints one.
+#[derive(Debug, Clone)]
+pub struct VerifiedStage {
+    kind: GarakStageKind,
+    metrics: AuditedGarakMetrics,
+}
+
+impl VerifiedStage {
+    #[must_use]
+    pub const fn kind(&self) -> GarakStageKind {
+        self.kind
+    }
+
+    /// Worst background / cold-split activation magnitude on the audited rows of this stage.
+    #[must_use]
+    pub fn guard_bg_max(&self) -> f64 {
+        self.metrics.guard_bg_max
+    }
+
+    /// Worst cross-lingual gate cosine on this stage, when nuisance rows were supplied.
+    #[must_use]
+    pub fn lang_leak(&self) -> Option<f64> {
+        self.metrics.lang_leak
+    }
+
+    /// Worst `Slot3_PKG` negative-split gate projection, when this stage carries that family.
+    #[must_use]
+    pub fn slot3_pkg_negative_gate_max(&self) -> Option<f64> {
+        self.metrics.slot3_pkg_negative_gate_max
+    }
+
+    #[must_use]
+    pub fn slot_diagnostics(
+        &self,
+    ) -> &BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>> {
+        &self.metrics.slot_diagnostics
+    }
+}
+
+/// Every stage of the circuit, each individually audited.
+#[derive(Debug, Clone)]
+pub enum VerifiedStagePlan {
+    Single(VerifiedStage),
+    TwoStage {
+        pointer: VerifiedStage,
+        stance: VerifiedStage,
+    },
+}
+
+impl VerifiedStagePlan {
+    fn stages(&self) -> Vec<&VerifiedStage> {
+        match self {
+            Self::Single(stance) => vec![stance],
+            Self::TwoStage { pointer, stance } => vec![pointer, stance],
+        }
+    }
+}
+
+/// Audit one stage and mint its witness; fails closed when a gate exceeds the ceiling.
+///
+/// Called once per stage by the lowering pass, so the pointer stage is audited exactly like the
+/// stance stage instead of being published unaudited.
+pub(crate) fn audit_stage_gates_and_cold_splits(
+    kind: GarakStageKind,
+    entries: &[WireSlotEntryJson],
+    families: &ActiveFamilySet,
+    lang_nuisance: Option<&[Vec<f64>]>,
+    slot_neg_fit_splits: &[StateMatrix],
+    eval_groups: &[EvalSplitGroup],
+    guard_ceiling: f64,
+) -> Result<VerifiedStage, GarakSolverError> {
+    let metrics = audit_gates_and_cold_splits(
+        kind,
+        entries,
+        families,
+        lang_nuisance,
+        slot_neg_fit_splits,
+        eval_groups,
+    )?;
+    if metrics.guard_bg_max > guard_ceiling {
+        return Err(GarakSolverError::GuardLeakageV2Exceeded {
+            actual: metrics.guard_bg_max,
+            ceiling: guard_ceiling,
+            diagnostics: metrics.slot_diagnostics,
+        });
+    }
+    Ok(VerifiedStage { kind, metrics })
+}
+
+/// Everything a [`GarakCompileReceipt`] needs besides the audited stage metrics.
+#[derive(Debug, Clone)]
+pub struct GarakReceiptContext {
+    pub model_id: String,
+    pub target_layer: usize,
+    pub upstream_pointer_layer: Option<usize>,
+    pub target_gqa_layer: Option<usize>,
+    pub hidden_dim: usize,
+    pub base_intermediate_size: usize,
+    pub widened_slots: usize,
+    pub slot_lo: usize,
+    pub slot_hi: usize,
+    pub scale_factor_sx: f64,
+    pub calibrated_angles: GarakCalibratedAngles,
+    pub max_bg_rss_leakage: f64,
+}
+
+impl GarakCompileReceipt {
+    /// The **sole** constructor of a success receipt: its scalars are the maximum across every
+    /// audited stage, so no stage's leakage can be dropped from the published number.
+    #[must_use]
+    pub fn from_verified_plan(
+        context: GarakReceiptContext,
+        plan: VerifiedStagePlan,
+    ) -> GarakCompileReceipt {
+        let stages = plan.stages();
+        let guard_bg_max = stages
+            .iter()
+            .map(|s| s.guard_bg_max())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lang_leakage_max = stages
+            .iter()
+            .filter_map(|s| s.lang_leak())
+            .reduce(f64::max);
+        // The `Slot3_PKG` reverse-bias ceiling is a stance-stage property; the pointer stage carries
+        // the same 4 families but no package-slot fit rows.
+        let slot3_pkg_negative_gate_max = stages
+            .iter()
+            .filter(|s| s.kind() == GarakStageKind::Stance)
+            .find_map(|s| s.slot3_pkg_negative_gate_max());
+        let mut slot_diagnostics = BTreeMap::new();
+        for stage in &stages {
+            slot_diagnostics.extend(stage.slot_diagnostics().clone());
+        }
+        GarakCompileReceipt {
+            audit_stage: crate::AuditStage::PhysicalPending,
+            model_id: context.model_id,
+            target_layer: context.target_layer,
+            upstream_pointer_layer: context.upstream_pointer_layer,
+            target_gqa_layer: context.target_gqa_layer,
+            hidden_dim: context.hidden_dim,
+            base_intermediate_size: context.base_intermediate_size,
+            widened_intermediate_size: context.base_intermediate_size + context.widened_slots,
+            widened_slots: context.widened_slots,
+            slot_lo: context.slot_lo,
+            slot_hi: context.slot_hi,
+            scale_factor_sx: context.scale_factor_sx,
+            calibrated_angles: context.calibrated_angles,
+            guard_bg_max,
+            max_bg_rss_leakage: context.max_bg_rss_leakage,
+            guard_within_threshold: guard_bg_max <= context.max_bg_rss_leakage,
+            lang_leakage_max,
+            slot3_pkg_negative_gate_max,
+            slot_diagnostics,
+            out_json: None,
+            elapsed_ms: None,
+        }
+    }
+}

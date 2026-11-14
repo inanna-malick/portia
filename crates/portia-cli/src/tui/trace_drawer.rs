@@ -134,6 +134,13 @@ fn describe_epoch_summary(spans: &[AnnotatedContextSpan], bank: CartridgeBank) -
                     )
                 },
             ),
+        CartridgeBank::ModePlan(mode) => format!(
+            "ModePlan({}) <think> planning active",
+            mode.as_str()
+        ),
+        CartridgeBank::PrefillSegment(seg) => {
+            format!("{} ASID prefill stamp active", seg.wire_key())
+        }
         CartridgeBank::ModePayload(mode) => {
             let (mut plan_p, mut pay_p) = (String::new(), String::new());
             for s in spans {
@@ -234,7 +241,7 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
     for ep in coalesce_cartridge_epochs_for_scale(&state.context_spans, &scale) {
         let n_tok = ep.token_end.saturating_sub(ep.token_start);
         match ep.bank {
-            CartridgeBank::Base => {
+            CartridgeBank::Base | CartridgeBank::PrefillSegment(_) => {
                 b_m += 1;
                 b_t += n_tok;
             }
@@ -242,7 +249,7 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                 o_m += 1;
                 o_t += n_tok;
             }
-            CartridgeBank::ModePayload(_) => {
+            CartridgeBank::ModePlan(_) | CartridgeBank::ModePayload(_) => {
                 p_m += 1;
                 p_t += n_tok;
             }
@@ -371,10 +378,23 @@ pub fn build_right_context_window_lines(
                 ep.token_start,
                 ep.mount_reason
             ),
+            (Some(from), CartridgeBank::ModePlan(m)) => format!(
+                "──[>> SWAPPED {from:?} ──> ModePlan({}) ({}) @ tok {:04}: {}]──",
+                m.as_str(),
+                scale.format_payload_slots(),
+                ep.token_start,
+                ep.mount_reason
+            ),
             (Some(from), CartridgeBank::ModePayload(m)) => format!(
                 "──[>> SWAPPED {from:?} ──> ModePayload({}) ({}) @ tok {:04}: {}]──",
                 m.as_str(),
                 scale.format_payload_slots(),
+                ep.token_start,
+                ep.mount_reason
+            ),
+            (Some(from), CartridgeBank::PrefillSegment(seg)) => format!(
+                "──[>> SWAPPED {from:?} ──> {} (ASID Prefill) @ tok {:04}: {}]──",
+                seg.wire_key(),
                 ep.token_start,
                 ep.mount_reason
             ),

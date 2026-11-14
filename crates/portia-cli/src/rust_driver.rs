@@ -452,6 +452,7 @@ impl LiveRustAstDailyDriver {
                     ask_reply: None,
                     steward_auth: self.steward_auth,
                     is_chat_continuation: false,
+                    execution_limit_hit: None,
                 }
             }
             Mode::Read => {
@@ -483,6 +484,7 @@ impl LiveRustAstDailyDriver {
                     ask_reply: None,
                     steward_auth: self.steward_auth,
                     is_chat_continuation: false,
+                    execution_limit_hit: None,
                 }
             }
             Mode::Ask => {
@@ -505,6 +507,7 @@ impl LiveRustAstDailyDriver {
                             ask_reply: None,
                             steward_auth: self.steward_auth,
                             is_chat_continuation: false,
+                            execution_limit_hit: None,
                         };
                     }
                 };
@@ -537,6 +540,7 @@ impl LiveRustAstDailyDriver {
                         }),
                         steward_auth: self.steward_auth,
                         is_chat_continuation: false,
+                        execution_limit_hit: None,
                     };
                 }
                 if matches!(
@@ -587,6 +591,7 @@ impl LiveRustAstDailyDriver {
                     ask_reply: Some(parsed_ask),
                     steward_auth: self.steward_auth,
                     is_chat_continuation: false,
+                    execution_limit_hit: None,
                 }
             }
             Mode::Write => {
@@ -621,6 +626,7 @@ impl LiveRustAstDailyDriver {
                                 ask_reply: None,
                                 steward_auth: self.steward_auth,
                                 is_chat_continuation: false,
+                                execution_limit_hit: None,
                             };
                         }
                     }
@@ -655,6 +661,7 @@ impl LiveRustAstDailyDriver {
                     ask_reply: None,
                     steward_auth: self.steward_auth,
                     is_chat_continuation: false,
+                    execution_limit_hit: None,
                 }
             }
             Mode::Result | Mode::Abstain => {
@@ -689,6 +696,7 @@ impl LiveRustAstDailyDriver {
                     ask_reply: None,
                     steward_auth: self.steward_auth,
                     is_chat_continuation: false,
+                    execution_limit_hit: None,
                 }
             }
         }

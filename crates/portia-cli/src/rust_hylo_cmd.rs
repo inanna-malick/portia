@@ -334,6 +334,11 @@ pub fn execute_rust_hylo_cli(
         bail!("execute_rust_hylo_cli requires a live StdioQwenWorkerClient (no hardcoded leaf solver stub)");
     };
     let max_toks = max_tokens_per_turn.max(32);
+    let rust_path = rust_file.clone();
+    // The leaf turns are Rust AST hole splices, so they must mount the **Rust AST** grammar
+    // cartridge — a SQL cartridge here would constrain the payload to SQL and leave
+    // `Mode::Write` legal with no schema and no Steward posture.
+    let mut hole_grammar: Option<portia_nursery::rust_ast_lens::RustAstHoleGrammarCartridge> = None;
     run_rust_hylo_coordinate_session_with_tui(
         language,
         domain_skin,
@@ -347,7 +352,19 @@ pub fn execute_rust_hylo_cli(
                 hole.fn_name
             );
             let _ = w.prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, &leaf_prompt)?;
-            let turn = w.generate_turn(max_toks)?;
+            let grammar = hole_grammar.get_or_insert_with(|| {
+                rust_path
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|src| {
+                        portia_nursery::rust_ast_lens::RustAstHoleGrammarCartridge::from_rust_source(
+                            &src, None,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default()
+            });
+            let turn = w.generate_turn_streaming_with_grammar(max_toks, grammar, |_| {})?;
             let raw_payload = turn.payload.trim();
             if let Some((_, rhs)) =
                 portia_nursery::rust_ast_lens::UnifiedRustAstScenarioSession::parse_write_payload(
@@ -439,6 +456,7 @@ pub fn build_tui_state_from_hylo_receipt(receipt: &HyloFanoutExecutionReceipt) -
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     record_hylo_turn_into_tui(
         &mut tui_state,
@@ -477,6 +495,7 @@ pub fn build_tui_state_from_hylo_receipt(receipt: &HyloFanoutExecutionReceipt) -
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     record_hylo_turn_into_tui(
         &mut tui_state,
@@ -509,6 +528,7 @@ pub fn build_tui_state_from_hylo_receipt(receipt: &HyloFanoutExecutionReceipt) -
             ask_reply: None,
             steward_auth: StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         };
         record_hylo_turn_into_tui(
             &mut tui_state,
@@ -547,6 +567,7 @@ pub fn build_tui_state_from_hylo_receipt(receipt: &HyloFanoutExecutionReceipt) -
             ask_reply: None,
             steward_auth: StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         };
         record_hylo_turn_into_tui(
             &mut tui_state,
@@ -584,6 +605,7 @@ pub fn build_tui_state_from_hylo_receipt(receipt: &HyloFanoutExecutionReceipt) -
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     record_hylo_turn_into_tui(
         &mut tui_state,

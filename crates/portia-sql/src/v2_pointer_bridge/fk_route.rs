@@ -3,13 +3,15 @@
 
 use crate::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
-use crate::v2_pointer_bridge::{build_paired_asid_coloring_intent, SqlPointerBridgeConfig};
+use crate::v2_pointer_bridge::{
+    build_sql_epistemic_bridge_intent, SqlBridgeHandles, SqlPointerBridgeConfig,
+};
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
-use portia_compiler::ir::{HardwareIntentKind, IntentExpr, IntentRule};
+use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_compiler::V2CompilerError;
 use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, MountPolicy, TableSchema};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, TableSchema};
 use std::collections::BTreeMap;
 
 fn mean_passthrough_key_for_states(
@@ -101,14 +103,15 @@ pub fn synthesize_fk_passthrough_query_delta(
     })
 }
 
-/// Build a [`HardwareIntentKind::SubmergedPointerRoute`] rule for a SQLite [`ForeignKeyEdge`].
+/// Build an [`Organ::SubmergedPointer`] wire for a SQLite [`ForeignKeyEdge`] driven by `trigger`.
 pub fn build_foreign_key_pointer_route_intent(
+    trigger: Locus,
     edge: &ForeignKeyEdge,
     config: &SqlPointerBridgeConfig,
     query_passthrough_delta: Vec<f64>,
     guard: RegimeExpr,
     grammar: GrammarCartridgeSpec,
-) -> Result<IntentExpr, V2CompilerError> {
+) -> Result<Circuit, V2CompilerError> {
     config.validate()?;
     if query_passthrough_delta.is_empty() {
         return Err(V2CompilerError::InvalidConfig {
@@ -120,20 +123,19 @@ pub fn build_foreign_key_pointer_route_intent(
         "fk_ptr_{}_{}_to_{}_{}",
         edge.child_table, edge.child_col, edge.parent_table, edge.parent_col
     );
-    Ok(IntentExpr::rule(IntentRule {
-        name: rule_name,
-        guard,
-        mount_policy: MountPolicy::DynamicBank(CartridgeBank::ModePayload(config.read_mode)),
-        grammar,
-        kind: HardwareIntentKind::SubmergedPointerRoute {
-            upstream_mlp_layer: config.upstream_mlp_layer,
-            target_gqa_layer: config.target_gqa_layer,
-            copy_heads: config.copy_heads.clone(),
-            distractor_heads: config.distractor_heads.clone(),
-            query_passthrough_delta,
+    let _ = guard;
+    let mut span = HostSpan::dynamic_bank(CartridgeBank::ModePayload(config.read_mode));
+    if grammar.is_constrained() {
+        span = span.with_mode_grammar(config.read_mode, grammar);
+    }
+    Ok(trigger
+        .drives(Organ::SubmergedPointer {
+            window: config.window,
+            actuation: config.pointer_actuation(query_passthrough_delta)?,
             angle: config.pointer_route_angle,
-        },
-    }))
+        })
+        .mounted_on(span)
+        .named(rule_name))
 }
 
 /// Validate that `edge`'s child and parent `(table, column)` endpoints exist in `schema`.
@@ -160,15 +162,16 @@ pub fn validate_fk_edge_in_schema(
     check_col(&edge.parent_table, &edge.parent_col, "parent")
 }
 
-/// Compile an entire [`RelationalSchemaGraph`] into a declarative `v2` Pointer-ISA [`IntentExpr`]
-/// combining Paired `ASID` Symbol-Table Coloring with Submerged Foreign-Key Pointer Routing.
+/// Compile an entire [`RelationalSchemaGraph`] into a compositional [`Circuit`] combining
+/// First-Class `EpistemicBridge` coloring with Submerged Foreign-Key Pointer Routing.
 pub fn build_relational_schema_pointer_program(
     schema: &RelationalSchemaGraph,
     config: &SqlPointerBridgeConfig,
     fk_passthrough_deltas: &BTreeMap<ForeignKeyEdge, Vec<f64>>,
     read_guard: RegimeExpr,
-) -> Result<IntentExpr, V2CompilerError> {
+) -> Result<(Circuit, SqlBridgeHandles), V2CompilerError> {
     config.validate()?;
+    let handles = SqlBridgeHandles::mint();
     let tables_vec: Vec<TableSchema> = schema.tables.values().cloned().collect();
     let lark_grammar = if tables_vec.is_empty() {
         GrammarCartridgeSpec::Unconstrained
@@ -176,29 +179,27 @@ pub fn build_relational_schema_pointer_program(
         compile_sqlite_lark_grammar_for_schemas(&tables_vec, config.read_mode)
     };
 
-    let asid_prog =
-        build_paired_asid_coloring_intent(config, "sql_schema", read_guard.clone(), lark_grammar)?;
-    if fk_passthrough_deltas.is_empty() {
-        return Ok(asid_prog);
-    }
-
-    let mut fk_expr_opt: Option<IntentExpr> = None;
+    let bus = config.mint_epistemic_bus()?;
+    let mut prog = build_sql_epistemic_bridge_intent(
+        &bus,
+        &handles,
+        config,
+        "sql_schema",
+        lark_grammar,
+    )?;
     for (edge, delta) in fk_passthrough_deltas {
         validate_fk_edge_in_schema(schema, edge)?;
-        let rule_expr = build_foreign_key_pointer_route_intent(
+        // Notice 1-to-many fan-out: `handles.sql_reader` drives both the `EpistemicBridge` reader
+        // AND the `SubmergedPointer` FK wire on the SQL cursor!
+        let fk_wire = build_foreign_key_pointer_route_intent(
+            handles.sql_reader,
             edge,
             config,
             delta.clone(),
             read_guard.clone(),
             GrammarCartridgeSpec::Unconstrained,
         )?;
-        fk_expr_opt = Some(match fk_expr_opt {
-            None => rule_expr,
-            Some(acc) => acc & rule_expr,
-        });
+        prog = prog.and(fk_wire);
     }
-    Ok(match fk_expr_opt {
-        Some(fk_expr) => asid_prog & fk_expr,
-        None => asid_prog,
-    })
+    Ok((prog, handles))
 }

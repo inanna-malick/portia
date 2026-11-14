@@ -111,7 +111,7 @@ proptest! {
         let cfg = SqlPointerBridgeConfig::qwen35_08b_l18_to_l19(vec![1, 5, 7, 3], vec![0, 2, 4, 6]);
         let mut fk_deltas: BTreeMap<ForeignKeyEdge, Vec<f64>> = BTreeMap::new();
         fk_deltas.insert(edge.clone(), vec![0.25; 192]);
-        let prog = build_relational_schema_pointer_program(
+        let (prog, _) = build_relational_schema_pointer_program(
             &schema_graph,
             &cfg,
             &fk_deltas,
@@ -119,7 +119,8 @@ proptest! {
         )
         .unwrap();
         let allocated = allocate_neural_registers(&prog, 64).unwrap();
-        prop_assert_eq!(allocated.allocated_rules.len(), 4);
+        prop_assert_eq!(allocated.allocated_wires.len(), 4);
+        prop_assert_eq!(allocated.coalesced_groups.len(), 3);
 
         // 4. Verify `llguidance` SQLite schema grammar accepts BOTH `gold_sql` AND `think_sql`
         //    (proving why grammar alone cannot disambiguate same-table integer columns!), while

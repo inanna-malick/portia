@@ -118,6 +118,66 @@ pub trait PayloadGrammarAutomaton {
     }
 }
 
+/// Provably non-empty literal alternative set: `Vec::new()` is **not representable**, so a
+/// [`GrammarCartridgeSpec::LiteralSet`] can never claim `is_constrained()` while lowering to no
+/// grammar at all.
+///
+/// `#[serde(try_from = "Vec<String>")]` is load-bearing: [`GrammarCartridgeSpec`] travels over the
+/// worker JSON RPC (`WorkerRequest::SampleToken { grammar_spec }`), so a transparent newtype would
+/// let a legacy or hostile `"spec": []` re-open exactly the hole this type closes. Deserialization
+/// goes through [`NonEmptyLiterals::try_new`] and fails closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct NonEmptyLiterals(Vec<String>);
+
+/// Why a [`NonEmptyLiterals`] construction / deserialization was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("LiteralSet requires at least one alternative (use GrammarCartridgeSpec::Unconstrained)")]
+pub struct EmptyLiteralSet;
+
+impl NonEmptyLiterals {
+    /// Fallible constructor: the single gate that makes the invariant hold.
+    pub fn try_new(items: Vec<String>) -> Result<Self, EmptyLiteralSet> {
+        if items.is_empty() {
+            Err(EmptyLiteralSet)
+        } else {
+            Ok(Self(items))
+        }
+    }
+
+    /// Infallible for callers that already hold at least one alternative.
+    #[must_use]
+    pub fn from_nonempty(first: String, rest: impl IntoIterator<Item = String>) -> Self {
+        let mut out = vec![first];
+        out.extend(rest);
+        Self(out)
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for NonEmptyLiterals {
+    type Error = EmptyLiteralSet;
+
+    fn try_from(items: Vec<String>) -> Result<Self, Self::Error> {
+        Self::try_new(items)
+    }
+}
+
+impl From<NonEmptyLiterals> for Vec<String> {
+    fn from(nonempty: NonEmptyLiterals) -> Self {
+        nonempty.0
+    }
+}
+
 /// Declarative `H = 0` context-specific constrained grammar specification co-mounted with a
 /// [`CartridgeBank`] (`H > 0` weight surgery) for the duration of a syntax span `[t_0, t_e)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,8 +191,8 @@ pub enum GrammarCartridgeSpec {
     LarkGrammar(String),
     /// JSON Schema constraint (e.g. `Ask · Structured-GUI` widgets or typed JSON reports).
     JsonSchema(serde_json::Value),
-    /// Closed finite set of allowed literal strings/continuations (e.g. `ModeLabel`).
-    LiteralSet(Vec<String>),
+    /// Closed, **non-empty** finite set of allowed literal strings/continuations (e.g. `ModeLabel`).
+    LiteralSet(NonEmptyLiterals),
 }
 
 impl GrammarCartridgeSpec {
@@ -149,10 +209,8 @@ impl GrammarCartridgeSpec {
             Self::LarkGrammar(src) => Some(src.clone()),
             Self::JsonSchema(schema) => Some(format!("start: %json {schema}")),
             Self::LiteralSet(items) => {
-                if items.is_empty() {
-                    return None;
-                }
                 let alts: Vec<String> = items
+                    .as_slice()
                     .iter()
                     .map(|s| {
                         let escaped = s
@@ -198,3 +256,94 @@ impl SpanCartridge {
 pub struct UnconstrainedGrammarCartridge;
 
 impl PayloadGrammarAutomaton for UnconstrainedGrammarCartridge {}
+
+/// A [`PayloadGrammarAutomaton`] that contributes **only** a legality seal: exactly `modes` are
+/// admissible at `[MODE:` and every payload is unconstrained.
+///
+/// This is the narrowest way to wire a caller-supplied `allowed_modes` set into
+/// [`super::RelayMachine`] without pretending to constrain the payload — a caller that drops its
+/// `&[Mode]` cannot silently degrade into "all six modes are legal".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegalModeSet(pub Vec<Mode>);
+
+impl LegalModeSet {
+    /// Canonical, deduplicated, sorted admissible-mode set.
+    ///
+    /// An empty input is preserved (`legal_modes() == []`, i.e. nothing is admissible) rather than
+    /// widened: a scenario with no admissible mode must fail closed. It is almost always a
+    /// scenario-construction bug, so it is flagged in debug builds; use [`Self::all`] to opt into
+    /// the unrestricted escape hatch explicitly.
+    #[must_use]
+    pub fn new(modes: impl IntoIterator<Item = Mode>) -> Self {
+        let mut out: Vec<Mode> = Vec::new();
+        for mode in modes {
+            if !out.contains(&mode) {
+                out.push(mode);
+            }
+        }
+        out.sort();
+        debug_assert!(
+            !out.is_empty(),
+            "LegalModeSet::new received zero admissible modes; use LegalModeSet::all() explicitly"
+        );
+        Self(out)
+    }
+
+    /// The unrestricted escape hatch: every [`Mode`] is admissible.
+    #[must_use]
+    pub fn all() -> Self {
+        Self(Mode::ALL.to_vec())
+    }
+
+    /// The canonical admissible modes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Mode] {
+        &self.0
+    }
+}
+
+impl Default for LegalModeSet {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl PayloadGrammarAutomaton for LegalModeSet {
+    fn legal_modes(&self) -> Vec<Mode> {
+        self.0.clone()
+    }
+
+    fn grammar_cartridge_spec(&self, _mode: Mode) -> GrammarCartridgeSpec {
+        GrammarCartridgeSpec::Unconstrained
+    }
+}
+
+/// Wire label of a [`Mode`] in its canonical `[MODE: …]` spelling (`"PROBE"`, `"RESULT"`, …).
+///
+/// Internal Rust types stay [`Mode`]; only the JSON edge is a string, and it can only be one of the
+/// six canonical labels. Rejects (at deserialization) any label that is not a `Mode`, mirroring the
+/// check the stdio worker already performs on its side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireModeLabel(pub Mode);
+
+impl WireModeLabel {
+    #[must_use]
+    pub const fn mode(self) -> Mode {
+        self.0
+    }
+}
+
+impl Serialize for WireModeLabel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WireModeLabel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Mode::parse_flexible(&raw)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid Mode label {raw:?}")))
+    }
+}

@@ -10,8 +10,9 @@ mod types;
 mod tests;
 
 pub use authorizer::{
-    collect_read_tables_via_sqlite_authorizer, configure_hardened_sqlite, list_sqlite_user_tables,
-    rollback_and_release_savepoint,
+    collect_read_tables_via_sqlite_authorizer, configure_hardened_sqlite,
+    configure_hardened_sqlite_with_mode, list_sqlite_user_tables, rollback_and_release_savepoint,
+    ReadOnlyAuthorizerGuard, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 pub use query_ast::{
     collect_tables_from_sql_query_ast, parse_read_or_probe_tables,
@@ -22,6 +23,6 @@ pub use shadow_diff::{
 };
 pub use types::{
     BytecodeAuthorizerTrace, ColumnRef, DatabaseSnapshot, EngineError, FogOfWarPageMetadata,
-    KeyedRow, QueryPageConfig, ReadReceipt, RelationalDiff, RowModification, RowMutationRecord,
+    KeyedRow, PageContinuation, ReadReceipt, RelationalDiff, RowModification, RowMutationRecord,
     SqlRow, SqlValue, TableDiff, WriteReceipt,
 };

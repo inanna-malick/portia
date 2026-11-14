@@ -1,137 +1,206 @@
-//! Lowering Pass (`lowering`): Compiles an [`IntentExpr`] + [`RuleCaptureData`] map into a verified
-//! [`WireCartridgeManifestJson`] ready for `portia_qwen_stdio_worker.py` and `portia-cli`.
-//!
-//! Dispatches independent register-allocated rules across `std::thread::scope` worker threads and
-//! merges outputs in deterministic `plan.allocated_rules` index order.
+//! Lowering & Kleisli Staged Linker Pass (`lowering`): Links a compositional [`Circuit`] against
+//! [`CaptureRegistry`], coalesces $\mathfrak{so}(d)$ Lie equivalence classes, and emits a verified
+//! [`WireCartridgeManifestJson`].
 
+pub mod captures;
+mod chordal_audit;
+mod coalesce;
+mod organ_audit;
+mod pointer_worker;
 mod rule_worker;
+mod staged;
 pub mod tables;
-pub use tables::{CompiledProgramV2, ModelGeometryTables, RuleCaptureData};
+
+pub use chordal_audit::min_positive_chordal_push_cosine;
+pub use coalesce::build_union_forbidden_subspace;
+pub use staged::compile_circuit_staged;
+pub use tables::{
+    AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
+    KeySpanCapture, LocusCapture, ModelGeometryTables, RuleCaptureData,
+};
 
 use crate::error::V2CompilerError;
-use crate::ir::regalloc::{allocate_neural_registers, AllocatedIntentRule};
-use crate::ir::IntentExpr;
-use crate::lowering::rule_worker::{compile_allocated_rule, CompiledRuleArtifact};
-use crate::wire::{
-    WireBisimulationReceipt, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
+use crate::ir::regalloc::{
+    allocate_neural_registers_with_kv_groups, AllocatedCoalescedGroup, AllocatedWireLeaf,
+    RegisterAllocationPlan,
 };
-use portia_core::MountPolicy;
+use crate::ir::{Circuit, EpistemicBridgeAudit, Organ, TriggerHandle};
+use crate::lowering::chordal_audit::verify_seq_causality_and_provenance;
+use crate::lowering::coalesce::compile_coalesced_group;
+use crate::lowering::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
+use crate::lowering::staged::{prebuild_bus_codebooks, PrebuiltBusMap};
+use crate::wire::{
+    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeHeader,
+    WireCartridgeManifestJson, WireSlotEntryJson,
+};
+use crate::wire_layer::LayerMap;
+use portia_core::{LayerIndex, MountPolicy};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::num::NonZeroU64;
 
-fn compile_rules_deterministic_parallel(
-    rules: &[AllocatedIntentRule],
-    captures: &BTreeMap<String, RuleCaptureData>,
+pub(crate) fn compile_groups_parallel(
+    groups: &[&AllocatedCoalescedGroup],
+    all_wires: &[AllocatedWireLeaf],
+    registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-) -> Result<Vec<CompiledRuleArtifact>, V2CompilerError> {
-    let n = rules.len();
-    if n <= 1 {
-        return rules
-            .iter()
-            .map(|r| compile_allocated_rule(r, captures, geom))
-            .collect();
-    }
-
-    let n_workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(n);
-    if n_workers <= 1 {
-        return rules
-            .iter()
-            .map(|r| compile_allocated_rule(r, captures, geom))
-            .collect();
-    }
-
-    let next_idx = AtomicUsize::new(0);
-    let worker_batches: Vec<Vec<(usize, Result<CompiledRuleArtifact, V2CompilerError>)>> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for _ in 0..n_workers {
-                let next_ref = &next_idx;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
-                        }
-                        let res = compile_allocated_rule(&rules[idx], captures, geom);
-                        local.push((idx, res));
-                    }
-                    local
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("rule compilation worker panicked"))
-                .collect()
-        });
-
-    let mut ordered: Vec<Option<Result<CompiledRuleArtifact, V2CompilerError>>> =
-        (0..n).map(|_| None).collect();
-    for batch in worker_batches {
-        for (idx, res) in batch {
-            ordered[idx] = Some(res);
-        }
-    }
-
-    ordered
-        .into_iter()
-        .map(|slot| slot.expect("every rule index 0..n visited exactly once"))
+    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+) -> Result<Vec<CompiledGroupArtifact>, V2CompilerError> {
+    groups
+        .par_iter()
+        .map(|g| compile_coalesced_group(g, all_wires, registry, geom, bus_codebooks))
         .collect()
 }
 
-/// Compile an `IntentExpr` into an executable `CompiledProgramV2` with automatic register allocation,
-/// Rodney Brooks `high | low` inhibition propagation, multi-core rule parallelism, and `bf16`
-/// bisimulation verification.
-pub fn compile_intent_program(
-    expr: &IntentExpr,
-    captures: &BTreeMap<String, RuleCaptureData>,
-    geom: &ModelGeometryTables,
-) -> Result<CompiledProgramV2, V2CompilerError> {
-    let plan = allocate_neural_registers(expr, geom.widened_slot_capacity)?;
-    let artifacts = compile_rules_deterministic_parallel(&plan.allocated_rules, captures, geom)?;
+pub(crate) fn verify_group_triggers_linked(
+    groups: &[&AllocatedCoalescedGroup],
+    all_wires: &[AllocatedWireLeaf],
+    registry: &CaptureRegistry,
+) -> Result<(), V2CompilerError> {
+    for g in groups {
+        let layer = LayerIndex::new(g.host_mlp_layer);
+        let _ = registry.resolve(g.trigger, layer)?;
+        for inh in &g.inhibited_by {
+            let _ = registry.resolve(inh.trigger, inh.layer)?;
+        }
+        for &w_idx in &g.member_wire_indices {
+            if let Organ::ReflexGateClamp {
+                benign_contrast: Some(loc),
+                ..
+            } = all_wires[w_idx].wire.organ()
+            {
+                let _ = registry.resolve(TriggerHandle::Locus(*loc), layer)?;
+            }
+        }
+    }
+    Ok(())
+}
 
-    let mut banks: BTreeMap<String, BTreeMap<String, Vec<WireSlotEntryJson>>> = BTreeMap::new();
-    let mut permanent_static: BTreeMap<String, Vec<WireSlotEntryJson>> = BTreeMap::new();
+pub(crate) fn assemble_compiled_circuit(
+    plan: RegisterAllocationPlan,
+    artifacts: Vec<CompiledGroupArtifact>,
+    bus_meta: PrebuiltBusMap,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledCircuit, V2CompilerError> {
+    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
     let mut mode_grammars = BTreeMap::new();
     let mut concolic_lenses = BTreeMap::new();
+    let mut deltanet_controls = Vec::new();
+    let mut reflex_clamps = Vec::new();
+    let mut post_bf16_bus_leaks: BTreeMap<NonZeroU64, f64> = BTreeMap::new();
 
+    let mut total_leaves_verified = 0usize;
     let mut total_pos_checked = 0usize;
     let mut total_neg_checked = 0usize;
     let mut min_pos_gate = f64::INFINITY;
     let mut max_neg_gate = f64::NEG_INFINITY;
     let mut max_neg_leak_l2 = 0.0_f64;
+    let mut min_pos_cos = f64::INFINITY;
+    let mut any_active_entry = false;
 
-    for (alloc, art) in plan.allocated_rules.iter().zip(artifacts) {
-        if let Some((mode_key, grammar)) = art.mode_grammar_entry {
+    for art in artifacts {
+        total_leaves_verified += art.member_labels.len();
+        for (mode_key, grammar) in art.mode_grammar_entries {
+            if let Some(prev) = mode_grammars.get(&mode_key) {
+                if prev != &grammar {
+                    return Err(V2CompilerError::InvalidConfig {
+                        context: "compile_circuit(mode_grammars)",
+                        reason: format!("conflicting grammar bindings for mode `{mode_key}`"),
+                    });
+                }
+            }
             mode_grammars.insert(mode_key, grammar);
+        }
+        deltanet_controls.extend(art.deltanet_audits);
+        reflex_clamps.extend(art.reflex_audits);
+        for (bid, lk) in art.bus_post_bf16_wv_leaks {
+            let e = post_bf16_bus_leaks.entry(bid).or_insert(0.0);
+            *e = e.max(lk);
         }
         total_pos_checked += art.pos_checked;
         total_neg_checked += art.neg_checked;
+
+        let Some(entry) = art.entry else {
+            continue;
+        };
+        any_active_entry = true;
         min_pos_gate = min_pos_gate.min(art.min_pos_gate);
         max_neg_gate = max_neg_gate.max(art.max_neg_gate);
         max_neg_leak_l2 = max_neg_leak_l2.max(art.max_neg_leak_l2);
-        concolic_lenses.insert(art.rule_name, art.lens);
+        let layer_key = LayerIndex::new(art.host_mlp_layer);
+        let cap = registry.resolve(art.trigger, layer_key)?;
+        let rule_cos = min_positive_chordal_push_cosine(
+            &entry,
+            &cap.polarities,
+            &cap.on_cursor_pre_mlp,
+            &art.target_hat,
+            None,
+        );
+        min_pos_cos = min_pos_cos.min(rule_cos);
+        if let Some(lens) = art.lens {
+            for member_lbl in &art.member_labels {
+                concolic_lenses.insert(member_lbl.clone(), lens.clone());
+            }
+            concolic_lenses.insert(art.group_name, lens);
+        }
 
-        let layer_key = alloc.host_mlp_layer.to_string();
-        if matches!(alloc.rule.mount_policy, MountPolicy::PermanentStatic) {
-            permanent_static
-                .entry(layer_key)
-                .or_default()
-                .push(art.entry);
+        if matches!(art.mount_policy, MountPolicy::PermanentStatic) {
+            permanent_static.entry(layer_key).or_default().push(entry);
         } else {
             banks
-                .entry(alloc.wire_bank_key.clone())
+                .entry(art.wire_bank_key)
                 .or_default()
                 .entry(layer_key)
                 .or_default()
-                .push(art.entry);
+                .push(entry);
         }
     }
 
-    let bisim_holds = max_neg_gate <= -7.95 && min_pos_gate >= 0.5;
+    let mut epistemic_bridges = Vec::with_capacity(bus_meta.len());
+    for (bus_id, (bus, pre, axes, reader_count)) in bus_meta {
+        let min_matched_qk_gain = pre.codebook.min_matched_qk_gain_for(axes.iter());
+        epistemic_bridges.push(
+            EpistemicBridgeAudit {
+                bridge_name: bus.to_string(),
+                window: bus.window(),
+                axes_stamped: axes.into_iter().collect(),
+                reader_count,
+                min_matched_qk_gain,
+                max_cross_axis_crosstalk: pre.codebook.max_cross_axis_crosstalk,
+                max_wv_leakage: pre.codebook.max_wv_leakage,
+                max_post_bf16_wv_leakage: post_bf16_bus_leaks.get(&bus_id).copied().unwrap_or(0.0),
+                passed: true,
+            }
+            .with_verdict(),
+        );
+    }
+
+    let (eff_min_pos, eff_max_neg, eff_min_cos) = if any_active_entry {
+        let cos = if min_pos_cos.is_finite() { min_pos_cos } else { 0.0 };
+        (min_pos_gate, max_neg_gate, cos)
+    } else {
+        (1.0, -10.0, 1.0)
+    };
+
+    let mut receipt = WireBisimulationReceipt {
+        total_leaves_verified,
+        positive_rows_checked: total_pos_checked,
+        negative_rows_checked: total_neg_checked,
+        min_positive_gate_pre_silu: eff_min_pos,
+        max_negative_gate_pre_silu: eff_max_neg,
+        max_negative_swiglu_leak_l2: max_neg_leak_l2,
+        min_positive_chordal_cosine: eff_min_cos,
+        mode_decode: ModeDecodeAudit::Unchecked,
+        residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
+        bisimulation_holds: false,
+        epistemic_bridges: epistemic_bridges.clone(),
+        deltanet_controls: deltanet_controls.clone(),
+        reflex_clamps: reflex_clamps.clone(),
+    };
+    receipt.bisimulation_holds = receipt.compute_acceptance().all_passed();
+
     let manifest = WireCartridgeManifestJson {
         header: Some(WireCartridgeHeader {
             model_family: geom.model_id.clone(),
@@ -144,23 +213,61 @@ pub fn compile_intent_program(
         banks,
         permanent_static,
         mode_grammars,
-        bisimulation_receipt: Some(WireBisimulationReceipt {
-            total_leaves_verified: plan.allocated_rules.len(),
-            positive_rows_checked: total_pos_checked,
-            negative_rows_checked: total_neg_checked,
-            min_positive_gate_pre_silu: min_pos_gate,
-            max_negative_gate_pre_silu: max_neg_gate,
-            max_negative_swiglu_leak_l2: max_neg_leak_l2,
-            min_positive_chordal_cosine: 1.0,
-            decoded_mode_matches: plan.allocated_rules.len(),
-            residual_source: "portia-compiler-faer".to_string(),
-            bisimulation_holds: bisim_holds,
-        }),
+        bisimulation_receipt: Some(receipt),
     };
 
     Ok(CompiledProgramV2 {
-        allocated: plan.allocated_rules,
+        allocated: plan.allocated_wires,
+        coalesced_groups: plan.coalesced_groups,
+        epistemic_bridges,
+        deltanet_controls,
+        reflex_clamps,
         manifest,
         concolic_lenses,
     })
+}
+
+/// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].
+pub fn compile_circuit(
+    circuit: &Circuit,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledCircuit, V2CompilerError> {
+    let kv_groups: BTreeMap<usize, usize> = geom
+        .gqa_layers
+        .iter()
+        .map(|(&ly, g)| (ly, g.kv_group_size()))
+        .collect();
+    let plan = allocate_neural_registers_with_kv_groups(
+        circuit,
+        geom.widened_slot_capacity,
+        Some(&kv_groups),
+    )?;
+    let group_refs: Vec<&AllocatedCoalescedGroup> = plan.coalesced_groups.iter().collect();
+    verify_group_triggers_linked(&group_refs, &plan.allocated_wires, registry)?;
+    verify_seq_causality_and_provenance(circuit, registry)?;
+
+    let bus_meta = prebuild_bus_codebooks(&plan, geom)?;
+    let codebooks_only: BTreeMap<NonZeroU64, PrebuiltBusCodebook> = bus_meta
+        .iter()
+        .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
+        .collect();
+
+    let artifacts = compile_groups_parallel(
+        &group_refs,
+        &plan.allocated_wires,
+        registry,
+        geom,
+        &codebooks_only,
+    )?;
+    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom)
+}
+
+/// Alias delegating directly to [`compile_circuit`].
+pub fn compile_intent_program(
+    circuit: &Circuit,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledProgramV2, V2CompilerError> {
+    compile_circuit(circuit, registry, geom)
 }

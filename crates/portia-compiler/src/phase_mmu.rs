@@ -9,12 +9,55 @@
 use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec};
+use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use crate::wire::CompiledSlotBf16;
 use faer::Mat;
 use serde::{Deserialize, Serialize};
 
 pub mod cursor_slots;
 pub mod dc_slots;
+
+/// Measured minimum cosine between a compiled slot's realized positive-row push
+/// $\Delta\mathbf{h} = \operatorname{SiLU}(\mathbf{w}_g\cdot\mathbf{x})(\mathbf{w}_u\cdot\mathbf{x})
+/// \mathbf{w}_d$ and its declared target direction $\hat{\mathbf{t}}$.
+///
+/// For a 1-slot cursor diode `w_down` *is* the declared color direction, so per row this reduces to
+/// `sign(SiLU(gate)·up) · cos(w_down, t̂)` **measured** on the compiled `bf16` slot rather than
+/// asserted, and an unmeasurable slot reports `0.0` rather than a fabricated `1.0`. Gating the
+/// receipt on `> 0.5` therefore asserts something checkable: no positive cursor row may fire
+/// backwards, and the quantized write leg must stay aligned with its own `ASID` color.
+#[must_use]
+pub fn intra_phase_min_positive_chordal_cosine(
+    slot: &CompiledSlotBf16,
+    on_cursor_pre_mlp: &StateMatrix,
+    target_dir: &[f64],
+) -> f64 {
+    let t_norm = l2_norm(target_dir);
+    let wd: Vec<f64> = slot.w_down.iter().map(|v| v.to_f64()).collect();
+    let wd_norm = l2_norm(&wd);
+    if on_cursor_pre_mlp.nrows() == 0
+        || t_norm < 1e-12
+        || wd_norm < 1e-12
+        || wd.len() != target_dir.len()
+    {
+        return 0.0;
+    }
+    let align = dot_f64(&wd, target_dir) / (wd_norm * t_norm);
+    let mut min_cos = f64::INFINITY;
+    for r in 0..on_cursor_pre_mlp.nrows() {
+        let (_, act) = slot.eval_gate_and_act(on_cursor_pre_mlp.row(r));
+        min_cos = min_cos.min(if act.abs() * wd_norm > 1e-12 {
+            act.signum() * align
+        } else {
+            0.0
+        });
+    }
+    if min_cos.is_finite() {
+        min_cos.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
 pub use cursor_slots::{
     compile_cursor_gated_seven_bank_phase_mmu, compile_intra_phase_cursor_slot,
     CompiledIntraPhaseCursorSlot, IntraPhaseCursorCapture, SevenBankCursorCaptures,

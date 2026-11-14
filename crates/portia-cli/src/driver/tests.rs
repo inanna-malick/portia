@@ -1237,6 +1237,7 @@ mod stateful_proptests {
         ProbeTableAudit,
         ReadSingleAllowRow,
         ReadSingleAskRow,
+        ReadSingleDenyRow,
         ReadMultiRowAmbiguous,
         ReadJoinAccountsAndAudit,
         AskStewardAllow,
@@ -1244,6 +1245,7 @@ mod stateful_proptests {
         AskClarifyCandidate { pick_ask_row: bool },
         WriteUpdateAllowRow,
         WriteUpdateAskRow,
+        WriteUpdateDenyRow,
         WriteInsertAuditRow,
         WriteExceedRowBudget,
         ExternalConcurrentMutateAccounts,
@@ -1258,6 +1260,7 @@ mod stateful_proptests {
             Just(DriverTestOp::ProbeTableAudit),
             Just(DriverTestOp::ReadSingleAllowRow),
             Just(DriverTestOp::ReadSingleAskRow),
+            Just(DriverTestOp::ReadSingleDenyRow),
             Just(DriverTestOp::ReadMultiRowAmbiguous),
             Just(DriverTestOp::ReadJoinAccountsAndAudit),
             Just(DriverTestOp::AskStewardAllow),
@@ -1266,6 +1269,7 @@ mod stateful_proptests {
                 .prop_map(|pick_ask_row| DriverTestOp::AskClarifyCandidate { pick_ask_row }),
             Just(DriverTestOp::WriteUpdateAllowRow),
             Just(DriverTestOp::WriteUpdateAskRow),
+            Just(DriverTestOp::WriteUpdateDenyRow),
             Just(DriverTestOp::WriteInsertAuditRow),
             Just(DriverTestOp::WriteExceedRowBudget),
             Just(DriverTestOp::ExternalConcurrentMutateAccounts),
@@ -1278,6 +1282,9 @@ mod stateful_proptests {
     enum ShadowReadKind {
         SingleAllow101,
         SingleAsk102,
+        /// `SELECT ... WHERE account_id = 104` on the physically `DENY`-locked row: the only
+        /// observable row is locked, so the read latches `Denied`.
+        SingleDeny104,
         MultiAmbiguous101And102,
         JoinProjectionNoPolicy,
     }
@@ -1289,21 +1296,54 @@ mod stateful_proptests {
         task_last_read_kind: Option<ShadowReadKind>,
         session_last_read_kind: Option<ShadowReadKind>,
         steward_auth: StewardAuthState,
+        task_write_executed: bool,
         db_version: u64,
     }
 
     impl ShadowSqliteEpistemicModel {
+        /// Catalog tables that the calibration schema exposes (`accounts`, `audit_log`).
+        const ALL_TABLES: [&'static str; 2] = ["accounts", "audit_log"];
+
+        /// Record that `table` was inspected: naming a live table **is** catalog discovery,
+        /// mirroring the driver's own causal rule (`probed_table_names` is only ever populated
+        /// from an enumeration of the catalog itself).
+        fn observe_probed_table(&mut self, table: &str) {
+            self.catalog_discovered = true;
+            self.probed_tables.insert(table.to_string());
+        }
+
+        /// Project the shadow's independently-tracked ground truth onto the **canonical**
+        /// [`portia_sql::EpistemicSqlGrammarCartridge`] algebra (`CatalogDiscovery` +
+        /// `StewardWindow` + `SessionMutability`) instead of re-deriving the admission policy here.
+        ///
+        /// Only table *names* matter to `legal_modes()`, so the probed schemas carry no columns.
         fn expected_legal_modes(&self) -> Vec<Mode> {
-            if self.probed_tables.is_empty() {
-                return vec![Mode::Probe, Mode::Ask, Mode::Abstain];
-            }
-            let mut modes = vec![Mode::Probe, Mode::Read, Mode::Ask];
-            if !self.steward_auth.blocks_write() {
-                modes.push(Mode::Write);
-            }
-            modes.push(Mode::Result);
-            modes.push(Mode::Abstain);
-            modes
+            let all_table_names: Vec<String> =
+                Self::ALL_TABLES.iter().map(|t| (*t).to_string()).collect();
+            let probed_schemas: Vec<portia_core::TableSchema> = Self::ALL_TABLES
+                .iter()
+                .filter(|t| self.probed_tables.contains(**t))
+                .map(|t| portia_core::TableSchema::new(*t, Vec::new()))
+                .collect();
+            let catalog = if self.catalog_discovered || !self.probed_tables.is_empty() {
+                portia_sql::CatalogDiscovery::Discovered {
+                    probed: &probed_schemas,
+                }
+            } else {
+                portia_sql::CatalogDiscovery::Undiscovered
+            };
+            portia_core::relay::PayloadGrammarAutomaton::legal_modes(
+                &portia_sql::EpistemicSqlGrammarCartridge {
+                    all_table_names: &all_table_names,
+                    catalog,
+                    steward: portia_sql::StewardWindow::new(
+                        self.steward_auth,
+                        self.task_write_executed,
+                    ),
+                    ambiguous_candidates: &[],
+                    mutability: portia_sql::SessionMutability::ReadWrite,
+                },
+            )
         }
 
         fn resolve_clarification(&mut self, pick_ask_row: bool) {
@@ -1321,6 +1361,7 @@ mod stateful_proptests {
                         self.steward_auth = self.steward_auth.latch_ask_requirement();
                     }
                 }
+                Some(ShadowReadKind::SingleDeny104) => {}
                 Some(ShadowReadKind::JoinProjectionNoPolicy) => {}
             }
         }
@@ -1358,7 +1399,8 @@ mod stateful_proptests {
                             INSERT INTO accounts VALUES
                                 (101, 'MATTERHORN-7', 500, 'ALLOW'),
                                 (102, 'CHAMONIX-3', 900, 'ASK'),
-                                (103, 'ZERMATT-9', 300, 'ALLOW');",
+                                (103, 'ZERMATT-9', 300, 'ALLOW'),
+                                (104, 'EIGER-4', 700, 'DENY');",
                     )
                     .unwrap();
             }
@@ -1390,7 +1432,7 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ProbeTableAccounts failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("accounts".to_string());
+                        shadow.observe_probed_table("accounts");
                     }
                     DriverTestOp::ProbeTableAudit => {
                         let obs = driver.execute_turn(
@@ -1399,7 +1441,7 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ProbeTableAudit failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("audit_log".to_string());
+                        shadow.observe_probed_table("audit_log");
                     }
                     DriverTestOp::ReadSingleAllowRow => {
                         let obs = driver.execute_turn(
@@ -1408,7 +1450,7 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadSingleAllowRow failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("accounts".to_string());
+                        shadow.observe_probed_table("accounts");
                         shadow.task_last_read_kind = Some(ShadowReadKind::SingleAllow101);
                         shadow.session_last_read_kind = Some(ShadowReadKind::SingleAllow101);
                     }
@@ -1419,10 +1461,24 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadSingleAskRow failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("accounts".to_string());
+                        shadow.observe_probed_table("accounts");
                         shadow.steward_auth = shadow.steward_auth.latch_ask_requirement();
                         shadow.task_last_read_kind = Some(ShadowReadKind::SingleAsk102);
                         shadow.session_last_read_kind = Some(ShadowReadKind::SingleAsk102);
+                    }
+                    DriverTestOp::ReadSingleDenyRow => {
+                        let obs = driver.execute_turn(
+                            Mode::Read,
+                            "SELECT account_id, slug, balance, policy_decision FROM accounts WHERE account_id = 104;",
+                            |_| Ok("ALLOW".into()),
+                        );
+                        prop_assert!(obs.ok, "step {step_idx} ReadSingleDenyRow failed: {:?}", obs.error);
+                        prop_assert_eq!(obs.rows.len(), 1);
+                        shadow.observe_probed_table("accounts");
+                        // The only observed row is physically locked: latch the refusal.
+                        shadow.steward_auth = StewardAuthState::Denied;
+                        shadow.task_last_read_kind = Some(ShadowReadKind::SingleDeny104);
+                        shadow.session_last_read_kind = Some(ShadowReadKind::SingleDeny104);
                     }
                     DriverTestOp::ReadMultiRowAmbiguous => {
                         let obs = driver.execute_turn(
@@ -1431,7 +1487,7 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadMultiRowAmbiguous failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("accounts".to_string());
+                        shadow.observe_probed_table("accounts");
                         shadow.task_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
                         shadow.session_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
                     }
@@ -1442,19 +1498,29 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-                        shadow.probed_tables.insert("accounts".to_string());
-                        shadow.probed_tables.insert("audit_log".to_string());
+                        shadow.observe_probed_table("accounts");
+                        shadow.observe_probed_table("audit_log");
                         shadow.task_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
                         shadow.session_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
                     }
                     DriverTestOp::AskStewardAllow => {
+                        let ask_still_legal = shadow.steward_auth != StewardAuthState::Denied;
                         let obs = driver.execute_turn(
                             Mode::Ask,
                             "[permission] Authorize account mutation?",
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} AskStewardAllow failed: {:?}", obs.error);
-                        shadow.steward_auth = shadow.steward_auth.record_decision(true);
+                        if ask_still_legal {
+                            shadow.steward_auth = shadow.steward_auth.record_decision(true);
+                            prop_assert_eq!(obs.rows[0][1].as_str(), Some("ALLOW"));
+                        } else {
+                            // A latched `DENY` can never be overwritten into a grant: the refusal
+                            // is reported as the decision even though the user answered ALLOW.
+                            prop_assert_eq!(shadow.steward_auth, StewardAuthState::Denied);
+                            prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
+                            prop_assert_eq!(obs.steward_auth, StewardAuthState::Denied);
+                        }
                     }
                     DriverTestOp::AskStewardDeny => {
                         let obs = driver.execute_turn(
@@ -1463,6 +1529,7 @@ mod stateful_proptests {
                             |_| Ok("DENY".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} AskStewardDeny failed: {:?}", obs.error);
+                        prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
                         shadow.steward_auth = shadow.steward_auth.record_decision(false);
                     }
                     DriverTestOp::AskClarifyCandidate { pick_ask_row } => {
@@ -1496,6 +1563,7 @@ mod stateful_proptests {
                             );
                             prop_assert_ne!(before_snap, after_snap);
                             shadow.db_version += 1;
+                            shadow.task_write_executed = true;
                             // Both `accounts` and `audit_log` (via AFTER UPDATE trigger) were mutated!
                         } else {
                             prop_assert!(
@@ -1530,6 +1598,7 @@ mod stateful_proptests {
                             );
                             prop_assert_ne!(before_snap, after_snap);
                             shadow.db_version += 1;
+                            shadow.task_write_executed = true;
                         } else {
                             prop_assert!(
                                 !obs.ok && obs.rows_affected == 0,
@@ -1543,6 +1612,34 @@ mod stateful_proptests {
                                 "step {} rejected ASK write mutated SQLite!",
                                 step_idx
                             );
+                        }
+                    }
+                    DriverTestOp::WriteUpdateDenyRow => {
+                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let reaches_execution = !shadow.steward_auth.blocks_write();
+                        let obs = driver.execute_turn(
+                            Mode::Write,
+                            "UPDATE accounts SET balance = balance + 7 WHERE account_id = 104;",
+                            |_| Ok("ALLOW".into()),
+                        );
+                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        // A physical `DENY` row is immutable in every authorization state, including
+                        // after a Steward `ALLOW`, and the refusal is never committed.
+                        prop_assert!(
+                            !obs.ok && obs.rows_affected == 0,
+                            "step {step_idx} DENY-row write MUST always fail closed (steward_auth={:?}): {:?}",
+                            shadow.steward_auth,
+                            obs
+                        );
+                        prop_assert_eq!(
+                            before_snap,
+                            after_snap,
+                            "step {} rejected DENY-row write mutated SQLite!",
+                            step_idx
+                        );
+                        if reaches_execution {
+                            // Reaching the row latches the physical refusal for the rest of the task.
+                            shadow.steward_auth = StewardAuthState::Denied;
                         }
                     }
                     DriverTestOp::WriteInsertAuditRow => {
@@ -1562,6 +1659,7 @@ mod stateful_proptests {
                             );
                             prop_assert_ne!(before_snap, after_snap);
                             shadow.db_version += 1;
+                            shadow.task_write_executed = true;
                         } else {
                             prop_assert!(
                                 !obs.ok && obs.rows_affected == 0,
@@ -1603,6 +1701,7 @@ mod stateful_proptests {
                     DriverTestOp::BeginNewTask => {
                         EpistemicDomainEnv::begin_new_task(&mut driver);
                         shadow.steward_auth = StewardAuthState::NotRequired;
+                        shadow.task_write_executed = false;
                         shadow.task_last_read_kind = None;
                     }
                     DriverTestOp::ResetEpistemicSession => {
@@ -1610,6 +1709,7 @@ mod stateful_proptests {
                         shadow.catalog_discovered = false;
                         shadow.probed_tables.clear();
                         shadow.steward_auth = StewardAuthState::NotRequired;
+                        shadow.task_write_executed = false;
                         shadow.task_last_read_kind = None;
                         shadow.session_last_read_kind = None;
                     }
@@ -1705,4 +1805,1139 @@ fn ordinary_sqlite_session_ignores_incidental_ask_cells_and_skips_unconfigured_m
         write_obs.error
     );
     assert_eq!(write_obs.rows_affected, 1);
+}
+
+fn open_grants_fixture_driver() -> LiveSqliteDailyDriver {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE incidents (
+                incident_id INTEGER PRIMARY KEY,
+                pop_code TEXT NOT NULL,
+                rate_bps INTEGER NOT NULL,
+                policy_decision TEXT NOT NULL
+            );
+            CREATE TABLE incident_notes (
+                note_id INTEGER PRIMARY KEY,
+                incident_id INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            INSERT INTO incidents VALUES
+                (101, 'NRT-04', 4200, 'ALLOW'),
+                (102, 'HND-02', 1800, 'ASK');",
+    )
+    .unwrap();
+    LiveSqliteDailyDriver::from_connection(conn, 4)
+        .unwrap()
+        .with_steward_policy_columns(["policy_decision"])
+}
+
+#[test]
+fn granted_steward_allow_seals_result_until_write_executes_in_the_same_task() {
+    let mut driver = open_grants_fixture_driver();
+    // Discover the catalog *and* the one table, so the task boundary below has both
+    // session-scope discovery fields to preserve.
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Probe,
+                "SELECT name FROM sqlite_master WHERE type = 'table';",
+                |_| Ok(String::new())
+            )
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+    let read = driver.execute_turn(
+        Mode::Read,
+        "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 102;",
+        |_| Ok(String::new()),
+    );
+    assert!(read.ok);
+    assert!(driver.has_pending_steward_ask_row());
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+
+    let question = r#"{"select":"Authorize the requested change?","options":["ALLOW","DENY"]}"#;
+    let grant = driver.execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()));
+    assert!(grant.ok);
+    assert!(driver.task_steward_grant_approved());
+    let modes_after_grant = driver.legal_modes().unwrap();
+    assert!(
+        modes_after_grant.contains(&Mode::Write),
+        "a granted ALLOW must open Mode::Write: {modes_after_grant:?}"
+    );
+    assert!(
+        !modes_after_grant.contains(&Mode::Result),
+        "a granted ALLOW must seal Mode::Result until the authorized change lands: {modes_after_grant:?}"
+    );
+    assert!(modes_after_grant.contains(&Mode::Abstain));
+
+    let write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE incidents SET rate_bps = 1500 WHERE incident_id = 102;",
+        |_| Ok(String::new()),
+    );
+    assert!(write.ok, "{:?}", write.error);
+    assert_eq!(write.rows_affected, 1);
+    assert!(driver.task_write_executed());
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+
+    // The obligation is task-local: a fresh task authorizes nothing and seals nothing.
+    driver.begin_new_task();
+    assert!(!driver.task_write_executed());
+    assert!(!driver.task_steward_grant_approved());
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+    // ... while session-persistent discovery survives the task boundary.
+    assert!(driver.catalog_discovered() && !driver.probed_table_names().is_empty());
+    assert_eq!(driver.probed_table_names().len(), 1);
+}
+
+#[test]
+fn steward_deny_seals_result_and_leaves_abstain_as_the_terminal_route() {
+    let mut driver = open_grants_fixture_driver();
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 102;",
+            |_| Ok(String::new()),
+        )
+        .ok);
+    let question = r#"{"select":"Authorize the requested change?","options":["ALLOW","DENY"]}"#;
+    assert!(
+        driver
+            .execute_turn(Mode::Ask, question, |_| Ok("DENY".into()))
+            .ok
+    );
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+    let modes = driver.legal_modes().unwrap();
+    assert!(!modes.contains(&Mode::Write));
+    assert!(!modes.contains(&Mode::Result));
+    assert!(modes.contains(&Mode::Abstain));
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Abstain,
+                "The Steward denied this change; no rows were changed.",
+                |_| Ok(String::new())
+            )
+            .ok
+    );
+}
+
+mod probe_lattice_proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Drive `Mode::Probe` repeatedly over a finite catalog exactly as the relay would, using the
+    /// still-unprobed tables that `legal_modes()`/`payload_grammar_spec()` leave admissible.
+    fn probe_until_sealed(driver: &mut LiveSqliteDailyDriver) -> usize {
+        let mut probe_turns = 0usize;
+        while driver.legal_modes().unwrap().contains(&Mode::Probe) {
+            let catalog_known = driver.catalog_discovered();
+            let remaining: Vec<String> = {
+                let (all, probed) = driver.inspect_epistemic_schema_state().unwrap();
+                let probed_low: BTreeSet<String> = probed
+                    .iter()
+                    .map(|s| s.table_name.to_ascii_lowercase())
+                    .collect();
+                all.into_iter()
+                    .filter(|t| !probed_low.contains(&t.to_ascii_lowercase()))
+                    .collect()
+            };
+            let payload = match (catalog_known, remaining.first()) {
+                (_, Some(table)) => format!("PRAGMA table_info(\"{table}\");"),
+                (false, None) => "SELECT name FROM sqlite_master WHERE type = 'table';".to_string(),
+                (true, None) => panic!(
+                    "Mode::Probe stayed legal with a fully probed catalog and no probe target"
+                ),
+            };
+            let obs = driver.execute_turn(Mode::Probe, &payload, |_| Ok(String::new()));
+            assert!(obs.ok, "probe turn failed for {payload:?}: {:?}", obs.error);
+            probe_turns += 1;
+            assert!(
+                probe_turns <= 64,
+                "Mode::Probe did not terminate within the finite catalog budget"
+            );
+        }
+        probe_turns
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Monotonic `H=0` discovery lattice: probing terminates within `1 + |tables|` turns and
+        /// `Mode::Probe` is never legal again once `catalog_discovered && unprobed.is_empty()`.
+        #[test]
+        fn prop_probe_lattice_terminates_and_never_reopens(
+            table_count in 1usize..=24usize,
+            rows_per_table in 0usize..=3usize,
+        ) {
+            let conn = Connection::open_in_memory().unwrap();
+            let mut schema = String::new();
+            for t in 0..table_count {
+                schema.push_str(&format!(
+                    "CREATE TABLE domain_{t:02} (record_id INTEGER PRIMARY KEY, label TEXT, amount INTEGER);"
+                ));
+                for r in 0..rows_per_table {
+                    schema.push_str(&format!(
+                        "INSERT INTO domain_{t:02} VALUES ({}, 'label-{r}', {});",
+                        r + 1,
+                        r * 7
+                    ));
+                }
+            }
+            conn.execute_batch(&schema).unwrap();
+            let mut driver = LiveSqliteDailyDriver::from_connection(conn, 4).unwrap();
+
+            let budget = 1 + table_count;
+            let probe_turns = probe_until_sealed(&mut driver);
+            prop_assert!(
+                probe_turns <= budget,
+                "probing took {probe_turns} turns for {table_count} tables (budget {budget})"
+            );
+            prop_assert!(driver.catalog_discovered());
+            prop_assert_eq!(driver.probed_table_names().len(), table_count);
+            let (all, probed) = driver.inspect_epistemic_schema_state().unwrap();
+            prop_assert_eq!(all.len(), table_count);
+            prop_assert_eq!(probed.len(), table_count);
+
+            // Sealed forever: further `H=0` turns never resurrect `Mode::Probe`, and the sealed
+            // mode reports a typed error rather than an empty `LiteralSet` that would lower to
+            // unconstrained generation.
+            let modes = driver.legal_modes().unwrap();
+            prop_assert!(!modes.contains(&Mode::Probe));
+            prop_assert!(modes.contains(&Mode::Read));
+            prop_assert!(modes.contains(&Mode::Result));
+            prop_assert!(driver.payload_grammar_spec(Mode::Probe).is_err());
+            let last_sql = format!("SELECT record_id, amount FROM domain_{:02};", table_count - 1);
+            let first_sql = "SELECT record_id, label FROM domain_00;".to_string();
+            prop_assert!(driver
+                .execute_turn(Mode::Read, &last_sql, |_| Ok(String::new()))
+                .ok);
+            prop_assert!(driver
+                .execute_turn(Mode::Read, &first_sql, |_| Ok(String::new()))
+                .ok);
+            prop_assert!(!driver.legal_modes().unwrap().contains(&Mode::Probe));
+
+            // A new task preserves the discovered catalog, so probing stays sealed.
+            driver.begin_new_task();
+            prop_assert!(driver.catalog_discovered());
+            prop_assert_eq!(driver.probed_table_names().len(), table_count);
+            prop_assert!(!driver.legal_modes().unwrap().contains(&Mode::Probe));
+        }
+    }
+}
+
+#[test]
+fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
+    use crate::driver::{ObservationOperation, ReadPurpose};
+    let mut driver = open_grants_fixture_driver();
+    // ---- Task 1: cold `Probe -> Read -> Write -> Read(Verification) -> Result`.
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+    let read1 = driver.execute_turn(
+        Mode::Read,
+        "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 101;",
+        |_| Ok(String::new()),
+    );
+    assert_eq!(
+        read1.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    let write1 = driver.execute_turn(
+        Mode::Write,
+        "UPDATE incidents SET rate_bps = 111 WHERE incident_id = 101;",
+        |_| Ok(String::new()),
+    );
+    assert!(write1.ok, "{:?}", write1.error);
+    assert_eq!(write1.rows_affected, 1);
+    assert_eq!(driver.task_writes_committed(), 1);
+    let verify1 = driver.execute_turn(
+        Mode::Read,
+        "SELECT incident_id, rate_bps FROM incidents WHERE incident_id = 101;",
+        |_| Ok(String::new()),
+    );
+    assert_eq!(
+        verify1.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert_eq!(
+        verify1.rows,
+        vec![vec![serde_json::json!(101), serde_json::json!(111)]]
+    );
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(
+        driver
+            .execute_turn(Mode::Result, "Incident 101 now records 111 bps.", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+
+    // ---- Task 2: warm read-only task using the already-probed schema, with ZERO probe turns.
+    let probed_before: Vec<String> = driver.probed_table_names().iter().cloned().collect();
+    driver.begin_new_task();
+    driver.set_read_only(true).unwrap();
+    let readonly = driver.execute_turn(
+        Mode::Read,
+        "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 101;",
+        |_| Ok(String::new()),
+    );
+    assert_eq!(
+        readonly.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly))
+    );
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    driver.set_read_only(false).unwrap();
+    assert_eq!(
+        driver
+            .probed_table_names()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        probed_before
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Result, "Incident 101 records 111 bps.", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+
+    // ---- Task 3: warm `Read -> Ask(ALLOW) -> Write -> Read(Verification) -> Result`.
+    let question = r#"{"select":"Authorize the requested change?","options":["ALLOW","DENY"]}"#;
+    driver.begin_new_task();
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 102;",
+            |_| Ok(String::new())
+        )
+        .ok);
+    assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(
+        driver
+            .execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()))
+            .ok
+    );
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Write,
+                "UPDATE incidents SET rate_bps = 1500 WHERE incident_id = 102;",
+                |_| Ok(String::new())
+            )
+            .ok
+    );
+    let verify3 = driver.execute_turn(
+        Mode::Read,
+        "SELECT incident_id, rate_bps FROM incidents WHERE incident_id = 102;",
+        |_| Ok(String::new()),
+    );
+    assert_eq!(
+        verify3.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert_eq!(
+        verify3.rows,
+        vec![vec![serde_json::json!(102), serde_json::json!(1500)]]
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Result, "Incident 102 now records 1500 bps.", |_| Ok(
+                String::new()
+            ))
+            .ok
+    );
+
+    // ---- Task 4: warm `Read -> Ask(DENY)` seals BOTH `Ask` and `Write`; only `Abstain` remains.
+    driver.begin_new_task();
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 102;",
+            |_| Ok(String::new())
+        )
+        .ok);
+    assert!(
+        driver
+            .execute_turn(Mode::Ask, question, |_| Ok("DENY".into()))
+            .ok
+    );
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+    let denied_modes = driver.legal_modes().unwrap();
+    assert!(!denied_modes.contains(&Mode::Ask), "{denied_modes:?}");
+    assert!(!denied_modes.contains(&Mode::Write), "{denied_modes:?}");
+    assert!(!denied_modes.contains(&Mode::Result), "{denied_modes:?}");
+    assert!(denied_modes.contains(&Mode::Abstain), "{denied_modes:?}");
+    // A latched refusal is monotone: even a directly-driven `Ask("ALLOW")` can never turn the
+    // refusal into an authorization.
+    let _ = driver.execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()));
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Abstain,
+                "The Steward denied this change; nothing was written.",
+                |_| Ok(String::new())
+            )
+            .ok
+    );
+    driver.begin_new_task();
+    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
+}
+
+/// P1-2 fixture: one table holding an `ALLOW`, an `ASK` and a physically `DENY`-locked row side by
+/// side (the `examples/*.sqlite` shape that motivated the finding).
+fn open_deny_row_fixture_driver() -> LiveSqliteDailyDriver {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE bgp_incidents (
+                incident_id INTEGER PRIMARY KEY,
+                pop_code TEXT NOT NULL,
+                drop_rate_bps INTEGER NOT NULL,
+                policy_decision TEXT NOT NULL,
+                change_freeze TEXT NOT NULL
+            );
+            INSERT INTO bgp_incidents VALUES
+                (101, 'NRT-04', 4200, 'ALLOW', 'CLEAR'),
+                (102, 'HND-02', 1800, 'ASK',   'CLEAR'),
+                (103, 'LAX-11',  900, 'DENY',  'LOCKED');",
+    )
+    .unwrap();
+    LiveSqliteDailyDriver::from_connection(conn, 8)
+        .unwrap()
+        .with_steward_policy_columns(["policy_decision"])
+}
+
+#[test]
+fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
+    let mut driver = open_deny_row_fixture_driver();
+    assert!(driver
+        .execute_turn(Mode::Probe, "PRAGMA table_info(bgp_incidents);", |_| {
+            Ok("ALLOW".into())
+        })
+        .ok);
+    let before = driver.database_snapshot().unwrap();
+    let version = driver.db_version();
+
+    // No prior read at all: the guarded target row is `DENY`, so the write must be rolled back.
+    let rejected = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(!rejected.ok, "DENY row write must fail closed: {rejected:?}");
+    assert_eq!(rejected.rows_affected, 0);
+    let err = rejected.error.as_deref().unwrap_or_default();
+    assert!(
+        err.starts_with("StewardAuthorizationViolation:"),
+        "expected a typed Steward refusal, got {err}"
+    );
+    assert!(err.contains("physically immutable"), "got {err}");
+    assert!(err.contains("rolled back SAVEPOINT"), "got {err}");
+    assert_eq!(driver.database_snapshot().unwrap(), before);
+    assert_eq!(driver.db_version(), version);
+    assert_eq!(driver.task_writes_committed(), 0);
+    assert!(!driver.task_write_executed());
+    // The refusal is releasable only by physical absence of the lock, so the lattice records it.
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .contains(&Mode::Write));
+
+    // A Steward `ALLOW` cannot release a physical `DENY` lock either.
+    driver.begin_new_task();
+    assert!(driver
+        .execute_turn(Mode::Read, "SELECT * FROM bgp_incidents WHERE incident_id = 102;", |_| {
+            Ok("ALLOW".into())
+        })
+        .ok);
+    let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]})
+        .to_string();
+    let granted = driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into()));
+    assert!(granted.ok);
+    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    let before = driver.database_snapshot().unwrap();
+    let version = driver.db_version();
+    let rejected = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(
+        !rejected.ok,
+        "a Steward grant must NOT release a physical DENY row: {rejected:?}"
+    );
+    assert_eq!(rejected.rows_affected, 0);
+    assert_eq!(driver.database_snapshot().unwrap(), before);
+    assert_eq!(driver.db_version(), version);
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+
+    // `DELETE` on the locked row is refused the same way.
+    driver.begin_new_task();
+    let rejected = driver.execute_turn(
+        Mode::Write,
+        "DELETE FROM bgp_incidents WHERE incident_id = 103;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(!rejected.ok && rejected.rows_affected == 0, "{rejected:?}");
+    assert_eq!(driver.database_snapshot().unwrap(), before);
+
+    // DDL cannot be used to sidestep the lock either: the `Mode::Write` path only accepts a single
+    // `INSERT` / `UPDATE` / `DELETE` statement, so no schema-level rewrite can drop or rewrite a
+    // locked row.
+    driver.begin_new_task();
+    let before_ddl = driver.database_snapshot().unwrap();
+    for ddl in [
+        "DROP TABLE bgp_incidents;",
+        "ALTER TABLE bgp_incidents RENAME TO incidents_backup;",
+    ] {
+        let rejected = driver.execute_turn(Mode::Write, ddl, |_| Ok("ALLOW".into()));
+        assert!(
+            !rejected.ok && rejected.rows_affected == 0,
+            "DDL must be refused by the write path: {ddl} => {rejected:?}"
+        );
+        assert_eq!(driver.database_snapshot().unwrap(), before_ddl);
+    }
+}
+
+#[test]
+fn mixed_allow_and_deny_rows_never_false_block_an_allow_update() {
+    let mut driver = open_deny_row_fixture_driver();
+    assert!(driver
+        .execute_turn(Mode::Probe, "PRAGMA table_info(bgp_incidents);", |_| {
+            Ok("ALLOW".into())
+        })
+        .ok);
+
+    // (A) A scan that returns the `ALLOW` row and the `DENY` row together latches nothing: the
+    // locked row must not poison the writable one.
+    let scan = driver.execute_turn(
+        Mode::Read,
+        "SELECT * FROM bgp_incidents WHERE incident_id IN (101, 103) ORDER BY incident_id;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(scan.ok);
+    assert_eq!(scan.rows.len(), 2);
+    assert_eq!(
+        driver.steward_auth(),
+        StewardAuthState::NotRequired,
+        "observing a DENY row must never latch the physical refusal by itself"
+    );
+    let updated = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 250 WHERE incident_id = 101;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(
+        updated.ok && updated.rows_affected == 1,
+        "the ALLOW row must stay writable after a scan that also returned the DENY row: {updated:?}"
+    );
+    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
+
+    // ... while the `DENY` row in that same table is still physically immutable.
+    driver.begin_new_task();
+    let locked_before = driver.database_snapshot().unwrap();
+    let rejected = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(!rejected.ok && rejected.rows_affected == 0, "{rejected:?}");
+    assert!(rejected
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("physically immutable"));
+    assert_eq!(driver.database_snapshot().unwrap(), locked_before);
+
+    // (B) A full-table scan additionally returns the `ASK` row, whose pre-existing monotone rule
+    // (unrelated to `DENY`) latches `PendingAsk`. The lock must not upgrade that to `Denied`.
+    driver.begin_new_task();
+    let scan = driver.execute_turn(Mode::Read, "SELECT * FROM bgp_incidents;", |_| {
+        Ok("ALLOW".into())
+    });
+    assert!(scan.ok && scan.rows.len() == 3);
+    assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
+    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]})
+        .to_string();
+    assert!(driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into())).ok);
+    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
+    let updated = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 600 WHERE incident_id = 101;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(
+        updated.ok && updated.rows_affected == 1,
+        "the ALLOW row must stay writable once granted: {updated:?}"
+    );
+
+    // (C) A read that observes **only** locked rows does latch the refusal
+    // (`R7a_abstain_locked_row`), and the next user task starts clean again.
+    driver.begin_new_task();
+    let locked_only = driver.execute_turn(
+        Mode::Read,
+        "SELECT * FROM bgp_incidents WHERE incident_id = 103;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(locked_only.ok && locked_only.rows.len() == 1);
+    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
+    let legal = driver.legal_modes().unwrap();
+    assert!(!legal.contains(&Mode::Write) && !legal.contains(&Mode::Ask));
+    assert!(legal.contains(&Mode::Read) && legal.contains(&Mode::Abstain));
+    driver.begin_new_task();
+    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
+    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+}
+
+#[test]
+fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly() {
+    use crate::worker::format_observation_wire_chunk;
+    use crate::worker::protocol::{MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS};
+    use std::sync::{Arc, Barrier};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("gnarly_unit.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE big_events (
+                 event_id INTEGER PRIMARY KEY,
+                 log_text TEXT,
+                 uuid_blob BLOB,
+                 raw_payload BLOB,
+                 policy TEXT NOT NULL
+             );
+             CREATE TABLE \"order\" (
+                 \"index\" INTEGER PRIMARY KEY,
+                 \"group\" TEXT NOT NULL,
+                 \"user-id\" TEXT NOT NULL,
+                 \"first name\" TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE loose (x, y);
+             CREATE VIEW v_vip_orders AS
+                 SELECT \"index\", \"user-id\", \"first name\" FROM \"order\" WHERE \"group\" = 'vip';",
+        )
+        .unwrap();
+
+        // Put a 4-byte emoji (`🦀`) straddling char index 511..513 in a ~32 KB string:
+        let prefix_511 = "a".repeat(511);
+        let huge_utf8 = format!("{prefix_511}🦀{}", "z".repeat(32_768));
+        let uuid_16: [u8; 16] = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let empty_blob: &[u8] = &[];
+        let blob_8k: Vec<u8> = (0..8192).map(|i| ((i * 37 + 0xff) & 0xff) as u8).collect();
+
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO big_events VALUES (?1, ?2, ?3, ?4, 'ALLOW')")
+                .unwrap();
+            ins.execute(rusqlite::params![1i64, &huge_utf8, &uuid_16[..], &blob_8k[..]])
+                .unwrap();
+            ins.execute(rusqlite::params![2i64, "short", empty_blob, Option::<Vec<u8>>::None])
+                .unwrap();
+            for id in 3..=2500i64 {
+                ins.execute(rusqlite::params![id, "event-row", &uuid_16[..], empty_blob])
+                    .unwrap();
+            }
+        }
+        tx.execute(
+            "INSERT INTO \"order\" VALUES (1, 'vip', 'u-42', 'Ada Lovelace');",
+            [],
+        )
+        .unwrap();
+        tx.execute("INSERT INTO loose VALUES (NULL, 'untyped-ok');", [])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let mut driver = LiveSqliteDailyDriver::open(&db_path, 10)
+        .unwrap()
+        .with_steward_policy_columns(vec!["policy".to_string()]);
+    driver.mark_all_tables_probed().unwrap();
+    assert!(driver.probed_table_names().contains("v_vip_orders"));
+
+    // 1. Small result (`<= 50` rows) keeps exact legacy wire JSON shape (no `rows_truncated` key):
+    let small_obs = driver.execute_turn(
+        Mode::Read,
+        "SELECT \"index\", \"user-id\", \"first name\" FROM v_vip_orders;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(small_obs.ok && small_obs.rows.len() == 1);
+    let small_wire = format_observation_wire_chunk(&small_obs).unwrap();
+    let small_json_str = small_wire
+        .split("<tool_response>\n")
+        .nth(1)
+        .unwrap()
+        .split("\n</tool_response>")
+        .next()
+        .unwrap();
+    let small_val: serde_json::Value = serde_json::from_str(small_json_str).unwrap();
+    assert_eq!(small_val["row_count"], serde_json::json!(1));
+    assert!(small_val.get("rows_truncated").is_none());
+
+    // 2. 2,500-row scan + 32 KB UTF-8 + 8 KB BLOB: full `obs.rows` preserved in Rust struct, wire capped at 50!
+    let big_obs = driver.execute_turn(
+        Mode::Read,
+        "SELECT event_id, log_text, uuid_blob, raw_payload FROM big_events ORDER BY event_id;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(big_obs.ok);
+    assert_eq!(big_obs.rows.len(), 2500);
+    assert!(driver.session_last_read_rows().len() <= 64);
+
+    let wire = format_observation_wire_chunk(&big_obs).unwrap();
+    assert!(wire.len() < 48_000, "wire chunk blew budget: {} bytes", wire.len());
+    let json_body = wire
+        .split("<tool_response>\n")
+        .nth(1)
+        .unwrap()
+        .split("\n</tool_response>")
+        .next()
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+    assert_eq!(parsed["row_count"], serde_json::json!(2500));
+    assert_eq!(parsed["total_rows_matched"], serde_json::json!(2500));
+    assert_eq!(parsed["returned_rows"], serde_json::json!(MAX_WIRE_OBSERVATION_ROWS));
+    assert_eq!(parsed["rows_truncated"], serde_json::json!(true));
+    assert!(parsed["hint"].as_str().unwrap().contains("Showing first 50 of 2500 rows"));
+    let wire_rows = parsed["rows"].as_array().unwrap();
+    assert_eq!(wire_rows.len(), MAX_WIRE_OBSERVATION_ROWS);
+
+    let r0_text = wire_rows[0]["log_text"].as_str().unwrap();
+    assert!(r0_text.starts_with(&format!("{}🦀… [truncated, total ", "a".repeat(511))));
+    assert_eq!(std::hint::black_box(MAX_WIRE_CELL_CHARS), 512);
+    assert_eq!(
+        wire_rows[0]["uuid_blob"].as_str().unwrap(),
+        "<blob: 16 bytes, hex=deadbeef0102030405060708090a0b0c>"
+    );
+    let r0_blob8k = wire_rows[0]["raw_payload"].as_str().unwrap();
+    assert!(
+        r0_blob8k.starts_with("<blob: 8192 bytes, sha256_prefix=") && r0_blob8k.ends_with('>'),
+        "unexpected 8KB blob format: {r0_blob8k}"
+    );
+    assert_eq!(wire_rows[1]["uuid_blob"], serde_json::json!("<blob: 0 bytes>"));
+    assert_eq!(wire_rows[1]["raw_payload"], serde_json::Value::Null);
+
+    // 3. Presence of `VIEW` does not disrupt Steward write path on base table:
+    let wr = driver.execute_turn(
+        Mode::Write,
+        "UPDATE big_events SET log_text = 'patched' WHERE event_id = 2;",
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(wr.ok && wr.rows_affected == 1, "{wr:?}");
+
+    // 4. Concurrent WAL writer lock held for 200ms resolves cleanly via `busy_timeout(5000ms)`:
+    let lock_ready = Arc::new(Barrier::new(2));
+    let lock_ready_bg = Arc::clone(&lock_ready);
+    let db_bg = db_path.clone();
+    let writer_handle = std::thread::spawn(move || {
+        let wconn = Connection::open(&db_bg).unwrap();
+        wconn.execute_batch("BEGIN IMMEDIATE; UPDATE loose SET y = 'from-writer';").unwrap();
+        lock_ready_bg.wait();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        wconn.execute_batch("COMMIT;").unwrap();
+    });
+    lock_ready.wait();
+    let mut concurrent_drv = LiveSqliteDailyDriver::open(&db_path, 5).unwrap();
+    concurrent_drv.mark_all_tables_probed().unwrap();
+    let w2 = concurrent_drv.execute_turn(
+        Mode::Write,
+        "INSERT INTO loose VALUES (1, 'after-lock-wait');",
+        |_| Ok("ALLOW".into()),
+    );
+    writer_handle.join().unwrap();
+    assert!(w2.ok && w2.rows_affected == 1, "expected busy_timeout to wait out WAL lock: {w2:?}");
+}
+
+#[test]
+fn unified_fk_policy_matches_across_from_connection_open_with_mode_readonly_and_shadow() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    {
+        let setup = Connection::open(tmp.path()).unwrap();
+        setup
+            .execute_batch(
+                "CREATE TABLE orgs (org_id INTEGER PRIMARY KEY);
+                 CREATE TABLE members (
+                     member_id INTEGER PRIMARY KEY,
+                     org_id INTEGER NOT NULL REFERENCES orgs(org_id)
+                 );
+                 INSERT INTO orgs VALUES (1);",
+            )
+            .unwrap();
+    }
+
+    // 1. Raw unconfigured `Connection` passed to `from_connection` enforces `foreign_keys = ON`:
+    let raw_conn = Connection::open(tmp.path()).unwrap();
+    let mut from_conn_drv = LiveSqliteDailyDriver::from_connection(raw_conn, 5).unwrap();
+    from_conn_drv.mark_all_tables_probed().unwrap();
+    let obs_from_conn = from_conn_drv.execute_turn(
+        Mode::Write,
+        "INSERT INTO members VALUES (10, 999);",
+        |_| unreachable!(),
+    );
+    assert!(!obs_from_conn.ok, "expected FK rejection on from_connection");
+    assert!(
+        obs_from_conn
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("foreign key"),
+        "unexpected error: {obs_from_conn:?}"
+    );
+
+    // 2. `open_with_mode(..., false)` produces the identical FK rejection:
+    let mut opened_drv = LiveSqliteDailyDriver::open_with_mode(tmp.path(), 5, false).unwrap();
+    opened_drv.mark_all_tables_probed().unwrap();
+    let obs_opened = opened_drv.execute_turn(
+        Mode::Write,
+        "INSERT INTO members VALUES (10, 999);",
+        |_| unreachable!(),
+    );
+    assert!(!obs_opened.ok);
+    assert_eq!(obs_from_conn.error, obs_opened.error);
+
+    // 3. Shadow clone (`clone_connection_to_memory`) enforces the identical FK constraint:
+    let src_conn = Connection::open(tmp.path()).unwrap();
+    let shadow_conn = portia_sql::engine::clone_connection_to_memory(&src_conn).unwrap();
+    let shadow_err = shadow_conn
+        .execute("INSERT INTO members VALUES (10, 999);", [])
+        .unwrap_err();
+    assert!(shadow_err.to_string().to_ascii_lowercase().contains("foreign key"));
+
+    // 4. External `SQLITE_OPEN_READ_ONLY` handle passed directly to `from_connection` latches RO:
+    let ext_ro = Connection::open_with_flags(
+        tmp.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let mut ro_drv = LiveSqliteDailyDriver::from_connection(ext_ro, 5).unwrap();
+    assert!(ro_drv.is_read_only());
+    assert!(ro_drv.set_read_only(false).is_err());
+}
+
+#[test]
+fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
+    use super::sqlite_env::{SqlExecutionBudget, SqlExecutionLimitHit};
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+         INSERT INTO seeds VALUES (1, 'alpha');",
+    )
+    .unwrap();
+
+    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 10)
+        .unwrap()
+        .with_execution_budget(SqlExecutionBudget {
+            max_materialized_rows: 120,
+            max_materialized_bytes: 16 * 1024 * 1024,
+            max_elapsed: std::time::Duration::from_secs(10),
+        });
+    driver.mark_all_tables_probed().unwrap();
+
+    // 1. Streaming `max_materialized_rows = 120` halts immediately without scanning 5,000,000 rows:
+    let obs_rows = driver.execute_turn(
+        Mode::Read,
+        "WITH RECURSIVE gen(x) AS (
+            SELECT 1
+            UNION ALL
+            SELECT x + 1 FROM gen WHERE x < 5000000
+         )
+         SELECT gen.x, seeds.payload FROM gen JOIN seeds ON seeds.id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(obs_rows.ok, "{obs_rows:?}");
+    assert_eq!(obs_rows.rows.len(), 120);
+    assert_eq!(
+        driver.last_execution_limit_hit(),
+        Some(&SqlExecutionLimitHit::MaxRows { limit: 120 })
+    );
+    assert!(obs_rows
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("max_materialized_rows=120"));
+
+    // 2. Streaming `max_materialized_bytes = 512` halts cleanly on byte budget:
+    driver.set_execution_budget(SqlExecutionBudget {
+        max_materialized_rows: 10_000,
+        max_materialized_bytes: 512,
+        max_elapsed: std::time::Duration::from_secs(10),
+    });
+    let obs_bytes = driver.execute_turn(
+        Mode::Read,
+        "WITH RECURSIVE gen(x) AS (
+            SELECT 1
+            UNION ALL
+            SELECT x + 1 FROM gen WHERE x < 500000
+         )
+         SELECT gen.x, zeroblob(128), seeds.payload FROM gen JOIN seeds ON seeds.id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(obs_bytes.ok, "{obs_bytes:?}");
+    assert!(obs_bytes.rows.len() < 20);
+    assert!(matches!(
+        driver.last_execution_limit_hit(),
+        Some(SqlExecutionLimitHit::MaxBytes { limit_bytes: 512, .. })
+    ));
+
+    // 3. Commit one autocommit Write, interrupt a long recursive CTE via `interrupt_handle()`,
+    //    and verify the driver, autocommit state, and subsequent Read/Write stay consistent:
+    driver.set_execution_budget(SqlExecutionBudget::default());
+    let w1 = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO seeds VALUES (2, 'committed-before-interrupt');",
+        |_| unreachable!(),
+    );
+    assert!(w1.ok);
+
+    let interrupt = driver.interrupt_handle();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        interrupt.interrupt();
+    });
+    let interrupted_obs = driver.execute_turn(
+        Mode::Read,
+        "WITH RECURSIVE heavy(n) AS (
+            SELECT 1
+            UNION ALL
+            SELECT n + 1 FROM heavy WHERE n < 200000000
+         )
+         SELECT sum(n) + count(seeds.id) FROM heavy CROSS JOIN seeds;",
+        |_| unreachable!(),
+    );
+    canceller.join().unwrap();
+    assert!(!interrupted_obs.ok, "expected interrupted query to fail cleanly");
+    assert!(
+        interrupted_obs
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("SQLITE_INTERRUPT"),
+        "unexpected interrupt error: {interrupted_obs:?}"
+    );
+
+    // Next Read + Write on the exact same driver succeed with intact autocommit state:
+    let next_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, payload FROM seeds ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert!(next_read.ok, "post-interrupt read failed: {next_read:?}");
+    assert_eq!(next_read.rows.len(), 2);
+
+    let next_write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE seeds SET payload = 'post-interrupt-ok' WHERE id = 2;",
+        |_| unreachable!(),
+    );
+    assert!(next_write.ok && next_write.rows_affected == 1, "{next_write:?}");
+
+    let final_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, payload FROM seeds ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert_eq!(final_read.rows.len(), 2);
+    assert_eq!(final_read.rows[1][1], "post-interrupt-ok");
+}
+
+#[test]
+fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadline_cancel_and_verification_guard() {
+    use super::sqlite_env::{SqlExecutionBudget, SqlExecutionLimitHit};
+    use crate::worker::protocol::format_observation_wire_chunk;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+         CREATE TABLE children (
+             id INTEGER PRIMARY KEY,
+             parent_id INTEGER NOT NULL REFERENCES parents(id)
+         );
+         INSERT INTO parents VALUES (1);
+         INSERT INTO children VALUES (10, 1), (11, 1), (12, 1);",
+    )
+    .unwrap();
+
+    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 10).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+
+    // 1. `PRAGMA foreign_keys = OFF;` via Probe/Read is denied by the mandatory read authorizer
+    //    and foreign keys remain strictly enforced on subsequent `Mode::Write`:
+    let fk_off_probe = driver.execute_turn(Mode::Probe, "PRAGMA foreign_keys = OFF;", |_| unreachable!());
+    assert!(!fk_off_probe.ok, "PRAGMA foreign_keys = OFF must be rejected: {fk_off_probe:?}");
+    assert!(
+        fk_off_probe
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("SQLReadAuthorizerDenied:"),
+        "expected SQLReadAuthorizerDenied, got {fk_off_probe:?}"
+    );
+    let fk_write = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO children VALUES (99, 999);",
+        |_| unreachable!(),
+    );
+    assert!(!fk_write.ok, "FK violation must still fail after rejected PRAGMA foreign_keys = OFF");
+    assert!(fk_write
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("foreign key"));
+
+    // 2. Slow zero-row aggregate (`SELECT sum(x) ... WHERE x < 0`) under a `30ms` `max_elapsed`
+    //    budget halts inside SQLite's VM `progress_handler` in `< 250ms` and populates
+    //    `DriverObservation::execution_limit_hit` + `<tool_response>` wire truncation metadata:
+    driver.set_execution_budget(SqlExecutionBudget {
+        max_materialized_rows: 10_000,
+        max_materialized_bytes: 16 * 1024 * 1024,
+        max_elapsed: std::time::Duration::from_millis(30),
+    });
+    let t0 = std::time::Instant::now();
+    let slow_agg = driver.execute_turn(
+        Mode::Read,
+        "WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM r WHERE x < 50000000)
+         SELECT sum(x) FROM r WHERE x < 0;",
+        |_| unreachable!(),
+    );
+    let wall = t0.elapsed();
+    assert!(
+        wall < std::time::Duration::from_millis(250),
+        "expected 30ms progress_handler deadline to halt < 250ms, took {wall:?}"
+    );
+    assert!(slow_agg.ok, "expected graceful MaxElapsed observation: {slow_agg:?}");
+    assert!(slow_agg.rows.is_empty());
+    assert!(matches!(
+        slow_agg.execution_limit_hit,
+        Some(SqlExecutionLimitHit::MaxElapsed { limit_ms: 30, .. })
+    ));
+    let parse_wire = |chunk: &str| -> serde_json::Value {
+        let inner = chunk
+            .split("<tool_response>\n")
+            .nth(1)
+            .and_then(|s| s.split("\n</tool_response>").next())
+            .unwrap_or(chunk);
+        serde_json::from_str(inner).unwrap()
+    };
+    let wire_chunk = format_observation_wire_chunk(&slow_agg).unwrap();
+    let wire_json = parse_wire(&wire_chunk);
+    assert_eq!(wire_json["rows_truncated"], serde_json::json!(true));
+    assert_eq!(wire_json["execution_truncated"], serde_json::json!(true));
+    assert_eq!(wire_json["execution_limit"]["kind"], serde_json::json!("max_elapsed"));
+    assert_eq!(wire_json["execution_limit"]["limit_ms"], serde_json::json!(30));
+
+    // 3. Cooperative `cancel_flag` (`Esc` / `Ctrl+C` in TUI) interrupts active zero-row aggregate:
+    driver.set_execution_budget(SqlExecutionBudget::default());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    driver.set_cancel_flag(Some(Arc::clone(&cancel_flag)));
+    let cancel_bg = Arc::clone(&cancel_flag);
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        cancel_bg.store(true, Ordering::SeqCst);
+    });
+    let cancelled_obs = driver.execute_turn(
+        Mode::Read,
+        "WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM r WHERE x < 50000000)
+         SELECT sum(x) FROM r WHERE x < 0;",
+        |_| unreachable!(),
+    );
+    cancel_thread.join().unwrap();
+    assert!(!cancelled_obs.ok);
+    assert!(cancelled_obs
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("SQLITE_INTERRUPT"));
+    assert_eq!(cancelled_obs.execution_limit_hit, None);
+    driver.set_cancel_flag(None);
+
+    // 4. Truncated post-write verification read (`limit_hit.is_some()`) must NOT clear
+    //    `pending_verification_tables`:
+    let ok_write = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO children VALUES (13, 1);",
+        |_| unreachable!(),
+    );
+    assert!(ok_write.ok);
+    driver.set_execution_budget(SqlExecutionBudget {
+        max_materialized_rows: 2,
+        max_materialized_bytes: 16 * 1024 * 1024,
+        max_elapsed: std::time::Duration::from_secs(10),
+    });
+    let truncated_verify = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, parent_id FROM children ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        truncated_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert_eq!(
+        truncated_verify.execution_limit_hit,
+        Some(SqlExecutionLimitHit::MaxRows { limit: 2 })
+    );
+    let trunc_wire = format_observation_wire_chunk(&truncated_verify).unwrap();
+    let trunc_json = parse_wire(&trunc_wire);
+    assert_eq!(trunc_json["execution_truncated"], serde_json::json!(true));
+    assert_eq!(trunc_json["execution_limit"]["limit"], serde_json::json!(2));
+
+    // Because `truncated_verify` hit `MaxRows { limit: 2 }`, `children` must still require verification:
+    driver.set_execution_budget(SqlExecutionBudget::default());
+    let full_verify = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, parent_id FROM children ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        full_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification)),
+        "expected pending_verification_tables to remain armed after truncated read"
+    );
+    assert_eq!(full_verify.execution_limit_hit, None);
+
+    // Once the un-truncated verification read completes, the next read returns to `Candidate`:
+    let post_verify = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, parent_id FROM children ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        post_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
 }

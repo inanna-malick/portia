@@ -1,15 +1,14 @@
-//! `ModelGeometryTables` (`W_U_top`, `DownstreamSwigluBlock`, `DeltaNetGateLayer`) population
-//! from `PreparedV2CompileSpec` (`compile_v2::model_tables`).
+//! `ModelGeometryTables` (`W_U_top`, `DownstreamSwigluBlock`, `GqaPointerLayer`,
+//! `DeltaNetGateLayer`) population from `PreparedV2CompileSpec` (`compile_v2::model_tables`).
 
 use crate::compile_v2::obligations::PreparedV2CompileSpec;
 use anyhow::{bail, Result};
+use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::lowering::ModelGeometryTables;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::solvers::deltanet_scrub::DeltaNetGateLayer;
-use portia_compiler::wire::parse_mount_policy_and_pen;
-use portia_core::{CartridgeBank, MountPolicy};
 use std::collections::BTreeMap;
 
 fn build_wu_top_basis(
@@ -57,19 +56,11 @@ pub(crate) fn populate_model_geometry_tables(
         .obligations
         .iter()
         .filter(|ob| {
-            parse_mount_policy_and_pen(&ob.bank_name).is_ok_and(|(_, mp, _)| {
-                matches!(mp, MountPolicy::DynamicBank(CartridgeBank::OrientTrunk))
-            })
+            crate::compile_v2::sources::is_orient_trunk(ob.mount.policy())
         })
         .map(|ob| ob.layer)
         .max()
-        .unwrap_or_else(|| {
-            prep.obligations
-                .iter()
-                .map(|ob| ob.layer)
-                .max()
-                .unwrap_or(22)
-        });
+        .unwrap_or_else(|| prep.obligations.iter().map(|ob| ob.layer).max().unwrap_or(22));
 
     let mut geom = ModelGeometryTables {
         model_id: prep.model_family.clone(),
@@ -81,7 +72,7 @@ pub(crate) fn populate_model_geometry_tables(
         deltanet_layers: BTreeMap::new(),
     };
 
-    if let Some(ref g_spec) = prep.geometry {
+    if let Some(g_spec) = prep.targets.geometry() {
         geom.w_u_top_basis = build_wu_top_basis(&g_spec.vocab_top_k_eigvecs, d)?;
 
         if let Some(ref ds) = g_spec.downstream_mlp_anti_echo {
@@ -109,6 +100,74 @@ pub(crate) fn populate_model_geometry_tables(
             }
         }
 
+        for (l_str, qk) in &g_spec.qk_layer_vectors {
+            let Ok(upstream_l) = l_str.parse::<usize>() else {
+                continue;
+            };
+            if let (Some(wq), Some(wk), Some(wv)) = (&qk.w_q, &qk.w_k, &qk.w_v) {
+                if !wq.is_empty() && !wk.is_empty() && !wv.is_empty() {
+                    let w_q_proj = StateMatrix::from_rows("gqa_w_q", wq)?;
+                    let w_k_proj = StateMatrix::from_rows("gqa_w_k", wk)?;
+                    let w_v_proj = StateMatrix::from_rows("gqa_w_v", wv)?;
+                    let head_dim = qk
+                        .head_dim
+                        .or_else(|| qk.q_norm_weight.as_ref().map(Vec::len))
+                        .unwrap_or(256)
+                        .max(1);
+                    let num_q_heads = qk.num_q_heads.unwrap_or(w_q_proj.nrows() / (2 * head_dim));
+                    let num_kv_heads = qk.num_kv_heads.unwrap_or(w_k_proj.nrows() / head_dim);
+                    if num_q_heads > 0
+                        && num_kv_heads > 0
+                        && w_q_proj.nrows() == 2 * num_q_heads * head_dim
+                        && w_k_proj.nrows() == num_kv_heads * head_dim
+                        && w_v_proj.nrows() == num_kv_heads * head_dim
+                    {
+                        let rotary_dim = qk.rotary_dim.unwrap_or(head_dim / 4).min(head_dim);
+                        let norm_src = qk
+                            .ln_gamma
+                            .as_ref()
+                            .filter(|v| v.len() == d)
+                            .unwrap_or(&g_spec.norm_weight);
+                        let input_norm_scale: Vec<f64> =
+                            norm_src.iter().map(|&w| 1.0 + w).collect();
+                        let q_norm_scale: Vec<f64> = qk
+                            .q_norm_weight
+                            .as_ref()
+                            .filter(|v| v.len() == head_dim)
+                            .map_or_else(
+                                || vec![1.0; head_dim],
+                                |v| v.iter().map(|&w| 1.0 + w).collect(),
+                            );
+                        let k_norm_scale: Vec<f64> = qk
+                            .k_norm_weight
+                            .as_ref()
+                            .filter(|v| v.len() == head_dim)
+                            .map_or_else(
+                                || vec![1.0; head_dim],
+                                |v| v.iter().map(|&w| 1.0 + w).collect(),
+                            );
+                        geom.gqa_layers.insert(
+                            upstream_l + 1,
+                            GqaPointerLayer {
+                                layer_idx: upstream_l + 1,
+                                hidden_dim: d,
+                                num_q_heads,
+                                num_kv_heads,
+                                head_dim,
+                                rotary_dim,
+                                input_norm_scale,
+                                q_norm_scale,
+                                k_norm_scale,
+                                w_q_proj,
+                                w_k_proj,
+                                w_v_proj,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         for (l_str, dn_spec) in &g_spec.deltanet_layer_weights {
             if let Ok(upstream_l) = l_str.parse::<usize>() {
                 if !dn_spec.in_proj_a.is_empty() && !dn_spec.in_proj_b.is_empty() {
@@ -121,6 +180,12 @@ pub(crate) fn populate_model_geometry_tables(
                     let w_a_proj = StateMatrix::from_rows("dn_w_a", &dn_spec.in_proj_a)?;
                     let w_b_proj = StateMatrix::from_rows("dn_w_b", &dn_spec.in_proj_b)?;
                     let num_heads = w_a_proj.nrows();
+                    let w_z_head_means = dn_spec
+                        .w_z_head_means
+                        .as_ref()
+                        .filter(|rows| !rows.is_empty())
+                        .map(|rows| StateMatrix::from_rows("dn_w_z_means", rows))
+                        .transpose()?;
                     geom.deltanet_layers.insert(
                         upstream_l + 1,
                         DeltaNetGateLayer {
@@ -130,6 +195,9 @@ pub(crate) fn populate_model_geometry_tables(
                             input_norm_scale,
                             w_a_proj,
                             w_b_proj,
+                            a_log: dn_spec.a_log.clone(),
+                            dt_bias: dn_spec.dt_bias.clone(),
+                            w_z_head_means,
                         },
                     );
                 }

@@ -40,11 +40,11 @@ pub fn dump_all_tables(conn: &Connection) -> Result<DatabaseSnapshot, EngineErro
 /// Clone `src` into a fresh in-memory `Connection` using SQLite's C-level online `Backup` API.
 pub fn clone_connection_to_memory(src: &Connection) -> Result<Connection, EngineError> {
     let mut dst = Connection::open_in_memory()?;
-    configure_hardened_sqlite(&dst)?;
     {
         let backup = rusqlite::backup::Backup::new(src, &mut dst)?;
         backup.step(-1)?;
     }
+    configure_hardened_sqlite(&dst)?;
     Ok(dst)
 }
 

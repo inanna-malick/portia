@@ -85,7 +85,6 @@ fn load_and_apply_overrides(
             bail!("--max-bg-leakage must be finite and >= 0.0, got {leak_ceil}");
         }
         spec.max_bg_rss_leakage = leak_ceil;
-        spec.strict_guard_check = true;
     }
     Ok(spec)
 }
@@ -157,7 +156,7 @@ pub fn compile_garak_v2_command(
                 "accepted": false,
                 "compiler_engine": "v2",
                 "model_id": spec.model_id,
-                "candidate_index": spec.v2.as_ref().map(|v| v.candidate_index),
+                "candidate_index": spec.candidate_index,
                 "error": error,
             });
             std::fs::write(&rejection_path, serde_json::to_string_pretty(&rej_doc)?)?;

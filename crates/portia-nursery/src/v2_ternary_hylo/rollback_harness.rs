@@ -3,7 +3,7 @@
 
 use crate::v2_ternary_hylo::deltanet_eval::{DeltaNetRecurrentSnapshot, Qwen35GatedDeltaNetLayer};
 use portia_compiler::numerics::{dot_f64, l2_norm};
-use portia_compiler::wire::CompiledSlotBf16;
+use portia_compiler::solvers::clarabel_ternary::CompiledTernaryPair;
 use portia_compiler::V2CompilerError;
 use serde::{Deserialize, Serialize};
 
@@ -59,7 +59,7 @@ pub fn evaluate_rollback_arm_trajectory(
     draft_chunks: &[Vec<Vec<f64>>],
     rollback_tokens: &[(Vec<f64>, Vec<f64>)],
     query_h: &[Vec<f64>],
-    v2_scrub_slot: Option<&CompiledSlotBf16>,
+    v2_scrub_pair: Option<&CompiledTernaryPair>,
     naive_latch_delta: Option<&[f64]>,
     use_host_ram_snapshot: bool,
     flush_heads: &[usize],
@@ -84,10 +84,10 @@ pub fn evaluate_rollback_arm_trajectory(
             state = post_prompt_snapshot.clone();
         } else {
             let mut h_rb = rb_h18.clone();
-            if let Some(slot) = v2_scrub_slot {
-                let (_, act) = slot.eval_gate_and_act(rb_x17);
-                for (hi, &wd) in h_rb.iter_mut().zip(&slot.w_down) {
-                    *hi += act * wd.to_f64();
+            if let Some(pair) = v2_scrub_pair {
+                let dh = pair.eval_delta_h(rb_x17);
+                for (hi, &dhi) in h_rb.iter_mut().zip(&dh) {
+                    *hi += dhi;
                 }
             } else if let Some(latch) = naive_latch_delta {
                 for (hi, &dl) in h_rb.iter_mut().zip(latch.iter()) {

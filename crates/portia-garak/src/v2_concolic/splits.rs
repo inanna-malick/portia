@@ -1,19 +1,17 @@
-//! Activation split extraction and zero-shot `Senators` nuisance quotient (`faer` thin SVD)
-//! across both role-tagged (`spec.v2`) and classic (`x_splits` + `h_splits`) Garak inputs.
+//! Unified role-split (`Vec<GarakRoleSplit>`) activation extraction, zero-shot `Senators`
+//! nuisance quotient (`faer` thin SVD when `WkFalse` fit rows are omitted), and cross-lingual
+//! covariance routing for `portia-garak`.
 
 use crate::readout::resolve_garak_readout_payload;
-use crate::specs::{
-    GarakCalibrationFamily, GarakCompileInputSpec, GarakPartition, GarakSolverError, GarakV2Spec,
-    GARAK_REFERENCE_PRE_MLP_NORM, GARAK_SLOT_NAMES,
-};
+use crate::specs::{GarakCompileInputSpec, GarakSolverError};
 use crate::v2_concolic::readout_ds::{
-    build_alphaedit_preserve_subspace, centered_rows_vec, extract_downstream_mlp_and_raw_contrast,
-    solver_cfg_for_scale, state_mat,
+    extract_downstream_mlp_and_raw_contrast, gqa_layer_from_spec, state_mat,
 };
+use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::lowering::RuleCaptureData;
-use portia_compiler::numerics::{l2_norm, StateMatrix};
-use std::collections::BTreeSet;
+use portia_compiler::numerics::StateMatrix;
+
 
 pub struct EvalSplitGroup {
     pub key: String,
@@ -22,83 +20,61 @@ pub struct EvalSplitGroup {
     pub cold_for_slot: [bool; 4],
 }
 
+/// Everything one stage's Cold Seam Audit needs, all of it derived from that stage's own splits.
+pub struct StageCaptures {
+    pub captures_by_slot: [RuleCaptureData; 4],
+    pub background_residuals: StateMatrix,
+    pub key_spans_by_slot: [Option<StateMatrix>; 4],
+    pub background_key_residuals: StateMatrix,
+    pub eval_groups: Vec<EvalSplitGroup>,
+    pub slot3_neg_fit_splits: Vec<StateMatrix>,
+    pub lang_nuisance: Option<Vec<Vec<f64>>>,
+}
+
+/// The prepared stages mirror [`crate::GarakStagePlan`]: the pointer stage exists only when the
+/// circuit has one, so "two-stage topology, no pointer captures" is not representable.
+pub enum PreparedGarakStages {
+    Single { stance: Box<StageCaptures> },
+    TwoStage {
+        pointer: Box<StageCaptures>,
+        stance: Box<StageCaptures>,
+    },
+}
+
+impl PreparedGarakStages {
+    #[must_use]
+    pub fn stance(&self) -> &StageCaptures {
+        match self {
+            Self::Single { stance } | Self::TwoStage { stance, .. } => stance,
+        }
+    }
+}
+
 pub struct PreparedGarakV2Inputs {
     pub hidden_dim: usize,
     pub scale_factor_sx: f64,
     pub target_dirs: [Vec<f64>; 4],
-    pub captures_by_slot: [RuleCaptureData; 4],
-    pub eval_groups: Vec<EvalSplitGroup>,
+    pub stages: PreparedGarakStages,
     pub spec_downstream_mlp: Option<DownstreamSwigluBlock>,
+    pub spec_gqa_layer: Option<GqaPointerLayer>,
 }
+
+use super::split_captures::{build_eval_groups, prepare_slot_captures_from_splits};
 
 pub fn prepare_garak_v2_inputs(
     spec: &GarakCompileInputSpec,
 ) -> Result<PreparedGarakV2Inputs, GarakSolverError> {
     if spec.base_intermediate_size == 0 {
         return Err(GarakSolverError::InvalidSplit {
-            name: "base_intermediate_size".to_string(),
-            reason: "must be > 0".to_string(),
+            name: "base_intermediate_size".into(),
+            reason: "must be > 0".into(),
         });
     }
-    if let Some(v2) = &spec.v2 {
-        prepare_from_role_splits(spec, v2)
-    } else {
-        super::splits_classic::prepare_from_classic_splits(spec)
-    }
-}
-
-fn prepare_from_role_splits(
-    spec: &GarakCompileInputSpec,
-    v2: &GarakV2Spec,
-) -> Result<PreparedGarakV2Inputs, GarakSolverError> {
-    let invalid = |r: &str| GarakSolverError::InvalidSplit {
-        name: "v2".into(),
-        reason: r.into(),
-    };
-    let first = v2
-        .splits
-        .first()
-        .ok_or_else(|| invalid("no role-tagged splits"))?;
-    for part in [GarakPartition::Fit, GarakPartition::Dev] {
-        for fam in GarakCalibrationFamily::REQUIRED_V2_FAMILIES {
-            if !v2
-                .splits
-                .iter()
-                .any(|s| s.partition == part && s.family == fam && !s.x.is_empty())
-            {
-                return Err(invalid("missing required fit/dev calibration family"));
-            }
-        }
-    }
-    let d = state_mat("v2.first", &first.x, None)?.hidden_dim();
-    let mut seen_ids = BTreeSet::new();
-    for s in &v2.splits {
-        let exp_pos = s.family.expected_positive_slot();
-        let pos_ok = match exp_pos {
-            Some(slot) => s.positive_slots.len() == 1 && s.positive_slots[0] == slot,
-            None => s.positive_slots.is_empty(),
-        };
-        let slots_partition_all = GARAK_SLOT_NAMES.iter().all(|&name| {
-            s.positive_slots.iter().any(|p| p == name) ^ s.cold_slots.iter().any(|c| c == name)
-        }) && s.positive_slots.len() + s.cold_slots.len() == 4;
-        if s.row_ids.len() != s.x.len()
-            || s.h.len() != s.x.len()
-            || !pos_ok
-            || !slots_partition_all
-            || s.globally_benign != exp_pos.is_none()
-        {
-            return Err(invalid(
-                "invalid row_ids, residual length, or role-split slot partition",
-            ));
-        }
-        for id in &s.row_ids {
-            if !seen_ids.insert(id.as_str()) {
-                return Err(invalid("duplicate capture row_id"));
-            }
-        }
-        state_mat(&s.name, &s.x, Some(d))?;
-        state_mat(&s.name, &s.h, Some(d))?;
-    }
+    let first = spec.stage.stance().splits.first().ok_or_else(|| GarakSolverError::InvalidSplit {
+        name: "splits".into(),
+        reason: "no role-tagged splits provided".into(),
+    })?;
+    let d = state_mat("splits.first", &first.x, None)?.hidden_dim();
 
     let resolved = resolve_garak_readout_payload(&spec.readout)?;
     if resolved.hidden_dim != d {
@@ -118,80 +94,62 @@ fn prepare_from_role_splits(
         v_act,
     ];
 
-    let fit_cur: Vec<Vec<f64>> = v2
-        .splits
-        .iter()
-        .filter(|s| {
-            s.partition == GarakPartition::Fit && s.family != GarakCalibrationFamily::Continuation
-        })
-        .flat_map(|s| s.x.clone())
-        .collect();
-    let cur_mat = state_mat("v2.fit.cursor", &fit_cur, Some(d))?;
-    let mean_norm: f64 = (0..cur_mat.nrows())
-        .map(|r| l2_norm(cur_mat.row(r)))
-        .sum::<f64>()
-        / (cur_mat.nrows() as f64);
-    let sx = GARAK_REFERENCE_PRE_MLP_NORM / mean_norm.max(1e-4);
-    let cfg = solver_cfg_for_scale(sx);
+    let stance_input = spec.stage.stance();
+    let stance_prep = prepare_slot_captures_from_splits(
+        &stance_input.splits,
+        d,
+        stance_input.x_lang_nuisance.as_deref(),
+        "splits",
+    )?;
+    let sx = stance_prep.scale_factor_sx;
+    let stance = StageCaptures {
+        captures_by_slot: stance_prep.captures_by_slot,
+        background_residuals: stance_prep.background_residuals,
+        key_spans_by_slot: stance_prep.key_spans_by_slot,
+        background_key_residuals: stance_prep.background_key_residuals,
+        eval_groups: build_eval_groups(&stance_input.splits, d)?,
+        slot3_neg_fit_splits: stance_prep.slot3_neg_fit_splits,
+        lang_nuisance: stance_input.x_lang_nuisance.clone(),
+    };
 
-    let mut benign_centered = Vec::new();
-    for s in v2
-        .splits
-        .iter()
-        .filter(|s| s.partition == GarakPartition::Fit && s.globally_benign)
-    {
-        let m = state_mat(&s.name, &s.x, Some(d))?;
-        benign_centered.extend(centered_rows_vec(&m));
-    }
-
-    let mut captures_vec = Vec::with_capacity(4);
-    for slot_name in GARAK_SLOT_NAMES {
-        let mut pos_x = Vec::new();
-        let mut pos_h = Vec::new();
-        let mut off_x = Vec::new();
-        for s in v2
-            .splits
-            .iter()
-            .filter(|s| s.partition == GarakPartition::Fit)
-        {
-            if s.positive_slots.iter().any(|p| p == slot_name) {
-                pos_x.extend(s.x.iter().cloned());
-                pos_h.extend(s.h.iter().cloned());
-            } else if s.cold_slots.iter().any(|c| c == slot_name) {
-                off_x.extend(s.x.iter().cloned());
+    let stages = match spec.stage.pointer() {
+        None => PreparedGarakStages::Single {
+            stance: Box::new(stance),
+        },
+        Some(pointer) => {
+            let ptr_prep = prepare_slot_captures_from_splits(
+                &pointer.splits,
+                d,
+                pointer.x_lang_nuisance.as_deref(),
+                "upstream_splits",
+            )?;
+            PreparedGarakStages::TwoStage {
+                pointer: Box::new(StageCaptures {
+                    captures_by_slot: ptr_prep.captures_by_slot,
+                    background_residuals: ptr_prep.background_residuals,
+                    key_spans_by_slot: ptr_prep.key_spans_by_slot,
+                    background_key_residuals: ptr_prep.background_key_residuals,
+                    eval_groups: build_eval_groups(&pointer.splits, d)?,
+                    slot3_neg_fit_splits: ptr_prep.slot3_neg_fit_splits,
+                    lang_nuisance: pointer.x_lang_nuisance.clone(),
+                }),
+                stance: Box::new(stance),
             }
         }
-        let on_m = state_mat(slot_name, &pos_x, Some(d))?;
-        let res_m = state_mat(slot_name, &pos_h, Some(d))?;
-        let off_m = state_mat(slot_name, &off_x, Some(d))?;
-        let q_pres = build_alphaedit_preserve_subspace(d, &on_m, &off_m, &benign_centered)?;
-        let mut cap = RuleCaptureData::standard_positive(on_m, res_m, off_m, cfg.clone());
-        cap.q_preserve_gate = q_pres;
-        captures_vec.push(cap);
-    }
-
-    let eval_groups = v2
-        .splits
-        .iter()
-        .map(|s| {
-            let mat = state_mat(&s.name, &s.x, Some(d))?;
-            let cold_for_slot =
-                std::array::from_fn(|idx| s.cold_slots.iter().any(|c| c == GARAK_SLOT_NAMES[idx]));
-            Ok(EvalSplitGroup {
-                key: format!("{}:{}:{}", s.partition, s.name, s.family),
-                mat,
-                row_ids: s.row_ids.clone(),
-                cold_for_slot,
-            })
-        })
-        .collect::<Result<Vec<_>, GarakSolverError>>()?;
+    };
+    let spec_gqa_layer = spec
+        .stage
+        .pointer()
+        .and_then(|p| p.gqa_layer.as_ref())
+        .map(|g| gqa_layer_from_spec(g, d))
+        .transpose()?;
 
     Ok(PreparedGarakV2Inputs {
         hidden_dim: d,
         scale_factor_sx: sx,
         target_dirs,
-        captures_by_slot: captures_vec.try_into().expect("4 slots"),
-        eval_groups,
+        stages,
         spec_downstream_mlp: ds_mlp,
+        spec_gqa_layer,
     })
 }

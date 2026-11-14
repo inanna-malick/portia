@@ -1,4 +1,4 @@
-//! Result inspection helpers: CSV (RFC-4180) & JSON `/export` and `/rows <N|all>` parsing.
+//! Result inspection helpers: CSV (RFC-4180 via `csv::Writer`) & JSON `/export` and `/rows <N|all>`.
 
 use crate::DriverObservation;
 use anyhow::{bail, Context, Result};
@@ -59,18 +59,13 @@ pub fn parse_row_display_limit_arg(raw: &str) -> Result<Option<usize>> {
     Ok(Some(n))
 }
 
-fn format_csv_cell(val: &Value) -> String {
-    let raw = match val {
-        Value::Null => return String::new(),
+fn csv_cell_text(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         other => other.to_string(),
-    };
-    if raw.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", raw.replace('"', "\"\""))
-    } else {
-        raw
     }
 }
 
@@ -83,29 +78,24 @@ fn resolved_column_names(obs: &DriverObservation) -> Vec<String> {
     }
 }
 
-/// Serialize `obs` as RFC-4180 CSV bytes (header row + data rows).
+/// Serialize `obs` as RFC-4180 CSV bytes (header row + data rows) via [`csv::WriterBuilder`].
 #[must_use]
 pub fn format_observation_csv(obs: &DriverObservation) -> String {
     let cols = resolved_column_names(obs);
     if cols.is_empty() {
         return String::new();
     }
-    let mut out = String::new();
-    let header_cells: Vec<String> = cols
-        .iter()
-        .map(|c| format_csv_cell(&Value::String(c.clone())))
-        .collect();
-    out.push_str(&header_cells.join(","));
-    out.push('\n');
+    let mut wtr = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_writer(Vec::new());
+    wtr.write_record(&cols).expect("in-memory CSV header write");
 
     for row in &obs.rows {
-        let line_cells: Vec<String> = (0..cols.len())
-            .map(|i| format_csv_cell(row.get(i).unwrap_or(&Value::Null)))
-            .collect();
-        out.push_str(&line_cells.join(","));
-        out.push('\n');
+        let record = (0..cols.len()).map(|i| csv_cell_text(row.get(i).unwrap_or(&Value::Null)));
+        wtr.write_record(record).expect("in-memory CSV row write");
     }
-    out
+    let bytes = wtr.into_inner().expect("in-memory CSV flush");
+    String::from_utf8(bytes).expect("UTF-8 CSV output")
 }
 
 /// Serialize `obs` as a pretty JSON array of `{column: value}` row objects.

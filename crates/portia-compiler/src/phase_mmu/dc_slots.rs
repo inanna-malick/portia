@@ -13,6 +13,7 @@ use crate::phase_mmu::{
 use crate::wire::{
     CompiledSlotBf16, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
+use crate::wire_layer::LayerMap;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy, PrefillSegmentKind};
 use std::collections::BTreeMap;
 
@@ -83,9 +84,9 @@ pub fn compile_seven_bank_phase_asid_mmu(
             scale,
         )
     };
-    let lk = cfg.upstream_mlp_layer.to_string();
+    let lk = portia_core::LayerIndex::new(cfg.upstream_mlp_layer);
     let base_m = cfg.base_intermediate_size;
-    let mut banks: BTreeMap<String, BTreeMap<String, Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
 
     let mut insert_bank =
         |policy: MountPolicy, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
@@ -93,7 +94,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
             banks
                 .entry(policy.wire_key().to_string())
                 .or_default()
-                .insert(lk.clone(), vec![entry]);
+                .insert(lk, vec![entry]);
             Ok(())
         };
 
@@ -112,7 +113,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
         ),
     ] {
         insert_bank(
-            MountPolicy::PrefillSegment(seg_pol),
+            MountPolicy::prefill_segment(seg_pol),
             vec![mk_slot(
                 0,
                 &codebook.write_key_tags[seg_id as usize],
@@ -126,7 +127,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
         (Mode::Result, PhaseMmuSegment::VerifiedObservation),
     ] {
         insert_bank(
-            MountPolicy::ModePlan(mode),
+            MountPolicy::mode_plan(mode),
             vec![
                 mk_slot(
                     0,

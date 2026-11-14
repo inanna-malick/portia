@@ -157,7 +157,7 @@ fn multi_scale_header_banner_and_raw_token_trace_eliminate_08b_hardcodings() {
         assert_eq!(spec.gqa_layers, expected_gqa);
         assert_eq!(spec.router_layer, expected_router);
 
-        // 1. Welcome banner + HeaderStatusBar in default SchemaInspector view:
+        // 1. Welcome banner + HeaderStatusBar in default Hidden full-width view:
         let welcome_frame = render_two_pane_tui_frame(&state, 156, 30, false);
         assert!(
             welcome_frame.contains(expected_badge),
@@ -384,10 +384,11 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
             ask_reply: None,
             steward_auth: StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         },
     });
     state.interactions.push(InteractionItem::HarnessNote {
-        title: "Model Switched -> 2B-Base".to_string(),
+        title: "Session Status · 2B-Base".to_string(),
         detail: "Active model: Qwen/Qwen3.5-2B-Base (24L d=2048 M=6144->6272) · Cartridge: portia_v3_unified_cartridge_2b_base.json with HARNESS_NOTE_TAIL".to_string(),
     });
 

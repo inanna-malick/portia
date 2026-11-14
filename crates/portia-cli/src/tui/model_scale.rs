@@ -366,6 +366,15 @@ pub fn format_cartridge_bank_badge_for_scale(
             scale.format_orient_slots(),
             scale.hidden_dim
         ),
+        CartridgeBank::ModePlan(mode) => format!(
+            "ModePlan({}) [{} · Pointer-ISA <think> Planning Cartridge]",
+            mode.as_str(),
+            scale.format_payload_slots()
+        ),
+        CartridgeBank::PrefillSegment(seg) => format!(
+            "{} [ASID Epistemic Stamp · HarnessPen H=0]",
+            seg.wire_key()
+        ),
         CartridgeBank::ModePayload(mode) => match mode {
             Mode::Probe | Mode::Read | Mode::Write => format!(
                 "ModePayload({}) [{} · Pointer-ISA SQL Payload]",

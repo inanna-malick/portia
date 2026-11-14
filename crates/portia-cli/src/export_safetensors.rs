@@ -21,6 +21,8 @@ struct HfMlpConfigSummary {
     num_layers: usize,
     hidden_size: usize,
     intermediate_size: usize,
+    /// Top-level `model_type` from `config.json` (absent on some checkpoints).
+    model_type: Option<String>,
 }
 
 fn inspect_hf_config(checkpoint_dir: &Path) -> Result<HfMlpConfigSummary> {
@@ -65,12 +67,71 @@ fn inspect_hf_config(checkpoint_dir: &Path) -> Result<HfMlpConfigSummary> {
         "model.layers".to_string()
     };
 
+    let model_type = val
+        .get("model_type")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
     Ok(HfMlpConfigSummary {
         layer_prefix,
         num_layers,
         hidden_size,
         intermediate_size,
+        model_type,
     })
+}
+
+/// Normalize an identity string for comparison: lowercase, alphanumerics only
+/// (`"Qwen/Qwen3.5-0.8B-Base"` -> `"qwenqwen3508bbase"`).
+fn normalize_identity(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Reject a checkpoint whose declared architecture/width does not match the cartridge.
+///
+/// `hidden_size` is checked against the slot entries' own width (the only width the cartridge can
+/// execute), and `model_type` — when the checkpoint declares one — must name the cartridge's
+/// declared model family. Without this a `0.8B` cartridge whose `intermediate_size` happens to
+/// match could be stamped into an unrelated checkpoint.
+fn validate_checkpoint_identity(
+    cart: &WireCartridgeManifestJson,
+    hf: &HfMlpConfigSummary,
+) -> Result<()> {
+    let mut cart_dim: Option<usize> = None;
+    for entry in cart
+        .permanent_static
+        .values()
+        .flatten()
+        .chain(cart.banks.values().flat_map(|m| m.values()).flatten())
+    {
+        let d = entry.w_down.len();
+        if let Some(prev) = cart_dim {
+            if prev != d {
+                bail!("cartridge slot entries disagree on hidden_dim ({prev} vs {d})");
+            }
+        }
+        cart_dim = Some(d);
+    }
+    if let Some(d) = cart_dim {
+        if d != hf.hidden_size {
+            bail!(
+                "cartridge hidden_dim ({d}) != checkpoint hidden_size ({})",
+                hf.hidden_size
+            );
+        }
+    }
+    if let (Some(model_type), Some(family)) = (hf.model_type.as_deref(), cart.model_family()?) {
+        let (nt, nf) = (normalize_identity(model_type), normalize_identity(family));
+        if !nt.is_empty() && !nf.is_empty() && !nf.contains(&nt) && !nt.contains(&nf) {
+            bail!(
+                "cartridge model family ({family}) does not match checkpoint model_type ({model_type})"
+            );
+        }
+    }
+    Ok(())
 }
 
 struct LayerAppendBuffers {
@@ -148,6 +209,10 @@ pub fn export_cartridge_to_safetensors_dir(
             hf.intermediate_size
         );
     }
+    // Model identity: a matching `intermediate_size` alone does not identify a checkpoint, so the
+    // checkpoint's `hidden_size` and (when declared) `model_type` are checked against the cartridge
+    // before any slot is stamped.
+    validate_checkpoint_identity(&cart, &hf)?;
     let added_slots = cart.widened_slots;
     if added_slots == 0 {
         bail!("cartridge widened_slots must be > 0 for safetensors export");
@@ -155,20 +220,14 @@ pub fn export_cartridge_to_safetensors_dir(
 
     let mut by_layer: BTreeMap<usize, Vec<&WireSlotEntryJson>> = BTreeMap::new();
     for (lk, entries) in &cart.permanent_static {
-        let l_idx: usize = lk
-            .parse()
-            .with_context(|| format!("invalid layer key {lk:?}"))?;
-        by_layer.entry(l_idx).or_default().extend(entries.iter());
+        by_layer.entry(lk.get()).or_default().extend(entries.iter());
     }
     for bank in include_banks {
         let bank_map = cart.banks.get(bank).ok_or_else(|| {
             anyhow::anyhow!("requested --include-bank {bank:?} not found in cartridge")
         })?;
         for (lk, entries) in bank_map {
-            let l_idx: usize = lk
-                .parse()
-                .with_context(|| format!("invalid layer key {lk:?}"))?;
-            by_layer.entry(l_idx).or_default().extend(entries.iter());
+            by_layer.entry(lk.get()).or_default().extend(entries.iter());
         }
     }
     if by_layer.is_empty() {
@@ -220,6 +279,7 @@ pub fn export_cartridge_to_safetensors_dir(
 mod tests {
     use super::*;
     use half::bf16;
+    use portia_core::LayerIndex;
     use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
     use tempfile::TempDir;
 
@@ -275,7 +335,7 @@ mod tests {
 
         let mut permanent_static = BTreeMap::new();
         permanent_static.insert(
-            "1".to_string(),
+            LayerIndex::new(1),
             vec![WireSlotEntryJson {
                 slot_lo: 6,
                 slot_hi: 8,

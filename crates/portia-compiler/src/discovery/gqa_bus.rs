@@ -1,41 +1,16 @@
-//! Submerged GQA Pointer Bus (`ker(W_V) ∩ ker(W_U_top)`), Polymorphic Copy-Head Discovery,
-//! & Paired Write-Time (`W_K`) / Read-Time (`W_Q`) Hardware `ASID` Symbol-Table Coloring (`gqa_bus`).
-//!
-//! Exploits `Qwen3.5` / `Qwen3.8`'s `4:1` GQA query-to-KV head ratio:
-//! - Preserves value projections with zero training-token OV leakage,
-//! - Projects both `W_K` write-tags and `W_Q` read-queries strictly into
-//!   $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$ (`GCAD` zero KV-value cache pollution!),
-//! - Operates strictly inside the position-invariant RoPE pass-through slice `[rotary_dim .. head_dim)`.
+//! Submerged GQA Pointer Bus (`ker(W_V) ∩ ker(W_U_top)`), Role-Asymmetric Rotary & `mean(W_{Q,gate})`
+//! Guards, & Factored 4-Axis Epistemic KV-Coloring Re-Exports (`discovery::gqa_bus`).
 
+pub use crate::discovery::epistemic_codebook::{
+    synthesize_epistemic_codebook, synthesize_epistemic_codebook_asymmetric, EpistemicAxis,
+    EpistemicCodebook, EpistemicProjection, EpistemicWeights,
+};
+pub use crate::discovery::epistemic_ops::IntoEpistemicProjection;
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
-use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, rms_norm_slice, StateMatrix};
-use serde::{Deserialize, Serialize};
+use crate::numerics::{dot_f64, l2_norm, rms_norm_slice, StateMatrix};
 
-/// Logical memory-segment Address-Space Identifier (`ASID`) stamped into `W_K` at prefill/write time
-/// and queried by `W_Q` at generation time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MemorySegmentAsid {
-    /// Authoritative external schema / AST / type declarations (`<schema>`, `CREATE TABLE`, trait sigs).
-    AuthoritativeSchema = 0,
-    /// User natural-language conversation (`<user>`).
-    UserConversation = 1,
-    /// Explicit verified decomposition plan (`Plan:`).
-    VerifiedPlan = 2,
-    /// Ephemeral internal `<think>` scratchpad (suppressed during `<sql>`/`<rust>` copy lookups!).
-    EphemeralScratchpad = 3,
-}
-
-impl MemorySegmentAsid {
-    pub const ALL: [Self; 4] = [
-        Self::AuthoritativeSchema,
-        Self::UserConversation,
-        Self::VerifiedPlan,
-        Self::EphemeralScratchpad,
-    ];
-}
-
-/// Geometry of a single `Qwen3_5Attention` GQA sublayer ($\ell + 1$).
+/// Geometry of a single `Qwen3_5Attention` GQA sublayer ($\ell$).
 #[derive(Debug, Clone)]
 pub struct GqaPointerLayer {
     pub layer_idx: usize,
@@ -47,7 +22,7 @@ pub struct GqaPointerLayer {
     pub input_norm_scale: Vec<f64>,
     pub q_norm_scale: Vec<f64>,
     pub k_norm_scale: Vec<f64>,
-    /// Interleaved `(2 * num_q_heads * head_dim, hidden_dim)` (`head_dim` query rows + `head_dim` gate rows per head).
+    /// Interleaved `(2 * num_q_heads * head_dim, hidden_dim)` (`head_dim` query + `head_dim` gate rows).
     pub w_q_proj: StateMatrix,
     /// `(num_kv_heads * head_dim, hidden_dim)`.
     pub w_k_proj: StateMatrix,
@@ -68,14 +43,7 @@ impl GqaPointerLayer {
         self.head_dim.saturating_sub(self.rotary_dim)
     }
 
-    /// Build the submerged forbidden basis $\operatorname{span}(\mathbf{W}_V \cup \mathbf{W}_{U,\text{top}})$
-    /// so any vector projected out of this basis causes **zero KV-value cache pollution** and
-    /// **zero immediate `stdout` vocabulary echo**.
-    pub fn build_submerged_forbidden_basis(
-        &self,
-        w_u_top_basis: Option<&OrthonormalSubspace>,
-        max_wv_rank: usize,
-    ) -> Result<OrthonormalSubspace, V2CompilerError> {
+    fn wv_subspace(&self, max_wv_rank: usize) -> Result<OrthonormalSubspace, V2CompilerError> {
         let d = self.hidden_dim;
         let n_v_rows = self.w_v_proj.nrows();
         let mut scaled_v = Vec::with_capacity(n_v_rows * d);
@@ -85,25 +53,144 @@ impl GqaPointerLayer {
             }
         }
         let v_mat = StateMatrix::try_new("gqa_wv_scaled", n_v_rows, d, scaled_v)?;
-        let q_wv = OrthonormalSubspace::from_row_space_svd(
+        OrthonormalSubspace::from_row_space_svd(
             "gqa_wv_basis",
             &v_mat,
             1e-4,
-            max_wv_rank.min(d.saturating_sub(64)),
-        )?;
+            max_wv_rank.min((d * 3 / 4).max(1)),
+        )
+    }
+
+    /// Build $\operatorname{span}(\mathbf{W}_V \cup \mathbf{W}_{U,\text{top}})$ (`W_U_top` in high-priority `10×` tier).
+    pub fn build_submerged_forbidden_basis(
+        &self,
+        w_u_top_basis: Option<&OrthonormalSubspace>,
+        max_wv_rank: usize,
+    ) -> Result<OrthonormalSubspace, V2CompilerError> {
+        let d = self.hidden_dim;
+        let q_wv = self.wv_subspace(max_wv_rank)?;
+        let max_total = (q_wv.rank() + w_u_top_basis.map_or(0, OrthonormalSubspace::rank))
+            .min((d * 7 / 8).max(1));
         match w_u_top_basis {
-            Some(q_wu) => OrthonormalSubspace::union_bases(
+            Some(q_wu) => OrthonormalSubspace::tiered_union(
                 "submerged_wv_wu_union",
                 d,
-                &[&q_wv, q_wu],
-                (q_wv.rank() + q_wu.rank()).min(d.saturating_sub(32)),
+                &[q_wu],
+                &[&q_wv],
+                &[],
+                max_total,
             ),
             None => Ok(q_wv),
         }
     }
 
-    /// Pull a RoPE-passthrough head vector `delta_pass` (`len == passthrough_dim()`) back through
-    /// `head_idx`'s query rows $(\mathbf{W}_{Q,\text{query}}^{(h)})^\top$ and `input_norm_scale`.
+    /// Role-asymmetric query-reader forbidden basis:
+    /// - High-priority (`10×` `bf16` polish): `mean(W_{Q,gate})^{(copy_heads)} ∪ W_{U,top}`
+    /// - Mid-priority (`1×`): `W_V`
+    /// - Tail-priority (`1×`, budgeted up to `3/4 * d`): `W_{Q,rot}^{(copy_heads)}` (never stacking `W_{K,rot}`!).
+    pub fn build_query_reader_forbidden_basis(
+        &self,
+        copy_heads: &[usize],
+        w_u_top_basis: Option<&OrthonormalSubspace>,
+        guard_head_gates: bool,
+    ) -> Result<OrthonormalSubspace, V2CompilerError> {
+        let d = self.hidden_dim;
+        let max_total = d.saturating_sub((d / 4).max(16)).max((d * 3 / 4).max(1));
+        let q_wv = self.wv_subspace(d)?;
+
+        let q_gate_mean = if guard_head_gates && !copy_heads.is_empty() && self.head_dim > 0 {
+            let inv_hd = 1.0 / (self.head_dim as f64);
+            let mut rows = Vec::with_capacity(copy_heads.len() * d);
+            for &h in copy_heads {
+                let g_start = h * 2 * self.head_dim + self.head_dim;
+                let mut mean_row = vec![0.0_f64; d];
+                for i in 0..self.head_dim {
+                    for (dst, (&w, &s)) in mean_row
+                        .iter_mut()
+                        .zip(self.w_q_proj.row(g_start + i).iter().zip(&self.input_norm_scale))
+                    {
+                        *dst += w * s * inv_hd;
+                    }
+                }
+                rows.extend_from_slice(&mean_row);
+            }
+            let mat = StateMatrix::try_new("gqa_qgate_mean", copy_heads.len(), d, rows)?;
+            OrthonormalSubspace::from_row_space_svd("gqa_qgate_mean", &mat, 1e-6, copy_heads.len())?
+        } else {
+            OrthonormalSubspace::empty(d)
+        };
+
+        let q_qrot = if self.rotary_dim > 0 && !copy_heads.is_empty() {
+            let n_rot = copy_heads.len() * self.rotary_dim;
+            let mut rows = Vec::with_capacity(n_rot * d);
+            for &h in copy_heads {
+                let r0 = h * 2 * self.head_dim;
+                for i in 0..self.rotary_dim {
+                    for (&w, &s) in self.w_q_proj.row(r0 + i).iter().zip(&self.input_norm_scale) {
+                        rows.push(w * s);
+                    }
+                }
+            }
+            let mat = StateMatrix::try_new("gqa_qrot", n_rot, d, rows)?;
+            OrthonormalSubspace::from_row_space_svd("gqa_qrot", &mat, 1e-4, n_rot)?
+        } else {
+            OrthonormalSubspace::empty(d)
+        };
+
+        let mut hi: Vec<&OrthonormalSubspace> = Vec::new();
+        if q_gate_mean.rank() > 0 {
+            hi.push(&q_gate_mean);
+        }
+        if let Some(q_wu) = w_u_top_basis {
+            hi.push(q_wu);
+        }
+        let tail: &[&OrthonormalSubspace] = if q_qrot.rank() > 0 { &[&q_qrot] } else { &[] };
+        OrthonormalSubspace::tiered_union("query_reader_forb", d, &hi, &[&q_wv], tail, max_total)
+    }
+
+    /// Role-asymmetric key-stamp forbidden basis:
+    /// - High-priority (`10×` `bf16` polish): `W_{U,top}`
+    /// - Mid-priority (`1×`): `W_V`
+    /// - Tail-priority (`1×`, budgeted up to `3/4 * d`): `W_{K,rot}^{(copy_kv)}` (zero `W_{Q,*}` stacking!).
+    pub fn build_key_stamp_forbidden_basis(
+        &self,
+        copy_heads: &[usize],
+        w_u_top_basis: Option<&OrthonormalSubspace>,
+    ) -> Result<OrthonormalSubspace, V2CompilerError> {
+        let d = self.hidden_dim;
+        let max_total = d.saturating_sub((d / 4).max(16)).max((d * 3 / 4).max(1));
+        let q_wv = self.wv_subspace(d)?;
+
+        let mut kv_heads = Vec::new();
+        let grp = self.kv_group_size().max(1);
+        for &h in copy_heads {
+            let kv = h / grp;
+            if !kv_heads.contains(&kv) {
+                kv_heads.push(kv);
+            }
+        }
+        let q_krot = if self.rotary_dim > 0 && !kv_heads.is_empty() {
+            let n_rot = kv_heads.len() * self.rotary_dim;
+            let mut rows = Vec::with_capacity(n_rot * d);
+            for &kv in &kv_heads {
+                let r0 = kv * self.head_dim;
+                for i in 0..self.rotary_dim {
+                    for (&w, &s) in self.w_k_proj.row(r0 + i).iter().zip(&self.input_norm_scale) {
+                        rows.push(w * s);
+                    }
+                }
+            }
+            let mat = StateMatrix::try_new("gqa_krot", n_rot, d, rows)?;
+            OrthonormalSubspace::from_row_space_svd("gqa_krot", &mat, 1e-4, n_rot)?
+        } else {
+            OrthonormalSubspace::empty(d)
+        };
+
+        let hi: Vec<&OrthonormalSubspace> = w_u_top_basis.into_iter().collect();
+        let tail: &[&OrthonormalSubspace] = if q_krot.rank() > 0 { &[&q_krot] } else { &[] };
+        OrthonormalSubspace::tiered_union("key_stamp_forb", d, &hi, &[&q_wv], tail, max_total)
+    }
+
     #[must_use]
     pub fn pullback_query_passthrough(&self, head_idx: usize, delta_pass: &[f64]) -> Vec<f64> {
         debug_assert_eq!(delta_pass.len(), self.passthrough_dim());
@@ -123,8 +210,6 @@ impl GqaPointerLayer {
         out
     }
 
-    /// Pull a RoPE-passthrough head vector `delta_pass` back through `kv_head_idx`'s key rows
-    /// $(\mathbf{W}_K^{(g)})^\top$ and `input_norm_scale`.
     #[must_use]
     pub fn pullback_key_passthrough(&self, kv_head_idx: usize, delta_pass: &[f64]) -> Vec<f64> {
         debug_assert_eq!(delta_pass.len(), self.passthrough_dim());
@@ -144,7 +229,6 @@ impl GqaPointerLayer {
         out
     }
 
-    /// Pull sigmoid head-gate opening (`+1`) vs closing (`-1`) back through `W_{Q,gate}` at `cursor_h`.
     #[must_use]
     pub fn pullback_head_gate(&self, head_idx: usize, cursor_h: &[f64]) -> Vec<f64> {
         let d = self.hidden_dim;
@@ -162,114 +246,87 @@ impl GqaPointerLayer {
         }
         out
     }
-}
 
-/// Paired Write-Side (`W_K`) and Read-Side (`W_Q`) `ASID` segment-coloring codebook submerged in
-/// $\ker(\mathbf{W}_V) \cap \ker(\mathbf{W}_{U,\text{top}})$.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AsidSegmentCodebook {
-    pub gqa_layer: usize,
-    /// Unit residual write-directions `[4][d_model]` stamped during prefill/generation of each segment.
-    pub write_key_tags: [Vec<f64>; 4],
-    /// Unit residual read-directions `[4][d_model]` selecting a single target `ASID` while suppressing others.
-    pub read_query_selectors: [Vec<f64>; 4],
-    pub max_wv_leakage: f64,
-}
-
-/// Synthesize a 4-segment `ASID` codebook (`Schema`, `Chat`, `Plan`, `Scratchpad`) across `copy_heads`
-/// strictly inside `submerged_forbidden^⊥` (`0.000` `W_V` value corruption!).
-pub fn synthesize_asid_codebook(
-    gqa: &GqaPointerLayer,
-    copy_heads: &[usize],
-    submerged_forbidden: &OrthonormalSubspace,
-) -> Result<AsidSegmentCodebook, V2CompilerError> {
-    let pass_d = gqa.passthrough_dim();
-    if pass_d < 8 || copy_heads.is_empty() {
-        return Err(V2CompilerError::InvalidConfig {
-            context: "synthesize_asid_codebook",
-            reason: "requires passthrough_dim >= 8 and >= 1 copy head".to_string(),
-        });
-    }
-
-    // Use 4 disjoint multi-coordinate Walsh-like blocks in the high-index end of `[rotary_dim..head_dim)`
-    // so tags are orthogonal in head-space BEFORE pulling back into residual space:
-    let block_w = (pass_d / 8).max(2);
-    let base_idx = pass_d - 4 * block_w;
-    let mut head_tags: Vec<Vec<f64>> = Vec::with_capacity(4);
-    for seg in 0..4 {
-        let mut t = vec![0.0; pass_d];
-        let val = 1.0 / (block_w as f64).sqrt();
-        for k in 0..block_w {
-            t[base_idx + seg * block_w + k] = val;
-        }
-        head_tags.push(t);
-    }
-
-    let mut write_vecs: Vec<Vec<f64>> = Vec::with_capacity(4);
-    let mut max_leak = 0.0_f64;
-
-    for (seg, head_tag) in head_tags.iter().enumerate() {
-        let mut raw_k = vec![0.0; gqa.hidden_dim];
-        let mut seen_kv = Vec::new();
+    /// Linearized RoPE-passthrough `QK` coupling on unit tangent directions.
+    #[must_use]
+    pub fn passthrough_qk_coupling(
+        &self,
+        copy_heads: &[usize],
+        query_res: &[f64],
+        key_res: &[f64],
+    ) -> f64 {
+        let q_in: Vec<f64> = query_res
+            .iter()
+            .zip(&self.input_norm_scale)
+            .map(|(&x, &s)| x * s)
+            .collect();
+        let k_in: Vec<f64> = key_res
+            .iter()
+            .zip(&self.input_norm_scale)
+            .map(|(&x, &s)| x * s)
+            .collect();
+        let grp = self.kv_group_size();
+        let inv_sqrt_hd = 1.0 / (self.head_dim as f64).sqrt();
+        let mut sum_logit = 0.0_f64;
         for &h in copy_heads {
-            let kv_h = h / gqa.kv_group_size();
-            if !seen_kv.contains(&kv_h) {
-                seen_kv.push(kv_h);
-                let pb = gqa.pullback_key_passthrough(kv_h, head_tag);
-                for (dst, &src) in raw_k.iter_mut().zip(pb.iter()) {
-                    *dst += src;
-                }
+            let kv_h = h / grp;
+            let q_r0 = h * 2 * self.head_dim;
+            let k_r0 = kv_h * self.head_dim;
+            let mut dot_qk = 0.0_f64;
+            for i in self.rotary_dim..self.head_dim {
+                let q_i = self.q_norm_scale[i] * dot_f64(self.w_q_proj.row(q_r0 + i), &q_in);
+                let k_i = self.k_norm_scale[i] * dot_f64(self.w_k_proj.row(k_r0 + i), &k_in);
+                dot_qk += q_i * k_i;
             }
+            sum_logit += dot_qk * inv_sqrt_hd;
         }
-        let submerged_k = submerged_forbidden.project_out(&raw_k);
-        let unit_k = normalize_unit_vec(&submerged_k).ok_or_else(|| {
-            V2CompilerError::DegenerateProjectedTarget {
-                rule: format!("asid_write_{seg}"),
-                norm: l2_norm(&submerged_k),
-            }
-        })?;
-        max_leak = max_leak.max(submerged_forbidden.leakage_norm(&unit_k));
-        write_vecs.push(unit_k);
+        sum_logit / (copy_heads.len().max(1) as f64)
     }
 
-    let mut read_vecs: Vec<Vec<f64>> = Vec::with_capacity(4);
-    for target_seg in 0..4 {
-        // Contrastive read query: `+1.0 * target_seg - 0.50 * other_segs` (especially `-0.75 * Scratchpad`!)
-        let mut q_head_comb = vec![0.0; pass_d];
-        for (seg, head_tag) in head_tags.iter().enumerate() {
-            let coeff = if seg == target_seg {
-                1.0
-            } else if seg == MemorySegmentAsid::EphemeralScratchpad as usize {
-                -0.75
-            } else {
-                -0.35
-            };
-            for (dst, &src) in q_head_comb.iter_mut().zip(head_tag.iter()) {
-                *dst += coeff * src;
-            }
-        }
-        let mut raw_q = vec![0.0; gqa.hidden_dim];
+    /// Exact nonlinear RoPE-passthrough attention logit (`input_layernorm` + per-head `q_norm` / `k_norm`
+    /// `1 / (rms(q_raw) * rms(k_raw))`) evaluated on actual residual vectors `query_h` and `key_h`.
+    #[must_use]
+    pub fn nonlinear_passthrough_qk_logit(
+        &self,
+        copy_heads: &[usize],
+        query_h: &[f64],
+        key_h: &[f64],
+    ) -> f64 {
+        let q_in = rms_norm_slice(query_h, &self.input_norm_scale, 1e-6);
+        let k_in = rms_norm_slice(key_h, &self.input_norm_scale, 1e-6);
+        let grp = self.kv_group_size().max(1);
+        let inv_sqrt_hd = 1.0 / (self.head_dim as f64).sqrt();
+        let mut sum_logit = 0.0_f64;
         for &h in copy_heads {
-            let pb = gqa.pullback_query_passthrough(h, &q_head_comb);
-            for (dst, &src) in raw_q.iter_mut().zip(pb.iter()) {
-                *dst += src;
-            }
+            let kv_h = h / grp;
+            let q_r0 = h * 2 * self.head_dim;
+            let k_r0 = kv_h * self.head_dim;
+            let q_raw: Vec<f64> = (0..self.head_dim)
+                .map(|i| dot_f64(self.w_q_proj.row(q_r0 + i), &q_in))
+                .collect();
+            let k_raw: Vec<f64> = (0..self.head_dim)
+                .map(|i| dot_f64(self.w_k_proj.row(k_r0 + i), &k_in))
+                .collect();
+            let q_n = rms_norm_slice(&q_raw, &self.q_norm_scale, 1e-6);
+            let k_n = rms_norm_slice(&k_raw, &self.k_norm_scale, 1e-6);
+            let dot_pass: f64 = (self.rotary_dim..self.head_dim)
+                .map(|i| q_n[i] * k_n[i])
+                .sum();
+            sum_logit += dot_pass * inv_sqrt_hd;
         }
-        let submerged_q = submerged_forbidden.project_out(&raw_q);
-        let unit_q = normalize_unit_vec(&submerged_q).ok_or_else(|| {
-            V2CompilerError::DegenerateProjectedTarget {
-                rule: format!("asid_read_{target_seg}"),
-                norm: l2_norm(&submerged_q),
-            }
-        })?;
-        max_leak = max_leak.max(submerged_forbidden.leakage_norm(&unit_q));
-        read_vecs.push(unit_q);
+        sum_logit / (copy_heads.len().max(1) as f64)
     }
 
-    Ok(AsidSegmentCodebook {
-        gqa_layer: gqa.layer_idx,
-        write_key_tags: write_vecs.try_into().expect("len 4"),
-        read_query_selectors: read_vecs.try_into().expect("len 4"),
-        max_wv_leakage: max_leak,
-    })
+    #[must_use]
+    pub fn wv_linear_leakage_norm(&self, delta_h: &[f64]) -> f64 {
+        let scaled: Vec<f64> = delta_h
+            .iter()
+            .zip(&self.input_norm_scale)
+            .map(|(&x, &s)| x * s)
+            .collect();
+        let v_out: Vec<f64> = (0..self.w_v_proj.nrows())
+            .map(|r| dot_f64(self.w_v_proj.row(r), &scaled))
+            .collect();
+        l2_norm(&v_out)
+    }
 }

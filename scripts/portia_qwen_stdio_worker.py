@@ -173,10 +173,26 @@ def validate_model_identity(raw: dict[str, Any], family: str | None, path: str, 
 
 _DEFAULT_FAMILY_CARTRIDGES: dict[str, str] = {
     "Qwen/Qwen3.5-0.8B": "portia_v3_unified_cartridge.json",
+    "Qwen/Qwen3.5-2B": "portia_v3_unified_cartridge_2b.json",
+    "Qwen/Qwen3.5-4B": "portia_v3_unified_cartridge_4b.json",
+    "Qwen/Qwen3.5-9B": "portia_v3_unified_cartridge_9b.json",
     "Qwen/Qwen3.5-0.8B-Base": "portia_v3_unified_cartridge_08b_base.json",
     "Qwen/Qwen3.5-2B-Base": "portia_v3_unified_cartridge_2b_base.json",
     "Qwen/Qwen3.5-4B-Base": "portia_v3_unified_cartridge_4b_base.json",
     "Qwen/Qwen3.5-9B-Base": "portia_v3_unified_cartridge_9b_base.json",
+}
+
+_FALLBACK_FAMILY_CARTRIDGES: dict[str, tuple[str, ...]] = {
+    "Qwen/Qwen3.5-0.8B": (
+        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
+        "portia_v3_unified_cartridge_0.8b.json",
+    ),
+    "Qwen/Qwen3.5-0.8B-Base": (
+        "portia_v3_unified_cartridge_08b_base.json",
+        "portia_v3_unified_cartridge_0.8b_base.json",
+        "portia_v3_unified_cartridge.json",
+    ),
 }
 
 
@@ -196,18 +212,30 @@ def select_cartridge(explicit: str | None, family: str | None, root: Path) -> Pa
         selected = os.environ.get("PORTIA_CARTRIDGE_JSON", "").strip() or None
     if selected is not None and selected.strip().lower() == "none":
         return None
+    if selected is not None:
+        exp_path = Path(selected)
+        if not exp_path.is_file() and not exp_path.is_absolute():
+            root_cand = root / exp_path
+            if root_cand.is_file():
+                selected = str(root_cand)
+    expected_default_rel: str | None = None
     if selected is None and family in _DEFAULT_FAMILY_CARTRIDGES:
-        cand = root / "artifacts" / _DEFAULT_FAMILY_CARTRIDGES[family]
-        if _cartridge_matches_family(cand, family):
-            selected = str(cand)
-        elif family == "Qwen/Qwen3.5-0.8B-Base":
-            alt = root / "artifacts" / "portia_v3_unified_cartridge.json"
-            if _cartridge_matches_family(alt, family):
-                selected = str(alt)
+        expected_default_rel = f"artifacts/{_DEFAULT_FAMILY_CARTRIDGES[family]}"
+        candidates = _FALLBACK_FAMILY_CARTRIDGES.get(family, (_DEFAULT_FAMILY_CARTRIDGES[family],))
+        for fname in candidates:
+            cand = root / "artifacts" / fname
+            if _cartridge_matches_family(cand, family):
+                selected = str(cand)
+                break
     if selected is None or not Path(selected).is_file():
+        hint = (
+            f"expected {expected_default_rel!r} under {str(root)!r} (compile or download it first), "
+            if expected_default_rel is not None and explicit is None
+            else ""
+        )
         raise MissingCartridge(
-            f"MissingCartridge: model={family!r}, path={selected!r}; "
-            "pass --cartridge <path> or --cartridge none (direct worker: --cartridge-json)"
+            f"MissingCartridge: model={family!r}, path={selected!r}; {hint}"
+            "pass --cartridge <path> or --cartridge none for unpatched Base W_0 (direct worker: --cartridge-json)"
         )
     return Path(selected)
 
@@ -279,6 +307,19 @@ def normalize_bank_key(bank: Any) -> str:
     candidate = s.split(":", 1)[1] if s.startswith("ModePayload:") else s
     resolved = _canonicalize_mode_token(candidate, prefix="ModePayload")
     return resolved if resolved is not None else s
+
+
+def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
+    """Match Rust CartridgeBank::resolve_fallback_bank across specialized vs legacy manifests."""
+    bank_key = normalize_bank_key(bank)
+    if bank_key in available_banks:
+        return bank_key
+    if bank_key.startswith("ModePlan:"):
+        payload_key = f"ModePayload:{bank_key.split(':', 1)[1]}"
+        return payload_key if payload_key in available_banks else "Base"
+    if bank_key.startswith("Prefill:"):
+        return "Base"
+    return bank_key
 
 
 def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
@@ -420,6 +461,7 @@ class LiveQwen35Engine:
         model_family: str | None = None,
         allow_cartridge_model_mismatch: bool = False,
     ) -> None:
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
         import torch
@@ -445,8 +487,9 @@ class LiveQwen35Engine:
             else None
         )
         env_dev = os.environ.get("PORTIA_DEVICE", "").strip().lower()
+        has_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
         has_mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-        use_cuda = torch.cuda.is_available() and env_dev not in ("cpu", "mps")
+        use_cuda = has_cuda and env_dev not in ("cpu", "mps")
         use_mps = (env_dev == "mps" or (not use_cuda and env_dev != "cpu")) and has_mps
         self.device = torch.device("cuda" if use_cuda else ("mps" if use_mps else "cpu"))
         env_dtype = os.environ.get("PORTIA_DTYPE", "").strip().lower()
@@ -462,6 +505,7 @@ class LiveQwen35Engine:
             try:
                 _p = torch.ones((2, 2), device="mps", dtype=torch.bfloat16)
                 _ = (_p @ _p).cpu()
+                del _p
                 load_dtype = torch.bfloat16
             except Exception:
                 load_dtype = torch.float16
@@ -858,14 +902,26 @@ class LiveQwen35Engine:
         self.active_interrupt_trap = None
         self._active_grammar_span_key = None
 
+    def _empty_device_cache(self) -> None:
+        torch = getattr(self, "torch", None)
+        if torch is None:
+            return
+        if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        dev_type = getattr(getattr(self, "device", None), "type", None)
+        if dev_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            try:
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+
     def reset_session(self) -> None:
         self.past_key_values, self.last_logits = None, None
         self.session_token_ids.clear()
         self._pending_utf8_buffer().clear()
         self.reset_task_execution_state()
         self._mount_bank("Base")
-        if self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+        self._empty_device_cache()
 
     def close(self) -> None:
         self.past_key_values, self.last_logits, self.active_ll_matcher = None, None, None
@@ -874,8 +930,7 @@ class LiveQwen35Engine:
         except Exception:
             pass
         gc.collect()
-        if self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+        self._empty_device_cache()
 
     def _zero_reserved_slots(self) -> None:
         lo, hi = self.base_intermediate_size, self.extended_intermediate_size
@@ -918,7 +973,7 @@ class LiveQwen35Engine:
         return max(0, len(self.model.model.layers) - 2)
 
     def _mount_bank(self, bank: Any) -> None:
-        bank_key = normalize_bank_key(bank)
+        bank_key = resolve_fallback_bank_key(bank, self.cartridges)
         if bank_key == self.active_bank:
             return
         self.active_bank = bank_key
@@ -997,9 +1052,11 @@ class LiveQwen35Engine:
             except (NotImplementedError, RuntimeError):
                 if self.device.type != "mps":
                     raise
-                self.device, self.past_key_values = self.torch.device("cpu"), None
+                self.past_key_values = None
                 self._cached_ll_bitmasks = None
-                self.model.to(self.device, dtype=self.torch.float32)
+                self.model.to("cpu", dtype=self.torch.float32)
+                self._empty_device_cache()
+                self.device = self.torch.device("cpu")
                 self._prematerialize_bundle_tensors()
                 self.active_bank = "Uninitialized"
                 self._mount_bank(bank)
@@ -1107,9 +1164,11 @@ class LiveQwen35Engine:
             except (NotImplementedError, RuntimeError):
                 if self.device.type != "mps":
                     raise
-                self.device, self.past_key_values = self.torch.device("cpu"), None
+                self.past_key_values = None
                 self._cached_ll_bitmasks = None
-                self.model.to(self.device, dtype=self.torch.float32)
+                self.model.to("cpu", dtype=self.torch.float32)
+                self._empty_device_cache()
+                self.device = self.torch.device("cpu")
                 self._prematerialize_bundle_tensors()
                 self.active_bank = "Uninitialized"
                 self._mount_bank(bank)
@@ -1250,8 +1309,9 @@ class LiveQwen35Engine:
                 vocab_rows,
                 len(self.tokenizer) if hasattr(self, "tokenizer") and hasattr(self.tokenizer, "__len__") else 248077,
             )
-            norm_w = self.model.model.norm.weight.detach().float().cpu().tolist()
-            w_nl = emb_w[:tokenizer_len].float()
+            norm_w = self.model.model.norm.weight.detach().to("cpu", dtype=torch.float32).tolist()
+            # Move to CPU before `.double()` / `torch.linalg.eigh`: Apple Silicon MPS rejects float64 tensors.
+            w_nl = emb_w[:tokenizer_len].to("cpu", dtype=torch.float32)
             _, eigvecs = torch.linalg.eigh((w_nl.T @ w_nl).double())
             requested_tids: list[int] = list(PROTOCOL_MODE_TIDS.values())
             for raw_tid in (token_ids or []):
@@ -1259,7 +1319,7 @@ class LiveQwen35Engine:
                 if tid_int not in requested_tids:
                     requested_tids.append(tid_int)
             named_token_unembeddings = {
-                str(tid): lm_w[int(tid)].float().cpu().tolist()
+                str(tid): lm_w[int(tid)].to("cpu", dtype=torch.float32).tolist()
                 for tid in requested_tids
                 if 0 <= int(tid) < vocab_rows
             }
@@ -1271,7 +1331,9 @@ class LiveQwen35Engine:
                 }
             )
             protected_tids = [int(t) for t in (protected_token_ids or []) if 0 <= int(t) < vocab_rows]
-            protected_sql_embeddings = emb_w[protected_tids].float().cpu().tolist() if protected_tids else []
+            protected_sql_embeddings = (
+                emb_w[protected_tids].to("cpu", dtype=torch.float32).tolist() if protected_tids else []
+            )
             qk_layer_vectors: dict[str, dict[str, list[float]]] = {}
             if isinstance(qk_head_partitions, dict) and qk_head_partitions:
                 for l_attn in qk_attn_layers:
@@ -1373,7 +1435,7 @@ class LiveQwen35Engine:
             "mean_natural_token_norm": float(w_nl.norm(dim=-1).mean().item()),
             "vocab_top_k_eigvecs": eigvecs[:, -min(256, eigvecs.shape[1]) :].T.float().cpu().tolist(),
             "protected_sql_embeddings": protected_sql_embeddings,
-            "pretrained_unused_row": emb_w[min(tokenizer_len, vocab_rows - 1)].float().cpu().tolist(),
+            "pretrained_unused_row": emb_w[min(tokenizer_len, vocab_rows - 1)].to("cpu", dtype=torch.float32).tolist(),
             "named_token_unembeddings": named_token_unembeddings,
             "qk_layer_vectors": qk_layer_vectors,
             "deltanet_layer_weights": deltanet_layer_weights,
@@ -1430,7 +1492,7 @@ class LiveQwen35Engine:
                         logits_to_keep=1,
                     )
                 self.past_key_values = output.past_key_values
-                logits = output.logits[0, -1].detach()
+                logits = output.logits[0, -1].detach().to("cpu", dtype=self.torch.float32)
                 target = continuation[position]
                 natural_limit = (
                     min(len(self.tokenizer), int(logits.shape[-1]))
@@ -2049,6 +2111,7 @@ def main() -> int:
             resp = {"status": "error", "message": str(exc)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
+    engine.close()
     return 0
 
 

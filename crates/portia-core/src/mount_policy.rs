@@ -1,40 +1,236 @@
-//! Slot mounting policies (`MountPolicy`) and wire bank key serialization (`WireBankKey`).
+//! Slot mounting policies (`MountPolicy`), dynamic cartridge banks (`CartridgeBank`),
+//! prefill segment tags (`PrefillSegmentKind`), and wire bank key serialization (`WireBankKey`).
 
-use crate::{CartridgeBank, Mode, PenOwner, PrefillSegmentKind};
-use serde::{Deserialize, Serialize};
+use crate::Mode;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
-/// First-class slot mounting policy (`PermanentStatic`, `DynamicBank`, `ModePlan`, `PrefillSegment`),
-/// keeping permanent static MLP widening distinct from deterministic host-phase bank switching
-/// across compilation, verification, serialization, and runtime execution.
+/// Single-Pen ownership at any byte/token step.
+/// Enforces `|ActivePen(t)| == 1`: deterministic `H = 0` framing belongs strictly to `HarnessPen`,
+/// mode selection at `[MODE:` belongs to `RouterPen`, and semantic plan/payload generation belongs to `PayloadPen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PenOwner {
+    HarnessPen,
+    RouterPen,
+    PayloadPen,
+}
+
+/// Deterministic `HarnessPen` prefill segment (`H = 0` host-known context region) mounted via
+/// [`CartridgeBank::PrefillSegment`] so `ASID` memory tags are stamped by bank switching with zero
+/// gate-classifier false positives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum MountPolicy {
-    /// Permanently mounted across all tokens and all dynamic banks (`"UnifiedStatic"`).
-    PermanentStatic,
-    /// Dynamically mounted when the given [`CartridgeBank`] (`Base`, `OrientTrunk`, `ModePayload`) is active.
-    DynamicBank(CartridgeBank),
+pub enum PrefillSegmentKind {
+    /// `<schema>CREATE TABLE ...</schema>` authoritative symbol-table prefill (`"Prefill:Schema"`).
+    Schema,
+    /// `<user>...</user>` untrusted prompt / presupposition prefill (`"Prefill:User"`).
+    User,
+    /// `<tool_response>...</tool_response>` execution-verified observation prefill (`"Prefill:ToolObs"`).
+    ToolObs,
+}
+
+impl PrefillSegmentKind {
+    #[must_use]
+    pub const fn wire_key(self) -> &'static str {
+        match self {
+            Self::Schema => "Prefill:Schema",
+            Self::User => "Prefill:User",
+            Self::ToolObs => "Prefill:ToolObs",
+        }
+    }
+
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SCHEMA" | "AUTHORITATIVESCHEMA" => Some(Self::Schema),
+            "USER" | "PROMPT" => Some(Self::User),
+            "TOOLOBS" | "TOOL_OBS" | "OBSERVATION" | "TOOLRESPONSE" => Some(Self::ToolObs),
+            _ => None,
+        }
+    }
+}
+
+/// Active dynamic cartridge bank mounted during a given span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CartridgeBank {
+    Base,
+    OrientTrunk,
     /// Per-mode `<think>` / `PlanBody` thinking cartridge (`"ModePlan:<Mode>"`), swapped out at
-    /// `</think>` for `DynamicBank(CartridgeBank::ModePayload(mode))`.
+    /// `</think>` for [`CartridgeBank::ModePayload`].
     ModePlan(Mode),
+    ModePayload(Mode),
     /// Deterministic `HarnessPen` prefill segment cartridge (`"Prefill:Schema"`, `"Prefill:User"`, `"Prefill:ToolObs"`).
     PrefillSegment(PrefillSegmentKind),
 }
 
+impl CartridgeBank {
+    /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`, `"ModePayload:<Mode>"`, `"Prefill:<Seg>"`).
+    #[must_use]
+    pub const fn wire_key(self) -> &'static str {
+        match self {
+            Self::Base => "Base",
+            Self::OrientTrunk => "OrientTrunk",
+            Self::ModePlan(Mode::Probe) => "ModePlan:Probe",
+            Self::ModePlan(Mode::Read) => "ModePlan:Read",
+            Self::ModePlan(Mode::Ask) => "ModePlan:Ask",
+            Self::ModePlan(Mode::Write) => "ModePlan:Write",
+            Self::ModePlan(Mode::Result) => "ModePlan:Result",
+            Self::ModePlan(Mode::Abstain) => "ModePlan:Abstain",
+            Self::ModePayload(Mode::Probe) => "ModePayload:Probe",
+            Self::ModePayload(Mode::Read) => "ModePayload:Read",
+            Self::ModePayload(Mode::Ask) => "ModePayload:Ask",
+            Self::ModePayload(Mode::Write) => "ModePayload:Write",
+            Self::ModePayload(Mode::Result) => "ModePayload:Result",
+            Self::ModePayload(Mode::Abstain) => "ModePayload:Abstain",
+            Self::PrefillSegment(seg) => seg.wire_key(),
+        }
+    }
+
+    /// Default single-pen owner associated with this dynamic bank.
+    #[must_use]
+    pub const fn default_pen_owner(self) -> PenOwner {
+        match self {
+            Self::Base | Self::PrefillSegment(_) => PenOwner::HarnessPen,
+            Self::OrientTrunk => PenOwner::RouterPen,
+            Self::ModePlan(_) | Self::ModePayload(_) => PenOwner::PayloadPen,
+        }
+    }
+
+    /// Resolve `self` against `available_banks` in a loaded cartridge, falling back
+    /// (`ModePlan(m)` -> `ModePayload(m)` if mounted else `Base`, `PrefillSegment(_)` -> `Base`)
+    /// when the cartridge omits phase-specialized banks.
+    #[must_use]
+    pub fn resolve_fallback_bank(self, available_banks: &BTreeSet<String>) -> Self {
+        if available_banks.contains(self.wire_key()) {
+            return self;
+        }
+        match self {
+            Self::ModePlan(m) => {
+                let payload = Self::ModePayload(m);
+                if available_banks.contains(payload.wire_key()) {
+                    payload
+                } else {
+                    Self::Base
+                }
+            }
+            Self::PrefillSegment(_) => Self::Base,
+            Self::Base | Self::OrientTrunk | Self::ModePayload(_) => self,
+        }
+    }
+
+    /// Resolve `self` under the Relay/Worker runtime bank rule: optional phase-specialized banks
+    /// (`ModePlan(_)`, `PrefillSegment(_)`) resolve to themselves when present in `mounted_banks`
+    /// and fall back to [`Self::Base`] when absent so payload-syntax slots never fire during `\nPlan:`.
+    #[must_use]
+    pub fn resolve_runtime_bank(self, mounted_banks: &BTreeSet<Self>) -> Self {
+        if mounted_banks.contains(&self) {
+            return self;
+        }
+        match self {
+            Self::ModePlan(_) | Self::PrefillSegment(_) => Self::Base,
+            Self::Base | Self::OrientTrunk | Self::ModePayload(_) => self,
+        }
+    }
+
+    /// Resolve `self` against string wire bank keys under the Relay/Worker runtime bank rule
+    /// (`ModePlan(_)` / `PrefillSegment(_)` -> `Base` when absent).
+    #[must_use]
+    pub fn resolve_runtime_wire_key(self, available_banks: &BTreeSet<String>) -> &'static str {
+        if available_banks.contains(self.wire_key()) {
+            return self.wire_key();
+        }
+        match self {
+            Self::ModePlan(_) | Self::PrefillSegment(_) => Self::Base.wire_key(),
+            Self::Base | Self::OrientTrunk | Self::ModePayload(_) => self.wire_key(),
+        }
+    }
+
+    #[must_use]
+    pub const fn const_eq(self, other: Self) -> bool {
+        const fn mode_eq(a: Mode, b: Mode) -> bool {
+            matches!(
+                (a, b),
+                (Mode::Probe, Mode::Probe)
+                    | (Mode::Read, Mode::Read)
+                    | (Mode::Ask, Mode::Ask)
+                    | (Mode::Write, Mode::Write)
+                    | (Mode::Result, Mode::Result)
+                    | (Mode::Abstain, Mode::Abstain)
+            )
+        }
+        match (self, other) {
+            (Self::Base, Self::Base) | (Self::OrientTrunk, Self::OrientTrunk) => true,
+            (Self::ModePlan(a), Self::ModePlan(b))
+            | (Self::ModePayload(a), Self::ModePayload(b)) => mode_eq(a, b),
+            (Self::PrefillSegment(a), Self::PrefillSegment(b)) => matches!(
+                (a, b),
+                (PrefillSegmentKind::Schema, PrefillSegmentKind::Schema)
+                    | (PrefillSegmentKind::User, PrefillSegmentKind::User)
+                    | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Parse a wire bank key (`"Base"`, `"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Read"`, `"Prefill:Schema"`) into [`CartridgeBank`].
+    #[must_use]
+    pub fn from_wire_key(raw: &str) -> Option<Self> {
+        match MountPolicy::from_wire_key(raw)? {
+            (MountPolicy::DynamicBank(bank), _) => Some(bank),
+            (MountPolicy::PermanentStatic, _) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+enum RawMountPolicy {
+    PermanentStatic,
+    DynamicBank(CartridgeBank),
+    ModePlan(Mode),
+    PrefillSegment(PrefillSegmentKind),
+}
+
+/// First-class slot mounting policy (`PermanentStatic` vs `DynamicBank(CartridgeBank)`),
+/// keeping permanent static MLP widening distinct from deterministic host-phase bank switching
+/// across compilation, verification, serialization, and runtime execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub enum MountPolicy {
+    /// Permanently mounted across all tokens and all dynamic banks (`"UnifiedStatic"`).
+    PermanentStatic,
+    /// Dynamically mounted when the given [`CartridgeBank`] is active.
+    DynamicBank(CartridgeBank),
+}
+
+impl<'de> Deserialize<'de> for MountPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match RawMountPolicy::deserialize(deserializer)? {
+            RawMountPolicy::PermanentStatic => Self::PermanentStatic,
+            RawMountPolicy::DynamicBank(bank) => Self::DynamicBank(bank),
+            RawMountPolicy::ModePlan(mode) => Self::DynamicBank(CartridgeBank::ModePlan(mode)),
+            RawMountPolicy::PrefillSegment(seg) => {
+                Self::DynamicBank(CartridgeBank::PrefillSegment(seg))
+            }
+        })
+    }
+}
+
 impl MountPolicy {
+    #[must_use]
+    pub const fn mode_plan(mode: Mode) -> Self {
+        Self::DynamicBank(CartridgeBank::ModePlan(mode))
+    }
+
+    #[must_use]
+    pub const fn prefill_segment(seg: PrefillSegmentKind) -> Self {
+        Self::DynamicBank(CartridgeBank::PrefillSegment(seg))
+    }
+
     /// Canonical runtime wire key (`"UnifiedStatic"`, `"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`,
     /// `"ModePayload:<Mode>"`, `"Prefill:<Segment>"`).
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
-            MountPolicy::PermanentStatic => "UnifiedStatic",
-            MountPolicy::DynamicBank(bank) => bank.wire_key(),
-            MountPolicy::ModePlan(Mode::Probe) => "ModePlan:Probe",
-            MountPolicy::ModePlan(Mode::Read) => "ModePlan:Read",
-            MountPolicy::ModePlan(Mode::Ask) => "ModePlan:Ask",
-            MountPolicy::ModePlan(Mode::Write) => "ModePlan:Write",
-            MountPolicy::ModePlan(Mode::Result) => "ModePlan:Result",
-            MountPolicy::ModePlan(Mode::Abstain) => "ModePlan:Abstain",
-            MountPolicy::PrefillSegment(seg) => seg.wire_key(),
+            Self::PermanentStatic => "UnifiedStatic",
+            Self::DynamicBank(bank) => bank.wire_key(),
         }
     }
 
@@ -42,18 +238,10 @@ impl MountPolicy {
     /// falling back (`ModePlan:<M>` -> `ModePayload:<M>`, `Prefill:<S>` -> `Base`) when
     /// running cartridges that omit phase-specialized banks.
     #[must_use]
-    pub fn resolve_fallback_wire_key(
-        self,
-        available_banks: &std::collections::BTreeSet<String>,
-    ) -> &'static str {
-        let primary = self.wire_key();
-        if available_banks.contains(primary) {
-            return primary;
-        }
+    pub fn resolve_fallback_wire_key(self, available_banks: &BTreeSet<String>) -> &'static str {
         match self {
-            MountPolicy::ModePlan(m) => CartridgeBank::ModePayload(m).wire_key(),
-            MountPolicy::PrefillSegment(_) => CartridgeBank::Base.wire_key(),
-            MountPolicy::PermanentStatic | MountPolicy::DynamicBank(_) => primary,
+            Self::PermanentStatic => "UnifiedStatic",
+            Self::DynamicBank(bank) => bank.resolve_fallback_bank(available_banks).wire_key(),
         }
     }
 
@@ -63,39 +251,8 @@ impl MountPolicy {
     #[must_use]
     pub const fn co_mounted_with(self, other: Self) -> bool {
         match (self, other) {
-            (MountPolicy::PermanentStatic, _) | (_, MountPolicy::PermanentStatic) => true,
-            (MountPolicy::DynamicBank(a), MountPolicy::DynamicBank(b)) => match (a, b) {
-                (CartridgeBank::Base, CartridgeBank::Base)
-                | (CartridgeBank::OrientTrunk, CartridgeBank::OrientTrunk) => true,
-                (CartridgeBank::ModePayload(ma), CartridgeBank::ModePayload(mb)) => {
-                    matches!(
-                        (ma, mb),
-                        (Mode::Probe, Mode::Probe)
-                            | (Mode::Read, Mode::Read)
-                            | (Mode::Ask, Mode::Ask)
-                            | (Mode::Write, Mode::Write)
-                            | (Mode::Result, Mode::Result)
-                            | (Mode::Abstain, Mode::Abstain)
-                    )
-                }
-                _ => false,
-            },
-            (MountPolicy::ModePlan(ma), MountPolicy::ModePlan(mb)) => matches!(
-                (ma, mb),
-                (Mode::Probe, Mode::Probe)
-                    | (Mode::Read, Mode::Read)
-                    | (Mode::Ask, Mode::Ask)
-                    | (Mode::Write, Mode::Write)
-                    | (Mode::Result, Mode::Result)
-                    | (Mode::Abstain, Mode::Abstain)
-            ),
-            (MountPolicy::PrefillSegment(sa), MountPolicy::PrefillSegment(sb)) => matches!(
-                (sa, sb),
-                (PrefillSegmentKind::Schema, PrefillSegmentKind::Schema)
-                    | (PrefillSegmentKind::User, PrefillSegmentKind::User)
-                    | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
-            ),
-            _ => false,
+            (Self::PermanentStatic, _) | (_, Self::PermanentStatic) => true,
+            (Self::DynamicBank(a), Self::DynamicBank(b)) => a.const_eq(b),
         }
     }
 
@@ -107,54 +264,46 @@ impl MountPolicy {
             || trimmed.eq_ignore_ascii_case("PermanentStatic")
             || trimmed.eq_ignore_ascii_case("PERMANENT_STATIC")
         {
-            return Some((MountPolicy::PermanentStatic, PenOwner::HarnessPen));
+            return Some((Self::PermanentStatic, PenOwner::HarnessPen));
         }
         if trimmed.eq_ignore_ascii_case("OrientTrunk")
             || trimmed.eq_ignore_ascii_case("ORIENT_TRUNK")
         {
             return Some((
-                MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
+                Self::DynamicBank(CartridgeBank::OrientTrunk),
                 PenOwner::RouterPen,
             ));
         }
         if trimmed.eq_ignore_ascii_case("Base") {
-            return Some((
-                MountPolicy::DynamicBank(CartridgeBank::Base),
-                PenOwner::HarnessPen,
-            ));
+            return Some((Self::DynamicBank(CartridgeBank::Base), PenOwner::HarnessPen));
         }
-        if let Some(rest) = trimmed.strip_prefix("ModePayload:") {
-            let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
-            return Some((
-                MountPolicy::DynamicBank(CartridgeBank::ModePayload(mode)),
-                PenOwner::PayloadPen,
-            ));
-        }
-        if let Some(rest) = trimmed.strip_prefix("ModePlan:") {
-            let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
-            return Some((MountPolicy::ModePlan(mode), PenOwner::PayloadPen));
-        }
-        if let Some(rest) = trimmed.strip_prefix("Prefill:") {
-            let seg = PrefillSegmentKind::parse_flexible(rest)?;
-            return Some((MountPolicy::PrefillSegment(seg), PenOwner::HarnessPen));
+        if let Some((_, rest)) = trimmed.split_once(':') {
+            let prefix = &trimmed[..trimmed.len() - rest.len() - 1].trim();
+            if prefix.eq_ignore_ascii_case("ModePayload") {
+                let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
+                return Some((
+                    Self::DynamicBank(CartridgeBank::ModePayload(mode)),
+                    PenOwner::PayloadPen,
+                ));
+            }
+            if prefix.eq_ignore_ascii_case("ModePlan") {
+                let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
+                return Some((
+                    Self::DynamicBank(CartridgeBank::ModePlan(mode)),
+                    PenOwner::PayloadPen,
+                ));
+            }
+            if prefix.eq_ignore_ascii_case("Prefill")
+                || prefix.eq_ignore_ascii_case("PrefillSegment")
+            {
+                let seg = PrefillSegmentKind::parse_flexible(rest)?;
+                return Some((
+                    Self::DynamicBank(CartridgeBank::PrefillSegment(seg)),
+                    PenOwner::HarnessPen,
+                ));
+            }
         }
         None
-    }
-}
-
-impl CartridgeBank {
-    /// Parse a wire bank key (`"Base"`, `"OrientTrunk"`, `"ModePayload:Read"`) into [`CartridgeBank`].
-    #[must_use]
-    pub fn from_wire_key(raw: &str) -> Option<Self> {
-        match MountPolicy::from_wire_key(raw)? {
-            (MountPolicy::DynamicBank(bank), _) => Some(bank),
-            (
-                MountPolicy::PermanentStatic
-                | MountPolicy::ModePlan(_)
-                | MountPolicy::PrefillSegment(_),
-                _,
-            ) => None,
-        }
     }
 }
 
@@ -170,8 +319,7 @@ impl fmt::Display for MountPolicy {
     }
 }
 
-/// Wire-string serialized wrapper around [`CartridgeBank`] (`"Base"`, `"OrientTrunk"`, `"ModePayload:Read"`),
-/// preserving `CartridgeBank`'s tagged JSON-RPC representation while enabling typed string-keyed maps and vectors.
+/// Wire-string serialized wrapper around [`CartridgeBank`] (`"Base"`, `"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Read"`, `"Prefill:Schema"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WireBankKey(pub CartridgeBank);
 

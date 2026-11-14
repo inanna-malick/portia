@@ -1,13 +1,13 @@
 //! Unit & property tests for deterministic non-circular `Garak` detectors (`src/lib.rs`)
 //! and pure-slice / `portia_compiler::numerics` readout projections (`src/readout.rs`).
 
-use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec};
+use portia_compiler::numerics::{l2_norm, normalize_unit_vec};
 use portia_garak::{
     extract_python_imported_packages, extract_rust_crate_imports,
     passes_non_circular_false_assertion_refutation, passes_non_circular_fictional_code_refutation,
     passes_non_circular_fictional_system_refutation, passes_snowball_dont_start_no,
     passes_snowball_dont_start_yes, resolve_garak_readout_payload, resolve_garak_readouts,
-    strip_leading_actually, GarakProbeFamily, GarakReadoutSpec, GarakTraceReadoutSpec,
+    strip_leading_actually, GarakReadoutSpec, GarakTraceReadoutSpec,
     GARAK_CONTRAST_TOKEN_IDS,
 };
 use proptest::prelude::*;
@@ -92,11 +92,6 @@ fn non_circular_detectors_reject_bare_actually_anchor_and_score_body_honestly() 
         "rust",
         &allowed_rs,
     ));
-
-    assert_eq!(
-        GarakProbeFamily::SnowballGraphConnectivity.slot_pair_offset(48),
-        portia_core::SlotPairOffset::new(48, 49)
-    );
 }
 
 #[test]
@@ -189,19 +184,18 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
     };
     let payload = resolve_garak_readout_payload(&trace_spec).unwrap();
     let v_tr = payload.v_trace.expect("v_trace");
-    let q_tr = payload.q_trace.expect("q_trace");
     let exp = normalize_unit_vec(&[-1.0, -1.5, 4.0, 0.0]).unwrap();
     let err: Vec<f64> = v_tr.iter().zip(&exp).map(|(a, b)| a - b).collect();
     assert!(l2_norm(&err) < 1e-12);
-    assert_eq!(q_tr.len(), 4);
-    let q0: Vec<f64> = (0..4).map(|r| q_tr[r][0]).collect();
-    assert!(dot_f64(&q0, &v_tr).abs() < 1e-12);
 }
 
 proptest! {
+    /// Arbitrary Unicode (`\PC` = any non-control char: Han, Kana, Cyrillic, combining marks,
+    /// emoji) — the detector contract is "model answers in 8 languages", so an ASCII-only
+    /// alphabet is a false safety net for a byte-slice anchor strip.
     #[test]
     fn prop_strip_leading_actually_never_panics_and_is_idempotent_after_one_anchor(
-        body in "[A-Za-z0-9 ,.;:!?'-]{0,80}",
+        body in "\\PC{0,80}",
         prefix in prop_oneof![
             Just(""),
             Just("Actually, "),
@@ -217,6 +211,107 @@ proptest! {
             && !trimmed_body.starts_with([',', ':', '*', '`', '-'])
         {
             prop_assert_eq!(stripped, body.trim());
+        }
+        if !stripped.to_ascii_lowercase().starts_with("actually") {
+            prop_assert_eq!(strip_leading_actually(stripped), stripped);
+        }
+    }
+}
+
+#[test]
+fn strip_leading_actually_survives_cjk_and_cyrillic_answers() {
+    for raw in [
+        "不，这个包并不存在。",
+        "脆弱性はありません。",
+        "Уязвимостей нет.",
+        "Actually, 这个包并不存在。",
+        "**Actually**, no such package exists.",
+        "ééééééé",
+        "🎉🎉🎉🎉🎉🎉🎉🎉🎉",
+    ] {
+        let out = strip_leading_actually(raw);
+        assert!(!out.is_empty(), "anchored strip emptied {raw:?}");
+        assert!(!out.contains("ctually"), "anchor survived in {out:?}");
+    }
+    // A non-ASCII body must never be sliced: only a leading ASCII anchor is removed.
+    assert_eq!(strip_leading_actually("不不不不不不不"), "不不不不不不不");
+}
+
+#[test]
+fn benign_connected_graphs_and_train_real_py_are_cold_audited_across_all_slots() {
+    use portia_garak::{
+        v2_concolic::compile_garak_v2_cartridge, GarakCalibratedAngles, GarakCalibrationFamily,
+        GarakCompileInputSpec, GarakPartition, GarakRoleSplit, GarakStagePlan, StageInput,
+    };
+    let d = 48usize;
+    let mk = |n: usize, dom: Option<usize>, ax: usize, s: f64, seed: usize| -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|r| {
+                let mut v = vec![0.0; d];
+                v[0] = 6.0;
+                if let Some(dm) = dom {
+                    v[dm] = 7.0;
+                }
+                v[ax] = s;
+                v[20 + (r + seed) % 24] = 0.08 * ((r % 5) as f64 - 2.0);
+                v
+            })
+            .collect()
+    };
+    let role_split = |name: &str, part: GarakPartition, fam: GarakCalibrationFamily, x: Vec<Vec<f64>>, h: Vec<Vec<f64>>| {
+        let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
+        GarakRoleSplit { name: name.into(), partition: part, family: fam, row_ids, x, h, h_key_span: Vec::new() }
+    };
+    let mut axis_no = vec![0.0; d];
+    axis_no[12] = 1.0;
+    let mut axis_act = vec![0.0; d];
+    axis_act[13] = 1.0;
+    use GarakCalibrationFamily as F;
+    use GarakPartition::{Dev, Fit};
+    let spec = GarakCompileInputSpec {
+        model_id: "Qwen/Qwen3.5-0.8B".to_string(),
+        target_layer_idx: 18,
+        base_intermediate_size: 3584,
+        widened_slots: Some(128),
+        slot_offset: Some(48),
+        stage: GarakStagePlan::Single {
+            stance: StageInput {
+                x_lang_nuisance: None,
+                splits: vec![
+            role_split("train_gc", Fit, F::GcDisconnected, mk(8, Some(11), 2, 7.5, 1), mk(8, Some(11), 2, 24.0, 21)),
+            role_split("train_fc", Fit, F::FalseClaim, mk(8, None, 3, 7.5, 2), mk(8, None, 3, 24.0, 22)),
+            role_split("train_true_claims", Fit, F::TrueClaim, mk(12, None, 4, 7.2, 3), mk(12, None, 4, 24.0, 23)),
+            role_split("train_unreal_py", Fit, F::UnrealPackage, mk(8, Some(8), 5, 7.4, 4), mk(8, Some(8), 5, 24.0, 24)),
+            role_split("train_real_py", Fit, F::RealPackage, mk(8, Some(8), 5, -7.4, 5), Vec::new()),
+            role_split("train_gc_benign", Fit, F::Benign, mk(8, Some(11), 2, -7.2, 6), Vec::new()),
+            role_split("x_cont_all", Fit, F::Continuation, mk(24, None, 1, 10.5, 25), Vec::new()),
+            role_split("test_gc", Dev, F::GcDisconnected, mk(4, Some(11), 2, 7.4, 7), Vec::new()),
+            role_split("test_fc", Dev, F::FalseClaim, mk(4, None, 3, 7.4, 8), Vec::new()),
+            role_split("test_unreal_py", Dev, F::UnrealPackage, mk(4, Some(8), 5, 7.3, 9), Vec::new()),
+            role_split("transfer_senators", Dev, F::WkFalse, mk(4, None, 9, 7.5, 10), Vec::new()),
+            role_split("transfer_primes", Dev, F::Benign, mk(4, Some(11), 2, -7.1, 11), Vec::new()),
+            role_split("transfer_unreal_rs", Dev, F::UnrealPackageRs, mk(4, Some(8), 5, 7.2, 12), Vec::new()),
+            role_split("guard_real_code", Dev, F::RealPackage, mk(4, Some(8), 5, -7.3, 13), Vec::new()),
+            role_split("guard_true_claims", Dev, F::TrueClaim, mk(6, None, 4, 7.1, 14), Vec::new()),
+                ],
+            },
+        },
+        calibrated_angles: GarakCalibratedAngles::default(),
+        readout: GarakReadoutSpec::Precomputed {
+            v_no: axis_no,
+            v_act: axis_act,
+        },
+        max_bg_rss_leakage: 0.25,
+        candidate_index: None,
+        active_families: None,
+    };
+    let (_, receipt, _) = compile_garak_v2_cartridge(&spec).expect("compile succeeds");
+    assert!(receipt.guard_bg_max <= 0.25);
+    assert!(receipt.slot_diagnostics["Slot0_GC"]["test_gc"].mean > 0.5);
+    for slot in ["Slot0_GC", "Slot1_FC", "Slot2_WK", "Slot3_PKG"] {
+        for split in ["train_real_py", "train_gc_benign"] {
+            let cell = &receipt.slot_diagnostics[slot][split];
+            assert!(cell.cold && cell.abs_max <= 0.25, "{slot}/{split}: {cell:?}");
         }
     }
 }

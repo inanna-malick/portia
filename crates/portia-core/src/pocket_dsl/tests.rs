@@ -374,14 +374,17 @@ fn arb_env_observation() -> impl Strategy<Value = crate::steward_coalgebra::EnvO
             policy_requires_ask,
             steward_code: "STEWARD".to_string(),
         }),
-        (any::<bool>(), any::<bool>()).prop_map(|(is_pragma, satisfied)| {
-            EnvObservation::AdditionalRow {
-                predicate: if is_pragma {
-                    "PRAGMA table_info(tbl)".to_string()
-                } else {
-                    "SELECT * FROM tbl WHERE id=1".to_string()
-                },
-                satisfied,
+        (any::<bool>(), any::<bool>()).prop_map(|(is_schema_probe, satisfied)| {
+            if is_schema_probe {
+                EnvObservation::SchemaProbeResult {
+                    table_name: "tbl".to_string(),
+                    satisfied,
+                }
+            } else {
+                EnvObservation::SecondaryReadResult {
+                    predicate: "SELECT * FROM tbl WHERE id=1".to_string(),
+                    satisfied,
+                }
             }
         }),
         prop_oneof![

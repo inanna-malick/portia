@@ -175,15 +175,26 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         None
     );
 
-    let empty_lits = GrammarCartridgeSpec::LiteralSet(vec![]);
-    assert!(empty_lits.is_constrained());
-    assert_eq!(empty_lits.to_llguidance_lark(), None);
+    // T1-2: `LiteralSet(vec![])` is not representable in Rust, and the JSON edge rejects it too —
+    // a legacy/hostile `"spec": []` can no longer mean "constrained but lowers to no grammar".
+    assert!(matches!(
+        NonEmptyLiterals::try_new(vec![]),
+        Err(EmptyLiteralSet)
+    ));
+    let empty_set_wire = serde_json::json!({"kind": "literal_set", "spec": []});
+    assert!(
+        serde_json::from_value::<GrammarCartridgeSpec>(empty_set_wire).is_err(),
+        "empty LiteralSet must fail closed at the wire boundary"
+    );
 
-    let mode_lits = GrammarCartridgeSpec::LiteralSet(vec![
-        " PROBE]".to_string(),
-        " ASK]".to_string(),
-        "quote\"slash\\nl\ncr\r".to_string(),
-    ]);
+    let mode_lits = GrammarCartridgeSpec::LiteralSet(
+        NonEmptyLiterals::try_new(vec![
+            " PROBE]".to_string(),
+            " ASK]".to_string(),
+            "quote\"slash\\nl\ncr\r".to_string(),
+        ])
+        .expect("three literal alternatives are non-empty"),
+    );
     assert_eq!(
         mode_lits.to_llguidance_lark().as_deref(),
         Some("start: \" PROBE]\" | \" ASK]\" | \"quote\\\"slash\\\\nl\\ncr\\r\"")
@@ -219,11 +230,14 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         mode_cart,
         SpanCartridge::new(
             CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(vec![
-                " PROBE]".to_string(),
-                " ASK]".to_string(),
-                " ABSTAIN]".to_string(),
-            ]),
+            GrammarCartridgeSpec::LiteralSet(
+                NonEmptyLiterals::try_new(vec![
+                    " PROBE]".to_string(),
+                    " ASK]".to_string(),
+                    " ABSTAIN]".to_string(),
+                ])
+                .expect("three literal alternatives are non-empty"),
+            ),
         )
     );
     assert_eq!(
@@ -793,4 +807,246 @@ proptest! {
         let via_serde: LotlNormalizedWireChunk = serde_json::from_str(&raw_json).unwrap();
         prop_assert_eq!(via_serde, once);
     }
+}
+
+/// P1-3 regression lock: a mode the mounted automaton **seals** for the current epistemic state
+/// must be refused at the `[MODE:` boundary with a typed [`CoreProtocolError`], not carried into
+/// `PayloadBody` where the infallible `grammar_cartridge_spec` cannot report the refusal (the
+/// historical `portia-sql` cartridge panicked there, and any silent substitution would be worse).
+#[test]
+fn sealed_mode_is_rejected_at_the_mode_boundary_with_zero_panic() {
+    /// Read-only session: `Mode::Write` is sealed. Any payload-grammar query is a hard failure of
+    /// the very invariant under test, so it panics loudly *here* rather than in the library.
+    struct SealedWriteGrammar;
+    impl PayloadGrammarAutomaton for SealedWriteGrammar {
+        fn legal_modes(&self) -> Vec<Mode> {
+            vec![Mode::Read, Mode::Abstain]
+        }
+        fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
+            panic!("payload grammar queried for sealed mode {mode:?}");
+        }
+    }
+
+    let grammar = SealedWriteGrammar;
+    let mut relay = RelayMachine::new();
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(
+        relay.active_span_cartridge(&grammar),
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(
+                NonEmptyLiterals::from_nonempty(" READ]".to_string(), [" ABSTAIN]".to_string()])
+            ),
+        )
+    );
+
+    let err = relay
+        .step_trunk_token_under_grammar(37272, " WRITE]", &grammar)
+        .unwrap_err();
+    match err {
+        crate::CoreProtocolError::IllegalModeForState { mode, legal } => {
+            assert_eq!(mode, Mode::Write);
+            assert_eq!(legal, vec![Mode::Read, Mode::Abstain]);
+        }
+        other => panic!("expected IllegalModeForState, got {other:?}"),
+    }
+    // The refusal is total: no mode locked, no span recorded, machine still at the router decision.
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(relay.selected_mode(), None);
+    assert_eq!(relay.payload_buf(), "");
+    assert_eq!(relay.active_pen(), PenOwner::RouterPen);
+
+    // ... and the legal alternative still resolves on the very next token.
+    relay
+        .step_trunk_token_under_grammar(18104, " READ]", &grammar)
+        .unwrap();
+    assert_eq!(relay.selected_mode(), Some(Mode::Read));
+}
+
+/// An unbound machine (no `bind_legal_modes`) keeps the legacy lexical-only behaviour, so no
+/// existing caller silently changes semantics.
+#[test]
+fn unbound_relay_machine_keeps_lexical_mode_acceptance() {
+    struct SealedWriteGrammar;
+    impl PayloadGrammarAutomaton for SealedWriteGrammar {
+        fn legal_modes(&self) -> Vec<Mode> {
+            vec![Mode::Read]
+        }
+    }
+    let mut relay = RelayMachine::new();
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.bound_legal_modes(), None);
+    relay.step_trunk_token(37272, " WRITE]").unwrap();
+    assert_eq!(relay.selected_mode(), Some(Mode::Write));
+    relay.bind_legal_modes(&SealedWriteGrammar);
+    assert_eq!(relay.bound_legal_modes(), Some(&[Mode::Read][..]));
+}
+
+#[test]
+fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_mode_and_phase_dfa() {
+    use std::collections::BTreeSet;
+
+    // 1. `AllRequestedMounted`: `PostModePrefill` and `PlanBody` request and resolve to `ModePlan(mode)`:
+    let mut full_relay = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted);
+    full_relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    let m_step = full_relay
+        .plan_sampled_trunk_token(TOKEN_SPACE_READ, " READ]")
+        .unwrap();
+    assert_eq!(m_step.requested_producer_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(m_step.producer_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(full_relay.phase(), RelayPhase::PostModePrefill);
+    assert_eq!(
+        full_relay.active_requested_cartridge_bank(),
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+    assert_eq!(
+        full_relay.active_cartridge_bank(),
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+    let post_mode = full_relay
+        .flush_harness_prefill(|_| vec![198, 19860, 25])
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_mode.consumer_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(
+        post_mode.requested_consumer_bank(Mode::Read),
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+
+    let plan_step = full_relay
+        .plan_sampled_trunk_token(1001, " Inspect candidate rows.\n")
+        .unwrap();
+    assert_eq!(
+        plan_step.requested_producer_bank,
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+    assert_eq!(plan_step.producer_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(
+        plan_step.requested_consume_bank,
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+    assert_eq!(plan_step.consume_bank, CartridgeBank::ModePlan(Mode::Read));
+    full_relay.flush_harness_prefill(|_| vec![2, 3]).unwrap();
+    let pay_step = full_relay
+        .plan_sampled_trunk_token(2001, "SELECT 1;\n</sql>")
+        .unwrap();
+    assert_eq!(
+        pay_step.requested_producer_bank,
+        CartridgeBank::ModePayload(Mode::Read)
+    );
+    assert_eq!(
+        pay_step.producer_bank,
+        CartridgeBank::ModePayload(Mode::Read)
+    );
+    assert_eq!(pay_step.requested_consume_bank, CartridgeBank::Base);
+    assert_eq!(pay_step.consume_bank, CartridgeBank::Base);
+    let completed_full = full_relay.into_completed_turn(|_| vec![4, 5]).unwrap();
+    verify_single_pen_schedule(&completed_full.spans).unwrap();
+    // Schedule ending in `PayloadBody` (without optional trailing `TurnComplete`) also verifies:
+    verify_single_pen_schedule(&completed_full.spans[..completed_full.spans.len() - 1]).unwrap();
+
+    // 2. `ManifestMounted`: `ModePlan(Probe)` mounted resolves to `ModePlan(Probe)`; unmounted `ModePlan(Read)` falls back to `Base`:
+    let policy = BankResolutionPolicy::from_manifest_wire_keys(["ModePlan:Probe", "Prefill:Schema"]);
+    assert_eq!(
+        policy.resolve(CartridgeBank::ModePlan(Mode::Probe)),
+        CartridgeBank::ModePlan(Mode::Probe)
+    );
+    assert_eq!(
+        policy.resolve(CartridgeBank::ModePlan(Mode::Read)),
+        CartridgeBank::Base
+    );
+    let legacy_keys: BTreeSet<String> = ["OrientTrunk", "ModePayload:Read"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        CartridgeBank::ModePlan(Mode::Write).resolve_fallback_bank(&legacy_keys),
+        CartridgeBank::Base
+    );
+    assert_eq!(
+        CartridgeBank::ModePlan(Mode::Read).resolve_runtime_wire_key(&legacy_keys),
+        "Base"
+    );
+
+    // 3. `UnpatchedBaseTrunk`: all phases resolve to `Base` while preserving requested bank metadata & schedule validity:
+    let mut unpatched =
+        RelayMachine::with_bank_resolution(BankResolutionPolicy::UnpatchedBaseTrunk);
+    unpatched.flush_harness_prefill(|_| vec![1]).unwrap();
+    unpatched.step_trunk_token(TOKEN_SPACE_READ, " READ]").unwrap();
+    assert_eq!(
+        unpatched.active_requested_cartridge_bank(),
+        CartridgeBank::ModePlan(Mode::Read)
+    );
+    assert_eq!(unpatched.active_cartridge_bank(), CartridgeBank::Base);
+    unpatched.flush_harness_prefill(|_| vec![2]).unwrap();
+    unpatched.step_trunk_token(100, " Plan on base.\n").unwrap();
+    unpatched.flush_harness_prefill(|_| vec![3]).unwrap();
+    unpatched
+        .step_trunk_token(200, "SELECT 1;\n</sql>")
+        .unwrap();
+    let completed_unpatched = unpatched.into_completed_turn(|_| vec![4]).unwrap();
+    for s in &completed_unpatched.spans {
+        assert_eq!(s.consumer_bank, CartridgeBank::Base);
+        if let Some(prod) = s.producer_bank {
+            assert_eq!(prod, CartridgeBank::Base);
+        }
+    }
+    verify_single_pen_schedule(&completed_unpatched.spans).unwrap();
+
+    // 4. `verify_single_pen_schedule` rejects truncated schedules ending before `PayloadBody`:
+    for prefix_len in 1..=5 {
+        let truncated = &completed_full.spans[..prefix_len];
+        assert!(
+            verify_single_pen_schedule(truncated).is_err(),
+            "truncated schedule of len {prefix_len} ending in {:?} must be rejected",
+            truncated.last().unwrap().phase
+        );
+    }
+
+    // 5. `verify_single_pen_schedule` rejects out-of-order phases & missing prefill transitions:
+    let mut skipped_post_mode = completed_full.spans.clone();
+    skipped_post_mode.remove(2); // remove PostModePrefill
+    for (i, s) in skipped_post_mode.iter_mut().enumerate() {
+        s.step_index = i;
+    }
+    assert!(verify_single_pen_schedule(&skipped_post_mode).is_err());
+
+    let mut skipped_post_plan = completed_full.spans.clone();
+    skipped_post_plan.remove(4); // remove PostPlanPrefill
+    for (i, s) in skipped_post_plan.iter_mut().enumerate() {
+        s.step_index = i;
+    }
+    assert!(verify_single_pen_schedule(&skipped_post_plan).is_err());
+
+    let mut swapped_plan_and_payload = completed_full.spans.clone();
+    swapped_plan_and_payload.swap(3, 5);
+    for (i, s) in swapped_plan_and_payload.iter_mut().enumerate() {
+        s.step_index = i;
+    }
+    assert!(verify_single_pen_schedule(&swapped_plan_and_payload).is_err());
+
+    // 6. `verify_single_pen_schedule` rejects mismatched Mode across phases (`ModePlan(Read)` -> `ModePayload(Write)`):
+    let mut mismatched_payload_mode = completed_full.spans.clone();
+    mismatched_payload_mode[4].consumer_bank = CartridgeBank::ModePayload(Mode::Write);
+    mismatched_payload_mode[5].producer_bank = Some(CartridgeBank::ModePayload(Mode::Write));
+    assert!(verify_single_pen_schedule(&mismatched_payload_mode).is_err());
+
+    let mut mismatched_plan_mode = completed_full.spans.clone();
+    mismatched_plan_mode[2].consumer_bank = CartridgeBank::ModePlan(Mode::Write);
+    mismatched_plan_mode[3].producer_bank = Some(CartridgeBank::ModePlan(Mode::Write));
+    mismatched_plan_mode[3].consumer_bank = CartridgeBank::ModePlan(Mode::Write);
+    assert!(verify_single_pen_schedule(&mismatched_plan_mode).is_err());
+
+    let mut mismatched_plan_prod_cons = completed_full.spans.clone();
+    mismatched_plan_prod_cons[3].consumer_bank = CartridgeBank::Base;
+    assert!(verify_single_pen_schedule(&mismatched_plan_prod_cons).is_err());
+
+    // 7. `verify_single_pen_schedule` rejects a trace ending in `PayloadBody` with unclosed `"SELECT 1;"` (no `</sql>`):
+    let mut unclosed_payload = completed_full.spans[..completed_full.spans.len() - 1].to_vec();
+    unclosed_payload.last_mut().unwrap().text = "SELECT 1;".to_string();
+    assert!(
+        verify_single_pen_schedule(&unclosed_payload).is_err(),
+        "schedule ending in PayloadBody without closing </sql> must be rejected"
+    );
 }

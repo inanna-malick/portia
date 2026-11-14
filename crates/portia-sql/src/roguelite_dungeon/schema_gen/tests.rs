@@ -2,7 +2,7 @@ use portia_core::domain::{DungeonDifficultyBand, NeedleDepth};
 use proptest::prelude::*;
 
 use super::*;
-use crate::engine::list_sqlite_user_tables;
+use crate::engine::{list_sqlite_user_tables, PageContinuation};
 
 #[test]
 fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote_trap() {
@@ -41,17 +41,18 @@ fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote
     assert_eq!(cmp.fog_unfiltered_returned_rows, 20);
     assert_eq!(cmp.fog_unfiltered_metadata.total_matching_rows, 1000);
     assert_eq!(cmp.fog_unfiltered_metadata.returned_rows, 20);
-    assert!(cmp.fog_unfiltered_metadata.has_more);
-    assert_eq!(cmp.fog_unfiltered_metadata.next_offset, Some(20));
-    assert!(cmp
-        .fog_unfiltered_metadata
-        .hint
-        .as_deref()
-        .unwrap()
-        .contains("Use WHERE predicate or LIMIT 20 OFFSET 20"));
+    assert!(cmp.fog_unfiltered_metadata.has_more());
+    assert_eq!(cmp.fog_unfiltered_metadata.next_offset(), Some(20));
+    let PageContinuation::More { hint, .. } =
+        &cmp.fog_unfiltered_metadata.continuation
+    else {
+        panic!("a truncated page must carry a continuation hint");
+    };
+    assert!(hint.contains("Use WHERE predicate or LIMIT 20 OFFSET 20"));
 
     assert_eq!(cmp.where_narrowed_returned_rows, 1);
-    assert!(!cmp.where_narrowed_metadata.has_more);
+    assert!(!cmp.where_narrowed_metadata.has_more());
+    assert_eq!(cmp.where_narrowed_metadata.next_offset(), None);
     assert!(cmp.needle_recovered_by_where);
     assert!(cmp.needle_recovered_by_pagination);
     assert!(cmp.raw_tanking_serialized_bytes > cmp.where_narrowed_serialized_bytes * 500);

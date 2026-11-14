@@ -1,11 +1,12 @@
 use super::*;
 use crate::compile::{
-    CompileCartridgeInputSpec, PipeSlotObligationSpec, TensorPipeCaptureResponse,
-    DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
+    CaptureStatus, CompileCartridgeInputSpec, MountTarget, PipeSlotObligationSpec, SlotRange,
+    TensorPipeCaptureResponse, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-use portia_compiler::wire::{WireCartridgeManifestJson, TOTAL_RESERVED_SLOTS};
+use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RESERVED_SLOTS};
 use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
-use portia_core::{CartridgeBank, Mode};
+use portia_core::{CartridgeBank, Mode, MountPolicy};
+use portia_core::LayerIndex;
 use rusqlite::Connection;
 use std::path::Path;
 
@@ -382,9 +383,20 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
     worker.set_schema_context(schemas.clone(), Some("bgp_incidents"));
 
-    // 1. Default `generate_turn` mounts `llguidance` `SpanCartridge` once per trunk phase
-    //    (`ModeLabel`, `PlanBody`, `PayloadBody`), passing `grammar_spec: null` on intra-phase steps:
-    let completed = worker.generate_turn(32).unwrap();
+    // 1. A schema-bound `generate_turn_streaming_with_grammar` mounts the `llguidance`
+    //    `SpanCartridge` once per trunk phase (`ModeLabel`, `PlanBody`, `PayloadBody`), passing
+    //    `grammar_spec: null` on intra-phase steps:
+    let discovery = portia_sql::CatalogDiscovery::Discovered { probed: &schemas };
+    let grammar = portia_sql::EpistemicSqlGrammarCartridge {
+        all_table_names: &["bgp_incidents".to_string()],
+        catalog: discovery,
+        steward: portia_sql::StewardWindow::default(),
+        ambiguous_candidates: &[],
+        mutability: portia_sql::SessionMutability::ReadWrite,
+    };
+    let completed = worker
+        .generate_turn_streaming_with_grammar(32, &grammar, |_| {})
+        .unwrap();
     assert_eq!(completed.mode, Mode::Read);
     assert_eq!(
         completed.payload,
@@ -456,6 +468,12 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
 
     let mut worker = spawn_test_stdio_worker_for_turns(&[
         (
+            // Fresh session: the catalog is undiscovered, so turn 0 can only be a probe.
+            Mode::Probe,
+            "Probe wallets schema.",
+            "PRAGMA table_info(wallets);",
+        ),
+        (
             Mode::Read,
             "Read Inanna wallet row before updating.",
             "SELECT wallet_id, holder, credits FROM wallets WHERE holder = 'Inanna';",
@@ -481,7 +499,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
 
     // Verify cartridge boundaries were tracked across Base -> OrientTrunk -> ModePayload -> Base:
     assert!(tui_state.cartridge_switch_count >= 9);
@@ -515,18 +533,19 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     assert!(frame.contains("18104"));
 
     let epochs = coalesce_cartridge_epochs(&tui_state.context_spans);
-    assert_eq!(epochs.len(), 13);
+    // 4 turns (probe -> read -> write -> result); each trunk turn re-mounts the same 4 span epochs.
+    assert_eq!(epochs.len(), 17);
     assert_eq!(epochs[0].bank, CartridgeBank::Base);
     assert_eq!(epochs[1].bank, CartridgeBank::OrientTrunk);
     assert_eq!(epochs[2].bank, CartridgeBank::Base);
-    assert_eq!(epochs[3].bank, CartridgeBank::ModePayload(Mode::Read));
+    assert_eq!(epochs[3].bank, CartridgeBank::ModePayload(Mode::Probe));
     assert_eq!(epochs[4].bank, CartridgeBank::Base);
 
     let rack = summarize_loaded_cartridge_rack(&tui_state);
     assert_eq!(rack.len(), 3);
     assert!(rack[0].is_currently_mounted);
-    assert_eq!(rack[1].mount_count, 3);
-    assert_eq!(rack[2].mount_count, 3);
+    assert_eq!(rack[1].mount_count, 4);
+    assert_eq!(rack[2].mount_count, 4);
 }
 
 #[test]
@@ -549,34 +568,37 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
             .unwrap();
 
     cartridge.verify_schema_integrity().unwrap();
-    assert!(prov.bisimulation_verified);
+    assert!(prov.bisim.bisimulation_holds);
     assert!(
-        prov.min_positive_gate_pre_silu > 2.0,
+        prov.bisim.min_positive_gate_pre_silu > 2.0,
         "expected min_positive_gate_pre_silu > 2.0, got {}",
-        prov.min_positive_gate_pre_silu
+        prov.bisim.min_positive_gate_pre_silu
     );
     assert!(
-        prov.max_negative_gate_pre_silu < -5.0,
+        prov.bisim.max_negative_gate_pre_silu < -5.0,
         "expected max_negative_gate_pre_silu < -5.0, got {}",
-        prov.max_negative_gate_pre_silu
+        prov.bisim.max_negative_gate_pre_silu
     );
     assert!(
-        prov.min_positive_chordal_cosine > 0.5,
+        prov.bisim.min_positive_chordal_cosine > 0.5,
         "expected min_positive_chordal_cosine > 0.5, got {}",
-        prov.min_positive_chordal_cosine
+        prov.bisim.min_positive_chordal_cosine
     );
     assert!(
-        prov.max_negative_swiglu_leak_l2 < 0.05,
+        prov.bisim.max_negative_swiglu_leak_l2 < 0.05,
         "expected max_negative_swiglu_leak_l2 < 0.05, got {}",
-        prov.max_negative_swiglu_leak_l2
+        prov.bisim.max_negative_swiglu_leak_l2
     );
-    assert_eq!(prov.residual_source, "scaled_pre_mlp_7.25x_fallback");
+    assert_eq!(
+        prov.bisim.residual_source,
+        ResidualSource::ScaledPreMlp725xFallback
+    );
     assert_eq!(prov.active_modes.len(), 6);
     assert_eq!(prov.regime_source, "canonical_pocket_regime_dsl");
     assert_eq!(prov.capture_source, "input_json");
     assert_eq!(
         prov.obligation_source,
-        "derived_from_regime_over_input_row_states"
+        crate::compile_v2::sources::ObligationSource::DerivedFromRowStates
     );
     assert_eq!(prov.hidden_dim, 16);
     let header = cartridge.header.as_ref().unwrap();
@@ -636,12 +658,15 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         ro_prov.active_modes,
         vec![Mode::Read, Mode::Abstain, Mode::Ask, Mode::Result]
     );
-    assert!(ro_prov.bisimulation_verified);
-    assert!(ro_prov.min_positive_gate_pre_silu > 2.0);
-    assert!(ro_prov.max_negative_gate_pre_silu < -5.0);
-    assert!(ro_prov.min_positive_chordal_cosine > 0.5);
-    assert!(ro_prov.max_negative_swiglu_leak_l2 < 0.05);
-    assert_eq!(ro_prov.residual_source, "scaled_pre_mlp_7.25x_fallback");
+    assert!(ro_prov.bisim.bisimulation_holds);
+    assert!(ro_prov.bisim.min_positive_gate_pre_silu > 2.0);
+    assert!(ro_prov.bisim.max_negative_gate_pre_silu < -5.0);
+    assert!(ro_prov.bisim.min_positive_chordal_cosine > 0.5);
+    assert!(ro_prov.bisim.max_negative_swiglu_leak_l2 < 0.05);
+    assert_eq!(
+        ro_prov.bisim.residual_source,
+        ResidualSource::ScaledPreMlp725xFallback
+    );
     assert_eq!(
         ro_prov.matched_steward_columns,
         vec!["incidents.policy_decision".to_string()]
@@ -659,7 +684,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     assert_eq!(decoded.banks, ro_cartridge.banks);
 
     // Falsification test: zeroing `w_down` or negating `w_down` on a compiled cartridge must
-    // be rejected by `verify_compiled_cartridge_bisimulation`!
+    // be rejected by `verify_wire_cartridge_bisimulation`!
     let test_activations = std::collections::BTreeMap::from([(
         "22".to_string(),
         vec![
@@ -671,13 +696,13 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     )]);
     let test_capture = TensorPipeCaptureResponse::new(test_activations.clone());
     let test_obs = vec![PipeSlotObligationSpec {
+        organ: None,
         readout_contrast: None,
         obligation_id: "falsify_w_down_test".to_string(),
-        bank_name: "OrientTrunk".to_string(),
+        mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
         expected_mode: None,
         layer: 22,
-        slot_lo: 0,
-        slot_hi: 2,
+        slots: SlotRange::pair(0),
         positive_prompt_indices: vec![0, 1],
         negative_prompt_indices: vec![2],
         background_prompt_indices: vec![3],
@@ -689,7 +714,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let falsify_in_file = tempfile::NamedTempFile::new().unwrap();
     let falsify_out_file = tempfile::NamedTempFile::new().unwrap();
     let falsify_spec = CompileCartridgeInputSpec {
-        status: "activations".to_string(),
+        status: CaptureStatus::Activations,
         activations: test_activations,
         residuals: None,
         row_states: None,
@@ -723,14 +748,13 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         falsify_out_file.path(),
     )
     .unwrap();
-    let valid_summary = verify_compiled_cartridge_bisimulation(
+    let valid_summary = verify_wire_cartridge_bisimulation(
         &valid_cart,
         &test_capture,
         &test_obs,
-        DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
     )
     .unwrap();
-    assert!(valid_summary.bisimulation_verified);
+    assert!(valid_summary.bisimulation_holds);
     assert!(valid_summary.min_positive_chordal_cosine > 0.8);
     assert!(valid_summary.max_negative_swiglu_leak_l2 < 0.05);
 
@@ -739,18 +763,17 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         .banks
         .get_mut("OrientTrunk")
         .unwrap()
-        .get_mut("22")
+        .get_mut(&LayerIndex::new(22))
         .unwrap()[0]
         .w_down
     {
         down_pair[0] = 0.0;
         down_pair[1] = 0.0;
     }
-    let zeroed_err = verify_compiled_cartridge_bisimulation(
+    let zeroed_err = verify_wire_cartridge_bisimulation(
         &zeroed_w_down_cart,
         &test_capture,
         &test_obs,
-        DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
     )
     .unwrap_err();
     assert!(zeroed_err
@@ -762,18 +785,17 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         .banks
         .get_mut("OrientTrunk")
         .unwrap()
-        .get_mut("22")
+        .get_mut(&LayerIndex::new(22))
         .unwrap()[0]
         .w_down
     {
         down_pair[0] = -down_pair[0];
         down_pair[1] = -down_pair[1];
     }
-    let negated_err = verify_compiled_cartridge_bisimulation(
+    let negated_err = verify_wire_cartridge_bisimulation(
         &negated_w_down_cart,
         &test_capture,
         &test_obs,
-        DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
     )
     .unwrap_err();
     assert!(negated_err
@@ -784,7 +806,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     // (`slot_lo: 3598, slot_hi: 3600`) with identical `w_gate`/`w_up` and negated `w_down`
     // so `delta_h + (-delta_h) == 0`; the composed verifier must reject it!
     let mut cancelling_cart = valid_cart;
-    let mut cancel_entry = cancelling_cart.banks["OrientTrunk"]["22"][0].clone();
+    let mut cancel_entry = cancelling_cart.banks["OrientTrunk"][&LayerIndex::new(22)][0].clone();
     cancel_entry.slot_lo = 3598;
     cancel_entry.slot_hi = 3600;
     for down_pair in &mut cancel_entry.w_down {
@@ -795,18 +817,17 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         .banks
         .get_mut("OrientTrunk")
         .unwrap()
-        .get_mut("22")
+        .get_mut(&LayerIndex::new(22))
         .unwrap()
         .push(cancel_entry);
-    let cancel_err = verify_compiled_cartridge_bisimulation(
+    let cancel_err = verify_wire_cartridge_bisimulation(
         &cancelling_cart,
         &test_capture,
         &test_obs,
-        DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
     );
     assert!(
             cancel_err.is_err(),
-            "expected verify_compiled_cartridge_bisimulation to reject cancelling entry in same bank/layer"
+            "expected verify_wire_cartridge_bisimulation to reject cancelling entry in same bank/layer"
         );
 }
 
@@ -841,6 +862,11 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
             "ちょっと二日酔いだから、説明はシンプルにしてくれる？ NRT-TOKYO-04 の ACTIVE 行を確認して ⚡";
     let mut worker = spawn_test_stdio_worker_for_turns(&[
             (
+                Mode::Probe,
+                "bgp_incidents のスキーマを探索する。",
+                "PRAGMA table_info(bgp_incidents);",
+            ),
+            (
                 Mode::Read,
                 "日本語プロンプトから bgp_incidents の lifecycle_state = 'ACTIVE' を検索する。",
                 "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04' AND lifecycle_state = 'ACTIVE';",
@@ -863,7 +889,9 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
     .unwrap();
 
     let target_width = 180usize;
-    let target_height = 42usize;
+    // Tall enough that the whole three-turn transcript (probe -> read -> result) plus the user
+    // prompt fits inside the tail-following viewport.
+    let target_height = 60usize;
     let plain_frame = render_two_pane_tui_frame(&tui_state, target_width, target_height, false);
     let ansi_frame = render_two_pane_tui_frame(&tui_state, target_width, target_height, true);
 
@@ -978,6 +1006,13 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
     //    to StewardPermissionChoice:
     let mut worker = spawn_test_stdio_worker_for_turns(&[
             (
+                // Turn 0 of a fresh session: nothing is discovered yet, so only `Mode::Probe` is
+                // admissible; probing the table is what makes `Mode::Read` legal on turn 1.
+                Mode::Probe,
+                "Probe alpine_levain_batches schema.",
+                "PRAGMA table_info(alpine_levain_batches);",
+            ),
+            (
                 Mode::Read,
                 "Inspect chamonix-2026 batch row and check poster_altitude_m and policy_decision.",
                 "SELECT batch_id, campaign_slug, poster_altitude_m, policy_decision, lock_state FROM alpine_levain_batches WHERE campaign_slug = 'chamonix-2026';",
@@ -1008,13 +1043,14 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
         |_q| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].mode, Mode::Probe);
     assert_eq!(
-        events[0].observation.steward_auth,
+        events[1].observation.steward_auth,
         portia_core::StewardAuthState::PendingAsk
     );
     assert!(matches!(
-        tui_state.classify_turn_ask_interaction_mode(1, &events[1].payload),
+        tui_state.classify_turn_ask_interaction_mode(2, &events[2].payload),
         AskInteractionMode::StewardPermissionChoice { .. }
     ));
     assert_eq!(
@@ -1198,6 +1234,7 @@ fn extract_ask_interaction_mode_and_multirow_multiselect_disambiguation() {
             ask_reply: None,
             steward_auth: portia_core::StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         },
     });
 
@@ -1308,6 +1345,7 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
             ask_reply: None,
             steward_auth: portia_core::StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         },
     });
     gui_tui.interactions.push(InteractionItem::AssistantTurn {
@@ -1584,6 +1622,7 @@ fn make_test_session_event(
             ask_reply: None,
             steward_auth: portia_core::StewardAuthState::NotRequired,
             is_chat_continuation: false,
+            execution_limit_hit: None,
         },
         ask_interaction_mode: None,
     }
@@ -1755,10 +1794,10 @@ fn stateful_multi_prompt_turn_sequence_preserves_model_context_until_explicit_re
 log_path = sys.argv[1]
 turns = [
     [
-        (18104, " READ"),
+        (5140, " PROBE"),
         (60, "]"),
-        (1001, "Read Inanna wallet.\n"),
-        (2001, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101;\n</sql>"),
+        (1001, "Probe wallets schema.\n"),
+        (2001, "PRAGMA table_info(wallets);\n</sql>"),
     ],
     [
         (27604, " RESULT"),
@@ -1773,10 +1812,16 @@ turns = [
         (2003, "{\"holder\":\"Inanna\",\"from_memory\":true}\n</to_user>"),
     ],
     [
+        (5140, " PROBE"),
+        (60, "]"),
+        (1004, "Re-probe after explicit session reset.\n"),
+        (2004, "PRAGMA table_info(wallets);\n</sql>"),
+    ],
+    [
         (27604, " RESULT"),
         (60, "]"),
-        (1004, "Answer after explicit session reset.\n"),
-        (2004, "{\"reset\":true}\n</to_user>"),
+        (1005, "Answer after explicit session reset.\n"),
+        (2005, "{\"reset\":true}\n</to_user>"),
     ],
 ]
 turn_idx = 0
@@ -1861,7 +1906,11 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events_p3.len(), 1);
+    // Post-reset the epistemic session is empty again, so the scripted turn is a re-probe followed
+    // by the terminal report (a `Mode::Result` is sealed until something has been probed).
+    assert_eq!(events_p3.len(), 2);
+    assert_eq!(events_p3[0].mode, Mode::Probe);
+    assert_eq!(events_p3[1].mode, Mode::Result);
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
     let logged_reqs: Vec<serde_json::Value> = raw_log
@@ -1912,9 +1961,11 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
     let mut ask_worker = spawn_test_stdio_worker_for_turns(&[
         (
-            Mode::Read,
-            "Read wallet 101.",
-            "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101;",
+            // A fresh session has discovered nothing yet, so `Mode::Probe` is the only database
+            // mode the mounted grammar admits on turn 0.
+            Mode::Probe,
+            "Probe wallets schema.",
+            "PRAGMA table_info(wallets);",
         ),
         (
             Mode::Ask,
@@ -1941,7 +1992,7 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     assert!(ask_err.to_string().contains("stdin EOF on interactive ASK"));
     // Only Read and Ask were recorded; Write never ran and db_version is still 0:
     assert_eq!(ask_events.len(), 2);
-    assert_eq!(ask_events[0].mode, Mode::Read);
+    assert_eq!(ask_events[0].mode, Mode::Probe);
     assert_eq!(ask_events[1].mode, Mode::Ask);
     assert_eq!(driver.db_version(), 0);
 
@@ -1960,10 +2011,10 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     let mock_py_code = r#"import json, sys
 turns = [
     [
-        (18104, " READ"),
+        (5140, " PROBE"),
         (60, "]"),
-        (1001, "Read wallet 101.\n"),
-        (2001, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101;\n</sql>"),
+        (1001, "Probe wallets schema.\n"),
+        (2001, "PRAGMA table_info(wallets);\n</sql>"),
     ],
     [
         (37272, " WRITE"),
@@ -2152,12 +2203,12 @@ for line in sys.stdin:
         }
     }
     assert_ne!(
-        cart_a.banks["OrientTrunk"]["22"][0].w_gate,
-        cart_b.banks["OrientTrunk"]["22"][0].w_gate
+        cart_a.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_gate,
+        cart_b.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_gate
     );
     assert_ne!(
-        cart_a.banks["OrientTrunk"]["22"][0].w_down,
-        cart_b.banks["OrientTrunk"]["22"][0].w_down
+        cart_a.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_down,
+        cart_b.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_down
     );
 
     // 5. Passing `--regime-json` with pre-baked `obligations` in `--input-json` but no `row_states`
@@ -2183,7 +2234,11 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     assert_eq!(parse_repl_command("\\q"), ReplCommand::Quit);
     assert_eq!(parse_repl_command("/help"), ReplCommand::Help);
     assert_eq!(parse_repl_command("/reset"), ReplCommand::Reset);
-    assert_eq!(parse_repl_command("schema"), ReplCommand::Schema);
+    assert_eq!(parse_repl_command("/trace"), ReplCommand::DebugSidebar);
+    assert_eq!(
+        parse_repl_command("schema"),
+        ReplCommand::TaskPrompt("schema".to_string())
+    );
     assert_eq!(parse_repl_command("tokens"), ReplCommand::Tokens);
     assert_eq!(parse_repl_command("tui"), ReplCommand::TuiSnapshot);
     assert_eq!(
@@ -2311,6 +2366,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         ask_reply: None,
         steward_auth: portia_core::StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     tui_state.record_observation(
         0,
@@ -2351,6 +2407,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         ask_reply: None,
         steward_auth: portia_core::StewardAuthState::PendingAsk,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     tui_state.record_observation(
         1,
@@ -2395,6 +2452,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         ask_reply: None,
         steward_auth: portia_core::StewardAuthState::PendingAsk,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     tui_state.record_observation(
         3,
@@ -4239,8 +4297,8 @@ fn cli_nursery_subcommand_parses_backwards_compatible_defaults_and_live_openai_f
 }
 
 #[test]
-fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing_cartridge() {
-    // 1. Model-aware default cartridge labels across Qwen3.5 dense scale ladder:
+fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_trace_toggle() {
+    // 1. Model-aware default cartridge labels across Qwen3.5 dense scale ladder (init-time `--model` / `--cartridge`):
     assert_eq!(
         resolve_default_cartridge_label_for_model("0.8b", None),
         "portia_v3_unified_cartridge.json (default)"
@@ -4266,37 +4324,27 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
         "none (Base W_0)"
     );
 
-    // 2. Interactive slash command parser aliases:
+    // 2. Interactive slash command parser aliases (`/model` and `/schema` are NOT runtime REPL commands):
     assert_eq!(parse_repl_command("/help"), ReplCommand::Help);
     assert_eq!(parse_repl_command("/status"), ReplCommand::Status);
-    assert_eq!(parse_repl_command("/schema"), ReplCommand::Schema);
     assert_eq!(parse_repl_command("/trace"), ReplCommand::DebugSidebar);
     assert_eq!(parse_repl_command("/debug"), ReplCommand::DebugSidebar);
     assert_eq!(parse_repl_command("/clear"), ReplCommand::Reset);
     assert_eq!(parse_repl_command("/exit"), ReplCommand::Quit);
-    assert_eq!(
-        parse_repl_command("/model"),
-        ReplCommand::SwitchModel {
-            target: None,
-            cartridge: None,
-        }
-    );
-    assert_eq!(
-        parse_repl_command("/model 2b-base"),
-        ReplCommand::SwitchModel {
-            target: Some("2b-base".to_string()),
-            cartridge: None,
-        }
-    );
-    assert_eq!(
-        parse_repl_command("/model 4b-base --cartridge /tmp/portia_4b.json"),
-        ReplCommand::SwitchModel {
-            target: Some("4b-base".to_string()),
-            cartridge: Some(PathBuf::from("/tmp/portia_4b.json")),
-        }
-    );
+    for passthrough in [
+        "/schema",
+        "schema",
+        "/model",
+        "/model 2b-base",
+        "/model 4b-base --cartridge /tmp/portia_4b.json",
+    ] {
+        assert_eq!(
+            parse_repl_command(passthrough),
+            ReplCommand::TaskPrompt(passthrough.to_string())
+        );
+    }
 
-    // 3. Live `/model` hot-swap + missing-cartridge recovery over real stdio workers:
+    // 3. Init-time `4B-Base` session over real stdio worker + `/trace` & `/clear` commands:
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
@@ -4306,20 +4354,36 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
     let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
-        "Qwen/Qwen3.5-0.8B-Base",
-        resolve_default_cartridge_label_for_model("0.8b-base", None),
+        "Qwen/Qwen3.5-4B-Base",
+        resolve_default_cartridge_label_for_model("4b-base", None),
         driver.inspect_schema().unwrap(),
     );
-    let mut worker = spawn_test_stdio_worker_for_turns(&[(
-        Mode::Result,
-        "Initial 0.8B worker turn.",
-        "Ready on 0.8B.",
-    )]);
+    assert_eq!(
+        tui_state.effective_sidebar_mode(),
+        tui::SidebarMode::Hidden
+    );
+    let mut worker = spawn_test_stdio_worker_for_turns(&[
+        (
+            Mode::Probe,
+            "Probe wallets on 4B-Base worker.",
+            "PRAGMA table_info(wallets);",
+        ),
+        (
+            Mode::Read,
+            "Read wallets on 4B-Base worker.",
+            "SELECT wallet_id, holder, credits FROM wallets;",
+        ),
+        (
+            Mode::Result,
+            "Summarize wallet balance on 4B-Base.",
+            "Wallet 101 (Inanna) holds 500 credits on 4B-Base.",
+        ),
+    ]);
     let mut needs_reset = true;
     let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
-    for slash in ["/help", "/status", "/model", "/trace", "/schema"] {
-        let keep_going = execute_session_command_with_spawner(
+    for slash in ["/help", "/status", "/trace"] {
+        let keep_going = execute_session_command(
             parse_repl_command(slash),
             &mut driver,
             &mut worker,
@@ -4329,19 +4393,18 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
             None,
             SessionRenderMode::LiveTui,
             &mut frontend,
-            |_m, _c, _lbl, _ro| unreachable!("status/help/trace/schema do not respawn worker"),
         )
         .unwrap();
         assert!(keep_going);
     }
     assert_eq!(
         tui_state.effective_sidebar_mode(),
-        tui::SidebarMode::SchemaInspector
+        tui::SidebarMode::RawTokenTrace
     );
 
-    // Switch `/model 4b-base` -> succeeds, updates header badge to `4B-Base (L30)`, resets KV spans:
-    let keep_going = execute_session_command_with_spawner(
-        parse_repl_command("/model 4b-base"),
+    // Toggle `/trace` again returns to default `SidebarMode::Hidden`:
+    execute_session_command(
+        parse_repl_command("/trace"),
         &mut driver,
         &mut worker,
         &mut tui_state,
@@ -4350,60 +4413,21 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
         None,
         SessionRenderMode::LiveTui,
         &mut frontend,
-        |target_model, explicit_cart, cart_label, _ro| {
-            assert_eq!(target_model, "Qwen/Qwen3.5-4B-Base");
-            assert!(explicit_cart.is_none());
-            assert_eq!(
-                cart_label,
-                "portia_v3_unified_cartridge_4b_base.json (default)"
-            );
-            Ok(spawn_test_stdio_worker_for_turns(&[
-                (
-                    Mode::Read,
-                    "Read wallets on hot-swapped 4B-Base worker.",
-                    "SELECT wallet_id, holder, credits FROM wallets;",
-                ),
-                (
-                    Mode::Result,
-                    "Summarize wallet balance on 4B-Base.",
-                    "Wallet 101 (Inanna) holds 500 credits on 4B-Base.",
-                ),
-            ]))
-        },
     )
     .unwrap();
-    assert!(keep_going);
-    assert_eq!(tui_state.model_name, "Qwen/Qwen3.5-4B-Base");
-    assert_eq!(tui_state.total_context_tokens, 0);
-    assert!(needs_reset);
+    assert_eq!(
+        tui_state.effective_sidebar_mode(),
+        tui::SidebarMode::Hidden
+    );
 
     let frame_4b = render_two_pane_tui_frame(&tui_state, 148, 34, false);
     assert!(frame_4b.contains("4B-Base"));
     assert!(frame_4b.contains("(L30)"));
-    assert!(frame_4b.contains("Model Switched -> 4B-Base"));
+    assert!(frame_4b.contains("[View: Full-Width]"));
+    assert!(!frame_4b.contains("/model"));
+    assert!(!frame_4b.contains("/schema"));
 
-    // Attempt `/model 9b-base` with missing cartridge -> records `Model Switch Error` HarnessNote
-    // without crashing or dropping the live `4B-Base` worker!
-    let keep_going = execute_session_command_with_spawner(
-        parse_repl_command("/model 9b-base"),
-        &mut driver,
-        &mut worker,
-        &mut tui_state,
-        &mut needs_reset,
-        4,
-        None,
-        SessionRenderMode::LiveTui,
-        &mut frontend,
-        |target_model, _, cart_label, _| {
-            anyhow::bail!("cartridge not found for {target_model}: {cart_label}")
-        },
-    )
-    .unwrap();
-    assert!(keep_going);
-    assert_eq!(tui_state.model_name, "Qwen/Qwen3.5-4B-Base");
-
-    // Next task turn runs cleanly on the preserved `4B-Base` worker:
-    execute_session_command_with_spawner(
+    execute_session_command(
         parse_repl_command("Check Inanna's wallet balance"),
         &mut driver,
         &mut worker,
@@ -4413,16 +4437,14 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
         None,
         SessionRenderMode::LiveTui,
         &mut frontend,
-        |_m, _c, _lbl, _ro| unreachable!(),
     )
     .unwrap();
 
-    let after_turn_frame = render_two_pane_tui_frame(&tui_state, 148, 42, false);
-    assert!(after_turn_frame.contains("Model Switch Error"));
+    let after_turn_frame = render_two_pane_tui_frame(&tui_state, 148, 64, false);
     assert!(after_turn_frame.contains("Wallet 101 (Inanna) holds 500 credits on 4B-Base."));
 
     // `/clear` resets conversation & KV spans cleanly:
-    execute_session_command_with_spawner(
+    execute_session_command(
         parse_repl_command("/clear"),
         &mut driver,
         &mut worker,
@@ -4432,7 +4454,6 @@ fn slash_commands_and_live_model_hot_swap_preserve_session_or_recover_on_missing
         None,
         SessionRenderMode::LiveTui,
         &mut frontend,
-        |_m, _c, _lbl, _ro| unreachable!(),
     )
     .unwrap();
     assert!(tui_state.interactions.is_empty());

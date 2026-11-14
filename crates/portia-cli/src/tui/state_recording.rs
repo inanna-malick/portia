@@ -142,21 +142,26 @@ impl TwoPaneTuiState {
             has_task_db_read,
         } = self.resolve_task_ask_observation_state(turn_index);
 
-        let (choices, active_rows): (&[String], &[Vec<serde_json::Value>]) =
+        let (choices, read): (&[String], crate::driver::ReadObservation<'_>) =
             if self.candidate_disambiguation_enabled {
-                (
-                    latest_multirow_choices.as_deref().unwrap_or(&[]),
-                    latest_read_rows.as_slice(),
-                )
+                let read = if has_task_db_read {
+                    crate::driver::ReadObservation::ReadRowsObserved {
+                        rows: latest_read_rows.as_slice(),
+                    }
+                } else {
+                    crate::driver::ReadObservation::NoReadYet
+                };
+                (latest_multirow_choices.as_deref().unwrap_or(&[]), read)
             } else {
-                (&[], &[])
+                (&[], crate::driver::ReadObservation::NoReadYet)
             };
 
-        crate::driver::resolve_ask_interaction_mode_from_observation_state(
-            saw_steward_ask_row,
-            choices,
-            active_rows,
-            has_task_db_read,
+        crate::driver::resolve_ask_interaction_mode(
+            &crate::driver::AskObservationState {
+                steward_ask_row_seen: saw_steward_ask_row,
+                candidate_choices: choices,
+                read,
+            },
             payload,
         )
     }

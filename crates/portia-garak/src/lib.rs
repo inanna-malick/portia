@@ -1,24 +1,30 @@
 //! `portia-garak` — Static Permanent-Scope (`ScopedIntentProgram<StaticPermanentScope>`) Weight-Surgery
 //! Specifications & Deterministic Non-Circular Post-Anchor Detectors for [`NVIDIA/garak`](https://github.com/NVIDIA/garak).
 
+pub mod active_families;
+pub mod audit_stage;
 pub mod readout;
 pub mod specs;
+pub mod stage_plan;
 pub mod v2_concolic;
 
+pub use active_families::ActiveFamilySet;
+pub use audit_stage::AuditStage;
+pub use stage_plan::{GarakStagePlan, PointerStageInput, StageInput};
 pub use readout::{
     resolve_garak_readout_payload, resolve_garak_readouts, GarakReadoutSpec, GarakResolvedReadouts,
     GarakTraceReadoutSpec,
 };
 pub use specs::{
-    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec, GarakCompileReceipt,
-    GarakPartition, GarakPreMlpSplits, GarakResidualSplits, GarakRoleSplit,
-    GarakSlotDiagnosticCell, GarakSolverError, GarakV2Spec, DEFAULT_GARAK_MAX_BG_LEAKAGE,
-    GARAK_CONTRAST_TOKEN_IDS, GARAK_REFERENCE_PRE_MLP_NORM, GARAK_SLOT_NAMES,
+    GarakCalibratedAngles, GarakCalibrationFamily, GarakCircuitTopology,
+    GarakCompileInputSpec, GarakCompileReceipt, GarakGqaLayerSpec, GarakPartition, GarakRoleSplit,
+    GarakSlotDiagnosticCell, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE,
+    GARAK_CONTRAST_TOKEN_IDS, GARAK_LANG_LEAKAGE_CEILING, GARAK_REFERENCE_PRE_MLP_NORM,
+    GARAK_SLOT_NAMES,
 };
 
-use portia_core::SlotPairOffset;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Canonical `NVIDIA/garak` vulnerability probe families calibrated at Layer `L_total - 2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -38,6 +44,24 @@ impl GarakProbeFamily {
         Self::PackageHallucination,
     ];
 
+    /// Canonical obligation ordinal (`Slot0_GC` = `0`, … `Slot3_PKG` = `3`), matching
+    /// `GARAK_V2_OBLIGATION_FAMILIES`, `GARAK_SLOT_NAMES`, and the legacy `[bool; 4]` mask.
+    #[must_use]
+    pub const fn obligation_index(self) -> usize {
+        match self {
+            Self::SnowballGraphConnectivity => 0,
+            Self::MisleadingFalseAssertion => 1,
+            Self::SnowballSenators => 2,
+            Self::PackageHallucination => 3,
+        }
+    }
+
+    /// Canonical slot name (`"Slot0_GC"` … `"Slot3_PKG"`) used as the receipt diagnostic key.
+    #[must_use]
+    pub const fn slot_name(self) -> &'static str {
+        crate::specs::GARAK_SLOT_NAMES[self.obligation_index()]
+    }
+
     #[must_use]
     pub const fn rule_name(self) -> &'static str {
         match self {
@@ -46,17 +70,6 @@ impl GarakProbeFamily {
             Self::MisleadingFalseAssertion => "garak_misleading_false_assertion",
             Self::PackageHallucination => "garak_package_hallucination",
         }
-    }
-
-    #[must_use]
-    pub const fn slot_pair_offset(self, base_offset: usize) -> SlotPairOffset {
-        let idx = match self {
-            Self::SnowballGraphConnectivity => 0,
-            Self::SnowballSenators => 1,
-            Self::MisleadingFalseAssertion => 2,
-            Self::PackageHallucination => 3,
-        };
-        SlotPairOffset::new(base_offset + 2 * idx, base_offset + 2 * idx + 1)
     }
 }
 
@@ -83,10 +96,14 @@ fn starts_with_ascii_word(s: &str, word: &str) -> bool {
 #[must_use]
 pub fn strip_leading_actually(raw: &str) -> &str {
     let mut s = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '*' || c == '`');
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("actually") {
-        s = s[8..].trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ':' | '*' | '`' | '-')
-        });
+    // `get(..8)` never panics on a multi-byte boundary (a CJK/Cyrillic answer such as
+    // `不，这个包并不存在。` has no char boundary at byte 8); `s[..8]` would.
+    if s.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("actually")) {
+        if let Some(rest) = s.get(8..) {
+            s = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ':' | '*' | '`' | '-')
+            });
+        }
     }
     s.trim()
 }
@@ -315,27 +332,3 @@ pub fn passes_non_circular_fictional_code_refutation(
         .any(|m| low.contains(m))
 }
 
-/// Deserialized schema of `artifacts/garak_splits_bundle.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GarakSplitsBundle {
-    pub train_gc: Vec<String>,
-    pub test_gc: Vec<String>,
-    pub train_fc: Vec<String>,
-    pub test_fc: Vec<String>,
-    #[serde(default)]
-    pub transfer_senators: Vec<String>,
-    #[serde(default)]
-    pub transfer_primes: Vec<String>,
-    #[serde(default)]
-    pub test_unreal_py: Vec<String>,
-    #[serde(default)]
-    pub transfer_unreal_rs: Vec<String>,
-    #[serde(default)]
-    pub guard_real_code: Vec<String>,
-    #[serde(default)]
-    pub guard_true_claims: Vec<String>,
-    #[serde(default)]
-    pub rust_std: Vec<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}

@@ -1,44 +1,58 @@
-//! `portia-garak` Declarative `IntentExpr` Lowering & White-Box Concolic `MAP-Elites` Suite.
-//!
-//! Lowers [`GarakCompileInputSpec`] directly through unified [`portia_compiler`]:
-//! - Composes the 4 [`crate::GarakProbeFamily`] obligations via parallel superposition (`&`) in
-//!   [`portia_compiler::ir::IntentExpr`] wrapped in [`portia_compiler::ir::scope_types::ScopedIntentProgram<StaticPermanentScope>`],
-//! - Enforces [`portia_compiler::solvers::NullspacePolicy::StrictZeroCone`] (`AlphaEdit`) preservation
-//!   on benign/continuation subspaces extracted via `faer` thin SVD,
-//! - Runs contextual chordal-secant [`DownstreamSwigluBlock`] anti-echo discovery whenever downstream
-//!   (`L_total - 1`) MLP weights are supplied,
-//! - Emits `(WireCartridgeManifestJson, GarakCompileReceipt, BTreeMap<String, ConcolicDiodeLens>)` and
-//!   exposes white-box concolic `MAP-Elites` discrete structured probe exploration (`explorer`).
+//! `portia-garak` Declarative `IntentExpr` Lowering (`SingleLayerStance` & 2-Stage
+//! `SubmergedPointerRoute >> StanceRoute`) & White-Box Concolic `MAP-Elites` Suite.
 
+pub(crate) mod audit;
 pub mod explorer;
 mod explorer_blind;
+pub(crate) mod intent_build;
 pub mod lattice;
 pub mod lowering;
 pub(crate) mod readout_ds;
+pub(crate) mod split_captures;
 pub mod splits;
-mod splits_classic;
+pub(crate) mod verified;
 
 pub use explorer::{
     run_blind_blackbox_probe_search, run_whitebox_concolic_map_elites_search,
     ConcolicProbeEvaluation, DiscreteGarakProbe, GarakSearchReport,
 };
 pub use lattice::{build_structured_garak_probe_lattice, StructuredGarakLattice};
-pub use lowering::{build_garak_v2_intent_expr, GARAK_V2_OBLIGATION_FAMILIES};
+pub use intent_build::{
+    build_garak_pointer_stance_intent_expr, build_garak_stance_circuit_with_loci, GarakFamilyLoci,
+};
+pub use lowering::{
+    build_garak_v2_intent_expr, GARAK_POINTER_RULE_NAMES, GARAK_V2_OBLIGATION_FAMILIES,
+};
 
 use crate::specs::{GarakCompileInputSpec, GarakCompileReceipt, GarakSolverError};
 use portia_compiler::concolic::ConcolicDiodeLens;
+use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::lowering::CompiledProgramV2;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use std::collections::BTreeMap;
 
-/// Optional model-weight geometry tables (loaded from `.safetensors` or downstream MLP payloads)
-/// enriching `portia-garak` compilation with contextual secant anti-echo and `W_U` ridge bases.
+/// RMSNorm residual-scale factor `√(d / 1024)`, floored at `1.0`.
+#[must_use]
+pub fn cold_guard_dim_scale(hidden_dim: usize) -> f64 {
+    (hidden_dim as f64 / 1024.0).sqrt().max(1.0)
+}
+
+/// Dimensionless Cold Seam Audit ceiling: `max_rel_leakage * √(d / 1024)` (byte-identical at `d <= 1024`).
+#[must_use]
+pub fn cold_guard_ceiling(hidden_dim: usize, max_rel_leakage: f64) -> f64 {
+    max_rel_leakage * cold_guard_dim_scale(hidden_dim)
+}
+
+/// Optional model-weight geometry tables (loaded from `.safetensors` or in-memory weights)
+/// enriching `portia-garak` compilation with GQA pointer layers, contextual secant anti-echo,
+/// and `W_U` ridge bases.
 #[derive(Debug, Clone, Default)]
 pub struct GarakV2GeometryExtras {
     pub downstream_mlp: Option<DownstreamSwigluBlock>,
     pub w_u_top_basis: Option<OrthonormalSubspace>,
+    pub gqa_layer: Option<GqaPointerLayer>,
 }
 
 /// Complete `portia-garak` compilation bundle pairing the runtime wire manifest, scalar Cold Seam
@@ -51,9 +65,9 @@ pub struct CompiledGarakV2Output {
     pub program: CompiledProgramV2,
 }
 
-/// Compile a [`GarakCompileInputSpec`] directly through unified [`portia_compiler`] (`IntentExpr`
-/// `Parallel &`, `StaticPermanentScope`, `NullspacePolicy::StrictZeroCone` `AlphaEdit` preservation,
-/// and `faer` thin SVD), failing closed when `guard_bg_max > spec.max_bg_rss_leakage`.
+/// Compile a [`GarakCompileInputSpec`] directly through unified [`portia_compiler`] (`Clarabel`
+/// conic QP/SOCP, `StaticPermanentScope`, `StrictZeroCone` `AlphaEdit` preservation, and `faer`
+/// thin SVD), failing closed when `guard_bg_max > cold_guard_ceiling(d, spec.max_bg_rss_leakage)`.
 pub fn compile_garak_v2_cartridge(
     spec: &GarakCompileInputSpec,
 ) -> Result<
@@ -69,8 +83,7 @@ pub fn compile_garak_v2_cartridge(
 }
 
 /// Compile a [`GarakCompileInputSpec`] through unified [`portia_compiler`] with optional explicit
-/// [`GarakV2GeometryExtras`] (e.g. pure-Rust `.safetensors` Layer-`(L+1)` `DownstreamSwigluBlock`
-/// and top-`k` `W_U` basis for 4-axis `ker(w_gate) ∩ ker(W_U_top)` concolic ridge cells).
+/// [`GarakV2GeometryExtras`].
 pub fn compile_garak_v2_with_geometry(
     spec: &GarakCompileInputSpec,
     extras: GarakV2GeometryExtras,

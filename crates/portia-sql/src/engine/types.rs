@@ -135,6 +135,10 @@ pub enum EngineError {
     },
     #[error("invalid SQL execution in mode `{mode}`: {detail}")]
     ExecutionError { mode: Mode, detail: String },
+    /// Live schema introspection observed something the model cannot represent. Surfaced instead of
+    /// substituting a default, so an unmodelled constraint is never silently rewritten.
+    #[error("schema introspection error: {detail}")]
+    SchemaIntrospection { detail: String },
 }
 
 impl EngineError {
@@ -149,6 +153,7 @@ impl EngineError {
             Self::MaxWriteRowsExceeded { .. } => "MaxWriteRowsExceeded",
             Self::TransactionFinalizationError { .. } => "TransactionFinalizationError",
             Self::ExecutionError { .. } => "ExecutionError",
+            Self::SchemaIntrospection { .. } => "SchemaIntrospection",
         }
     }
 
@@ -202,32 +207,44 @@ pub struct RowMutationRecord {
     pub new_values: Vec<SqlValue>,
 }
 
-/// Configuration for Mode A (Raw Tanking) vs. Mode B (Paginated Fog-of-War & `WHERE` Narrowing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueryPageConfig {
-    /// Maximum number of rows returned in a single `READ` page before truncating (`usize::MAX` for Raw Tanking).
-    pub max_page_rows: usize,
-    /// Whether to attach structured [`FogOfWarPageMetadata`] when a query returns or truncates rows.
-    pub include_fog_metadata: bool,
+/// Whether a Fog-of-War page was truncated, and if so exactly how to continue it.
+///
+/// Split out of [`FogOfWarPageMetadata`] because `has_more`, `next_offset` and `hint` were three
+/// correlated fields that could contradict each other (`has_more == true` with no offset is an
+/// infinite pagination loop; `has_more == false` with an offset continues past the end).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PageContinuation {
+    /// The page holds every matching row: there is nothing to continue.
+    Complete,
+    /// More rows remain beyond this page.
+    More { next_offset: usize, hint: String },
 }
 
-impl Default for QueryPageConfig {
-    fn default() -> Self {
-        Self {
-            max_page_rows: usize::MAX,
-            include_fog_metadata: false,
-        }
-    }
-}
-
-/// Structured Fog-of-War pagination metadata attached to [`ReadReceipt`] when [`QueryPageConfig`] is active.
+/// Structured Fog-of-War pagination metadata attached to [`ReadReceipt`] when a page is truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FogOfWarPageMetadata {
     pub total_matching_rows: usize,
     pub returned_rows: usize,
-    pub has_more: bool,
-    pub next_offset: Option<usize>,
-    pub hint: Option<String>,
+    /// Present iff more rows remain, so the offset/hint can never disagree with `has_more()`.
+    pub continuation: PageContinuation,
+}
+
+impl FogOfWarPageMetadata {
+    /// Whether the page was truncated.
+    #[must_use]
+    pub const fn has_more(&self) -> bool {
+        matches!(self.continuation, PageContinuation::More { .. })
+    }
+
+    /// The offset to resume from, present iff [`Self::has_more`].
+    #[must_use]
+    pub const fn next_offset(&self) -> Option<usize> {
+        match self.continuation {
+            PageContinuation::More { next_offset, .. } => Some(next_offset),
+            PageContinuation::Complete => None,
+        }
+    }
 }
 
 /// Structured read observation receipt for SQLite `PROBE` / `READ` queries.

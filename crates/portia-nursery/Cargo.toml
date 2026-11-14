@@ -15,4 +15,5 @@ recursion.workspace = true
 proptest.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
+rusqlite.workspace = true
 syn.workspace = true

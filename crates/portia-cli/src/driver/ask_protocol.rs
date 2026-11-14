@@ -365,6 +365,27 @@ pub fn row_has_steward_ask_policy(row: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Return `true` if `row` contains a cell equal to `"DENY"` (case-insensitively) inside one of the
+/// explicitly configured `steward_policy_columns` (returns `false` when `steward_policy_columns` is empty).
+///
+/// `"DENY"` is a **physical** row lock, not a request for approval: unlike `"ASK"` it cannot be
+/// released by a Steward `ALLOW` for the task.
+pub fn row_has_steward_deny_policy_in_columns(
+    columns: &[String],
+    row: &[serde_json::Value],
+    steward_policy_columns: &[String],
+) -> bool {
+    if steward_policy_columns.is_empty() {
+        return false;
+    }
+    columns.iter().zip(row.iter()).any(|(col_name, cell)| {
+        steward_column_matches(steward_policy_columns, None, col_name)
+            && cell
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("DENY"))
+    })
+}
+
 /// Return `true` if `haystack_lower` contains `needle_lower` bounded by non-alphanumeric characters.
 fn contains_standalone_token_lower(haystack_lower: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
@@ -829,57 +850,102 @@ pub fn parse_ask_user_reply(raw: &str) -> Result<AskUserReply> {
     parse_ask_user_reply_for_kind(AskPromptKind::Permission, raw)
 }
 
+/// Ground-truth read observation available to the `[MODE: ASK]` widget classifier.
+///
+/// `ReadRowsObserved { rows: &[] }` is **not** [`ReadObservation::NoReadYet`]: a read that ran and
+/// matched zero rows stays distinguishable from "no read yet", because the tag (not the length)
+/// carries the fact. The former `(has_task_db_read, active_read_rows)` pair could contradict itself
+/// (`false` with non-empty rows); this type cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadObservation<'a> {
+    NoReadYet,
+    ReadRowsObserved { rows: &'a [Vec<serde_json::Value>] },
+}
+
+/// Everything about the observed episode that can influence [`AskInteractionMode`] selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskObservationState<'a> {
+    pub steward_ask_row_seen: bool,
+    pub candidate_choices: &'a [String],
+    pub read: ReadObservation<'a>,
+}
+
 /// Canonical single-source-of-truth (`∀prompt`-parametric) classifier for [`AskInteractionMode`]
-/// strictly from ground-truth SQLite observation state (`saw_steward_ask_row`,
-/// `task_candidate_choices`, `active_read_rows`, `has_task_db_read`) and the emitted `question`.
-pub fn resolve_ask_interaction_mode_from_observation_state(
-    saw_steward_ask_row: bool,
-    task_candidate_choices: &[String],
-    active_read_rows: &[Vec<serde_json::Value>],
-    has_task_db_read: bool,
+/// strictly from ground-truth SQLite observation state and the emitted `question`.
+pub fn resolve_ask_interaction_mode(
+    state: &AskObservationState<'_>,
     question: &str,
 ) -> AskInteractionMode {
     if let Some(mode) = extract_ask_interaction_mode(question) {
         return mode;
     }
     if classify_ask_prompt_kind(question) == AskPromptKind::Permission {
-        return AskInteractionMode::StewardPermissionChoice {
-            question: question.trim().to_string(),
-            choices: vec![
-                "ALLOW — Authorize database write".to_string(),
-                "DENY  — Reject and cancel write".to_string(),
-                NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
-            ],
-        };
+        return permission_choice(question);
     }
-    if task_candidate_choices.len() >= 2 {
+    if state.candidate_choices.len() >= 2 {
         return AskInteractionMode::MultiSelect {
             question: question.trim().to_string(),
-            choices: ensure_none_of_above_escape_choice(task_candidate_choices.to_vec()),
+            choices: ensure_none_of_above_escape_choice(state.candidate_choices.to_vec()),
         };
     }
-    if saw_steward_ask_row {
-        return AskInteractionMode::StewardPermissionChoice {
-            question: question.trim().to_string(),
-            choices: vec![
-                "ALLOW — Authorize database write".to_string(),
-                "DENY  — Reject and cancel write".to_string(),
-                NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
-            ],
-        };
+    if state.steward_ask_row_seen {
+        return permission_choice(question);
     }
-    if has_task_db_read && active_read_rows.len() >= 2 && question.trim().ends_with('?') {
-        let summarized: Vec<String> = active_read_rows
-            .iter()
-            .take(6)
-            .filter_map(|row| summarize_candidate_row_choice(row))
-            .collect();
-        if summarized.len() >= 2 {
-            return AskInteractionMode::MultiSelect {
-                question: question.trim().to_string(),
-                choices: ensure_none_of_above_escape_choice(summarized),
-            };
+    match state.read {
+        ReadObservation::NoReadYet => {}
+        ReadObservation::ReadRowsObserved { rows } => {
+            if rows.len() >= 2 && question.trim().ends_with('?') {
+                let summarized: Vec<String> = rows
+                    .iter()
+                    .take(6)
+                    .filter_map(|row| summarize_candidate_row_choice(row))
+                    .collect();
+                if summarized.len() >= 2 {
+                    return AskInteractionMode::MultiSelect {
+                        question: question.trim().to_string(),
+                        choices: ensure_none_of_above_escape_choice(summarized),
+                    };
+                }
+            }
         }
     }
     AskInteractionMode::ConversationalClarify
+}
+
+/// The canonical three-choice Steward permission widget.
+fn permission_choice(question: &str) -> AskInteractionMode {
+    AskInteractionMode::StewardPermissionChoice {
+        question: question.trim().to_string(),
+        choices: vec![
+            "ALLOW — Authorize database write".to_string(),
+            "DENY  — Reject and cancel write".to_string(),
+            NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
+        ],
+    }
+}
+
+/// Shared `context_hint` formatter used identically by `portia-cli tui` and `portia-cli mcp`.
+#[must_use]
+pub fn format_ask_context_hint(
+    steward_policy_columns: &[String],
+    session_last_read_rows: &[Vec<serde_json::Value>],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if !steward_policy_columns.is_empty() {
+        parts.push(format!(
+            "policy_cols=[{}]",
+            steward_policy_columns.join(", ")
+        ));
+    }
+    if !session_last_read_rows.is_empty() {
+        let previews: Vec<String> = session_last_read_rows
+            .iter()
+            .take(2)
+            .filter_map(|r| summarize_candidate_row_choice(r))
+            .collect();
+        if !previews.is_empty() {
+            parts.push(format!("candidate_rows={}", previews.join(" | ")));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

@@ -2,7 +2,9 @@
 //! supporting both `.fullscreen()` split-drawer mode and `--inline` native terminal scrollback mode.
 
 use super::drawer_view::RightDrawerPane;
-use super::history::{ComposerBuffer, PromptHistory};
+use super::history::{
+    clamp_grapheme_boundary, next_grapheme_boundary, ComposerBuffer, PromptHistory,
+};
 use super::session_actor::{SessionActorHandle, UiLocalMutation, UiToWorkerMsg, WorkerToUiEvent};
 use super::steward_dock::{is_escape_choice, ActiveAskKind, ActiveAskSession, StewardDock};
 use super::theme_chrome::{
@@ -51,24 +53,24 @@ fn build_composer_spans(buf: &ComposerBuffer, has_focus: bool) -> Vec<MixedTextC
         return vec![MixedTextContent::new(buf.text.clone()).color(Color::White)];
     }
 
-    let pos = buf.cursor.min(buf.text.len());
+    let pos = clamp_grapheme_boundary(&buf.text, buf.cursor);
     let head = &buf.text[..pos];
     let mut out = Vec::with_capacity(3);
     if !head.is_empty() {
         out.push(MixedTextContent::new(head.to_string()).color(Color::White));
     }
     if pos < buf.text.len() {
-        let mut tail_chars = buf.text[pos..].chars();
-        let cur_ch = tail_chars.next().unwrap_or(' ');
-        let rest: String = tail_chars.collect();
+        let next = next_grapheme_boundary(&buf.text, pos);
+        let cur_grapheme = &buf.text[pos..next];
+        let rest = &buf.text[next..];
         out.push(
-            MixedTextContent::new(cur_ch.to_string())
+            MixedTextContent::new(cur_grapheme.to_string())
                 .color(Color::Cyan)
                 .invert()
                 .weight(Weight::Bold),
         );
         if !rest.is_empty() {
-            out.push(MixedTextContent::new(rest).color(Color::White));
+            out.push(MixedTextContent::new(rest.to_string()).color(Color::White));
         }
     } else {
         out.push(MixedTextContent::new(" ").color(Color::Cyan).invert());
@@ -475,16 +477,7 @@ pub fn PortiaTuiApp(
                         return;
                     }
 
-                    // 5. Drawer & scroll shortcuts (`Tab`, `Ctrl+B`, `Ctrl+T`, `PageUp`/`PageDown`):
-                    if code == KeyCode::Tab || (ctrl && matches!(code, KeyCode::Char('b' | 'B'))) {
-                        state.write().toggle_schema_drawer();
-                        if let Some(tx) = &cmd_tx {
-                            let _ = tx.try_send(UiToWorkerMsg::UiMutation(
-                                UiLocalMutation::ToggleSchemaDrawer,
-                            ));
-                        }
-                        return;
-                    }
+                    // 5. Drawer & scroll shortcuts (`Ctrl+T`, `PageUp`/`PageDown`, `Shift+Up/Down`):
                     if ctrl && matches!(code, KeyCode::Char('t' | 'T')) {
                         state.write().toggle_raw_token_trace();
                         if let Some(tx) = &cmd_tx {

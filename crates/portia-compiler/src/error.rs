@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Errors emitted across subspace geometry, auto-discovery, conic solving, register allocation,
-/// and runtime wire verification in `portia-compiler`.
+/// circuit linking, and runtime wire verification in `portia-compiler`.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum V2CompilerError {
     #[error("empty state matrix ({context}): nrows={nrows}, ncols={ncols}")]
@@ -25,6 +25,24 @@ pub enum V2CompilerError {
 
     #[error("degenerate target vector in `{rule}`: residual norm after nullspace projection is {norm:.3e}")]
     DegenerateProjectedTarget { rule: String, norm: f64 },
+
+    #[error(
+        "insufficient free-fiber radius in `{rule}`: free_radius={free_radius:.4} <= 0.25 * residual_radius={residual_radius:.4} outside forbidden subspace"
+    )]
+    InsufficientFreeFiberRadius {
+        rule: String,
+        free_radius: f64,
+        residual_radius: f64,
+    },
+
+    #[error(
+        "mandatory forbidden-subspace rank {mandatory_rank} on `{rule}` exceeds free-fiber budget {max_rank}"
+    )]
+    MandatoryForbiddenRankExceeded {
+        rule: String,
+        mandatory_rank: usize,
+        max_rank: usize,
+    },
 
     #[error("SVD decomposition failed in `{context}`")]
     SvdConvergence { context: &'static str },
@@ -65,6 +83,113 @@ pub enum V2CompilerError {
         layer: usize,
         requested: usize,
         capacity: usize,
+    },
+
+    #[error("GQA query head {head} out of range for a layer with {num_q_heads} query heads")]
+    HeadOutOfRange { head: usize, num_q_heads: usize },
+
+    #[error("GQA head {head} is listed in both symbolic_copy and broad_semantic partitions")]
+    HeadPartitionOverlap { head: usize },
+
+    #[error("epistemic bus `{bridge}` reader `{reader}` projects unstamped axis `{axis}`")]
+    UnstampedEpistemicAxis {
+        bridge: String,
+        reader: String,
+        axis: String,
+    },
+
+    #[error("epistemic bus `{bus}` on GQA layer {gqa_layer} stamps axes with zero readers")]
+    UnreadEpistemicBus { bus: String, gqa_layer: usize },
+
+    #[error(
+        "epistemic bus channel collision on GQA layer {gqa_layer} kv_head {kv_head} axis `{axis}` between `{bus_a}` and `{bus_b}`"
+    )]
+    EpistemicBusChannelCollision {
+        gqa_layer: usize,
+        kv_head: usize,
+        axis: String,
+        bus_a: String,
+        bus_b: String,
+    },
+
+    #[error("duplicate co-mounted epistemic stamp on bus `{bus}` axis `{axis}` trigger `{trigger}`")]
+    DuplicateCoMountedEpistemicStamp {
+        bus: String,
+        axis: String,
+        trigger: String,
+    },
+
+    #[error(
+        "co-mounted epistemic stamp and reader share identical trigger `{trigger}` on bus `{bus}` (layer {layer})"
+    )]
+    SelfInhibitingStampReaderConflict {
+        bus: String,
+        trigger: String,
+        layer: usize,
+    },
+
+    #[error(
+        "self-loop natural-key capture on `{key_span}` (GQA layer {gqa_layer}): target key residuals alias cursor trigger `{trigger}`"
+    )]
+    SelfLoopNaturalKeyCapture {
+        key_span: String,
+        trigger: String,
+        gqa_layer: usize,
+    },
+
+    #[error("unlinked natural-key span `{key_span}` (needed at GQA layer {gqa_layer}) in CaptureRegistry")]
+    UnlinkedKeySpan { key_span: String, gqa_layer: usize },
+
+    #[error(
+        "vacuous `.inhibits(...)` combinator: `{high_scope}` and `{low_scope}` share zero co-mounted same-layer leaves"
+    )]
+    VacuousInhibition {
+        high_scope: String,
+        low_scope: String,
+    },
+
+    #[error(
+        "coalesced so(d) generator norm {coalesced_rad:.4} rad on `{rule}` (layer {layer}) exceeds safe geodesic limit {max_rad:.4} rad"
+    )]
+    CoalescedAngleExceedsSafeGeodesic {
+        rule: String,
+        layer: usize,
+        coalesced_rad: f64,
+        max_rad: f64,
+    },
+
+    #[error("duplicate or empty leaf label `{rule}` in circuit")]
+    DuplicateRuleName { rule: String },
+
+    #[error("unlinked trigger `{trigger}` (needed at host MLP layer {layer}) in CaptureRegistry")]
+    UnlinkedTrigger { trigger: String, layer: usize },
+
+    #[error(
+        "wrong-layer capture for trigger `{trigger}`: organ requires host MLP layer {requested_layer}, but CaptureRegistry only holds layers {bound_layers:?}"
+    )]
+    WrongLayerCapture {
+        trigger: String,
+        requested_layer: usize,
+        bound_layers: Vec<usize>,
+    },
+
+    #[error(
+        "non-causal sequential composition `upstream.then(downstream)`: upstream layer {upstream} (`{upstream_rule}`) must be strictly < downstream layer {downstream} (`{downstream_rule}`)"
+    )]
+    NonCausalSequentialOrder {
+        upstream_rule: String,
+        upstream: usize,
+        downstream_rule: String,
+        downstream: usize,
+    },
+
+    #[error(
+        "unstaged capture on sequential leaf `{downstream_rule}` (layer {downstream_layer}): missing upstream mounted layer {missing_upstream_layer} in CaptureStageProvenance"
+    )]
+    UnstagedSequentialCapture {
+        downstream_rule: String,
+        downstream_layer: usize,
+        missing_upstream_layer: usize,
     },
 
     #[error("invalid configuration in `{context}`: {reason}")]

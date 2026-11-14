@@ -17,6 +17,9 @@ pub(super) fn strip_ident_quotes(raw: &str) -> String {
     if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
         return trimmed[1..trimmed.len() - 1].replace("''", "'");
     }
+    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
     trimmed.trim_matches(['`', '"']).to_string()
 }
 
@@ -40,18 +43,12 @@ fn location_to_byte_offset(s: &str, target: Location) -> usize {
     if target.line == 0 || target.column == 0 {
         return 0;
     }
-    let mut line = 1u64;
-    let mut col = 1u64;
+    let (mut line, mut col) = (1u64, 1u64);
     for (byte_idx, ch) in s.char_indices() {
         if line == target.line && col == target.column {
             return byte_idx;
         }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
+        (line, col) = if ch == '\n' { (line + 1, 1) } else { (line, col + 1) };
     }
     s.len()
 }
@@ -111,16 +108,17 @@ pub(super) fn split_leading_ident(s: &str) -> (&str, &str, bool) {
     }
     match &first.token {
         Token::Word(Word {
-            quote_style: Some(q @ ('`' | '"' | '\'')),
+            quote_style: Some(q @ ('`' | '"' | '\'' | '[')),
             ..
         }) => {
+            let close_q = if *q == '[' { ']' } else { *q };
             let q_len = q.len_utf8();
             if (!had_unclosed_quote || first.end_byte < trimmed.len())
-                && first.end_byte >= 2 * q_len
-                && trimmed[..first.end_byte].ends_with(*q)
+                && first.end_byte >= q_len + close_q.len_utf8()
+                && trimmed[..first.end_byte].ends_with(close_q)
             {
                 (
-                    &trimmed[q_len..first.end_byte - q_len],
+                    &trimmed[q_len..first.end_byte - close_q.len_utf8()],
                     &trimmed[first.end_byte..],
                     true,
                 )
@@ -175,13 +173,23 @@ pub(super) fn strip_pragma_table_info_prefix<'a>(s: &'a str, upper: &str) -> Opt
     let (tokens, _) = tokenize_sqlite_resilient(s);
     if tokens.len() >= 3
         && matches!(&tokens[0].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("PRAGMA"))
-        && matches!(&tokens[1].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TABLE_INFO"))
-        && matches!(tokens[2].token, Token::LParen)
     {
-        Some(&s[tokens[2].end_byte..])
-    } else {
-        None
+        let name_idx = if tokens.len() >= 5
+            && matches!(&tokens[1].token, Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("MAIN") || w.value.eq_ignore_ascii_case("TEMP")))
+            && matches!(tokens[2].token, Token::Period)
+        {
+            3
+        } else {
+            1
+        };
+        if tokens.len() > name_idx + 1
+            && matches!(&tokens[name_idx].token, Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("TABLE_INFO") || w.value.eq_ignore_ascii_case("TABLE_XINFO")))
+            && matches!(tokens[name_idx + 1].token, Token::LParen)
+        {
+            return Some(&s[tokens[name_idx + 1].end_byte..]);
+        }
     }
+    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,13 +254,16 @@ pub fn inspect_top_level_sql_clauses(
         (delimited || !has_longer_prefix).then_some(tbl)
     };
 
+    let next_is_kw = |i: usize, kw: &str| {
+        tokens.get(i).is_some_and(|t| {
+            matches!(&t.token, Token::Word(nw) if nw.quote_style.is_none() && nw.value.eq_ignore_ascii_case(kw))
+        })
+    };
     let mut in_where = false;
     let mut before_from = true;
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.token {
-            Token::Mul if before_from && idx == 1 => {
-                summary.has_select_wildcard = true;
-            }
+            Token::Mul if before_from && idx == 1 => summary.has_select_wildcard = true,
             Token::Word(w) if w.quote_style.is_none() => {
                 let up = w.value.to_ascii_uppercase();
                 match up.as_str() {
@@ -270,32 +281,18 @@ pub fn inspect_top_level_sql_clauses(
                             }
                         }
                     }
-                    "TABLE_INFO" => {
-                        if summary.primary_table.is_none() {
-                            if let (Some(lp), Some(tbl_tok)) =
-                                (tokens.get(idx + 1), tokens.get(idx + 2))
-                            {
-                                if matches!(lp.token, Token::LParen) {
-                                    summary.primary_table = resolve_primary_table(
-                                        tbl_tok,
-                                        tokens.get(idx + 3).is_some(),
-                                        ')',
-                                    );
-                                }
+                    "TABLE_INFO" | "TABLE_XINFO" if summary.primary_table.is_none() => {
+                        if let (Some(lp), Some(tbl_tok)) =
+                            (tokens.get(idx + 1), tokens.get(idx + 2))
+                        {
+                            if matches!(lp.token, Token::LParen) {
+                                summary.primary_table =
+                                    resolve_primary_table(tbl_tok, tokens.get(idx + 3).is_some(), ')');
                             }
                         }
                     }
-                    "LEFT" => {
-                        if tokens.get(idx + 1).is_some_and(|t| match &t.token {
-                            Token::Word(nw) => {
-                                nw.quote_style.is_none()
-                                    && (nw.value.eq_ignore_ascii_case("JOIN")
-                                        || nw.value.eq_ignore_ascii_case("OUTER"))
-                            }
-                            _ => false,
-                        }) {
-                            summary.has_left_join = true;
-                        }
+                    "LEFT" if next_is_kw(idx + 1, "JOIN") || next_is_kw(idx + 1, "OUTER") => {
+                        summary.has_left_join = true;
                     }
                     "JOIN" => {
                         before_from = false;
@@ -308,47 +305,31 @@ pub fn inspect_top_level_sql_clauses(
                             }
                         }
                     }
-                    "ON" if summary.has_join_keyword => {
-                        summary.has_on_keyword = true;
-                    }
+                    "ON" if summary.has_join_keyword => summary.has_on_keyword = true,
                     "WHERE" => {
                         before_from = false;
                         summary.has_where_keyword = true;
                         in_where = true;
                     }
-                    "GROUP" => {
-                        if tokens.get(idx + 1).is_some_and(|t| match &t.token {
-                            Token::Word(nw) => {
-                                nw.quote_style.is_none() && nw.value.eq_ignore_ascii_case("BY")
-                            }
-                            _ => false,
-                        }) {
-                            summary.has_group_by_clause = true;
-                            in_where = false;
-                        }
+                    "GROUP" if next_is_kw(idx + 1, "BY") => {
+                        summary.has_group_by_clause = true;
+                        in_where = false;
                     }
-                    "ORDER" => {
-                        if tokens.get(idx + 1).is_some_and(|t| match &t.token {
-                            Token::Word(nw) => {
-                                nw.quote_style.is_none() && nw.value.eq_ignore_ascii_case("BY")
-                            }
-                            _ => false,
-                        }) {
-                            summary.has_order_by_clause = true;
-                            in_where = false;
-                        }
+                    "ORDER" if next_is_kw(idx + 1, "BY") => {
+                        summary.has_order_by_clause = true;
+                        in_where = false;
                     }
                     "LIMIT" => {
                         summary.has_limit_keyword = true;
                         in_where = false;
                     }
-                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" if before_from => {
-                        if tokens
-                            .get(idx + 1)
-                            .is_some_and(|t| matches!(t.token, Token::LParen))
-                        {
-                            summary.has_aggregate_call = true;
-                        }
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                        if before_from
+                            && tokens
+                                .get(idx + 1)
+                                .is_some_and(|t| matches!(t.token, Token::LParen)) =>
+                    {
+                        summary.has_aggregate_call = true;
                     }
                     "LIKE" | "IS" | "IN" if in_where => {
                         summary.has_where_comparison_or_like = true;

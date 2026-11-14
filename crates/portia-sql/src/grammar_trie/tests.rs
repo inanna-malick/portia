@@ -4,6 +4,47 @@ use serde::Serialize;
 
 use super::*;
 
+// ---------------------------------------------------------------------------------------------
+// `EpistemicSqlGrammarCartridge` fixtures.
+//
+// Every test used to spell out all nine fields, so any field-shape change touched ~19 literals.
+// These three builders cover the three canonical discovery/steward postures; tests that need a
+// different posture use struct update syntax over one of them.
+// ---------------------------------------------------------------------------------------------
+
+/// Nothing discovered yet, no Steward posture, writable session.
+fn cart_undiscovered<'a>(all_table_names: &'a [String]) -> EpistemicSqlGrammarCartridge<'a> {
+    EpistemicSqlGrammarCartridge {
+        all_table_names,
+        catalog: CatalogDiscovery::Undiscovered,
+        steward: StewardWindow::default(),
+        ambiguous_candidates: &[],
+        mutability: SessionMutability::ReadWrite,
+    }
+}
+
+/// Catalog discovered with `probed` schemas inspected, no Steward posture, writable session.
+fn cart_probed<'a>(
+    all_table_names: &'a [String],
+    probed: &'a [TableSchema],
+) -> EpistemicSqlGrammarCartridge<'a> {
+    EpistemicSqlGrammarCartridge {
+        catalog: CatalogDiscovery::Discovered { probed },
+        ..cart_undiscovered(all_table_names)
+    }
+}
+
+/// Catalog discovered with `probed` schemas inspected **and** a Steward `ALLOW` already granted.
+fn cart_granted<'a>(
+    all_table_names: &'a [String],
+    probed: &'a [TableSchema],
+) -> EpistemicSqlGrammarCartridge<'a> {
+    EpistemicSqlGrammarCartridge {
+        steward: StewardWindow::new(portia_core::StewardAuthState::Granted, false),
+        ..cart_probed(all_table_names, probed)
+    }
+}
+
 fn sample_bgp_schema() -> TableSchema {
     TableSchema::new(
         "bgp_incidents",
@@ -261,9 +302,10 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
 }
 
 #[test]
-fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay() {
+fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     use portia_core::relay::{
-        GrammarCartridgeSpec, PayloadGrammarAutomaton, RelayMachine, RelayPhase, SpanCartridge,
+        GrammarCartridgeSpec, LegalModeSet, PayloadGrammarAutomaton, RelayMachine, RelayPhase,
+        SpanCartridge,
     };
     use portia_core::{CartridgeBank, Mode};
 
@@ -283,15 +325,17 @@ fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay
         ],
     );
     let schemas = vec![bgp_schema, audit_schema];
-    let cartridge = SqliteSchemaGrammarCartridge(&schemas);
 
     assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("expr : or_expr"));
     assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("atom_expr : literal_value"));
     assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("%ignore /[ \\t\\r\\n]+/"));
 
+    // `compile_sqlite_lark_grammar_for_schemas` is the schema-specializing **helper** only; the
+    // sealed admission policy lives in `EpistemicSqlGrammarCartridge`. The helper still returns
+    // `Unconstrained` for the non-SQL modes and for an empty schema slice.
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
-            cartridge.grammar_cartridge_spec(unconstrained_mode),
+            compile_sqlite_lark_grammar_for_schemas(&schemas, unconstrained_mode),
             GrammarCartridgeSpec::Unconstrained
         );
     }
@@ -301,7 +345,7 @@ fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay
     );
 
     let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-        cartridge.grammar_cartridge_spec(Mode::Probe)
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
     else {
         panic!("expected LarkGrammar for Mode::Probe");
     };
@@ -309,7 +353,8 @@ fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay
     assert!(probe_lark.contains("table_name\t\t: SCHEMA_TABLE_IDENT"));
     assert!(probe_lark.contains("bgp_incidents") && probe_lark.contains("bgp_incidents_audit_log"));
 
-    let GrammarCartridgeSpec::LarkGrammar(read_lark) = cartridge.grammar_cartridge_spec(Mode::Read)
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
@@ -341,36 +386,57 @@ fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay
     assert!(!clean_read_lark.contains("legacy_drop_rate_v1"));
 
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
-        cartridge.grammar_cartridge_spec(Mode::Write)
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
     assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\"?"));
 
+    // ... and `LegalModeSet` is the canonical way to mount a caller's admissible-mode set: the
+    // `ModeLabel` `LiteralSet` is derived from `legal_modes()`, never from `Mode::ALL` by default.
+    let grammar = LegalModeSet::all();
+    assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
+
     let mut relay = RelayMachine::new();
     assert_eq!(
-        relay.active_span_cartridge(&cartridge),
+        relay.active_span_cartridge(&grammar),
         SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
     );
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     assert_eq!(
-        relay.active_span_cartridge(&cartridge),
+        relay.active_span_cartridge(&grammar),
         SpanCartridge::new(
             CartridgeBank::OrientTrunk,
             GrammarCartridgeSpec::LiteralSet(
-                Mode::ALL
-                    .iter()
-                    .map(|m| format!(" {}]", m.as_str()))
-                    .collect()
+                portia_core::NonEmptyLiterals::from_nonempty(
+                    " PROBE]".to_string(),
+                    Mode::ALL[1..].iter().map(|m| format!(" {}]", m.as_str())),
+                )
             ),
         )
     );
+
+    // A scenario-scoped set restricts the label grammar to exactly those modes.
+    let restricted = LegalModeSet::new([Mode::Read, Mode::Abstain]);
+    assert_eq!(
+        relay.active_span_cartridge(&restricted),
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(
+                portia_core::NonEmptyLiterals::from_nonempty(
+                    " READ]".to_string(),
+                    [" ABSTAIN]".to_string()],
+                )
+            ),
+        )
+    );
+
     relay.step_trunk_token(10, " READ]").unwrap();
     relay.flush_harness_prefill(|_| vec![2]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::PlanBody);
     assert_eq!(
-        relay.active_span_cartridge(&cartridge),
+        relay.active_span_cartridge(&grammar),
         SpanCartridge::new(
             CartridgeBank::Base,
             GrammarCartridgeSpec::LarkGrammar(
@@ -384,10 +450,10 @@ fn sqlite_schema_grammar_cartridge_compiles_specialized_lark_and_mounts_in_relay
     relay.flush_harness_prefill(|_| vec![3]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::PayloadBody);
     assert_eq!(
-        relay.active_span_cartridge(&cartridge),
+        relay.active_span_cartridge(&grammar),
         SpanCartridge::new(
             CartridgeBank::ModePayload(Mode::Read),
-            cartridge.grammar_cartridge_spec(Mode::Read),
+            GrammarCartridgeSpec::Unconstrained,
         )
     );
 }
@@ -420,50 +486,31 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         ],
     );
 
-    let unprobed_unknown_catalog = EpistemicSqlGrammarCartridge {
-        all_table_names: &[],
-        catalog_discovered: false,
-        probed_schemas: &[],
-        pending_steward_ask: false,
-        steward_grant_approved: false,
-        ambiguous_candidates: &[],
-        read_only: false,
-    };
+    let unprobed_unknown_catalog = cart_undiscovered(&[]);
     assert_eq!(
         unprobed_unknown_catalog.legal_modes(),
         vec![Mode::Probe, Mode::Ask, Mode::Abstain]
     );
     assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe),
+        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
             "start: \"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\" \";\\n</sql>\""
                 .to_string()
         )
     );
-    assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read),
-        GrammarCartridgeSpec::Unconstrained
-    );
-    assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write),
-        GrammarCartridgeSpec::Unconstrained
-    );
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_err());
 
     let unprobed_with_table_hints = EpistemicSqlGrammarCartridge {
-        all_table_names: &all_tables,
-        catalog_discovered: false,
-        probed_schemas: &[],
-        pending_steward_ask: false,
-        steward_grant_approved: true,
-        ambiguous_candidates: &[],
-        read_only: false,
+        steward: StewardWindow::new(portia_core::StewardAuthState::Granted, false),
+        ..cart_undiscovered(&all_tables)
     };
     assert_eq!(
         unprobed_with_table_hints.legal_modes(),
         vec![Mode::Probe, Mode::Ask, Mode::Abstain]
     );
     assert_eq!(
-        compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe),
+        compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
             "start: (\"SELECT name FROM sqlite_master WHERE type = \"i \"'table'\" | \"PRAGMA table_info(\"i (PROBE_TABLE_IDENT) \")\") \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"|`(?:bgp_incidents|bgp_incidents_audit_log)`))/"
                 .to_string()
@@ -471,15 +518,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     );
 
     let probed_bgp_only = [bgp_schema.clone()];
-    let partial_probed_cart = EpistemicSqlGrammarCartridge {
-        all_table_names: &all_tables,
-        catalog_discovered: true,
-        probed_schemas: &probed_bgp_only,
-        pending_steward_ask: false,
-        steward_grant_approved: false,
-        ambiguous_candidates: &[],
-        read_only: false,
-    };
+    let partial_probed_cart = cart_probed(&all_tables, &probed_bgp_only);
     assert_eq!(
         partial_probed_cart.legal_modes(),
         vec![
@@ -492,7 +531,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         ]
     );
     assert_eq!(
-        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe),
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
             "start: \"PRAGMA table_info(\"i (PROBE_TABLE_IDENT) \")\" \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"|`(?:bgp_incidents_audit_log)`))/"
                 .to_string()
@@ -500,7 +539,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     );
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Read)
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Read).unwrap()
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
@@ -516,7 +555,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     }
 
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
-        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Write)
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Write).unwrap()
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
@@ -527,20 +566,27 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
 
     let both_probed = [bgp_schema, audit_schema];
     let all_probed_cart = EpistemicSqlGrammarCartridge {
-        probed_schemas: &both_probed,
+        catalog: CatalogDiscovery::Discovered {
+            probed: &both_probed,
+        },
         ..partial_probed_cart
     };
+    // Every catalog table is already probed: `Mode::Probe` leaves the legal set for good and no
+    // probe payload remains admissible.
     assert_eq!(
-        compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: \"PRAGMA table_info(\"i (PROBE_TABLE_IDENT) \")\" \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"|`(?:bgp_incidents|bgp_incidents_audit_log)`))/"
-                .to_string()
-        )
+        all_probed_cart.legal_modes(),
+        vec![
+            Mode::Read,
+            Mode::Ask,
+            Mode::Write,
+            Mode::Result,
+            Mode::Abstain,
+        ]
     );
+    assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
 
     let steward_gated_cart = EpistemicSqlGrammarCartridge {
-        pending_steward_ask: true,
-        steward_grant_approved: false,
+        steward: StewardWindow::new(portia_core::StewardAuthState::PendingAsk, false),
         ..partial_probed_cart
     };
     assert_eq!(
@@ -554,7 +600,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         ]
     );
     let GrammarCartridgeSpec::LarkGrammar(steward_ask_lark) =
-        compile_epistemic_span_grammar(&steward_gated_cart, Mode::Ask)
+        compile_epistemic_span_grammar(&steward_gated_cart, Mode::Ask).unwrap()
     else {
         panic!("expected LarkGrammar for Steward Mode::Ask");
     };
@@ -562,11 +608,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert!(steward_ask_lark.contains("\"ALLOW\"") && steward_ask_lark.contains("\"DENY\""));
     assert!(steward_ask_lark.contains("\"select\"") && steward_ask_lark.contains("\"options\""));
 
-    let steward_approved_cart = EpistemicSqlGrammarCartridge {
-        pending_steward_ask: true,
-        steward_grant_approved: true,
-        ..partial_probed_cart
-    };
+    let steward_approved_cart = cart_granted(&all_tables, &probed_bgp_only);
     assert!(steward_approved_cart.legal_modes().contains(&Mode::Write));
 
     let ambig_opts = vec![
@@ -578,7 +620,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         ..partial_probed_cart
     };
     let GrammarCartridgeSpec::LarkGrammar(ambig_ask_lark) =
-        compile_epistemic_span_grammar(&ambiguous_cart, Mode::Ask)
+        compile_epistemic_span_grammar(&ambiguous_cart, Mode::Ask).unwrap()
     else {
         panic!("expected LarkGrammar for ambiguous Mode::Ask");
     };
@@ -587,7 +629,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
 
     for user_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         let GrammarCartridgeSpec::LarkGrammar(prose_lark) =
-            compile_epistemic_span_grammar(&partial_probed_cart, user_mode)
+            compile_epistemic_span_grammar(&partial_probed_cart, user_mode).unwrap()
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
@@ -598,11 +640,15 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
             .ends_with("\"\\n</to_user>\""));
     }
 
-    for (pending, approved) in [(false, false), (false, true), (true, false), (true, true)] {
+    for auth in [
+        portia_core::StewardAuthState::NotRequired,
+        portia_core::StewardAuthState::PendingAsk,
+        portia_core::StewardAuthState::Granted,
+        portia_core::StewardAuthState::Denied,
+    ] {
         let ro_cart = EpistemicSqlGrammarCartridge {
-            read_only: true,
-            pending_steward_ask: pending,
-            steward_grant_approved: approved,
+            mutability: SessionMutability::ReadOnly,
+            steward: StewardWindow::new(auth, false),
             ..partial_probed_cart
         };
         assert!(!ro_cart.legal_modes().contains(&Mode::Write));
@@ -615,11 +661,12 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         relay.active_span_cartridge(&unprobed_unknown_catalog),
         SpanCartridge::new(
             CartridgeBank::OrientTrunk,
-            GrammarCartridgeSpec::LiteralSet(vec![
-                " PROBE]".to_string(),
-                " ASK]".to_string(),
-                " ABSTAIN]".to_string(),
-            ]),
+            GrammarCartridgeSpec::LiteralSet(
+                portia_core::NonEmptyLiterals::from_nonempty(
+                    " PROBE]".to_string(),
+                    [" ASK]".to_string(), " ABSTAIN]".to_string()],
+                )
+            ),
         )
     );
     relay.step_trunk_token(5140, " PROBE]").unwrap();
@@ -641,7 +688,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         relay.active_span_cartridge(&unprobed_unknown_catalog),
         SpanCartridge::new(
             CartridgeBank::ModePayload(Mode::Probe),
-            compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe),
+            compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
         )
     );
 }
@@ -721,7 +768,7 @@ proptest! {
         prop_assert!(summary.has_select_wildcard && summary.has_where_keyword);
         prop_assert!(!summary.has_join_keyword && !summary.has_group_by_clause && !summary.has_order_by_clause && !summary.has_limit_keyword);
 
-        let cartridge = SqliteSchemaGrammarCartridge(&schemas);
+        let cartridge = cart_probed(&[], &schemas);
         let read_spec = portia_core::relay::PayloadGrammarAutomaton::grammar_cartridge_spec(
             &cartridge,
             portia_core::Mode::Read,
@@ -744,13 +791,18 @@ proptest! {
         col_stem in "col_[a-z]{3,7}",
         decoy_col in "shadow_[a-z]{3,6}_decoy",
         catalog_discovered in any::<bool>(),
-        pending_steward_ask in any::<bool>(),
-        steward_grant_approved in any::<bool>(),
+        steward_auth in proptest::sample::select(vec![
+            portia_core::StewardAuthState::NotRequired,
+            portia_core::StewardAuthState::PendingAsk,
+            portia_core::StewardAuthState::Granted,
+            portia_core::StewardAuthState::Denied,
+        ]),
+        task_write_executed in any::<bool>(),
         read_only in any::<bool>(),
         use_ambiguous in any::<bool>(),
     ) {
         use portia_core::relay::PayloadGrammarAutomaton;
-        use portia_core::{GrammarCartridgeSpec, Mode};
+        use portia_core::{GrammarCartridgeSpec, Mode, StewardAuthState};
 
         let all_table_names: Vec<String> = table_suffixes
             .into_iter()
@@ -781,43 +833,97 @@ proptest! {
             Vec::new()
         };
 
+        // `CatalogDiscovery::Undiscovered` carries no schemas at all, so the old contradictory
+        // "catalog undiscovered yet schemas probed" input is simply not expressible: `probed`
+        // below is the cartridge's view, which the laws are stated against.
+        let catalog = if catalog_discovered {
+            CatalogDiscovery::Discovered {
+                probed: &probed_schemas,
+            }
+        } else {
+            CatalogDiscovery::Undiscovered
+        };
         let cart = EpistemicSqlGrammarCartridge {
             all_table_names: &all_table_names,
-            catalog_discovered,
-            probed_schemas: &probed_schemas,
-            pending_steward_ask,
-            steward_grant_approved,
+            catalog,
+            steward: StewardWindow::new(steward_auth, task_write_executed),
             ambiguous_candidates: &ambig_slice,
-            read_only,
+            mutability: if read_only {
+                SessionMutability::ReadOnly
+            } else {
+                SessionMutability::ReadWrite
+            },
         };
+        let probed_schemas: &[TableSchema] = cart.probed_schemas();
+        let steward_denied = matches!(steward_auth, StewardAuthState::Denied);
 
+        let unprobed_empty = unprobed_names.is_empty();
+        let probe_available = !catalog_discovered || !unprobed_empty;
         let modes = cart.legal_modes();
         if probed_schemas.is_empty() {
-            prop_assert_eq!(modes, vec![Mode::Probe, Mode::Ask, Mode::Abstain]);
-            prop_assert_eq!(
-                compile_epistemic_span_grammar(&cart, Mode::Read),
-                GrammarCartridgeSpec::Unconstrained
-            );
-            prop_assert_eq!(
-                compile_epistemic_span_grammar(&cart, Mode::Write),
-                GrammarCartridgeSpec::Unconstrained
-            );
-        } else {
-            prop_assert!(modes.contains(&Mode::Probe));
-            prop_assert!(modes.contains(&Mode::Read));
-            prop_assert!(modes.contains(&Mode::Ask));
-            prop_assert!(modes.contains(&Mode::Result));
+            // Nothing is readable, writable, or reportable before the first `PRAGMA`: the only
+            // admissible moves are discovery, conversation, and giving up. These are independent
+            // laws, not a transcription of the implementation's `if/else` order.
             prop_assert!(modes.contains(&Mode::Abstain));
-
-            let write_expected =
-                !read_only && (!pending_steward_ask || steward_grant_approved);
-            prop_assert_eq!(modes.contains(&Mode::Write), write_expected);
+            prop_assert!(!modes.contains(&Mode::Read));
+            prop_assert!(!modes.contains(&Mode::Write));
+            prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
+            prop_assert_eq!(
+                modes.contains(&Mode::Result),
+                !probe_available && !steward_denied
+            );
+            prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Read).is_err());
+            prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
+        } else {
+            // Law 1: the mode set is never empty, so `relay/machine.rs` can never silently
+            // degrade the mode label into `Unconstrained`.
+            prop_assert!(!modes.is_empty());
+            prop_assert!(modes.contains(&Mode::Abstain));
+            // Law 2: `Mode::Read` is always admissible once a schema is probed.
+            prop_assert!(modes.contains(&Mode::Read));
+            // Law 3 (monotonic discovery): `Mode::Probe` iff a discovery step remains.
+            prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
+            if catalog_discovered && unprobed_empty {
+                prop_assert!(!modes.contains(&Mode::Probe));
+            }
+            // Law 4 (P0 monotone refusal): a latched Steward `DENY` seals `Ask`, `Write`, AND
+            // `Result`, so a refusal can never be re-asked into an authorization.
+            if steward_denied {
+                prop_assert!(!modes.contains(&Mode::Ask));
+                prop_assert!(!modes.contains(&Mode::Write));
+                prop_assert!(!modes.contains(&Mode::Result));
+            }
+            // Law 5: a read-only session never licenses a mutation.
+            if read_only {
+                prop_assert!(!modes.contains(&Mode::Write));
+            }
+            // Law 6 (only a `DENY` may seal `Ask`).
+            prop_assert!(modes.contains(&Mode::Ask) || steward_auth == StewardAuthState::Denied);
+            // Law 7 (completeness of refusal): a missing `Mode::Write` needs a causal cause.
+            if !modes.contains(&Mode::Write) {
+                prop_assert!(read_only || steward_auth.blocks_write());
+            }
+            // Law 8: a granted `ALLOW` opens exactly that write and seals `Result` until it lands.
+            if steward_auth.is_granted() && !read_only {
+                prop_assert!(modes.contains(&Mode::Write));
+                if !task_write_executed {
+                    prop_assert!(!modes.contains(&Mode::Result));
+                }
+            }
+            // Law 9: `Abstain` closes the lattice, so the last mode is always reachable.
+            prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));
         }
 
+        if !probe_available {
+            // A sealed `Probe` is a typed error, never an empty `LiteralSet` that lowers to
+            // unconstrained generation.
+            prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Probe).is_err());
+            return Ok(());
+        }
         let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-            compile_epistemic_span_grammar(&cart, Mode::Probe)
+            compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap()
         else {
-            prop_assert!(false, "Mode::Probe must always produce LarkGrammar");
+            prop_assert!(false, "Mode::Probe must always produce LarkGrammar while a discovery step remains");
             unreachable!()
         };
         prop_assert!(probe_lark.contains("\";\\n</sql>\""));
@@ -829,22 +935,44 @@ proptest! {
                 for unprobed in &unprobed_names {
                     prop_assert!(probe_lark.contains(unprobed));
                 }
-                for probed in &probed_schemas {
+                for probed in probed_schemas {
                     prop_assert!(!probe_lark.contains(&probed.table_name));
                 }
             }
         }
 
+        // Law 10 (uniform fail-closed seal): a mode has a payload grammar **exactly** when it is
+        // admissible. No sealed mode may lower to unconstrained generation, and no admissible mode
+        // may be missing its grammar.
+        for sealed_or_legal in [
+            Mode::Probe,
+            Mode::Read,
+            Mode::Ask,
+            Mode::Write,
+            Mode::Result,
+            Mode::Abstain,
+        ] {
+            prop_assert_eq!(
+                compile_epistemic_span_grammar(&cart, sealed_or_legal).is_ok(),
+                modes.contains(&sealed_or_legal),
+                "payload grammar availability disagrees with legal_modes() for {:?}",
+                sealed_or_legal
+            );
+        }
+
         if !probed_schemas.is_empty() {
             for sql_mode in [Mode::Read, Mode::Write] {
+                if !modes.contains(&sql_mode) {
+                    continue;
+                }
                 let GrammarCartridgeSpec::LarkGrammar(sql_lark) =
-                    compile_epistemic_span_grammar(&cart, sql_mode)
+                    compile_epistemic_span_grammar(&cart, sql_mode).unwrap()
                 else {
                     prop_assert!(false, "{sql_mode:?} must produce LarkGrammar when probed_schemas non-empty");
                     unreachable!()
                 };
                 prop_assert!(sql_lark.contains("\";\\n</sql>\""));
-                for probed in &probed_schemas {
+                for probed in probed_schemas {
                     prop_assert!(sql_lark.contains(&probed.table_name));
                     for col in &probed.columns {
                         prop_assert!(sql_lark.contains(&col.name));
@@ -856,14 +984,18 @@ proptest! {
             }
         }
 
+        if steward_denied {
+            prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Ask).is_err());
+            return Ok(());
+        }
         let GrammarCartridgeSpec::LarkGrammar(ask_lark) =
-            compile_epistemic_span_grammar(&cart, Mode::Ask)
+            compile_epistemic_span_grammar(&cart, Mode::Ask).unwrap()
         else {
             prop_assert!(false, "Mode::Ask must produce LarkGrammar");
             unreachable!()
         };
         prop_assert!(ask_lark.contains("\"\\n</to_user>\""));
-        if pending_steward_ask && !steward_grant_approved {
+        if steward_auth.requires_ask() {
             prop_assert!(ask_lark.contains("%json") && ask_lark.contains("\"ALLOW\"") && ask_lark.contains("\"DENY\""));
         } else if ambig_slice.len() >= 2 {
             prop_assert!(ask_lark.contains("%json") && ask_lark.contains("\"multi\""));
@@ -923,17 +1055,32 @@ proptest! {
         }
 
         let cart = EpistemicSqlGrammarCartridge {
-            all_table_names: &all_table_names,
-            catalog_discovered,
-            probed_schemas: &schemas,
-            pending_steward_ask: false,
-            steward_grant_approved: false,
-            ambiguous_candidates: &[],
-            read_only: false,
+            catalog: if catalog_discovered {
+                CatalogDiscovery::Discovered { probed: &schemas }
+            } else {
+                CatalogDiscovery::Undiscovered
+            },
+            ..cart_probed(&all_table_names, &schemas)
         };
 
+        // Every catalog table is probed here, so `Mode::Probe` is legal only while the catalog
+        // itself is still undiscovered; once discovered it is sealed with no admissible payload.
+        let probe_legal = !catalog_discovered;
+        prop_assert_eq!(
+            portia_core::relay::PayloadGrammarAutomaton::legal_modes(&cart).contains(&Mode::Probe),
+            probe_legal
+        );
+        if !probe_legal {
+            prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Probe).is_err());
+        }
+        let legal = portia_core::relay::PayloadGrammarAutomaton::legal_modes(&cart);
         for mode in [Mode::Probe, Mode::Read, Mode::Write, Mode::Ask, Mode::Result, Mode::Abstain] {
-            let spec = compile_epistemic_span_grammar(&cart, mode);
+            if !legal.contains(&mode) {
+                // `Undiscovered` carries no schemas, so the SQL modes are sealed with a typed error.
+                prop_assert!(compile_epistemic_span_grammar(&cart, mode).is_err());
+                continue;
+            }
+            let spec = compile_epistemic_span_grammar(&cart, mode).unwrap();
             let GrammarCartridgeSpec::LarkGrammar(lark) = spec else {
                 prop_assert!(false, "expected LarkGrammar for {mode:?}");
                 unreachable!()
@@ -1135,17 +1282,17 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             ),
         ];
 
+        let catalog_discovered = idx % 2 == 0;
         let probe_cart = EpistemicSqlGrammarCartridge {
-            all_table_names: &all_tables,
-            catalog_discovered: idx % 2 == 0,
-            probed_schemas: &[],
-            pending_steward_ask: false,
-            steward_grant_approved: false,
-            ambiguous_candidates: &[],
-            read_only: false,
+            catalog: if catalog_discovered {
+                CatalogDiscovery::Discovered { probed: &[] }
+            } else {
+                CatalogDiscovery::Undiscovered
+            },
+            ..cart_undiscovered(&all_tables)
         };
         let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-            compile_epistemic_span_grammar(&probe_cart, Mode::Probe)
+            compile_epistemic_span_grammar(&probe_cart, Mode::Probe).unwrap()
         else {
             panic!("expected Probe LarkGrammar");
         };
@@ -1154,12 +1301,12 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             format!("PRAGMA table_info(`{tbl_a}`);\n</sql>"),
             format!("PRAGMA table_info({tbl_b});\n</sql>"),
         ];
-        if !probe_cart.catalog_discovered {
+        if !catalog_discovered {
             probe_valid.push("SELECT name FROM sqlite_master WHERE type = 'table';\n</sql>".into());
             probe_valid.push("SELECT NAME FROM SQLITE_MASTER WHERE TYPE = 'table';\n</sql>".into());
         }
         let mut probe_invalid = vec!["PRAGMA table_info(hallucinated_tbl);\n</sql>".into()];
-        if !probe_cart.catalog_discovered {
+        if !catalog_discovered {
             probe_invalid
                 .push("SELECT name FROM sqlite_master WHERE type = 'TABLE';\n</sql>".into());
             probe_invalid
@@ -1181,17 +1328,9 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         } else {
             Mode::Write
         };
-        let rw_cart = EpistemicSqlGrammarCartridge {
-            all_table_names: &all_tables,
-            catalog_discovered: true,
-            probed_schemas: &schemas,
-            pending_steward_ask: false,
-            steward_grant_approved: false,
-            ambiguous_candidates: &[],
-            read_only: false,
-        };
+        let rw_cart = cart_probed(&all_tables, &schemas);
         let GrammarCartridgeSpec::LarkGrammar(rw_lark) =
-            compile_epistemic_span_grammar(&rw_cart, sql_mode)
+            compile_epistemic_span_grammar(&rw_cart, sql_mode).unwrap()
         else {
             panic!("expected Read/Write LarkGrammar");
         };
@@ -1277,17 +1416,9 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         }
         wide_schemas.push(TableSchema::new(tname, cols));
     }
-    let wide_probe_cart = EpistemicSqlGrammarCartridge {
-        all_table_names: &wide_names,
-        catalog_discovered: true,
-        probed_schemas: &wide_schemas[..20],
-        pending_steward_ask: false,
-        steward_grant_approved: false,
-        ambiguous_candidates: &[],
-        read_only: false,
-    };
+    let wide_probe_cart = cart_probed(&wide_names, &wide_schemas[..20]);
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&wide_probe_cart, Mode::Probe)
+        compile_epistemic_span_grammar(&wide_probe_cart, Mode::Probe).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "wide_50_tables_probe".into(),
@@ -1304,17 +1435,9 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         });
     }
 
-    let wide_full_cart = EpistemicSqlGrammarCartridge {
-        all_table_names: &wide_names,
-        catalog_discovered: true,
-        probed_schemas: &wide_schemas,
-        pending_steward_ask: false,
-        steward_grant_approved: false,
-        ambiguous_candidates: &[],
-        read_only: false,
-    };
+    let wide_full_cart = cart_probed(&wide_names, &wide_schemas);
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&wide_full_cart, Mode::Read)
+        compile_epistemic_span_grammar(&wide_full_cart, Mode::Read).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "wide_50x15_read".into(),
@@ -1332,7 +1455,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         });
     }
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&wide_full_cart, Mode::Write)
+        compile_epistemic_span_grammar(&wide_full_cart, Mode::Write).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "wide_50x15_write".into(),
@@ -1351,12 +1474,11 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
 
     // Cases 22..=25: Steward `%json` Ask, MultiSelect `%json` Ask, Conversational Ask, and Result/Abstain!
     let steward_cart = EpistemicSqlGrammarCartridge {
-        pending_steward_ask: true,
-        steward_grant_approved: false,
+        steward: StewardWindow::new(portia_core::StewardAuthState::PendingAsk, false),
         ..wide_full_cart
     };
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&steward_cart, Mode::Ask)
+        compile_epistemic_span_grammar(&steward_cart, Mode::Ask).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "ask_steward_json".into(),
@@ -1380,7 +1502,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         ..wide_full_cart
     };
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&multi_cart, Mode::Ask)
+        compile_epistemic_span_grammar(&multi_cart, Mode::Ask).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "ask_multiselect_json".into(),
@@ -1396,7 +1518,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
     }
 
     if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_epistemic_span_grammar(&wide_full_cart, Mode::Ask)
+        compile_epistemic_span_grammar(&wide_full_cart, Mode::Ask).unwrap()
     {
         cases.push(BatchGrammarCase {
             name: "ask_chitchat_prose".into(),
@@ -1409,7 +1531,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
 
     for mode in [Mode::Result, Mode::Abstain] {
         let GrammarCartridgeSpec::LarkGrammar(lark) =
-            compile_epistemic_span_grammar(&wide_full_cart, mode)
+            compile_epistemic_span_grammar(&wide_full_cart, mode).unwrap()
         else {
             panic!("expected terminal grammar for {mode}");
         };
@@ -1553,4 +1675,403 @@ print(f"VERIFIED_CASES={len(cases)}")
         stdout.contains("VERIFIED_CASES=26"),
         "unexpected llguidance output: {stdout}"
     );
+}
+
+#[test]
+fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combination() {
+    use portia_core::relay::PayloadGrammarAutomaton;
+    use portia_core::{Mode, StewardAuthState, TableSchema};
+
+    // One catalog table that may already be probed, so `probed` really means "nothing left to
+    // discover". The exhaustive cover is now over the **representable** states only:
+    // `4 (StewardAuthState) x 2 (task_write_executed) x 2 (SessionMutability) x
+    // 3 (Undiscovered | Discovered{probed} | Discovered{empty})` = 48. The former `2^7` boolean
+    // product included states the types now forbid (`granted && denied`, "undiscovered yet probed").
+    let all_tables = vec!["ledger_rows".to_string()];
+    let probed = vec![TableSchema::new(
+        "ledger_rows",
+        vec![ColumnSchema::new("row_id", "INTEGER", true)],
+    )];
+    let none: [TableSchema; 0] = [];
+    let no_candidates: [String; 0] = [];
+
+    let mut denied_count = 0usize;
+    let mut observed_mode_counts: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    let mut visited = 0usize;
+
+    for auth in [
+        StewardAuthState::NotRequired,
+        StewardAuthState::PendingAsk,
+        StewardAuthState::Granted,
+        StewardAuthState::Denied,
+    ] {
+        for task_write_executed in [false, true] {
+            for read_only in [false, true] {
+                for discovery in 0..3u8 {
+                    let catalog = match discovery {
+                        0 => CatalogDiscovery::Undiscovered,
+                        1 => CatalogDiscovery::Discovered { probed: &none },
+                        _ => CatalogDiscovery::Discovered { probed: &probed },
+                    };
+                    let cart = EpistemicSqlGrammarCartridge {
+                        all_table_names: &all_tables,
+                        catalog,
+                        steward: StewardWindow::new(auth, task_write_executed),
+                        ambiguous_candidates: &no_candidates,
+                        mutability: if read_only {
+                            SessionMutability::ReadOnly
+                        } else {
+                            SessionMutability::ReadWrite
+                        },
+                    };
+                    visited += 1;
+                    let modes = cart.legal_modes();
+                    let context = format!(
+                        "auth={auth:?} executed={task_write_executed} ro={read_only} \
+                         discovery={discovery} modes={modes:?}"
+                    );
+
+                    // Totality: a mode label is never empty, so `relay/machine.rs` can never
+                    // degrade the `ModeLabel` grammar into `GrammarCartridgeSpec::Unconstrained`.
+                    assert!(!modes.is_empty(), "empty legal_modes(): {context}");
+                    assert!(
+                        modes.contains(&Mode::Abstain),
+                        "no terminal route: {context}"
+                    );
+                    *observed_mode_counts.entry(modes.len()).or_default() += 1;
+
+                    // `DENY` is latched: no re-ask and no mutation for the rest of the task.
+                    if auth == StewardAuthState::Denied {
+                        denied_count += 1;
+                        assert!(!modes.contains(&Mode::Ask), "re-ask after DENY: {context}");
+                        assert!(!modes.contains(&Mode::Write), "write after DENY: {context}");
+                        assert!(
+                            !modes.contains(&Mode::Result),
+                            "result after DENY: {context}"
+                        );
+                    }
+                    // A read-only session never licenses a mutation.
+                    if read_only {
+                        assert!(
+                            !modes.contains(&Mode::Write),
+                            "write while read-only: {context}"
+                        );
+                    }
+                    // Every mode carries a payload grammar exactly when it is admissible
+                    // (fail-closed seal).
+                    for mode in Mode::ALL {
+                        assert_eq!(
+                            compile_epistemic_span_grammar(&cart, mode).is_ok(),
+                            modes.contains(&mode),
+                            "grammar availability disagrees with legal_modes() for {mode:?}: {context}"
+                        );
+                    }
+                    // `Mode::Probe` is sealed exactly when nothing remains to discover
+                    // (`discovery == 2` is the fully-probed catalog).
+                    let probe_available = discovery != 2;
+                    assert_eq!(
+                        modes.contains(&Mode::Probe),
+                        probe_available,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        denied_count,
+        2 * 2 * 3,
+        "exhaustive cover must include every DENY quarter"
+    );
+    assert!(
+        observed_mode_counts.keys().all(|len| *len >= 2),
+        "every lattice state must offer at least two modes: {observed_mode_counts:?}"
+    );
+    assert_eq!(
+        visited, 48,
+        "all 48 representable combinations must be visited"
+    );
+}
+
+/// P1-3 regression lock: the epistemic cartridge never panics on a **sealed** mode and never falls
+/// open to unconstrained generation, and `RelayMachine` refuses the sealed mode at the `[MODE:`
+/// boundary before any payload grammar is consulted.
+#[test]
+fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
+    use portia_core::relay::{PayloadGrammarAutomaton, RelayMachine, RelayPhase};
+    use portia_core::{CoreProtocolError, Mode};
+
+    let schema = TableSchema::new(
+        "kiln_firings",
+        vec![ColumnSchema::new("firing_id", "INTEGER", true)],
+    );
+    let probed = [schema];
+    let all_tables = ["kiln_firings".to_string()];
+    // Read-only session: `Mode::Write` / `Mode::Probe` / `Mode::Result` are sealed.
+    let cart = EpistemicSqlGrammarCartridge {
+        mutability: SessionMutability::ReadOnly,
+        ..cart_probed(&all_tables, &probed)
+    };
+    // Read-only with nothing written: `Probe` (catalog fully probed) and `Write` are sealed.
+    assert_eq!(
+        cart.legal_modes(),
+        vec![Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
+    );
+
+    // (a) The infallible trait method must not abort the process, and must not lower to
+    // unconstrained generation (`to_llguidance_lark() == None` would mean "no grammar at all").
+    for sealed in [Mode::Write, Mode::Probe] {
+        let spec = cart.grammar_cartridge_spec(sealed);
+        assert!(spec.is_constrained(), "{sealed:?} must not be Unconstrained");
+        assert!(
+            spec.to_llguidance_lark().is_some(),
+            "{sealed:?} must lower to a real grammar, not `None` (unconstrained)"
+        );
+        assert_eq!(spec, sealed_mode_empty_payload_spec(sealed));
+        assert_eq!(
+            spec,
+            portia_core::GrammarCartridgeSpec::LiteralSet(
+                portia_core::NonEmptyLiterals::from_nonempty(
+                    format!("\n{}", sealed.route_tag().close_tag()),
+                    std::iter::empty(),
+                )
+            )
+        );
+    }
+    // The only admissible span for a sealed mode is the empty payload body, which the relay already
+    // rejects as a typed `BoundaryViolation` — so a direct (relay-bypassing) caller cannot generate
+    // any payload at all.
+    assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
+
+    // (b) `RelayMachine` refuses the sealed mode at the mode boundary with a typed error.
+    let mut relay = RelayMachine::new();
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    let err = relay
+        .step_trunk_token_under_grammar(37272, " WRITE]", &cart)
+        .unwrap_err();
+    match err {
+        CoreProtocolError::IllegalModeForState { mode, legal } => {
+            assert_eq!(mode, Mode::Write);
+            assert_eq!(
+                legal,
+                vec![Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain]
+            );
+        }
+        other => panic!("expected IllegalModeForState, got {other:?}"),
+    }
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(relay.selected_mode(), None);
+    assert_eq!(relay.payload_buf(), "");
+
+    // (b2) The fail-closed fallback really is fail-closed: the *only* span it admits is an
+    // immediately-closed empty payload, which the relay refuses as a typed `BoundaryViolation`
+    // instead of executing (or generating) anything.
+    let mut empty_relay = RelayMachine::new();
+    empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    empty_relay
+        .step_trunk_token_under_grammar(18104, " READ]", &cart)
+        .unwrap();
+    empty_relay.flush_harness_prefill(|_| vec![2]).unwrap();
+    empty_relay
+        .step_trunk_token(20, " Read one firing row.\n")
+        .unwrap();
+    empty_relay.flush_harness_prefill(|_| vec![3]).unwrap();
+    assert_eq!(empty_relay.phase(), RelayPhase::PayloadBody);
+    let empty_span = match sealed_mode_empty_payload_spec(Mode::Write) {
+        portia_core::GrammarCartridgeSpec::LiteralSet(items) => items.into_inner(),
+        other => panic!("expected a LiteralSet fallback, got {other:?}"),
+    };
+    assert_eq!(empty_span, vec!["\n</sql>".to_string()]);
+    let boundary_err = empty_relay
+        .step_trunk_token(198, &empty_span[0])
+        .unwrap_err();
+    assert!(
+        matches!(boundary_err, CoreProtocolError::BoundaryViolation(ref detail) if detail.contains("empty payload body")),
+        "an empty payload span must be a typed BoundaryViolation, got {boundary_err:?}"
+    );
+
+    // (c) The legal mode still resolves, and its payload grammar is the real compiled Lark grammar.
+    relay
+        .step_trunk_token_under_grammar(18104, " READ]", &cart)
+        .unwrap();
+    assert_eq!(relay.selected_mode(), Some(Mode::Read));
+    relay.flush_harness_prefill(|_| vec![2]).unwrap();
+    relay
+        .step_trunk_token_under_grammar(20, " Read one firing row.\n", &cart)
+        .unwrap();
+    relay.flush_harness_prefill(|_| vec![3]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PayloadBody);
+    assert_eq!(
+        relay.active_span_cartridge(&cart).grammar,
+        compile_epistemic_span_grammar(&cart, Mode::Read).unwrap()
+    );
+}
+
+#[test]
+fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_lark_and_ast() {
+    use crate::engine::{parse_read_or_probe_tables, parse_single_write_target_table};
+    use crate::schema_normalizer::normalize_connection_schema_ddl;
+    use portia_core::{GrammarCartridgeSpec, Mode};
+    use std::collections::BTreeSet;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // 1. Empty 0-table database degrades gracefully everywhere:
+    let empty_conn = Connection::open_in_memory().unwrap();
+    let empty_schemas = inspect_all_table_schemas(&empty_conn).unwrap();
+    assert!(empty_schemas.is_empty());
+    assert_eq!(
+        compile_sqlite_lark_grammar_for_schemas(&empty_schemas, Mode::Read),
+        GrammarCartridgeSpec::Unconstrained
+    );
+
+    // 2. Real-world gnarly schema: reserved words, hyphens, spaces, WITHOUT ROWID, untyped columns, and VIEWs
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE \"order\" (
+            \"index\" INTEGER PRIMARY KEY,
+            \"group\" TEXT NOT NULL,
+            key TEXT NOT NULL,
+            \"user\" TEXT NOT NULL,
+            \"check\" INTEGER NOT NULL,
+            \"select\" TEXT NOT NULL,
+            \"from\" TEXT NOT NULL,
+            \"table\" TEXT NOT NULL,
+            \"transaction\" TEXT NOT NULL,
+            \"user-id\" TEXT NOT NULL,
+            \"first name\" TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE loose (x, y);
+        CREATE VIEW v_order_summary AS
+            SELECT \"index\", \"user-id\", \"first name\", key FROM \"order\";
+        CREATE TABLE temp_drop_target (z INT);
+        CREATE VIEW v_broken_legacy AS SELECT z FROM temp_drop_target;
+        DROP TABLE temp_drop_target;",
+    )
+    .unwrap();
+
+    // Broken legacy view is skipped cleanly while valid VIEW, WITHOUT ROWID, and untyped `loose` introspect:
+    let schemas = inspect_all_table_schemas(&conn).unwrap();
+    let names: Vec<&str> = schemas.iter().map(|s| s.table_name.as_str()).collect();
+    assert_eq!(names, vec!["loose", "order", "v_order_summary"]);
+    let loose = schemas.iter().find(|s| s.table_name == "loose").unwrap();
+    assert_eq!(loose.columns[0].col_type, "");
+
+    // Canonical DDL quotes reserved & hyphen/space identifiers so SQLite executes the normalized DDL directly:
+    let ddl = normalize_connection_schema_ddl(&conn).unwrap();
+    assert!(ddl.contains("CREATE TABLE \"order\""), "got:\n{ddl}");
+    assert!(ddl.contains("\"user-id\" TEXT NOT NULL"), "got:\n{ddl}");
+    assert!(ddl.contains("\"first name\" TEXT NOT NULL"), "got:\n{ddl}");
+    let replay_conn = Connection::open_in_memory().unwrap();
+    let inner_ddl = ddl
+        .trim_start_matches("<schema>\n")
+        .trim_end_matches("\n</schema>");
+    replay_conn
+        .execute_batch(inner_ddl)
+        .unwrap_or_else(|e| panic!("normalized DDL failed to execute in SQLite: {e}\n{inner_ddl}"));
+
+    // `parse_read_or_probe_tables`, `parse_single_write_target_table`, and `validate_completed_sql_against_schemas`:
+    for (sql, expected_tbl) in [
+        ("PRAGMA table_info(\"order\");", "order"),
+        ("PRAGMA main.table_info(`order`);", "order"),
+        ("PRAGMA table_info([v_order_summary]);", "v_order_summary"),
+        (
+            "SELECT \"user-id\", \"first name\", key, user FROM \"order\" WHERE \"group\" = 'vip' AND \"check\" > 0;",
+            "order",
+        ),
+        (
+            "SELECT \"first name\" FROM v_order_summary WHERE \"user-id\" = 'u-1';",
+            "v_order_summary",
+        ),
+        ("SELECT x, y FROM loose;", "loose"),
+    ] {
+        assert_eq!(
+            parse_read_or_probe_tables(sql).unwrap(),
+            BTreeSet::from([expected_tbl.to_string()]),
+            "failed table provenance on {sql}"
+        );
+        validate_completed_sql_against_schemas(sql, &schemas)
+            .unwrap_or_else(|e| panic!("validation rejected {sql}: {e}"));
+    }
+    assert!(parse_read_or_probe_tables("PRAGMA table_info(order);").is_err());
+    assert!(parse_single_write_target_table("UPDATE order SET key = 'x';").is_err());
+    assert_eq!(
+        parse_single_write_target_table(
+            "UPDATE \"order\" SET \"transaction\" = 'tx1', `first name` = 'Ada' WHERE \"user-id\" = 'u1';"
+        )
+        .unwrap(),
+        "order"
+    );
+
+    // Live `llguidance` verification of `compile_sqlite_lark_grammar_for_schemas` on Mode::Probe / Read / Write:
+    if let Some((python_bin, _)) = discover_llguidance_python() {
+        let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
+            compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
+        else {
+            panic!("expected Probe LarkGrammar");
+        };
+        let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+            compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
+        else {
+            panic!("expected Read LarkGrammar");
+        };
+        let payload = serde_json::json!([
+            {
+                "lark": probe_lark,
+                "valid": [
+                    "PRAGMA table_info(\"order\");",
+                    "PRAGMA table_info(`order`);",
+                    "PRAGMA table_info(v_order_summary);",
+                    "PRAGMA table_info(loose);"
+                ],
+                "invalid": ["PRAGMA table_info(order);"]
+            },
+            {
+                "lark": read_lark,
+                "valid": [
+                    "SELECT \"index\", \"group\", key, user, \"select\", \"from\", \"table\", \"transaction\", \"user-id\", `first name` FROM \"order\" WHERE \"check\" >= 1;",
+                    "SELECT \"user-id\", \"first name\" FROM v_order_summary;",
+                    "SELECT x, y FROM loose;"
+                ],
+                "invalid": ["SELECT select FROM \"order\";", "SELECT * FROM order;"]
+            }
+        ]);
+        let py = r#"
+import json, sys, llguidance
+tok = llguidance.LLTokenizer("byte")
+for item in json.load(sys.stdin):
+    g = llguidance.grammar_from("lark", item["lark"])
+    for s in item["valid"]:
+        m = llguidance.LLMatcher(tok, g)
+        for tid in tok.tokenize_str(s):
+            assert m.consume_token(tid), f"rejected valid {s!r}: {m.get_error()}"
+        assert m.is_accepting() or (m.is_stopped() and m.stop_reason() == "NoExtension"), f"not accepting {s!r}"
+    for s in item["invalid"]:
+        m = llguidance.LLMatcher(tok, g)
+        ok_all = all(m.consume_token(tid) for tid in tok.tokenize_str(s))
+        assert not (ok_all and (m.is_accepting() or (m.is_stopped() and m.stop_reason() == "NoExtension"))), f"accepted invalid {s!r}"
+"#;
+        let mut child = Command::new(&python_bin)
+            .args(["-c", py])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "llguidance gnarly identifier check failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

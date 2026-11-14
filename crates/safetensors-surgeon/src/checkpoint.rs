@@ -1,19 +1,11 @@
+use crate::read::{discover, exists, json, regular_file, AUXILIARIES, INDEX};
 use crate::{mmap, output, tensor, CheckpointPatchPlan, PatchReceipt, SurgeonError};
 use safetensors::tensor::TensorInfo;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
-
-const INDEX: &str = "model.safetensors.index.json";
-const AUXILIARIES: [&str; 5] = [
-    "config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "generation_config.json",
-];
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Shard {
     pub filename: String,
@@ -58,30 +50,6 @@ fn format_error(path: &Path, message: impl Into<String>) -> SurgeonError {
     }
 }
 
-fn json(path: &Path) -> Result<Value, SurgeonError> {
-    let bytes = fs::read(path).map_err(|e| io_error(path, e))?;
-    serde_json::from_slice(&bytes).map_err(|source| SurgeonError::Json {
-        path: path.into(),
-        source,
-    })
-}
-
-fn exists(path: &Path) -> Result<bool, SurgeonError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_error(path, e)),
-    }
-}
-
-fn regular_file(path: &Path) -> Result<fs::Metadata, SurgeonError> {
-    let metadata = fs::metadata(path).map_err(|e| io_error(path, e))?;
-    if !metadata.is_file() {
-        return Err(invalid(path, "expected a regular file"));
-    }
-    Ok(metadata)
-}
-
 fn destination(input: &Path, output: &Path) -> Result<(PathBuf, bool), SurgeonError> {
     let existed = exists(output)?;
     let path = if existed {
@@ -120,59 +88,6 @@ fn destination(input: &Path, output: &Path) -> Result<(PathBuf, bool), SurgeonEr
         ));
     }
     Ok((path, existed))
-}
-
-fn shard_name(name: &str) -> Result<(), SurgeonError> {
-    let mut components = Path::new(name).components();
-    let basename =
-        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
-    if !basename
-        || name.contains(['/', '\\', '\0', ':'])
-        || name.contains("..")
-        || name == INDEX
-        || AUXILIARIES.contains(&name)
-    {
-        return Err(SurgeonError::UnsafeShardFilename(name.into()));
-    }
-    Ok(())
-}
-
-type Discovery = (Option<Value>, BTreeMap<String, String>, BTreeSet<String>);
-
-fn discover(input: &Path) -> Result<Discovery, SurgeonError> {
-    let path = input.join(INDEX);
-    if !exists(&path)? {
-        return Ok((
-            None,
-            BTreeMap::new(),
-            BTreeSet::from(["model.safetensors".into()]),
-        ));
-    }
-    let mut index = json(&path)?;
-    let object = index
-        .as_object_mut()
-        .ok_or_else(|| format_error(&path, "index must be an object"))?;
-    let weights = object
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format_error(&path, "weight_map must be an object"))?;
-    let mut weight_map = BTreeMap::new();
-    let mut names = BTreeSet::new();
-    for (name, value) in weights {
-        let filename = value
-            .as_str()
-            .ok_or_else(|| format_error(&path, "weight_map values must be filenames"))?;
-        shard_name(filename)?;
-        weight_map.insert(name.clone(), filename.to_owned());
-        names.insert(filename.to_owned());
-    }
-    let metadata = object
-        .entry("metadata")
-        .or_insert_with(|| Value::Object(Default::default()));
-    if !metadata.is_object() {
-        return Err(format_error(&path, "index metadata must be an object"));
-    }
-    Ok((Some(index), weight_map, names))
 }
 
 fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, SurgeonError> {

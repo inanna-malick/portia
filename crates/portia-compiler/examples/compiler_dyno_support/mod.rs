@@ -1,17 +1,20 @@
 //! Synthetic activation & geometry builders for `examples/compiler_dyno.rs`.
 
-use portia_compiler::discovery::gqa_bus::{GqaPointerLayer, MemorySegmentAsid};
-use portia_compiler::ir::{HardwareIntentKind, IntentExpr, IntentRule};
-use portia_compiler::lowering::{ModelGeometryTables, RuleCaptureData};
+use portia_compiler::discovery::gqa_bus::{EpistemicAxis, GqaPointerLayer};
+use portia_compiler::ir::{
+    Axis, Circuit, EpistemicBus, GqaWindow, HeadPartition, HostSpan, Locus, NonEmptyHeads, Organ,
+    PointerActuation,
+};
+use portia_compiler::lowering::{
+    AxisCapture, CaptureRegistry, ModelGeometryTables, RuleCaptureData,
+};
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
 use portia_compiler::solvers::deltanet_scrub::DeltaNetGateLayer;
 use portia_compiler::solvers::V2SolverConfig;
-use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy};
-use std::collections::BTreeMap;
+use portia_core::{CartridgeBank, LayerIndex, Mode};
 
 fn prng_f64(mut z: u64) -> f64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -62,11 +65,7 @@ pub fn axis_subspace(d: usize, start: usize, rank: usize) -> OrthonormalSubspace
 pub fn build_demo_program(
     d: usize,
     cfg: &V2SolverConfig,
-) -> (
-    IntentExpr,
-    BTreeMap<String, RuleCaptureData>,
-    ModelGeometryTables,
-) {
+) -> (Circuit, CaptureRegistry, ModelGeometryTables) {
     let (num_q, num_kv, head_dim, rotary_dim) = (4usize, 1usize, 64usize, 16usize);
     let mut wq = vec![vec![0.0; d]; 2 * num_q * head_dim];
     let mut wk = vec![vec![0.0; d]; num_kv * head_dim];
@@ -117,15 +116,18 @@ pub fn build_demo_program(
             input_norm_scale: vec![1.0; d],
             w_a_proj: StateMatrix::from_rows("wa", &wa).unwrap(),
             w_b_proj: StateMatrix::from_rows("wb", &wb).unwrap(),
+            a_log: None,
+            dt_bias: None,
+            w_z_head_means: None,
         },
     );
 
     let shared_off = pre_mlp_rows(800, d, None, 303);
     let res_mat = pre_mlp_rows(12, d, Some((700, 18.0)), 404);
-    let mut caps = BTreeMap::new();
-    let mut expr_opt: Option<IntentExpr> = None;
+    let mut reg = CaptureRegistry::new();
+    let mut sub_circuits: Vec<Circuit> = Vec::new();
 
-    for idx in 0..12usize {
+    for idx in 0..10usize {
         let name = format!("dyno_rule_{idx:02}");
         let ax = 6 + idx * 2;
         let mut tdir = vec![0.0; d];
@@ -140,98 +142,108 @@ pub fn build_demo_program(
             )
         };
 
-        let (kind, mount_policy, cap) = match idx {
-            0..=7 => (
-                HardwareIntentKind::StanceRoute {
-                    layer_idx: 22,
-                    raw_target_dir: tdir,
-                    angle: ChordalAngleRad::new(0.32),
-                    expected_mode: Some(Mode::Read),
-                },
-                if idx < 4 {
-                    MountPolicy::PermanentStatic
+        let leaf = match idx {
+            0..=7 => {
+                let locus = Locus::new();
+                reg.bind_locus_slice(locus, LayerIndex::new(22), std_cap());
+                let span = if idx < 4 {
+                    HostSpan::permanent_static()
                 } else {
-                    MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
-                },
-                std_cap(),
-            ),
+                    HostSpan::dynamic_bank(CartridgeBank::OrientTrunk)
+                };
+                locus
+                    .drives(Organ::ResidualRotation {
+                        layer: LayerIndex::new(22),
+                        target_dir: tdir,
+                        angle: ChordalAngleRad::new(0.32),
+                    })
+                    .mounted_on(span)
+                    .named(name)
+            }
             8 => {
+                let axis = Axis::new();
                 let (mut xp, mut xm) = (vec![0.0; d], vec![0.0; d]);
                 (xp[0], xp[ax], xp[ax + 1]) = (6.0, 5.2, 2.8);
                 (xm[0], xm[ax], xm[ax + 1]) = (6.0, 5.2, -2.8);
                 let x0: Vec<f64> = xp.iter().zip(&xm).map(|(a, b)| 0.5 * (a + b)).collect();
-                (
-                    HardwareIntentKind::SignedTernaryFork {
-                        layer_idx: 22,
-                        branch_axis_dir: tdir,
-                        angle: ChordalAngleRad::new(0.30),
-                    },
-                    MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Ask)),
-                    RuleCaptureData {
-                        on_cursor_pre_mlp: StateMatrix::from_rows("ton", &[xp, x0, xm]).unwrap(),
-                        polarities: vec![
+                reg.bind_axis(
+                    axis,
+                    AxisCapture::try_new(
+                        LayerIndex::new(22),
+                        StateMatrix::from_rows("ton", &[xp, x0, xm]).unwrap(),
+                        vec![
                             CursorPolarity::PlusOne,
                             CursorPolarity::ZeroNeutral,
                             CursorPolarity::MinusOne,
                         ],
-                        pos_residuals: pre_mlp_rows(3, d, Some((700, 18.0)), 601),
-                        off_cursor_pre_mlp: shared_off.clone(),
-                        q_preserve_gate: None,
-                        solver_config: cfg.clone(),
-                    },
-                )
+                        pre_mlp_rows(3, d, Some((700, 18.0)), 601),
+                        shared_off.clone(),
+                        cfg.clone(),
+                    )
+                    .unwrap(),
+                );
+                axis.forks(LayerIndex::new(22), tdir, ChordalAngleRad::new(0.30))
+                    .mounted_on(HostSpan::dynamic_bank(CartridgeBank::ModePayload(
+                        Mode::Ask,
+                    )))
+                    .named(name)
             }
-            9 => {
+            _ => {
+                let locus = Locus::new();
+                let win = GqaWindow::before_gqa(LayerIndex::new(15)).unwrap();
+                reg.bind_locus_slice(locus, win.upstream_mlp(), std_cap());
                 let mut q_delta = vec![0.0; 48];
                 q_delta[0] = 1.0;
-                (
-                    HardwareIntentKind::SubmergedPointerRoute {
-                        upstream_mlp_layer: 14,
-                        target_gqa_layer: 15,
-                        copy_heads: vec![0, 1],
-                        distractor_heads: vec![2],
-                        query_passthrough_delta: q_delta,
+                let heads = HeadPartition::disjoint(vec![0, 1], vec![2]).unwrap();
+                locus
+                    .drives(Organ::SubmergedPointer {
+                        window: win,
+                        actuation: PointerActuation::coupled_default(&heads, q_delta).unwrap(),
                         angle: ChordalAngleRad::new(0.28),
-                    },
-                    MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read)),
-                    std_cap(),
-                )
+                    })
+                    .mounted_on(HostSpan::dynamic_bank(CartridgeBank::ModePayload(
+                        Mode::Read,
+                    )))
+                    .named(name)
             }
-            10 => (
-                HardwareIntentKind::AsidSegmentColor {
-                    upstream_mlp_layer: 14,
-                    target_gqa_layer: 15,
-                    copy_heads: vec![0, 1],
-                    segment: MemorySegmentAsid::AuthoritativeSchema,
-                    is_write_side_key_stamp: true,
-                    angle: ChordalAngleRad::new(0.28),
-                },
-                MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Probe)),
-                std_cap(),
-            ),
-            _ => (
-                HardwareIntentKind::DeltaNetRollbackScrub {
-                    upstream_mlp_layer: 20,
-                    target_deltanet_layer: 21,
-                    flush_heads: vec![0, 1],
-                    lock_heads: vec![2, 3],
-                    a_drive: 4.0,
-                },
-                MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Write)),
-                std_cap(),
-            ),
         };
-
-        caps.insert(name.clone(), cap);
-        let leaf = IntentExpr::rule(IntentRule {
-            name,
-            guard: RegimeExpr::ConstBool(true),
-            mount_policy,
-            grammar: GrammarCartridgeSpec::Unconstrained,
-            kind,
-        });
-        expr_opt = Some(expr_opt.map_or(leaf.clone(), |acc| acc & leaf));
+        sub_circuits.push(leaf);
     }
 
-    (expr_opt.unwrap(), caps, geom)
+    let stamp_prov = Locus::new();
+    let read_prov = Locus::new();
+    let win15 = GqaWindow::before_gqa(LayerIndex::new(15)).unwrap();
+    reg.bind_locus_slice(
+        stamp_prov,
+        win15.upstream_mlp(),
+        RuleCaptureData::standard_positive(
+            pre_mlp_rows(12, d, Some((30, 5.2)), 710),
+            res_mat.clone(),
+            shared_off.clone(),
+            cfg.clone(),
+        ),
+    );
+    reg.bind_locus_slice(
+        read_prov,
+        win15.upstream_mlp(),
+        RuleCaptureData::standard_positive(
+            pre_mlp_rows(12, d, Some((32, 5.2)), 711),
+            res_mat,
+            shared_off,
+            cfg.clone(),
+        ),
+    );
+    let bus = EpistemicBus::new(win15, NonEmptyHeads::try_new([0, 1]).unwrap());
+    let bridge_circuit = bus
+        .stamp(EpistemicAxis::Provenance, stamp_prov, ChordalAngleRad::new(0.28))
+        .and(
+            bus.read(EpistemicAxis::Provenance, read_prov, ChordalAngleRad::new(0.28))
+                .mounted_on(HostSpan::dynamic_bank(CartridgeBank::ModePayload(
+                    Mode::Probe,
+                ))),
+        )
+        .scoped("dyno_epistemic_bus");
+    sub_circuits.push(bridge_circuit);
+
+    (Circuit::all(sub_circuits), reg, geom)
 }

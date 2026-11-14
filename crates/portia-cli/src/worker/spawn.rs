@@ -9,16 +9,19 @@ use super::protocol::{
 use super::summary::SessionRunError;
 use crate::driver::DriverObservation;
 use crate::model_identity::{
-    default_cartridge_filename, inspect_runtime_provenance, normalize_model_identifier,
-    resolve_model_family, ModelIdentityError, RuntimeProvenance, WorkerLaunchOptions,
+    candidate_cartridge_filenames, default_cartridge_filename, inspect_runtime_provenance,
+    normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance,
+    WorkerLaunchOptions,
 };
 use anyhow::{bail, Context, Result};
-use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
+use portia_core::relay::{
+    BankResolutionPolicy, CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent,
+};
 use portia_core::{
     CartridgeBank, ColumnSchema, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
-    RouteTag, TableSchema,
+    PrefillSegmentKind, RouteTag, TableSchema,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -105,6 +108,8 @@ pub struct StdioQwenWorkerClient {
     capture_layer: Option<usize>,
     pub(super) captured_pre_mlp_trace: Vec<Vec<f32>>,
     manifest_mode_grammars: BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
+    manifest_available_banks: BTreeSet<String>,
+    unpatched_base_trunk: bool,
     trace_file: Option<std::fs::File>,
     pub(super) trace_task_id: u64,
     pub provenance: RuntimeProvenance,
@@ -122,14 +127,17 @@ fn parse_manifest_mode_key(raw_key: &str) -> Option<Mode> {
     Mode::parse_flexible(&tail)
 }
 
-fn load_manifest_mode_grammars(
+fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
-) -> BTreeMap<Mode, portia_core::GrammarCartridgeSpec> {
+) -> (
+    BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
+    BTreeSet<String>,
+) {
     let Ok(raw) = std::fs::read_to_string(cartridge_path) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let Ok(bundle) = portia_compiler::wire::WireCartridgeManifestJson::from_json_str(&raw) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let mut grammars = BTreeMap::new();
     for (raw_mode, spec) in bundle.mode_grammars {
@@ -137,7 +145,12 @@ fn load_manifest_mode_grammars(
             grammars.insert(mode, spec);
         }
     }
-    grammars
+    let banks = bundle
+        .banks
+        .keys()
+        .filter_map(|k| CartridgeBank::from_wire_key(k).map(|b| b.wire_key().to_string()))
+        .collect();
+    (grammars, banks)
 }
 
 fn apply_runtime_ld_library_path(cmd: &mut Command) {
@@ -166,6 +179,20 @@ fn apply_runtime_ld_library_path(cmd: &mut Command) {
         };
         cmd.env("LD_LIBRARY_PATH", combined);
     }
+}
+
+fn run_uv_sync_redirecting_stdout_to_stderr(root: &Path, locked: bool) -> bool {
+    let mut cmd = Command::new("uv");
+    cmd.arg("sync");
+    if locked {
+        cmd.arg("--locked");
+    }
+    cmd.current_dir(root)
+        .stdin(Stdio::null())
+        // Keep stdout 100% clean for JSON-RPC 2.0 when `portia-cli mcp` runs over stdio.
+        .stdout(Stdio::from(std::io::stderr()))
+        .stderr(Stdio::inherit());
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 fn ensure_pinned_worker_venv_if_needed() {
@@ -198,22 +225,8 @@ fn ensure_pinned_worker_venv_if_needed() {
             "[portia-cli] syncing pinned Python environment (.venv) from {:?}/uv.lock via `uv sync --locked`...",
             root
         );
-        let status = Command::new("uv")
-            .arg("sync")
-            .arg("--locked")
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status();
-        if status.is_err() || !status.is_ok_and(|s| s.success()) {
-            let _ = Command::new("uv")
-                .arg("sync")
-                .current_dir(&root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status();
+        if !run_uv_sync_redirecting_stdout_to_stderr(&root, true) {
+            let _ = run_uv_sync_redirecting_stdout_to_stderr(&root, false);
         }
     }
 }
@@ -230,20 +243,23 @@ impl StdioQwenWorkerClient {
         cartridge: Option<&Path>,
         options: &WorkerLaunchOptions,
     ) -> Result<Self> {
-        let (python_bin, args) = resolve_worker_argv_with_options(model, cartridge, options)?;
-        let cart_index = args
-            .iter()
-            .position(|a| a == "--cartridge-json")
-            .context("missing resolved cartridge argument")?;
-        let provenance =
-            inspect_runtime_provenance(model, Path::new(&args[cart_index + 1]), options)?;
+        // Validate cartridge and model identity first so missing/mismatched cartridges fail
+        // immediately before running `uv sync`, then provision `.venv/bin/python` BEFORE
+        // resolving `python_bin` so fresh clones never fall back to `/usr/bin/python3`.
+        let preflight_cart = resolve_worker_cartridge_path(model, cartridge, options)?;
+        let provenance = inspect_runtime_provenance(model, &preflight_cart, options)?;
         ensure_pinned_worker_venv_if_needed();
+        let (python_bin, args) = resolve_worker_argv_with_options(model, cartridge, options)?;
+        let unpatched_base_trunk = is_unpatched_base_cartridge_sentinel(&preflight_cart);
         let mut manifest_mode_grammars = BTreeMap::new();
+        let mut manifest_available_banks = BTreeSet::new();
         if let Some(idx) = args.iter().position(|a| a == "--cartridge-json") {
             if let Some(cart_arg) = args.get(idx + 1) {
                 let cart_path = Path::new(cart_arg);
                 if !is_unpatched_base_cartridge_sentinel(cart_path) && cart_path.is_file() {
-                    manifest_mode_grammars = load_manifest_mode_grammars(cart_path);
+                    let (grammars, banks) = load_manifest_mode_grammars_and_banks(cart_path);
+                    manifest_mode_grammars = grammars;
+                    manifest_available_banks = banks;
                 }
             }
         }
@@ -277,6 +293,8 @@ impl StdioQwenWorkerClient {
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars,
+            manifest_available_banks,
+            unpatched_base_trunk,
             trace_file: None,
             trace_task_id: 0,
             provenance,
@@ -328,6 +346,8 @@ impl StdioQwenWorkerClient {
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars: BTreeMap::new(),
+            manifest_available_banks: BTreeSet::new(),
+            unpatched_base_trunk: false,
             trace_file: None,
             trace_task_id: 0,
             provenance: RuntimeProvenance::default(),
@@ -362,15 +382,46 @@ impl StdioQwenWorkerClient {
         Ok(())
     }
 
-    /// Load `mode_grammars` from a cartridge JSON manifest on disk.
+    /// Load `mode_grammars` and `banks` keys from a cartridge JSON manifest on disk.
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        validate_explicit_cartridge_path(cartridge_path)?;
         if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+            self.unpatched_base_trunk = true;
             self.manifest_mode_grammars.clear();
+            self.manifest_available_banks.clear();
             return Ok(());
         }
-        self.manifest_mode_grammars = load_manifest_mode_grammars(cartridge_path);
+        let resolved = resolve_explicit_cartridge_against_roots(cartridge_path);
+        validate_explicit_cartridge_path(&resolved)?;
+        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved);
+        self.unpatched_base_trunk = false;
+        self.manifest_mode_grammars = grammars;
+        self.manifest_available_banks = banks;
         Ok(())
+    }
+
+    #[must_use]
+    pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool {
+        self.manifest_available_banks.contains(bank.wire_key())
+    }
+
+    /// Authoritative [`BankResolutionPolicy`] derived from the loaded cartridge manifest
+    /// (or [`BankResolutionPolicy::UnpatchedBaseTrunk`] when `--cartridge none` is active).
+    #[must_use]
+    pub fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        if self.unpatched_base_trunk {
+            BankResolutionPolicy::UnpatchedBaseTrunk
+        } else {
+            BankResolutionPolicy::from_manifest_wire_keys(
+                self.manifest_available_banks.iter().map(String::as_str),
+            )
+        }
+    }
+
+    /// Resolve a requested [`CartridgeBank`] against [`Self::bank_resolution_policy`],
+    /// falling back cleanly to [`CartridgeBank::Base`] when the cartridge omits specialized phase banks.
+    #[must_use]
+    pub fn resolve_runtime_bank(&self, preferred: CartridgeBank) -> CartridgeBank {
+        self.bank_resolution_policy().resolve(preferred)
     }
 
     /// Per-mode [`portia_core::GrammarCartridgeSpec`] entries loaded from the cartridge manifest.
@@ -562,8 +613,10 @@ impl StdioQwenWorkerClient {
         text: &str,
     ) -> Result<Vec<u32>> {
         let inferred_mode = match bank {
-            CartridgeBank::ModePayload(mode) => Some(mode),
-            CartridgeBank::Base | CartridgeBank::OrientTrunk => None,
+            CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
+            CartridgeBank::Base | CartridgeBank::OrientTrunk | CartridgeBank::PrefillSegment(_) => {
+                None
+            }
         };
         let chunk = LotlNormalizedWireChunk::normalize(text, inferred_mode);
         self.prefill_chunk_typed(bank, pen, chunk, KvPrefillDisposition::AppendIntraTurnKv)
@@ -773,7 +826,7 @@ impl StdioQwenWorkerClient {
     ) -> Result<OnPolicyCaptureWithBackground> {
         match self.query_stdio_worker(&WorkerRequest::CaptureAndGenerateOnPolicyPlan {
             wire_prefix: wire_prefix.to_string(),
-            oracle_mode: oracle_mode.as_str().to_string(),
+            oracle_mode: portia_core::WireModeLabel(oracle_mode),
             target_layer: Some(target_layer),
             max_plan_tokens: max_plan_tokens.max(1),
         })? {
@@ -802,50 +855,6 @@ impl StdioQwenWorkerClient {
             self.consume_sampled_token(bank, pen, tid)?;
         }
         Ok((token_id, token_piece, resolved_ids))
-    }
-
-    /// Return the active [`portia_core::SpanCartridge`] (`(weight_bank, grammar_spec)`) at the
-    /// current [`RelayMachine`] phase using `self.active_tables` (falling back to manifest
-    /// `mode_grammars` when the caller grammar is `Unconstrained` in `PayloadBody`).
-    pub fn active_span_cartridge(&self, relay: &RelayMachine) -> portia_core::SpanCartridge {
-        let mut span_cart = relay.active_span_cartridge(&portia_sql::SqliteSchemaGrammarCartridge(
-            &self.active_tables,
-        ));
-        if relay.phase() == RelayPhase::PayloadBody
-            && matches!(
-                span_cart.grammar,
-                portia_core::GrammarCartridgeSpec::Unconstrained
-            )
-        {
-            if let Some(mode) = relay.selected_mode() {
-                if let Some(manifest_spec) = self.manifest_mode_grammars.get(&mode) {
-                    span_cart.grammar = manifest_spec.clone();
-                }
-            }
-        }
-        span_cart
-    }
-
-    /// Drive a full researcher turn (`TurnOpenPrefill` -> `ModeLabel` -> `PostModePrefill` ->
-    /// `PlanBody` -> `PostPlanPrefill` -> `PayloadBody` -> `TurnComplete`) against the live
-    /// stdio worker subprocess, enforcing `|ActivePen(t)| == 1` at every token step!
-    pub fn generate_turn(&mut self, max_tokens_per_turn: usize) -> Result<CompletedRelayTurn> {
-        self.generate_turn_streaming(max_tokens_per_turn, |_| {})
-    }
-
-    /// Drive a full researcher turn while emitting a [`RelayStreamEvent`] on every prefill span
-    /// and stepped trunk token for real-time TUI and CLI rendering.
-    pub fn generate_turn_streaming(
-        &mut self,
-        max_tokens_per_turn: usize,
-        on_event: impl FnMut(&RelayStreamEvent),
-    ) -> Result<CompletedRelayTurn> {
-        let tables = self.active_tables.clone();
-        self.generate_turn_streaming_with_grammar(
-            max_tokens_per_turn,
-            &portia_sql::SqliteSchemaGrammarCartridge(&tables),
-            on_event,
-        )
     }
 
     /// Drive a full researcher turn under an explicit [`portia_core::PayloadGrammarAutomaton`]
@@ -881,7 +890,7 @@ impl StdioQwenWorkerClient {
     ) -> Result<CompletedRelayTurn> {
         use std::sync::atomic::Ordering;
 
-        let mut relay = RelayMachine::new();
+        let mut relay = RelayMachine::with_bank_resolution(self.bank_resolution_policy());
         let mut steps = 0usize;
         let mut partial_text = String::new();
         let mut step_token_id_overrides: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -897,8 +906,8 @@ impl StdioQwenWorkerClient {
             }
             if relay.active_pen() == PenOwner::HarnessPen {
                 grammar_mounted_for_phase = None;
-                let bank = relay.active_cartridge_bank();
                 let selected_mode = relay.selected_mode();
+                let bank = relay.active_cartridge_bank();
                 let mut err_slot: Option<anyhow::Error> = None;
                 let maybe_span = relay.flush_harness_prefill(|text| {
                     partial_text.push_str(text);
@@ -933,10 +942,10 @@ impl StdioQwenWorkerClient {
                     .into());
                 }
                 steps += 1;
-                let producer_bank = relay.active_cartridge_bank();
-                let pen = relay.active_pen();
                 let phase = relay.phase();
+                let pen = relay.active_pen();
                 let mut span_cart = relay.active_span_cartridge(grammar);
+                let producer_bank = span_cart.weight_bank;
                 if phase == RelayPhase::PayloadBody
                     && matches!(
                         span_cart.grammar,
@@ -970,15 +979,10 @@ impl StdioQwenWorkerClient {
                     .into());
                 }
                 partial_text.push_str(&piece);
-                let mut planned = relay.plan_sampled_trunk_token(tid, &piece)?;
-                if phase == RelayPhase::PayloadBody
-                    && matches!(planned.consume_bank, CartridgeBank::ModePayload(_))
-                    && relay.selected_mode().is_some_and(|m| {
-                        payload_ends_with_close_tag_prefix(relay.payload_buf(), m.route_tag())
-                    })
-                {
-                    planned.consume_bank = CartridgeBank::Base;
-                }
+                // Bind `grammar.legal_modes()` for this router decision: a sealed mode now fails
+                // closed with `CoreProtocolError::IllegalModeForState` *before* the infallible
+                // `PayloadGrammarAutomaton::grammar_cartridge_spec` is consulted.
+                let mut planned = relay.plan_sampled_trunk_token_under_grammar(tid, &piece, grammar)?;
                 self.consume_sampled_token(planned.consume_bank, planned.span.pen, tid)?;
                 if !token_ids.is_empty() {
                     planned.span.token_ids = token_ids.clone();
@@ -996,11 +1000,12 @@ impl StdioQwenWorkerClient {
         }
 
         let selected_mode = relay.selected_mode();
+        let close_bank = relay.active_cartridge_bank();
         let mut close_err: Option<anyhow::Error> = None;
         let mut completed = relay.into_completed_turn(|text| {
             let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
             match self.prefill_chunk_typed(
-                CartridgeBank::Base,
+                close_bank,
                 PenOwner::HarnessPen,
                 chunk,
                 KvPrefillDisposition::AppendIntraTurnKv,
@@ -1027,7 +1032,7 @@ impl StdioQwenWorkerClient {
     }
 
     /// Format an environment or inquirer observation envelope and prefill it into the worker's
-    /// KV / DeltaNet cache under `CartridgeBank::Base`.
+    /// KV / DeltaNet cache under `Prefill:ToolObs` (falling back to `CartridgeBank::Base`).
     pub fn prefill_observation(
         &mut self,
         _route: RouteTag,
@@ -1035,8 +1040,10 @@ impl StdioQwenWorkerClient {
     ) -> Result<Vec<u32>> {
         let raw_chunk = format_observation_wire_chunk(obs)?;
         let chunk = LotlNormalizedWireChunk::normalize(&raw_chunk, Some(obs.mode));
+        let obs_bank =
+            self.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
         self.prefill_chunk_typed(
-            CartridgeBank::Base,
+            obs_bank,
             PenOwner::HarnessPen,
             chunk,
             KvPrefillDisposition::AppendIntraTurnKv,
@@ -1049,66 +1056,6 @@ impl Drop for StdioQwenWorkerClient {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// Detect when `payload_buf` ends with an in-progress multi-token close-tag prefix (e.g. `"\n</"`,
-/// `"\n</sql"`, `"\n</to_"`) outside string literals so `CartridgeBank::ModePayload` detaches to
-/// `CartridgeBank::Base` from `close_0` onward rather than waiting until the final `">"` token.
-fn payload_ends_with_close_tag_prefix(payload_buf: &str, route: RouteTag) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev_backslash = false;
-    let bytes = payload_buf.as_bytes();
-    let mut i = 0usize;
-    let mut last_unquoted_lt_after_line_start: Option<usize> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if prev_backslash {
-                prev_backslash = false;
-            } else if b == b'\\' {
-                prev_backslash = true;
-            } else if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'<' if i == 0 || bytes[i - 1] == b'\n' => {
-                last_unquoted_lt_after_line_start = Some(i);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let Some(lt_idx) = last_unquoted_lt_after_line_start else {
-        return false;
-    };
-    let tail = &payload_buf[lt_idx..];
-    route
-        .accepted_close_tags()
-        .iter()
-        .any(|close_tag| tail.len() < close_tag.len() && close_tag.starts_with(tail))
 }
 
 /// Resolve the default cartridge label for the TUI header for a specific `model`, preferring
@@ -1145,26 +1092,116 @@ pub fn resolve_default_cartridge_label(cartridge: Option<&Path>) -> String {
     resolve_default_cartridge_label_for_model("Qwen/Qwen3.5-0.8B-Base", cartridge)
 }
 
+fn push_unique_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !roots.iter().any(|existing| existing == &candidate) {
+        roots.push(candidate);
+    }
+}
+
 fn candidate_asset_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(env_home) = std::env::var("PORTIA_HOME") {
-        if !env_home.trim().is_empty() {
-            roots.push(PathBuf::from(env_home.trim()));
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            push_unique_root(&mut roots, PathBuf::from(trimmed));
         }
     }
-    roots.push(PathBuf::from("."));
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique_root(&mut roots, cwd);
+    } else {
+        push_unique_root(&mut roots, PathBuf::from("."));
+    }
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            roots.push(ancestor.to_path_buf());
+        for ancestor in exe.ancestors().skip(1) {
+            push_unique_root(&mut roots, ancestor.to_path_buf());
+        }
+        if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
+            if canon_exe != exe {
+                for ancestor in canon_exe.ancestors().skip(1) {
+                    push_unique_root(&mut roots, ancestor.to_path_buf());
+                }
+            }
         }
     }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    if let Some(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    roots.push(workspace_root);
+    {
+        push_unique_root(&mut roots, workspace_root);
+    }
     roots
+}
+
+fn resolve_explicit_cartridge_against_roots(explicit: &Path) -> PathBuf {
+    if is_unpatched_base_cartridge_sentinel(explicit) || explicit.is_file() || explicit.is_absolute()
+    {
+        return explicit.to_path_buf();
+    }
+    candidate_asset_roots()
+        .into_iter()
+        .map(|r| r.join(explicit))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| explicit.to_path_buf())
+}
+
+fn resolve_worker_cartridge_path_with_roots(
+    roots: &[PathBuf],
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &WorkerLaunchOptions,
+) -> Result<PathBuf> {
+    let normalized_model = normalize_model_identifier(model);
+    let family = resolve_model_family(&normalized_model, options.model_family.as_deref())?;
+    let explicit = cartridge.map(Path::to_path_buf).or_else(|| {
+        std::env::var("PORTIA_CARTRIDGE_JSON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| PathBuf::from(s.trim()))
+    });
+    if let Some(exp_path) = explicit {
+        if is_unpatched_base_cartridge_sentinel(&exp_path) {
+            return Ok(exp_path);
+        }
+        if exp_path.is_file() {
+            return Ok(exp_path);
+        }
+        if exp_path.is_relative() {
+            if let Some(found) = roots
+                .iter()
+                .map(|r| r.join(&exp_path))
+                .find(|p| p.is_file())
+            {
+                return Ok(found);
+            }
+        }
+        return Err(ModelIdentityError::missing_cartridge(
+            normalized_model,
+            family.as_deref(),
+            Some(&exp_path),
+        )
+        .into());
+    }
+
+    for name in candidate_cartridge_filenames(family.as_deref()) {
+        if let Some(found) = roots
+            .iter()
+            .map(|r| r.join("artifacts").join(name))
+            .find(|p| p.is_file())
+        {
+            return Ok(found);
+        }
+    }
+    Err(ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), None).into())
+}
+
+fn resolve_worker_cartridge_path(
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &WorkerLaunchOptions,
+) -> Result<PathBuf> {
+    let roots = candidate_asset_roots();
+    resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)
 }
 
 /// Resolve structured `(python_executable, argv)` for spawning `scripts/portia_qwen_stdio_worker.py`.
@@ -1184,7 +1221,6 @@ fn resolve_worker_argv_with_options(
 ) -> Result<(String, Vec<String>)> {
     let roots = candidate_asset_roots();
     let normalized_model = normalize_model_identifier(model);
-    let family = resolve_model_family(&normalized_model, options.model_family.as_deref())?;
 
     let python_bin = std::env::var("PORTIA_PYTHON")
         .ok()
@@ -1223,30 +1259,8 @@ fn resolve_worker_argv_with_options(
         normalized_model.clone(),
     ];
 
-    let explicit = cartridge.map(Path::to_path_buf).or_else(|| {
-        std::env::var("PORTIA_CARTRIDGE_JSON")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| PathBuf::from(s.trim()))
-    });
-    let resolved_cart = explicit
-        .or_else(|| {
-            default_cartridge_filename(family.as_deref()).and_then(|name| {
-                roots
-                    .iter()
-                    .map(|r| r.join("artifacts").join(name))
-                    .find(|p| p.is_file())
-            })
-        })
-        .ok_or_else(|| ModelIdentityError::MissingCartridge {
-            model: normalized_model.clone(),
-        })?;
-    if !is_unpatched_base_cartridge_sentinel(&resolved_cart) && !resolved_cart.is_file() {
-        return Err(ModelIdentityError::MissingCartridge {
-            model: normalized_model,
-        }
-        .into());
-    }
+    let resolved_cart =
+        resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
     args.extend([
         "--cartridge-json".to_string(),
         resolved_cart.to_string_lossy().into_owned(),

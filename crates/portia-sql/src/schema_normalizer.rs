@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineError;
+use crate::grammar_trie::quote_sqlite_ident_if_needed;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
 use portia_core::TableSchema;
 
@@ -69,7 +70,7 @@ pub fn render_canonical_table_ddl(schema: &TableSchema, outgoing_fks: &[ForeignK
         } else {
             col.col_type.trim()
         };
-        let mut decl = format!("  {} {}", col.name, col_type);
+        let mut decl = format!("  {} {}", quote_sqlite_ident_if_needed(&col.name), col_type);
         if col.is_primary_key && !composite_pk {
             decl.push_str(" PRIMARY KEY");
         } else if !col.nullable() {
@@ -79,19 +80,25 @@ pub fn render_canonical_table_ddl(schema: &TableSchema, outgoing_fks: &[ForeignK
     }
 
     if composite_pk {
-        lines.push(format!("  PRIMARY KEY ({})", pk_cols.join(", ")));
+        let quoted_pks: Vec<String> = pk_cols
+            .iter()
+            .map(|c| quote_sqlite_ident_if_needed(c))
+            .collect();
+        lines.push(format!("  PRIMARY KEY ({})", quoted_pks.join(", ")));
     }
 
     for fk in outgoing_fks {
         lines.push(format!(
             "  FOREIGN KEY ({}) REFERENCES {}({})",
-            fk.child_col, fk.parent_table, fk.parent_col
+            quote_sqlite_ident_if_needed(&fk.child_col),
+            quote_sqlite_ident_if_needed(&fk.parent_table),
+            quote_sqlite_ident_if_needed(&fk.parent_col),
         ));
     }
 
     format!(
         "CREATE TABLE {} (\n{}\n);",
-        schema.table_name,
+        quote_sqlite_ident_if_needed(&schema.table_name),
         lines.join(",\n")
     )
 }

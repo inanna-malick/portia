@@ -1,4 +1,4 @@
-//! Upstream `sqlite.lark` specialization, SQLite keyword tables, and [`SqliteSchemaGrammarCartridge`].
+//! Upstream `sqlite.lark` specialization, SQLite keyword tables, and schema-parameterized `llguidance` lowering.
 
 use std::collections::BTreeSet;
 
@@ -13,64 +13,12 @@ pub const UPSTREAM_SQLITE_LARK_GRAMMAR: &str =
 /// SQLite's C parser (`SELECT order FROM ...`, `PRAGMA table_info(order);`), which MUST be quoted
 /// as `"kw"` or `` `kw` `` when used as a table or column name.
 pub const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
-    "add",
-    "all",
-    "alter",
-    "and",
-    "as",
-    "autoincrement",
-    "between",
-    "case",
-    "cast",
-    "check",
-    "collate",
-    "commit",
-    "constraint",
-    "create",
-    "default",
-    "deferrable",
-    "delete",
-    "distinct",
-    "drop",
-    "else",
-    "escape",
-    "except",
-    "exists",
-    "foreign",
-    "from",
-    "group",
-    "having",
-    "in",
-    "index",
-    "insert",
-    "intersect",
-    "into",
-    "is",
-    "isnull",
-    "join",
-    "limit",
-    "not",
-    "notnull",
-    "null",
-    "on",
-    "or",
-    "order",
-    "primary",
-    "raise",
-    "references",
-    "select",
-    "set",
-    "table",
-    "then",
-    "to",
-    "transaction",
-    "union",
-    "unique",
-    "update",
-    "using",
-    "values",
-    "when",
-    "where",
+    "add", "all", "alter", "and", "as", "autoincrement", "between", "case", "cast", "check",
+    "collate", "commit", "constraint", "create", "default", "deferrable", "delete", "distinct",
+    "drop", "else", "escape", "except", "exists", "foreign", "from", "group", "having", "in",
+    "index", "insert", "intersect", "into", "is", "isnull", "join", "limit", "not", "notnull",
+    "null", "on", "or", "order", "primary", "raise", "references", "select", "set", "table",
+    "then", "to", "transaction", "union", "unique", "update", "using", "values", "when", "where",
 ];
 
 /// Sorted list of the 66 non-reserved `K_*` keyword terminals defined in `grammars/upstream/sqlite.lark`
@@ -78,72 +26,14 @@ pub const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
 /// unquoted and quoted as identifiers, and which therefore require a rule-level `"kw"i` literal alongside
 /// the uppercase DFA terminal so `K_*` lexer priority in `sqlite.lark` does not shadow bare `kw`.
 pub(crate) const SQLITE_LARK_NONRESERVED_KEYWORDS: &[&str] = &[
-    "abort",
-    "action",
-    "after",
-    "analyze",
-    "asc",
-    "attach",
-    "before",
-    "begin",
-    "by",
-    "cascade",
-    "column",
-    "conflict",
-    "cross",
-    "current_date",
-    "current_time",
-    "current_timestamp",
-    "database",
-    "deferred",
-    "desc",
-    "detach",
-    "each",
-    "end",
-    "exclusive",
-    "explain",
-    "fail",
-    "for",
-    "full",
-    "glob",
-    "if",
-    "ignore",
-    "immediate",
-    "indexed",
-    "initially",
-    "inner",
-    "instead",
-    "key",
-    "left",
-    "like",
-    "match",
-    "natural",
-    "no",
-    "of",
-    "offset",
-    "outer",
-    "plan",
-    "pragma",
-    "query",
-    "recursive",
-    "regexp",
-    "reindex",
-    "release",
-    "rename",
-    "replace",
-    "restrict",
-    "right",
-    "rollback",
-    "row",
-    "savepoint",
-    "temp",
-    "temporary",
-    "trigger",
-    "vacuum",
-    "view",
-    "virtual",
-    "with",
-    "without",
+    "abort", "action", "after", "analyze", "asc", "attach", "before", "begin", "by", "cascade",
+    "column", "conflict", "cross", "current_date", "current_time", "current_timestamp", "database",
+    "deferred", "desc", "detach", "each", "end", "exclusive", "explain", "fail", "for", "full",
+    "glob", "if", "ignore", "immediate", "indexed", "initially", "inner", "instead", "key", "left",
+    "like", "match", "natural", "no", "of", "offset", "outer", "plan", "pragma", "query",
+    "recursive", "regexp", "reindex", "release", "rename", "replace", "restrict", "right",
+    "rollback", "row", "savepoint", "temp", "temporary", "trigger", "vacuum", "view", "virtual",
+    "with", "without",
 ];
 
 /// Return `true` if `ident` (unquoted) is a SQLite reserved keyword that SQLite rejects in
@@ -175,6 +65,18 @@ fn is_simple_ascii_sql_ident(ident: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Quote `ident` with standard SQLite double quotes (`"..."`, doubling internal `"`) iff `ident`
+/// is empty, contains non-simple-ASCII characters (`"user-id"`, `"first name"`), or collides with
+/// one of [`SQLITE_RESERVED_KEYWORDS`] (`"order"`, `"group"`, `"index"`, `"table"`, etc.).
+#[inline]
+pub(crate) fn quote_sqlite_ident_if_needed(ident: &str) -> String {
+    if is_simple_ascii_sql_ident(ident) && !is_sqlite_reserved_keyword(ident) {
+        ident.to_string()
+    } else {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+}
+
 fn escape_lark_regex_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for ch in s.chars() {
@@ -196,16 +98,11 @@ fn escape_lark_regex_literal(s: &str) -> String {
     out
 }
 
-/// Compile a deduplicated list of schema identifiers into `(rule_rhs, optional_terminal_def)` where:
-/// - All valid identifiers (including reserved keywords and special-character identifiers) are
-///   accepted in double-quoted (`"..."` with `""` escaping) and backtick-quoted (`` `...` `` with
-///   `` `` `` escaping) forms inside a single quote-factored uppercase Lark DFA terminal `terminal_name`,
-///   preventing both `llguidance` 2,000-item Earley row overflow and `ParserTooComplex` NFA blowup
-///   even on 60-table × 15-column (`900+` column) schemas.
-/// - Simple ASCII non-reserved identifiers are also accepted unquoted inside `terminal_name` (or as
-///   rule-level `"kw"i` literals when colliding with one of `sqlite.lark`'s 66 non-reserved `K_*` tokens).
-/// - SQLite's 58 reserved keywords (`order`, `group`, `select`, `where`, `table`, `index`, `limit`, `values`,
-///   etc.) are permitted ONLY in quoted form (`"order"` / `` `order` ``), matching SQLite's C parser.
+/// Compile a deduplicated list of schema identifiers into `(rule_rhs, optional_terminal_def)`:
+/// - Every identifier (including reserved keywords and special-character names) is accepted in
+///   `"..."` (`""` escaped) and `` `...` `` (`` `` `` escaped) inside `terminal_name`.
+/// - Simple ASCII non-reserved identifiers are also accepted unquoted (or as `"kw"i` literals for
+///   `sqlite.lark`'s 66 non-reserved `K_*` tokens); SQLite's 58 reserved keywords require quotes.
 pub(super) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
     idents: I,
     terminal_name: &str,
@@ -317,6 +214,11 @@ pub(super) fn specialize_sqlite_lark_for_schemas(
             "STRING_LITERAL \t: /'(?:[^'\\r\\n]|''){0,120}'/",
             1,
         )
+        .replacen(
+            "pragma_value : signed_number | name | STRING_LITERAL",
+            "pragma_value : table_name",
+            1,
+        )
         .replacen("table_name\t\t: any_name", &table_rule, 1)
         .replacen("column_name\t\t: any_name", &column_rule, 1);
 
@@ -354,15 +256,4 @@ pub fn compile_sqlite_lark_grammar_for_schemas(
         }
     };
     specialize_sqlite_lark_for_schemas(schemas, start_rule)
-}
-
-/// Context-specific SQLite schema grammar cartridge wrapping a slice of [`TableSchema`]s
-/// and implementing [`portia_core::relay::PayloadGrammarAutomaton`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SqliteSchemaGrammarCartridge<'a>(pub &'a [TableSchema]);
-
-impl portia_core::relay::PayloadGrammarAutomaton for SqliteSchemaGrammarCartridge<'_> {
-    fn grammar_cartridge_spec(&self, mode: portia_core::Mode) -> portia_core::GrammarCartridgeSpec {
-        compile_sqlite_lark_grammar_for_schemas(self.0, mode)
-    }
 }

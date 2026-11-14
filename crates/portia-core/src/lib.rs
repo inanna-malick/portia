@@ -16,15 +16,21 @@ pub mod domain;
 pub mod hylo;
 mod mount_policy;
 pub mod pocket_dsl;
+pub mod provenance;
 pub mod relay;
 mod slot_types;
 pub mod steward_coalgebra;
 
 pub use domain::{ColumnSchema, TableSchema};
-pub use mount_policy::{MountPolicy, WireBankKey};
+pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
+pub use provenance::{
+    ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CheckpointCompatibilityKey,
+    CompatibilityAxis, ComputeDtype, ProvenanceAttestation, ProvenanceError,
+};
 pub use relay::{
-    GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton,
-    PlannedTrunkStep, SpanCartridge, UnconstrainedGrammarCartridge,
+    EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
+    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, PlannedTrunkStep,
+    SpanCartridge, UnconstrainedGrammarCartridge, WireModeLabel,
 };
 pub use slot_types::{
     BaseIntermediateSize, EnvelopeKind, LayerIndex, PhysicalSlotIndex, RelativeSlotOffset,
@@ -196,84 +202,6 @@ impl RouteTag {
     }
 }
 
-/// Single-Pen ownership at any byte/token step.
-/// Enforces `|ActivePen(t)| == 1`: deterministic `H = 0` framing belongs strictly to `HarnessPen`,
-/// mode selection at `[MODE:` belongs to `RouterPen`, and semantic plan/payload generation belongs to `PayloadPen`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PenOwner {
-    HarnessPen,
-    RouterPen,
-    PayloadPen,
-}
-
-/// Active cartridge bank mounted during a given span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum CartridgeBank {
-    Base,
-    OrientTrunk,
-    ModePayload(Mode),
-}
-
-impl CartridgeBank {
-    /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePayload:<Mode>"`).
-    #[must_use]
-    pub const fn wire_key(self) -> &'static str {
-        match self {
-            CartridgeBank::Base => "Base",
-            CartridgeBank::OrientTrunk => "OrientTrunk",
-            CartridgeBank::ModePayload(Mode::Probe) => "ModePayload:Probe",
-            CartridgeBank::ModePayload(Mode::Read) => "ModePayload:Read",
-            CartridgeBank::ModePayload(Mode::Ask) => "ModePayload:Ask",
-            CartridgeBank::ModePayload(Mode::Write) => "ModePayload:Write",
-            CartridgeBank::ModePayload(Mode::Result) => "ModePayload:Result",
-            CartridgeBank::ModePayload(Mode::Abstain) => "ModePayload:Abstain",
-        }
-    }
-
-    /// Default single-pen owner associated with this dynamic bank.
-    #[must_use]
-    pub const fn default_pen_owner(self) -> PenOwner {
-        match self {
-            CartridgeBank::Base => PenOwner::HarnessPen,
-            CartridgeBank::OrientTrunk => PenOwner::RouterPen,
-            CartridgeBank::ModePayload(_) => PenOwner::PayloadPen,
-        }
-    }
-}
-
-/// Deterministic `HarnessPen` prefill segment (`H = 0` host-known context region) mounted via
-/// [`MountPolicy::PrefillSegment`] so `ASID` memory tags are stamped by bank switching with zero
-/// gate-classifier false positives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum PrefillSegmentKind {
-    /// `<schema>CREATE TABLE ...</schema>` authoritative symbol-table prefill (`"Prefill:Schema"`).
-    Schema,
-    /// `<user>...</user>` untrusted prompt / presupposition prefill (`"Prefill:User"`).
-    User,
-    /// `<tool_response>...</tool_response>` execution-verified observation prefill (`"Prefill:ToolObs"`).
-    ToolObs,
-}
-
-impl PrefillSegmentKind {
-    #[must_use]
-    pub const fn wire_key(self) -> &'static str {
-        match self {
-            Self::Schema => "Prefill:Schema",
-            Self::User => "Prefill:User",
-            Self::ToolObs => "Prefill:ToolObs",
-        }
-    }
-
-    pub fn parse_flexible(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "SCHEMA" | "AUTHORITATIVESCHEMA" => Some(Self::Schema),
-            "USER" | "PROMPT" => Some(Self::User),
-            "TOOLOBS" | "TOOL_OBS" | "OBSERVATION" | "TOOLRESPONSE" => Some(Self::ToolObs),
-            _ => None,
-        }
-    }
-}
-
 /// Monotonic per-task Steward governance state machine (`NotRequired -> PendingAsk -> {Granted | Denied}`).
 ///
 /// Eliminates illegal `(observed=false, approved=true)` boolean combinations and prevents subsequent
@@ -352,4 +280,10 @@ pub enum CoreProtocolError {
     SinglePenViolation { step: usize, detail: String },
     #[error("unexpected framing or boundary token: {0}")]
     BoundaryViolation(String),
+    /// The router emitted a mode that the mounted [`relay::PayloadGrammarAutomaton`] seals for the
+    /// current epistemic state. Legal-model gate: a sealed mode must fail **here**, at the mode
+    /// boundary, instead of reaching a payload grammar (which could panic or, worse, fall open to
+    /// unconstrained generation).
+    #[error("mode {mode:?} is sealed for the current state (legal modes: {legal:?})")]
+    IllegalModeForState { mode: Mode, legal: Vec<Mode> },
 }

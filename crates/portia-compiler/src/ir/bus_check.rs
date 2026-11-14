@@ -1,0 +1,203 @@
+//! `EpistemicBus` completeness, 3-case self-stamp inhibition law, & `(gqa_layer, kv_head, axis)`
+//! channel-collision verifier (`ir::bus_check`).
+
+use crate::discovery::gqa_bus::EpistemicAxis;
+use crate::error::V2CompilerError;
+use crate::ir::epistemic_bus::EpistemicBus;
+use crate::ir::regalloc::PendingWire;
+use crate::ir::{HostSpan, Organ, TriggerHandle};
+use portia_core::MountPolicy;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
+#[derive(Clone)]
+struct BusStampRef {
+    wire_idx: usize,
+    uid: usize,
+    label: String,
+    trigger: TriggerHandle,
+    mount: MountPolicy,
+    axis: EpistemicAxis,
+}
+
+#[derive(Clone)]
+struct BusReaderRef {
+    uid: usize,
+    label: String,
+    trigger: TriggerHandle,
+    mount: MountPolicy,
+    axes: Vec<EpistemicAxis>,
+}
+
+struct GatheredBus {
+    bus: EpistemicBus,
+    stamps: Vec<BusStampRef>,
+    readers: Vec<BusReaderRef>,
+}
+
+/// Validate all [`EpistemicBus`] invariants and inject Case-2 co-mounted self-stamp reader
+/// inhibition edges directly into `wires[*].inhibited_by_uids`.
+///
+/// Exact 3-Case Self-Stamp Inhibition Law (for every `(stamp s, reader r)` on the same `bus`):
+/// 1. `!s.mount.co_mounted_with(r.mount)`: `0` inhibition edges added (disjoint dynamic banks).
+/// 2. `s.mount.co_mounted_with(r.mount) && s.trigger != r.trigger`: auto-inhibit `s` by `r.uid`.
+/// 3. `s.mount.co_mounted_with(r.mount) && s.trigger == r.trigger`: fail-closed
+///    [`V2CompilerError::SelfInhibitingStampReaderConflict`].
+pub(crate) fn validate_buses_and_inject_self_inhibition(
+    wires: &mut [PendingWire],
+    labels_and_spans: &[(String, HostSpan)],
+    kv_group_sizes_by_gqa: Option<&BTreeMap<usize, usize>>,
+) -> Result<(), V2CompilerError> {
+    let mut buses: BTreeMap<NonZeroU64, GatheredBus> = BTreeMap::new();
+
+    for (idx, w) in wires.iter().enumerate() {
+        let (ref label, ref span) = labels_and_spans[idx];
+        match w.wire.organ() {
+            Organ::EpistemicStamp { bus, axis, .. } => {
+                let entry = buses.entry(bus.id()).or_insert_with(|| GatheredBus {
+                    bus: bus.clone(),
+                    stamps: Vec::new(),
+                    readers: Vec::new(),
+                });
+                verify_same_bus_geometry(&entry.bus, bus)?;
+                entry.stamps.push(BusStampRef {
+                    wire_idx: idx,
+                    uid: w.uid,
+                    label: label.clone(),
+                    trigger: w.wire.trigger(),
+                    mount: span.mount,
+                    axis: *axis,
+                });
+            }
+            Organ::EpistemicRead {
+                bus, projection, ..
+            } => {
+                projection.validate()?;
+                let entry = buses.entry(bus.id()).or_insert_with(|| GatheredBus {
+                    bus: bus.clone(),
+                    stamps: Vec::new(),
+                    readers: Vec::new(),
+                });
+                verify_same_bus_geometry(&entry.bus, bus)?;
+                entry.readers.push(BusReaderRef {
+                    uid: w.uid,
+                    label: label.clone(),
+                    trigger: w.wire.trigger(),
+                    mount: span.mount,
+                    axes: projection.iter().map(|(ax, _)| ax).collect(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Channel collision check across distinct `EpistemicBus` IDs keyed by `(gqa_layer, kv_head, axis)`:
+    // When `kv_group_sizes_by_gqa` is not yet provided (pre-model AST check), `grp = 1` still catches
+    // exact query-head + axis collisions; `lowering` re-runs with exact `gqa.kv_group_size()`.
+    let mut channel_owners: BTreeMap<(usize, usize, EpistemicAxis), (NonZeroU64, String)> =
+        BTreeMap::new();
+
+    for (&bus_id, gb) in &buses {
+        let gqa_layer = gb.bus.window().target_gqa().get();
+        let bus_name = gb.bus.to_string();
+        if gb.readers.is_empty() {
+            return Err(V2CompilerError::UnreadEpistemicBus {
+                bus: bus_name,
+                gqa_layer,
+            });
+        }
+
+        let mut stamped_axes = BTreeSet::new();
+        for (i, s1) in gb.stamps.iter().enumerate() {
+            stamped_axes.insert(s1.axis);
+            for s2 in &gb.stamps[i + 1..] {
+                if s1.axis == s2.axis
+                    && s1.trigger == s2.trigger
+                    && s1.mount.co_mounted_with(s2.mount)
+                {
+                    return Err(V2CompilerError::DuplicateCoMountedEpistemicStamp {
+                        bus: bus_name,
+                        axis: s1.axis.to_string(),
+                        trigger: s1.trigger.to_string(),
+                    });
+                }
+            }
+            let _ = s1.uid;
+            let _ = &s1.label;
+        }
+
+        for r in &gb.readers {
+            for &ax in &r.axes {
+                if !stamped_axes.contains(&ax) {
+                    return Err(V2CompilerError::UnstampedEpistemicAxis {
+                        bridge: bus_name,
+                        reader: r.label.clone(),
+                        axis: ax.to_string(),
+                    });
+                }
+            }
+        }
+
+        let kv_grp = kv_group_sizes_by_gqa
+            .and_then(|m| m.get(&gqa_layer).copied())
+            .unwrap_or(1)
+            .max(1);
+        for &ax in &stamped_axes {
+            for &qh in gb.bus.symbolic_copy_heads().as_slice() {
+                let kv_head = qh / kv_grp;
+                let key = (gqa_layer, kv_head, ax);
+                if let Some((prev_id, prev_name)) = channel_owners.get(&key) {
+                    if *prev_id != bus_id {
+                        return Err(V2CompilerError::EpistemicBusChannelCollision {
+                            gqa_layer,
+                            kv_head,
+                            axis: ax.to_string(),
+                            bus_a: prev_name.clone(),
+                            bus_b: bus_name,
+                        });
+                    }
+                } else {
+                    channel_owners.insert(key, (bus_id, bus_name.clone()));
+                }
+            }
+        }
+
+        // 3-Case Self-Stamp Inhibition Matrix:
+        let host_layer = gb.bus.host_mlp_layer().get();
+        for s in &gb.stamps {
+            for r in &gb.readers {
+                if !s.mount.co_mounted_with(r.mount) {
+                    continue;
+                }
+                if s.trigger == r.trigger {
+                    return Err(V2CompilerError::SelfInhibitingStampReaderConflict {
+                        bus: bus_name,
+                        trigger: s.trigger.to_string(),
+                        layer: host_layer,
+                    });
+                }
+                let inhibs = &mut wires[s.wire_idx].inhibited_by_uids;
+                if !inhibs.contains(&r.uid) {
+                    inhibs.push(r.uid);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_same_bus_geometry(expected: &EpistemicBus, actual: &EpistemicBus) -> Result<(), V2CompilerError> {
+    if expected.window() != actual.window()
+        || expected.symbolic_copy_heads() != actual.symbolic_copy_heads()
+    {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "EpistemicBus",
+            reason: format!(
+                "conflicting window/heads for bus id {} (`{expected}` vs `{actual}`)",
+                expected.id()
+            ),
+        });
+    }
+    Ok(())
+}

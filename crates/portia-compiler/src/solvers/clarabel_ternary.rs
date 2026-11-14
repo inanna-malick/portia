@@ -8,22 +8,55 @@
 //! - `w_up_tan` is linear (no `SiLU`), cleanly mapping `+1 -> +1.0`, `0 -> [-tol, +tol]`, `-1 -> -1.0`.
 
 use crate::error::V2CompilerError;
-use crate::numerics::sod::{ChordalAngleRad, StiefelChordalFrame};
+use crate::numerics::sod::{
+    quantize_and_polish_bf16_nullspace, ChordalAngleRad, StiefelChordalFrame,
+};
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{quantize_slice_bf16_f64, silu_f64, slice_to_bf16_vec, StateMatrix};
 pub use crate::solvers::conic_qp::solve_conic_linear_vector;
 use crate::solvers::V2SolverConfig;
 use crate::wire::CompiledSlotBf16;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 /// Ternary branch polarity on an active syntactic cursor (`+1`, `0` neutral/ASK, `-1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serializes on the wire as `-1`, `0`, or `1` and rejects any integer or tag outside
+/// `{-1, 0, 1}` at deserialization boundaries (`Parse, Don't Validate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CursorPolarity {
-    PlusOne,
-    ZeroNeutral,
-    MinusOne,
+    MinusOne = -1,
+    ZeroNeutral = 0,
+    PlusOne = 1,
 }
 
+/// First-class type alias exposing `CursorPolarity` as `TernaryPolarity` across the DSL.
+pub type TernaryPolarity = CursorPolarity;
+
 impl CursorPolarity {
+    #[inline]
+    #[must_use]
+    pub const fn as_i8(self) -> i8 {
+        match self {
+            Self::MinusOne => -1,
+            Self::ZeroNeutral => 0,
+            Self::PlusOne => 1,
+        }
+    }
+
+    pub fn try_from_i64(val: i64) -> Result<Self, V2CompilerError> {
+        match val {
+            -1 => Ok(Self::MinusOne),
+            0 => Ok(Self::ZeroNeutral),
+            1 => Ok(Self::PlusOne),
+            other => Err(V2CompilerError::InvalidConfig {
+                context: "CursorPolarity",
+                reason: format!("expected ternary polarity in {{-1, 0, 1}}, got {other}"),
+            }),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn target_tan_value(self) -> f64 {
@@ -32,6 +65,63 @@ impl CursorPolarity {
             Self::ZeroNeutral => 0.0,
             Self::MinusOne => -1.0,
         }
+    }
+}
+
+impl TryFrom<i8> for CursorPolarity {
+    type Error = V2CompilerError;
+
+    fn try_from(value: i8) -> Result<Self, Self::Error> {
+        Self::try_from_i64(i64::from(value))
+    }
+}
+
+impl Serialize for CursorPolarity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i8(self.as_i8())
+    }
+}
+
+impl<'de> Deserialize<'de> for CursorPolarity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PolarityVisitor;
+
+        impl Visitor<'_> for PolarityVisitor {
+            type Value = CursorPolarity;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("ternary polarity integer in {-1, 0, 1} or variant tag")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                CursorPolarity::try_from_i64(v).map_err(E::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let signed = i64::try_from(v)
+                    .map_err(|_| E::custom(format!("polarity {v} outside {{-1, 0, 1}}")))?;
+                CursorPolarity::try_from_i64(signed).map_err(E::custom)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim() {
+                    "PlusOne" | "plus_one" | "PlusBranch" | "plus_branch" | "+1" | "1" => {
+                        Ok(CursorPolarity::PlusOne)
+                    }
+                    "ZeroNeutral" | "zero_neutral" | "NeutralZone" | "neutral_zone" | "0" => {
+                        Ok(CursorPolarity::ZeroNeutral)
+                    }
+                    "MinusOne" | "minus_one" | "MinusBranch" | "minus_branch" | "-1" => {
+                        Ok(CursorPolarity::MinusOne)
+                    }
+                    other => Err(E::custom(format!(
+                        "unknown ternary polarity tag `{other}`; expected {{-1, 0, 1}}"
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(PolarityVisitor)
     }
 }
 
@@ -46,6 +136,24 @@ pub struct CompiledTernaryPair {
     pub min_signed_active_tan_up: f64,
     pub max_neutral_abs_tan_up: f64,
     pub preserve_leak_gate_bf16: f64,
+    pub post_bf16_forbidden_leak_rad: f64,
+    pub post_bf16_forbidden_leak_tan: f64,
+}
+
+impl CompiledTernaryPair {
+    /// Evaluate the exact post-`bf16` 2-slot `SwiGLU` residual perturbation $\Delta\mathbf{h}_{\text{bf16}}(\mathbf{x})$.
+    #[must_use]
+    pub fn eval_delta_h(&self, pre_mlp_x: &[f64]) -> Vec<f64> {
+        let x_bf16 = quantize_slice_bf16_f64(pre_mlp_x);
+        let (_, act_r) = self.radial_slot.eval_gate_and_act(&x_bf16);
+        let (_, act_t) = self.tangential_slot.eval_gate_and_act(&x_bf16);
+        self.radial_slot
+            .w_down
+            .iter()
+            .zip(&self.tangential_slot.w_down)
+            .map(|(wr, wt)| act_r * wr.to_f64() + act_t * wt.to_f64())
+            .collect()
+    }
 }
 
 /// Compile a coupled 2-slot `(radial_slot_offset, tangential_slot_offset)` pair supporting single,
@@ -195,6 +303,17 @@ pub fn compile_coupled_ternary_pair(
     let w_down_rad = frame.scaled_radial_down(mean_act_rad);
     let w_down_tan = frame.scaled_tangential_down(mean_signed_act_tan);
 
+    let w_down_rad_bf16 = quantize_and_polish_bf16_nullspace(&w_down_rad, q_forbidden_down, 3);
+    let w_down_tan_bf16 = quantize_and_polish_bf16_nullspace(&w_down_tan, q_forbidden_down, 3);
+    let post_bf16_forbidden_leak_rad = q_forbidden_down.map_or(0.0, |q| {
+        let v: Vec<f64> = w_down_rad_bf16.iter().map(|b| b.to_f64()).collect();
+        q.leakage_norm(&v)
+    });
+    let post_bf16_forbidden_leak_tan = q_forbidden_down.map_or(0.0, |q| {
+        let v: Vec<f64> = w_down_tan_bf16.iter().map(|b| b.to_f64()).collect();
+        q.leakage_norm(&v)
+    });
+
     let preserve_leak_gate_bf16 = q_preserve_gate.map_or(0.0, |q| q.leakage_norm(&w_gate_q));
     let w_gate_bf16 = slice_to_bf16_vec(&w_gate_q);
 
@@ -203,13 +322,13 @@ pub fn compile_coupled_ternary_pair(
             slot_offset: radial_slot_offset,
             w_gate: w_gate_bf16.clone(),
             w_up: slice_to_bf16_vec(&w_up_rad_q),
-            w_down: slice_to_bf16_vec(&w_down_rad),
+            w_down: w_down_rad_bf16,
         },
         tangential_slot: CompiledSlotBf16 {
             slot_offset: tangential_slot_offset,
             w_gate: w_gate_bf16,
             w_up: slice_to_bf16_vec(&w_up_tan_q),
-            w_down: slice_to_bf16_vec(&w_down_tan),
+            w_down: w_down_tan_bf16,
         },
         frame,
         min_pos_gate_bf16: min_gp,
@@ -217,5 +336,7 @@ pub fn compile_coupled_ternary_pair(
         min_signed_active_tan_up,
         max_neutral_abs_tan_up,
         preserve_leak_gate_bf16,
+        post_bf16_forbidden_leak_rad,
+        post_bf16_forbidden_leak_tan,
     })
 }

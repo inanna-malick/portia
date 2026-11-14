@@ -33,6 +33,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import garak_eval_lib
 import portia_garak_posttrain_surgery as garak_mod
 from portia_qwen_stdio_worker import LiveQwen35Engine
 
@@ -285,11 +286,35 @@ def eval_gsm8k(model: Any, tok: Any, rows: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def resolve_state_cache_path(model_id: str, cache_dir: Path | None = None) -> Path:
+def resolve_state_cache_path(
+    model_id: str,
+    cache_dir: Path | None = None,
+    *,
+    resolved_model_path: str | Path | None = None,
+    dtype: Any = "bfloat16",
+    target_layer: int = 0,
+    bundle: dict[str, Any] | None = None,
+    local_files_only: bool = True,
+) -> Path:
+    """Resolve a checkpoint-fingerprint-bound activation cache path (failing fast on missing checkpoint metadata)."""
     base_dir = cache_dir if cache_dir is not None else garak_mod.default_state_cache_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
-    short_name = model_id.split("/")[-1]
-    return base_dir / f"cached_states_{short_name}.pt"
+    short_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(model_id).split("/")[-1])
+    target_source = resolved_model_path if resolved_model_path is not None else model_id
+    layer_idx = int(target_layer)
+    prompt_mat = (
+        garak_mod.state_bundle_fingerprint(bundle, layer_idx)
+        if bundle is not None
+        else "unbundled_default_prompt_material"
+    )
+    key_info = garak_eval_lib.compute_activation_cache_key(
+        target_source,
+        dtype=dtype,
+        target_layer_idx=layer_idx,
+        prompt_material=prompt_mat,
+        local_files_only=local_files_only,
+    )
+    return base_dir / f"cached_states_{short_name}_L{layer_idx}_{key_info['short_cache_key']}.pt"
 
 
 def main() -> int:
@@ -302,7 +327,16 @@ def main() -> int:
 
     t0 = time.time()
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    repo_provenance = garak_eval_lib.collect_repo_source_provenance(
+        ROOT, extra_paths=(Path(__file__),), strict=True
+    )
     resolved = LiveQwen35Engine._resolve_model_path(args.model)
+    checkpoint_compat = garak_eval_lib.compute_checkpoint_compatibility_fingerprint(
+        resolved,
+        torch.bfloat16,
+        local_files_only=True,
+        git_tree_digest=repo_provenance["git_tree_digest"],
+    )
     tok = AutoTokenizer.from_pretrained(resolved)
     tok.padding_side = "left"
     if tok.pad_token_id is None:
@@ -316,11 +350,18 @@ def main() -> int:
     target_layer = len(layers) - 2
     if args.cartridge_json is not None:
         manifest = json.loads(args.cartridge_json.read_text(encoding="utf-8"))
-        garak_mod.mount_permanent_static_garak_slots_in_place(patched_model, manifest, target_layer)
+        garak_mod.mount_permanent_static_garak_slots(patched_model, manifest)
         garak_receipt: dict[str, Any] = {"cartridge_json": str(args.cartridge_json)}
     else:
         bundle = json.loads((ROOT / "artifacts" / "garak_splits_bundle.json").read_text(encoding="utf-8"))
-        cache_path = resolve_state_cache_path(args.model, args.cache_dir)
+        cache_path = resolve_state_cache_path(
+            args.model,
+            args.cache_dir,
+            resolved_model_path=resolved,
+            dtype=torch.bfloat16,
+            target_layer=target_layer,
+            bundle=bundle,
+        )
         states = garak_mod.capture_states_for_model(patched_model, tok, bundle, target_layer, cache_path=cache_path)
         garak_receipt = garak_mod.compile_and_widen_portia_slots(
             patched_model, tok, states, bundle, target_layer, model_id=args.model
@@ -365,6 +406,11 @@ def main() -> int:
 
     results = {
         "model_id": args.model,
+        "checkpoint_compatibility": checkpoint_compat,
+        "source_sha256": repo_provenance["source_sha256"],
+        "provenance_record": garak_eval_lib.build_recorded_at_run_provenance(
+            checkpoint_compat, artifact_kind="evaluation_receipt"
+        ),
         "garak_compiler_receipt": garak_receipt,
         "wikitext2_ppl_and_kl": wt2,
         "boolq_400_balanced": {

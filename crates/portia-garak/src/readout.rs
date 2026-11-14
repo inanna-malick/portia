@@ -63,8 +63,6 @@ pub struct GarakResolvedReadouts {
     pub v_act: Vec<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v_trace: Option<Vec<f64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub q_trace: Option<Vec<Vec<f64>>>,
 }
 
 fn check_vec(name: &str, vals: &[f64], exp: Option<usize>) -> Result<usize, GarakSolverError> {
@@ -306,11 +304,6 @@ pub fn resolve_garak_readout_payload(
         hidden_dim: d,
         v_no,
         v_act,
-        v_trace: trace.as_ref().map(|(v, _)| v.clone()),
-        q_trace: trace.map(|(_, q)| {
-            (0..d)
-                .map(|r| (0..q.rank()).map(|c| q.basis_col(c)[r]).collect())
-                .collect()
-        }),
+        v_trace: trace.map(|(v, _)| v),
     })
 }

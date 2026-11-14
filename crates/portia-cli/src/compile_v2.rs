@@ -11,6 +11,12 @@ pub(crate) mod derive_bindings;
 mod geometry;
 mod model_tables;
 mod obligations;
+mod on_cursor;
+pub(crate) mod sources;
+#[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
+mod scale_tests_multiscale;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +25,8 @@ use crate::compile::{
     SchemaGovernanceColumns,
 };
 use anyhow::{bail, Context, Result};
-use portia_compiler::lowering::compile_intent_program;
+use portia_compiler::ir::regalloc::AllocatedWireLeaf;
+use portia_compiler::lowering::compile_circuit;
 use portia_compiler::numerics::normalize_unit_vec;
 use portia_compiler::wire::{WireCartridgeHeader, WireCartridgeManifestJson};
 use portia_core::{CartridgeBank, MountPolicy};
@@ -46,8 +53,30 @@ pub fn compile_cartridge_v2_with_governance(
     )?;
 
     let mut lowered = geometry::build_v2_intent_and_geometry(&prep)?;
-    let compiled = compile_intent_program(&lowered.expr, &lowered.captures, &lowered.geom)
-        .context("portia-compiler compile_intent_program failed")?;
+    let compiled = compile_circuit(&lowered.circuit, &lowered.registry, &lowered.geom)
+        .context("portia-compiler compile_circuit failed")?;
+
+    // Enforce the compiler's own strict post-solve audit *before* the wire verifier's receipt
+    // replaces it: the compressed-prototype `-7.95` reverse-bias ceiling (`SiLU(-7.95) = -0.0027`)
+    // and the polarity-conditioned `>= 0.5` push cosine are strictly tighter than the raw-row wire
+    // bounds, so a cartridge that fails them must not ship with a `bisimulation_holds: true` stamp.
+    let compiler_rcpt = compiled
+        .manifest
+        .bisimulation_receipt
+        .as_ref()
+        .context("portia-compiler emitted no bisimulation_receipt")?;
+    if !compiler_rcpt.bisimulation_holds {
+        bail!(
+            "portia-compiler strict prototype audit failed (bisimulation_holds=false): \
+             min_pos_gate={:.3} (>= 0.5), max_neg_gate={:.3} (<= -7.95), \
+             min_pos_chordal_cosine={:.4} (>= 0.5), positive_rows={}, negative_rows={}",
+            compiler_rcpt.min_positive_gate_pre_silu,
+            compiler_rcpt.max_negative_gate_pre_silu,
+            compiler_rcpt.min_positive_chordal_cosine,
+            compiler_rcpt.positive_rows_checked,
+            compiler_rcpt.negative_rows_checked,
+        );
+    }
 
     let capture_sha256 = format!("{:x}", Sha256::digest(prep.raw_json.as_bytes()));
     let mut cartridge = compiled.manifest;
@@ -61,48 +90,12 @@ pub fn compile_cartridge_v2_with_governance(
         .verify_schema_integrity()
         .context("WireCartridgeManifestJson failed verify_schema_integrity()")?;
 
-    // Align bisimulation obligation slot bounds to `regalloc`'s assigned physical slots
-    // and populate 1-slot `DeltaNetRollbackScrub` `v_target` from its compiled `w_down` column:
-    let mut bisim_obligations: Vec<PipeSlotObligationSpec> =
-        Vec::with_capacity(compiled.allocated.len());
-    for alloc in &compiled.allocated {
-        let mut ob = lowered
-            .resolved_obligations_by_rule
-            .remove(&alloc.rule.name)
-            .with_context(|| format!("missing obligation record for rule {}", alloc.rule.name))?;
-        let abs_lo = prep.base_inter + alloc.rel_slot_lo;
-        let abs_hi = prep.base_inter + alloc.rel_slot_hi;
-        ob.slot_lo = abs_lo;
-        ob.slot_hi = abs_hi;
-
-        if ob.v_target.is_empty() {
-            let layer_key = alloc.host_mlp_layer.to_string();
-            let entries = match alloc.rule.mount_policy {
-                MountPolicy::PermanentStatic => cartridge.permanent_static.get(&layer_key),
-                MountPolicy::DynamicBank(_)
-                | MountPolicy::ModePlan(_)
-                | MountPolicy::PrefillSegment(_) => cartridge
-                    .banks
-                    .get(&alloc.wire_bank_key)
-                    .and_then(|m| m.get(&layer_key)),
-            };
-            if let Some(entry) = entries.and_then(|es| {
-                es.iter()
-                    .find(|e| e.slot_lo == abs_lo && e.slot_hi == abs_hi)
-            }) {
-                let raw_down: Vec<f64> = entry
-                    .w_down
-                    .iter()
-                    .map(|row| f64::from(row.first().copied().unwrap_or(0.0)))
-                    .collect();
-                ob.v_target = normalize_unit_vec(&raw_down).ok_or_else(|| {
-                    anyhow::anyhow!("degenerate w_down on 1-slot rule {}", alloc.rule.name)
-                })?;
-            }
-        }
-        bisim_obligations.push(ob);
-    }
-
+    let bisim_obligations = bisimulation_obligations_from_compile(
+        &prep,
+        &mut lowered,
+        &compiled.allocated,
+        &cartridge,
+    )?;
     let bisim_receipt =
         verify_wire_cartridge_bisimulation(&cartridge, &prep.capture, &bisim_obligations)
             .context("WireCartridgeManifestJson failed verify_wire_cartridge_bisimulation()")?;
@@ -145,14 +138,60 @@ pub fn compile_cartridge_v2_with_governance(
         active_modes: prep.active_modes,
         guarded_rules: prep.guarded_rules,
         rule_state_bindings: prep.rule_state_bindings,
-        bisimulation_verified: bisim_receipt.bisimulation_holds,
-        min_positive_gate_pre_silu: bisim_receipt.min_positive_gate_pre_silu,
-        max_negative_gate_pre_silu: bisim_receipt.max_negative_gate_pre_silu,
-        min_positive_chordal_cosine: bisim_receipt.min_positive_chordal_cosine,
-        max_negative_swiglu_leak_l2: bisim_receipt.max_negative_swiglu_leak_l2,
-        decoded_mode_matches: bisim_receipt.decoded_mode_matches,
-        residual_source: bisim_receipt.residual_source,
+        bisim: bisim_receipt,
     };
 
     Ok((cartridge, provenance))
+}
+
+/// Build the `verify_wire_cartridge_bisimulation` obligation set for a compiled program: align each
+/// obligation's slot bounds to `regalloc`'s assigned physical slots and populate 1-slot
+/// `DeltaNetRollbackScrub` `v_target` from its compiled `w_down` column. Crate-visible so tests can
+/// re-run the wire verifier independently of the compile path.
+pub(crate) fn bisimulation_obligations_from_compile(
+    prep: &obligations::PreparedV2CompileSpec,
+    lowered: &mut geometry::LoweredV2ProgramInputs,
+    allocated: &[AllocatedWireLeaf],
+    cartridge: &WireCartridgeManifestJson,
+) -> Result<Vec<PipeSlotObligationSpec>> {
+    let mut bisim_obligations: Vec<PipeSlotObligationSpec> = Vec::with_capacity(allocated.len());
+    for alloc in allocated {
+        let mut ob = lowered
+            .resolved_obligations_by_rule
+            .remove(&alloc.label)
+            .with_context(|| format!("missing obligation record for rule {}", alloc.label))?;
+        let abs_lo = prep.base_inter + alloc.rel_slot_lo;
+        let abs_hi = prep.base_inter + alloc.rel_slot_hi;
+        ob.slots = crate::compile::SlotRange::try_new(abs_lo, abs_hi)
+            .with_context(|| format!("invalid allocated slot span [{abs_lo}..{abs_hi})"))?;
+
+        if ob.v_target.is_empty() {
+            let layer_key = portia_core::LayerIndex::new(alloc.host_mlp_layer);
+            let entries = match alloc.span.mount {
+                MountPolicy::PermanentStatic => cartridge.permanent_static.get(&layer_key),
+                MountPolicy::DynamicBank(_) => cartridge
+                    .banks
+                    .get(&alloc.wire_bank_key)
+                    .and_then(|m| m.get(&layer_key)),
+            };
+            if let Some(entry) = entries.and_then(|es| {
+                es.iter()
+                    .find(|e| e.slot_lo == abs_lo && e.slot_hi == abs_hi)
+            }) {
+                let raw_down: Vec<f64> = entry
+                    .w_down
+                    .iter()
+                    .map(|row| {
+                        f64::from(row.get(1).or_else(|| row.first()).copied().unwrap_or(0.0))
+                    })
+                    .collect();
+                ob.v_target = normalize_unit_vec(&raw_down).ok_or_else(|| {
+                    anyhow::anyhow!("degenerate w_down on upstream rule {}", alloc.label)
+                })?;
+            }
+        }
+        bisim_obligations.push(ob);
+    }
+
+    Ok(bisim_obligations)
 }

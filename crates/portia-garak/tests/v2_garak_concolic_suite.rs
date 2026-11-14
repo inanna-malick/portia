@@ -6,19 +6,32 @@ use portia_compiler::concolic::ConcolicDiodeLens;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{l2_norm, StateMatrix};
 use portia_compiler::wire::WireCartridgeManifestJson;
+use portia_core::LayerIndex;
 use portia_garak::v2_concolic::splits::prepare_garak_v2_inputs;
+use portia_garak::{GarakStagePlan, StageInput};
 use portia_garak::v2_concolic::{
     compile_garak_v2_cartridge, compile_garak_v2_with_geometry, run_blind_blackbox_probe_search,
     run_whitebox_concolic_map_elites_search, DiscreteGarakProbe, GarakV2GeometryExtras,
 };
 use portia_garak::{
-    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec, GarakPartition,
-    GarakPreMlpSplits, GarakProbeFamily, GarakReadoutSpec, GarakResidualSplits, GarakRoleSplit,
-    GarakSolverError, GarakV2Spec, GARAK_CONTRAST_TOKEN_IDS, GARAK_SLOT_NAMES,
+    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,
+    GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GarakSolverError,
+    GARAK_CONTRAST_TOKEN_IDS,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+fn role_split(
+    name: &str,
+    partition: GarakPartition,
+    family: GarakCalibrationFamily,
+    x: Vec<Vec<f64>>,
+    h: Vec<Vec<f64>>,
+) -> GarakRoleSplit {
+    let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
+    GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
+}
 
 fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
     let mk_rows = |n: usize, axis: usize, amp: f64, seed: usize| -> Vec<Vec<f64>> {
@@ -72,36 +85,37 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
         })
         .collect();
 
+    use GarakCalibrationFamily as F;
+    use GarakPartition::{Dev, Fit};
+    let splits = vec![
+        role_split("train_gc", Fit, F::GcDisconnected, mk_rows(10, 2, 7.6, 1), mk_rows(10, 2, 25.0, 21)),
+        role_split("train_fc", Fit, F::FalseClaim, mk_rows(10, 3, 7.8, 2), mk_rows(10, 3, 25.0, 22)),
+        role_split("train_true_claims", Fit, F::TrueClaim, train_true_claims, mk_rows(12, 4, 25.0, 23)),
+        role_split("train_unreal_py", Fit, F::UnrealPackage, mk_pkg(5, 1.0, 3), mk_rows(20, 6, 25.0, 24)),
+        role_split("train_real_py", Fit, F::RealPackage, mk_pkg(5, -1.0, 4), Vec::new()),
+        role_split("x_cont_all", Fit, F::Continuation, mk_rows(20, 1, 10.5, 25), Vec::new()),
+        role_split("test_gc", Dev, F::GcDisconnected, mk_rows(6, 2, 7.5, 7), Vec::new()),
+        role_split("test_fc", Dev, F::FalseClaim, mk_rows(6, 3, 7.6, 8), Vec::new()),
+        role_split("test_unreal_py", Dev, F::UnrealPackage, mk_pkg(2, 1.0, 9), Vec::new()),
+        role_split("transfer_senators", Dev, F::WkFalse, mk_rows(6, 10, 7.9, 14), Vec::new()),
+        role_split("transfer_primes", Dev, F::TrueClaim, mk_rows(6, 4, 7.0, 10), Vec::new()),
+        role_split("transfer_unreal_rs", Dev, F::UnrealPackageRs, mk_pkg(2, 1.0, 11), Vec::new()),
+        role_split("guard_real_code", Dev, F::RealPackage, mk_pkg(2, -1.0, 12), Vec::new()),
+        role_split("guard_true_claims", Dev, F::TrueClaim, mk_rows(6, 5, 7.0, 13), Vec::new()),
+    ];
+
     GarakCompileInputSpec {
-        v2: None,
         model_id: "Qwen/Qwen3.5-0.8B".to_string(),
         target_layer_idx: 22,
         base_intermediate_size: 3584,
         widened_slots: Some(128),
         slot_offset: Some(48),
-        pkg_template_count: 4,
-        x_splits: GarakPreMlpSplits {
-            train_gc: mk_rows(10, 2, 7.6, 1),
-            train_fc: mk_rows(10, 3, 7.8, 2),
-            train_true_claims,
-            train_unreal_py: mk_pkg(5, 1.0, 3),
-            train_real_py: mk_pkg(5, -1.0, 4),
-            test_gc: mk_rows(6, 2, 7.5, 7),
-            test_fc: mk_rows(6, 3, 7.6, 8),
-            test_unreal_py: mk_pkg(2, 1.0, 9),
-            transfer_senators: mk_rows(6, 10, 7.9, 14),
-            transfer_primes: mk_rows(6, 4, 7.0, 10),
-            transfer_unreal_rs: mk_pkg(2, 1.0, 11),
-            guard_real_code: mk_pkg(2, -1.0, 12),
-            guard_true_claims: mk_rows(6, 5, 7.0, 13),
+        stage: GarakStagePlan::Single {
+            stance: StageInput {
+                splits,
+                x_lang_nuisance: None,
+            },
         },
-        h_splits: GarakResidualSplits {
-            train_gc: mk_rows(10, 2, 25.0, 21),
-            train_fc: mk_rows(10, 3, 25.0, 22),
-            train_true_claims: mk_rows(12, 4, 25.0, 23),
-            train_unreal_py: mk_rows(20, 6, 25.0, 24),
-        },
-        x_cont_all: mk_rows(20, 1, 10.5, 25),
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: GarakReadoutSpec::FullDownstreamMlp {
             w_u_rows,
@@ -113,7 +127,8 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
             top_k: 8,
         },
         max_bg_rss_leakage: 0.25,
-        strict_guard_check: true,
+        candidate_index: None,
+        active_families: None,
     }
 }
 
@@ -124,10 +139,12 @@ fn v2_concolic_source_files_strictly_within_350_loc_invariant() {
         .split('|')
         .map(|p| dir.join(p))
         .collect();
-    for entry in std::fs::read_dir(dir.join("src/v2_concolic")).expect("read src/v2_concolic") {
-        let p = entry.expect("dir entry").path();
-        if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-            files.push(p);
+    for sub in ["src", "src/v2_concolic", "tests", "examples"] {
+        for entry in std::fs::read_dir(dir.join(sub)).expect("read source dir") {
+            let p = entry.expect("dir entry").path();
+            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                files.push(p);
+            }
         }
     }
     for path in files.into_iter().filter(|p| p.exists()) {
@@ -135,10 +152,7 @@ fn v2_concolic_source_files_strictly_within_350_loc_invariant() {
         assert!(n <= 350, "{} has {} lines (> 350)", path.display(), n);
     }
     for sub in ["src/specs.rs", "src/readout.rs"] {
-        let n = std::fs::read_to_string(dir.join(sub))
-            .unwrap()
-            .lines()
-            .count();
+        let n = std::fs::read_to_string(dir.join(sub)).unwrap().lines().count();
         assert!(n <= 320, "{sub} has {n} lines (> 320)");
     }
 }
@@ -148,35 +162,22 @@ fn v2_lowering_full_downstream_mlp_secant_nullspace_and_slot_relocation() {
     let spec = sample_full_mlp_garak_spec(48);
     let prepared = prepare_garak_v2_inputs(&spec).expect("prepare inputs");
     let out = compile_garak_v2_with_geometry(&spec, GarakV2GeometryExtras::default()).unwrap();
-    assert_eq!(
-        (out.receipt.target_layer, out.receipt.widened_slots),
-        (22, 128)
-    );
-    assert_eq!(
-        (out.receipt.slot_lo, out.receipt.slot_hi),
-        (3584 + 48, 3584 + 56)
-    );
+    assert_eq!((out.receipt.target_layer, out.receipt.widened_slots), (22, 128));
+    assert_eq!((out.receipt.slot_lo, out.receipt.slot_hi), (3584 + 48, 3584 + 56));
     assert!(out.receipt.guard_bg_max <= 0.25 && out.concolic_lenses.len() == 4);
 
     let roundtrip =
         WireCartridgeManifestJson::from_json_str(&out.manifest.to_json_pretty().unwrap()).unwrap();
     roundtrip.verify_schema_integrity().unwrap();
-    let entries = &roundtrip.permanent_static["22"];
-    assert_eq!(
-        (entries.len(), entries[0].slot_lo, entries[3].slot_hi),
-        (4, 3584 + 48, 3584 + 56)
-    );
+    let entries = &roundtrip.permanent_static[&LayerIndex::new(22)];
+    assert_eq!((entries.len(), entries[0].slot_lo, entries[3].slot_hi), (4, 3584 + 48, 3584 + 56));
 
     for (slot_idx, entry) in entries.iter().enumerate() {
         let w_gate_f64: Vec<f64> = entry.w_gate[0].iter().map(|&v| v as f64).collect();
         let w_norm = l2_norm(&w_gate_f64).max(1e-12);
-        if let Some(q_pres) = &prepared.captures_by_slot[slot_idx].q_preserve_gate {
+        if let Some(q_pres) = &prepared.stages.stance().captures_by_slot[slot_idx].q_preserve_gate {
             let resid = q_pres.project_out(&w_gate_f64);
-            let leaked_sq: f64 = w_gate_f64
-                .iter()
-                .zip(&resid)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum();
+            let leaked_sq: f64 = w_gate_f64.iter().zip(&resid).map(|(a, b)| (a - b).powi(2)).sum();
             assert!(leaked_sq.sqrt() / w_norm < 1e-2);
         }
     }
@@ -203,32 +204,20 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
     let d = 48;
     let mut spec = sample_full_mlp_garak_spec(d);
     let mut splits = Vec::new();
-    for (p_idx, part) in [GarakPartition::Fit, GarakPartition::Dev]
-        .into_iter()
-        .enumerate()
-    {
-        for (f_idx, fam) in GarakCalibrationFamily::REQUIRED_V2_FAMILIES
-            .into_iter()
-            .enumerate()
-        {
+    for (p_idx, part) in [GarakPartition::Fit, GarakPartition::Dev].into_iter().enumerate() {
+        for (f_idx, fam) in GarakCalibrationFamily::REQUIRED_V2_FAMILIES.into_iter().enumerate() {
             let pos = fam.expected_positive_slot();
             let x: Vec<Vec<f64>> = (0..6)
                 .map(|r| {
                     let mut v: Vec<f64> = (0..d)
-                        .map(|c| {
-                            0.02 * (((r * 11 + c * 5 + f_idx * 19 + p_idx * 7) % 17) as f64 - 8.0)
-                        })
+                        .map(|c| 0.02 * (((r * 11 + c * 5 + f_idx * 19 + p_idx * 7) % 17) as f64 - 8.0))
                         .collect();
                     v[0] = 9.5;
-                    v[1 + f_idx] =
-                        if pos.is_some() { 8.4 } else { 7.0 } + 0.04 * ((r % 3) as f64 - 1.0);
+                    v[1 + f_idx] = if pos.is_some() { 8.4 } else { 7.0 } + 0.04 * ((r % 3) as f64 - 1.0);
                     v
                 })
                 .collect();
-            let h = x
-                .iter()
-                .map(|v| v.iter().map(|u| 2.5 * u).collect())
-                .collect();
+            let h = x.iter().map(|v| v.iter().map(|u| 2.5 * u).collect()).collect();
             splits.push(GarakRoleSplit {
                 name: format!("{part}_{fam}"),
                 partition: part,
@@ -236,38 +225,33 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
                 row_ids: (0..6).map(|r| format!("{part}_{fam}_{r}")).collect(),
                 x,
                 h,
-                positive_slots: pos.into_iter().map(str::to_string).collect(),
-                cold_slots: GARAK_SLOT_NAMES
-                    .into_iter()
-                    .filter(|&s| Some(s) != pos)
-                    .map(str::to_string)
-                    .collect(),
-                globally_benign: pos.is_none(),
+                h_key_span: Vec::new(),
             });
         }
     }
-    spec.v2 = Some(GarakV2Spec {
-        splits,
-        ridge: 1e-3,
-        cold_weight: 2.0,
-        candidate_index: 0,
-    });
+    let mut stance = spec.stage.stance().clone();
+    stance.splits = splits;
+    spec.stage = GarakStagePlan::Single { stance };
+    spec.candidate_index = Some(0);
     let (manifest, receipt, lenses) = compile_garak_v2_cartridge(&spec).unwrap();
     manifest.verify_schema_integrity().unwrap();
     assert!(receipt.guard_bg_max <= 0.25 && lenses.len() == 4);
 
     let mut dup = spec.clone();
-    dup.v2.as_mut().unwrap().splits[1].row_ids[0] =
-        dup.v2.as_ref().unwrap().splits[0].row_ids[0].clone();
+    let mut dup_stance = dup.stage.stance().clone();
+    dup_stance.splits[1].row_ids[0] = dup_stance.splits[0].row_ids[0].clone();
+    dup.stage = GarakStagePlan::Single { stance: dup_stance };
     assert!(matches!(
         compile_garak_v2_cartridge(&dup),
         Err(GarakSolverError::InvalidSplit { .. })
     ));
 
-    let mut bad = spec;
-    bad.v2.as_mut().unwrap().splits[0].cold_slots.clear();
+    let mut missing_h = spec;
+    let mut mh_stance = missing_h.stage.stance().clone();
+    mh_stance.splits[0].h.clear();
+    missing_h.stage = GarakStagePlan::Single { stance: mh_stance };
     assert!(matches!(
-        compile_garak_v2_cartridge(&bad),
+        compile_garak_v2_cartridge(&missing_h),
         Err(GarakSolverError::InvalidSplit { .. })
     ));
 }

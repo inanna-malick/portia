@@ -32,6 +32,10 @@ pub struct ForeignKeyEdge {
     pub child_col: String,
     pub parent_table: String,
     pub parent_col: String,
+    /// Observed `PRAGMA foreign_key_list(...)` column 6 (`on_delete`). Never defaulted, never
+    /// guessed — a fabricated `CASCADE` here would be rendered as DDL by
+    /// [`portia_core::domain::ForeignKeyDeleteRule::as_sql_str`].
+    pub on_delete: portia_core::domain::ForeignKeyDeleteRule,
 }
 
 impl ForeignKeyEdge {
@@ -40,12 +44,14 @@ impl ForeignKeyEdge {
         child_col: impl Into<String>,
         parent_table: impl Into<String>,
         parent_col: impl Into<String>,
+        on_delete: portia_core::domain::ForeignKeyDeleteRule,
     ) -> Self {
         Self {
             child_table: child_table.into(),
             child_col: child_col.into(),
             parent_table: parent_table.into(),
             parent_col: parent_col.into(),
+            on_delete,
         }
     }
 
@@ -63,7 +69,7 @@ impl From<&ForeignKeyEdge> for portia_core::domain::ForeignKeyEdge {
             child_fk_column: edge.child_col.clone(),
             parent_table: edge.parent_table.clone(),
             parent_pk_column: edge.parent_col.clone(),
-            on_delete: portia_core::domain::ForeignKeyDeleteRule::Cascade,
+            on_delete: edge.on_delete,
         }
     }
 }
@@ -75,6 +81,7 @@ impl From<portia_core::domain::ForeignKeyEdge> for ForeignKeyEdge {
             child_col: edge.child_fk_column,
             parent_table: edge.parent_table,
             parent_col: edge.parent_pk_column,
+            on_delete: edge.on_delete,
         }
     }
 }

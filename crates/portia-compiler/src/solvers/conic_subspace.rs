@@ -24,6 +24,8 @@ pub(crate) struct ReducedConicProblem {
     pub on_red: StateMatrix,
     /// Optional `(n_neg, r)` projected off-cursor activations `(X_neg * U, ceiling)`.
     pub off_red: Option<(StateMatrix, f64)>,
+    /// Optional `(n_nuis, r)` projected nuisance covariance rows `X_nuis * U`.
+    pub nuis_red: Option<StateMatrix>,
     /// `q_rank` rows of length `r` (`Q_preserve^T * U`) when `BoundedSocSlack` is active.
     pub q_slack_red: Vec<Vec<f64>>,
 }
@@ -138,19 +140,21 @@ fn project_matrix_rows(
 pub(crate) fn try_reduce_to_orthonormal_row_space(
     on_cursor_bf16: &StateMatrix,
     off_cursor_ceiling: Option<(&StateMatrix, f64)>,
+    nuisance_cov: Option<&StateMatrix>,
     q_preserve: Option<&OrthonormalSubspace>,
     policy: NullspacePolicy,
 ) -> Result<Option<ReducedConicProblem>, V2CompilerError> {
     let d = on_cursor_bf16.hidden_dim();
     let n_on = on_cursor_bf16.nrows();
     let n_neg = off_cursor_ceiling.map_or(0, |(m, _)| m.nrows());
+    let n_nuis = nuisance_cov.map_or(0, StateMatrix::nrows);
     let q_rank = q_preserve.map_or(0, OrthonormalSubspace::rank);
 
     let is_strict = matches!(policy, NullspacePolicy::StrictZeroCone);
     let m_cand = if is_strict {
-        n_on + n_neg
+        n_on + n_neg + n_nuis
     } else {
-        n_on + n_neg + q_rank
+        n_on + n_neg + n_nuis + q_rank
     };
 
     if m_cand == 0 || m_cand * 3 > d * 2 {
@@ -174,6 +178,15 @@ pub(crate) fn try_reduce_to_orthonormal_row_space(
     if let Some((neg_mat, _)) = off_cursor_ceiling {
         for i in 0..n_neg {
             let row = neg_mat.row(i);
+            candidates.push(match strict_qp {
+                Some(qp) => qp.project_out(row),
+                None => row.to_vec(),
+            });
+        }
+    }
+    if let Some(nuis_mat) = nuisance_cov {
+        for i in 0..n_nuis {
+            let row = nuis_mat.row(i);
             candidates.push(match strict_qp {
                 Some(qp) => qp.project_out(row),
                 None => row.to_vec(),
@@ -207,6 +220,10 @@ pub(crate) fn try_reduce_to_orthonormal_row_space(
         )),
         None => None,
     };
+    let nuis_red = match nuisance_cov {
+        Some(nuis_mat) => Some(project_matrix_rows("nuis_red", nuis_mat, &basis_cols)?),
+        None => None,
+    };
     let q_slack_red = if !is_strict && q_rank > 0 {
         let qp = q_preserve.expect("q_rank > 0");
         (0..q_rank)
@@ -223,6 +240,7 @@ pub(crate) fn try_reduce_to_orthonormal_row_space(
         basis_cols,
         on_red,
         off_red,
+        nuis_red,
         q_slack_red,
     }))
 }

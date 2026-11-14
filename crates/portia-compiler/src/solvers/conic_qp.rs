@@ -101,21 +101,36 @@ pub(crate) fn solve_single_conic_pass(
 ) -> Result<Vec<f64>, V2CompilerError> {
     let n_on = on_cursor_bf16.nrows();
     let d = on_cursor_bf16.hidden_dim();
+    let nuis_full = if !config.nuisance_cov_rows.is_empty() && config.gamma_nuisance > 0.0 {
+        let m = StateMatrix::from_rows("nuisance_cov_rows", &config.nuisance_cov_rows)?;
+        if m.hidden_dim() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "solve_conic_linear_vector(nuisance_cov_rows)",
+                expected: d,
+                actual: m.hidden_dim(),
+            });
+        }
+        Some(m)
+    } else {
+        None
+    };
 
     let reduced = try_reduce_to_orthonormal_row_space(
         on_cursor_bf16,
         off_cursor_ceiling,
+        nuis_full.as_ref(),
         q_preserve,
         config.nullspace_policy,
     )?;
 
-    let (on_eff, off_eff, p_dim) = match &reduced {
+    let (on_eff, off_eff, nuis_eff, p_dim) = match &reduced {
         Some(red) => (
             &red.on_red,
             red.off_red.as_ref().map(|(m, c)| (m, *c)),
+            red.nuis_red.as_ref(),
             red.rank(),
         ),
-        None => (on_cursor_bf16, off_cursor_ceiling, d),
+        None => (on_cursor_bf16, off_cursor_ceiling, nuis_full.as_ref(), d),
     };
 
     let all_same_target = targets
@@ -133,27 +148,34 @@ pub(crate) fn solve_single_conic_pass(
     } else {
         Vec::new()
     };
+    let n_nuis = nuis_eff.map_or(0, StateMatrix::nrows);
+    let nuis_scale = if n_nuis > 0 {
+        (config.gamma_nuisance / (n_nuis as f64)).sqrt()
+    } else {
+        0.0
+    };
 
     let q_rank = q_preserve.map_or(0, OrthonormalSubspace::rank);
     let strict_eq_rows = match (&reduced, config.nullspace_policy) {
         (None, NullspacePolicy::StrictZeroCone) => q_rank,
-        _ => 0,
+        (Some(_), NullspacePolicy::StrictZeroCone)
+        | (_, NullspacePolicy::BoundedSocSlack { .. }) => 0,
     };
 
-    let n_vars = p_dim + n_on + n_cov;
+    let n_vars = p_dim + n_on + n_cov + n_nuis;
     let mut p_diag = Vec::with_capacity(n_vars);
     p_diag.resize(p_dim, config.lambda_ridge);
     p_diag.resize(p_dim + n_on, 1200.0);
     p_diag.resize(n_vars, 1.0);
     let p_csc = build_diagonal_csc(&p_diag, 1e-15);
 
-    let n_eq = n_on + n_cov + strict_eq_rows;
+    let n_eq = n_on + n_cov + n_nuis + strict_eq_rows;
     let n_neg = off_eff.map_or(0, |(m, _)| m.nrows());
     let n_ineq = 2 * n_on + n_neg;
     let n_trust_soc = p_dim + 1;
     let n_slack_soc = match config.nullspace_policy {
         NullspacePolicy::BoundedSocSlack { .. } if q_rank > 0 => q_rank + 1,
-        _ => 0,
+        NullspacePolicy::BoundedSocSlack { .. } | NullspacePolicy::StrictZeroCone => 0,
     };
 
     let ineq0 = n_eq;
@@ -197,11 +219,21 @@ pub(crate) fn solve_single_conic_pass(
                 push(r_idx, p_dim + n_on + i, -1.0);
             }
         }
+        if let Some(nm) = nuis_eff {
+            for i in 0..n_nuis {
+                let row = nm.row(i);
+                let r_idx = n_on + n_cov + i;
+                for (j, &val) in row.iter().enumerate() {
+                    push(r_idx, j, nuis_scale * val);
+                }
+                push(r_idx, p_dim + n_on + n_cov + i, -1.0);
+            }
+        }
         if strict_eq_rows > 0 {
             let qp = q_preserve.expect("q_rank > 0");
             for k in 0..strict_eq_rows {
                 let col = qp.basis_col(k);
-                let r_idx = n_on + n_cov + k;
+                let r_idx = n_on + n_cov + n_nuis + k;
                 for (j, &val) in col.iter().enumerate() {
                     push(r_idx, j, val);
                 }

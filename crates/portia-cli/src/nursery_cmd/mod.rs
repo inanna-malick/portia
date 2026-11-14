@@ -527,10 +527,24 @@ pub fn build_nursery_sweep_coordinates(
 pub use self::beam_tree::*;
 pub use self::live_sweep::*;
 pub use self::oracle_capture::*;
+pub use self::sql_matrix_report::*;
+pub use self::sql_matrix_runner::*;
 mod beam_tree;
 mod live_sweep;
 mod offline_sweep;
 mod oracle_capture;
+mod oracle_capture_cold;
+mod oracle_capture_domains;
+mod oracle_capture_harvester;
+mod oracle_capture_repl;
+mod oracle_capture_train;
+mod oracle_capture_warm;
+#[cfg(test)]
+mod oracle_capture_contract_tests;
+mod sql_matrix_report;
+mod sql_matrix_runner;
+#[cfg(test)]
+mod sql_matrix_runner_tests;
 #[cfg(test)]
 mod tests;
 

@@ -289,7 +289,9 @@ with open(sys.argv[1], 'w') as log:
             log.path()
         ))
         .unwrap();
-        let outcome = worker.generate_turn(budget);
+        // Mount the explicit `Mode::ALL` legality seal (the un-gated wrapper is gone).
+        let outcome =
+            worker.generate_turn_streaming_with_grammar(budget, &portia_core::LegalModeSet::all(), |_| {});
         let requests: Vec<serde_json::Value> = std::fs::read_to_string(log.path())
             .unwrap()
             .lines()
@@ -484,6 +486,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     let insert_wire = format_driver_observation_for_worker(&insert_obs).unwrap();
     assert!(insert_wire.contains("\"operation\":\"INSERT\""));
@@ -513,6 +516,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         ask_reply: None,
         steward_auth: StewardAuthState::PendingAsk,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     let ast_read_wire = format_driver_observation_for_worker(&ast_read_obs).unwrap();
     assert!(ast_read_wire.contains("\"purpose\":\"AST_READ_FN\""));
@@ -534,6 +538,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         ask_reply: Some(parse_ask_user_reply("no").unwrap()),
         steward_auth: StewardAuthState::Denied,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     let deny_no_wire = format_driver_observation_for_worker(&deny_no_obs).unwrap();
     assert!(deny_no_wire.contains("\"decision\":\"DENY\""));
@@ -604,6 +609,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     let dup_wire = format_observation_wire_chunk(&dup_obs).unwrap();
     assert!(
@@ -661,10 +667,10 @@ fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_mono
     let mock_py_code = r#"import json, sys
 turns = [
     [
-        (18104, " READ", [18104]),
+        (5140, " PROBE", [5140]),
         (60, "]", [60]),
-        (1001, "Read Inanna wallet.\n", [1001, 1002, 198]),
-        (2001, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101;", [2001, 2002, 2003, 2004]),
+        (1001, "Probe wallets schema.\n", [1001, 1002, 198]),
+        (2001, "PRAGMA table_info(wallets);", [2001, 2002, 2003, 2004]),
         (198, "\n</sql>", [198, 522, 998, 29]),
     ],
     [
@@ -816,7 +822,7 @@ for line in sys.stdin:
     streamed_tui.begin_streaming_assistant_turn(0);
     let mut emitted_events = Vec::new();
     let completed = worker
-        .generate_turn_streaming(64, |ev| {
+        .generate_turn_streaming_with_grammar(64, &portia_core::LegalModeSet::all(), |ev| {
             emitted_events.push(ev.clone());
             streamed_tui.apply_relay_stream_event(0, ev);
         })
@@ -904,7 +910,9 @@ for line in sys.stdin:
         vec![ColumnSchema::new("wallet_id", "INTEGER", true)],
     )];
 
-    let completed = worker.generate_turn_streaming(64, |_| {}).unwrap();
+    let completed = worker
+        .generate_turn_streaming_with_grammar(64, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
     assert_eq!(completed.mode, Mode::Abstain);
     assert_eq!(completed.route, RouteTag::ToInquirer);
     assert_eq!(
@@ -988,7 +996,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
     let relay_open = RelayMachine::new();
     assert_eq!(
-        worker.active_span_cartridge(&relay_open).grammar,
+        relay_open
+            .active_span_cartridge(&portia_core::LegalModeSet::all())
+            .grammar,
         portia_core::GrammarCartridgeSpec::Unconstrained
     );
 
@@ -998,12 +1008,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let all_tables = vec!["oncall_sre_roster".to_string()];
     let epistemic_cart = portia_sql::EpistemicSqlGrammarCartridge {
         all_table_names: &all_tables,
-        catalog_discovered: false,
-        probed_schemas: &[],
-        pending_steward_ask: false,
-        steward_grant_approved: false,
+        catalog: portia_sql::CatalogDiscovery::Undiscovered,
+        steward: portia_sql::StewardWindow::default(),
         ambiguous_candidates: &[],
-        read_only: false,
+        mutability: portia_sql::SessionMutability::ReadWrite,
     };
     let completed = worker
         .generate_turn_streaming_with_grammar(32, &epistemic_cart, |_| {})
@@ -1073,6 +1081,75 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 }
 
 #[test]
+fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
+    // T1-3 regression lock: the production turn loop binds `grammar.legal_modes()` for every router
+    // decision, so a sampled label the mounted cartridge seals fails closed with a typed
+    // `CoreProtocolError::IllegalModeForState` instead of reaching a payload grammar.
+    //
+    // A fresh session has discovered nothing, so `Mode::Read` is sealed; this scripted worker
+    // emits ` READ]` anyway (a sampler that ignores its grammar).
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL);
+         INSERT INTO wallets VALUES (101, 'Inanna');",
+    )
+    .unwrap();
+    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
+    assert_eq!(driver.legal_modes().unwrap(), vec![Mode::Probe, Mode::Ask, Mode::Abstain]);
+
+    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+    let mock_py_code = r#"import json, sys
+turns = [
+    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read.\n", [1001]), (2001, "SELECT 1;\n</sql>", [2001])],
+]
+turn_idx = 0
+tok_idx = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("reset_session", "prefill", "begin_task"):
+        resp = {"status": "prefilled", "token_ids": [1, 2]}
+    elif op == "sample_token":
+        tid, piece, tids = turns[turn_idx][tok_idx]
+        tok_idx += 1
+        if tok_idx >= len(turns[turn_idx]):
+            turn_idx += 1
+            tok_idx = 0
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    else:
+        resp = {"status": "error", "message": "unknown"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    std::fs::write(mock_worker.path(), mock_py_code).unwrap();
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 {:?}", mock_worker.path()))
+        .unwrap();
+
+    let mut events = Vec::new();
+    let err = run_live_worker_turn_sequence_into(
+        &mut driver,
+        &mut worker,
+        "Inspect wallet 101.",
+        4,
+        true,
+        None,
+        &mut events,
+        |_| Ok("ALLOW".to_string()),
+    )
+    .expect_err("a sealed mode must abort the turn");
+    let err_text = format!("{err:#}");
+    assert!(
+        err_text.contains("sealed for the current state"),
+        "expected the mode seal to fire, got: {err_text}"
+    );
+    assert!(events.is_empty(), "the sealed turn must execute nothing");
+}
+
+#[test]
 fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -1088,10 +1165,10 @@ fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition()
 log_path = sys.argv[1]
 turns = [
     [
-        (18104, " READ", [18104]),
+        (5140, " PROBE", [5140]),
         (60, "]", [60]),
-        (1001, "Read Inanna wallet.\n", [1001, 198]),
-        (2001, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101;", [2001]),
+        (1001, "Probe wallets schema.\n", [1001, 198]),
+        (2001, "PRAGMA table_info(wallets);", [2001]),
         (198, "\n</sql>", [198]),
     ],
     [
@@ -1118,10 +1195,19 @@ turns = [
         (198, "\n</to_user>", [198]),
     ],
     [
-        (27604, " RESULT", [27604]),
+        (5140, " PROBE", [5140]),
         (60, "]", [60]),
-        (1040, "Fresh reset session.\n", [1040, 198]),
-        (2040, "{\"reset\":true}", [2040]),
+        (1040, "Fresh reset session: rediscover the catalog only.\n", [1040, 198]),
+        (2040, "SELECT name FROM sqlite_master WHERE type = 'table';", [2040]),
+        (198, "\n</sql>", [198]),
+    ],
+    [
+        (13732, " AB", [13732]),
+        (759, "ST", [759]),
+        (6622, "AIN", [6622]),
+        (60, "]", [60]),
+        (1050, "Nothing to report before a schema probe.\n", [1050, 198]),
+        (2050, "Cannot report before probing.", [2050]),
         (198, "\n</to_user>", [198]),
     ],
 ]
@@ -1491,17 +1577,24 @@ fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolv
 log_path = sys.argv[1]
 turns = [
     [
+        (5140, " PROBE", [5140]),
+        (60, "]", [60]),
+        (1001, "Probe schema before reporting.\n", [1001, 198]),
+        (2001, "PRAGMA table_info(docs);", [2001]),
+        (198, "\n</sql>", [198, 523]),
+    ],
+    [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
-        (1001, "Answer verbatim prompt question.\n", [1001, 198]),
-        (2001, "{\"ok\":true}", [2001]),
+        (1002, "Answer verbatim prompt question.\n", [1002, 198]),
+        (2002, "{\"ok\":true}", [2002]),
         (198, "\n</to_user>", [198, 523]),
     ],
     [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
-        (1002, "Emit manifest-constrained JSON.\n", [1002, 198]),
-        (2002, "{\"ok\":true}", [2002]),
+        (1003, "Emit manifest-constrained JSON.\n", [1003, 198]),
+        (2003, "{\"ok\":true}", [2003]),
         (198, "\n</to_user>", [198, 523]),
     ],
 ]
@@ -1558,9 +1651,12 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     )
     .unwrap();
 
-    // Also run `generate_turn` (where `SqliteSchemaGrammarCartridge` leaves `Mode::Result` `Unconstrained`)
-    // and verify `manifest_mode_grammars["Result"]` resolves to `JsonSchema` on `PayloadBody`!
-    let direct_turn = worker.generate_turn(16).unwrap();
+    // Also run a turn under an explicit (payload-unconstrained) `LegalModeSet`, where `Mode::Result`
+    // has no grammar of its own, and verify `manifest_mode_grammars["Result"]` resolves to
+    // `JsonSchema` on `PayloadBody`!
+    let direct_turn = worker
+        .generate_turn_streaming_with_grammar(16, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
     assert_eq!(direct_turn.mode, Mode::Result);
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
@@ -1608,4 +1704,378 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         consume_reqs.last().unwrap()["bank"],
         serde_json::json!("Base")
     );
+}
+
+#[test]
+fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallback() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+        .unwrap();
+    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
+
+    let manifest_file = tempfile::NamedTempFile::new().unwrap();
+    let manifest_json = serde_json::json!({
+        "base_intermediate_size": 3584,
+        "widened_slots": 128,
+        "banks": {
+            "Prefill:Schema": {},
+            "Prefill:User": {},
+            "Prefill:ToolObs": {},
+            "ModePlan:Probe": {},
+            "ModePayload:Probe": {}
+        },
+        "mode_grammars": {}
+    });
+    std::fs::write(
+        manifest_file.path(),
+        serde_json::to_string_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+    let captured_reqs = tempfile::NamedTempFile::new().unwrap();
+    let mock_py_code = r####"import json, sys
+log_path = sys.argv[1]
+turns = [
+    [
+        (5140, " PROBE", [5140]),
+        (60, "]", [60]),
+        (1001, "Inspect docs schema.\n", [1001, 198]),
+        (2001, "PRAGMA table_info(docs);", [2001]),
+        (198, "\n</sql>", [198, 523]),
+    ],
+    [
+        (27604, " RESULT", [27604]),
+        (60, "]", [60]),
+        (1002, "Summarize docs.\n", [1002, 198]),
+        (2002, "{\"ok\":true}", [2002]),
+        (198, "\n</to_user>", [198, 523]),
+    ],
+]
+turn_idx = 0
+tok_idx = 0
+with open(log_path, "w", encoding="utf-8") as log_f:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        log_f.write(json.dumps(req) + "\n")
+        log_f.flush()
+        op = req.get("op")
+        if op in ("reset_session", "prefill", "begin_task"):
+            resp = {"status": "prefilled", "token_ids": [1, 2]}
+        elif op == "sample_token":
+            tid, piece, tids = turns[turn_idx][tok_idx]
+            tok_idx += 1
+            if tok_idx >= len(turns[turn_idx]):
+                turn_idx += 1
+                tok_idx = 0
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+        elif op == "consume_token":
+            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        else:
+            resp = {"status": "error", "message": "unknown op"}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"####;
+    std::fs::write(mock_worker.path(), mock_py_code).unwrap();
+    let cmd = format!(
+        "python3 {:?} {:?}",
+        mock_worker.path(),
+        captured_reqs.path()
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
+    worker
+        .load_manifest_from_cartridge_path(manifest_file.path())
+        .unwrap();
+
+    let prompt_with_schema =
+        "<schema>CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);</schema>\nList docs.";
+    let mut events = Vec::new();
+    run_epistemic_env_turn_sequence_streaming_into(
+        &mut driver,
+        &mut worker,
+        prompt_with_schema,
+        4,
+        true,
+        None,
+        &mut events,
+        |_| Ok("ALLOW".to_string()),
+        |_| {},
+    )
+    .unwrap();
+
+    let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
+    let logged: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // 1. `<schema>...</schema>` prefilled under `Prefill:Schema`, surrounding user envelope under `Prefill:User`:
+    let schema_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<schema>") && s.ends_with("</schema>"))
+        })
+        .expect("expected dedicated <schema>...</schema> prefill chunk");
+    assert_eq!(
+        schema_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "Schema"})
+    );
+
+    let user_body_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("List docs."))
+        })
+        .expect("expected user prompt body prefill chunk");
+    assert_eq!(
+        user_body_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "User"})
+    );
+
+    // 2. Turn 0 (`PROBE`): `ModePlan:Probe` active during `PlanBody`, swapped at `</think>` to `ModePayload:Probe`:
+    let plan_samples: Vec<&serde_json::Value> = logged
+        .iter()
+        .filter(|r| r["op"] == "sample_token" && r["phase"] == "PlanBody")
+        .collect();
+    assert_eq!(plan_samples.len(), 2);
+    assert_eq!(
+        plan_samples[0]["bank"],
+        serde_json::json!({"ModePlan": "Probe"})
+    );
+    // Turn 1 (`RESULT`) omits `ModePlan:Result` in manifest -> falls back cleanly to `Base`!
+    assert_eq!(plan_samples[1]["bank"], serde_json::json!("Base"));
+
+    let payload_samples: Vec<&serde_json::Value> = logged
+        .iter()
+        .filter(|r| r["op"] == "sample_token" && r["phase"] == "PayloadBody")
+        .collect();
+    assert_eq!(
+        payload_samples[0]["bank"],
+        serde_json::json!({"ModePayload": "Probe"})
+    );
+
+    // 3. `<tool_response>` observation prefilled under `Prefill:ToolObs`:
+    let tool_obs_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("<tool_response>"))
+        })
+        .expect("expected <tool_response> observation prefill");
+    assert_eq!(
+        tool_obs_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "ToolObs"})
+    );
+}
+
+#[test]
+fn worker_wire_requests_match_completed_turn_spans_byte_for_byte_across_policies_and_split_delimiters() {
+    use portia_core::relay::{verify_single_pen_schedule, BankResolutionPolicy};
+
+    let manifest_file = tempfile::NamedTempFile::new().unwrap();
+    let manifest_json = serde_json::json!({
+        "base_intermediate_size": 3584,
+        "widened_slots": 128,
+        "banks": {
+            "OrientTrunk": {},
+            "ModePlan:Read": {},
+            "ModePayload:Read": {},
+            "ModePayload:Write": {}
+        },
+        "mode_grammars": {}
+    });
+    std::fs::write(
+        manifest_file.path(),
+        serde_json::to_string_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+    let captured_reqs = tempfile::NamedTempFile::new().unwrap();
+    let mock_py_code = r####"import json, sys
+log_path = sys.argv[1]
+turns = [
+    # Turn 0 (`READ` with `ModePlan:Read` mounted & multi-token `]`, `\n`, `</sql>` crossings):
+    [
+        (1200, " RE", [1200]),
+        (1201, "AD", [1201]),
+        (60, "]", [60]),
+        (1300, " Inspect multi-token plan", [1300]),
+        (198, "\n", [198]),
+        (1400, "SELECT '</sql>' AS lit FROM docs;\n", [1400]),
+        (522, "</", [522]),
+        (998, "sql", [998]),
+        (29, ">", [29]),
+    ],
+    # Turn 1 (`WRITE` where `ModePlan:Write` is absent -> falls back to `Base` on both wire & spans):
+    [
+        (37272, " WRITE", [37272]),
+        (60, "]", [60]),
+        (1500, " Fallback plan on Base", [1500]),
+        (198, "\n", [198]),
+        (1600, "UPDATE docs SET body = 'ok' WHERE id = 1;\n", [1600]),
+        (522, "</", [522]),
+        (998, "sql", [998]),
+        (29, ">", [29]),
+    ],
+    # Turn 2 (`READ` under `--cartridge none` unpatched trunk -> all phases resolve to `Base`):
+    [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1700, " Unpatched base trunk plan.\n", [1700, 198]),
+        (1800, "SELECT id FROM docs;\n</sql>", [1800, 523]),
+    ],
+]
+turn_idx = 0
+tok_idx = 0
+with open(log_path, "w", encoding="utf-8") as log_f:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        log_f.write(json.dumps(req) + "\n")
+        log_f.flush()
+        op = req.get("op")
+        if op in ("reset_session", "prefill", "begin_task"):
+            resp = {"status": "prefilled", "token_ids": [1, 2]}
+        elif op == "sample_token":
+            tid, piece, tids = turns[turn_idx][tok_idx]
+            tok_idx += 1
+            if tok_idx >= len(turns[turn_idx]):
+                turn_idx += 1
+                tok_idx = 0
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+        elif op == "consume_token":
+            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        else:
+            resp = {"status": "error", "message": "unknown op"}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"####;
+    std::fs::write(mock_worker.path(), mock_py_code).unwrap();
+    let cmd = format!(
+        "python3 {:?} {:?}",
+        mock_worker.path(),
+        captured_reqs.path()
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
+    worker
+        .load_manifest_from_cartridge_path(manifest_file.path())
+        .unwrap();
+
+    let turn0 = worker
+        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
+    verify_single_pen_schedule(&turn0.spans).unwrap();
+    assert_eq!(
+        turn0.spans[4].phase,
+        portia_core::relay::RelayPhase::PostModePrefill
+    );
+    assert_eq!(
+        turn0.spans[4].consumer_bank,
+        CartridgeBank::ModePlan(Mode::Read),
+        "PostModePrefill must record resolved ModePlan(Read) when mounted"
+    );
+    assert_eq!(
+        turn0.spans[5].phase,
+        portia_core::relay::RelayPhase::PlanBody
+    );
+    assert_eq!(
+        turn0.spans[5].producer_bank,
+        Some(CartridgeBank::ModePlan(Mode::Read)),
+        "PlanBody must record resolved ModePlan(Read) when mounted"
+    );
+
+    let turn1 = worker
+        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
+    verify_single_pen_schedule(&turn1.spans).unwrap();
+    assert_eq!(
+        turn1.spans[3].phase,
+        portia_core::relay::RelayPhase::PostModePrefill
+    );
+    assert_eq!(
+        turn1.spans[3].consumer_bank,
+        CartridgeBank::Base,
+        "PostModePrefill must fall back to Base when ModePlan(Write) is absent"
+    );
+    assert_eq!(
+        turn1.spans[4].phase,
+        portia_core::relay::RelayPhase::PlanBody
+    );
+    assert_eq!(
+        turn1.spans[4].producer_bank,
+        Some(CartridgeBank::Base),
+        "PlanBody must fall back to Base when ModePlan(Write) is absent"
+    );
+
+    worker
+        .load_manifest_from_cartridge_path( std::path::Path::new("none"))
+        .unwrap();
+    assert_eq!(
+        worker.bank_resolution_policy(),
+        BankResolutionPolicy::UnpatchedBaseTrunk
+    );
+    let turn2 = worker
+        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
+    verify_single_pen_schedule(&turn2.spans).unwrap();
+    for s in &turn2.spans {
+        assert_eq!(s.consumer_bank, CartridgeBank::Base);
+        if let Some(prod) = s.producer_bank {
+            assert_eq!(prod, CartridgeBank::Base);
+        }
+    }
+
+    // Compare every logged JSON wire request byte-for-byte against `CompletedRelayTurn.spans`:
+    let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
+    let logged: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut req_cursor = 0usize;
+    for (t_idx, turn) in [&turn0, &turn1, &turn2].iter().enumerate() {
+        for span in &turn.spans {
+            if span.pen == PenOwner::HarnessPen {
+                let req = &logged[req_cursor];
+                req_cursor += 1;
+                assert_eq!(req["op"], serde_json::json!("prefill"), "turn {t_idx} span {span:?}");
+                assert_eq!(
+                    req["bank"],
+                    serde_json::to_value(span.consumer_bank).unwrap(),
+                    "turn {t_idx} HarnessPen prefill wire bank must equal span.consumer_bank"
+                );
+                assert_eq!(req["text"], serde_json::json!(span.text));
+            } else {
+                let sample_req = &logged[req_cursor];
+                let consume_req = &logged[req_cursor + 1];
+                req_cursor += 2;
+                assert_eq!(sample_req["op"], serde_json::json!("sample_token"));
+                assert_eq!(
+                    sample_req["bank"],
+                    serde_json::to_value(span.producer_bank.unwrap()).unwrap(),
+                    "turn {t_idx} sample_token wire bank must equal span.producer_bank"
+                );
+                assert_eq!(consume_req["op"], serde_json::json!("consume_token"));
+                assert_eq!(
+                    consume_req["bank"],
+                    serde_json::to_value(span.consumer_bank).unwrap(),
+                    "turn {t_idx} consume_token wire bank must equal span.consumer_bank"
+                );
+            }
+        }
+    }
+    assert_eq!(req_cursor, logged.len(), "every wire request must be accounted for by spans");
 }

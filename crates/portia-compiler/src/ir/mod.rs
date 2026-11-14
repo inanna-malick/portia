@@ -1,209 +1,315 @@
-//! LLM-Facing Declarative Intent DSL (`ir`), parameterized via `recursion::MappableFrame`.
-//!
-//! Eliminates manual `SlotPairOffset(48, 49)` neural register juggling and `nalgebra` leaks:
-//! authors specify high-level behavioral & pointer-bus intents (`StanceRoute`, `SignedTernaryFork`,
-//! `SubmergedPointerRoute`, `AsidSegmentColor`, `DeltaNetRollbackScrub`) composed with:
-//! - `a >> b` (`Seq`: sequential span staging),
-//! - `high | low` (`Inhibit`: Rodney Brooks asymmetric priority inhibition — `high`'s active
-//!   cursors automatically clamp `low`'s gate `<= -8.0` at matching `(bank, layer)`), and
-//! - `a & b` (`Parallel`: simultaneous orthogonal composition).
+//! Compositional All-Isometric 6-Organ `Circuit` Algebra (`Define ⊥ Compose ⊥ Link`),
+//! parameterized via `recursion::MappableFrame` (`ir`).
 
+mod bus_check;
+pub mod capture_plan;
+mod circuit_serde;
+pub mod epistemic_bus;
+pub mod gqa_window;
+pub mod handles;
+pub mod organ;
+pub mod pointer_actuation;
 pub mod regalloc;
+mod regalloc_slots;
 pub mod scope_types;
+mod symbol_table;
 
-use crate::discovery::gqa_bus::MemorySegmentAsid;
-use crate::numerics::sod::ChordalAngleRad;
+pub use capture_plan::{CapturePlan, CaptureStageSpec, EpistemicBusPlan};
+pub use epistemic_bus::{EpistemicBridgeAudit, EpistemicBus, Sign};
+pub use gqa_window::{GqaWindow, HeadPartition, NonEmptyHeads, PointerActuation};
+pub use handles::{Axis, KeySpanLocus, Locus, TriggerHandle, WireSymbolTable};
+pub use organ::{
+    DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
+};
+
+use crate::error::V2CompilerError;
 use portia_core::hylo::{Collapsible, Expandable, MappableFrame, PartiallyApplied};
-use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{GrammarCartridgeSpec, Mode, MountPolicy};
+use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::ops::{BitAnd, BitOr, Shr};
 
-/// Hardware mechanism targeted by a declarative `IntentRule`.
+/// Single-locus 2-slot `SO(d)` wire (`trigger` + `organ` + optional leaf name).
+/// Both `Locus` (`0 / +θ`) and `Axis` (`-θ / 0 / +θ`) drive any `Organ` uniformly!
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum HardwareIntentKind {
-    /// Late-band stance/mode rotation (`2` slots: radial + tangential) with optional anti-echo discovery.
-    StanceRoute {
-        layer_idx: usize,
-        raw_target_dir: Vec<f64>,
-        angle: ChordalAngleRad,
-        expected_mode: Option<Mode>,
-    },
-    /// Convex-feasible 2-slot bilinear `SwiGLU` fork (`+1` Branch A, `0` Neutral/ASK midpoint, `-1` Branch B).
-    SignedTernaryFork {
-        layer_idx: usize,
-        branch_axis_dir: Vec<f64>,
-        angle: ChordalAngleRad,
-    },
-    /// Submerged GQA pointer-bus query+head-gate steering (`∈ ker(W_V) ∩ ker(W_U_top)`).
-    SubmergedPointerRoute {
-        upstream_mlp_layer: usize,
-        target_gqa_layer: usize,
-        copy_heads: Vec<usize>,
-        distractor_heads: Vec<usize>,
-        query_passthrough_delta: Vec<f64>,
-        angle: ChordalAngleRad,
-    },
-    /// Write-time (`W_K`) or Read-time (`W_Q`) hardware `ASID` symbol-table coloring (`∈ ker(W_V) ∩ ker(W_U_top)`).
-    AsidSegmentColor {
-        upstream_mlp_layer: usize,
-        target_gqa_layer: usize,
-        copy_heads: Vec<usize>,
-        segment: MemorySegmentAsid,
-        is_write_side_key_stamp: bool,
-        angle: ChordalAngleRad,
-    },
-    /// `DeltaNet-1` `conv1d`-bypassing `in_proj_a` rollback scrubber (`1` slot: `DecayFlush` + `RetentionLock`).
-    DeltaNetRollbackScrub {
-        upstream_mlp_layer: usize,
-        target_deltanet_layer: usize,
-        flush_heads: Vec<usize>,
-        lock_heads: Vec<usize>,
-        a_drive: f64,
-    },
+pub struct WireLeaf {
+    pub trigger: TriggerHandle,
+    pub organ: Organ,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_name: Option<String>,
 }
 
-impl HardwareIntentKind {
-    /// Physical MLP layer hosting the compiled SwiGLU slot(s).
-    #[inline]
+impl WireLeaf {
     #[must_use]
-    pub const fn host_mlp_layer(&self) -> usize {
-        match self {
-            Self::StanceRoute { layer_idx, .. } | Self::SignedTernaryFork { layer_idx, .. } => {
-                *layer_idx
-            }
-            Self::SubmergedPointerRoute {
-                upstream_mlp_layer, ..
-            }
-            | Self::AsidSegmentColor {
-                upstream_mlp_layer, ..
-            }
-            | Self::DeltaNetRollbackScrub {
-                upstream_mlp_layer, ..
-            } => *upstream_mlp_layer,
+    pub const fn new(trigger: TriggerHandle, organ: Organ) -> Self {
+        Self {
+            trigger,
+            organ,
+            leaf_name: None,
         }
     }
 
-    /// Number of physical SwiGLU slots required (`1` for `DeltaNetRollbackScrub`, `2` for `SO(d)` pairs).
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.leaf_name = Some(name.into());
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn trigger(&self) -> TriggerHandle {
+        self.trigger
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn organ(&self) -> &Organ {
+        &self.organ
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn leaf_name(&self) -> Option<&str> {
+        self.leaf_name.as_deref()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn host_mlp_layer(&self) -> LayerIndex {
+        self.organ.host_mlp_layer()
+    }
+
     #[inline]
     #[must_use]
     pub const fn required_slot_span(&self) -> usize {
-        match self {
-            Self::DeltaNetRollbackScrub { .. } => 1,
-            Self::StanceRoute { .. }
-            | Self::SignedTernaryFork { .. }
-            | Self::SubmergedPointerRoute { .. }
-            | Self::AsidSegmentColor { .. } => 2,
-        }
+        self.organ.required_slot_span()
     }
 }
 
-/// Declarative leaf rule in an [`IntentExpr`] program (zero manual slot indices!).
+/// Functor frame `CircuitFrame<Child>` for stack-safe catamorphisms via `recursion`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IntentRule {
-    pub name: String,
-    pub guard: RegimeExpr,
-    pub mount_policy: MountPolicy,
-    pub grammar: GrammarCartridgeSpec,
-    pub kind: HardwareIntentKind,
-}
-
-/// Functor frame `IntentExprFrame<Child>` for stack-safe catamorphisms via `recursion`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum IntentExprFrame<Child> {
-    Rule(Box<IntentRule>),
-    Seq(Child, Child),
-    Inhibit { high: Child, low: Child },
+pub enum CircuitFrame<Child> {
+    Wire(Box<WireLeaf>),
     Parallel(Child, Child),
+    Seq(Child, Child),
+    Inhibit {
+        high: Child,
+        low: Child,
+    },
+    Mounted {
+        span: HostSpan,
+        inner: Child,
+    },
+    #[serde(alias = "Named")]
+    Scoped {
+        #[serde(alias = "label")]
+        segment: String,
+        inner: Child,
+    },
 }
 
-impl MappableFrame for IntentExprFrame<PartiallyApplied> {
-    type Frame<X> = IntentExprFrame<X>;
+impl MappableFrame for CircuitFrame<PartiallyApplied> {
+    type Frame<X> = CircuitFrame<X>;
 
     fn map_frame<A, B>(input: Self::Frame<A>, mut f: impl FnMut(A) -> B) -> Self::Frame<B> {
         match input {
-            IntentExprFrame::Rule(r) => IntentExprFrame::Rule(r),
-            IntentExprFrame::Seq(a, b) => IntentExprFrame::Seq(f(a), f(b)),
-            IntentExprFrame::Inhibit { high, low } => IntentExprFrame::Inhibit {
+            CircuitFrame::Wire(w) => CircuitFrame::Wire(w),
+            CircuitFrame::Parallel(a, b) => CircuitFrame::Parallel(f(a), f(b)),
+            CircuitFrame::Seq(a, b) => CircuitFrame::Seq(f(a), f(b)),
+            CircuitFrame::Inhibit { high, low } => CircuitFrame::Inhibit {
                 high: f(high),
                 low: f(low),
             },
-            IntentExprFrame::Parallel(a, b) => IntentExprFrame::Parallel(f(a), f(b)),
+            CircuitFrame::Mounted { span, inner } => CircuitFrame::Mounted {
+                span,
+                inner: f(inner),
+            },
+            CircuitFrame::Scoped { segment, inner } => CircuitFrame::Scoped {
+                segment,
+                inner: f(inner),
+            },
         }
     }
 }
 
-/// Compositional Intent AST (`IntentExpr`) with stack-safe `Drop` and `recursion` instances.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum IntentExpr {
-    Rule(Box<IntentRule>),
-    Seq(Box<IntentExpr>, Box<IntentExpr>),
+/// Compositional 6-Organ `Circuit` AST (`recursion`-backed).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Circuit {
+    Wire(Box<WireLeaf>),
+    Parallel(Box<Circuit>, Box<Circuit>),
+    Seq(Box<Circuit>, Box<Circuit>),
     Inhibit {
-        high: Box<IntentExpr>,
-        low: Box<IntentExpr>,
+        high: Box<Circuit>,
+        low: Box<Circuit>,
     },
-    Parallel(Box<IntentExpr>, Box<IntentExpr>),
+    Mounted {
+        span: HostSpan,
+        inner: Box<Circuit>,
+    },
+    Scoped {
+        segment: String,
+        inner: Box<Circuit>,
+    },
 }
 
-impl IntentExpr {
+/// Unified alias so existing `IntentExpr` callers share the exact same `Circuit` AST (`ΔNodes <= 0`).
+pub type IntentExpr = Circuit;
+pub type IntentExprFrame<Child> = CircuitFrame<Child>;
+
+impl Circuit {
     #[must_use]
-    pub fn rule(rule: IntentRule) -> Self {
-        Self::Rule(Box::new(rule))
+    pub fn wire(leaf: WireLeaf) -> Self {
+        Self::Wire(Box::new(leaf))
+    }
+
+    #[must_use]
+    pub fn and(self, rhs: Self) -> Self {
+        Self::Parallel(Box::new(self), Box::new(rhs))
+    }
+
+    /// Compose a non-empty collection of sub-circuits in `Parallel` (`&`).
+    #[must_use]
+    pub fn all(circuits: impl IntoIterator<Item = Self>) -> Self {
+        Self::try_all(circuits).expect("Circuit::all requires at least one sub-circuit")
+    }
+
+    pub fn try_all(circuits: impl IntoIterator<Item = Self>) -> Result<Self, V2CompilerError> {
+        let mut iter = circuits.into_iter();
+        let Some(first) = iter.next() else {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Circuit::try_all",
+                reason: "parallel circuit collection must be non-empty".to_string(),
+            });
+        };
+        Ok(iter.fold(first, Self::and))
+    }
+
+    /// Causal sequential composition (`upstream < downstream` + `AfterUpstreamStages` provenance).
+    #[must_use]
+    pub fn then(self, downstream: Self) -> Self {
+        Self::Seq(Box::new(self), Box::new(downstream))
+    }
+
+    /// Priority inhibition (`high` clamps co-mounted `low` gates `<= -8.0` on `high` cursors).
+    #[must_use]
+    pub fn inhibits(self, low: Self) -> Self {
+        Self::Inhibit {
+            high: Box::new(self),
+            low: Box::new(low),
+        }
+    }
+
+    /// Attach a [`HostSpan`] (`MountPolicy` + optional `ModeGrammarBinding`) to this subtree.
+    #[must_use]
+    pub fn mounted_on(self, span: HostSpan) -> Self {
+        Self::Mounted {
+            span,
+            inner: Box::new(self),
+        }
+    }
+
+    /// Distributive monoid namespace prefix (`(a & b).scoped("ns") == a.scoped("ns") & b.scoped("ns")`).
+    #[must_use]
+    pub fn scoped(self, segment: impl Into<String>) -> Self {
+        Self::Scoped {
+            segment: segment.into(),
+            inner: Box::new(self),
+        }
+    }
+
+    fn try_set_single_leaf_name(&mut self, label: &str) -> bool {
+        match self {
+            Self::Wire(leaf) if leaf.leaf_name.is_none() => {
+                leaf.leaf_name = Some(label.to_string());
+                true
+            }
+            Self::Mounted { inner, .. } => inner.try_set_single_leaf_name(label),
+            _ => false,
+        }
+    }
+
+    /// Name a single `Wire` leaf directly (commuting cleanly through `Mounted`), or attach a
+    /// distributive `.scoped(...)` namespace on composite subtrees.
+    #[must_use]
+    pub fn named(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        if self.try_set_single_leaf_name(&label) {
+            self
+        } else {
+            self.scoped(label)
+        }
+    }
+
+    /// Extract static topological capture stages, required handles, & bus plans before forward passes.
+    pub fn capture_plan(&self) -> Result<CapturePlan, V2CompilerError> {
+        capture_plan::build_capture_plan(self)
     }
 }
 
-impl Expandable for IntentExpr {
-    type FrameToken = IntentExprFrame<PartiallyApplied>;
+impl Expandable for Circuit {
+    type FrameToken = CircuitFrame<PartiallyApplied>;
 
-    fn from_frame(val: IntentExprFrame<Self>) -> Self {
+    fn from_frame(val: CircuitFrame<Self>) -> Self {
         match val {
-            IntentExprFrame::Rule(r) => Self::Rule(r),
-            IntentExprFrame::Seq(a, b) => Self::Seq(Box::new(a), Box::new(b)),
-            IntentExprFrame::Inhibit { high, low } => Self::Inhibit {
+            CircuitFrame::Wire(w) => Self::Wire(w),
+            CircuitFrame::Parallel(a, b) => Self::Parallel(Box::new(a), Box::new(b)),
+            CircuitFrame::Seq(a, b) => Self::Seq(Box::new(a), Box::new(b)),
+            CircuitFrame::Inhibit { high, low } => Self::Inhibit {
                 high: Box::new(high),
                 low: Box::new(low),
             },
-            IntentExprFrame::Parallel(a, b) => Self::Parallel(Box::new(a), Box::new(b)),
+            CircuitFrame::Mounted { span, inner } => Self::Mounted {
+                span,
+                inner: Box::new(inner),
+            },
+            CircuitFrame::Scoped { segment, inner } => Self::Scoped {
+                segment,
+                inner: Box::new(inner),
+            },
         }
     }
 }
 
-impl Collapsible for &IntentExpr {
-    type FrameToken = IntentExprFrame<PartiallyApplied>;
+impl Collapsible for &Circuit {
+    type FrameToken = CircuitFrame<PartiallyApplied>;
 
-    fn into_frame(self) -> IntentExprFrame<Self> {
+    fn into_frame(self) -> CircuitFrame<Self> {
         match self {
-            IntentExpr::Rule(r) => IntentExprFrame::Rule(r.clone()),
-            IntentExpr::Seq(a, b) => IntentExprFrame::Seq(a.as_ref(), b.as_ref()),
-            IntentExpr::Inhibit { high, low } => IntentExprFrame::Inhibit {
+            Circuit::Wire(w) => CircuitFrame::Wire(w.clone()),
+            Circuit::Parallel(a, b) => CircuitFrame::Parallel(a.as_ref(), b.as_ref()),
+            Circuit::Seq(a, b) => CircuitFrame::Seq(a.as_ref(), b.as_ref()),
+            Circuit::Inhibit { high, low } => CircuitFrame::Inhibit {
                 high: high.as_ref(),
                 low: low.as_ref(),
             },
-            IntentExpr::Parallel(a, b) => IntentExprFrame::Parallel(a.as_ref(), b.as_ref()),
+            Circuit::Mounted { span, inner } => CircuitFrame::Mounted {
+                span: span.clone(),
+                inner: inner.as_ref(),
+            },
+            Circuit::Scoped { segment, inner } => CircuitFrame::Scoped {
+                segment: segment.clone(),
+                inner: inner.as_ref(),
+            },
         }
     }
 }
 
-impl Shr for IntentExpr {
+impl Shr for Circuit {
     type Output = Self;
     fn shr(self, rhs: Self) -> Self::Output {
-        Self::Seq(Box::new(self), Box::new(rhs))
+        self.then(rhs)
     }
 }
 
-impl BitOr for IntentExpr {
+impl BitOr for Circuit {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self::Output {
-        Self::Inhibit {
-            high: Box::new(self),
-            low: Box::new(rhs),
-        }
+        self.inhibits(rhs)
     }
 }
 
-impl BitAnd for IntentExpr {
+impl BitAnd for Circuit {
     type Output = Self;
     fn bitand(self, rhs: Self) -> Self::Output {
-        Self::Parallel(Box::new(self), Box::new(rhs))
+        self.and(rhs)
     }
 }

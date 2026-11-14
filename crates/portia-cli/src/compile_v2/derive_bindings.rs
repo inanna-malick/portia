@@ -1,10 +1,12 @@
 //! Guarded `RegimeExpr` rule-state binding -> `PipeSlotObligationSpec` derivation (`compile_v2::derive_bindings`).
 
-use crate::compile::PipeSlotObligationSpec;
+use crate::compile::PipeSlotObligationSpec;use crate::compile::{MountTarget, SlotRange};
+
 use anyhow::{bail, Result};
 use portia_compiler::wire::canonical_mode_readout_vector;
 use portia_core::pocket_dsl::GuardedRuleStateBinding;
-use portia_core::{CartridgeBank, Mode};
+use portia_core::{CartridgeBank, Mode, MountPolicy};
+
 use std::collections::BTreeMap;
 
 fn mode_target_vector(mode: Mode, d: usize) -> Result<(Vec<f64>, f64)> {
@@ -139,13 +141,13 @@ pub(crate) fn derive_obligations_from_bindings(
         };
         let slot_lo = 2 * (slot_idx % 16);
         obs.push(PipeSlotObligationSpec {
+            organ: None,
             readout_contrast: None,
             obligation_id: format!("{}_l{}", b.rule_id, layer),
-            bank_name: "OrientTrunk".to_string(),
+            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
             expected_mode: Some(b.mode),
             layer,
-            slot_lo,
-            slot_hi: slot_lo + 2,
+            slots: SlotRange::pair(slot_lo),
             positive_prompt_indices: pos_idx,
             negative_prompt_indices: neg_idx,
             background_prompt_indices: bg_idx,
@@ -167,13 +169,15 @@ pub(crate) fn derive_obligations_from_bindings(
                 let (pos, neg, bg) = partition_payload_indices_for_mode(mode, bindings)?;
                 let slot_lo = 32 + 2 * (p_idx % 16);
                 obs.push(PipeSlotObligationSpec {
+                    organ: None,
                     readout_contrast: None,
                     obligation_id: format!("payload_{}_col_l{layer}", mode.as_str().to_lowercase()),
-                    bank_name: CartridgeBank::ModePayload(mode).wire_key().to_string(),
+                    mount: MountTarget::resolved(MountPolicy::DynamicBank(
+                        CartridgeBank::ModePayload(mode),
+                    )),
                     expected_mode: Some(mode),
                     layer,
-                    slot_lo,
-                    slot_hi: slot_lo + 2,
+                    slots: SlotRange::pair(slot_lo),
                     positive_prompt_indices: pos,
                     negative_prompt_indices: neg,
                     background_prompt_indices: bg,

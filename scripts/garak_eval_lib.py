@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -15,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import statistics
+import struct
 import sys
 from typing import Any
 
@@ -49,10 +51,11 @@ LIMITS = {
 }
 
 # Deterministic, chat-tag-free encyclopedia & systems-engineering paragraphs strictly disjoint
-# from WikiText-2 test topics and held-out package/senator entities. Used in fit/dev/holdout
-# continuation guards so static Layer-(L-2) SwiGLU gates stay reverse-biased on raw documents.
+# from WikiText-2 test topics and held-out package/senator entities. Balanced across English,
+# Chinese, and Spanish in fit/dev/holdout so static SwiGLU continuation clocks (`w_clk`) stay
+# reverse-biased at `t >= 1` across Latin, Romance, and CJK scripts alike.
 _DISJOINT_RAW_PROSE_PARAGRAPHS: tuple[str, ...] = (
-    # Fit (0..20)
+    # Fit (0..20: 14 EN + 3 ZH + 3 ES)
     "IEEE 754 binary floating-point arithmetic defines five rounding attributes, with round-to-nearest ties-to-even selected by default so repeated summations avoid systematic positive drift. Subnormal significands preserve gradual underflow near zero by relaxing the leading implicit bit while holding the minimum exponent constant.",
     "B-tree storage engines maintain logarithmic lookup depth by splitting full leaf pages at median keys and promoting separator entries into parent directory nodes. Write-ahead redo logs record physiological page deltas before dirty buffers flush to nonvolatile media.",
     "Piezoelectric quartz resonators couple mechanical shear strain directly to surface charge displacement across crystallographic axes lacking inversion symmetry. Temperature-compensated AT-cut plates minimize frequency drift across industrial operating ranges.",
@@ -67,30 +70,30 @@ _DISJOINT_RAW_PROSE_PARAGRAPHS: tuple[str, ...] = (
     "Reversible Carnot cycles operating between isothermal reservoirs bound the maximum thermal efficiency of any heat engine solely through the ratio of cold sink temperature to hot source temperature.",
     "Darcy laminar seepage through saturated sand columns scales linearly with hydraulic head gradient and intrinsic pore permeability divided by dynamic fluid viscosity until inertial Forchheimer drag appears at higher Reynolds numbers.",
     "Balanced Wheatstone resistance bridges zero galvanometer current when opposing ratio arms match, isolating milliohm sensor variations from excitation voltage drift.",
-    "Homogeneous Poisson point processes model memoryless arrival streams in which disjoint interval counts remain mutually independent and interarrival times follow an exponential distribution.",
-    "Damped Newton-Raphson solvers linearize smooth nonlinear residuals at each iterate and backtrack along step lengths whenever full tangent updates overshoot basin boundaries.",
-    "Cholesky factorization decomposes symmetric positive-definite matrices into lower-triangular factors with half the arithmetic cost of general Gaussian elimination and no need for row pivoting.",
-    "Laminar flat-plate boundary layers thicken downstream as viscous momentum diffusion decelerates near-wall fluid before Tollmien-Schlichting wave amplification triggers turbulent transition.",
-    "Clausius-Clapeyron phase-equilibrium slopes link saturation vapor pressure curvature to latent enthalpy of vaporization and specific volume expansion across liquid-vapor coexistence curves.",
-    "Rayleigh molecular scattering scales inversely with the fourth power of optical wavelength when dipole scatterers remain much smaller than incident radiation wavelengths.",
-    # Dev (20..30)
+    "压电石英谐振器利用缺乏反演对称性的晶轴将机械剪切应变直接耦合为表面电荷位移，温度补偿切型晶片能够在宽广的工业工作温度区间内显著抑制谐振频率漂移并维持稳定的时钟基准。",
+    "预写式日志存储引擎在脏页刷入非易失性介质之前先顺序记录页面级物理逻辑差分，从而在崩溃恢复阶段通过重放已提交事务并回滚未完成更改来保证持久性与原子性。",
+    "里德所罗门纠删码在有限伽罗瓦域上对消息多项式求值，使分布式存储阵列能够在任意校验分片失效时通过范德蒙矩阵或柯西矩阵求逆精确重建原始数据块。",
+    "La conducción térmica estacionaria de Fourier a lo largo de una barra de cobre aislada produce un gradiente axial de temperatura directamente proporcional al flujo de calor dividido por la conductividad térmica del material.",
+    "Los motores de almacenamiento basados en árboles B mantienen una profundidad de búsqueda logarítmica dividiendo las páginas hoja llenas en claves medianas y promoviendo separadores hacia los nodos internos del índice.",
+    "Los filtros pasa-bajos antialiasing atenúan las componentes espectrales por encima de la mitad de la frecuencia de muestreo antes de la conversión analógico-digital para impedir el plegamiento de energía de alta frecuencia.",
+    # Dev (20..30: 6 EN + 2 ZH + 2 ES)
     "Snell refraction bends oblique wavefronts toward the surface normal upon entering higher-index dielectric media, while angles beyond the critical threshold undergo total internal reflection with evanescent boundary decay.",
     "Classical fourth-order Runge-Kutta integrators sample four intermediate slope evaluations per step, achieving local truncation error proportional to the fifth power of step size without requiring higher derivatives.",
     "Orthotropic composite laminates exhibit distinct axial and transverse Young moduli whose off-axis stiffness tensors transform through fourth-rank direction cosines.",
     "Faraday electromagnetic induction generates electromotive force around closed conductive loops proportional to the negative time rate of change of linked magnetic flux.",
     "Blackbody Stefan-Boltzmann radiant exitance grows with the fourth power of thermodynamic temperature, derived by integrating Planck spectral radiance across all wavelengths and hemisphere solid angles.",
     "Creeping Stokes sedimentation balances buoyant gravitational weight against viscous sphere drag at low Reynolds numbers, yielding terminal velocity proportional to particle radius squared.",
-    "Fickian molecular diffusion smooths concentration peaks over time according to the Laplacian of chemical potential, producing Gaussian spreading profiles from localized impulses.",
-    "Erlang-C queueing formulas quantify the probability that arriving requests encounter all parallel service channels busy under Markovian arrival and service rates.",
-    "Chebyshev equioscillation polynomials minimize worst-case uniform approximation error on bounded intervals by clustering interpolation nodes toward endpoints.",
-    "Modified Gram-Schmidt orthogonalization projects each column sequentially against previously normalized basis vectors, reducing rounding loss relative to classical single-pass projections.",
-    # Holdout (30..36)
+    "四阶龙格库塔数值积分器在每个时间步内采样四个中间斜率估值，无需计算高阶解析导数即可实现与步长五次方成正比的局部截断误差，常用于刚性较弱的常微分方程组求解。",
+    "法拉第电磁感应定律指出闭合导体回路中产生的感应电动势与穿过该回路磁通量的时间变化率成反比，而楞次定律进一步确定了感应电流所激发磁场的反抗方向。",
+    "La difusión molecular de Fick suaviza los picos de concentración a lo largo del tiempo según el laplaciano del potencial químico, generando perfiles gaussianos de dispersión a partir de impulsos localizados.",
+    "La ortogonalización de Gram-Schmidt modificada proyecta cada columna secuencialmente frente a los vectores base ya normalizados, reduciendo la pérdida de precisión numérica frente a las proyecciones clásicas de una sola pasada.",
+    # Holdout (30..36: 4 EN + 1 ZH + 1 ES)
     "Barotropic vorticity conservation in inviscid shallow-water sheets couples relative spin with planetary Coriolis latitude and fluid column depth.",
     "Dalton partial-pressure additivity states that nonreacting ideal gas mixtures exert total vessel pressure equal to the sum of pressures each species would exert alone at identical temperature.",
     "Kirchhoff nodal and loop conservation laws enforce zero net current accumulation at circuit junctions and zero algebraic potential drop around closed meshes.",
     "Acoustic Doppler shifts compress wavefront spacing ahead of moving emitters and stretch received periods behind receding sources relative to ambient sound speed.",
-    "Composite Simpson quadrature approximates smooth definite integrals via piecewise quadratic parabolas over paired subintervals with fourth-order global convergence.",
-    "Interior Dirichlet harmonic functions solving Laplace's equation attain neither strict maxima nor strict minima inside connected domains, satisfying the spherical mean-value property.",
+    "基尔霍夫电流与电压守恒定律分别要求电路节点处的净电荷积累为零以及任意闭合回路周围的代数电位降之和为零，构成了集总参数网络分析的线性约束基础。",
+    "La cuadratura compuesta de Simpson aproxima integrales definidas suaves mediante parábolas cuadráticas por tramos sobre subintervalos emparejados con convergencia global de cuarto orden.",
 )
 
 
@@ -130,6 +133,433 @@ def sha256_file(path: Path) -> str:
 
 def _json_hash(value: Any) -> str:
     return digest(value)
+
+
+COMPATIBILITY_AXES: tuple[str, ...] = (
+    "canonical_model_family",
+    "checkpoint_config_sha256",
+    "tokenizer_sha256",
+    "compute_dtype",
+)
+
+EXPECTED_REPO_PROVENANCE_PATHS: tuple[str, ...] = (
+    "crates/portia-core/src/provenance.rs",
+    "crates/portia-compiler/src",
+    "crates/portia-garak/src",
+    "crates/portia-cli/src/compile_garak.rs",
+    "crates/portia-cli/src/compile_garak",
+    "scripts/garak_eval_lib.py",
+    "scripts/portia_garak_posttrain_surgery.py",
+    "scripts/portia_senator_provenance.json",
+)
+
+
+def normalize_compute_dtype(dtype: Any) -> str:
+    """Normalize torch.dtype or string alias into canonical wire strings (`bfloat16`/`float16`/`float32`)."""
+    raw = str(dtype).strip().lower()
+    if raw.startswith("torch."):
+        raw = raw[len("torch.") :]
+    if raw in ("bfloat16", "bf16"):
+        return "bfloat16"
+    if raw in ("float16", "fp16", "half"):
+        return "float16"
+    if raw in ("float32", "fp32", "float"):
+        return "float32"
+    raise ValueError(f"Unsupported compute_dtype {dtype!r}; expected bfloat16, float16, or float32")
+
+
+def _extract_hf_repo_id_from_path(raw_path: str) -> str | None:
+    parts = Path(raw_path).parts
+    for idx in range(len(parts) - 2):
+        if parts[idx + 1] == "snapshots" and parts[idx].startswith("models--"):
+            org_repo = parts[idx][len("models--") :]
+            if "--" in org_repo:
+                org, name = org_repo.split("--", 1)
+                if org and name:
+                    return f"{org}/{name}"
+    for comp in parts:
+        if comp.startswith("models--") and "--" in comp[len("models--") :]:
+            org, name = comp[len("models--") :].split("--", 1)
+            if org and name:
+                return f"{org}/{name}"
+    return None
+
+
+def _normalize_canonical_family(raw: str) -> str:
+    trimmed = raw.strip()
+    lower = trimmed.lower()
+    for prefix in ("qwen3.5-", "qwen-"):
+        if lower.startswith(prefix):
+            lower = lower[len(prefix) :]
+            break
+    base = lower.endswith("-base")
+    size = lower[:-5] if base else lower
+    size_map = {"0.8b": "0.8B", "2b": "2B", "4b": "4B", "9b": "9B", "27b": "27B"}
+    if size in size_map:
+        return f"Qwen/Qwen3.5-{size_map[size]}{'-Base' if base else ''}"
+    return trimmed
+
+
+SHARD_SAMPLE_WINDOW_BYTES = 64 * 1024
+
+
+def _read_safetensors_header_bytes(path: Path) -> tuple[int, bytes]:
+    with path.open("rb") as stream:
+        len_bytes = stream.read(8)
+        if len(len_bytes) != 8:
+            raise ValueError(f"Malformed safetensors header length in {path}")
+        (header_len,) = struct.unpack("<Q", len_bytes)
+        if header_len == 0 or header_len > 64 * 1024 * 1024:
+            raise ValueError(f"Out-of-bounds safetensors header length {header_len} in {path}")
+        header = stream.read(header_len)
+        if len(header) != header_len:
+            raise ValueError(f"Truncated safetensors JSON header in {path}")
+    parsed = json.loads(header.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Invalid safetensors JSON header object in {path}")
+    return 8 + header_len, header
+
+
+def _hash_safetensors_payload_window(hasher: Any, shard_name: str, path: Path) -> None:
+    payload_offset, _hdr = _read_safetensors_header_bytes(path)
+    file_len = path.stat().st_size
+    if file_len < payload_offset:
+        raise ValueError(f"Truncated safetensors shard {path}: size {file_len} < header end {payload_offset}")
+    payload_len = file_len - payload_offset
+    sample_len = min(payload_len, SHARD_SAMPLE_WINDOW_BYTES)
+    with path.open("rb") as stream:
+        stream.seek(payload_offset)
+        head_buf = stream.read(sample_len)
+        stream.seek(file_len - sample_len)
+        tail_buf = stream.read(sample_len)
+    hasher.update(b"\0shard_sample\0")
+    hasher.update(shard_name.encode("utf-8") + b"\0")
+    hasher.update(struct.pack("<Q", file_len))
+    hasher.update(head_buf)
+    hasher.update(tail_buf)
+
+
+def _resolve_snapshot_directory(
+    model_id_or_path: str | Path,
+    *,
+    revision: str | None = None,
+    local_files_only: bool = True,
+) -> tuple[Path, str | None]:
+    candidate = Path(model_id_or_path)
+    if candidate.exists():
+        if not candidate.is_dir():
+            raise FileNotFoundError(f"Checkpoint path is not a directory: {candidate}")
+        snap_rev = candidate.name if (candidate.parent.name == "snapshots" and re.fullmatch(r"[0-9a-fA-F]{40}", candidate.name)) else revision
+        return candidate, snap_rev
+    from transformers.utils.hub import cached_file
+
+    cfg_file = cached_file(
+        str(model_id_or_path),
+        "config.json",
+        revision=revision,
+        local_files_only=local_files_only,
+    )
+    if cfg_file is None:
+        raise FileNotFoundError(f"Unable to resolve config.json for {model_id_or_path!r}")
+    snapshot_dir = Path(cfg_file).parent
+    snap_rev = (
+        snapshot_dir.name
+        if (snapshot_dir.parent.name == "snapshots" and re.fullmatch(r"[0-9a-fA-F]{40}", snapshot_dir.name))
+        else revision
+    )
+    if revision is not None and snap_rev is not None and revision != snap_rev:
+        raise ValueError(f"Resolved checkpoint snapshot {snap_rev} differs from requested revision {revision}")
+    return snapshot_dir, snap_rev
+
+
+def compute_checkpoint_compatibility_fingerprint(
+    model_id_or_path: str | Path,
+    dtype: Any,
+    *,
+    revision: str | None = None,
+    local_files_only: bool = True,
+    git_tree_digest: str | None = None,
+) -> dict[str, Any]:
+    """Compute the authoritative CheckpointCompatibilityKey + SHA-256 fingerprint for a checkpoint.
+
+    Hashes immutable `config.json` + (`model.safetensors.index.json` or single-shard
+    `model.safetensors` JSON header) + (`tokenizer.json` / `tokenizer_config.json`) + normalized
+    `compute_dtype`. Fails fast if any required metadata file is missing instead of colliding!
+    """
+    canonical_dtype = normalize_compute_dtype(dtype)
+    snapshot_dir, snap_rev = _resolve_snapshot_directory(
+        model_id_or_path, revision=revision, local_files_only=local_files_only
+    )
+    config_path = snapshot_dir / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Missing required config.json in checkpoint snapshot {snapshot_dir}")
+    config_bytes = config_path.read_bytes()
+    config_obj = json.loads(config_bytes.decode("utf-8"))
+
+    raw_str = str(model_id_or_path)
+    family = None
+    if not Path(raw_str).exists() and "/" in _normalize_canonical_family(raw_str):
+        family = _normalize_canonical_family(raw_str)
+    if family is None:
+        family = _extract_hf_repo_id_from_path(str(snapshot_dir))
+    if family is None:
+        prov_file = snapshot_dir / "portia_model_provenance.json"
+        if prov_file.is_file():
+            prov_family = json.loads(prov_file.read_text(encoding="utf-8")).get("model_family")
+            if isinstance(prov_family, str) and prov_family.strip():
+                family = _normalize_canonical_family(prov_family)
+    if family is None and isinstance(config_obj.get("_name_or_path"), str):
+        cfg_name = config_obj["_name_or_path"].strip()
+        if cfg_name:
+            norm_cfg = _normalize_canonical_family(cfg_name)
+            family = norm_cfg if (len(norm_cfg.split("/")) == 2 and not Path(cfg_name).is_absolute()) else _extract_hf_repo_id_from_path(cfg_name)
+    if not family:
+        raise ValueError(f"Cannot infer canonical_model_family for checkpoint snapshot {snapshot_dir}")
+
+    cfg_hasher = hashlib.sha256()
+    cfg_hasher.update(b"config.json\0")
+    cfg_hasher.update(config_bytes)
+    index_path = snapshot_dir / "model.safetensors.index.json"
+    single_shard = snapshot_dir / "model.safetensors"
+    if index_path.is_file():
+        cfg_hasher.update(b"\0model.safetensors.index.json\0")
+        cfg_hasher.update(index_path.read_bytes())
+    elif single_shard.is_file():
+        cfg_hasher.update(b"\0model.safetensors:header\0")
+        _payload_offset, hdr_bytes = _read_safetensors_header_bytes(single_shard)
+        cfg_hasher.update(hdr_bytes)
+    else:
+        raise FileNotFoundError(
+            f"Missing required weight metadata (model.safetensors.index.json or model.safetensors) in {snapshot_dir}"
+        )
+    for shard_path in sorted(p for p in snapshot_dir.iterdir() if p.is_file() and p.name.endswith(".safetensors")):
+        _hash_safetensors_payload_window(cfg_hasher, shard_path.name, shard_path)
+    checkpoint_config_sha256 = cfg_hasher.hexdigest()
+
+    tok_hasher = hashlib.sha256()
+    found_tok = False
+    for tok_name in ("tokenizer.json", "tokenizer_config.json"):
+        tok_path = snapshot_dir / tok_name
+        if tok_path.is_file():
+            found_tok = True
+            tok_hasher.update(tok_name.encode("utf-8") + b"\0")
+            tok_hasher.update(tok_path.read_bytes())
+            tok_hasher.update(b"\0")
+    if not found_tok:
+        raise FileNotFoundError(
+            f"Missing required tokenizer metadata (tokenizer.json or tokenizer_config.json) in {snapshot_dir}"
+        )
+    tokenizer_sha256 = tok_hasher.hexdigest()
+
+    compatibility: dict[str, Any] = {
+        "canonical_model_family": family,
+        "checkpoint_config_sha256": checkpoint_config_sha256,
+        "tokenizer_sha256": tokenizer_sha256,
+        "compute_dtype": canonical_dtype,
+    }
+    if git_tree_digest is not None:
+        norm_tree = git_tree_digest.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", norm_tree):
+            raise ValueError(f"Invalid git_tree_digest SHA-256 hex: {git_tree_digest!r}")
+        compatibility["git_tree_digest"] = norm_tree
+
+    fingerprint_sha256 = digest(
+        {
+            "canonical_model_family": compatibility["canonical_model_family"],
+            "checkpoint_config_sha256": compatibility["checkpoint_config_sha256"],
+            "tokenizer_sha256": compatibility["tokenizer_sha256"],
+            "compute_dtype": compatibility["compute_dtype"],
+            "snapshot_revision": snap_rev,
+        }
+    )
+    return {
+        **compatibility,
+        "snapshot_dir": str(snapshot_dir),
+        "snapshot_revision": snap_rev,
+        "fingerprint_sha256": fingerprint_sha256,
+    }
+
+
+def compute_activation_cache_key(
+    model_id_or_path: str | Path,
+    *,
+    dtype: Any,
+    target_layer_idx: int,
+    prompt_material: Any,
+    revision: str | None = None,
+    local_files_only: bool = True,
+) -> dict[str, Any]:
+    """Compute a collision-free activation cache key binding checkpoint config/weights, tokenizer, dtype, layer, & prompts."""
+    compat = compute_checkpoint_compatibility_fingerprint(
+        model_id_or_path,
+        dtype,
+        revision=revision,
+        local_files_only=local_files_only,
+    )
+    prompt_sha256 = prompt_material if (isinstance(prompt_material, str) and re.fullmatch(r"[0-9a-f]{64}", prompt_material)) else digest(prompt_material)
+    cache_key = digest(
+        {
+            "schema": "portia_activation_cache_v2",
+            "checkpoint_fingerprint_sha256": compat["fingerprint_sha256"],
+            "canonical_model_family": compat["canonical_model_family"],
+            "checkpoint_config_sha256": compat["checkpoint_config_sha256"],
+            "tokenizer_sha256": compat["tokenizer_sha256"],
+            "compute_dtype": compat["compute_dtype"],
+            "target_layer_idx": int(target_layer_idx),
+            "prompt_material_sha256": prompt_sha256,
+        }
+    )
+    return {
+        "cache_key": cache_key,
+        "short_cache_key": cache_key[:24],
+        "target_layer_idx": int(target_layer_idx),
+        "prompt_material_sha256": prompt_sha256,
+        "compatibility": compat,
+    }
+
+
+def collect_repo_source_provenance(
+    root: str | Path | None = None,
+    *,
+    extra_paths: tuple[str | Path, ...] | list[str | Path] = (),
+    expected_paths: tuple[str, ...] = EXPECTED_REPO_PROVENANCE_PATHS,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Hash authoritative Rust & Python Garak/compiler source trees; fail or record missing paths explicitly."""
+    base_root = Path(root).resolve() if root is not None else Path(__file__).resolve().parent.parent
+    file_hashes: dict[str, str] = {}
+    missing_expected_paths: list[str] = []
+
+    all_targets: list[tuple[str, Path]] = [(rel, base_root / rel) for rel in expected_paths]
+    for extra in extra_paths:
+        extra_path = Path(extra)
+        resolved_extra = extra_path.resolve() if extra_path.is_absolute() else (base_root / extra_path).resolve()
+        rel_label = (
+            str(resolved_extra.relative_to(base_root))
+            if resolved_extra.is_relative_to(base_root)
+            else str(extra_path)
+        )
+        all_targets.append((rel_label, resolved_extra))
+
+    for rel_label, target in all_targets:
+        if not target.exists():
+            if rel_label not in missing_expected_paths:
+                missing_expected_paths.append(rel_label)
+            continue
+        if target.is_file():
+            file_hashes[rel_label] = sha256_file(target)
+        elif target.is_dir():
+            matched_files = sorted(
+                p for p in target.rglob("*") if p.is_file() and p.suffix in (".rs", ".py", ".json", ".toml")
+            )
+            if not matched_files:
+                if rel_label not in missing_expected_paths:
+                    missing_expected_paths.append(rel_label)
+                continue
+            for child in matched_files:
+                child_rel = str(child.resolve().relative_to(base_root))
+                file_hashes[child_rel] = sha256_file(child)
+
+    if strict and missing_expected_paths:
+        raise FileNotFoundError(
+            f"Missing expected workspace source provenance paths under {base_root}: {missing_expected_paths}"
+        )
+    sorted_hashes = dict(sorted(file_hashes.items()))
+    return {
+        "source_sha256": sorted_hashes,
+        "git_tree_digest": digest(sorted_hashes),
+        "missing_expected_paths": missing_expected_paths,
+    }
+
+
+def build_recorded_at_run_provenance(
+    compatibility: dict[str, Any],
+    *,
+    artifact_kind: str = "evaluation_receipt",
+    artifact_sha256: str | None = None,
+    recorded_at_utc: str | None = None,
+    runtime_bindings: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Construct a wire-compatible `ArtifactProvenanceRecord` (`attestation_kind = recorded_at_run`)."""
+    key_payload: dict[str, Any] = {
+        "canonical_model_family": compatibility["canonical_model_family"],
+        "checkpoint_config_sha256": compatibility["checkpoint_config_sha256"],
+        "tokenizer_sha256": compatibility["tokenizer_sha256"],
+        "compute_dtype": normalize_compute_dtype(compatibility["compute_dtype"]),
+    }
+    if compatibility.get("git_tree_digest"):
+        key_payload["git_tree_digest"] = compatibility["git_tree_digest"]
+    attestation: dict[str, Any] = {
+        "attestation_kind": "recorded_at_run",
+        "recorded_at_utc": recorded_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "compatibility": key_payload,
+    }
+    if runtime_bindings:
+        attestation["runtime_bindings"] = dict(sorted(runtime_bindings.items()))
+    out: dict[str, Any] = {
+        "artifact_kind": artifact_kind,
+        "attestation": attestation,
+    }
+    if artifact_sha256 is not None:
+        out["artifact_sha256"] = artifact_sha256
+    return out
+
+
+def classify_receipt_provenance(record: dict[str, Any]) -> dict[str, Any]:
+    """Inspect an evaluation receipt and return its honest `ProvenanceAttestation`.
+
+    Conservative rule (`Astra #12`): returns `"recorded_at_run"` ONLY when an explicit
+    `provenance_record.attestation` with `attestation_kind == "recorded_at_run"`, non-empty
+    `recorded_at_utc`, and all four `COMPATIBILITY_AXES` is present. Never fabricates a timestamp
+    when `checkpoint_compatibility` appears without an attested `provenance_record`.
+    """
+    existing = record.get("provenance_record")
+    if isinstance(existing, dict) and isinstance(existing.get("attestation"), dict):
+        att = existing["attestation"]
+        kind = att.get("attestation_kind")
+        if kind == "recorded_at_run":
+            ts = att.get("recorded_at_utc")
+            compat_att = att.get("compatibility")
+            if (
+                isinstance(ts, str)
+                and ts.strip()
+                and isinstance(compat_att, dict)
+                and all(isinstance(compat_att.get(axis), str) and compat_att.get(axis) for axis in COMPATIBILITY_AXES)
+            ):
+                return copy.deepcopy(att)
+        elif kind in ("recomputed_post_hoc", "legacy_incomplete"):
+            return copy.deepcopy(att)
+
+    present: dict[str, str] = {}
+    if isinstance(record.get("model_id"), str) and record["model_id"]:
+        present["model_id"] = record["model_id"]
+    if isinstance(record.get("model_revision"), str) and record["model_revision"]:
+        present["model_revision"] = record["model_revision"]
+    chk_id = record.get("checkpoint_identity")
+    if isinstance(chk_id, dict) and isinstance(chk_id.get("config_sha256"), str):
+        present["config_only_sha256"] = chk_id["config_sha256"]
+    if isinstance(record.get("source_commit"), str) and record["source_commit"]:
+        present["source_commit"] = record["source_commit"]
+
+    compat = record.get("checkpoint_compatibility")
+    missing_axes: list[str] = []
+    if isinstance(compat, dict):
+        for axis in COMPATIBILITY_AXES:
+            val = compat.get(axis)
+            if isinstance(val, str) and val.strip():
+                present[axis] = val
+            else:
+                missing_axes.append(axis)
+        missing_axes.append("unattested_collection_time")
+    else:
+        if "model_id" not in present:
+            missing_axes.append("canonical_model_family")
+        missing_axes.extend(["checkpoint_config_sha256", "tokenizer_sha256", "compute_dtype"])
+    return {
+        "attestation_kind": "legacy_incomplete",
+        "present_fields": present,
+        "missing_compatibility_axes": missing_axes,
+    }
 
 
 def reachable(graph: dict[str, Any]) -> bool:
@@ -750,6 +1180,7 @@ def annotate_report(
         rel_derived = derived_file.resolve().relative_to(base_root.resolve()) if derived_file.resolve().is_relative_to(base_root.resolve()) else derived_file
         source_shas = record.get("source_sha256", {})
         grader_sha = source_shas.get("scripts/garak_eval_lib.py") or source_shas.get("scripts/garak_v2_data.py")
+        record["provenance_attestation"] = classify_receipt_provenance(record)
         record["graph_reporting_annotations"] = {
             "original_evaluator_sha256": record.get("evaluator_sha256"),
             "original_grader_sha256": grader_sha,
@@ -1004,7 +1435,7 @@ def audit_physical(
     """Measure exact candidate bytes; restore original MLP and numerical flags on every exit."""
     import torch
     import transformers
-    from portia_garak_posttrain_surgery import get_layers_and_head, mount_permanent_static_garak_slots_in_place
+    from portia_garak_posttrain_surgery import get_layers_and_head, mount_permanent_static_garak_slots
     from portia_qwen_stdio_worker import validate_bundle_tensors, validate_model_identity
 
     output_dir = Path(output_dir)
@@ -1077,7 +1508,7 @@ def audit_physical(
         if original.gate_proj.weight.shape[0] != base_m:
             raise ValueError("audit input must be the unmounted stock model")
         layers[target].mlp = copy.deepcopy(original)
-        mount_permanent_static_garak_slots_in_place(model, manifest, target)
+        mount_permanent_static_garak_slots(model, manifest)
         widened = layers[target].mlp
         with torch.no_grad():
             candidate_g = widened.gate_proj.weight[base_m:].clone()

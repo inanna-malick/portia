@@ -130,6 +130,46 @@ impl<'de> Deserialize<'de> for ObservationOperation {
     }
 }
 
+/// Explicit witness recorded when a streaming SQL read halts early at an execution resource bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SqlExecutionLimitHit {
+    MaxRows {
+        limit: usize,
+    },
+    MaxBytes {
+        limit_bytes: usize,
+        materialized_bytes: usize,
+    },
+    MaxElapsed {
+        limit_ms: u64,
+        elapsed_ms: u64,
+    },
+}
+
+impl SqlExecutionLimitHit {
+    #[must_use]
+    pub fn describe(&self, returned_rows: usize) -> String {
+        match self {
+            Self::MaxRows { limit } => format!(
+                "execution_budget_truncated: max_materialized_rows={limit} reached after {returned_rows} rows"
+            ),
+            Self::MaxBytes {
+                limit_bytes,
+                materialized_bytes,
+            } => format!(
+                "execution_budget_truncated: max_materialized_bytes={limit_bytes} reached at {materialized_bytes} bytes ({returned_rows} rows)"
+            ),
+            Self::MaxElapsed {
+                limit_ms,
+                elapsed_ms,
+            } => format!(
+                "execution_budget_truncated: max_elapsed_ms={limit_ms} reached at {elapsed_ms}ms ({returned_rows} rows)"
+            ),
+        }
+    }
+}
+
 /// Observation envelope returned by [`LiveSqliteDailyDriver`] or [`crate::rust_driver::LiveRustAstDailyDriver`]
 /// after executing a turn's action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +192,8 @@ pub struct DriverObservation {
     pub steward_auth: StewardAuthState,
     #[serde(default)]
     pub is_chat_continuation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_limit_hit: Option<SqlExecutionLimitHit>,
 }
 
 /// Prompt-blind (`∀prompt` Free Theorem) coalgebra unifying external epistemic environments

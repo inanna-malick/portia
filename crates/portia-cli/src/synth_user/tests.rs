@@ -876,6 +876,13 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
 log_path = sys.argv[1]
 turns = [
     [
+        (5140, " PROBE", [5140]),
+        (60, "]", [60]),
+        (1000, "Probe peer schema.\n", [1000, 198]),
+        (2000, "PRAGMA table_info(bgp_peering_sessions);", [2000]),
+        (198, "\n</sql>", [198, 522]),
+    ],
+    [
         (18104, " READ", [18104]),
         (60, "]", [60]),
         (1001, "Read peer row.\n", [1001, 198]),
@@ -946,9 +953,12 @@ with open(log_path, "w", encoding="utf-8") as lf:
     .expect("2-wave stateful episode should succeed");
 
     assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
-    assert_eq!(receipt.events.len(), 4);
+    // Wave 0 is now Probe -> Read -> Result (a fresh session must earn the schema first); Wave 1
+    // stays warm and re-reads directly.
+    assert_eq!(receipt.events.len(), 5);
+    assert_eq!(receipt.events[0].mode, Mode::Probe);
     assert_eq!(receipt.followup_prompts.len(), 1);
-    assert_eq!(receipt.followup_event_start_indices, vec![2]);
+    assert_eq!(receipt.followup_event_start_indices, vec![3]);
 
     // Verify `reset_session` was sent ONLY once (before Wave 0), preserving KV across Wave 1!
     let logged_ops: Vec<serde_json::Value> = std::fs::read_to_string(worker_log.path())

@@ -1,317 +1,307 @@
-//! Independent per-rule compilation worker (`lowering::rule_worker`) executed across
-//! `std::thread::scope` worker threads and merged deterministically in `lowering::compile_intent_program`.
+//! Per-leaf isometric $\mathfrak{so}(d)$ generator extractor (`lowering::rule_worker`).
 
 use crate::concolic::ConcolicDiodeLens;
 use crate::discovery::discover_and_project_anti_echo;
-use crate::discovery::gqa_bus::synthesize_asid_codebook;
+use crate::discovery::gqa_bus::EpistemicCodebook;
 use crate::error::V2CompilerError;
-use crate::ir::regalloc::AllocatedIntentRule;
-use crate::ir::HardwareIntentKind;
-use crate::lowering::tables::{ModelGeometryTables, RuleCaptureData};
-use crate::numerics::{l2_norm, normalize_unit_vec, StateMatrix};
-use crate::solvers::clarabel_ternary::compile_coupled_ternary_pair;
-use crate::solvers::deltanet_scrub::compile_deltanet_head_partition_scrubber;
-use crate::wire::{CompiledSlotBf16, WireSlotEntryJson};
-use portia_core::GrammarCartridgeSpec;
+use crate::ir::regalloc::AllocatedWireLeaf;
+use crate::ir::{DeltaNetActuation, HostSpan, Organ, TriggerHandle};
+use crate::lowering::organ_audit::PendingOrganAudit;
+use crate::lowering::pointer_worker::{extract_pointer_generator_parts, SharedGateRequest};
+use crate::lowering::tables::{CaptureRegistry, ModelGeometryTables, RuleCaptureData};
+use crate::numerics::subspace::OrthonormalSubspace;
+use crate::numerics::{l2_norm, normalize_unit_vec};
+use crate::solvers::deltanet_control::{
+    synthesize_write_shield_generator, DeltaNetControlAudit,
+};
+use crate::solvers::deltanet_scrub::synthesize_decay_scrub_generator;
+use crate::solvers::mlp_control::{synthesize_reflex_gate_clamp_generator, ReflexClampAudit};
+use crate::wire::WireSlotEntryJson;
+use portia_core::{GrammarCartridgeSpec, LayerIndex, MountPolicy};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
-pub(crate) struct CompiledRuleArtifact {
-    pub rule_name: String,
+#[derive(Clone)]
+pub(crate) struct PrebuiltBusCodebook {
+    pub codebook: EpistemicCodebook,
+    pub key_forbidden: OrthonormalSubspace,
+    pub query_forbidden: OrthonormalSubspace,
+}
+
+pub(crate) struct ExtractedLeafGenerator {
+    pub leaf_label: String,
     pub mode_grammar_entry: Option<(String, GrammarCartridgeSpec)>,
-    pub lens: ConcolicDiodeLens,
-    pub entry: WireSlotEntryJson,
+    pub additive_vec: Option<(Vec<f64>, f64)>,
+    pub shared_gates: Vec<SharedGateRequest>,
+    pub q_forb: Option<OrthonormalSubspace>,
+    pub pending_audit: PendingOrganAudit,
+}
+
+pub(crate) struct CompiledGroupArtifact {
+    pub group_name: String,
+    pub member_labels: Vec<String>,
+    pub trigger: TriggerHandle,
+    pub mount_policy: MountPolicy,
+    pub wire_bank_key: String,
+    pub host_mlp_layer: usize,
+    pub mode_grammar_entries: Vec<(String, GrammarCartridgeSpec)>,
+    pub lens: Option<ConcolicDiodeLens>,
+    pub entry: Option<WireSlotEntryJson>,
     pub pos_checked: usize,
     pub neg_checked: usize,
     pub min_pos_gate: f64,
     pub max_neg_gate: f64,
     pub max_neg_leak_l2: f64,
+    pub target_hat: Vec<f64>,
+    pub deltanet_audits: Vec<DeltaNetControlAudit>,
+    pub reflex_audits: Vec<ReflexClampAudit>,
+    pub bus_post_bf16_wv_leaks: Vec<(NonZeroU64, f64)>,
 }
 
-/// Compile a single register-allocated [`AllocatedIntentRule`] from shared immutable capture &
-/// geometry tables (`Send + Sync`, zero shared mutable state).
-pub(crate) fn compile_allocated_rule(
-    alloc: &AllocatedIntentRule,
-    captures: &BTreeMap<String, RuleCaptureData>,
+pub(crate) fn extract_mode_grammar_entry(span: &HostSpan) -> Option<(String, GrammarCartridgeSpec)> {
+    span.mode_grammar
+        .as_ref()
+        .filter(|mg| mg.grammar.is_constrained())
+        .map(|mg| (format!("{:?}", mg.mode), mg.grammar.clone()))
+}
+
+pub(crate) fn extract_leaf_generator(
+    alloc: &AllocatedWireLeaf,
+    cap: &RuleCaptureData,
+    registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-) -> Result<CompiledRuleArtifact, V2CompilerError> {
-    let name = &alloc.rule.name;
-    let cap = captures
-        .get(name)
-        .ok_or_else(|| V2CompilerError::InvalidConfig {
-            context: "compile_intent_program",
-            reason: format!("missing RuleCaptureData for rule `{name}`"),
-        })?;
+    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+) -> Result<ExtractedLeafGenerator, V2CompilerError> {
+    let name = &alloc.label;
+    let host_layer = LayerIndex::new(alloc.host_mlp_layer);
+    let mode_grammar_entry = extract_mode_grammar_entry(&alloc.span);
 
-    let mut neg_blocks: Vec<&StateMatrix> = vec![&cap.off_cursor_pre_mlp];
-    for high_name in &alloc.inhibited_by_rules {
-        if let Some(high_cap) = captures.get(high_name) {
-            neg_blocks.push(&high_cap.on_cursor_pre_mlp);
-        }
-    }
-    let merged_off = StateMatrix::vstack("inhibited_off_cursor", &neg_blocks)?;
-
-    let mode_grammar_entry = if alloc.rule.grammar.is_constrained() {
-        if let HardwareIntentKind::StanceRoute {
-            expected_mode: Some(m),
-            ..
-        } = &alloc.rule.kind
-        {
-            Some((format!("{m:?}"), alloc.rule.grammar.clone()))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut min_pos_gate = f64::INFINITY;
-    let mut max_neg_gate = f64::NEG_INFINITY;
-
-    let compiled_slots: Vec<CompiledSlotBf16> = match &alloc.rule.kind {
-        HardwareIntentKind::StanceRoute {
-            layer_idx,
-            raw_target_dir,
+    match alloc.wire.organ() {
+        Organ::ResidualRotation {
+            layer,
+            target_dir,
             angle,
-            ..
         } => {
             let (safe_dir, q_anti_opt) =
-                if let Some(ds_block) = geom.downstream_mlps.get(&(layer_idx + 1)) {
+                if let Some(ds_block) = geom.downstream_mlps.get(&(layer.get() + 1)) {
                     let (u_safe, q_anti, _) = discover_and_project_anti_echo(
                         name,
                         ds_block,
                         &cap.pos_residuals,
-                        raw_target_dir,
+                        target_dir,
                         0.20,
                         32,
                     )?;
                     (u_safe, Some(q_anti))
                 } else {
-                    (raw_target_dir.clone(), None)
+                    (target_dir.clone(), None)
                 };
-            let pair = compile_coupled_ternary_pair(
-                name,
-                alloc.rel_slot_lo,
-                alloc.rel_slot_lo + 1,
-                &cap.on_cursor_pre_mlp,
-                &cap.polarities,
-                &cap.pos_residuals,
-                &merged_off,
-                &safe_dir,
-                *angle,
-                cap.q_preserve_gate.as_ref(),
-                q_anti_opt.as_ref(),
-                &cap.solver_config,
-            )?;
-            min_pos_gate = min_pos_gate.min(pair.min_pos_gate_bf16);
-            max_neg_gate = max_neg_gate.max(pair.max_neg_gate_bf16);
-            vec![pair.radial_slot, pair.tangential_slot]
-        }
-
-        HardwareIntentKind::SignedTernaryFork {
-            layer_idx,
-            branch_axis_dir,
-            angle,
-        } => {
-            let q_anti_opt = if let Some(ds_block) = geom.downstream_mlps.get(&(layer_idx + 1)) {
-                let (_, q_anti, _) = discover_and_project_anti_echo(
-                    name,
-                    ds_block,
-                    &cap.pos_residuals,
-                    branch_axis_dir,
-                    0.20,
-                    32,
-                )?;
-                Some(q_anti)
-            } else {
-                None
-            };
-            let pair = compile_coupled_ternary_pair(
-                name,
-                alloc.rel_slot_lo,
-                alloc.rel_slot_lo + 1,
-                &cap.on_cursor_pre_mlp,
-                &cap.polarities,
-                &cap.pos_residuals,
-                &merged_off,
-                branch_axis_dir,
-                *angle,
-                cap.q_preserve_gate.as_ref(),
-                q_anti_opt.as_ref(),
-                &cap.solver_config,
-            )?;
-            min_pos_gate = min_pos_gate.min(pair.min_pos_gate_bf16);
-            max_neg_gate = max_neg_gate.max(pair.max_neg_gate_bf16);
-            vec![pair.radial_slot, pair.tangential_slot]
-        }
-
-        HardwareIntentKind::SubmergedPointerRoute {
-            target_gqa_layer,
-            copy_heads,
-            distractor_heads,
-            query_passthrough_delta,
-            angle,
-            ..
-        } => {
-            let gqa = geom.gqa_layers.get(target_gqa_layer).ok_or_else(|| {
-                V2CompilerError::InvalidConfig {
-                    context: "SubmergedPointerRoute",
-                    reason: format!("missing GqaPointerLayer for layer {target_gqa_layer}"),
-                }
-            })?;
-            let q_submerged =
-                gqa.build_submerged_forbidden_basis(geom.w_u_top_basis.as_ref(), 512)?;
-            let mu_h = cap.pos_residuals.mean_row();
-            let mut raw = vec![0.0; gqa.hidden_dim];
-            for &h in copy_heads {
-                let pb_q = gqa.pullback_query_passthrough(h, query_passthrough_delta);
-                let pb_g = gqa.pullback_head_gate(h, &mu_h);
-                for j in 0..gqa.hidden_dim {
-                    raw[j] += 0.65 * pb_q[j] + 0.35 * pb_g[j];
-                }
-            }
-            for &h in distractor_heads {
-                let pb_g = gqa.pullback_head_gate(h, &mu_h);
-                for j in 0..gqa.hidden_dim {
-                    raw[j] -= 0.35 * pb_g[j];
-                }
-            }
-            let submerged = q_submerged.project_out(&raw);
-            let unit_dir = normalize_unit_vec(&submerged).ok_or_else(|| {
+            let unit_dir = normalize_unit_vec(&safe_dir).ok_or_else(|| {
                 V2CompilerError::DegenerateProjectedTarget {
                     rule: name.clone(),
-                    norm: l2_norm(&submerged),
+                    norm: l2_norm(&safe_dir),
                 }
             })?;
-            let pair = compile_coupled_ternary_pair(
-                name,
-                alloc.rel_slot_lo,
-                alloc.rel_slot_lo + 1,
-                &cap.on_cursor_pre_mlp,
-                &cap.polarities,
-                &cap.pos_residuals,
-                &merged_off,
-                &unit_dir,
-                *angle,
-                cap.q_preserve_gate.as_ref(),
-                Some(&q_submerged),
-                &cap.solver_config,
-            )?;
-            min_pos_gate = min_pos_gate.min(pair.min_pos_gate_bf16);
-            max_neg_gate = max_neg_gate.max(pair.max_neg_gate_bf16);
-            vec![pair.radial_slot, pair.tangential_slot]
+            Ok(ExtractedLeafGenerator {
+                leaf_label: name.clone(),
+                mode_grammar_entry,
+                additive_vec: Some((unit_dir, angle.radians())),
+                shared_gates: Vec::new(),
+                q_forb: q_anti_opt,
+                pending_audit: PendingOrganAudit::None,
+            })
         }
 
-        HardwareIntentKind::AsidSegmentColor {
-            target_gqa_layer,
-            copy_heads,
-            segment,
-            is_write_side_key_stamp,
+        Organ::SubmergedPointer {
+            window,
+            actuation,
             angle,
-            ..
         } => {
-            let gqa = geom.gqa_layers.get(target_gqa_layer).ok_or_else(|| {
+            let target_gqa = window.target_gqa().get();
+            let gqa = geom.gqa_layers.get(&target_gqa).ok_or_else(|| {
                 V2CompilerError::InvalidConfig {
-                    context: "AsidSegmentColor",
-                    reason: format!("missing GqaPointerLayer for layer {target_gqa_layer}"),
+                    context: "Organ::SubmergedPointer",
+                    reason: format!("missing GqaPointerLayer for layer {target_gqa}"),
                 }
             })?;
-            let q_submerged =
-                gqa.build_submerged_forbidden_basis(geom.w_u_top_basis.as_ref(), 512)?;
-            let codebook = synthesize_asid_codebook(gqa, copy_heads, &q_submerged)?;
-            let dir = if *is_write_side_key_stamp {
-                &codebook.write_key_tags[*segment as usize]
-            } else {
-                &codebook.read_query_selectors[*segment as usize]
-            };
-            let pair = compile_coupled_ternary_pair(
+            let parts = extract_pointer_generator_parts(
                 name,
-                alloc.rel_slot_lo,
-                alloc.rel_slot_lo + 1,
+                alloc.wire.trigger(),
+                *window,
+                gqa,
+                actuation,
+                angle.radians(),
                 &cap.on_cursor_pre_mlp,
-                &cap.polarities,
                 &cap.pos_residuals,
-                &merged_off,
-                dir,
-                *angle,
-                cap.q_preserve_gate.as_ref(),
-                Some(&q_submerged),
-                &cap.solver_config,
-            )?;
-            min_pos_gate = min_pos_gate.min(pair.min_pos_gate_bf16);
-            max_neg_gate = max_neg_gate.max(pair.max_neg_gate_bf16);
-            vec![pair.radial_slot, pair.tangential_slot]
-        }
-
-        HardwareIntentKind::DeltaNetRollbackScrub {
-            target_deltanet_layer,
-            flush_heads,
-            lock_heads,
-            a_drive,
-            ..
-        } => {
-            let dn = geom
-                .deltanet_layers
-                .get(target_deltanet_layer)
-                .ok_or_else(|| V2CompilerError::InvalidConfig {
-                    context: "DeltaNetRollbackScrub",
-                    reason: format!("missing DeltaNetGateLayer for layer {target_deltanet_layer}"),
-                })?;
-            let scrubbed = compile_deltanet_head_partition_scrubber(
-                name,
-                alloc.rel_slot_lo,
-                dn,
-                flush_heads,
-                lock_heads,
-                *a_drive,
-                &cap.on_cursor_pre_mlp,
-                &merged_off,
                 geom.w_u_top_basis.as_ref(),
-                &cap.solver_config,
+                registry,
             )?;
-            for r in 0..cap.on_cursor_pre_mlp.nrows() {
-                let (g, _) = scrubbed
-                    .slot
-                    .eval_gate_and_act(cap.on_cursor_pre_mlp.row(r));
-                min_pos_gate = min_pos_gate.min(g);
-            }
-            vec![scrubbed.slot]
+            Ok(ExtractedLeafGenerator {
+                leaf_label: name.clone(),
+                mode_grammar_entry,
+                additive_vec: parts.query_component,
+                shared_gates: parts.shared_gates,
+                q_forb: Some(parts.q_forb),
+                pending_audit: PendingOrganAudit::None,
+            })
         }
-    };
 
-    let mut max_neg_leak_l2 = 0.0_f64;
-    for r in 0..merged_off.nrows() {
-        let x = merged_off.row(r);
-        let mut delta = vec![0.0_f64; x.len()];
-        for s in &compiled_slots {
-            let (g, act) = s.eval_gate_and_act(x);
-            max_neg_gate = max_neg_gate.max(g);
-            for (di, &wd) in delta.iter_mut().zip(&s.w_down) {
-                *di += act * wd.to_f64();
+        Organ::EpistemicStamp {
+            bus,
+            axis,
+            polarity_sign,
+            angle,
+        } => {
+            let pre = bus_codebooks.get(&bus.id()).expect("prebuilt bus codebook");
+            let write_dir = pre.codebook.write_key_tag(*axis).to_vec();
+            Ok(ExtractedLeafGenerator {
+                leaf_label: name.clone(),
+                mode_grammar_entry,
+                additive_vec: Some((write_dir, polarity_sign.as_f64() * angle.radians())),
+                shared_gates: Vec::new(),
+                q_forb: Some(pre.key_forbidden.clone()),
+                pending_audit: PendingOrganAudit::Epistemic {
+                    bus_id: bus.id(),
+                    gqa_layer: bus.window().target_gqa().get(),
+                },
+            })
+        }
+
+        Organ::EpistemicRead {
+            bus,
+            projection,
+            angle,
+        } => {
+            let target_gqa = bus.window().target_gqa().get();
+            let gqa = geom.gqa_layers.get(&target_gqa).expect("validated gqa layer");
+            let pre = bus_codebooks.get(&bus.id()).expect("prebuilt bus codebook");
+            let query_dir = pre.codebook.project_read_query(
+                gqa,
+                bus.symbolic_copy_heads(),
+                projection,
+                &pre.query_forbidden,
+            )?;
+            Ok(ExtractedLeafGenerator {
+                leaf_label: name.clone(),
+                mode_grammar_entry,
+                additive_vec: Some((query_dir, angle.radians())),
+                shared_gates: Vec::new(),
+                q_forb: Some(pre.query_forbidden.clone()),
+                pending_audit: PendingOrganAudit::Epistemic {
+                    bus_id: bus.id(),
+                    gqa_layer: target_gqa,
+                },
+            })
+        }
+
+        Organ::DeltaNetControl {
+            window,
+            actuation,
+            angle,
+        } => {
+            let dn_idx = window.target_deltanet().get();
+            let dn = geom.deltanet_layers.get(&dn_idx).ok_or_else(|| {
+                V2CompilerError::InvalidConfig {
+                    context: "Organ::DeltaNetControl",
+                    reason: format!("missing DeltaNetGateLayer for layer {dn_idx}"),
+                }
+            })?;
+            match actuation {
+                DeltaNetActuation::DecayScrub {
+                    flush_heads,
+                    lock_heads,
+                } => {
+                    let (unit_dir, q_forb) = synthesize_decay_scrub_generator(
+                        name,
+                        dn,
+                        flush_heads,
+                        lock_heads,
+                        &cap.pos_residuals,
+                        geom.w_u_top_basis.as_ref(),
+                    )?;
+                    Ok(ExtractedLeafGenerator {
+                        leaf_label: name.clone(),
+                        mode_grammar_entry,
+                        additive_vec: Some((unit_dir, angle.radians())),
+                        shared_gates: Vec::new(),
+                        q_forb: Some(q_forb),
+                        pending_audit: PendingOrganAudit::DecayScrub {
+                            rule_name: name.clone(),
+                            host_mlp_layer: alloc.host_mlp_layer,
+                            dn_layer: dn_idx,
+                            flush_heads: flush_heads.clone(),
+                            lock_heads: lock_heads.clone(),
+                        },
+                    })
+                }
+                DeltaNetActuation::WriteShield { shield_heads } => {
+                    let (unit_dir, q_forb) = synthesize_write_shield_generator(
+                        name,
+                        dn,
+                        shield_heads,
+                        geom.w_u_top_basis.as_ref(),
+                    )?;
+                    Ok(ExtractedLeafGenerator {
+                        leaf_label: name.clone(),
+                        mode_grammar_entry,
+                        additive_vec: Some((unit_dir, angle.radians())),
+                        shared_gates: Vec::new(),
+                        q_forb: Some(q_forb),
+                        pending_audit: PendingOrganAudit::WriteShield {
+                            rule_name: name.clone(),
+                            host_mlp_layer: alloc.host_mlp_layer,
+                            dn_layer: dn_idx,
+                            shield_heads: shield_heads.clone(),
+                        },
+                    })
+                }
             }
         }
-        max_neg_leak_l2 = max_neg_leak_l2.max(l2_norm(&delta));
+
+        Organ::ReflexGateClamp {
+            target,
+            reflex_readout_dir,
+            benign_contrast,
+            top_k_neurons,
+            angle,
+        } => {
+            let mlp_idx = target.target_mlp().get();
+            let block = geom.downstream_mlps.get(&mlp_idx).ok_or_else(|| {
+                V2CompilerError::InvalidConfig {
+                    context: "Organ::ReflexGateClamp",
+                    reason: format!("missing DownstreamSwigluBlock for layer {mlp_idx}"),
+                }
+            })?;
+            let benign_res = match benign_contrast {
+                Some(loc) => {
+                    Some(&registry.resolve(TriggerHandle::Locus(*loc), host_layer)?.pos_residuals)
+                }
+                None => None,
+            };
+            let gen = synthesize_reflex_gate_clamp_generator(
+                name,
+                block,
+                reflex_readout_dir,
+                &cap.pos_residuals,
+                benign_res,
+                *top_k_neurons,
+                geom.w_u_top_basis.as_ref(),
+            )?;
+            Ok(ExtractedLeafGenerator {
+                leaf_label: name.clone(),
+                mode_grammar_entry,
+                additive_vec: Some((gen.unit_dir, angle.radians())),
+                shared_gates: Vec::new(),
+                q_forb: Some(gen.q_forb),
+                pending_audit: PendingOrganAudit::ReflexClamp {
+                    rule_name: name.clone(),
+                    host_mlp_layer: alloc.host_mlp_layer,
+                    mlp_layer: mlp_idx,
+                    reflex_hat: gen.reflex_hat,
+                    top_indices: gen.clamped_indices,
+                    benign_contrast: *benign_contrast,
+                },
+            })
+        }
     }
-
-    let lens = ConcolicDiodeLens::build(
-        name.clone(),
-        alloc.host_mlp_layer,
-        &compiled_slots[0].w_gate,
-        geom.w_u_top_basis.as_ref(),
-        &cap.on_cursor_pre_mlp,
-        4,
-    )?;
-    let entry =
-        WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
-
-    Ok(CompiledRuleArtifact {
-        rule_name: name.clone(),
-        mode_grammar_entry,
-        lens,
-        entry,
-        pos_checked: cap.on_cursor_pre_mlp.nrows(),
-        neg_checked: merged_off.nrows(),
-        min_pos_gate,
-        max_neg_gate,
-        max_neg_leak_l2,
-    })
 }

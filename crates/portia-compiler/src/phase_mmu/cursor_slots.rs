@@ -19,9 +19,10 @@ use crate::phase_mmu::{
 use crate::solvers::conic_qp::solve_conic_linear_vector;
 use crate::solvers::V2SolverConfig;
 use crate::wire::{
-    CompiledSlotBf16, WireBisimulationReceipt, WireCartridgeHeader, WireCartridgeManifestJson,
-    WireSlotEntryJson,
+    CompiledSlotBf16, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
+    WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
+use crate::wire_layer::LayerMap;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy, PrefillSegmentKind};
 use std::collections::BTreeMap;
 
@@ -53,6 +54,7 @@ pub struct CompiledIntraPhaseCursorSlot {
     pub min_pos_gate_bf16: f64,
     pub max_neg_gate_bf16: f64,
     pub max_neg_leak_l2: f64,
+    pub min_pos_chordal_cosine: f64,
 }
 
 /// Compile a single 1-slot intra-phase Kronecker cursor SwiGLU diode in `Clarabel` (`conic_qp`),
@@ -129,18 +131,22 @@ pub fn compile_intra_phase_cursor_slot(
         let (_, act) = slot.eval_gate_and_act(off_bf16.row(r));
         max_leak = max_leak.max(act.abs() * wd_norm);
     }
-
+    let dir = unit_submerged_dir;
+    let min_pos_chordal_cosine =
+        crate::phase_mmu::intra_phase_min_positive_chordal_cosine(&slot, &on_bf16, dir);
     Ok(CompiledIntraPhaseCursorSlot {
         slot,
         min_pos_gate_bf16: min_gp,
         max_neg_gate_bf16: max_gn,
         max_neg_leak_l2: max_leak,
+        min_pos_chordal_cosine,
     })
 }
 
 /// Compile the complete 7-Bank / 2-Slot Phase-Multiplexed 4-Color `ASID` MMU using intra-phase
 /// Kronecker cursor diodes (`0` cross-phase firing via host bank unmounting + `< 1e-3` intra-phase
-/// background leak on SQL syntax & `\n` tokens).
+/// background leak on SQL syntax & `\n` tokens). The emitted receipt claims no mode decode
+/// (`0 / 0`, not `7 / 7`): `bisimulation_holds` covers gate margins, leak, and the measured push.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_cursor_gated_seven_bank_phase_mmu(
     cfg: &PhaseMmuCompileConfig,
@@ -173,6 +179,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     let mut min_gp = f64::INFINITY;
     let mut max_gn = f64::NEG_INFINITY;
     let mut max_leak = 0.0_f64;
+    let mut min_cos = f64::INFINITY;
 
     let mut mk = |name: &str,
                   off: usize,
@@ -195,19 +202,20 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         min_gp = min_gp.min(out.min_pos_gate_bf16);
         max_gn = max_gn.max(out.max_neg_gate_bf16);
         max_leak = max_leak.max(out.max_neg_leak_l2);
+        min_cos = min_cos.min(out.min_pos_chordal_cosine);
         Ok(out.slot)
     };
 
-    let lk = cfg.upstream_mlp_layer.to_string();
+    let lk = portia_core::LayerIndex::new(cfg.upstream_mlp_layer);
     let base_m = cfg.base_intermediate_size;
-    let mut banks: BTreeMap<String, BTreeMap<String, Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut insert =
         |pol: MountPolicy, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
             let entry = WireSlotEntryJson::from_contiguous_slots(&slots, base_m)?;
             banks
                 .entry(pol.wire_key().to_string())
                 .or_default()
-                .insert(lk.clone(), vec![entry]);
+                .insert(lk, vec![entry]);
             Ok(())
         };
 
@@ -217,7 +225,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     let rs = cfg.read_impulse_scale;
 
     insert(
-        MountPolicy::PrefillSegment(PrefillSegmentKind::Schema),
+        MountPolicy::prefill_segment(PrefillSegmentKind::Schema),
         vec![mk(
             "prefill_schema",
             0,
@@ -227,7 +235,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::PrefillSegment(PrefillSegmentKind::User),
+        MountPolicy::prefill_segment(PrefillSegmentKind::User),
         vec![mk(
             "prefill_user",
             0,
@@ -237,7 +245,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::PrefillSegment(PrefillSegmentKind::ToolObs),
+        MountPolicy::prefill_segment(PrefillSegmentKind::ToolObs),
         vec![mk(
             "prefill_tool_obs",
             0,
@@ -247,7 +255,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::ModePlan(Mode::Read),
+        MountPolicy::mode_plan(Mode::Read),
         vec![
             mk(
                 "plan_read_w",
@@ -276,7 +284,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::ModePlan(Mode::Result),
+        MountPolicy::mode_plan(Mode::Result),
         vec![
             mk(
                 "plan_result_w",
@@ -296,15 +304,8 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     )?;
     insert(
         MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Result)),
-        vec![mk(
-            "payload_result_r",
-            0,
-            &captures.payload_result_obs_query,
-            &r[PhaseMmuSegment::VerifiedObservation as usize],
-            rs,
-        )?],
+        vec![mk("payload_result_r", 0, &captures.payload_result_obs_query, &r[PhaseMmuSegment::VerifiedObservation as usize], rs)?],
     )?;
-
     let receipt = WireBisimulationReceipt {
         total_leaves_verified: 9,
         positive_rows_checked: pos_rows,
@@ -312,10 +313,13 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         min_positive_gate_pre_silu: min_gp,
         max_negative_gate_pre_silu: max_gn,
         max_negative_swiglu_leak_l2: max_leak,
-        min_positive_chordal_cosine: 1.0,
-        decoded_mode_matches: 7,
-        residual_source: "intra_phase_kronecker_cursor_4color_asid".to_string(),
-        bisimulation_holds: max_gn <= solver_cfg.g_neg_ceiling + 1e-3,
+        min_positive_chordal_cosine: if min_cos.is_finite() { min_cos } else { 0.0 },
+        mode_decode: ModeDecodeAudit::Unchecked,
+        residual_source: ResidualSource::IntraPhaseKroneckerCursor4ColorAsid,
+        bisimulation_holds: pos_rows > 0 && neg_rows > 0 && min_gp > 0.5 && max_gn <= solver_cfg.g_neg_ceiling + 1e-3 && min_cos > 0.5,
+        epistemic_bridges: Vec::new(),
+        deltanet_controls: Vec::new(),
+        reflex_clamps: Vec::new(),
     };
 
     Ok((

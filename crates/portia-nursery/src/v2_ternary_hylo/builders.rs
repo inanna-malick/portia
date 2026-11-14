@@ -3,8 +3,10 @@
 
 use crate::v2_ternary_hylo::ast_seam::HyloTernaryBranch;
 use portia_compiler::discovery::DownstreamSwigluBlock;
-use portia_compiler::ir::{HardwareIntentKind, IntentExpr, IntentRule};
-use portia_compiler::lowering::RuleCaptureData;
+use portia_compiler::ir::{
+    Axis, Circuit, DeltaNetActuation, DeltaNetWindow, HostSpan, Locus, Organ,
+};
+use portia_compiler::lowering::AxisCapture;
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, rms_norm_slice, silu_f64, StateMatrix};
@@ -13,7 +15,7 @@ use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::{CompiledSlotBf16, WireSlotEntryJson};
 use portia_compiler::V2CompilerError;
 use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, MountPolicy};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy};
 use serde::{Deserialize, Serialize};
 
 /// Specification for a 2-slot `SignedTernaryFork` (`FORK` `+1` / `ASK` `0` / `INLINE` `-1`) intent.
@@ -49,26 +51,27 @@ impl SignedTernaryForkSpec {
     }
 }
 
-/// Build a 2-slot `HardwareIntentKind::SignedTernaryFork` [`IntentExpr`] leaf.
+/// Build a 2-slot `Organ::ResidualRotation` [`Circuit`] leaf driven by `trigger`.
 #[must_use]
-pub fn build_signed_ternary_fork_intent(spec: &SignedTernaryForkSpec) -> IntentExpr {
-    IntentExpr::rule(IntentRule {
-        name: spec.rule_name.clone(),
-        guard: spec.guard.clone(),
-        mount_policy: spec.mount_policy,
-        grammar: spec.grammar.clone(),
-        kind: HardwareIntentKind::SignedTernaryFork {
-            layer_idx: spec.layer_idx,
-            branch_axis_dir: spec.branch_axis_dir.clone(),
-            angle: spec.angle,
-        },
-    })
+pub fn build_signed_ternary_fork_intent(trigger: Axis, spec: &SignedTernaryForkSpec) -> Circuit {
+    let mut span = HostSpan::new(spec.mount_policy);
+    if spec.grammar.is_constrained() {
+        span = span.with_mode_grammar(Mode::Write, spec.grammar.clone());
+    }
+    trigger
+        .forks(
+            LayerIndex::new(spec.layer_idx),
+            spec.branch_axis_dir.clone(),
+            spec.angle,
+        )
+        .mounted_on(span)
+        .named(&spec.rule_name)
 }
 
-/// Build validated [`RuleCaptureData`] for a 3-way `FORK / ASK / INLINE` ternary rule from
-/// separate per-branch pre-MLP matrices and corresponding un-normalized positive residuals.
+/// Build validated [`AxisCapture`] for a 3-way `FORK / ASK / INLINE` ternary dipole at `layer`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ternary_fork_capture_data(
+    layer: LayerIndex,
     fork_pre_mlp: &StateMatrix,
     ask_pre_mlp: &StateMatrix,
     inline_pre_mlp: &StateMatrix,
@@ -76,7 +79,7 @@ pub fn build_ternary_fork_capture_data(
     off_cursor_pre_mlp: &StateMatrix,
     q_preserve_gate: Option<OrthonormalSubspace>,
     solver_config: V2SolverConfig,
-) -> Result<RuleCaptureData, V2CompilerError> {
+) -> Result<AxisCapture, V2CompilerError> {
     let on_cursor_pre_mlp = StateMatrix::vstack(
         "ternary_on_cursor",
         &[fork_pre_mlp, ask_pre_mlp, inline_pre_mlp],
@@ -89,26 +92,16 @@ pub fn build_ternary_fork_capture_data(
         });
     }
     let mut polarities = Vec::with_capacity(on_cursor_pre_mlp.nrows());
-    polarities.extend(std::iter::repeat_n(
-        CursorPolarity::PlusOne,
-        fork_pre_mlp.nrows(),
-    ));
-    polarities.extend(std::iter::repeat_n(
-        CursorPolarity::ZeroNeutral,
-        ask_pre_mlp.nrows(),
-    ));
-    polarities.extend(std::iter::repeat_n(
-        CursorPolarity::MinusOne,
-        inline_pre_mlp.nrows(),
-    ));
-    Ok(RuleCaptureData {
-        on_cursor_pre_mlp,
-        polarities,
-        pos_residuals: pos_residuals.clone(),
-        off_cursor_pre_mlp: off_cursor_pre_mlp.clone(),
-        q_preserve_gate,
-        solver_config,
-    })
+    polarities.extend(std::iter::repeat_n(CursorPolarity::PlusOne, fork_pre_mlp.nrows()));
+    polarities.extend(std::iter::repeat_n(CursorPolarity::ZeroNeutral, ask_pre_mlp.nrows()));
+    polarities.extend(std::iter::repeat_n(CursorPolarity::MinusOne, inline_pre_mlp.nrows()));
+    let mut cap = AxisCapture::try_new(
+        layer, on_cursor_pre_mlp, polarities, pos_residuals.clone(), off_cursor_pre_mlp.clone(), solver_config,
+    )?;
+    if let Some(q) = q_preserve_gate {
+        cap.q_preserve_gate = Some(q);
+    }
+    Ok(cap)
 }
 
 /// Synthesize convex-combination states $\mathbf{x}(\lambda) = (1 - \lambda)\mathbf{x}_+ + \lambda\mathbf{x}_-$
@@ -194,31 +187,39 @@ pub fn partition_deltanet_heads_by_retention(
     (flush_heads, lock_heads)
 }
 
-/// Build a 1-slot `HardwareIntentKind::DeltaNetRollbackScrub` [`IntentExpr`] leaf.
-#[must_use]
-pub fn build_deltanet_rollback_scrub_intent(spec: &DeltaNetRollbackScrubSpec) -> IntentExpr {
-    IntentExpr::rule(IntentRule {
-        name: spec.rule_name.clone(),
-        guard: spec.guard.clone(),
-        mount_policy: spec.mount_policy,
-        grammar: GrammarCartridgeSpec::Unconstrained,
-        kind: HardwareIntentKind::DeltaNetRollbackScrub {
-            upstream_mlp_layer: spec.upstream_mlp_layer,
-            target_deltanet_layer: spec.target_deltanet_layer,
-            flush_heads: spec.flush_heads.clone(),
-            lock_heads: spec.lock_heads.clone(),
-            a_drive: spec.a_drive,
-        },
-    })
+/// Build a 2-slot isometric `Organ::DeltaNetControl` (`DecayScrub`) [`Circuit`] leaf driven by `trigger`.
+pub fn build_deltanet_rollback_scrub_intent(
+    trigger: Locus,
+    spec: &DeltaNetRollbackScrubSpec,
+) -> Result<Circuit, V2CompilerError> {
+    let window = DeltaNetWindow::new(
+        LayerIndex::new(spec.upstream_mlp_layer),
+        LayerIndex::new(spec.target_deltanet_layer),
+    )?;
+    let span = HostSpan::new(spec.mount_policy);
+    let angle = ChordalAngleRad::new((spec.a_drive * 0.08).clamp(0.18, 0.75));
+    Ok(trigger
+        .drives(Organ::DeltaNetControl {
+            window,
+            actuation: DeltaNetActuation::DecayScrub {
+                flush_heads: spec.flush_heads.clone(),
+                lock_heads: spec.lock_heads.clone(),
+            },
+            angle,
+        })
+        .mounted_on(span)
+        .named(&spec.rule_name))
 }
 
-/// Compose `DeltaNetRollbackScrub >> SignedTernaryFork` into a single multi-layer [`IntentExpr`].
-#[must_use]
+/// Compose `DeltaNetControl(DecayScrub) >> SignedTernaryFork` into a sequential [`Circuit`].
 pub fn compose_hylo_scrub_then_ternary_fork(
+    scrub_trigger: Locus,
     scrub_spec: &DeltaNetRollbackScrubSpec,
+    fork_trigger: Axis,
     fork_spec: &SignedTernaryForkSpec,
-) -> IntentExpr {
-    build_deltanet_rollback_scrub_intent(scrub_spec) >> build_signed_ternary_fork_intent(fork_spec)
+) -> Result<Circuit, V2CompilerError> {
+    Ok(build_deltanet_rollback_scrub_intent(scrub_trigger, scrub_spec)?
+        .then(build_signed_ternary_fork_intent(fork_trigger, fork_spec)))
 }
 
 /// Forward evaluation telemetry of a compiled 2-slot `SignedTernaryFork` on a pre-MLP vector `x`.

@@ -150,7 +150,7 @@ fn build_clean_workspace_lines(state: &TwoPaneTuiState, inner_width: usize) -> V
         )
         .color(Color::Grey)]));
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            "Ready — ask a question or give a task in English, or type /help (/model 2b-base, /x, /export, /undo, /schema).",
+            "Ready — ask a question or give a task in English, or type /help (/x, /rows, /export, /status, /trace).",
         )
         .color(Color::Grey)]));
         return out;
@@ -410,7 +410,7 @@ fn build_ooda_trace_lines(state: &TwoPaneTuiState, inner_width: usize) -> Vec<Tr
 
     if state.interactions.is_empty() {
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            "Ready — ask a question in English or type /help (/model, /x, /export, /undo, /schema, /trace).",
+            "Ready — ask a question in English or type /help (/x, /rows, /export, /status, /trace).",
         )
         .color(Color::Grey)]));
         return out;

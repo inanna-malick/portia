@@ -1,13 +1,18 @@
 //! Model and cartridge identity is deployment metadata, never task content.
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+pub mod provenance;
+pub use provenance::{
+    compute_snapshot_compatibility_key, inspect_runtime_provenance,
+    verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
+    RuntimeProvenance, SnapshotProvenanceError,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelIdentityError {
-    #[error("MissingCartridge: no SQL cartridge for {model}; pass --cartridge <path> or --cartridge none")]
-    MissingCartridge { model: String },
+    #[error("MissingCartridge: {detail}")]
+    MissingCartridge { model: String, detail: String },
     #[error("UnknownModelFamily: {model}; provide --model-family <org/repo> or --allow-cartridge-model-mismatch")]
     UnknownModelFamily { model: String },
     #[error("CartridgeModelMismatch: requested {requested:?}, cartridge {cartridge:?} at {path}; use --allow-cartridge-model-mismatch only for an intentional experiment")]
@@ -25,28 +30,37 @@ pub enum ModelIdentityError {
     },
 }
 
+impl ModelIdentityError {
+    #[must_use]
+    pub fn missing_cartridge(
+        model: impl Into<String>,
+        family: Option<&str>,
+        explicit_path: Option<&Path>,
+    ) -> Self {
+        let model = model.into();
+        let detail = if let Some(path) = explicit_path {
+            format!(
+                "cartridge file not found at {:?} for {model}; verify the path or pass --cartridge none for unpatched Base W_0",
+                path
+            )
+        } else if let Some(default_file) = default_cartridge_filename(family) {
+            format!(
+                "no compiled SQL cartridge found at artifacts/{default_file} for {model}; compile or download artifacts/{default_file}, pass --cartridge <path>, or pass --cartridge none for unpatched Base W_0"
+            )
+        } else {
+            format!(
+                "no default SQL cartridge configured for {model}; pass --cartridge <path> or --cartridge none for unpatched Base W_0"
+            )
+        };
+        Self::MissingCartridge { model, detail }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkerLaunchOptions {
     pub model_family: Option<String>,
     pub allow_cartridge_model_mismatch: bool,
     pub trace_jsonl: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RuntimeProvenance {
-    pub requested_model: String,
-    pub resolved_model_family: Option<String>,
-    pub cartridge_model_family: Option<String>,
-    pub cartridge_sha256: Option<String>,
-    pub cartridge_path: Option<String>,
-    pub model_mismatch_override: bool,
-    pub cartridge_mounted: bool,
-    pub actual_model_loaded: bool,
-    pub checkpoint_revision: Option<String>,
-    pub resolved_model_path: Option<String>,
-    pub device: Option<String>,
-    pub dtype: Option<String>,
 }
 
 pub fn normalize_model_identifier(raw: &str) -> String {
@@ -115,39 +129,6 @@ fn extract_hf_snapshot_repo_id(raw_path: &str) -> Option<String> {
     None
 }
 
-/// Lightweight cartridge identity probe that skips deserializing the `411k`-float `banks` and
-/// `permanent_static` weight matrices during pre-spawn provenance inspection.
-#[derive(Deserialize)]
-struct CartridgeIdentityProbe {
-    #[serde(default)]
-    header: Option<portia_compiler::wire::WireCartridgeHeader>,
-    #[serde(default)]
-    model_id: Option<String>,
-    #[allow(dead_code)]
-    widened_slots: usize,
-    #[allow(dead_code)]
-    banks: serde::de::IgnoredAny,
-}
-
-impl CartridgeIdentityProbe {
-    fn model_family(&self) -> Result<Option<&str>, portia_compiler::error::V2CompilerError> {
-        let identities = [
-            self.header.as_ref().map(|h| h.model_family.as_str()),
-            self.model_id.as_deref(),
-        ];
-        let mut family = None;
-        for identity in identities.into_iter().flatten() {
-            if identity.trim().is_empty() || family.is_some_and(|previous| previous != identity) {
-                return Err(portia_compiler::error::V2CompilerError::WireIntegrity(
-                    "conflicting or empty cartridge model identities (header.model_family, model_id)".into(),
-                ));
-            }
-            family = Some(identity);
-        }
-        Ok(family)
-    }
-}
-
 pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Option<String>> {
     let declared = if let Some(family) = explicit {
         let family = normalize_model_identifier(family);
@@ -214,6 +195,9 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
 pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> {
     match family {
         Some("Qwen/Qwen3.5-0.8B") => Some("portia_v3_unified_cartridge.json"),
+        Some("Qwen/Qwen3.5-2B") => Some("portia_v3_unified_cartridge_2b.json"),
+        Some("Qwen/Qwen3.5-4B") => Some("portia_v3_unified_cartridge_4b.json"),
+        Some("Qwen/Qwen3.5-9B") => Some("portia_v3_unified_cartridge_9b.json"),
         Some("Qwen/Qwen3.5-0.8B-Base") => Some("portia_v3_unified_cartridge_08b_base.json"),
         Some("Qwen/Qwen3.5-2B-Base") => Some("portia_v3_unified_cartridge_2b_base.json"),
         Some("Qwen/Qwen3.5-4B-Base") => Some("portia_v3_unified_cartridge_4b_base.json"),
@@ -222,50 +206,25 @@ pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> 
     }
 }
 
-pub fn inspect_runtime_provenance(
-    model: &str,
-    cartridge: &Path,
-    options: &WorkerLaunchOptions,
-) -> Result<RuntimeProvenance> {
-    let family = resolve_model_family(model, options.model_family.as_deref())?;
-    let mut result = RuntimeProvenance {
-        requested_model: model.to_string(),
-        resolved_model_family: family.clone(),
-        model_mismatch_override: options.allow_cartridge_model_mismatch,
-        ..Default::default()
-    };
-    if crate::worker::is_unpatched_base_cartridge_sentinel(cartridge) {
-        return Ok(result);
+pub fn candidate_cartridge_filenames(family: Option<&str>) -> &'static [&'static str] {
+    match family {
+        Some("Qwen/Qwen3.5-0.8B") => &[
+            "portia_v3_unified_cartridge.json",
+            "portia_v3_unified_cartridge_08b.json",
+            "portia_v3_unified_cartridge_0.8b.json",
+        ],
+        Some("Qwen/Qwen3.5-2B") => &["portia_v3_unified_cartridge_2b.json"],
+        Some("Qwen/Qwen3.5-4B") => &["portia_v3_unified_cartridge_4b.json"],
+        Some("Qwen/Qwen3.5-9B") => &["portia_v3_unified_cartridge_9b.json"],
+        Some("Qwen/Qwen3.5-0.8B-Base") => &[
+            "portia_v3_unified_cartridge_08b_base.json",
+            "portia_v3_unified_cartridge_0.8b_base.json",
+        ],
+        Some("Qwen/Qwen3.5-2B-Base") => &["portia_v3_unified_cartridge_2b_base.json"],
+        Some("Qwen/Qwen3.5-4B-Base") => &["portia_v3_unified_cartridge_4b_base.json"],
+        Some("Qwen/Qwen3.5-9B-Base") => &["portia_v3_unified_cartridge_9b_base.json"],
+        _ => &[],
     }
-    let bytes = std::fs::read(cartridge)
-        .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
-    let probe: CartridgeIdentityProbe = serde_json::from_slice(&bytes).map_err(|e| {
-        portia_compiler::error::V2CompilerError::WireIntegrity(format!(
-            "Failed to deserialize cartridge identity header at {}: {e}",
-            cartridge.display()
-        ))
-    })?;
-    let artifact_family = probe.model_family()?.map(str::to_string);
-    if !options.allow_cartridge_model_mismatch {
-        if family.is_none() {
-            return Err(ModelIdentityError::UnknownModelFamily {
-                model: model.into(),
-            }
-            .into());
-        }
-        if artifact_family != family {
-            return Err(ModelIdentityError::CartridgeModelMismatch {
-                requested: family,
-                cartridge: artifact_family,
-                path: cartridge.display().to_string(),
-            }
-            .into());
-        }
-    }
-    result.cartridge_path = Some(cartridge.display().to_string());
-    result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
-    result.cartridge_model_family = artifact_family;
-    Ok(result)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! `faer`-accelerated SIMD/Rayon Orthonormal Subspaces, Nullspace Projections (`AlphaEdit`),
-//! and Joint Forbidden-Subspace Unions (`ker(A) ∩ ker(B) = (row(A) + row(B))^⊥`).
+//! Tiered Priority Unions, & Streaming Top-SVD (`numerics::subspace`).
 
 use crate::error::V2CompilerError;
 use crate::numerics::{dot_f64, l2_norm, StateMatrix};
@@ -7,13 +7,16 @@ use faer::Mat;
 use serde::{Deserialize, Serialize};
 
 /// Orthonormal column basis $\mathbf{Q} \in \mathbb{R}^{d \times r}$ ($\mathbf{Q}^\top \mathbf{Q} = \mathbf{I}_r$)
-/// stored in column-major layout (`cols.len() == r * d`) for cache-local dot-product projections.
+/// stored in column-major layout (`col_major.len() == r * d`) for cache-local dot-product projections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrthonormalSubspace {
     hidden_dim: usize,
     rank: usize,
     col_major: Vec<f64>,
     singular_values: Vec<f64>,
+    /// Number of leading basis columns carrying `10×` priority weight during 1-ULP `bf16` lattice polish.
+    #[serde(default)]
+    priority_cols: usize,
 }
 
 impl OrthonormalSubspace {
@@ -25,6 +28,7 @@ impl OrthonormalSubspace {
             rank: 0,
             col_major: Vec::new(),
             singular_values: Vec::new(),
+            priority_cols: 0,
         }
     }
 
@@ -38,6 +42,19 @@ impl OrthonormalSubspace {
     #[must_use]
     pub const fn rank(&self) -> usize {
         self.rank
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn priority_cols(&self) -> usize {
+        self.priority_cols
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_all_priority(mut self) -> Self {
+        self.priority_cols = self.rank;
+        self
     }
 
     #[inline]
@@ -62,7 +79,7 @@ impl OrthonormalSubspace {
         max_rank: usize,
     ) -> Result<Self, V2CompilerError> {
         let d = rows_mat.hidden_dim();
-        if max_rank == 0 {
+        if max_rank == 0 || rows_mat.nrows() == 0 {
             return Ok(Self::empty(d));
         }
         let mat = rows_mat.to_faer();
@@ -97,12 +114,11 @@ impl OrthonormalSubspace {
             rank,
             col_major,
             singular_values: kept_svs,
+            priority_cols: 0,
         })
     }
 
-    /// Combine multiple forbidden subspaces into a single orthonormal basis spanning their sum
-    /// $\operatorname{span}(\mathbf{Q}_1 \cup \dots \cup \mathbf{Q}_m)$ via `faer` thin SVD,
-    /// so projecting out the returned basis enforces $\mathbf{v} \in \bigcap_i \ker(\mathbf{Q}_i^\top)$!
+    /// Combine multiple forbidden subspaces into a single orthonormal basis spanning their sum.
     pub fn union_bases(
         context: &'static str,
         hidden_dim: usize,
@@ -127,10 +143,110 @@ impl OrthonormalSubspace {
             }
         }
         let stacked = StateMatrix::try_new(context, total_cols, hidden_dim, rows_data)?;
-        Self::from_row_space_svd(context, &stacked, 1e-6, max_rank)
+        let mut out = Self::from_row_space_svd(context, &stacked, 1e-6, max_rank)?;
+        if bases.iter().all(|b| b.rank == 0 || b.priority_cols == b.rank) {
+            out.priority_cols = out.rank;
+        }
+        Ok(out)
     }
 
-    /// Coordinate projection $\mathbf{Q}^\top \mathbf{v} \in \mathbb{R}^r$.
+    /// Tiered orthonormal union keeping `high_priority` columns first (marked `priority_cols` for `10×`
+    /// `bf16` lattice polish), followed by orthogonalized `mid_priority` (`W_V`) and `tail_priority`
+    /// (`W_rot`), strictly capped at `max_rank` without ever truncating higher-priority tiers.
+    pub fn tiered_union(
+        context: &'static str,
+        hidden_dim: usize,
+        high_priority: &[&OrthonormalSubspace],
+        mid_priority: &[&OrthonormalSubspace],
+        tail_priority: &[&OrthonormalSubspace],
+        max_rank: usize,
+    ) -> Result<Self, V2CompilerError> {
+        let q_hi = Self::union_bases(context, hidden_dim, high_priority, hidden_dim)?;
+        if q_hi.rank > max_rank {
+            return Err(V2CompilerError::MandatoryForbiddenRankExceeded {
+                rule: context.to_string(),
+                mandatory_rank: q_hi.rank,
+                max_rank,
+            });
+        }
+        if max_rank == 0 {
+            return Ok(Self::empty(hidden_dim));
+        }
+        let priority_cols = q_hi.rank;
+        let mut col_major = q_hi.col_major.clone();
+        let mut svs = q_hi.singular_values.clone();
+        let mut cur = q_hi;
+
+        for tier in [mid_priority, tail_priority] {
+            let rem = max_rank.saturating_sub(cur.rank);
+            if rem == 0 {
+                break;
+            }
+            let n_tier: usize = tier.iter().map(|b| b.rank).sum();
+            if n_tier == 0 {
+                continue;
+            }
+            let mut perp_rows = Vec::with_capacity(n_tier * hidden_dim);
+            let mut kept = 0usize;
+            for b in tier {
+                if b.hidden_dim != hidden_dim {
+                    return Err(V2CompilerError::DimensionMismatch {
+                        context,
+                        expected: hidden_dim,
+                        actual: b.hidden_dim,
+                    });
+                }
+                for c in 0..b.rank {
+                    let p = cur.project_out(b.basis_col(c));
+                    if l2_norm(&p) > 1e-6 {
+                        perp_rows.extend_from_slice(&p);
+                        kept += 1;
+                    }
+                }
+            }
+            if kept > 0 {
+                let mat = StateMatrix::try_new(context, kept, hidden_dim, perp_rows)?;
+                let q_add = Self::from_row_space_svd(context, &mat, 1e-5, rem)?;
+                for c in 0..q_add.rank {
+                    // Re-orthogonalize against `cur` for `< 1e-15` cross-tier orthogonality:
+                    let clean = cur.project_out(q_add.basis_col(c));
+                    let nrm = l2_norm(&clean);
+                    if nrm > 1e-7 {
+                        for &v in &clean {
+                            col_major.push(v / nrm);
+                        }
+                        svs.push(q_add.singular_values[c]);
+                        cur.rank += 1;
+                        cur.col_major.clone_from(&col_major);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            hidden_dim,
+            rank: svs.len(),
+            col_major,
+            singular_values: svs,
+            priority_cols,
+        })
+    }
+
+    pub(crate) fn from_orthonormal_parts(
+        hidden_dim: usize,
+        col_major: Vec<f64>,
+        singular_values: Vec<f64>,
+        all_priority: bool,
+    ) -> Self {
+        let rank = singular_values.len();
+        Self {
+            hidden_dim,
+            rank,
+            col_major,
+            singular_values,
+            priority_cols: if all_priority { rank } else { 0 },
+        }
+    }
+
     #[must_use]
     pub fn coords(&self, v: &[f64]) -> Vec<f64> {
         debug_assert_eq!(v.len(), self.hidden_dim);
@@ -139,14 +255,11 @@ impl OrthonormalSubspace {
             .collect()
     }
 
-    /// Leakage norm $\|\mathbf{Q}^\top \mathbf{v}\|_2$.
     #[must_use]
     pub fn leakage_norm(&self, v: &[f64]) -> f64 {
-        let c = self.coords(v);
-        l2_norm(&c)
+        l2_norm(&self.coords(v))
     }
 
-    /// Fraction of $\|\mathbf{v}\|_2^2$ surviving after projecting out $\mathbf{Q}$.
     #[must_use]
     pub fn retained_energy_fraction(&self, v: &[f64]) -> f64 {
         let full_sq = dot_f64(v, v);
@@ -157,8 +270,6 @@ impl OrthonormalSubspace {
         (dot_f64(&proj, &proj) / full_sq).clamp(0.0, 1.0)
     }
 
-    /// Two-pass Classical Gram-Schmidt nullspace projection $(\mathbf{I} - \mathbf{Q}\mathbf{Q}^\top)\mathbf{v}$
-    /// achieving machine-precision ($< 10^{-15}$) orthogonality.
     #[must_use]
     pub fn project_out(&self, v: &[f64]) -> Vec<f64> {
         debug_assert_eq!(v.len(), self.hidden_dim);
@@ -178,17 +289,12 @@ impl OrthonormalSubspace {
         out
     }
 
-    /// Project onto $\operatorname{span}(\mathbf{Q})$: $\mathbf{Q}\mathbf{Q}^\top \mathbf{v}$.
     #[must_use]
     pub fn project_onto(&self, v: &[f64]) -> Vec<f64> {
         let perp = self.project_out(v);
-        v.iter()
-            .zip(perp.iter())
-            .map(|(&vi, &pi)| vi - pi)
-            .collect()
+        v.iter().zip(&perp).map(|(&vi, &pi)| vi - pi).collect()
     }
 
-    /// Convert to a `(d, r)` `faer::Mat<f64>`.
     #[must_use]
     pub fn to_faer_tall(&self) -> Mat<f64> {
         Mat::from_fn(self.hidden_dim, self.rank, |i, j| {

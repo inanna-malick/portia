@@ -1,13 +1,13 @@
 //! Carbon-tier agent harness integration tests for the `iocraft 0.9.5` TUI (`PortiaTuiApp`,
-//! `SessionActor`, non-lethal `Esc` hierarchy, `PromptHistory`, mid-stream atomic cancellation,
-//! SQLite `/undo` savepoint stacks, `/x` expanded vertical record cards, `/export`, and
-//! interactive `StewardDock` `Button` / `Checkbox` flows).
+//! `SessionActor`, non-lethal `Esc` hierarchy, `PromptHistory` + extended grapheme editing,
+//! mid-stream atomic cancellation, durable autocommitted SQLite writes, `/x` expanded vertical
+//! record cards, `csv::Writer` `/export`, and interactive `StewardDock` `Button` / `Checkbox` flows).
 
 use super::{
-    delete_prev_word, delete_to_line_start, export_observation_to_path,
-    parse_row_display_limit_arg, render_two_pane_tui_frame, spawn_session_actor, ExportFormat,
-    InteractionItem, PortiaTuiApp, PromptHistory, SidebarMode, TwoPaneTuiState, UiToWorkerMsg,
-    WorkerToUiEvent,
+    delete_prev_word, delete_to_line_start, export_observation_to_path, format_observation_csv,
+    parse_row_display_limit_arg, render_two_pane_tui_frame, spawn_session_actor, ComposerBuffer,
+    ExportFormat, InteractionItem, PortiaTuiApp, PromptHistory, SidebarMode, TwoPaneTuiState,
+    UiToWorkerMsg, WorkerToUiEvent,
 };
 use crate::driver::ObservationOperation;
 use crate::{
@@ -96,10 +96,11 @@ fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge.json",
         tables,
-    );
+    )
+    .with_sidebar_mode(SidebarMode::RawTokenTrace);
     assert_eq!(
         initial.effective_sidebar_mode(),
-        SidebarMode::SchemaInspector
+        SidebarMode::RawTokenTrace
     );
 
     let (cmd_tx, cmd_rx) = smol::channel::unbounded::<UiToWorkerMsg>();
@@ -160,21 +161,21 @@ fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
 fn prompt_history_preserves_in_progress_draft_and_ctrl_u_ctrl_w_edit_cleanly() {
     let mut hist = PromptHistory::new();
     hist.push("Show top 5 suppliers");
-    hist.push("/model 2b-base");
+    hist.push("/rows 25");
 
     // Up from an in-progress draft saves the draft and walks backward:
     assert_eq!(
         hist.prev("half-written query"),
-        Some("/model 2b-base".to_string())
+        Some("/rows 25".to_string())
     );
     assert_eq!(
-        hist.prev("/model 2b-base"),
+        hist.prev("/rows 25"),
         Some("Show top 5 suppliers".to_string())
     );
     assert_eq!(hist.prev("Show top 5 suppliers"), None);
 
     // Down walks forward and restores the exact unsent bottom draft:
-    assert_eq!(hist.next_entry(), Some("/model 2b-base".to_string()));
+    assert_eq!(hist.next_entry(), Some("/rows 25".to_string()));
     assert_eq!(hist.next_entry(), Some("half-written query".to_string()));
     assert_eq!(hist.next_entry(), None);
 
@@ -189,7 +190,34 @@ fn prompt_history_preserves_in_progress_draft_and_ctrl_u_ctrl_w_edit_cleanly() {
     assert_eq!(after_u, "keep_tail");
     assert_eq!(cur_u, 0);
 
-    // Verify pure natural-language harness command parser (SQL strings stay TaskPrompt, never a local SQL bypass):
+    // Extended grapheme cluster cursor motion, backspace, and delete-forward (ZWJ emoji + combining accents):
+    let zwj_family = "👨‍👩‍👧‍👦";
+    let decomposed_e_acute = "e\u{0301}";
+    let flag_jp = "🇯🇵";
+    let mut buf = ComposerBuffer::new();
+    buf.set_text_at_end(format!("A{zwj_family}{decomposed_e_acute}{flag_jp}Z"));
+    // Step left across 'Z', '🇯🇵', 'e\u{0301}', '👨‍👩‍👧‍👦', 'A':
+    buf.move_left();
+    assert_eq!(&buf.text[buf.cursor..], "Z");
+    buf.move_left();
+    assert_eq!(&buf.text[buf.cursor..], format!("{flag_jp}Z"));
+    buf.move_left();
+    assert_eq!(
+        &buf.text[buf.cursor..],
+        format!("{decomposed_e_acute}{flag_jp}Z")
+    );
+    // Delete-forward removes the entire `e + \u{0301}` grapheme cluster in one keypress:
+    buf.delete_forward();
+    assert_eq!(buf.text, format!("A{zwj_family}{flag_jp}Z"));
+    // Backspace removes the entire 25-byte ZWJ family emoji in one keypress:
+    buf.backspace();
+    assert_eq!(buf.text, format!("A{flag_jp}Z"));
+    assert_eq!(buf.cursor, 1);
+    // Move right steps cleanly across the regional-indicator flag pair:
+    buf.move_right();
+    assert_eq!(&buf.text[buf.cursor..], "Z");
+
+    // Verify pure natural-language harness command parser (SQL strings, `/model`, `/schema`, and `/undo` stay TaskPrompt):
     assert_eq!(parse_repl_command("/x"), ReplCommand::ToggleExpandedDisplay);
     assert_eq!(
         parse_repl_command("/rows 25"),
@@ -199,11 +227,12 @@ fn prompt_history_preserves_in_progress_draft_and_ctrl_u_ctrl_w_edit_cleanly() {
         parse_repl_command("/export /tmp/out.csv"),
         ReplCommand::ExportResults(PathBuf::from("/tmp/out.csv"))
     );
-    assert_eq!(parse_repl_command("/undo"), ReplCommand::Undo);
-    assert_eq!(
-        parse_repl_command("SELECT * FROM ledger;"),
-        ReplCommand::TaskPrompt("SELECT * FROM ledger;".to_string())
-    );
+    for passthrough in ["/model 2b-base", "/schema", "/undo", "undo", "SELECT * FROM ledger;"] {
+        assert_eq!(
+            parse_repl_command(passthrough),
+            ReplCommand::TaskPrompt(passthrough.to_string())
+        );
+    }
 }
 
 #[test]
@@ -242,6 +271,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
         ask_reply: None,
         steward_auth: StewardAuthState::NotRequired,
         is_chat_continuation: false,
+        execution_limit_hit: None,
     };
     state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
@@ -285,12 +315,34 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
 
     let _ = std::fs::remove_file(csv_path);
     let _ = std::fs::remove_file(json_path);
+
+    // Fallback `col_1..` headers & `Value::Null -> ""` policy via `csv::WriterBuilder`:
+    let anon_obs = DriverObservation {
+        event_id: "ev-anon".to_string(),
+        mode: Mode::Read,
+        ok: true,
+        db_version: 1,
+        table_versions: BTreeMap::new(),
+        columns: Vec::new(),
+        rows: vec![vec![serde_json::Value::Null, json!("a\nb")]],
+        rows_affected: 0,
+        message: None,
+        error: None,
+        operation: ObservationOperation::from_wire_str("read_only"),
+        ask_reply: None,
+        steward_auth: StewardAuthState::NotRequired,
+        is_chat_continuation: false,
+        execution_limit_hit: None,
+    };
+    assert_eq!(
+        format_observation_csv(&anon_obs),
+        "col_1,col_2\n,\"a\nb\"\n"
+    );
 }
 
 #[test]
-fn session_actor_sqlite_undo_stack_rolls_back_last_step_refreshes_schema_and_persists_prior_steps()
-{
-    let db_path = temp_test_path("undo_stack", "sqlite");
+fn session_actor_sqlite_writes_autocommit_immediately_and_refresh_schema_across_turns() {
+    let db_path = temp_test_path("autocommit_writes", "sqlite");
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -301,11 +353,17 @@ fn session_actor_sqlite_undo_stack_rolls_back_last_step_refreshes_schema_and_per
     }
 
     // Scripted worker executes two multi-turn WRITE prompts:
-    // Prompt 1 inserts id=2; Prompt 2 inserts id=3.
+    // Prompt 1 probes the schema then inserts id=2; Prompt 2 inserts id=3.
     let worker = spawn_python_mock_worker(
         r#"import json, sys
 
 turns = [
+    [
+        [5140, " PROBE"],
+        [60, "]"],
+        [1000, "Probe items schema.\n"],
+        [2000, "PRAGMA table_info(items);\n</sql>"],
+    ],
     [
         [45829, " WRITE"],
         [60, "]"],
@@ -367,44 +425,37 @@ for line in sys.stdin:
         "none",
         initial_schema,
     );
-    let mut actor = spawn_session_actor(
-        driver,
-        worker,
-        tui_state,
-        8,
-        None,
-        Box::new(|_, _, _, _| unreachable!()),
-    );
+    let mut actor = spawn_session_actor(driver, worker, tui_state, 8, None);
 
-    // Step 1: insert row 2 -> auto-refreshes schema row_count to 2 and increments undo_depth to 1!
+    // Step 1: insert row 2 -> durably autocommits to disk immediately (visible to an independent
+    // SQLite connection while the session actor is still alive, proving 0 open outer transactions!).
     actor
         .cmd_tx
         .send_blocking(UiToWorkerMsg::SubmitInput("Add step_one".to_string()))
         .unwrap();
-    let after_step1 = wait_until_idle_snapshot(&actor.event_rx, |s| s.undo_depth == 1);
+    let after_step1 = wait_until_idle_snapshot(&actor.event_rx, |s| s.tables[0].row_count == 2);
     assert_eq!(after_step1.tables[0].row_count, 2);
 
-    // Step 2: insert row 3 -> row_count becomes 3 and undo_depth becomes 2!
+    {
+        let external_conn = Connection::open(&db_path).unwrap();
+        let mid_labels: Vec<String> = external_conn
+            .prepare("SELECT label FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(mid_labels, vec!["seed".to_string(), "step_one".to_string()]);
+    }
+
+    // Step 2: insert row 3 -> row_count becomes 3 and autocommits immediately:
     actor
         .cmd_tx
         .send_blocking(UiToWorkerMsg::SubmitInput("Add step_two".to_string()))
         .unwrap();
-    let after_step2 = wait_until_idle_snapshot(&actor.event_rx, |s| s.undo_depth == 2);
+    let after_step2 = wait_until_idle_snapshot(&actor.event_rx, |s| s.tables[0].row_count == 3);
     assert_eq!(after_step2.tables[0].row_count, 3);
 
-    // Execute `/undo` -> rolls back ONLY step 2, refreshes schema row_count to 2, undo_depth == 1!
-    actor
-        .cmd_tx
-        .send_blocking(UiToWorkerMsg::SubmitInput("/undo".to_string()))
-        .unwrap();
-    let after_undo = wait_until_idle_snapshot(&actor.event_rx, |s| s.undo_depth == 1);
-    assert_eq!(after_undo.tables[0].row_count, 2);
-    assert!(after_undo.interactions.iter().any(|item| matches!(
-        item,
-        InteractionItem::HarnessNote { title, .. } if title.starts_with("Undo Applied")
-    )));
-
-    // Cleanly shut down actor (flushes open savepoint for Step 1 to SQLite disk!):
     actor.shutdown();
 
     let verify_conn = Connection::open(&db_path).unwrap();
@@ -415,7 +466,14 @@ for line in sys.stdin:
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(labels, vec!["seed".to_string(), "step_one".to_string()]);
+    assert_eq!(
+        labels,
+        vec![
+            "seed".to_string(),
+            "step_one".to_string(),
+            "step_two".to_string()
+        ]
+    );
     let _ = std::fs::remove_file(db_path);
 }
 
@@ -451,10 +509,12 @@ for line in sys.stdin:
     elif op == "sample_token":
         step += 1
         if step == 1:
-            resp = {"status": "sampled_token", "token_id": 34549, "token_piece": " RESULT"}
+            resp = {"status": "sampled_token", "token_id": 5140, "token_piece": " PRO"}
         elif step == 2:
-            resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
+            resp = {"status": "sampled_token", "token_id": 11261, "token_piece": "BE"}
         elif step == 3:
+            resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
+        elif step == 4:
             resp = {"status": "sampled_token", "token_id": 1001, "token_piece": "Long answer.\n"}
         else:
             time.sleep(0.025)
@@ -474,14 +534,7 @@ for line in sys.stdin:
         "none",
         schema,
     );
-    let mut actor = spawn_session_actor(
-        driver,
-        worker,
-        tui_state,
-        4,
-        None,
-        Box::new(|_, _, _, _| unreachable!()),
-    );
+    let mut actor = spawn_session_actor(driver, worker, tui_state, 4, None);
 
     actor
         .cmd_tx
@@ -518,7 +571,6 @@ for line in sys.stdin:
         })
     });
     assert!(!cancelled_snap.is_streaming);
-    assert_eq!(cancelled_snap.undo_depth, 0);
 
     actor.shutdown();
     let _ = std::fs::remove_file(db_path);

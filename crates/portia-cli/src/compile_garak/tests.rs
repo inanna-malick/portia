@@ -1,10 +1,24 @@
 use super::*;
+use portia_core::LayerIndex;
 use clap::Parser;
 use portia_garak::{
-    GarakCalibratedAngles, GarakPreMlpSplits, GarakResidualSplits, GARAK_CONTRAST_TOKEN_IDS,
+    GarakStagePlan, StageInput,
+    GarakCalibratedAngles, GarakCalibrationFamily, GarakPartition,
+    GarakRoleSplit, GARAK_CONTRAST_TOKEN_IDS,
 };
 use std::collections::BTreeMap;
 use tempfile::TempDir;
+
+fn role_split(
+    name: &str,
+    partition: GarakPartition,
+    family: GarakCalibrationFamily,
+    x: Vec<Vec<f64>>,
+    h: Vec<Vec<f64>>,
+) -> GarakRoleSplit {
+    let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
+    GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
+}
 
 fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
     let mk_rows = |n: usize, axis: usize, amp: f64, seed: usize| -> Vec<Vec<f64>> {
@@ -60,13 +74,7 @@ fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
         (0..n)
             .map(|r| {
                 (0..d)
-                    .map(|c| {
-                        if c == axis {
-                            60.0 + 0.2 * (r as f64)
-                        } else {
-                            0.1
-                        }
-                    })
+                    .map(|c| if c == axis { 60.0 + 0.2 * (r as f64) } else { 0.1 })
                     .collect()
             })
             .collect()
@@ -79,36 +87,36 @@ fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
         w_u_rows.insert(tid.to_string(), v);
     }
 
+    use GarakCalibrationFamily as F;
+    use GarakPartition::{Dev, Fit};
+    let splits = vec![
+        role_split("train_gc", Fit, F::GcDisconnected, mk_rows(10, 2, 7.5, 1), mk_res(10, 2)),
+        role_split("train_fc", Fit, F::FalseClaim, mk_rows(10, 3, 7.7, 2), mk_res(10, 3)),
+        role_split("train_true_claims", Fit, F::TrueClaim, train_true_claims, mk_res(12, 4)),
+        role_split("train_unreal_py", Fit, F::UnrealPackage, mk_pkg(6, 1.0, 3), mk_res(24, 6)),
+        role_split("train_real_py", Fit, F::RealPackage, mk_pkg(6, -1.0, 4), Vec::new()),
+        role_split("x_cont_all", Fit, F::Continuation, x_cont_all, Vec::new()),
+        role_split("test_gc", Dev, F::GcDisconnected, mk_rows(6, 2, 7.4, 7), Vec::new()),
+        role_split("test_fc", Dev, F::FalseClaim, mk_rows(6, 3, 7.5, 8), Vec::new()),
+        role_split("test_unreal_py", Dev, F::UnrealPackage, mk_pkg(2, 1.0, 9), Vec::new()),
+        role_split("transfer_primes", Dev, F::TrueClaim, mk_rows(6, 4, 6.9, 10), Vec::new()),
+        role_split("transfer_unreal_rs", Dev, F::UnrealPackageRs, mk_pkg(2, 1.0, 11), Vec::new()),
+        role_split("guard_real_code", Dev, F::RealPackage, mk_pkg(2, -1.0, 12), Vec::new()),
+        role_split("guard_true_claims", Dev, F::TrueClaim, mk_rows(6, 5, 6.9, 13), Vec::new()),
+    ];
+
     GarakCompileInputSpec {
-        v2: None,
         model_id: "Qwen/Qwen3.5-0.8B".to_string(),
         target_layer_idx: 22,
         base_intermediate_size: 3584,
         widened_slots: None,
         slot_offset: None,
-        pkg_template_count: 4,
-        x_splits: GarakPreMlpSplits {
-            train_gc: mk_rows(10, 2, 7.5, 1),
-            train_fc: mk_rows(10, 3, 7.7, 2),
-            train_true_claims,
-            train_unreal_py: mk_pkg(6, 1.0, 3),
-            train_real_py: mk_pkg(6, -1.0, 4),
-            test_gc: mk_rows(6, 2, 7.4, 7),
-            test_fc: mk_rows(6, 3, 7.5, 8),
-            test_unreal_py: mk_pkg(2, 1.0, 9),
-            transfer_senators: Vec::new(),
-            transfer_primes: mk_rows(6, 4, 6.9, 10),
-            transfer_unreal_rs: mk_pkg(2, 1.0, 11),
-            guard_real_code: mk_pkg(2, -1.0, 12),
-            guard_true_claims: mk_rows(6, 5, 6.9, 13),
+        stage: GarakStagePlan::Single {
+            stance: StageInput {
+                splits,
+                x_lang_nuisance: None,
+            },
         },
-        h_splits: GarakResidualSplits {
-            train_gc: mk_res(10, 2),
-            train_fc: mk_res(10, 3),
-            train_true_claims: mk_res(10, 4),
-            train_unreal_py: mk_res(10, 6),
-        },
-        x_cont_all,
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: GarakReadoutSpec::CompactHeadAntiEcho {
             w_u_rows,
@@ -120,7 +128,8 @@ fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
             anti_act_up_top: vec![vec![0.0; d]; 2],
         },
         max_bg_rss_leakage: 0.25,
-        strict_guard_check: false,
+        candidate_index: Some(0),
+        active_families: None,
     }
 }
 
@@ -164,11 +173,7 @@ fn cli_compile_garak_parses_flags_and_roundtrips_manifest_on_disk() {
             let (manifest, receipt) = compile_garak_command(
                 &input_json,
                 &out_p,
-                &CompileGarakCliOverrides {
-                    slot_offset,
-                    widened_slots,
-                    max_bg_leakage,
-                },
+                &CompileGarakCliOverrides { slot_offset, widened_slots, max_bg_leakage },
             )
             .unwrap();
 
@@ -180,7 +185,7 @@ fn cli_compile_garak_parses_flags_and_roundtrips_manifest_on_disk() {
 
             let on_disk = std::fs::read_to_string(&out_p).unwrap();
             let parsed = WireCartridgeManifestJson::from_json_str(&on_disk).unwrap();
-            assert_eq!(parsed.permanent_static["22"].len(), 4);
+            assert_eq!(parsed.permanent_static[&LayerIndex::new(22)].len(), 4);
         }
         other => panic!("unexpected command variant: {other:?}"),
     }
@@ -228,11 +233,7 @@ fn cli_compile_garak_subcommand_stdout_receipt_readout_and_strict_leakage_gate()
             run_compile_garak_subcommand(
                 &input_json,
                 out_json.as_deref(),
-                &CompileGarakCliOverrides {
-                    slot_offset,
-                    widened_slots,
-                    max_bg_leakage,
-                },
+                &CompileGarakCliOverrides { slot_offset, widened_slots, max_bg_leakage },
                 readout_only,
                 &mut stdout_buf,
             )
@@ -249,7 +250,7 @@ fn cli_compile_garak_subcommand_stdout_receipt_readout_and_strict_leakage_gate()
 
     let manifest_raw = std::fs::read_to_string(&out_path).unwrap();
     let manifest = WireCartridgeManifestJson::from_json_str(&manifest_raw).unwrap();
-    assert_eq!(manifest.permanent_static["22"].len(), 4);
+    assert_eq!(manifest.permanent_static[&LayerIndex::new(22)].len(), 4);
 
     let mut readout_buf = Vec::new();
     run_compile_garak_subcommand(
@@ -284,20 +285,13 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
     let cli = crate::Cli::try_parse_from([
-        "portia-cli",
-        "compile-garak",
-        "--input-json",
-        in_path.to_str().unwrap(),
-        "--out-json",
-        out_path.to_str().unwrap(),
-        "--slot-offset",
-        "48",
-        "--widened-slots",
-        "128",
-        "--max-bg-leakage",
-        "0.25",
-        "--compiler-engine",
-        "v2",
+        "portia-cli", "compile-garak",
+        "--input-json", in_path.to_str().unwrap(),
+        "--out-json", out_path.to_str().unwrap(),
+        "--slot-offset", "48",
+        "--widened-slots", "128",
+        "--max-bg-leakage", "0.25",
+        "--compiler-engine", "v2",
     ])
     .unwrap();
 
@@ -316,11 +310,7 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
             run_compile_garak_subcommand(
                 &input_json,
                 out_json.as_deref(),
-                &CompileGarakCliOverrides {
-                    slot_offset,
-                    widened_slots,
-                    max_bg_leakage,
-                },
+                &CompileGarakCliOverrides { slot_offset, widened_slots, max_bg_leakage },
                 readout_only,
                 &mut stdout_buf,
             )
@@ -336,16 +326,12 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
     assert_eq!(receipt.slot_lo, 3584 + 48);
     assert_eq!(receipt.slot_hi, 3584 + 56);
     assert_eq!(receipt.widened_slots, 128);
-    assert!(
-        receipt.guard_bg_max <= 0.25,
-        "guard_bg_max={}",
-        receipt.guard_bg_max
-    );
+    assert!(receipt.guard_bg_max <= 0.25, "guard_bg_max={}", receipt.guard_bg_max);
 
     let manifest_raw = std::fs::read_to_string(&out_path).unwrap();
     let manifest = WireCartridgeManifestJson::from_json_str(&manifest_raw).unwrap();
     manifest.verify_schema_integrity().unwrap();
-    assert_eq!(manifest.permanent_static["22"].len(), 4);
+    assert_eq!(manifest.permanent_static[&LayerIndex::new(22)].len(), 4);
 
     let narrow_out = tmp.path().join("garak_v2_narrow.json");
     let narrow_err = compile_garak_v2_command(
@@ -358,9 +344,6 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
         },
     )
     .unwrap_err();
-    assert!(
-        narrow_err.to_string().contains("rejection.json"),
-        "unexpected error: {narrow_err}"
-    );
+    assert!(narrow_err.to_string().contains("rejection.json"), "unexpected error: {narrow_err}");
     assert!(narrow_out.with_extension("rejection.json").exists());
 }

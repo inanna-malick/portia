@@ -3,35 +3,41 @@
 
 use crate::compile::{
     specialize_regime_and_columns_with_governance, BackgroundActivationsSpec,
-    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,
-    SchemaGovernanceColumns, SpecializedRegimeSummary, TensorPipeCaptureResponse,
-    DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
+    CompileCartridgeInputSpec, PipeSlotObligationSpec, SchemaGovernanceColumns,
+    SpecializedRegimeSummary, TensorPipeCaptureResponse, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
 use crate::compile_v2::derive_bindings::{
     derive_obligations_from_bindings, lookup_mode_target_override,
 };
+use crate::compile_v2::sources::{
+    is_orient_trunk, ObligationSource, TargetSource,
+};
 use anyhow::{bail, Context, Result};
-use portia_compiler::wire::{parse_mount_policy_and_pen, TOTAL_RESERVED_SLOTS};
+use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
 use portia_core::pocket_dsl::{GuardedModeRule, GuardedRuleStateBinding, RegimeExpr};
 use portia_core::{CartridgeBank, Mode, MountPolicy, WireBankKey};
-use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Minimum trunk widening (`base_intermediate_size / hidden_dim`) of the shipped `Qwen3.5` MLP
+/// tables; the `0.8B` default is only meaningful for captures narrower than this band.
+const DEFAULT_TRUNK_WIDENING: usize = 2;
 
 pub(crate) struct PreparedV2CompileSpec {
     pub raw_json: String,
     pub capture: TensorPipeCaptureResponse,
+    pub allow_synthetic: bool,
     pub hidden_dim: usize,
     pub model_family: String,
     pub checkpoint_revision: Option<String>,
     pub base_inter: usize,
     pub widened_slots: usize,
-    pub geometry: Option<CompilerWeightGeometrySpec>,
+    pub targets: TargetSource,
     pub background_activations: Option<BackgroundActivationsSpec>,
     pub required_payload_modes: Vec<Mode>,
     pub obligations: Vec<PipeSlotObligationSpec>,
     pub regime_source: String,
     pub capture_source: String,
-    pub obligation_source: String,
+    pub obligation_source: ObligationSource,
     pub matched_steward_columns: Vec<String>,
     pub matched_lock_columns: Vec<String>,
     pub active_modes: Vec<Mode>,
@@ -78,42 +84,42 @@ pub(crate) fn prepare_v2_compile_inputs(
 
     let capture = TensorPipeCaptureResponse {
         status: spec.status,
-        activations: spec.activations,
-        residuals: spec.residuals,
+        activations: spec.activations.clone(),
+        residuals: spec.residuals.clone(),
     };
 
-    let has_explicit = spec.obligations.is_some();
-    let has_states = spec.row_states.is_some();
-    if !has_explicit && !has_states {
-        bail!("External capture {input_json:?} omits both `obligations` and `row_states`");
-    }
-    if regime_json.is_some() && has_explicit && !has_states {
-        bail!("--regime-json cannot rebind pre-baked `obligations` in {input_json:?} without `row_states`");
-    }
-
     let d = capture.infer_hidden_dim()?;
+    // The `Qwen3.5` MLP tables widen the trunk by `>= 2x` (`3584 / 1024 = 3.5`): a capture that
+    // omits `base_intermediate_size` must not silently inherit the `0.8B` default, or `3584 + rel`
+    // slot indices land on a `d = 2048` / `2560` trunk that only the exporter catches.
+    let def = DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE;
+    if spec.base_intermediate_size.is_none() && def < DEFAULT_TRUNK_WIDENING * d {
+        bail!(
+            "capture hidden_dim {d} omits `base_intermediate_size`; the Qwen3.5-0.8B default {def} \
+             is not >= {DEFAULT_TRUNK_WIDENING} x {d} — pass the real MLP width explicitly"
+        );
+    }
+    let base_inter = spec.base_intermediate_size.unwrap_or(def);
+    // No `("22", 22)` fallback: an activation table with no numeric layer key is a malformed
+    // capture, not a `0.8B` calibration fixture.
     let (first_layer_key, first_layer) = capture
         .activations
         .keys()
         .filter_map(|k| k.parse::<usize>().ok().map(|l| (k.clone(), l)))
         .max_by_key(|&(_, l)| l)
-        .unwrap_or_else(|| ("22".to_string(), 22));
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "capture {input_json:?} carries no numeric layer key in `activations`; cannot infer the calibration layer"
+            )
+        })?;
     let num_rows = capture
         .activations
         .get(&first_layer_key)
         .map_or(0, Vec::len);
 
     let allow_synthetic = allow_synthetic_cli || spec.allow_synthetic_fixture_targets;
-    let has_geom = spec.compiler_weight_geometry.is_some()
-        || spec
-            .mode_target_vectors
-            .as_ref()
-            .is_some_and(|m| !m.is_empty());
-    if !allow_synthetic && !has_geom {
-        bail!(
-            "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors` in {input_json:?}"
-        );
-    }
+    let obligation_source = ObligationSource::classify(&spec, regime_json, input_json)?;
+    let targets = TargetSource::resolve(&spec, allow_synthetic, input_json)?;
 
     let rule_state_bindings = match spec.row_states {
         Some(states) => {
@@ -128,102 +134,64 @@ pub(crate) fn prepare_v2_compile_inputs(
         None => Vec::new(),
     };
 
-    // Strip static anti-echo heuristic during raw unembedding extraction so contextual
-    // chordal-secant `DownstreamSwigluBlock` discovery operates directly on `pos_residuals`:
-    let raw_geom_opt = spec.compiler_weight_geometry.as_ref().map(|g| {
-        let mut raw_g = g.clone();
-        raw_g.downstream_mlp_anti_echo = None;
-        raw_g
-    });
-    let eff_mode_targets: Option<BTreeMap<String, Vec<f64>>> = if let Some(ref g) = raw_geom_opt {
-        let derived = g
-            .derive_mode_readout_targets()
-            .context("failed to derive natural BPE mode readout targets")?;
-        let mut merged: BTreeMap<String, Vec<f64>> = derived
-            .into_iter()
-            .map(|(m, v)| (m.as_str().to_string(), v))
-            .collect();
-        if let Some(ref ov) = spec.mode_target_vectors {
-            for (k, v) in ov {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        Some(merged)
-    } else {
-        spec.mode_target_vectors.clone()
-    };
-
-    let (raw_obs, obligation_source, explicit_flag) =
-        match (spec.obligations, has_states, regime_json.is_some()) {
-            (Some(exp_obs), true, true) => {
-                let mut reb = derive_obligations_from_bindings(
-                    d,
-                    first_layer,
-                    &active_modes,
-                    &rule_state_bindings,
-                    eff_mode_targets.as_ref(),
-                    spec.payload_target_vectors.as_ref(),
-                    allow_synthetic,
-                )?;
-                reb.retain(|ob| {
-                    parse_mount_policy_and_pen(&ob.bank_name).is_ok_and(|(_, mp, _)| {
-                        mp == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
-                    })
-                });
-                for ob in exp_obs {
-                    let (_, mp, _) = parse_mount_policy_and_pen(&ob.bank_name)?;
-                    if mp != MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
-                        reb.push(ob);
-                    }
+    let raw_obs = match obligation_source {
+        ObligationSource::ReboundFromRowStates => {
+            let mut rebound = derive_obligations_from_bindings(
+                d,
+                first_layer,
+                &active_modes,
+                &rule_state_bindings,
+                targets.mode_targets(),
+                spec.payload_target_vectors.as_ref(),
+                allow_synthetic,
+            )?;
+            // The rebound pass owns `OrientTrunk`; keep every other pre-baked obligation as-is.
+            crate::compile_v2::sources::retain_non_orient_trunk(&mut rebound);
+            for ob in spec.obligations.clone().unwrap_or_default() {
+                if !is_orient_trunk(ob.mount.policy()) {
+                    rebound.push(ob);
                 }
-                (
-                    reb,
-                    "rebound_from_regime_over_input_row_states".to_string(),
-                    true,
-                )
             }
-            (Some(exp_obs), _, _) => (exp_obs, "input_json".to_string(), true),
-            (None, true, _) => (
-                derive_obligations_from_bindings(
-                    d,
-                    first_layer,
-                    &active_modes,
-                    &rule_state_bindings,
-                    eff_mode_targets.as_ref(),
-                    spec.payload_target_vectors.as_ref(),
-                    allow_synthetic,
-                )?,
-                "derived_from_regime_over_input_row_states".to_string(),
-                false,
-            ),
-            (None, false, _) => unreachable!(),
-        };
+            rebound
+        }
+        ObligationSource::Explicit => spec.obligations.clone().unwrap_or_default(),
+        ObligationSource::DerivedFromRowStates => derive_obligations_from_bindings(
+            d,
+            first_layer,
+            &active_modes,
+            &rule_state_bindings,
+            targets.mode_targets(),
+            spec.payload_target_vectors.as_ref(),
+            allow_synthetic,
+        )?,
+    };
 
     let mut obligations = Vec::with_capacity(raw_obs.len());
     for mut ob in raw_obs {
-        let (norm_bank, mp, _) = parse_mount_policy_and_pen(&ob.bank_name)?;
+        let mp = ob.mount.policy();
         if let MountPolicy::DynamicBank(CartridgeBank::ModePayload(m)) = mp {
             if !active_modes.contains(&m) {
-                if explicit_flag {
+                if obligation_source.is_preexisting() {
                     bail!(
-                        "Obligation {:?} targets {norm_bank} which is excluded by specialized active_modes {active_modes:?}",
-                        ob.obligation_id
+                        "Obligation {:?} targets {} which is excluded by specialized active_modes {active_modes:?}",
+                        ob.obligation_id,
+                        ob.mount.wire_key()
                     );
                 }
                 continue;
             }
         }
         if let Some(ref contrast) = ob.readout_contrast {
-            let g = raw_geom_opt.as_ref().ok_or_else(|| {
+            let g = targets.geometry().ok_or_else(|| {
                 anyhow::anyhow!(
                     "obligation {} readout_contrast requires compiler_weight_geometry",
                     ob.obligation_id
                 )
             })?;
             ob.v_target = g.derive_safe_token_readout_vector(contrast)?;
-        } else if mp == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
-            if let (Some(mode), Some(ref map)) = (ob.expected_mode, &eff_mode_targets) {
-                if ob.v_target.is_empty() || spec.mode_target_vectors.is_some() {
+        } else if is_orient_trunk(mp) {
+            if let (Some(mode), Some(map)) = (ob.expected_mode, targets.mode_targets()) {
+                if ob.v_target.is_empty() || targets.overrides_present() {
                     if let Some(v_ov) =
                         lookup_mode_target_override(map, mode, d, "mode_target_vectors")?
                     {
@@ -241,23 +209,22 @@ pub(crate) fn prepare_v2_compile_inputs(
         &spec.required_payload_modes,
         &obligations,
     )?;
-    if !spec.required_payload_modes.is_empty() && spec.compiler_weight_geometry.is_none() {
+    if !spec.required_payload_modes.is_empty() && !targets.supports_readout_contrast() {
         bail!("required payload banks need compiler_weight_geometry");
     }
 
     Ok(PreparedV2CompileSpec {
         raw_json,
         capture,
+        allow_synthetic,
         hidden_dim: d,
         model_family: spec
             .model_family
             .unwrap_or_else(|| "Qwen/Qwen3.5-0.8B-Base".to_string()),
         checkpoint_revision: spec.checkpoint_revision,
-        base_inter: spec
-            .base_intermediate_size
-            .unwrap_or(DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE),
+        base_inter,
         widened_slots: spec.widened_slots.unwrap_or(TOTAL_RESERVED_SLOTS),
-        geometry: spec.compiler_weight_geometry,
+        targets,
         background_activations: spec.background_activations,
         required_payload_modes: spec.required_payload_modes,
         obligations,
@@ -288,11 +255,15 @@ fn validate_mount_scopes_and_payload_coverage(
             bail!("capture_row_banks length must match captured rows at every layer");
         }
         for ob in obligations {
-            let (_, mp, _) = parse_mount_policy_and_pen(&ob.bank_name)?;
+            let mp = ob.mount.policy();
             let expected_bank = match mp {
+                MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode)) => {
+                    Some(WireBankKey(CartridgeBank::ModePayload(mode)))
+                }
+                MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(_)) => {
+                    Some(WireBankKey(CartridgeBank::Base))
+                }
                 MountPolicy::DynamicBank(bank) => Some(WireBankKey(bank)),
-                MountPolicy::ModePlan(mode) => Some(WireBankKey(CartridgeBank::ModePayload(mode))),
-                MountPolicy::PrefillSegment(_) => Some(WireBankKey(CartridgeBank::Base)),
                 MountPolicy::PermanentStatic => None,
             };
             if let Some(exp) = expected_bank {
@@ -306,7 +277,7 @@ fn validate_mount_scopes_and_payload_coverage(
                         bail!(
                             "obligation {} row {idx} lies outside its declared mount scope {}",
                             ob.obligation_id,
-                            ob.bank_name
+                            ob.mount.wire_key()
                         );
                     }
                 }
@@ -316,7 +287,7 @@ fn validate_mount_scopes_and_payload_coverage(
     for &req_mode in required_payload_modes {
         let bank = CartridgeBank::ModePayload(req_mode).wire_key();
         if !obligations.iter().any(|ob| {
-            ob.bank_name == bank
+            ob.mount.is_bank(bank)
                 && ob.readout_contrast.is_some()
                 && !ob.positive_prompt_indices.is_empty()
                 && (!ob.negative_prompt_indices.is_empty()

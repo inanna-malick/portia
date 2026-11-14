@@ -18,6 +18,17 @@ use super::schema_graph::{
 };
 use super::type_check::is_numeric_sql_type_str;
 
+/// Parse `PRAGMA foreign_key_list` column 6 into the canonical referential action.
+///
+/// SQLite's own spelling set is exactly
+/// `NO ACTION | RESTRICT | SET NULL | SET DEFAULT | CASCADE`; anything else is a corrupt row and
+/// must not be silently mapped onto a neighbouring rule.
+fn parse_fk_delete_rule(
+    raw: &str,
+) -> Option<portia_core::domain::ForeignKeyDeleteRule> {
+    portia_core::domain::ForeignKeyDeleteRule::parse_sqlite_spelling(raw)
+}
+
 pub fn validate_check_predicate_against_table_schema(
     ast: &SqlPredicateAst,
     table_schema: &TableSchema,
@@ -213,11 +224,23 @@ impl RelationalSchemaGraph {
                     Some(col) => col,
                     None => resolve_implicit_parent_primary_key_column(conn, &parent_table)?,
                 };
+                // Column 6 is `on_delete`; supplying it here is what keeps
+                // `portia_core::domain::ForeignKeyEdge::on_delete` an *observation* instead of a
+                // fabricated `CASCADE`.
+                let on_delete_raw: String = row.get(6)?;
+                let on_delete = parse_fk_delete_rule(&on_delete_raw).ok_or_else(|| {
+                    EngineError::SchemaIntrospection {
+                        detail: format!(
+                            "PRAGMA foreign_key_list({tname}) reported unparseable ON DELETE action {on_delete_raw:?}"
+                        ),
+                    }
+                })?;
                 foreign_keys.push(ForeignKeyEdge::new(
                     tname.clone(),
                     child_col,
                     parent_table,
                     parent_col,
+                    on_delete,
                 ));
             }
 

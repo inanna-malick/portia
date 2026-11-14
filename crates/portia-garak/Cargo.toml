@@ -8,6 +8,8 @@ description = "Static Permanent-Scope Weight-Surgery Specs & Non-Circular Post-A
 
 [dependencies]
 anyhow.workspace = true
+faer.workspace = true
+half.workspace = true
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 serde.workspace = true
@@ -15,5 +17,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-half.workspace = true
 proptest.workspace = true

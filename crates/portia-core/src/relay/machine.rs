@@ -2,10 +2,11 @@
 
 use super::scanners::find_any_close_tag_outside_literals;
 use super::{
-    json_has_unclosed_string, sql_has_unclosed_quote, verify_single_pen_schedule,
-    CompletedRelayTurn, GrammarCartridgeSpec, PayloadGrammarAutomaton, PenSpanRecord,
-    PlannedTrunkStep, RelayPhase, SpanCartridge, TypedTurnAction, PLAN_BODY_SINGLE_LINE_LARK,
-    POST_MODE_FRAMING, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
+    json_has_unclosed_string, sql_has_unclosed_quote, verify_single_pen_schedule, BankMount,
+    BankResolutionPolicy, CompletedRelayTurn, GrammarCartridgeSpec, NonEmptyLiterals,
+    PayloadGrammarAutomaton, PenSpanRecord, PlannedTrunkStep, RelayPhase, SpanCartridge,
+    TypedTurnAction, PLAN_BODY_SINGLE_LINE_LARK, POST_MODE_FRAMING, TURN_CLOSE_SUFFIX,
+    TURN_OPEN_PREFILL,
 };
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
@@ -21,6 +22,22 @@ pub struct RelayMachine {
     pending_harness_prefill: String,
     full_wire_text: String,
     spans: Vec<PenSpanRecord>,
+    /// Admissible-mode gate for the **current** router decision, bound from the mounted
+    /// [`PayloadGrammarAutomaton::legal_modes`] (`None` = unbound, i.e. no gate).
+    ///
+    /// Mode legality is a `RelayMachine` concern: without this gate the router accepts any of the
+    /// seven lexically valid labels ([`is_valid_mode_label_prefix`]) and a sealed mode would reach
+    /// [`PayloadGrammarAutomaton::grammar_cartridge_spec`], whose infallible signature cannot
+    /// report the refusal. With it, a sealed mode fails closed at the mode boundary as
+    /// [`CoreProtocolError::IllegalModeForState`].
+    ///
+    /// Binding is **opt-in** ([`Self::bind_legal_modes`] /
+    /// [`Self::step_trunk_token_under_grammar`]): a caller that leaves it unbound keeps the legacy
+    /// lexical-only acceptance, in which case mode legality still relies on the sampler's
+    /// `LiteralSet` and on `grammar_cartridge_spec` being fail-closed for sealed modes.
+    legal_modes: Option<Vec<Mode>>,
+    /// Authoritative bank-availability and fallback resolution policy for this turn.
+    bank_resolution: BankResolutionPolicy,
 }
 
 impl Default for RelayMachine {
@@ -31,6 +48,12 @@ impl Default for RelayMachine {
 
 impl RelayMachine {
     pub fn new() -> Self {
+        Self::with_bank_resolution(BankResolutionPolicy::default())
+    }
+
+    /// Construct a [`RelayMachine`] with an explicit [`BankResolutionPolicy`].
+    #[must_use]
+    pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
         Self {
             phase: RelayPhase::TurnOpenPrefill,
             selected_mode: None,
@@ -40,7 +63,68 @@ impl RelayMachine {
             pending_harness_prefill: TURN_OPEN_PREFILL.to_string(),
             full_wire_text: String::new(),
             spans: Vec::new(),
+            legal_modes: None,
+            bank_resolution,
         }
+    }
+
+    /// Bind the authoritative [`BankResolutionPolicy`] for this turn so [`Self::active_cartridge_bank`],
+    /// [`Self::active_span_cartridge`], [`Self::flush_harness_prefill`], and
+    /// [`Self::plan_sampled_trunk_token`] resolve banks from a single source of truth.
+    pub fn bind_bank_resolution(&mut self, policy: BankResolutionPolicy) -> &mut Self {
+        self.bank_resolution = policy;
+        self
+    }
+
+    /// Borrow the currently bound [`BankResolutionPolicy`].
+    #[must_use]
+    pub fn bank_resolution(&self) -> &BankResolutionPolicy {
+        &self.bank_resolution
+    }
+
+    /// Resolve a `requested` [`CartridgeBank`] through the bound [`BankResolutionPolicy`].
+    #[must_use]
+    pub fn resolve_bank(&self, requested: CartridgeBank) -> CartridgeBank {
+        self.bank_resolution.resolve(requested)
+    }
+
+    /// Bind the admissible mode set for the current turn from the mounted
+    /// [`PayloadGrammarAutomaton::legal_modes`] (`[MODE:` router decision).
+    ///
+    /// Once bound, [`Self::step_trunk_token`] rejects any router-emitted mode outside this set with
+    /// [`CoreProtocolError::IllegalModeForState`] **before** `selected_mode` is locked, so neither
+    /// the payload grammar trait method (infallible) nor the payload span is ever reached.
+    pub fn bind_legal_modes<G: PayloadGrammarAutomaton + ?Sized>(&mut self, grammar: &G) -> &mut Self {
+        self.legal_modes = Some(grammar.legal_modes());
+        self
+    }
+
+    /// The bound admissible mode set (`None` until [`Self::bind_legal_modes`] runs).
+    pub fn bound_legal_modes(&self) -> Option<&[Mode]> {
+        self.legal_modes.as_deref()
+    }
+
+    /// [`Self::step_trunk_token`] under `grammar`'s admissible-mode set: identical except that a
+    /// router decision outside `grammar.legal_modes()` fails closed with a typed error.
+    pub fn step_trunk_token_under_grammar<G: PayloadGrammarAutomaton + ?Sized>(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+        grammar: &G,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        self.bind_legal_modes(grammar);
+        self.step_trunk_token(token_id, token_piece)
+    }
+
+    /// [`Self::plan_sampled_trunk_token`] under `grammar`'s admissible-mode set.
+    pub fn plan_sampled_trunk_token_under_grammar<G: PayloadGrammarAutomaton + ?Sized>(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+        grammar: &G,
+    ) -> Result<PlannedTrunkStep, CoreProtocolError> {
+        self.bind_legal_modes(grammar);
+        self.plan_sampled_trunk_token(token_id, token_piece)
     }
 
     pub fn phase(&self) -> RelayPhase {
@@ -69,15 +153,15 @@ impl RelayMachine {
         let weight_bank = self.active_cartridge_bank();
         let grammar_spec = match self.phase {
             RelayPhase::ModeLabel => {
-                let literals: Vec<String> = grammar
+                let mut literals = grammar
                     .legal_modes()
                     .into_iter()
-                    .map(|m| format!(" {}]", m.as_str()))
-                    .collect();
-                if literals.is_empty() {
-                    GrammarCartridgeSpec::Unconstrained
-                } else {
-                    GrammarCartridgeSpec::LiteralSet(literals)
+                    .map(|m| format!(" {}]", m.as_str()));
+                match literals.next() {
+                    None => GrammarCartridgeSpec::Unconstrained,
+                    Some(first) => {
+                        GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(first, literals))
+                    }
                 }
             }
             RelayPhase::PlanBody => {
@@ -107,24 +191,42 @@ impl RelayMachine {
         }
     }
 
-    /// Which cartridge bank must be mounted in the model rack at the current phase.
+    /// Canonical requested [`CartridgeBank`] for the current phase before manifest resolution.
     ///
-    /// `PostModePrefill` (`\nPlan:`) and `PlanBody` run under [`CartridgeBank::Base`] so free-form
-    /// natural-language planning stays on the untouched pretrain, scoping [`CartridgeBank::ModePayload`]
-    /// strictly to `PostPlanPrefill` (`</think>\n<sql>\n` / `</think>\n<to_user>\n`) and `PayloadBody`.
-    pub fn active_cartridge_bank(&self) -> CartridgeBank {
+    /// `PostModePrefill` (`\nPlan:`) and `PlanBody` request [`CartridgeBank::ModePlan`], which
+    /// [`Self::active_cartridge_bank`] resolves to `ModePlan(mode)` when mounted in the manifest
+    /// and falls back to [`CartridgeBank::Base`] when absent.
+    #[must_use]
+    pub fn active_requested_cartridge_bank(&self) -> CartridgeBank {
         match self.phase {
             RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::PostModePrefill | RelayPhase::PlanBody | RelayPhase::TurnComplete => {
-                CartridgeBank::Base
+            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+                let mode = self
+                    .selected_mode
+                    .expect("selected_mode must be locked before PostModePrefill / PlanBody");
+                CartridgeBank::ModePlan(mode)
             }
             RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody => {
                 let mode = self
                     .selected_mode
-                    .expect("selected_mode must be locked before PostPlanPrefill");
+                    .expect("selected_mode must be locked before PostPlanPrefill / PayloadBody");
                 CartridgeBank::ModePayload(mode)
             }
+            RelayPhase::TurnComplete => CartridgeBank::Base,
         }
+    }
+
+    /// Resolved [`CartridgeBank`] mounted in the model rack at the current phase under [`Self::bank_resolution`].
+    #[must_use]
+    pub fn active_cartridge_bank(&self) -> CartridgeBank {
+        self.resolve_bank(self.active_requested_cartridge_bank())
+    }
+
+    /// `(requested, resolved)` [`BankMount`] at the current phase.
+    #[must_use]
+    pub fn active_bank_mount(&self) -> BankMount {
+        self.bank_resolution
+            .resolve_mount(self.active_requested_cartridge_bank())
     }
 
     /// True if `PayloadPen` is currently inside an unclosed single-quoted SQL literal or
@@ -188,10 +290,29 @@ impl RelayMachine {
         token_id: u32,
         token_piece: &str,
     ) -> Result<PlannedTrunkStep, CoreProtocolError> {
-        let span = match self.phase {
-            RelayPhase::ModeLabel => self.step_router_mode_token(token_id, token_piece)?,
-            RelayPhase::PlanBody => self.step_payload_plan_token(token_id, token_piece)?,
-            RelayPhase::PayloadBody => self.step_payload_body_token(token_id, token_piece)?,
+        let (requested_producer_bank, span) = match self.phase {
+            RelayPhase::ModeLabel => (
+                CartridgeBank::OrientTrunk,
+                self.step_router_mode_token(token_id, token_piece)?,
+            ),
+            RelayPhase::PlanBody => {
+                let mode = self
+                    .selected_mode
+                    .expect("selected_mode must be set in PlanBody");
+                (
+                    CartridgeBank::ModePlan(mode),
+                    self.step_payload_plan_token(token_id, token_piece)?,
+                )
+            }
+            RelayPhase::PayloadBody => {
+                let mode = self
+                    .selected_mode
+                    .expect("selected_mode must be set in PayloadBody");
+                (
+                    CartridgeBank::ModePayload(mode),
+                    self.step_payload_body_token(token_id, token_piece)?,
+                )
+            }
             other => {
                 return Err(CoreProtocolError::SinglePenViolation {
                     step: self.spans.len(),
@@ -207,8 +328,15 @@ impl RelayMachine {
             .producer_bank
             .expect("trunk token step must always record producer_bank");
         let consume_bank = span.consumer_bank;
+        let requested_consume_bank = if self.phase == RelayPhase::TurnComplete {
+            CartridgeBank::Base
+        } else {
+            requested_producer_bank
+        };
         Ok(PlannedTrunkStep {
+            requested_producer_bank,
             producer_bank,
+            requested_consume_bank,
             consume_bank,
             phase_after: self.phase,
             span,
@@ -231,9 +359,21 @@ impl RelayMachine {
     ) -> Result<PenSpanRecord, CoreProtocolError> {
         let mut candidate = self.mode_buf.clone();
         candidate.push_str(token_piece);
+        let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
 
         if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
             let mode = heal_mode_label_buffer(&split.head_before_delimiter)?;
+            // Legal-model gate: a mode sealed for the current epistemic state must fail **here**, at
+            // the mode boundary, before `selected_mode` is locked and before any payload grammar is
+            // queried. Everything below (`PostPlanPrefill`, `PayloadBody`) assumes legality.
+            if let Some(legal) = self.legal_modes.as_ref() {
+                if !legal.contains(&mode) {
+                    return Err(CoreProtocolError::IllegalModeForState {
+                        mode,
+                        legal: legal.clone(),
+                    });
+                }
+            }
             self.selected_mode = Some(mode);
             self.mode_buf = split.head_before_delimiter;
 
@@ -241,9 +381,9 @@ impl RelayMachine {
                 step_index: self.spans.len(),
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
-                producer_bank: Some(CartridgeBank::OrientTrunk),
-                // `]` (`tid = 60`) is consumed under `OrientTrunk`, switching banks on `\n` (`tid = 198`).
-                consumer_bank: CartridgeBank::OrientTrunk,
+                producer_bank: Some(orient_bank),
+                // `]` (`tid = 60`) is consumed under resolved `OrientTrunk`, switching banks on `\n` (`tid = 198`).
+                consumer_bank: orient_bank,
                 text: token_piece.to_string(),
                 token_ids: vec![token_id],
             };
@@ -268,8 +408,8 @@ impl RelayMachine {
             step_index: self.spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
-            producer_bank: Some(CartridgeBank::OrientTrunk),
-            consumer_bank: CartridgeBank::OrientTrunk,
+            producer_bank: Some(orient_bank),
+            consumer_bank: orient_bank,
             text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
@@ -286,7 +426,7 @@ impl RelayMachine {
         let mode = self
             .selected_mode
             .expect("selected_mode must be set in PlanBody");
-        let bank = CartridgeBank::Base;
+        let bank = self.resolve_bank(CartridgeBank::ModePlan(mode));
         let upcoming_framing = format!("</think>\n{}\n", mode.route_tag().open_tag());
 
         let mut candidate = self.plan_buf.clone();
@@ -355,7 +495,7 @@ impl RelayMachine {
         let mode = self
             .selected_mode
             .expect("selected_mode must be set in PayloadBody");
-        let bank = CartridgeBank::ModePayload(mode);
+        let bank = self.resolve_bank(CartridgeBank::ModePayload(mode));
 
         let mut candidate = self.payload_buf.clone();
         candidate.push_str(token_piece);

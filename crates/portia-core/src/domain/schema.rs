@@ -162,12 +162,15 @@ impl TableSchema {
     }
 }
 
-/// Referential integrity action on a [`ForeignKeyEdge`].
+/// Referential integrity action on a [`ForeignKeyEdge`]: exactly the five actions SQLite accepts
+/// after `ON DELETE` (`PRAGMA foreign_key_list` column 6), so an observed rule is never guessed and
+/// never collapsed onto a neighbouring one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ForeignKeyDeleteRule {
     Cascade,
     Restrict,
     SetNull,
+    SetDefault,
     NoAction,
 }
 
@@ -178,7 +181,24 @@ impl ForeignKeyDeleteRule {
             ForeignKeyDeleteRule::Cascade => "ON DELETE CASCADE",
             ForeignKeyDeleteRule::Restrict => "ON DELETE RESTRICT",
             ForeignKeyDeleteRule::SetNull => "ON DELETE SET NULL",
+            ForeignKeyDeleteRule::SetDefault => "ON DELETE SET DEFAULT",
             ForeignKeyDeleteRule::NoAction => "ON DELETE NO ACTION",
+        }
+    }
+
+    /// Parse the exact spelling SQLite reports in `PRAGMA foreign_key_list` column 6.
+    ///
+    /// `None` means "not a referential action SQLite can emit", i.e. a corrupt/foreign pragma row —
+    /// the caller must surface it rather than substitute a default.
+    #[must_use]
+    pub fn parse_sqlite_spelling(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CASCADE" => Some(ForeignKeyDeleteRule::Cascade),
+            "RESTRICT" => Some(ForeignKeyDeleteRule::Restrict),
+            "SET NULL" => Some(ForeignKeyDeleteRule::SetNull),
+            "SET DEFAULT" => Some(ForeignKeyDeleteRule::SetDefault),
+            "NO ACTION" => Some(ForeignKeyDeleteRule::NoAction),
+            _ => None,
         }
     }
 }

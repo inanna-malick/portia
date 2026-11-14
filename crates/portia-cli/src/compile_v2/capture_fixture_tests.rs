@@ -85,7 +85,7 @@ fn compile_v2_compiles_real_captured_qwen35_08b_astra_verification_payload() {
     )
     .expect("v2 compile on real Qwen3.5-0.8B captured activations must succeed");
 
-    assert!(prov.bisimulation_verified);
+    assert!(prov.bisim.bisimulation_holds);
     assert_eq!(prov.hidden_dim, 1024);
     cartridge.verify_schema_integrity().unwrap();
 

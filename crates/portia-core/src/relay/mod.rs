@@ -33,14 +33,15 @@ pub use scanners::{
     normalize_lotl_wire_chunk, sql_has_unclosed_quote, sql_has_unquoted_where,
 };
 pub use types::{
-    CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep, RelayPhase, RelayStreamEvent,
-    TypedTurnAction,
+    BankMount, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep,
+    RelayPhase, RelayStreamEvent, TypedTurnAction,
 };
 pub use typestate::{
     verify_single_pen_schedule, TurnAtOpenPrefill, TurnAtPayloadBody, TurnAtPlanBody,
     TurnAtPostModePrefill, TurnAtPostPlanPrefill, TurnAtRouterDecision,
 };
 pub use wire_spec::{
-    GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton,
-    SpanCartridge, UnconstrainedGrammarCartridge,
+    EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
+    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, SpanCartridge,
+    UnconstrainedGrammarCartridge, WireModeLabel,
 };

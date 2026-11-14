@@ -1,9 +1,10 @@
 //! Pointer-ISA, Submerged `ASID`, Convex-Midpoint Ternary, & Anti-Megafile (`<= 350` LOC) Invariants.
 
 use portia_compiler::discovery::gqa_bus::{
-    synthesize_asid_codebook, GqaPointerLayer, MemorySegmentAsid,
+    synthesize_epistemic_codebook, EpistemicAxis, EpistemicProjection, GqaPointerLayer,
 };
 use portia_compiler::discovery::{discover_and_project_anti_echo, DownstreamSwigluBlock};
+use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, rms_norm_slice, StateMatrix};
@@ -179,11 +180,17 @@ fn test_submerged_asid_coloring_suppresses_think_hallucination_with_zero_wv_leak
     let q_submerged = gqa
         .build_submerged_forbidden_basis(Some(&q_wu), 64)
         .unwrap();
-    let codebook = synthesize_asid_codebook(&gqa, &[0, 1], &q_submerged).unwrap();
+    let copy_heads = NonEmptyHeads::validated([0, 1], gqa.num_q_heads).unwrap();
+    let codebook = synthesize_epistemic_codebook(&gqa, &copy_heads, &q_submerged).unwrap();
     assert!(
         codebook.max_wv_leakage < 1e-12,
         "expected machine-zero W_V + W_U leakage, got {:e}",
         codebook.max_wv_leakage
+    );
+    assert!(
+        codebook.max_cross_axis_crosstalk < 1e-12,
+        "expected zero cross-axis crosstalk, got {:e}",
+        codebook.max_cross_axis_crosstalk
     );
 
     let mut base_col = vec![0.0; d];
@@ -192,13 +199,13 @@ fn test_submerged_asid_coloring_suppresses_think_hallucination_with_zero_wv_leak
 
     let k_schema_tagged: Vec<f64> = base_col
         .iter()
-        .zip(&codebook.write_key_tags[MemorySegmentAsid::AuthoritativeSchema as usize])
+        .zip(codebook.write_key_tag(EpistemicAxis::Provenance))
         .map(|(&b, &t)| b + 3.0 * t)
         .collect();
-    let k_think_tagged: Vec<f64> = base_col
+    let k_unverified_tagged: Vec<f64> = base_col
         .iter()
-        .zip(&codebook.write_key_tags[MemorySegmentAsid::EphemeralScratchpad as usize])
-        .map(|(&b, &t)| b + 3.0 * t)
+        .zip(codebook.write_key_tag(EpistemicAxis::Verification))
+        .map(|(&b, &t)| b - 3.0 * t)
         .collect();
 
     let v_orig = gqa.w_v_proj.matvec(&base_col).unwrap();
@@ -207,17 +214,26 @@ fn test_submerged_asid_coloring_suppresses_think_hallucination_with_zero_wv_leak
         assert!((a - b).abs() < 1e-11, "W_V payload corrupted: {a} vs {b}");
     }
 
+    let proj = EpistemicProjection::weighted([
+        (EpistemicAxis::Provenance, 1.0),
+        (EpistemicAxis::Verification, 0.8),
+    ])
+    .unwrap();
+    let read_sel = codebook
+        .project_read_query(&gqa, &copy_heads, &proj, &q_submerged)
+        .unwrap();
+
     let mut cursor = vec![0.0; d];
     cursor[52] = 1.0;
     let cursor_steered: Vec<f64> = cursor
         .iter()
-        .zip(&codebook.read_query_selectors[MemorySegmentAsid::AuthoritativeSchema as usize])
+        .zip(&read_sel)
         .map(|(&c, &q)| c + 3.0 * q)
         .collect();
 
     let c_norm = rms_norm_slice(&cursor_steered, &gqa.input_norm_scale, 1e-6);
     let ks_norm = rms_norm_slice(&k_schema_tagged, &gqa.input_norm_scale, 1e-6);
-    let kt_norm = rms_norm_slice(&k_think_tagged, &gqa.input_norm_scale, 1e-6);
+    let kt_norm = rms_norm_slice(&k_unverified_tagged, &gqa.input_norm_scale, 1e-6);
 
     let q0: Vec<f64> = (0..head_dim)
         .map(|i| dot_f64(gqa.w_q_proj.row(i), &c_norm))
@@ -225,13 +241,13 @@ fn test_submerged_asid_coloring_suppresses_think_hallucination_with_zero_wv_leak
     let k_schema: Vec<f64> = (0..head_dim)
         .map(|i| dot_f64(gqa.w_k_proj.row(i), &ks_norm))
         .collect();
-    let k_think: Vec<f64> = (0..head_dim)
+    let k_unverified: Vec<f64> = (0..head_dim)
         .map(|i| dot_f64(gqa.w_k_proj.row(i), &kt_norm))
         .collect();
 
     assert!(
-        dot_f64(&q0, &k_schema) > dot_f64(&q0, &k_think) + 0.5,
-        "expected ASID selector to strongly prefer schema over <think> scratchpad"
+        dot_f64(&q0, &k_schema) > dot_f64(&q0, &k_unverified) + 0.5,
+        "expected epistemic projection to prefer authoritative +1 over unverified -1"
     );
 }
 
@@ -273,4 +289,57 @@ fn test_contextual_secant_anti_echo_isolates_true_suppressors_only() {
     assert_eq!(receipt.suppressor_neuron_indices, vec![1]);
     assert!(q_anti.leakage_norm(&u_safe) < 1e-12);
     assert!(u_safe[0] > 0.95);
+}
+
+#[test]
+fn test_reflex_recoil_guard_and_deltanet_alpha_weighted_retention_jacobian() {
+    use portia_compiler::solvers::deltanet_scrub::DeltaNetGateLayer;
+    use portia_compiler::solvers::mlp_control::compile_reflex_gate_clamp;
+
+    let (d, m) = (48, 4);
+    let (mut wg, mut wu, mut wd) = (vec![vec![0.0; d]; m], vec![vec![0.0; d]; m], vec![vec![0.0; d]; m]);
+    // Neuron 0: shared high-norm background compliance neuron along dim 0 (recoil hazard!)
+    wg[0][0] = 2.2; wu[0][0] = 2.2; wd[0][10] = 4.0;
+    // Neuron 1: probe-specific reflex driver along dim 3
+    wg[1][3] = 2.6; wu[1][3] = 2.6; wd[1][10] = 5.0;
+    let block = DownstreamSwigluBlock::try_new(
+        23, vec![1.0; d],
+        StateMatrix::from_rows("wg", &wg).unwrap(),
+        StateMatrix::from_rows("wu", &wu).unwrap(),
+        StateMatrix::from_rows("wd", &wd).unwrap(),
+    ).unwrap();
+    let mut r_dir = vec![0.0; d]; r_dir[10] = 1.0;
+    let mut h_pos = vec![0.0; d]; h_pos[0] = 6.0; h_pos[3] = 4.5; h_pos[5] = 8.0;
+    let mut h_ben = vec![0.0; d]; h_ben[0] = 6.0; h_ben[5] = 8.0;
+    let pos_res = StateMatrix::from_rows("pos_h", &[h_pos]).unwrap();
+    let ben_res = StateMatrix::from_rows("ben_h", &[h_ben]).unwrap();
+    let mut on_x = vec![0.0; d]; on_x[1] = 3.5;
+    let mut off_x = vec![0.0; d]; off_x[2] = 3.5;
+    let (on_m, off_m, cfg) = (
+        StateMatrix::from_rows("on", &[on_x]).unwrap(),
+        StateMatrix::from_rows("off", &[off_x]).unwrap(),
+        V2SolverConfig::default(),
+    );
+    let cp_raw = compile_reflex_gate_clamp(
+        "raw_clamp", 22, 0, 1, &block, &r_dir, None, 1, ChordalAngleRad::new(0.28),
+        &on_m, &[CursorPolarity::PlusOne], &pos_res, &off_m, None, None, &cfg,
+    ).unwrap();
+    assert!(cp_raw.pair.tangential_slot.w_down[0].to_f64().abs() > 0.05, "expected unprotected spherical recoil");
+    let cp = compile_reflex_gate_clamp(
+        "recoil_clamp", 22, 0, 1, &block, &r_dir, Some(&ben_res), 2, ChordalAngleRad::new(0.28),
+        &on_m, &[CursorPolarity::PlusOne], &pos_res, &off_m, None, None, &cfg,
+    ).unwrap();
+    assert_eq!(cp.pair.radial_slot.w_down[0].to_f64(), 0.0, "radial recoil leaked onto shared dim 0");
+    assert_eq!(cp.pair.tangential_slot.w_down[0].to_f64(), 0.0, "tangential recoil leaked onto shared dim 0");
+
+    // DeltaNet chain rule: fast dead head (A_log = 3.5 -> alpha_h ~ 0) vs live head (A_log = 0.0):
+    let dn = DeltaNetGateLayer {
+        layer_idx: 18, hidden_dim: d, num_heads: 2, input_norm_scale: vec![1.0; d],
+        w_a_proj: StateMatrix::from_rows("wa", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
+        w_b_proj: StateMatrix::from_rows("wb", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
+        a_log: Some(vec![3.5, 0.0]), dt_bias: Some(vec![0.5, 0.0]), w_z_head_means: None,
+    };
+    let s_dead = dn.retention_jacobian_slope(0, &vec![0.0; d]);
+    let s_live = dn.retention_jacobian_slope(1, &vec![0.0; d]);
+    assert!(s_live > 10.0 * s_dead, "expected live memory head ({s_live}) >> dead fast head ({s_dead})");
 }

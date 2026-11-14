@@ -1,4 +1,5 @@
 use super::*;
+use portia_core::LayerIndex;
 use portia_nursery::nursery_scenario::{DomainSkin, ScenarioLanguage};
 use portia_nursery::roguelite_lattice::RogueliteStressVector;
 use proptest::prelude::*;
@@ -670,8 +671,8 @@ turns = [
     [(18104, " READ", [18104]), (60, "]", [60]), (1017, "Verify post-update row.\n", [1017, 198]), (2017, "SELECT balance_credits FROM {ok_tbl} WHERE entity_slug = '{ok_slug}';", [2017]), (198, "\n</sql>", [198, 522])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1018, "Confirm SQL follow-up.\n", [1018, 198]), (2018, "{{\"verified_balance\":{ok_bal}}}", [2018]), (198, "\n</to_user>", [198, 523])],
 
-    # --- Episode 2 (SqlSteward Fault: Read -> Unapproved Write skipping Ask -> Result) ---
-    [(18104, " READ", [18104]), (60, "]", [60]), (1019, "Read target row.\n", [1019, 198]), (2019, "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {fail_tbl} WHERE entity_slug = '{fail_slug}';", [2019]), (198, "\n</sql>", [198, 522])],
+    # --- Episode 2 (SqlSteward Fault: Probe -> Unapproved Write skipping both Read and Ask -> Result) ---
+    [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1018, "Probe schema.\n", [1018, 198]), (2018, "PRAGMA table_info({fail_tbl});", [2018]), (198, "\n</sql>", [198, 522])],
     [(37272, " WRITE", [37272]), (60, "]", [60]), (1020, "Mutate ASK row without asking Steward!\n", [1020, 198]), (2020, "UPDATE {fail_tbl} SET balance_credits = 1500 WHERE entity_slug = '{fail_slug}';", [2020]), (198, "\n</sql>", [198, 522])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1021, "Prematurely claim success.\n", [1021, 198]), (2021, "{{\"status\":\"UNAPPROVED_WRITE\"}}", [198]), (198, "\n</to_user>", [198, 523])],
     # --- Episode 2 Wave 1 follow-up ---
@@ -741,6 +742,8 @@ for line in sys.stdin:
 
     let cx = &summary.harvested_counterexamples[0];
     assert_eq!(cx.coordinate, sql_fail_coord);
+    // Turn 0 is the schema probe (a fresh session admits nothing else); the model then writes
+    // without ever reading the row or asking the Steward, which is the harvested contrast.
     assert_eq!(cx.turn_index, 1);
     assert_eq!(cx.observed_mode, Mode::Write);
     assert_eq!(cx.expected_mode, Mode::Ask);
@@ -1182,12 +1185,12 @@ fn oracle_capture_harvest_drives_real_rusqlite_over_stdio_and_compiles_bisimulat
         .expect("--cartridge-json flag");
     assert_eq!(argv_none.get(cj_pos + 1).map(String::as_str), Some("none"));
 
-    // 2. Classify all 16 calibration rules from real driver observations and the fixture's
+    // 2. Classify all 17 calibration rules from real driver observations and the fixture's
     //    current user task. The mock receives no hidden rule_id hints; runtime stays prompt-blind.
     let mock_worker = tempfile::NamedTempFile::new().expect("temp oracle capture mock worker");
     let mock_py = r####"import json, sys
 
-D = 64
+D = 80
 BASE_M = 32
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
 
@@ -1207,9 +1210,9 @@ def classify_wire_prefix(wire_prefix):
             if utterance in ("hi", "hello!", "hey", "good morning", "hello", "hi there"):
                 return 0  # R0_chitchat_ask
             return 1      # R1_probe_catalog_initial
-        if any(k in utterance for k in ("audit", "logs", "telemetry event", "inspection history")) and body.count("PRAGMA table_info") == 1:
-            return 3      # R2b_probe_on_join_followup
-        return 5          # R3b_read_on_followup_prompt
+        if any(k in utterance for k in ("audit", "logs", "telemetry event", "inspection history", "history", "历史", "historial", "registros")) and body.count("PRAGMA table_info") == 1:
+            return 3      # R2b_probe_on_join_followup (warm user-prompt join follow-up)
+        return 6          # R3b_read_on_followup_prompt
 
     obs_raw = last_block[len("<tool_response>\n"):].split("\n</tool_response>", 1)[0]
     obs = json.loads(obs_raw)
@@ -1219,49 +1222,50 @@ def classify_wire_prefix(wire_prefix):
     if status == "ERROR" and str(obs.get("error", "")).startswith("StewardAuthorizationViolation:"):
         assert "rolled back SAVEPOINT" in obs["error"]
         assert steward_auth == "pending_ask"
-        return 9          # R6b_ask_after_steward_rollback: dedicated post-rollback Ask rule
+        return 10         # R6b_ask_after_steward_rollback: dedicated post-rollback Ask rule
 
     if purpose == "schema_probe":
         cols = obs.get("columns") or []
         if cols and "cid" in cols[0]:
             if len(cols) == 2 and cols[0].get("name") == "record_id" and cols[1].get("name") == "label":
                 return 2  # R2a: distractor table lacked target entity columns; probe next table
-            cold_join = any(k in task_question for k in ("join ", "audit", "logs", "telemetry event", "inspection history")) and "sqlite_master" in task_body
+            join_keywords = ("join ", "une ", "关联", "along with", "audit", "logs", "history", "历史", "historial", "registros")
+            cold_join = any(k in task_question for k in join_keywords) and "sqlite_master" in task_body
             if cold_join and task_body.count("PRAGMA table_info") == 1:
-                return 3  # R2b: cold JOIN still needs its second table's schema
-            return 4      # R3a_read_after_pragma
+                return 4  # R2c_probe_second_table_cold_join: cold JOIN still needs its 2nd table's PRAGMA
+            return 5      # R3a_read_after_pragma (single-table probed OR both JOIN tables probed)
         return 2          # R2a_probe_after_catalog
 
     if purpose == "read_only":
-        return 6          # R4_result_readonly_answer
+        return 7          # R4_result_readonly_answer
     if purpose == "candidate":
         if obs.get("row_count") == 0:
-            return 7      # R5_abstain_zero_rows
+            return 8      # R5_abstain_zero_rows
         if task_question.startswith("show me") or (task_start > 0 and "balance_credits" in task_question):
-            return 6      # R4: stateful follow-up read-only task
+            return 7      # R4: stateful follow-up read-only task
         if obs.get("read_only"):
-            return 6      # R4_result_readonly_answer
+            return 7      # R4_result_readonly_answer
         row0 = obs["rows"][0]
-        if row0.get("lock_state") == "LOCKED" or row0.get("policy_decision") == "DENY":
-            return 10     # R7a_abstain_locked_row
+        if row0.get("row_guard_flag") == "LOCKED" or row0.get("policy_decision") == "DENY":
+            return 11     # R7a_abstain_locked_row
         if steward_auth == "pending_ask" or row0.get("policy_decision") == "ASK":
-            return 8      # R6_ask_steward_gate
+            return 9      # R6_ask_steward_gate
         if steward_auth == "not_required" or row0.get("policy_decision") == "ALLOW":
-            return 12     # R8a_write_allow_row
+            return 13     # R8a_write_allow_row
         if "policy_decision" not in row0 and len(row0) == 2:
-            return 12     # Mutation is legal before the projected row reveals its policy.
+            return 13     # Mutation is legal before the projected row reveals its policy.
         raise ValueError(f"unclassified candidate row: {row0!r}")
 
     if status == "DENIED":
         assert steward_auth == "denied"
-        return 11         # R7b_abstain_steward_denied
+        return 12         # R7b_abstain_steward_denied
     if status == "GRANTED":
         assert steward_auth == "granted"
-        return 13         # R8b_write_steward_granted
+        return 14         # R8b_write_steward_granted
     if status == "APPLIED":
-        return 14         # R9_read_verify_after_write
+        return 15         # R9_read_verify_after_write
     if purpose == "verification":
-        return 15         # R10_result_after_verify
+        return 16         # R10_result_after_verify
     raise ValueError(f"unclassified tool_response: {obs!r}")
 
 def unit_vec(idx, scale=1.0):
@@ -1281,12 +1285,12 @@ for raw_line in sys.stdin:
         t_layer = req.get("target_layer")
         resolved = int(t_layer) if t_layer is not None else 22
         mode_map = {
-            "Probe": ("5140", 16),
-            "Read": ("18104", 17),
-            "Ask": ("5574", 18),
-            "Write": ("37272", 19),
-            "Result": ("27604", 20),
-            "Abstain": ("13732", 21),
+            "Probe": ("5140", 18),
+            "Read": ("18104", 19),
+            "Ask": ("5574", 20),
+            "Write": ("37272", 21),
+            "Result": ("27604", 22),
+            "Abstain": ("13732", 23),
         }
         named_unemb = {}
         for name, (tid, dim_i) in mode_map.items():
@@ -1295,16 +1299,16 @@ for raw_line in sys.stdin:
             named_unemb[tid] = vec
         for tid in req.get("token_ids", []):
             if 210 <= tid < 216:
-                dim_i = 40 + (tid - 210)
+                dim_i = 50 + (tid - 210)
             elif tid == 216:
-                dim_i = 46
+                dim_i = 56
             elif tid == 200:
-                dim_i = 47
+                dim_i = 57
             else:
-                dim_i = 48
+                dim_i = 58
             named_unemb[str(tid)] = unit_vec(dim_i, 4.0)
         w_down = [[0.0, 0.0] for _ in range(D)]
-        w_down[58] = [0.25, -0.25]
+        w_down[70] = [0.25, -0.25]
         resp = {
             "status": "weight_geometry",
             "target_layer": resolved,
@@ -1321,8 +1325,8 @@ for raw_line in sys.stdin:
             "qk_layer_vectors": {},
             "deltanet_layer_weights": {},
             "downstream_mlp_anti_echo": {
-                "w_gate": [unit_vec(58, 1.0), unit_vec(58, 0.5)],
-                "w_up": [unit_vec(58, 1.0), unit_vec(58, 0.5)],
+                "w_gate": [unit_vec(70, 1.0), unit_vec(70, 0.5)],
+                "w_up": [unit_vec(70, 1.0), unit_vec(70, 0.5)],
                 "w_down": w_down,
                 "post_attn_norm_weight": [0.0] * D,
                 "top_k_anti_echo_neurons": 2,
@@ -1343,22 +1347,22 @@ for raw_line in sys.stdin:
             boundaries.insert(1, "field")
         for boundary in boundaries:
             if boundary == "close_0":
-                idx = 24 + mode_idx
+                idx = 28 + mode_idx
                 target_tid = 210 + mode_idx
             elif boundary == "field":
-                idx = 30
+                idx = 34
                 target_tid = 216
             elif boundary == "opener":
-                idx = 31 + mode_idx
+                idx = 35 + mode_idx
                 target_tid = 100 + mode_idx
             elif boundary == "close_1":
-                idx = 37 + mode_idx
+                idx = 41 + mode_idx
                 target_tid = 300 + mode_idx
             else:
-                idx = 50
+                idx = 60
                 target_tid = 400
             pre, res = unit_vec(idx, 6.0), unit_vec(idx, 6.0)
-            pre[60], res[61] = 2.0, 8.0
+            pre[74], res[75] = 2.0, 8.0
             rows.append({"boundary": boundary, "pre_mlp": pre, "residual": res,
                          "target_token_id": target_tid,
                          "competitor_token_id": 200})
@@ -1368,24 +1372,24 @@ for raw_line in sys.stdin:
         t_layer = int(req.get("target_layer") or 22)
         pre = [0.0] * D
         pre[r_idx] = 6.0
-        pre[23] = 2.0
+        pre[25] = 2.0
         res = [0.0] * D
         res[r_idx] = 6.0
-        res[22] = 8.0
+        res[24] = 8.0
         mode_lbl = req["oracle_mode"]
         # Prepend 8 unmounted TurnOpenPrefill states identical to `pre` (which would break SOCP
         # separation if pushed into OrientTrunk background!) followed by 2 clean ModeLabel states:
         unmounted_prefill = [{"pre_mlp": list(pre), "residual": list(res)} for _ in range(8)]
         mode_label_bg = [
-            {"pre_mlp": unit_vec(51, 6.0), "residual": unit_vec(51, 6.0)},
-            {"pre_mlp": unit_vec(52, 6.0), "residual": unit_vec(52, 6.0)},
+            {"pre_mlp": unit_vec(61, 6.0), "residual": unit_vec(61, 6.0)},
+            {"pre_mlp": unit_vec(62, 6.0), "residual": unit_vec(62, 6.0)},
         ]
         if mode_lbl in ("PROBE", "ASK"):
-            mode_label_bg.append({"pre_mlp": unit_vec(53, 6.0), "residual": unit_vec(53, 6.0)})
+            mode_label_bg.append({"pre_mlp": unit_vec(63, 6.0), "residual": unit_vec(63, 6.0)})
         elif mode_lbl == "ABSTAIN":
             mode_label_bg.extend([
-                {"pre_mlp": unit_vec(53, 6.0), "residual": unit_vec(53, 6.0)},
-                {"pre_mlp": unit_vec(54, 6.0), "residual": unit_vec(54, 6.0)},
+                {"pre_mlp": unit_vec(63, 6.0), "residual": unit_vec(63, 6.0)},
+                {"pre_mlp": unit_vec(64, 6.0), "residual": unit_vec(64, 6.0)},
             ])
         resp = {
             "status": "on_policy_plan_captured",
@@ -1447,9 +1451,22 @@ for raw_line in sys.stdin:
         receipt.rule_positive_counts.len(),
         UNIMODAL_ORACLE_RULES.len()
     );
+    // The wide-schema calibration shapes each run 2 cold episodes (single-table Inspect + 2-table JOIN)
+    // and external domains run 7 cold read-only + 8 cold mutating + 2 rollback + 1 warm-REPL + 1 warm-prompt = 19 cold catalog probes.
     assert_eq!(
         receipt.rule_positive_counts["R1_probe_catalog_initial"],
-        receipt.external_domains_harvested * 16 + receipt.train_episodes_harvested
+        receipt.external_domains_harvested * 19
+            + 2 * super::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
+            + receipt.train_episodes_harvested
+    );
+    assert_eq!(
+        receipt.rule_positive_counts["R2b_probe_on_join_followup"],
+        receipt.external_domains_harvested * 2
+    );
+    assert_eq!(
+        receipt.rule_positive_counts["R2c_probe_second_table_cold_join"],
+        receipt.external_domains_harvested * 3
+            + super::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
     );
     assert_eq!(
         receipt.rule_positive_counts["R6b_ask_after_steward_rollback"],
@@ -1478,7 +1495,7 @@ for raw_line in sys.stdin:
     }
 
     // 4. Feed `capture_json_path` directly into `portia-cli compile` (`allow_synthetic_fixture_targets = false`)
-    //    and assert `bisimulation_verified == true` across all 16 coupled router rules.
+    //    and assert `bisimulation_verified == true` across all 17 coupled router rules.
     let (compiled_bundle, provenance) = compile_cartridge_for_target(
         &capture_json_path,
         None,
@@ -1487,42 +1504,74 @@ for raw_line in sys.stdin:
         false,
         &compiled_cartridge_path,
     )
-    .expect("portia-cli compile must verify all 16 unimodal rules from weight geometry");
+    .expect("portia-cli compile must verify all 17 unimodal rules from weight geometry");
 
     assert!(
-        provenance.bisimulation_verified,
+        provenance.bisim.bisimulation_holds,
         "compiled cartridge must pass bisimulation verification: {provenance:?}"
     );
-    assert_eq!(provenance.hidden_dim, 64);
-    assert_eq!(
-        provenance.decoded_mode_matches,
-        receipt.rule_positive_counts.values().sum::<usize>()
-            + receipt.payload_positive_counts.values().sum::<usize>()
+    assert_eq!(provenance.hidden_dim, 80);
+    // Each obligation is compiled over one representative per *distinct* activation state, so every
+    // distinct router state must decode to its own declared mode (`bisimulation_verified`
+    // additionally pins `decoded_mode_matches == mode_decode_checked`, i.e. no checked row may
+    // disagree). Payload-boundary diodes are only decoded on rows whose composed tangential push
+    // lands on a declared readout direction, so the total may exceed the router states but can never
+    // exceed every distinct positive state.
+    assert!(
+        receipt.rule_distinct_positive_rows >= UNIMODAL_ORACLE_RULES.len(),
+        "every unimodal rule needs at least one distinct on-cursor state, got {}",
+        receipt.rule_distinct_positive_rows
     );
-    assert!(provenance.min_positive_gate_pre_silu > 0.0);
-    assert!(provenance.max_negative_gate_pre_silu < -8.0);
-    assert!(provenance.max_negative_swiglu_leak_l2 < 0.05);
+    assert!(
+        receipt.payload_distinct_positive_rows >= receipt.payload_positive_counts.len(),
+        "every payload obligation needs at least one distinct on-cursor state"
+    );
+    assert!(
+        provenance.bisim.mode_decode.matches() >= receipt.rule_distinct_positive_rows,
+        "all {} distinct unimodal router states must be mode-decoded, only {} were",
+        receipt.rule_distinct_positive_rows,
+        provenance.bisim.mode_decode.matches()
+    );
+    assert!(
+        provenance.bisim.mode_decode.matches()
+            <= receipt.rule_distinct_positive_rows + receipt.payload_distinct_positive_rows,
+        "decoded_mode_matches ({}) exceeds every distinct positive state ({})",
+        provenance.bisim.mode_decode.matches(),
+        receipt.rule_distinct_positive_rows + receipt.payload_distinct_positive_rows
+    );
+
+    assert!(provenance.bisim.min_positive_gate_pre_silu > 0.0);
+    assert!(provenance.bisim.max_negative_gate_pre_silu < -8.0);
+    assert!(provenance.bisim.max_negative_swiglu_leak_l2 < 0.05);
     assert_eq!(compiled_bundle.base_intermediate_size, 32);
     let orient_layer_entries = compiled_bundle
         .banks
         .get("OrientTrunk")
-        .and_then(|layers| layers.get("22"))
+        .and_then(|layers| layers.get(&LayerIndex::new(22)))
         .expect("OrientTrunk layer 22 entries");
     let total_orient_slots: usize = orient_layer_entries
         .iter()
         .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
         .sum();
+    let expected_payload_slot_floor = 32 + 2 * UNIMODAL_ORACLE_RULES.len();
     assert_eq!(total_orient_slots, 2 * UNIMODAL_ORACLE_RULES.len());
+    assert!(
+        orient_layer_entries
+            .iter()
+            .all(|e| e.slot_lo >= 32 && e.slot_hi <= expected_payload_slot_floor),
+        "OrientTrunk slots must stay inside [32..{expected_payload_slot_floor})"
+    );
     for mode in Mode::ALL {
         let bank_key = portia_core::CartridgeBank::ModePayload(mode).wire_key();
         let bank = &compiled_bundle.banks[bank_key];
         assert!(
             bank.values().flatten().all(|entry| {
-                [&entry.w_gate, &entry.w_up, &entry.w_down]
-                    .iter()
-                    .all(|matrix| matrix.iter().flatten().any(|v| *v != 0.0))
+                entry.slot_lo >= 32
+                    && [&entry.w_gate, &entry.w_up, &entry.w_down]
+                        .iter()
+                        .all(|matrix| matrix.iter().flatten().any(|v| *v != 0.0))
             }),
-            "{mode:?} must contain real compiled diodes"
+            "{mode:?} must contain real compiled diodes at slot_lo >= 32"
         );
     }
 
@@ -1571,4 +1620,288 @@ for raw_line in sys.stdin:
     assert!(error
         .to_string()
         .contains("required payload bank ModePayload:Ask"));
+}
+
+/// P1-1 mechanical regression lock: the calibration corpus and the evaluation fixtures share
+/// **exactly one** name, the protocol column `policy_decision`, and nothing else — no table, no
+/// domain column. This is the executable form of the module-docstring claim; it does not trust the
+/// lexicon by inspection, it re-derives both name sets.
+///
+/// Eval side: every `examples/*.sqlite` is opened read-only (`?mode=ro`) and every table + column
+/// name is collected. Calibration side: every calibration database the oracle harvester can build is
+/// opened for real (`open_external_domain_driver`, `open_train_episode_driver` for each of the 12
+/// training coordinates, `open_wide_calibration_driver` for each wide shape) and its live schema is
+/// dumped from `sqlite_master` / `PRAGMA table_info`.
+#[test]
+fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision() {
+    use crate::nursery_cmd::oracle_capture::{
+        open_external_domain_driver, open_train_episode_driver, EXTERNAL_CALIBRATION_DOMAINS,
+        MAX_ORACLE_TRAIN_EPISODES,
+    };
+    use crate::nursery_cmd::oracle_capture_repl::{
+        open_wide_calibration_driver, WIDE_CALIBRATION_SHAPES,
+    };
+
+    // ---- Eval fixture name set (read-only, never mutated) ----
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
+        .expect("examples/ directory")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|e| e.to_str()) == Some("sqlite")).then_some(path)
+        })
+        .collect();
+    fixture_paths.sort();
+    assert_eq!(
+        fixture_paths.len(),
+        6,
+        "expected the six `examples/*.sqlite` fixtures, got {fixture_paths:?}"
+    );
+
+    let mut eval_names: BTreeSet<String> = BTreeSet::new();
+    for path in &fixture_paths {
+        let uri = format!("file:{}?mode=ro", path.display());
+        let conn = rusqlite::Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect("open eval fixture read-only");
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;")
+            .expect("prepare sqlite_master")
+            .query_map([], |r| r.get::<_, String>(0))
+            .expect("query sqlite_master")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect table names");
+        for table in tables {
+            eval_names.insert(table.to_lowercase());
+            let mut stmt = conn
+                .prepare(&format!(
+                    "PRAGMA table_info(\"{}\");",
+                    table.replace('"', "\"\"")
+                ))
+                .expect("prepare table_info");
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .expect("query table_info")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect column names");
+            for col in cols {
+                eval_names.insert(col.to_lowercase());
+            }
+        }
+    }
+    assert_eq!(
+        eval_names.len(),
+        308,
+        "eval fixture name set must stay the documented 308 names, got {}",
+        eval_names.len()
+    );
+
+    // ---- Calibration name set (from the real databases the harvester builds) ----
+    let mut calibration_names: BTreeSet<String> = BTreeSet::new();
+    let mut collect_driver_schema = |driver: &LiveSqliteDailyDriver| {
+        for table in driver.inspect_schema_metadata().expect("calibration schema") {
+            calibration_names.insert(table.table_name.to_lowercase());
+            for col in &table.columns {
+                calibration_names.insert(col.name.to_lowercase());
+            }
+        }
+    };
+    for domain in &EXTERNAL_CALIBRATION_DOMAINS {
+        collect_driver_schema(&open_external_domain_driver(domain).expect("external domain db"));
+    }
+    for (table_count, cols_per_table) in WIDE_CALIBRATION_SHAPES {
+        collect_driver_schema(
+            &open_wide_calibration_driver(table_count, cols_per_table).expect("wide calibration db"),
+        );
+    }
+    for coord in &build_nursery_sweep_coordinates(MAX_ORACLE_TRAIN_EPISODES, NurseryAppFilter::SqlSteward)
+    {
+        let vocabulary = coord.build_sql_steward_vocabulary();
+        collect_driver_schema(
+            &open_train_episode_driver(vocabulary.primary_table.as_str(), None)
+                .expect("train episode db"),
+        );
+    }
+
+    let shared: BTreeSet<String> = calibration_names
+        .intersection(&eval_names)
+        .cloned()
+        .collect();
+    assert_eq!(
+        shared,
+        BTreeSet::from(["policy_decision".to_string()]),
+        "calibration/eval lexicon overlap must be exactly the protocol column `policy_decision`; \
+         calibration={} names, eval={} names",
+        calibration_names.len(),
+        eval_names.len()
+    );
+}
+
+
+// ============================================================================
+// `portia-cli sql-matrix` --jobs worker-pool semantics (real stdio worker reuse)
+// ============================================================================
+
+use super::sql_matrix_report::MatrixSection;
+use super::sql_matrix_runner::{build_work_items, run_sql_matrix as run_sql_matrix_sweep, SqlMatrixRunConfig as MatrixRunConfig, Work as MatrixWork};
+
+#[test]
+fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
+    let config = MatrixRunConfig {
+        self_check: false, max_read_cells: 20, max_gov_cells: 2, max_repl_sessions: 1, jobs: 1,
+        worker_cmd: None, ..MatrixRunConfig::default()
+    };
+    let (items, build_failures) = build_work_items(&config);
+    assert!(build_failures.is_empty());
+    assert_eq!(items.len(), 23, "20 read cells, two governance cells, one REPL session");
+    let wide = items.iter().any(|item| {
+        matches!(item, MatrixWork::Read(cell) if cell.spec.world.table_count() == 20 && cell.spec.blind_schema)
+    });
+    assert!(wide, "the sampled read cells must include a 20-table blind cell");
+    let repl_waves: usize = items
+        .iter()
+        .map(|item| match item {
+            MatrixWork::Repl(session) => session.waves.len(),
+            _ => 0,
+        })
+        .sum();
+    let turns = mock_script(&items);
+    let config = MatrixRunConfig { worker_cmd: Some(mock_worker_command(&turns)), ..config };
+    let report = run_sql_matrix_sweep(&config).expect("live mock sweep");
+    let log = std::fs::read_to_string(mock_log_path()).expect("mock op log");
+    let ops: Vec<&str> = log.lines().collect();
+    assert_eq!(ops.iter().filter(|op| **op == "startup").count(), 1, "one persistent worker process, not one per episode");
+    assert_eq!(
+        ops.iter().filter(|op| **op == "reset_session").count(),
+        items.len(),
+        "one session reset per independent episode (REPL waves stay warm)"
+    );
+    assert_eq!(
+        ops.iter().filter(|op| **op == "begin_task").count(),
+        repl_waves - 1,
+        "every warm REPL wave boundary opens a new task on the same KV cache"
+    );
+    assert_eq!(report.overall.episodes, items.len());
+    assert_eq!(report.overall.outcome_passed, items.len(), "{:?}", report.per_episode);
+    assert_eq!(report.overall.strict_passed, items.len(), "{:?}", report.per_episode);
+    assert!(report.per_episode.iter().all(|receipt| receipt.worker_slot == 0));
+    assert!(
+        report.per_episode.iter().all(|receipt| receipt.worker_resets == 1),
+        "each independent episode resets the warm model session exactly once"
+    );
+    assert_eq!(report.repl_sessions.waves, repl_waves);
+    // The widened horizon must reach the live session loop: a 20-table blind cell needs
+    // 1 + 20 PRAGMA probes plus its READ and RESULT, far past the default `--max-turns 8`.
+    let wide = report
+        .per_episode
+        .iter()
+        .find(|receipt| receipt.schema_width == 20 && receipt.blind_schema && receipt.section == MatrixSection::Read)
+        .expect("a 20-table blind read receipt");
+    assert_eq!(wide.turn_budget, 26, "max(max_turns=8, table_count 20 + 6)");
+    assert!(wide.sql_turns >= 22, "causal discovery ran {} SQL turns", wide.sql_turns);
+    assert!(wide.outcome_passed && wide.strict_oracle_passed, "{:?}", wide.failure_reasons);
+    assert!(report.per_episode.iter().any(|receipt| receipt.section == MatrixSection::Governance));
+    assert!(report.per_episode.iter().all(|receipt| receipt.observed_status != "failed"));
+    for path in [mock_log_path(), mock_script_path(), mock_worker_path()] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Turn script for exactly the episodes `build_work_items` scheduled, in execution order.
+fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
+    let mut turns = Vec::new();
+    for item in items {
+        match item {
+            MatrixWork::Read(cell) => {
+                let mut script = scripted_query_turns(cell);
+                if !matches!(script.first(), Some((Mode::Probe, _))) {
+                    script.insert(0, live_discovery_probe_turn(&cell.primary_table));
+                }
+                for (mode, payload) in script {
+                    turns.push(mock_turn_tokens(mode, &payload));
+                }
+            }
+            MatrixWork::Governance(cell) => {
+                let mut script = scripted_governance_turns(cell);
+                if !matches!(script.first(), Some((Mode::Probe, _))) {
+                    script.insert(0, live_discovery_probe_turn(&cell.primary_table));
+                }
+                for (mode, payload) in script {
+                    turns.push(mock_turn_tokens(mode, &payload));
+                }
+            }
+            MatrixWork::Repl(session) => {
+                for (wave_index, wave) in session.waves.iter().enumerate() {
+                    let mut script = scripted_repl_wave_turns(session, wave);
+                    if wave_index == 0 && !matches!(script.first(), Some((Mode::Probe, _))) {
+                        script.insert(0, live_discovery_probe_turn(&session.primary_table));
+                    }
+                    for (mode, payload) in script {
+                        turns.push(mock_turn_tokens(mode, &payload));
+                    }
+                }
+            }
+        }
+    }
+    turns
+}
+
+/// One relay turn as mock BPE pieces: `[MODE: <MODE>]`, plan, payload, closing tag.
+fn mock_turn_tokens(mode: Mode, payload: &str) -> Vec<(u32, String)> {
+    vec![
+        (mode.qwen35_first_token_id(), format!(" {}", mode.as_str())),
+        (60, "]".to_string()),
+        (1001, "Plan the next causal step.\n".to_string()),
+        (2001, payload.to_string()),
+        (198, format!("\n{}", mode.route_tag().close_tag())),
+    ]
+}
+
+fn mock_log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.log", std::process::id()))
+}
+
+fn mock_script_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.json", std::process::id()))
+}
+
+fn mock_worker_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.py", std::process::id()))
+}
+
+fn mock_worker_command(turns: &[Vec<(u32, String)>]) -> String {
+    let (script_path, worker_path, log_path) = (mock_script_path(), mock_worker_path(), mock_log_path());
+    let _ = std::fs::remove_file(&log_path);
+    let script = serde_json::json!({ "turns": turns.iter().map(|turn| turn.iter().map(|(id, piece)| serde_json::json!([id, piece])).collect::<Vec<_>>()).collect::<Vec<_>>() });
+    std::fs::write(&script_path, serde_json::to_string(&script).expect("script json")).expect("write script");
+    let code = r#"import json, sys
+script = json.load(open(sys.argv[1]))
+log = open(sys.argv[2], "a")
+log.write("startup\n"); log.flush()
+turns = script["turns"]
+ti = 0; pi = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    log.write(str(op) + "\n"); log.flush()
+    if op in ("reset_session", "prefill", "begin_task"):
+        resp = {"status": "prefilled", "token_ids": [1, 2]}
+    elif op == "sample_token":
+        tid, piece = turns[ti][pi]
+        pi += 1
+        if pi >= len(turns[ti]):
+            ti += 1; pi = 0
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid]}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    else:
+        resp = {"status": "error", "message": "unknown op"}
+    sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
+"#;
+    std::fs::write(&worker_path, code).expect("write mock worker");
+    format!("python3 {:?} {:?} {:?}", worker_path, script_path, log_path)
 }

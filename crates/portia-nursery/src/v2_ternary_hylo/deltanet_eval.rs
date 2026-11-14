@@ -109,9 +109,19 @@ impl Qwen35GatedDeltaNetLayer {
         })
     }
 
-    /// Extract the gate-only [`DeltaNetGateLayer`] view consumed by `portia-compiler`.
+    /// Extract the [`DeltaNetGateLayer`] view (with retention Jacobian & `in_proj_z` head guards) consumed by `portia-compiler`.
     #[must_use]
     pub fn gate_layer_view(&self) -> DeltaNetGateLayer {
+        let mut wz_means = vec![0.0; self.num_heads * self.hidden_dim];
+        let inv_hv = 1.0 / (self.head_v_dim.max(1) as f64);
+        for h in 0..self.num_heads {
+            for vi in 0..self.head_v_dim {
+                let row = self.in_proj_z.row(h * self.head_v_dim + vi);
+                for (j, &val) in row.iter().enumerate() {
+                    wz_means[h * self.hidden_dim + j] += val * inv_hv;
+                }
+            }
+        }
         DeltaNetGateLayer {
             layer_idx: self.layer_idx,
             hidden_dim: self.hidden_dim,
@@ -119,6 +129,15 @@ impl Qwen35GatedDeltaNetLayer {
             input_norm_scale: self.input_norm_scale.clone(),
             w_a_proj: self.in_proj_a.clone(),
             w_b_proj: self.in_proj_b.clone(),
+            a_log: Some(self.a_log.clone()),
+            dt_bias: Some(self.dt_bias.clone()),
+            w_z_head_means: StateMatrix::try_new(
+                "w_z_head_means",
+                self.num_heads,
+                self.hidden_dim,
+                wz_means,
+            )
+            .ok(),
         }
     }
 

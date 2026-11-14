@@ -13,7 +13,10 @@ use crate::driver::{
 };
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use anyhow::{bail, Result};
-use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner};
+use portia_core::{
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
+    PrefillSegmentKind,
+};
 use std::collections::BTreeMap;
 
 /// Run a complete multi-turn session connecting [`StdioQwenWorkerClient`] and [`LiveSqliteDailyDriver`].
@@ -159,7 +162,13 @@ impl portia_core::PayloadGrammarAutomaton for CachedTurnGrammar {
 
     fn grammar_cartridge_spec(&self, mode: Mode) -> portia_core::GrammarCartridgeSpec {
         self.specs_by_mode.get(&mode).cloned().unwrap_or_else(|| {
-            portia_core::GrammarCartridgeSpec::LiteralSet(vec!["\n</to_user>".to_string()])
+            // Unreachable through the relay, which refuses a sealed mode at the `[MODE:` boundary
+            // (`CoreProtocolError::IllegalModeForState`). If a caller bypasses it, substitute the
+            // route-correct *empty-payload* span (`"\n</sql>"` / `"\n</to_user>"`) rather than a
+            // wrong-route literal: the relay rejects an empty payload body as a typed
+            // `BoundaryViolation`, so this fails closed instead of steering the model into a span it
+            // cannot legally fill.
+            portia_sql::sealed_mode_empty_payload_spec(mode)
         })
     }
 }
@@ -232,6 +241,12 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
             }
             .into());
         }
+        if !reset_model_session {
+            // Warm REPL/TUI task boundary: drop the previous task's transient generation state
+            // (`_active_grammar_span_key`, pending partial tokens, mounted matcher) while keeping
+            // the hybrid 18-DeltaNet + 6-GQA `past_key_values` recurrent state intact.
+            worker.begin_task()?;
+        }
         env.sync_worker_context(worker)?;
 
         if reset_model_session {
@@ -245,14 +260,56 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
         } else {
             KvPrefillDisposition::PreserveStatefulSessionKv
         };
-        let normalized_prompt =
-            LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt_envelope);
-        let prompt_tids = worker.prefill_chunk_typed(
-            CartridgeBank::Base,
-            PenOwner::HarnessPen,
-            normalized_prompt,
-            kv_disp,
-        )?;
+        let schema_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
+        let user_bank =
+            worker.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::User));
+        let prompt_tids = if worker.has_manifest_bank(schema_bank) {
+            if let (Some(s_open), Some(s_close_rel)) = (
+                prompt_envelope.find("<schema>"),
+                prompt_envelope
+                    .find("<schema>")
+                    .and_then(|i| prompt_envelope[i..].find("</schema>")),
+            ) {
+                let s_end = s_open + s_close_rel + "</schema>".len();
+                let mut all_tids = Vec::new();
+                let mut cur_disp = kv_disp;
+                for (seg_bank, seg_str) in [
+                    (user_bank, &prompt_envelope[..s_open]),
+                    (schema_bank, &prompt_envelope[s_open..s_end]),
+                    (user_bank, &prompt_envelope[s_end..]),
+                ] {
+                    if !seg_str.is_empty() {
+                        let chunk = LotlNormalizedWireChunk::from_user_prompt_envelope(seg_str);
+                        all_tids.extend(worker.prefill_chunk_typed(
+                            seg_bank,
+                            PenOwner::HarnessPen,
+                            chunk,
+                            cur_disp,
+                        )?);
+                        cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+                    }
+                }
+                all_tids
+            } else {
+                let normalized_prompt =
+                    LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt_envelope);
+                worker.prefill_chunk_typed(
+                    user_bank,
+                    PenOwner::HarnessPen,
+                    normalized_prompt,
+                    kv_disp,
+                )?
+            }
+        } else {
+            let normalized_prompt =
+                LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt_envelope);
+            worker.prefill_chunk_typed(
+                user_bank,
+                PenOwner::HarnessPen,
+                normalized_prompt,
+                kv_disp,
+            )?
+        };
         let base_turn_idx = tui_state.as_deref().map_or(0, |tui| {
             tui.interactions
                 .iter()
@@ -392,6 +449,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
                             ask_reply: None,
                             steward_auth: env.steward_auth(),
                             is_chat_continuation: true,
+                            execution_limit_hit: None,
                         }
                     } else {
                         env.execute_turn_action(&completed.action, &mut ask_callback)

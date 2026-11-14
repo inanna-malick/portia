@@ -38,17 +38,25 @@ pub fn inspect_table_schema(
     Ok(TableSchema::new(table_name, cols))
 }
 
-/// Inspect all non-system tables in `conn` using `sqlite_master` and `PRAGMA table_info`.
+/// Inspect all non-system tables and valid user views in `conn` using `sqlite_master` and `PRAGMA table_info`.
 pub fn inspect_all_table_schemas(conn: &Connection) -> Result<Vec<TableSchema>, EngineError> {
     let mut stmt = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+        "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name;",
     )?;
-    let table_names: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
+    let entries: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut schemas = Vec::with_capacity(table_names.len());
-    for name in table_names {
-        schemas.push(inspect_table_schema(conn, &name)?);
+    let mut schemas = Vec::with_capacity(entries.len());
+    for (name, kind) in entries {
+        if kind.eq_ignore_ascii_case("view") {
+            if let Ok(sc) = inspect_table_schema(conn, &name) {
+                if !sc.columns.is_empty() {
+                    schemas.push(sc);
+                }
+            }
+        } else {
+            schemas.push(inspect_table_schema(conn, &name)?);
+        }
     }
     Ok(schemas)
 }

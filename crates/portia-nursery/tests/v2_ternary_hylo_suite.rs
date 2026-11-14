@@ -1,13 +1,19 @@
 //! Property-Based & Structural Invariant Suite for `portia_nursery::v2_ternary_hylo`
 //! (`tests/v2_ternary_hylo_suite.rs`, strictly `<= 350` lines).
 
-use portia_compiler::lowering::{compile_intent_program, ModelGeometryTables, RuleCaptureData};
+use portia_compiler::ir::{Axis, Locus};
+use portia_compiler::lowering::{
+    compile_circuit, AxisCapture, CaptureRegistry, LocusCapture, ModelGeometryTables,
+};
+use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::{dot_f64, slice_to_bf16_vec, StateMatrix};
+use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
 use portia_compiler::solvers::deltanet_scrub::compile_deltanet_head_partition_scrubber;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::CompiledSlotBf16;
 use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, MountPolicy};
+use portia_core::LayerIndex;
 use portia_nursery::v2_ternary_hylo::{
     build_deltanet_rollback_scrub_intent, build_rust_ast_ternary_world,
     build_signed_ternary_fork_intent, build_ternary_fork_capture_data, classify_rust_todo_seam,
@@ -17,7 +23,6 @@ use portia_nursery::v2_ternary_hylo::{
     Qwen35GatedDeltaNetLayer, SignedTernaryForkSpec,
 };
 use proptest::prelude::*;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 fn walk_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -69,17 +74,10 @@ fn test_non_causal_deltanet_hop_is_rejected_by_register_allocator() {
         mount_policy: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
         guard: RegimeExpr::ConstBool(true),
     };
-    let expr = build_deltanet_rollback_scrub_intent(&bad_spec);
-    let geom = ModelGeometryTables {
-        model_id: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        base_intermediate_size: 3584,
-        widened_slot_capacity: 64,
-        ..Default::default()
-    };
-    let res = compile_intent_program(&expr, &BTreeMap::new(), &geom);
+    let res = build_deltanet_rollback_scrub_intent(Locus::new(), &bad_spec);
     assert!(
         res.is_err(),
-        "upstream_mlp_layer >= target_deltanet_layer must fail"
+        "upstream_mlp_layer >= target_deltanet_layer must fail at DeltaNetWindow construction"
     );
 }
 
@@ -208,33 +206,27 @@ proptest! {
         let mut axis_dir = vec![0.0; d];
         axis_dir[5] = 1.0;
 
+        let fork_axis = Axis::new();
         let spec = SignedTernaryForkSpec::orient_trunk_default("ternary_hylo", 22, axis_dir, angle);
-        let expr = build_signed_ternary_fork_intent(&spec);
+        let expr = build_signed_ternary_fork_intent(fork_axis, &spec);
         let cap = build_ternary_fork_capture_data(
-            &fork_m,
-            &ask_m,
-            &inline_m,
-            &res_m,
-            &off_m,
-            None,
-            V2SolverConfig::default(),
-        )
-        .unwrap();
+            LayerIndex::new(22), &fork_m, &ask_m, &inline_m, &res_m, &off_m, None, V2SolverConfig::default(),
+        ).unwrap();
 
-        let mut caps = BTreeMap::new();
-        caps.insert("ternary_hylo".to_string(), cap);
+        let mut reg = CaptureRegistry::new();
+        reg.bind_axis(fork_axis, cap);
         let geom = ModelGeometryTables {
             model_id: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             base_intermediate_size: 3584,
             widened_slot_capacity: 64,
             ..Default::default()
         };
-        let compiled = compile_intent_program(&expr, &caps, &geom).unwrap();
+        let compiled = compile_circuit(&expr, &reg, &geom).unwrap();
         prop_assert_eq!(compiled.allocated.len(), 1);
         prop_assert_eq!(compiled.allocated[0].rel_slot_hi - compiled.allocated[0].rel_slot_lo, 2);
         prop_assert!(compiled.manifest.bisimulation_receipt.as_ref().unwrap().bisimulation_holds);
 
-        let wire_entry = &compiled.manifest.banks["OrientTrunk"]["22"][0];
+        let wire_entry = &compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(22)][0];
         let to_bf16_slot = |idx: usize| CompiledSlotBf16 {
             slot_offset: idx,
             w_gate: slice_to_bf16_vec(&wire_entry.w_gate[idx].iter().map(|&v| v as f64).collect::<Vec<_>>()),
@@ -275,15 +267,20 @@ proptest! {
         let on_m = StateMatrix::from_rows("rb_on", &[rb_x17.clone()]).unwrap();
         let off_m = StateMatrix::from_rows("rb_off", &[off_x17, off2_x17]).unwrap();
 
+        let mut base_rb_h18 = vec![0.0; d];
+        base_rb_h18[0..6].fill(2.4);
+        base_rb_h18[16..20].fill(-2.8);
+        let rb_res_m = StateMatrix::from_rows("rb_res", &[base_rb_h18.clone()]).unwrap();
+        let scrub_angle = ChordalAngleRad::new((a_drive * 0.085).clamp(0.32, 0.72));
         let compiled_scrub = compile_deltanet_head_partition_scrubber(
-            "rb_scrub", 0, &layer.gate_layer_view(), &flush_heads, &lock_heads,
-            a_drive, &on_m, &off_m, None, &V2SolverConfig::default(),
+            "rb_scrub", 0, 1, &layer.gate_layer_view(), &flush_heads, &lock_heads,
+            scrub_angle, &on_m, &[CursorPolarity::PlusOne], &rb_res_m, &off_m, None, None, &V2SolverConfig::default(),
         ).unwrap();
         prop_assert!(compiled_scrub.max_beta_crosstalk < 1e-2);
         prop_assert!(compiled_scrub.min_flush_head_da > 1.0);
-        prop_assert!(compiled_scrub.max_lock_head_da < -0.3);
+        prop_assert!(compiled_scrub.max_lock_head_da < -0.05);
 
-        // Also verify combined 1+2=3 slot IntentExpr composition (`scrub >> ternary_fork`):
+        // Also verify combined 2+2=4 slot all-isometric SO(d) Circuit composition (`scrub >> ternary_fork`):
         let scrub_spec = DeltaNetRollbackScrubSpec {
             rule_name: "rb_scrub".to_string(),
             upstream_mlp_layer: 17,
@@ -294,14 +291,13 @@ proptest! {
             mount_policy: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
             guard: RegimeExpr::ConstBool(true),
         };
+        let scrub_locus = Locus::new();
+        let fork22_axis = Axis::new();
         let fork_spec = SignedTernaryForkSpec::orient_trunk_default("fork22", 22, vec![0.2; d], 0.25);
-        let combined = compose_hylo_scrub_then_ternary_fork(&scrub_spec, &fork_spec);
-        let mut caps = BTreeMap::new();
-        let mut h_res = vec![0.0; d];
-        h_res[4] = 10.0;
-        let res1 = StateMatrix::from_rows("r1", &[h_res]).unwrap();
-        caps.insert("rb_scrub".to_string(), RuleCaptureData::standard_positive(on_m.clone(), res1.clone(), off_m.clone(), V2SolverConfig::default()));
-        caps.insert("fork22".to_string(), RuleCaptureData::standard_positive(on_m, res1, off_m, V2SolverConfig::default()));
+        let combined = compose_hylo_scrub_then_ternary_fork(scrub_locus, &scrub_spec, fork22_axis, &fork_spec).unwrap();
+        let mut reg = CaptureRegistry::new();
+        reg.bind_locus(scrub_locus, LocusCapture::new(LayerIndex::new(17), on_m.clone(), rb_res_m.clone(), off_m.clone(), V2SolverConfig::default()));
+        reg.bind_axis(fork22_axis, AxisCapture::try_new(LayerIndex::new(22), on_m, vec![CursorPolarity::PlusOne], rb_res_m, off_m, V2SolverConfig::default()).unwrap().after_upstream_layers([LayerIndex::new(17)]));
         let mut geom = ModelGeometryTables {
             model_id: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             base_intermediate_size: 3584,
@@ -309,8 +305,8 @@ proptest! {
             ..Default::default()
         };
         geom.deltanet_layers.insert(18, layer.gate_layer_view());
-        let prog = compile_intent_program(&combined, &caps, &geom).unwrap();
-        prop_assert_eq!(prog.allocated[0].rel_slot_hi - prog.allocated[0].rel_slot_lo, 1);
+        let prog = compile_circuit(&combined, &reg, &geom).unwrap();
+        prop_assert_eq!(prog.allocated[0].rel_slot_hi - prog.allocated[0].rel_slot_lo, 2);
         prop_assert_eq!(prog.allocated[1].rel_slot_hi - prog.allocated[1].rel_slot_lo, 2);
 
         // Compare 4 rollback arms over `retries` failed draft chunks:
@@ -327,9 +323,6 @@ proptest! {
                 if j == 9 || j == 11 { -2.8 } else if (16..20).contains(&j) { 2.6 } else { ((r * 7 + t * 3 + j) as f64).cos() * 1.8 }
             }).collect()).collect())
             .collect();
-        let mut base_rb_h18 = vec![0.0; d];
-        base_rb_h18[0..6].fill(1.6);
-        base_rb_h18[16..20].fill(-2.8);
         let rb_tokens: Vec<(Vec<f64>, Vec<f64>)> = (0..retries).map(|_| (rb_x17.clone(), base_rb_h18.clone())).collect();
         let query_h: Vec<Vec<f64>> = (0..4).map(|q| prompt_h[q].clone()).collect();
         let all_heads: Vec<usize> = (0..layer.num_heads).collect();
@@ -337,7 +330,7 @@ proptest! {
 
         let m_unscrub = evaluate_rollback_arm_trajectory(&layer, &prompt_h, &draft_chunks, &rb_tokens, &query_h, None, None, false, &flush_heads, &lock_heads).unwrap();
         let m_latch = evaluate_rollback_arm_trajectory(&layer, &prompt_h, &draft_chunks, &rb_tokens, &query_h, None, Some(&naive_latch), false, &flush_heads, &lock_heads).unwrap();
-        let m_v2 = evaluate_rollback_arm_trajectory(&layer, &prompt_h, &draft_chunks, &rb_tokens, &query_h, Some(&compiled_scrub.slot), None, false, &flush_heads, &lock_heads).unwrap();
+        let m_v2 = evaluate_rollback_arm_trajectory(&layer, &prompt_h, &draft_chunks, &rb_tokens, &query_h, Some(&compiled_scrub.pair), None, false, &flush_heads, &lock_heads).unwrap();
         let m_snap = evaluate_rollback_arm_trajectory(&layer, &prompt_h, &draft_chunks, &rb_tokens, &query_h, None, None, true, &flush_heads, &lock_heads).unwrap();
 
         prop_assert!(m_snap.rel_l2_err_vs_clean < 1e-12);

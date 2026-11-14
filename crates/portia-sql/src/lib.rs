@@ -12,9 +12,9 @@ pub mod v2_pointer_bridge;
 pub use grammar_trie::{
     compile_epistemic_span_grammar, compile_sqlite_lark_grammar_for_schemas,
     inspect_all_table_schemas, inspect_table_schema, inspect_top_level_sql_clauses,
-    is_quarantined_grammar_trie_decoy_column, validate_completed_sql_against_schemas,
-    EpistemicSqlGrammarCartridge, SqliteSchemaGrammarCartridge, TopLevelSqlClauseSummary,
-    UPSTREAM_SQLITE_LARK_GRAMMAR,
+    is_quarantined_grammar_trie_decoy_column, sealed_mode_empty_payload_spec,
+    validate_completed_sql_against_schemas, CatalogDiscovery, EpistemicSqlGrammarCartridge,
+    SessionMutability, StewardWindow, TopLevelSqlClauseSummary, UPSTREAM_SQLITE_LARK_GRAMMAR,
 };
 pub use portia_core::{ColumnSchema, TableSchema};
 

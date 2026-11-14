@@ -1,5 +1,5 @@
 //! Core TUI session state (`TwoPaneTuiState`, `PaneScrollViewport`, `InteractionItem`,
-//! `AnnotatedContextSpan`) and model/sidebar transitions.
+//! `AnnotatedContextSpan`) and sidebar transitions.
 
 use super::model_scale::TuiModelScaleSpec;
 use super::tokens::ControlTokenBadge;
@@ -8,15 +8,13 @@ use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
 
-/// Practical 3-mode right-hand drawer configuration for `portia-cli tui`.
+/// Right-hand drawer configuration for `portia-cli tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarMode {
     /// Clean 100% full-width conversation & SQL workspace.
     #[default]
     Hidden,
-    /// Narrow (`30%` width) Schema & Steward Governance Inspector drawer.
-    SchemaInspector,
     /// Power-user BPE token & `CartridgeBank` boundary inspector (`Ctrl+T` / `/trace`).
     RawTokenTrace,
 }
@@ -158,7 +156,7 @@ pub struct TwoPaneTuiState {
     /// Whether `RawTokenTrace` (`PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES`) is active.
     #[serde(default)]
     pub show_debug_sidebar: bool,
-    /// Active right-drawer mode (`Hidden`, `SchemaInspector`, or `RawTokenTrace`).
+    /// Active right-drawer mode (`Hidden` or `RawTokenTrace`).
     #[serde(default)]
     pub sidebar_mode: SidebarMode,
     /// Whether the underlying database session is opened in read-only governance mode.
@@ -179,9 +177,6 @@ pub struct TwoPaneTuiState {
     /// Maximum rows displayed per SQL observation (`Some(12)` default, `None` for `/rows all`).
     #[serde(default = "default_row_display_limit")]
     pub row_display_limit: Option<usize>,
-    /// Number of committed SQLite session savepoints currently available for `/undo`.
-    #[serde(default)]
-    pub undo_depth: usize,
     /// Whether the background worker is actively streaming a turn.
     #[serde(default)]
     pub is_streaming: bool,
@@ -194,11 +189,6 @@ impl TwoPaneTuiState {
         cartridge_label: impl Into<String>,
         tables: Vec<TableSchemaInfo>,
     ) -> Self {
-        let sidebar_mode = if tables.is_empty() {
-            SidebarMode::Hidden
-        } else {
-            SidebarMode::SchemaInspector
-        };
         Self {
             db_path: db_path.into(),
             model_name: model_name.into(),
@@ -213,14 +203,13 @@ impl TwoPaneTuiState {
             right_viewport: PaneScrollViewport::new_follow_tail(),
             show_inline_token_ids: true,
             show_debug_sidebar: false,
-            sidebar_mode,
+            sidebar_mode: SidebarMode::Hidden,
             read_only: false,
             session_preview_rows: Vec::new(),
             steward_policy_columns: Vec::new(),
             candidate_disambiguation_enabled: false,
             expanded_display: false,
             row_display_limit: default_row_display_limit(),
-            undo_depth: 0,
             is_streaming: false,
         }
     }
@@ -250,20 +239,9 @@ impl TwoPaneTuiState {
     }
 
     #[must_use]
-    pub fn default_workspace_sidebar_mode(&self) -> SidebarMode {
-        if self.tables.is_empty() {
-            SidebarMode::Hidden
-        } else {
-            SidebarMode::SchemaInspector
-        }
-    }
-
-    #[must_use]
     pub fn effective_sidebar_mode(&self) -> SidebarMode {
         if self.show_debug_sidebar {
             SidebarMode::RawTokenTrace
-        } else if self.sidebar_mode == SidebarMode::RawTokenTrace {
-            self.default_workspace_sidebar_mode()
         } else {
             self.sidebar_mode
         }
@@ -271,36 +249,27 @@ impl TwoPaneTuiState {
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.sidebar_mode = mode;
-        self.show_debug_sidebar = mode == SidebarMode::RawTokenTrace;
+        self.show_debug_sidebar = match mode {
+            SidebarMode::RawTokenTrace => true,
+            SidebarMode::Hidden => false,
+        };
     }
 
     pub fn set_debug_sidebar(&mut self, enabled: bool) {
-        if enabled {
-            self.sidebar_mode = SidebarMode::RawTokenTrace;
-            self.show_debug_sidebar = true;
+        let mode = if enabled {
+            SidebarMode::RawTokenTrace
         } else {
-            self.show_debug_sidebar = false;
-            if self.sidebar_mode == SidebarMode::RawTokenTrace {
-                self.sidebar_mode = self.default_workspace_sidebar_mode();
-            }
-        }
-    }
-
-    pub fn toggle_schema_drawer(&mut self) {
-        let next = match self.effective_sidebar_mode() {
-            SidebarMode::SchemaInspector => SidebarMode::Hidden,
-            SidebarMode::Hidden | SidebarMode::RawTokenTrace => SidebarMode::SchemaInspector,
+            SidebarMode::Hidden
         };
-        self.set_sidebar_mode(next);
+        self.set_sidebar_mode(mode);
     }
 
     pub fn toggle_raw_token_trace(&mut self) {
-        if self.effective_sidebar_mode() == SidebarMode::RawTokenTrace {
-            let fallback = self.default_workspace_sidebar_mode();
-            self.set_sidebar_mode(fallback);
-        } else {
-            self.set_sidebar_mode(SidebarMode::RawTokenTrace);
-        }
+        let next = match self.effective_sidebar_mode() {
+            SidebarMode::RawTokenTrace => SidebarMode::Hidden,
+            SidebarMode::Hidden => SidebarMode::RawTokenTrace,
+        };
+        self.set_sidebar_mode(next);
     }
 
     #[must_use]
@@ -336,27 +305,14 @@ impl TwoPaneTuiState {
         self.left_viewport = PaneScrollViewport::new_follow_tail();
     }
 
-    /// Reset KV/DeltaNet context-span counters when hot-swapping worker processes (`/model`),
-    /// preserving the human-visible `interactions` scrollback in `LeftInteractionPane`.
+    /// Reset KV/DeltaNet context-span counters while preserving the human-visible
+    /// `interactions` scrollback in `LeftInteractionPane`.
     pub fn reset_kv_window_tracking(&mut self) {
         self.context_spans.clear();
         self.total_context_tokens = 0;
         self.cartridge_switch_count = 0;
         self.last_mounted_bank = None;
         self.right_viewport = PaneScrollViewport::new_follow_tail();
-    }
-
-    /// Update active `(model_name, cartridge_label)` after a successful `/model` worker hot-swap.
-    pub fn apply_hot_swapped_model(
-        &mut self,
-        new_model: impl Into<String>,
-        new_cartridge_label: impl Into<String>,
-    ) -> TuiModelScaleSpec {
-        self.model_name = new_model.into();
-        self.cartridge_label = new_cartridge_label.into();
-        self.reset_kv_window_tracking();
-        self.left_viewport = PaneScrollViewport::new_follow_tail();
-        self.model_scale_spec()
     }
 
     /// Return the most recent successful SQL/tabular [`DriverObservation`] for `/export`.
