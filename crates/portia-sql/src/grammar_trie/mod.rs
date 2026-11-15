@@ -21,10 +21,14 @@ pub use epistemic_cartridge::{
 pub use introspect::{
     inspect_all_table_schemas, inspect_table_schema, is_quarantined_grammar_trie_decoy_column,
 };
-pub(crate) use lark_specialize::{quote_sqlite_ident_if_needed, SQLITE_LARK_NONRESERVED_KEYWORDS};
+pub(crate) use lark_specialize::quote_sqlite_ident_if_needed;
 pub use lark_specialize::{
-    compile_sqlite_lark_grammar_for_schemas, is_sqlite_reserved_keyword, SQLITE_RESERVED_KEYWORDS,
+    compile_portable_lark_grammar_for_schemas, compile_sqlite_lark_grammar_for_schemas,
+    is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword, PORTABLE_ANSI_FUNC_RULE,
+    PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS, SQLITE_RESERVED_KEYWORDS,
     UPSTREAM_SQLITE_LARK_GRAMMAR,
 };
 pub use tokenizer_scan::{inspect_top_level_sql_clauses, TopLevelSqlClauseSummary};
-pub use validate::validate_completed_sql_against_schemas;
+pub use validate::{
+    validate_completed_sql_against_schemas, validate_completed_sql_against_schemas_for_dialect,
+};

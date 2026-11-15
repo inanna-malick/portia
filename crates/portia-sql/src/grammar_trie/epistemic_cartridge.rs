@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use portia_core::{StewardAuthState, TableSchema};
 
 use super::lark_specialize::{
-    compile_schema_ident_lark_rule_and_terminal, specialize_sqlite_lark_for_schemas,
+    compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
 };
 
 /// Task-local Steward authorization window: the *exact* 4-state
@@ -291,11 +291,15 @@ pub fn compile_epistemic_span_grammar(
                 );
             }
             let start_rule = match mode {
-                Mode::Read => "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\\n</sql>\"",
+                Mode::Read => "start: select_stmt \";\\n</sql>\"",
                 Mode::Write => "start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\"",
                 Mode::Probe | Mode::Ask | Mode::Result | Mode::Abstain => unreachable!("outer arm binds {mode:?} to Read | Write"),
             };
-            Ok(specialize_sqlite_lark_for_schemas(cart.probed_schemas(), start_rule))
+            Ok(specialize_portable_lark_for_schemas(
+                cart.probed_schemas(),
+                start_rule,
+                mode,
+            ))
         }
         Mode::Ask => {
             if !cart.ask_available() {

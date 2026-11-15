@@ -84,7 +84,14 @@ impl SqlxMultiDbBackend {
                     PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(10)).connect(url).await?,
                 )),
                 DbTarget::MySqlUrl(url) => Ok(LiveSqlxPool::MySql(
-                    MySqlPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(10)).connect(url).await?,
+                    MySqlPoolOptions::new()
+                        .max_connections(4)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .after_connect(|conn, _meta| Box::pin(async move {
+                            sqlx::Executor::execute(conn, "SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')").await.map(|_| ())
+                        }))
+                        .connect(url)
+                        .await?,
                 )),
             }
         })?;

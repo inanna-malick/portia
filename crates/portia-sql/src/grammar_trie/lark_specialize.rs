@@ -1,17 +1,23 @@
-//! Upstream `sqlite.lark` specialization, SQLite keyword tables, and schema-parameterized `llguidance` lowering.
+//! Portable ANSI SQL DML Lark specialization (`grammars/portable_sql_dml.lark`),
+//! 3-dialect reserved keyword tables, and schema-parameterized `llguidance` lowering.
 
 use std::collections::BTreeSet;
 
 use portia_core::TableSchema;
 
-/// Upstream SQLite Lark EBNF grammar (`grammars/upstream/sqlite.lark` from `ligurio/lark-grammars`),
-/// with full `expr` productions enabled and standard Lark `STRING_LITERAL` / `IDENTIFIER` / `%ignore` rules.
-pub const UPSTREAM_SQLITE_LARK_GRAMMAR: &str =
-    include_str!("../../../../grammars/upstream/sqlite.lark");
+/// Dialect-invariant ANSI SQL DML Lark EBNF grammar (`grammars/portable_sql_dml.lark`)
+/// spoken identically across SQLite, PostgreSQL, and MySQL (`ANSI_QUOTES`).
+pub const PORTABLE_SQL_DML_LARK_GRAMMAR: &str =
+    include_str!("../../../../grammars/portable_sql_dml.lark");
+
+/// Compatibility alias for [`PORTABLE_SQL_DML_LARK_GRAMMAR`].
+pub const UPSTREAM_SQLITE_LARK_GRAMMAR: &str = PORTABLE_SQL_DML_LARK_GRAMMAR;
+
+/// Portable ANSI SQL scalar & aggregate function regex shared across SQLite, PostgreSQL, and MySQL.
+pub const PORTABLE_ANSI_FUNC_RULE: &str = "function_name\t: /(?i-u:(?:abs|avg|coalesce|count|length|lower|ltrim|max|min|nullif|replace|round|rtrim|sign|substr|substring|sum|trim|upper))/";
 
 /// Sorted list of the 58 SQLite reserved keywords rejected unquoted in identifier positions by
-/// SQLite's C parser (`SELECT order FROM ...`, `PRAGMA table_info(order);`), which MUST be quoted
-/// as `"kw"` or `` `kw` `` when used as a table or column name.
+/// SQLite's parser (`SELECT order FROM ...`).
 pub const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
     "add", "all", "alter", "and", "as", "autoincrement", "between", "case", "cast", "check",
     "collate", "commit", "constraint", "create", "default", "deferrable", "delete", "distinct",
@@ -21,34 +27,54 @@ pub const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
     "then", "to", "transaction", "union", "unique", "update", "using", "values", "when", "where",
 ];
 
-/// Sorted list of the 66 non-reserved `K_*` keyword terminals defined in `grammars/upstream/sqlite.lark`
-/// (`key`, `view`, `row`, `plan`, `query`, `action`, `temp`, `trigger`, etc.) that SQLite accepts BOTH
-/// unquoted and quoted as identifiers, and which therefore require a rule-level `"kw"i` literal alongside
-/// the uppercase DFA terminal so `K_*` lexer priority in `sqlite.lark` does not shadow bare `kw`.
-pub(crate) const SQLITE_LARK_NONRESERVED_KEYWORDS: &[&str] = &[
-    "abort", "action", "after", "analyze", "asc", "attach", "before", "begin", "by", "cascade",
-    "column", "conflict", "cross", "current_date", "current_time", "current_timestamp", "database",
-    "deferred", "desc", "detach", "each", "end", "exclusive", "explain", "fail", "for", "full",
-    "glob", "if", "ignore", "immediate", "indexed", "initially", "inner", "instead", "key", "left",
-    "like", "match", "natural", "no", "of", "offset", "outer", "plan", "pragma", "query",
-    "recursive", "regexp", "reindex", "release", "rename", "replace", "restrict", "right",
-    "rollback", "row", "savepoint", "temp", "temporary", "trigger", "vacuum", "view", "virtual",
-    "with", "without",
+/// Sorted union of ANSI SQL, SQLite, PostgreSQL, and MySQL reserved keywords (`"order"`, `"group"`,
+/// `"select"`, `"where"`, `"user"`, `"check"`, `"table"`, `"index"`, `"key"`, `"lag"`, `"true"`,
+/// `"false"`, etc.) that MUST be double-quoted (`"..."`) in model-emitted portable ANSI SQL.
+pub const PORTABLE_SQL_RESERVED_KEYWORDS: &[&str] = &[
+    "add", "all", "alter", "analyze", "and", "as", "asc", "autoincrement", "between", "both",
+    "by", "case", "cast", "check", "collate", "column", "commit", "constraint", "create", "cross",
+    "current_date", "current_time", "current_timestamp", "current_user", "database", "default",
+    "deferrable", "delete", "dense_rank", "desc", "describe", "distinct", "div", "drop", "else",
+    "end", "escape", "except", "exists", "explain", "false", "fetch", "for", "foreign", "from",
+    "full", "grant", "group", "having", "if", "ignore", "in", "index", "inner", "insert",
+    "intersect", "interval", "into", "is", "isnull", "join", "key", "lag", "lead", "leading",
+    "left", "like", "limit", "localtime", "localtimestamp", "mod", "natural", "not", "notnull",
+    "null", "offset", "on", "only", "or", "order", "outer", "over", "partition", "placing",
+    "primary", "raise", "rank", "recursive", "references", "regexp", "release", "rename",
+    "replace", "restrict", "returning", "revoke", "right", "rlike", "rollback", "row_number",
+    "savepoint", "select", "session_user", "set", "show", "some", "symmetric", "table", "then",
+    "to", "trailing", "transaction", "trigger", "true", "union", "unique", "unlock", "update",
+    "user", "using", "values", "variadic", "when", "where", "window", "with", "xor",
 ];
 
-/// Return `true` if `ident` (unquoted) is a SQLite reserved keyword that SQLite rejects in
-/// bare identifier positions unless quoted (`"..."` or `` `...` ``).
+/// Non-reserved `K_*` keyword terminals in `portable_sql_dml.lark` (empty because all 55 `K_*`
+/// terminals in `portable_sql_dml.lark` belong to [`PORTABLE_SQL_RESERVED_KEYWORDS`]).
+pub(crate) const PORTABLE_LARK_NONRESERVED_KEYWORDS: &[&str] = &[];
+
+/// Compatibility alias for [`PORTABLE_LARK_NONRESERVED_KEYWORDS`].
+#[allow(dead_code)]
+pub(crate) const SQLITE_LARK_NONRESERVED_KEYWORDS: &[&str] = PORTABLE_LARK_NONRESERVED_KEYWORDS;
+
+/// Return `true` if `ident` (unquoted) is a SQLite reserved keyword.
 #[inline]
 pub fn is_sqlite_reserved_keyword(ident: &str) -> bool {
     let low = ident.trim().to_ascii_lowercase();
-    SQLITE_RESERVED_KEYWORDS
+    SQLITE_RESERVED_KEYWORDS.binary_search(&low.as_str()).is_ok()
+}
+
+/// Return `true` if `ident` (unquoted) is reserved across ANSI SQL, SQLite, PostgreSQL, or MySQL
+/// and therefore requires ANSI `"..."` double-quoting in portable SQL.
+#[inline]
+pub fn is_portable_sql_reserved_keyword(ident: &str) -> bool {
+    let low = ident.trim().to_ascii_lowercase();
+    PORTABLE_SQL_RESERVED_KEYWORDS
         .binary_search(&low.as_str())
         .is_ok()
 }
 
 #[inline]
-fn is_sqlite_lark_nonreserved_keyword(ident_lower: &str) -> bool {
-    SQLITE_LARK_NONRESERVED_KEYWORDS
+fn is_portable_lark_nonreserved_keyword(ident_lower: &str) -> bool {
+    PORTABLE_LARK_NONRESERVED_KEYWORDS
         .binary_search(&ident_lower)
         .is_ok()
 }
@@ -65,12 +91,12 @@ fn is_simple_ascii_sql_ident(ident: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Quote `ident` with standard SQLite double quotes (`"..."`, doubling internal `"`) iff `ident`
+/// Quote `ident` with portable ANSI double quotes (`"..."`, doubling internal `"`) iff `ident`
 /// is empty, contains non-simple-ASCII characters (`"user-id"`, `"first name"`), or collides with
-/// one of [`SQLITE_RESERVED_KEYWORDS`] (`"order"`, `"group"`, `"index"`, `"table"`, etc.).
+/// [`PORTABLE_SQL_RESERVED_KEYWORDS`] (`"order"`, `"group"`, `"user"`, `"key"`, `"index"`, etc.).
 #[inline]
 pub(crate) fn quote_sqlite_ident_if_needed(ident: &str) -> String {
-    if is_simple_ascii_sql_ident(ident) && !is_sqlite_reserved_keyword(ident) {
+    if is_simple_ascii_sql_ident(ident) && !is_portable_sql_reserved_keyword(ident) {
         ident.to_string()
     } else {
         format!("\"{}\"", ident.replace('"', "\"\""))
@@ -100,9 +126,9 @@ fn escape_lark_regex_literal(s: &str) -> String {
 
 /// Compile a deduplicated list of schema identifiers into `(rule_rhs, optional_terminal_def)`:
 /// - Every identifier (including reserved keywords and special-character names) is accepted in
-///   `"..."` (`""` escaped) and `` `...` `` (`` `` `` escaped) inside `terminal_name`.
-/// - Simple ASCII non-reserved identifiers are also accepted unquoted (or as `"kw"i` literals for
-///   `sqlite.lark`'s 66 non-reserved `K_*` tokens); SQLite's 58 reserved keywords require quotes.
+///   ANSI `"..."` (`""` escaped) inside `terminal_name` (**zero** MySQL backticks emitted).
+/// - Simple ASCII identifiers absent from [`PORTABLE_SQL_RESERVED_KEYWORDS`] are also accepted
+///   unquoted; reserved keywords across SQLite/PostgreSQL/MySQL require `"..."` double-quoting.
 pub(super) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
     idents: I,
     terminal_name: &str,
@@ -113,7 +139,6 @@ where
     let mut seen = BTreeSet::new();
     let mut unquoted_branches = Vec::new();
     let mut double_quoted_branches = Vec::new();
-    let mut backtick_quoted_branches = Vec::new();
     let mut nonreserved_kw_literals = Vec::new();
 
     for raw in idents {
@@ -126,12 +151,10 @@ where
             continue;
         }
         let dq_escaped = escape_lark_regex_literal(&ident.replace('"', "\"\""));
-        let bq_escaped = escape_lark_regex_literal(&ident.replace('`', "``"));
         double_quoted_branches.push(dq_escaped);
-        backtick_quoted_branches.push(bq_escaped);
 
-        if is_simple_ascii_sql_ident(ident) && !is_sqlite_reserved_keyword(ident) {
-            if is_sqlite_lark_nonreserved_keyword(&low) {
+        if is_simple_ascii_sql_ident(ident) && !is_portable_sql_reserved_keyword(ident) {
+            if is_portable_lark_nonreserved_keyword(&low) {
                 let lit_esc = ident.replace('\\', "\\\\").replace('"', "\\\"");
                 nonreserved_kw_literals.push(format!("\"{lit_esc}\"i"));
             } else {
@@ -144,15 +167,12 @@ where
         return None;
     }
 
-    let mut top_groups = Vec::with_capacity(3);
+    let mut top_groups = Vec::with_capacity(2);
     if !unquoted_branches.is_empty() {
         top_groups.push(format!("(?:{})", unquoted_branches.join("|")));
     }
     if !double_quoted_branches.is_empty() {
         top_groups.push(format!("\\\"(?:{})\\\"", double_quoted_branches.join("|")));
-    }
-    if !backtick_quoted_branches.is_empty() {
-        top_groups.push(format!("`(?:{})`", backtick_quoted_branches.join("|")));
     }
 
     let mut rhs_parts = Vec::with_capacity(1 + nonreserved_kw_literals.len());
@@ -170,15 +190,16 @@ where
     Some((rhs_parts.join(" | "), terminal_def))
 }
 
-pub(super) fn specialize_sqlite_lark_for_schemas(
+pub(super) fn specialize_portable_lark_for_schemas(
     schemas: &[TableSchema],
     start_rule: &str,
+    empty_fallback_mode: portia_core::Mode,
 ) -> portia_core::GrammarCartridgeSpec {
     let Some((table_rhs, table_term_def)) = compile_schema_ident_lark_rule_and_terminal(
         schemas.iter().map(|sc| sc.table_name.as_str()),
         "SCHEMA_TABLE_IDENT",
     ) else {
-        return portia_core::GrammarCartridgeSpec::Unconstrained;
+        return super::epistemic_cartridge::sealed_mode_empty_payload_spec(empty_fallback_mode);
     };
 
     let col_compiled = compile_schema_ident_lark_rule_and_terminal(
@@ -188,61 +209,21 @@ pub(super) fn specialize_sqlite_lark_for_schemas(
         "SCHEMA_COLUMN_IDENT",
     );
 
-    let table_rule = format!("table_name\t\t: {table_rhs}");
+    let table_rule = format!("table_name\t: {table_rhs}");
     let (column_rule, col_term_def) = match col_compiled {
-        Some((col_rhs, term_def)) => (format!("column_name\t\t: {col_rhs}"), term_def),
-        None => ("column_name\t\t: any_name".to_string(), None),
+        Some((col_rhs, term_def)) => (format!("column_name\t: {col_rhs}"), term_def),
+        None => ("column_name\t: any_name".to_string(), None),
     };
 
-    // Intentional left-to-right CFG invariant: in SQL (`SELECT q.col FROM tbl AS q`), the qualifier
-    // `q` appears BEFORE `FROM tbl AS q` binds any alias. Because Earley CFGs are context-free,
-    // loosening `q` to `IDENTIFIER` would let the model commit to `SELECT hallucinated_tbl.col` at
-    // token 1; binding `table_name` strictly to discovered `SCHEMA_TABLE_IDENT` keeps every
-    // qualified column reference (`Accounts_Ledger_2.record_id`) causally sound left-to-right.
-    const SQLITE_BUILTIN_FUNC_RULE: &str = "function_name\t\t: /(?i-u:(?:abs|avg|coalesce|count|date|datetime|group_concat|hex|ifnull|iif|instr|json_extract|julianday|length|lower|ltrim|max|min|nullif|printf|quote|replace|round|rtrim|sign|strftime|substr|substring|sum|time|total|trim|typeof|unicode|upper|zeroblob))/";
-    // Prefix-disjoint non-literal projection grammar banning degenerate bare-literal `SELECT 1`,
-    // `SELECT 'ok'`, `SELECT NULL`, `SELECT -1`, `SELECT (1)`, and `SELECT 1 + 2` projections while
-    // preserving `*`, `t.*`, columns, functions/aggregates, `CASE`, `CAST`, subqueries, `(col + 1)`,
-    // `col + 1`, and `1 + col` with zero Earley ambiguity.
-    const NON_LITERAL_RESULT_COLUMN_RULE: &str = concat!(
-        "result_column : \"*\" | table_name \".\" \"*\" | proj_expr ( K_AS? column_alias )?\n",
-        "proj_expr : proj_or_expr | proj_lit_lhs ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" | \"||\" | \"<<\" | \">>\" | \"&\" | \"|\" ) proj_expr\n",
-        "proj_lit_lhs : ( \"-\" | \"+\" | \"~\" )* ( literal_value | BIND_PARAMETER )\n",
-        "proj_or_expr : proj_and_expr ( K_OR and_expr )*\n",
-        "proj_and_expr : proj_not_expr ( K_AND not_expr )*\n",
-        "proj_not_expr : K_NOT proj_not_expr | proj_cmp_expr\n",
-        "proj_cmp_expr : proj_add_expr ( ( \"=\" | \"==\" | \"!=\" | \"<>\" | \"<\" | \"<=\" | \">\" | \">=\" ) add_expr | K_IS K_NOT? add_expr | ( K_ISNULL | K_NOTNULL | K_NOT K_NULL ) | K_NOT? ( K_LIKE | K_GLOB | K_REGEXP | K_MATCH ) add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN add_expr K_AND add_expr | K_NOT? K_IN ( \"(\" ( select_stmt | expr ( \",\" expr )* )? \")\" | ( database_name \".\" )? table_name ) )?\n",
-        "proj_add_expr : proj_mul_expr ( ( \"+\" | \"-\" | \"||\" | \"<<\" | \">>\" | \"&\" | \"|\" ) mul_expr )*\n",
-        "proj_mul_expr : proj_unary_expr ( ( \"*\" | \"/\" | \"%\" ) unary_expr )*\n",
-        "proj_unary_expr : ( \"-\" | \"+\" | \"~\" ) proj_unary_expr | proj_atom ( K_COLLATE collation_name )*\n",
-        "proj_atom : function_name \"(\" ( K_DISTINCT? expr ( \",\" expr )* | \"*\" )? \")\" | ( ( database_name \".\" )? table_name \".\" )? column_name | \"(\" proj_expr \")\" | K_CAST \"(\" expr K_AS type_name \")\" | ( K_NOT? K_EXISTS )? \"(\" select_stmt \")\" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END | raise_function"
-    );
-
-    let mut lark = UPSTREAM_SQLITE_LARK_GRAMMAR
-        .replacen("start\t\t: parse", start_rule, 1)
+    let mut lark = PORTABLE_SQL_DML_LARK_GRAMMAR
         .replacen(
-            "database_name\t\t: any_name",
-            "database_name\t\t: \"main\"i | \"temp\"i",
+            "start\t\t: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) \";\"?",
+            start_rule,
             1,
         )
-        .replacen("function_name\t\t: any_name", SQLITE_BUILTIN_FUNC_RULE, 1)
-        .replacen(
-            "result_column : \"*\" | table_name \".\" \"*\" | expr ( K_AS? column_alias )?",
-            NON_LITERAL_RESULT_COLUMN_RULE,
-            1,
-        )
-        .replacen(
-            "STRING_LITERAL \t: /('([^']|'')*')/",
-            "STRING_LITERAL \t: /'(?:[^'\\r\\n]|''){0,120}'/",
-            1,
-        )
-        .replacen(
-            "pragma_value : signed_number | name | STRING_LITERAL",
-            "pragma_value : table_name",
-            1,
-        )
-        .replacen("table_name\t\t: any_name", &table_rule, 1)
-        .replacen("column_name\t\t: any_name", &column_rule, 1);
+        .replacen("function_name\t: any_name", PORTABLE_ANSI_FUNC_RULE, 1)
+        .replacen("table_name\t: any_name", &table_rule, 1)
+        .replacen("column_name\t: any_name", &column_rule, 1);
 
     if let Some(t_def) = table_term_def {
         lark.push('\n');
@@ -257,25 +238,55 @@ pub(super) fn specialize_sqlite_lark_for_schemas(
     portia_core::GrammarCartridgeSpec::LarkGrammar(lark)
 }
 
-/// Compile a mode- and schema-specialized `llguidance` Lark grammar from [`UPSTREAM_SQLITE_LARK_GRAMMAR`]
-/// and the exact `schemas` slice passed by the caller (`0` implicit decoy column filtering; callers
-/// that explicitly want decoys stripped may call [`TableSchema::without_quarantined_decoys`]).
+/// Compile a mode- and schema-specialized `llguidance` Lark grammar from
+/// [`PORTABLE_SQL_DML_LARK_GRAMMAR`] and the exact `schemas` slice passed by the caller.
+///
+/// When `schemas.is_empty()` on `Mode::Read | Mode::Write`, fails closed by returning
+/// [`super::epistemic_cartridge::sealed_mode_empty_payload_spec`] rather than `Unconstrained`.
+pub fn compile_portable_lark_grammar_for_schemas(
+    schemas: &[TableSchema],
+    mode: portia_core::Mode,
+) -> portia_core::GrammarCartridgeSpec {
+    match mode {
+        portia_core::Mode::Probe => {
+            if schemas.is_empty() {
+                return portia_core::GrammarCartridgeSpec::LarkGrammar(
+                    "start: \"SHOW TABLES\"i \";\"?\n".to_string(),
+                );
+            }
+            specialize_portable_lark_for_schemas(
+                schemas,
+                "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?",
+                mode,
+            )
+        }
+        portia_core::Mode::Read => {
+            if schemas.is_empty() {
+                return super::epistemic_cartridge::sealed_mode_empty_payload_spec(mode);
+            }
+            specialize_portable_lark_for_schemas(schemas, "start: select_stmt \";\"?", mode)
+        }
+        portia_core::Mode::Write => {
+            if schemas.is_empty() {
+                return super::epistemic_cartridge::sealed_mode_empty_payload_spec(mode);
+            }
+            specialize_portable_lark_for_schemas(
+                schemas,
+                "start: (update_stmt | insert_stmt | delete_stmt) \";\"?",
+                mode,
+            )
+        }
+        portia_core::Mode::Result | portia_core::Mode::Ask | portia_core::Mode::Abstain => {
+            portia_core::GrammarCartridgeSpec::Unconstrained
+        }
+    }
+}
+
+/// Compatibility alias for [`compile_portable_lark_grammar_for_schemas`].
+#[inline]
 pub fn compile_sqlite_lark_grammar_for_schemas(
     schemas: &[TableSchema],
     mode: portia_core::Mode,
 ) -> portia_core::GrammarCartridgeSpec {
-    if schemas.is_empty() {
-        return portia_core::GrammarCartridgeSpec::Unconstrained;
-    }
-    let start_rule = match mode {
-        portia_core::Mode::Probe => "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?",
-        portia_core::Mode::Read => {
-            "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\"?"
-        }
-        portia_core::Mode::Write => "start: (update_stmt | insert_stmt | delete_stmt) \";\"?",
-        portia_core::Mode::Result | portia_core::Mode::Ask | portia_core::Mode::Abstain => {
-            return portia_core::GrammarCartridgeSpec::Unconstrained;
-        }
-    };
-    specialize_sqlite_lark_for_schemas(schemas, start_rule)
+    compile_portable_lark_grammar_for_schemas(schemas, mode)
 }

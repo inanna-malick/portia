@@ -212,11 +212,15 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
 
     let pragma = inspect_top_level_sql_clauses("PRAGMA table_info(pop_facilities);", &schemas);
     assert_eq!(pragma.statement_keyword.as_deref(), Some("PRAGMA"));
-    assert_eq!(pragma.primary_table.as_deref(), Some("pop_facilities"));
+    assert_eq!(pragma.primary_table, None);
 
     let describe = inspect_top_level_sql_clauses("DESCRIBE pop_facilities;", &schemas);
     assert_eq!(describe.statement_keyword.as_deref(), Some("DESCRIBE"));
     assert_eq!(describe.primary_table.as_deref(), Some("pop_facilities"));
+
+    let describe_dq = inspect_top_level_sql_clauses("DESCRIBE \"pop_facilities\";", &schemas);
+    assert_eq!(describe_dq.statement_keyword.as_deref(), Some("DESCRIBE"));
+    assert_eq!(describe_dq.primary_table.as_deref(), Some("pop_facilities"));
 
     let show_tables = inspect_top_level_sql_clauses("SHOW TABLES;", &schemas);
     assert_eq!(show_tables.statement_keyword.as_deref(), Some("SHOW"));
@@ -225,6 +229,7 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
 
 #[test]
 fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals() {
+    use crate::backend::SqlDialectKind;
     let bgp_schema = sample_bgp_schema();
     let pop_schema = TableSchema::new(
         "pop_facilities",
@@ -243,7 +248,6 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
         "WITH fwd AS (SELECT * FROM base_pops), base_pops AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM fwd;",
         "SHOW TABLES;",
         "DESCRIBE BGP_INCIDENTS;",
-        "PRAGMA table_info(BGP_INCIDENTS);",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
         "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT facility_id FROM pop_facilities WHERE pop_facilities.pop_code = bgp_incidents.pop_code);",
         "SELECT bgp_incidents.incident_id, pop_facilities.region_name FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.pop_code WHERE pop_facilities.capacity_gbps >= 100 AND bgp_incidents.lifecycle_state LIKE 'ACT%';",
@@ -253,6 +257,13 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
             validate_completed_sql_against_schemas(valid_sql, &schemas).is_ok(),
             "expected valid SQL: {valid_sql}"
         );
+        for dialect in SqlDialectKind::ALL {
+            assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, valid_sql, &schemas)
+                    .is_ok(),
+                "expected valid SQL on {dialect}: {valid_sql}"
+            );
+        }
     }
 
     let dup_err = validate_completed_sql_against_schemas(
@@ -304,6 +315,7 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     for invalid_subq in [
         "DESCRIBE missing_table;",
         "DESCRIBE order;",
+        "PRAGMA table_info(BGP_INCIDENTS);",
         "PRAGMA table_info(missing_table);",
         "SELECT bad_col FROM bad_tbl UNION SELECT 1;",
         "SELECT incident_id FROM bgp_incidents WHERE incident_id IN (SELECT bad_col FROM bgp_incidents);",
@@ -339,13 +351,12 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
     let schemas = vec![bgp_schema, audit_schema];
 
-    assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("expr : or_expr"));
-    assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("atom_expr : literal_value"));
-    assert!(UPSTREAM_SQLITE_LARK_GRAMMAR.contains("%ignore /[ \\t\\r\\n]+/"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("expr : or_expr"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("atom_expr : literal_value"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("%ignore /[ \\t\\r\\n]+/"));
 
-    // `compile_sqlite_lark_grammar_for_schemas` is the schema-specializing **helper** only; the
-    // sealed admission policy lives in `EpistemicSqlGrammarCartridge`. The helper still returns
-    // `Unconstrained` for the non-SQL modes and for an empty schema slice.
+    // Non-SQL modes remain `Unconstrained`, while `Mode::Read | Mode::Write` fail closed to
+    // `sealed_mode_empty_payload_spec` when `schemas.is_empty()`.
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
             compile_sqlite_lark_grammar_for_schemas(&schemas, unconstrained_mode),
@@ -354,7 +365,11 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     }
     assert_eq!(
         compile_sqlite_lark_grammar_for_schemas(&[], Mode::Read),
-        GrammarCartridgeSpec::Unconstrained
+        sealed_mode_empty_payload_spec(Mode::Read)
+    );
+    assert_eq!(
+        compile_portable_lark_grammar_for_schemas(&[], Mode::Write),
+        sealed_mode_empty_payload_spec(Mode::Write)
     );
 
     let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
@@ -363,17 +378,18 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
         panic!("expected LarkGrammar for Mode::Probe");
     };
     assert!(probe_lark.contains("start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?"));
-    assert!(probe_lark.contains("table_name\t\t: SCHEMA_TABLE_IDENT"));
+    assert!(probe_lark.contains("table_name\t: SCHEMA_TABLE_IDENT"));
     assert!(probe_lark.contains("bgp_incidents") && probe_lark.contains("bgp_incidents_audit_log"));
+    assert!(!probe_lark.contains('`'));
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
         compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
-    assert!(read_lark
-        .contains("start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\"?"));
-    assert!(read_lark.contains("column_name\t\t: SCHEMA_COLUMN_IDENT"));
+    assert!(read_lark.contains("start: select_stmt \";\"?"));
+    assert!(read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
+    assert!(!read_lark.contains('`'));
     for col in [
         "incident_id",
         "drop_rate_bps",
@@ -392,7 +408,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     else {
         panic!("expected LarkGrammar for cleaned Mode::Read");
     };
-    assert!(clean_read_lark.contains("column_name\t\t: SCHEMA_COLUMN_IDENT"));
+    assert!(clean_read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
     for col in ["incident_id", "drop_rate_bps", "audit_actor"] {
         assert!(clean_read_lark.contains(col), "missing clean column {col}");
     }
@@ -521,7 +537,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"|`(?:bgp_incidents|bgp_incidents_audit_log)`))/"
+            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"))/"
                 .to_string()
         )
     );
@@ -542,7 +558,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"|`(?:bgp_incidents_audit_log)`))/"
+            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
                 .to_string()
         )
     );
@@ -552,13 +568,11 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
-    assert!(read_lark.contains(
-        "start: (select_stmt | compound_select_stmt | simple_select_stmt) \";\\n</sql>\""
-    ));
-    assert!(read_lark.contains("table_name\t\t: SCHEMA_TABLE_IDENT\n"));
+    assert!(read_lark.contains("start: select_stmt \";\\n</sql>\""));
+    assert!(read_lark.contains("table_name\t: SCHEMA_TABLE_IDENT\n"));
     assert!(read_lark.contains("bgp_incidents"));
     assert!(!read_lark.contains("bgp_incidents_audit_log"));
-    assert!(read_lark.contains("column_name\t\t: SCHEMA_COLUMN_IDENT\n"));
+    assert!(read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT\n"));
     for col in ["incident_id", "drop_rate_bps", "legacy_drop_rate_decoy"] {
         assert!(read_lark.contains(col), "missing probed column {col}");
     }
@@ -569,7 +583,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
         panic!("expected LarkGrammar for Mode::Write");
     };
     assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
-    assert!(write_lark.contains("table_name\t\t: SCHEMA_TABLE_IDENT\n"));
+    assert!(write_lark.contains("table_name\t: SCHEMA_TABLE_IDENT\n"));
     assert!(write_lark.contains("bgp_incidents"));
     assert!(!write_lark.contains("bgp_incidents_audit_log"));
 
@@ -751,21 +765,23 @@ proptest! {
         for valid_sql in [
             "SHOW TABLES;".to_string(),
             format!("DESCRIBE {t1_name};"),
-            format!("PRAGMA table_info({t1_name});"),
             format!("SELECT {pk_col}, {text_col}, {int_col} FROM {t1_name} WHERE {pk_col} = {row_id} AND {int_col} >= {int_val};"),
             format!("SELECT {t1_name}.{text_col}, SUM({t2_name}.{t2_col}) FROM {t1_name} JOIN {t2_name} ON {t1_name}.{pk_col} = {t2_name}.{pk_col} WHERE {t1_name}.{text_col} = ' FROM {t2_name} JOIN ' GROUP BY {t1_name}.{text_col} ORDER BY {t1_name}.{text_col} ASC LIMIT 5;"),
             format!("UPDATE {t1_name} SET {int_col} = {int_val} WHERE {pk_col} = {row_id};"),
             format!("INSERT INTO {t1_name} ({pk_col}, {text_col}, {int_col}) VALUES ({row_id}, 'OK', {int_val});"),
             format!("DELETE FROM {t1_name} WHERE {pk_col} = {row_id};"),
         ] {
-            prop_assert!(
-                validate_completed_sql_against_schemas(&valid_sql, &schemas).is_ok(),
-                "valid SQL rejected: {valid_sql}"
-            );
+            for dialect in crate::backend::SqlDialectKind::ALL {
+                prop_assert!(
+                    validate_completed_sql_against_schemas_for_dialect(dialect, &valid_sql, &schemas).is_ok(),
+                    "valid SQL rejected on {dialect}: {valid_sql}"
+                );
+            }
         }
 
         for invalid_sql in [
             format!("DESCRIBE unknown_{t1_name};"),
+            format!("PRAGMA table_info({t1_name});"),
             format!("PRAGMA table_info(unknown_{t1_name});"),
             format!("SELECT * FROM unknown_{t1_name} WHERE {pk_col} = {row_id};"),
             format!("SELECT {decoy_col} FROM {t1_name} WHERE {pk_col} = {row_id};"),
@@ -773,10 +789,12 @@ proptest! {
             format!("SELECT * FROM {t1_name} WHERE {pk_col} = {row_id}; DROP TABLE {t1_name};"),
             format!("UPDATE {t1_name} SET bogus_col = {int_val} WHERE {pk_col} = {row_id};"),
         ] {
-            prop_assert!(
-                validate_completed_sql_against_schemas(&invalid_sql, &schemas).is_err(),
-                "invalid SQL accepted: {invalid_sql}"
-            );
+            for dialect in crate::backend::SqlDialectKind::ALL {
+                prop_assert!(
+                    validate_completed_sql_against_schemas_for_dialect(dialect, &invalid_sql, &schemas).is_err(),
+                    "invalid SQL accepted on {dialect}: {invalid_sql}"
+                );
+            }
         }
 
         let summary = inspect_top_level_sql_clauses(
@@ -1110,12 +1128,13 @@ proptest! {
             if matches!(mode, Mode::Read | Mode::Write) {
                 prop_assert!(lark.contains("SCHEMA_TABLE_IDENT"));
                 prop_assert!(lark.contains("SCHEMA_COLUMN_IDENT"));
-                if is_sqlite_reserved_keyword(kw_table) {
-                    // Reserved SQLite keywords must appear inside quoted branches, never as bare rule literals
+                prop_assert!(!lark.contains('`'));
+                if is_portable_sql_reserved_keyword(kw_table) {
+                    // Reserved SQL keywords must appear inside quoted branches, never as bare rule literals
                     let bare_lit = format!("\"{kw_table}\"i");
                     prop_assert!(!lark.contains(&bare_lit));
                 }
-                if is_sqlite_reserved_keyword(kw_col) {
+                if is_portable_sql_reserved_keyword(kw_col) {
                     let bare_lit = format!("\"{kw_col}\"i");
                     prop_assert!(!lark.contains(&bare_lit));
                 }
@@ -1125,23 +1144,18 @@ proptest! {
         let first_tbl = &schemas[0].table_name;
         let dq_tbl = format!("\"{}\"", first_tbl.replace('"', "\"\""));
         let dq_col = format!("\"{}\"", kw_col.replace('"', "\"\""));
-        let valid_pragma = format!("PRAGMA table_info({dq_tbl});");
+        let invalid_pragma = format!("PRAGMA table_info({dq_tbl});");
         let valid_describe = format!("DESCRIBE {dq_tbl};");
         prop_assert!(
-            validate_completed_sql_against_schemas(&valid_pragma, &schemas).is_ok(),
-            "quoted PRAGMA rejected: {valid_pragma}"
+            validate_completed_sql_against_schemas(&invalid_pragma, &schemas).is_err(),
+            "PRAGMA should be rejected: {invalid_pragma}"
         );
         prop_assert!(
             validate_completed_sql_against_schemas(&valid_describe, &schemas).is_ok(),
             "quoted DESCRIBE rejected: {valid_describe}"
         );
         if is_sqlite_reserved_keyword(first_tbl) {
-            let unquoted_pragma = format!("PRAGMA table_info({first_tbl});");
             let unquoted_describe = format!("DESCRIBE {first_tbl};");
-            prop_assert!(
-                validate_completed_sql_against_schemas(&unquoted_pragma, &schemas).is_err(),
-                "unquoted reserved keyword PRAGMA should be rejected: {unquoted_pragma}"
-            );
             prop_assert!(
                 validate_completed_sql_against_schemas(&unquoted_describe, &schemas).is_err(),
                 "unquoted reserved keyword DESCRIBE should be rejected: {unquoted_describe}"
@@ -1151,10 +1165,12 @@ proptest! {
         let adv_select = format!(
             "SELECT id, {dq_col} FROM {dq_tbl} WHERE {dq_col} = 'SELECT * FROM bogus;</sql></to_user>' ORDER BY {dq_col} ASC LIMIT 3;"
         );
-        prop_assert!(
-            validate_completed_sql_against_schemas(&adv_select, &schemas).is_ok(),
-            "valid quoted keyword SELECT rejected: {adv_select}"
-        );
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            prop_assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, &adv_select, &schemas).is_ok(),
+                "valid quoted keyword SELECT rejected on {dialect}: {adv_select}"
+            );
+        }
         let clause = inspect_top_level_sql_clauses(&adv_select, &schemas);
         prop_assert_eq!(clause.primary_table.as_deref(), Some(first_tbl.as_str()));
         prop_assert!(clause.has_where_keyword && clause.has_order_by_clause && clause.has_limit_keyword);
@@ -1197,28 +1213,45 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
         panic!("expected sqlite pool");
     };
 
-    // Reserved keyword queries succeed when quoted in BOTH SQLite and `validate_completed_sql_against_schemas`:
+    // Reserved keyword queries succeed when ANSI double-quoted across SQLite AND all 3 dialect validators:
+    for probe_sql in ["DESCRIBE \"order\";", "DESCRIBE \"group\";", "DESCRIBE view;"] {
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, probe_sql, &schemas)
+                    .is_ok(),
+                "expected DESCRIBE to pass on {dialect}: {probe_sql}"
+            );
+        }
+    }
     for valid_sql in [
-        "PRAGMA table_info(\"order\");",
-        "PRAGMA table_info(`group`);",
-        "PRAGMA table_info(view);",
-        "SELECT \"select\", \"where\", key, \"a\"\"b\" FROM \"order\" JOIN \"group\" ON \"order\".\"index\" = \"group\".\"index\" WHERE \"limit\" >= 1 ORDER BY \"group\".\"order\" DESC LIMIT 5;",
+        "SELECT \"select\", \"where\", \"key\", \"a\"\"b\" FROM \"order\" JOIN \"group\" ON \"order\".\"index\" = \"group\".\"index\" WHERE \"limit\" >= 1 ORDER BY \"group\".\"order\" DESC LIMIT 5;",
         "SELECT row, plan FROM view WHERE row = 1;",
-        "UPDATE \"order\" SET \"values\" = 'v2', key = 'k2' WHERE \"index\" = 1;",
+        "UPDATE \"order\" SET \"values\" = 'v2', \"key\" = 'k2' WHERE \"index\" = 1;",
     ] {
-        assert!(
-            validate_completed_sql_against_schemas(valid_sql, &schemas).is_ok(),
-            "expected valid SQL to pass schema validation: {valid_sql}"
-        );
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, valid_sql, &schemas)
+                    .is_ok(),
+                "expected valid SQL to pass schema validation on {dialect}: {valid_sql}"
+            );
+        }
+        for sqlparser_dialect in [
+            &sqlparser::dialect::SQLiteDialect {} as &dyn sqlparser::dialect::Dialect,
+            &sqlparser::dialect::PostgreSqlDialect {},
+            &sqlparser::dialect::AnsiDialect {},
+            crate::backend::SqlDialectKind::MySql.sqlparser_dialect(),
+        ] {
+            sqlparser::parser::Parser::parse_sql(sqlparser_dialect, valid_sql)
+                .unwrap_or_else(|e| panic!("sqlparser rejected {valid_sql}: {e}"));
+        }
         conn.runtime
             .block_on(sqlite_pool.prepare(valid_sql))
             .unwrap_or_else(|e| panic!("SQLite rejected {valid_sql}: {e}"));
     }
 
-    // Unquoted reserved SQLite keywords fail in BOTH SQLite and `validate_completed_sql_against_schemas`:
+    // Raw PRAGMA and unquoted reserved keywords fail validation:
+    assert!(validate_completed_sql_against_schemas("PRAGMA table_info(\"order\");", &schemas).is_err());
     for invalid_sql in [
-        "PRAGMA table_info(order);",
-        "PRAGMA table_info(group);",
         "SELECT select FROM \"order\";",
         "SELECT * FROM order;",
     ] {
@@ -1231,6 +1264,13 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
             "expected SQLite to reject unquoted reserved keyword SQL: {invalid_sql}"
         );
     }
+    // MySQL rejects unquoted `key` and Postgres rejects unquoted `user`:
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        crate::backend::SqlDialectKind::MySql,
+        "SELECT key FROM \"order\";",
+        &schemas,
+    )
+    .is_err());
 }
 
 fn discover_llguidance_python() -> Option<(std::path::PathBuf, bool)> {
@@ -1335,7 +1375,6 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         };
         let mut probe_valid = vec![
             format!("DESCRIBE \"{tbl_a}\";\n</sql>"),
-            format!("DESCRIBE `{tbl_a}`;\n</sql>"),
             format!("DESCRIBE {tbl_b};\n</sql>"),
         ];
         if !catalog_discovered {
@@ -1344,12 +1383,13 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         }
         let mut probe_invalid = vec![
             "DESCRIBE hallucinated_tbl;\n</sql>".into(),
+            format!("DESCRIBE `{tbl_a}`;\n</sql>"),
             format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
         ];
         if catalog_discovered {
             probe_invalid.push("SHOW TABLES;\n</sql>".into());
         }
-        if is_sqlite_reserved_keyword(&tbl_a) {
+        if is_portable_sql_reserved_keyword(&tbl_a) {
             probe_invalid.push(format!("DESCRIBE {tbl_a};\n</sql>"));
         }
         cases.push(BatchGrammarCase {
@@ -1375,20 +1415,27 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             let mut inv = vec![
                 format!("SELECT bogus_col FROM \"{tbl_a}\";\n</sql>"),
                 "SELECT id FROM bogus_table;\n</sql>".to_string(),
+                format!("SELECT id FROM `{tbl_a}`;\n</sql>"),
+                format!("SELECT id FROM \"{tbl_a}\" WHERE id == 1;\n</sql>"),
+                format!("SELECT IFNULL(view, 'x') FROM \"{tbl_a}\";\n</sql>"),
+                format!("SELECT id FROM \"{tbl_a}\" WHERE id = ?1;\n</sql>"),
+                "VALUES (1);\n</sql>".to_string(),
+                format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
+                format!("SELECT id FROM \"{tbl_a}\" LIMIT 5, 10;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\"; SELECT id FROM {tbl_b};\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\"; DELETE FROM {tbl_b};\n</sql>"),
             ];
-            if is_sqlite_reserved_keyword(kw) {
+            if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!("SELECT {kw} FROM \"{tbl_a}\";\n</sql>"));
                 inv.push(format!("SELECT id FROM {tbl_a};\n</sql>"));
             }
             (
                 vec![
                     format!(
-                        "SELECT id, \"{kw}\", `{other_kw}`, key, \"key\", view FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
+                        "SELECT id, \"{kw}\", \"{other_kw}\", \"key\", view FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND view IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
                     ),
                     format!(
-                        "SELECT \"{tbl_a}\".id, {tbl_b}.note_text FROM \"{tbl_a}\" JOIN {tbl_b} ON \"{tbl_a}\".id = {tbl_b}.id;\n</sql>"
+                        "SELECT \"{tbl_a}\".id, {tbl_b}.note_text FROM \"{tbl_a}\" JOIN {tbl_b} ON \"{tbl_a}\".id = {tbl_b}.id WHERE TRUE;\n</sql>"
                     ),
                 ],
                 inv,
@@ -1397,28 +1444,38 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             let mut inv = vec![
                 format!("UPDATE \"{tbl_a}\" SET bogus_col = 1 WHERE id = 1;\n</sql>"),
                 "DELETE FROM bogus_table WHERE id = 1;\n</sql>".to_string(),
+                format!("UPDATE `{tbl_a}` SET \"key\" = 'x' WHERE id = 1;\n</sql>"),
+                format!("INSERT OR REPLACE INTO \"{tbl_a}\" (id) VALUES (1);\n</sql>"),
+                format!("UPDATE \"{tbl_a}\" SET \"key\" = X'ABCD' WHERE id = 1;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; SELECT id FROM {tbl_b};\n</sql>"),
             ];
-            if is_sqlite_reserved_keyword(kw) {
+            if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!(
-                    "UPDATE {tbl_a} SET key = 'x' WHERE id = 1;\n</sql>"
+                    "UPDATE {tbl_a} SET \"key\" = 'x' WHERE id = 1;\n</sql>"
                 ));
             }
             (
                 vec![
                     format!(
-                        "UPDATE \"{tbl_a}\" SET \"{kw}\" = 'updated', key = 'ok' WHERE id = 1;\n</sql>"
+                        "UPDATE \"{tbl_a}\" SET \"{kw}\" = 'updated', \"key\" = 'ok' WHERE id = 1;\n</sql>"
                     ),
-                    format!("UPDATE \"{tbl_a}\" SET key = 'literal; SELECT is data' WHERE id = 1;\n</sql>"),
+                    format!("UPDATE \"{tbl_a}\" SET \"key\" = 'literal; SELECT is data' WHERE id = 1;\n</sql>"),
                     format!(
-                        "INSERT INTO `{tbl_a}` (id, `{kw}`, `{other_kw}`, key, view) VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
+                        "INSERT INTO \"{tbl_a}\" (id, \"{kw}\", \"{other_kw}\", \"key\", view) VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
                     ),
-                    format!("DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
+                    format!("DELETE FROM {tbl_b} WHERE id = 2 AND FALSE = FALSE;\n</sql>"),
                 ],
                 inv,
             )
         };
+        for valid_span in &rw_valid {
+            let raw_sql = valid_span.strip_suffix("\n</sql>").unwrap();
+            for dialect in crate::backend::SqlDialectKind::ALL {
+                validate_completed_sql_against_schemas_for_dialect(dialect, raw_sql, &schemas)
+                    .unwrap_or_else(|e| panic!("3-dialect validator rejected {raw_sql} on {dialect}: {e}"));
+            }
+        }
         cases.push(BatchGrammarCase {
             name: format!("kw_{sql_mode:?}_{idx}_{kw}"),
             lark: rw_lark,
@@ -1481,11 +1538,12 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             name: "wide_50x15_read".into(),
             lark,
             valid_inputs: vec![
-                "SELECT record_id, \"order\", `select`, key, field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
+                "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
                 "SELECT Accounts_Ledger_2.record_id, \"group\".field_t01_c05 FROM accounts_ledger_2 JOIN \"group\" ON accounts_ledger_2.record_id = \"group\".record_id;\n</sql>".into(),
             ],
             invalid_inputs: vec![
                 "SELECT order FROM domain_table_49;\n</sql>".into(),
+                "SELECT `order` FROM domain_table_49;\n</sql>".into(),
                 "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
                 "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
             ],
@@ -1964,13 +2022,17 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    // 1. Empty 0-table database degrades gracefully everywhere:
+    // 1. Empty 0-table database fails closed on Read/Write:
     let empty_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     let empty_schemas = inspect_all_table_schemas(&empty_conn).unwrap();
     assert!(empty_schemas.is_empty());
     assert_eq!(
         compile_sqlite_lark_grammar_for_schemas(&empty_schemas, Mode::Read),
-        GrammarCartridgeSpec::Unconstrained
+        sealed_mode_empty_payload_spec(Mode::Read)
+    );
+    assert_eq!(
+        compile_portable_lark_grammar_for_schemas(&empty_schemas, Mode::Write),
+        sealed_mode_empty_payload_spec(Mode::Write)
     );
 
     // 2. Real-world gnarly schema: reserved words, hyphens, spaces, WITHOUT ROWID, untyped columns, and VIEWs
@@ -2023,10 +2085,9 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     validate_completed_sql_against_schemas("SHOW TABLES;", &schemas).unwrap();
     for (sql, expected_tbl) in [
         ("DESCRIBE \"order\";", "order"),
-        ("DESCRIBE `order`;", "order"),
-        ("DESCRIBE [v_order_summary];", "v_order_summary"),
+        ("DESCRIBE v_order_summary;", "v_order_summary"),
         (
-            "SELECT \"user-id\", \"first name\", key, user FROM \"order\" WHERE \"group\" = 'vip' AND \"check\" > 0;",
+            "SELECT \"user-id\", \"first name\", \"key\", \"user\" FROM \"order\" WHERE \"group\" = 'vip' AND \"check\" > 0;",
             "order",
         ),
         (
@@ -2040,8 +2101,10 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
             BTreeSet::from([expected_tbl.to_string()]),
             "failed table provenance on {sql}"
         );
-        validate_completed_sql_against_schemas(sql, &schemas)
-            .unwrap_or_else(|e| panic!("validation rejected {sql}: {e}"));
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            validate_completed_sql_against_schemas_for_dialect(dialect, sql, &schemas)
+                .unwrap_or_else(|e| panic!("validation rejected {sql} on {dialect}: {e}"));
+        }
     }
     assert!(parse_read_or_probe_tables("DESCRIBE order;").is_err());
     assert!(parse_read_or_probe_tables("PRAGMA table_info(\"order\");").is_err());
@@ -2049,22 +2112,22 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     assert!(parse_single_write_target_table("UPDATE order SET key = 'x';").is_err());
     assert_eq!(
         parse_single_write_target_table(
-            "UPDATE \"order\" SET \"transaction\" = 'tx1', `first name` = 'Ada' WHERE \"user-id\" = 'u1';"
+            "UPDATE \"order\" SET \"transaction\" = 'tx1', \"first name\" = 'Ada' WHERE \"user-id\" = 'u1';"
         )
         .unwrap(),
         "order"
     );
 
-    // Live `llguidance` verification of `compile_sqlite_lark_grammar_for_schemas` on Mode::Probe / Read / Write,
-    // including rejection of degenerate bare-literal `SELECT 1 FROM ...` projections in `Mode::Read`:
+    // Live `llguidance` verification of `compile_portable_lark_grammar_for_schemas` on Mode::Probe / Read / Write,
+    // including rejection of degenerate bare-literal `SELECT 1 FROM ...` projections and non-portable SQLite-isms:
     if let Some((python_bin, _)) = discover_llguidance_python() {
         let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-            compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
+            compile_portable_lark_grammar_for_schemas(&schemas, Mode::Probe)
         else {
             panic!("expected Probe LarkGrammar");
         };
         let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-            compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
+            compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read)
         else {
             panic!("expected Read LarkGrammar");
         };
@@ -2073,12 +2136,18 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
             vec![
                 ColumnSchema::new("col_a", "INTEGER", true),
                 ColumnSchema::new("col_b", "TEXT", false),
+                ColumnSchema::new("active", "BOOLEAN", false),
             ],
         )];
         let GrammarCartridgeSpec::LarkGrammar(t_read_lark) =
-            compile_sqlite_lark_grammar_for_schemas(&t_schema, Mode::Read)
+            compile_portable_lark_grammar_for_schemas(&t_schema, Mode::Read)
         else {
             panic!("expected t Read LarkGrammar");
+        };
+        let GrammarCartridgeSpec::LarkGrammar(t_write_lark) =
+            compile_portable_lark_grammar_for_schemas(&t_schema, Mode::Write)
+        else {
+            panic!("expected t Write LarkGrammar");
         };
         let payload = serde_json::json!([
             {
@@ -2086,24 +2155,28 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
                 "valid": [
                     "SHOW TABLES;",
                     "DESCRIBE \"order\";",
-                    "DESCRIBE `order`;",
                     "DESCRIBE v_order_summary;",
                     "DESCRIBE loose;"
                 ],
                 "invalid": [
                     "DESCRIBE order;",
+                    "DESCRIBE `order`;",
                     "PRAGMA table_info(\"order\");"
                 ]
             },
             {
                 "lark": read_lark,
                 "valid": [
-                    "SELECT \"index\", \"group\", key, user, \"select\", \"from\", \"table\", \"transaction\", \"user-id\", `first name` FROM \"order\" WHERE \"check\" >= 1;",
+                    "SELECT \"index\", \"group\", \"key\", \"user\", \"select\", \"from\", \"table\", \"transaction\", \"user-id\", \"first name\" FROM \"order\" WHERE \"check\" >= 1;",
                     "SELECT \"user-id\", \"first name\" FROM v_order_summary;",
                     "SELECT x, y FROM loose;"
                 ],
                 "invalid": [
                     "SELECT select FROM \"order\";",
+                    "SELECT key FROM \"order\";",
+                    "SELECT user FROM \"order\";",
+                    "SELECT `index` FROM \"order\";",
+                    "SELECT * FROM `order`;",
                     "SELECT * FROM order;",
                     "SELECT 1 FROM loose;",
                     "SELECT 1 AS x FROM loose;"
@@ -2114,23 +2187,47 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
                 "valid": [
                     "SELECT * FROM t;",
                     "SELECT t.* FROM t;",
-                    "SELECT col_a, col_b FROM t;",
-                    "SELECT COUNT(*) FROM t;",
-                    "SELECT SUM(col_a), COALESCE(col_b, 'n/a') FROM t;",
+                    "SELECT col_a, col_b, active FROM t WHERE active = TRUE AND active IS NOT FALSE;",
+                    "SELECT COUNT(*) FROM t WHERE active = FALSE;",
+                    "SELECT SUM(col_a), COALESCE(col_b, 'n/a'), SUBSTRING(col_b, 1, 3) FROM t;",
                     "SELECT t.col_a + 1 AS next_v FROM t;",
                     "SELECT 1 + t.col_a AS next_v FROM t;",
                     "SELECT (t.col_a + 1) * 2 FROM t;",
-                    "SELECT CASE WHEN col_a > 0 THEN 1 ELSE 0 END FROM t;",
-                    "SELECT CAST(col_a AS TEXT) FROM t;"
+                    "SELECT CASE WHEN active = TRUE THEN 1 ELSE 0 END FROM t;",
+                    "SELECT CAST(col_a AS TEXT) FROM t LIMIT 10 OFFSET 2;"
                 ],
                 "invalid": [
                     "SELECT 1 FROM t;",
                     "SELECT 1 AS x FROM t;",
                     "SELECT 'ok' FROM t;",
                     "SELECT NULL FROM t;",
+                    "SELECT TRUE FROM t;",
                     "SELECT -1 FROM t;",
                     "SELECT (1) FROM t;",
-                    "SELECT 1 + 2 FROM t;"
+                    "SELECT 1 + 2 FROM t;",
+                    "SELECT col_a FROM t WHERE col_a == 1;",
+                    "SELECT IFNULL(col_b, 'x') FROM t;",
+                    "SELECT col_a FROM t WHERE col_b GLOB 'a*';",
+                    "SELECT col_a FROM t WHERE col_b ISNULL;",
+                    "SELECT col_a FROM t WHERE col_a = ?1;",
+                    "SELECT col_a FROM t WHERE col_b = X'ABCD';",
+                    "SELECT col_a FROM t LIMIT 5, 10;",
+                    "VALUES (1);",
+                    "PRAGMA table_info(t);"
+                ]
+            },
+            {
+                "lark": t_write_lark,
+                "valid": [
+                    "INSERT INTO t (col_a, col_b, active) VALUES (1, 'ok', TRUE);",
+                    "UPDATE t SET active = FALSE WHERE col_a = 1;",
+                    "DELETE FROM t WHERE active IS TRUE;"
+                ],
+                "invalid": [
+                    "INSERT OR IGNORE INTO t (col_a, col_b, active) VALUES (1, 'ok', TRUE);",
+                    "REPLACE INTO t (col_a, col_b, active) VALUES (1, 'ok', TRUE);",
+                    "UPDATE OR IGNORE t SET active = FALSE WHERE col_a = 1;",
+                    "UPDATE `t` SET active = FALSE WHERE col_a = 1;"
                 ]
             }
         ]);
@@ -2169,4 +2266,59 @@ for item in json.load(sys.stdin):
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_compact_and_three_dialect_valid() {
+    assert!(
+        PORTABLE_SQL_DML_LARK_GRAMMAR.lines().count() <= 220,
+        "portable_sql_dml.lark must stay compact (~200 LOC), got {}",
+        PORTABLE_SQL_DML_LARK_GRAMMAR.lines().count()
+    );
+    assert!(
+        SQLITE_RESERVED_KEYWORDS.windows(2).all(|w| w[0] < w[1]),
+        "SQLITE_RESERVED_KEYWORDS must be strictly sorted"
+    );
+    assert!(
+        PORTABLE_SQL_RESERVED_KEYWORDS
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "PORTABLE_SQL_RESERVED_KEYWORDS must be strictly sorted"
+    );
+    for sqlite_kw in SQLITE_RESERVED_KEYWORDS {
+        assert!(
+            is_portable_sql_reserved_keyword(sqlite_kw),
+            "SQLite reserved keyword `{sqlite_kw}` missing from PORTABLE_SQL_RESERVED_KEYWORDS"
+        );
+    }
+    for must_quote in [
+        "order", "group", "select", "where", "user", "check", "table", "index", "key", "lag",
+        "true", "false",
+    ] {
+        assert!(
+            is_portable_sql_reserved_keyword(must_quote),
+            "expected `{must_quote}` in PORTABLE_SQL_RESERVED_KEYWORDS"
+        );
+    }
+
+    // Every `K_*` terminal in `portable_sql_dml.lark` must be accounted for in the reserved table:
+    let mut k_count = 0usize;
+    for line in PORTABLE_SQL_DML_LARK_GRAMMAR.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("K_") {
+            if let Some((name, _rhs)) = rest.split_once(':') {
+                let kw = name.trim().to_ascii_lowercase();
+                k_count += 1;
+                assert!(
+                    is_portable_sql_reserved_keyword(&kw),
+                    "K_{} (`{kw}`) in portable_sql_dml.lark must be in PORTABLE_SQL_RESERVED_KEYWORDS",
+                    name.trim()
+                );
+            }
+        }
+    }
+    assert!(
+        (45..=60).contains(&k_count),
+        "expected ~48-55 K_* terminals in portable_sql_dml.lark, got {k_count}"
+    );
 }

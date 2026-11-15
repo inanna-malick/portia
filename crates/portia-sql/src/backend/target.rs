@@ -63,18 +63,41 @@ impl SqlDialectKind {
     #[must_use]
     pub fn quote_ident(self, ident: &str) -> String {
         match self {
-            Self::Sqlite | Self::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
+            Self::Sqlite | Self::Postgres => Self::quote_ansi_ident(ident),
             Self::MySql => format!("`{}`", ident.replace('`', "``")),
         }
+    }
+
+    /// Portable ANSI SQL identifier quoting (`"ident"` with internal `"` doubled), accepted by
+    /// SQLite, PostgreSQL, and `SqlxMultiDbBackend` MySQL pools (`ANSI_QUOTES` enabled on connect).
+    #[must_use]
+    pub fn quote_ansi_ident(ident: &str) -> String {
+        format!("\"{}\"", ident.replace('"', "\"\""))
     }
 
     pub(crate) fn sqlparser_dialect(self) -> &'static dyn Dialect {
         match self {
             Self::Sqlite => &SQLiteDialect {},
             Self::Postgres => &PostgreSqlDialect {},
-            Self::MySql => &MySqlDialect {},
+            Self::MySql => &AnsiQuotesMySqlDialect {},
         }
     }
+}
+
+/// MySQL `sqlparser` dialect reflecting `SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')`:
+/// accepts both ANSI `"ident"` and MySQL `` `ident` `` delimited identifiers.
+#[derive(Debug)]
+struct AnsiQuotesMySqlDialect {}
+
+impl Dialect for AnsiQuotesMySqlDialect {
+    fn is_identifier_start(&self, ch: char) -> bool { MySqlDialect {}.is_identifier_start(ch) }
+    fn is_identifier_part(&self, ch: char) -> bool { MySqlDialect {}.is_identifier_part(ch) }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool { ch == '"' || ch == '`' }
+    fn identifier_quote_style(&self, id: &str) -> Option<char> { MySqlDialect {}.identifier_quote_style(id) }
+    fn supports_string_literal_backslash_escape(&self) -> bool { true }
+    fn supports_numeric_prefix(&self) -> bool { true }
+    fn require_interval_qualifier(&self) -> bool { true }
+    fn supports_limit_comma(&self) -> bool { true }
 }
 
 impl fmt::Display for SqlDialectKind {

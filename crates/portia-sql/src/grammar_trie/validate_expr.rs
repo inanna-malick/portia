@@ -4,28 +4,40 @@ use std::collections::BTreeSet;
 
 use portia_core::TableSchema;
 
-use super::lark_specialize::is_sqlite_reserved_keyword;
+use crate::backend::SqlDialectKind;
+
+use super::lark_specialize::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
 use super::validate_query::validate_query_ast_with_outer_scope;
 
 pub(super) fn ensure_ident_not_unquoted_reserved(
     ident: &sqlparser::ast::Ident,
+    dialect: SqlDialectKind,
     ctx: &str,
 ) -> Result<(), String> {
-    if ident.quote_style.is_none() && is_sqlite_reserved_keyword(&ident.value) {
-        return Err(format!(
-            "Reserved SQLite keyword `{}` must be quoted in {ctx}",
-            ident.value
-        ));
+    if ident.quote_style.is_none() {
+        let is_reserved = match dialect {
+            SqlDialectKind::Sqlite => is_sqlite_reserved_keyword(&ident.value),
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                is_portable_sql_reserved_keyword(&ident.value)
+            }
+        };
+        if is_reserved {
+            return Err(format!(
+                "Reserved SQL keyword `{}` must be quoted in {ctx}",
+                ident.value
+            ));
+        }
     }
     Ok(())
 }
 
 pub(super) fn ensure_object_name_not_unquoted_reserved(
     name: &sqlparser::ast::ObjectName,
+    dialect: SqlDialectKind,
     ctx: &str,
 ) -> Result<(), String> {
     for ident in &name.0 {
-        ensure_ident_not_unquoted_reserved(ident, ctx)?;
+        ensure_ident_not_unquoted_reserved(ident, dialect, ctx)?;
     }
     Ok(())
 }
@@ -138,6 +150,7 @@ where
 
 fn collect_expr_column_refs(
     expr: &sqlparser::ast::Expr,
+    dialect: SqlDialectKind,
     clause_label: &str,
     out: &mut Vec<(Option<String>, String)>,
 ) -> Result<(), String> {
@@ -145,12 +158,12 @@ fn collect_expr_column_refs(
     try_walk_expr_shallow(expr, &mut |node| {
         match node {
             Expr::Identifier(ident) => {
-                ensure_ident_not_unquoted_reserved(ident, clause_label)?;
+                ensure_ident_not_unquoted_reserved(ident, dialect, clause_label)?;
                 out.push((None, ident.value.clone()));
             }
             Expr::CompoundIdentifier(idents) => {
                 for ident in idents {
-                    ensure_ident_not_unquoted_reserved(ident, clause_label)?;
+                    ensure_ident_not_unquoted_reserved(ident, dialect, clause_label)?;
                 }
                 if let Some(col_ident) = idents.last() {
                     let qual = (idents.len() >= 2).then(|| idents[idents.len() - 2].value.clone());
@@ -165,6 +178,7 @@ fn collect_expr_column_refs(
 
 pub(super) fn validate_expr_subqueries<'a>(
     expr: &sqlparser::ast::Expr,
+    dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
     cte_names: &BTreeSet<String>,
     outer_scope: &[(String, &'a TableSchema)],
@@ -174,7 +188,7 @@ pub(super) fn validate_expr_subqueries<'a>(
         Expr::InSubquery { subquery, .. }
         | Expr::Subquery(subquery)
         | Expr::Exists { subquery, .. } => {
-            validate_query_ast_with_outer_scope(subquery, schemas, cte_names, outer_scope)
+            validate_query_ast_with_outer_scope(subquery, dialect, schemas, cte_names, outer_scope)
         }
         _ => Ok(()),
     })
@@ -235,12 +249,13 @@ pub(super) fn validate_column_ref_in_scope(
 
 pub(super) fn validate_expr_refs_only(
     expr: &sqlparser::ast::Expr,
+    dialect: SqlDialectKind,
     scope: &[(String, &TableSchema)],
     select_aliases: Option<&BTreeSet<String>>,
     clause_label: &str,
 ) -> Result<(), String> {
     let mut refs = Vec::new();
-    collect_expr_column_refs(expr, clause_label, &mut refs)?;
+    collect_expr_column_refs(expr, dialect, clause_label, &mut refs)?;
     for (qual, col) in refs {
         if qual.is_none() && select_aliases.is_some_and(|al| al.contains(&col.to_ascii_lowercase()))
         {

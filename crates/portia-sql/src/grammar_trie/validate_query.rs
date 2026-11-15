@@ -1,8 +1,11 @@
-//! `SELECT` / `JOIN` / CTE / subquery `sqlparser::ast::Query` scope validation.
+//! `SELECT` / `JOIN` / CTE / subquery `sqlparser::ast::Query` scope validation across
+//! SQLite, PostgreSQL, and MySQL (`ANSI_QUOTES`).
 
 use std::collections::BTreeSet;
 
 use portia_core::TableSchema;
+
+use crate::backend::SqlDialectKind;
 
 use super::validate_expr::{
     ast_object_name_leaf, ensure_ident_not_unquoted_reserved,
@@ -12,6 +15,7 @@ use super::validate_expr::{
 
 pub(super) fn collect_and_validate_table_factor<'a>(
     tf: &sqlparser::ast::TableFactor,
+    dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
     cte_names: &BTreeSet<String>,
     in_scope: &mut Vec<(String, &'a TableSchema)>,
@@ -20,7 +24,7 @@ pub(super) fn collect_and_validate_table_factor<'a>(
     use sqlparser::ast::TableFactor;
     match tf {
         TableFactor::Table { name, alias, .. } => {
-            ensure_object_name_not_unquoted_reserved(name, "table reference")?;
+            ensure_object_name_not_unquoted_reserved(name, dialect, "table reference")?;
             let tbl_name = ast_object_name_leaf(name);
             let tbl_low = tbl_name.to_ascii_lowercase();
             if cte_names.contains(&tbl_low) || tbl_low.starts_with("sqlite_") {
@@ -39,13 +43,14 @@ pub(super) fn collect_and_validate_table_factor<'a>(
         }
         TableFactor::Derived { subquery, .. } => {
             *has_untracked_source = true;
-            validate_query_ast(subquery, schemas, cte_names)
+            validate_query_ast(subquery, dialect, schemas, cte_names)
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
             collect_and_validate_table_factor(
                 &table_with_joins.relation,
+                dialect,
                 schemas,
                 cte_names,
                 in_scope,
@@ -54,6 +59,7 @@ pub(super) fn collect_and_validate_table_factor<'a>(
             for join in &table_with_joins.joins {
                 collect_and_validate_table_factor(
                     &join.relation,
+                    dialect,
                     schemas,
                     cte_names,
                     in_scope,
@@ -71,6 +77,7 @@ pub(super) fn collect_and_validate_table_factor<'a>(
 
 fn validate_set_expr<'a>(
     set_expr: &sqlparser::ast::SetExpr,
+    dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
     cte_names: &BTreeSet<String>,
     outer_scope: &[(String, &'a TableSchema)],
@@ -82,6 +89,7 @@ fn validate_set_expr<'a>(
             for twj in &select.from {
                 collect_and_validate_table_factor(
                     &twj.relation,
+                    dialect,
                     schemas,
                     cte_names,
                     &mut in_scope,
@@ -90,6 +98,7 @@ fn validate_set_expr<'a>(
                 for join in &twj.joins {
                     collect_and_validate_table_factor(
                         &join.relation,
+                        dialect,
                         schemas,
                         cte_names,
                         &mut in_scope,
@@ -106,13 +115,25 @@ fn validate_set_expr<'a>(
                             _ => None,
                         };
                         if let Some(sqlparser::ast::JoinConstraint::On(on_expr)) = constraint {
-                            validate_expr_subqueries(on_expr, schemas, cte_names, &combined_scope)?;
-                            validate_expr_refs_only(on_expr, &combined_scope, None, "JOIN ON")?;
+                            validate_expr_subqueries(
+                                on_expr,
+                                dialect,
+                                schemas,
+                                cte_names,
+                                &combined_scope,
+                            )?;
+                            validate_expr_refs_only(
+                                on_expr,
+                                dialect,
+                                &combined_scope,
+                                None,
+                                "JOIN ON",
+                            )?;
                         } else if let Some(sqlparser::ast::JoinConstraint::Using(using_idents)) =
                             constraint
                         {
                             for ident in using_idents {
-                                ensure_ident_not_unquoted_reserved(ident, "JOIN USING")?;
+                                ensure_ident_not_unquoted_reserved(ident, dialect, "JOIN USING")?;
                                 validate_column_ref_in_scope(
                                     None,
                                     &ident.value,
@@ -132,11 +153,11 @@ fn validate_set_expr<'a>(
                 if let sqlparser::ast::SelectItem::UnnamedExpr(expr)
                 | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } = item
                 {
-                    validate_expr_subqueries(expr, schemas, cte_names, &combined_scope)?;
+                    validate_expr_subqueries(expr, dialect, schemas, cte_names, &combined_scope)?;
                 }
             }
             if let Some(sel) = &select.selection {
-                validate_expr_subqueries(sel, schemas, cte_names, &combined_scope)?;
+                validate_expr_subqueries(sel, dialect, schemas, cte_names, &combined_scope)?;
             }
 
             if !has_untracked_source && !in_scope.is_empty() {
@@ -144,23 +165,48 @@ fn validate_set_expr<'a>(
                 for item in &select.projection {
                     match item {
                         sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
-                            validate_expr_refs_only(expr, &combined_scope, None, "SELECT")?;
+                            validate_expr_refs_only(
+                                expr,
+                                dialect,
+                                &combined_scope,
+                                None,
+                                "SELECT",
+                            )?;
                         }
                         sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
                             select_aliases.insert(alias.value.to_ascii_lowercase());
-                            validate_expr_refs_only(expr, &combined_scope, None, "SELECT")?;
+                            validate_expr_refs_only(
+                                expr,
+                                dialect,
+                                &combined_scope,
+                                None,
+                                "SELECT",
+                            )?;
                         }
                         _ => {}
                     }
                 }
                 if let Some(sel) = &select.selection {
-                    validate_expr_refs_only(sel, &combined_scope, Some(&select_aliases), "WHERE")?;
+                    validate_expr_refs_only(
+                        sel,
+                        dialect,
+                        &combined_scope,
+                        Some(&select_aliases),
+                        "WHERE",
+                    )?;
                 }
                 if let sqlparser::ast::GroupByExpr::Expressions(group_exprs, _) = &select.group_by {
                     for g_expr in group_exprs {
-                        validate_expr_subqueries(g_expr, schemas, cte_names, &combined_scope)?;
+                        validate_expr_subqueries(
+                            g_expr,
+                            dialect,
+                            schemas,
+                            cte_names,
+                            &combined_scope,
+                        )?;
                         validate_expr_refs_only(
                             g_expr,
+                            dialect,
                             &combined_scope,
                             Some(&select_aliases),
                             "GROUP BY",
@@ -168,9 +214,16 @@ fn validate_set_expr<'a>(
                     }
                 }
                 if let Some(having_expr) = &select.having {
-                    validate_expr_subqueries(having_expr, schemas, cte_names, &combined_scope)?;
+                    validate_expr_subqueries(
+                        having_expr,
+                        dialect,
+                        schemas,
+                        cte_names,
+                        &combined_scope,
+                    )?;
                     validate_expr_refs_only(
                         having_expr,
+                        dialect,
                         &combined_scope,
                         Some(&select_aliases),
                         "HAVING",
@@ -180,16 +233,16 @@ fn validate_set_expr<'a>(
             Ok(())
         }
         sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
-            validate_set_expr(left, schemas, cte_names, outer_scope)?;
-            validate_set_expr(right, schemas, cte_names, outer_scope)
+            validate_set_expr(left, dialect, schemas, cte_names, outer_scope)?;
+            validate_set_expr(right, dialect, schemas, cte_names, outer_scope)
         }
         sqlparser::ast::SetExpr::Query(subquery) => {
-            validate_query_ast_with_outer_scope(subquery, schemas, cte_names, outer_scope)
+            validate_query_ast_with_outer_scope(subquery, dialect, schemas, cte_names, outer_scope)
         }
         sqlparser::ast::SetExpr::Values(values) => {
             for row in &values.rows {
                 for expr in row {
-                    validate_expr_subqueries(expr, schemas, cte_names, outer_scope)?;
+                    validate_expr_subqueries(expr, dialect, schemas, cte_names, outer_scope)?;
                 }
             }
             Ok(())
@@ -200,6 +253,7 @@ fn validate_set_expr<'a>(
 
 pub(super) fn validate_query_ast_with_outer_scope<'a>(
     query: &sqlparser::ast::Query,
+    dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
     outer_ctes: &BTreeSet<String>,
     outer_scope: &[(String, &'a TableSchema)],
@@ -210,10 +264,16 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
             cte_names.insert(cte.alias.name.value.to_ascii_lowercase());
         }
         for cte in &with.cte_tables {
-            validate_query_ast_with_outer_scope(&cte.query, schemas, &cte_names, outer_scope)?;
+            validate_query_ast_with_outer_scope(
+                &cte.query,
+                dialect,
+                schemas,
+                &cte_names,
+                outer_scope,
+            )?;
         }
     }
-    validate_set_expr(query.body.as_ref(), schemas, &cte_names, outer_scope)?;
+    validate_set_expr(query.body.as_ref(), dialect, schemas, &cte_names, outer_scope)?;
     if let Some(order_by) = &query.order_by {
         if let sqlparser::ast::SetExpr::Select(select) = query.body.as_ref() {
             let mut in_scope = Vec::new();
@@ -221,6 +281,7 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
             for twj in &select.from {
                 collect_and_validate_table_factor(
                     &twj.relation,
+                    dialect,
                     schemas,
                     &cte_names,
                     &mut in_scope,
@@ -229,6 +290,7 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
                 for join in &twj.joins {
                     collect_and_validate_table_factor(
                         &join.relation,
+                        dialect,
                         schemas,
                         &cte_names,
                         &mut in_scope,
@@ -246,9 +308,16 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
                     }
                 }
                 for ob_expr in &order_by.exprs {
-                    validate_expr_subqueries(&ob_expr.expr, schemas, &cte_names, &combined_scope)?;
+                    validate_expr_subqueries(
+                        &ob_expr.expr,
+                        dialect,
+                        schemas,
+                        &cte_names,
+                        &combined_scope,
+                    )?;
                     validate_expr_refs_only(
                         &ob_expr.expr,
+                        dialect,
                         &combined_scope,
                         Some(&select_aliases),
                         "ORDER BY",
@@ -262,8 +331,9 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
 
 pub(super) fn validate_query_ast(
     query: &sqlparser::ast::Query,
+    dialect: SqlDialectKind,
     schemas: &[TableSchema],
     outer_ctes: &BTreeSet<String>,
 ) -> Result<(), String> {
-    validate_query_ast_with_outer_scope(query, schemas, outer_ctes, &[])
+    validate_query_ast_with_outer_scope(query, dialect, schemas, outer_ctes, &[])
 }
