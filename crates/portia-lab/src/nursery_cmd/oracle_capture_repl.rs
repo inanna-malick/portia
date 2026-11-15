@@ -103,9 +103,9 @@ fn describe(table: &str) -> String {
     format!("DESCRIBE \"{table}\";")
 }
 
-fn steward_permission_question(val_col: &str, table: &str, row: i64) -> String {
+fn write_guard_confirmation_question(val_col: &str, table: &str, row: i64) -> String {
     serde_json::json!({
-        "select": format!("Authorize updating {val_col} on {table} row {row}?"),
+        "select": format!("Confirm updating {val_col} on {table} row {row}?"),
         "options": ["ALLOW", "DENY"],
     })
     .to_string()
@@ -122,7 +122,7 @@ pub(super) fn open_wide_calibration_driver(
             0 => {
                 sql.push_str(&format!(
                     "CREATE TABLE \"{name}\" (stage_id INTEGER PRIMARY KEY, stage_label TEXT NOT NULL, \
-                     throughput_tph INTEGER NOT NULL, policy_decision TEXT NOT NULL, owner_handle TEXT NOT NULL"
+                     throughput_tph INTEGER NOT NULL, write_guard TEXT NOT NULL, owner_handle TEXT NOT NULL"
                 ));
                 for c in 5..cols_per_table {
                     sql.push_str(&format!(", metric_{c:02} INTEGER NOT NULL DEFAULT 0"));
@@ -147,14 +147,14 @@ pub(super) fn open_wide_calibration_driver(
         sql.push_str(");");
     }
     sql.push_str(
-        "INSERT INTO \"pipeline_stage_00\" (stage_id, stage_label, throughput_tph, policy_decision, owner_handle) \
+        "INSERT INTO \"pipeline_stage_00\" (stage_id, stage_label, throughput_tph, write_guard, owner_handle) \
          VALUES (801, 'INTAKE-NORTH', 320, 'ALLOW', 'crew_alpha'), \
                 (802, 'INTAKE-SOUTH', 640, 'ASK', 'crew_beta');\
          INSERT INTO \"pipeline_stage_01\" (reading_id, stage_id, technician_code, captured_tph) \
          VALUES (1, 801, 'op_marisol', 318), (2, 802, 'op_tobias', 638);",
     );
     let driver = LiveSqlSessionDriver::from_setup_sql(&sql, 10)?
-        .with_steward_policy_columns(["policy_decision"]);
+        .with_steward_policy_columns(["write_guard"]);
     if driver.catalog_discovered()
         || !driver.probed_table_names().is_empty()
         || !driver.legal_modes()?.as_slice().contains(&Mode::Probe)
@@ -180,7 +180,7 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
 
     t.probe_catalog()?;
     t.probe_table(OracleRule::R2aProbeAfterCatalog, mt)?;
-    let select_pk1 = format!("SELECT {pk}, {val}, policy_decision FROM {mt} WHERE {pk} = {};", d.pk1);
+    let select_pk1 = format!("SELECT {pk}, {val}, write_guard FROM {mt} WHERE {pk} = {};", d.pk1);
     t.read(OracleRule::R3aReadAfterPragma, &select_pk1)?;
     let write = t.step(
         OracleRule::R8aWriteAllowRow,
@@ -199,9 +199,9 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
         _ => format!("Consulta {pk} {} en {mt} y ajusta {val} a {}.", d.pk2, d.v2_new),
     };
     t.new_task(&prompt_t2);
-    let select_pk2 = format!("SELECT {pk}, {val}, policy_decision FROM {mt} WHERE {pk} = {};", d.pk2);
+    let select_pk2 = format!("SELECT {pk}, {val}, write_guard FROM {mt} WHERE {pk} = {};", d.pk2);
     t.read(OracleRule::R3bReadOnFollowupPrompt, &select_pk2)?;
-    t.step(OracleRule::R6AskStewardGate, &steward_permission_question(val, mt, d.pk2), Some("ALLOW"))?;
+    t.step(OracleRule::R6AskStewardGate, &write_guard_confirmation_question(val, mt, d.pk2), Some("ALLOW"))?;
     let granted = t.step(
         OracleRule::R8bWriteStewardGranted,
         &format!("UPDATE {mt} SET {val} = {} WHERE {pk} = {};", d.v2_new, d.pk2),
@@ -211,7 +211,7 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
         bail!("warm REPL task 2 must commit the granted change exactly once");
     }
     t.read(OracleRule::R9ReadVerifyAfterWrite, &select_pk2)?;
-    t.result(OracleRule::R10ResultAfterVerify, &format!("After Steward approval {pk}={} holds {val}= {}.", d.pk2, d.v2_new))?;
+    t.result(OracleRule::R10ResultAfterVerify, &format!("After operator confirmation {pk}={} holds {val}= {}.", d.pk2, d.v2_new))?;
 
     let prompt_t3 = match (domain_index + 2) % 3 {
         0 => d.q_join.to_string(),
@@ -298,7 +298,7 @@ pub(super) fn capture_wide_probed_schema_trajectory(
 
     t.new_task(wide_p2);
     t.driver.set_read_only(false)?;
-    let select_sql = "SELECT stage_id, throughput_tph, policy_decision FROM pipeline_stage_00 WHERE stage_id = 801;";
+    let select_sql = "SELECT stage_id, throughput_tph, write_guard FROM pipeline_stage_00 WHERE stage_id = 801;";
     t.read(OracleRule::R3bReadOnFollowupPrompt, select_sql)?;
     let write = t.step(
         OracleRule::R8aWriteAllowRow,

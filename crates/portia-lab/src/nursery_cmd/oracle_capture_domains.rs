@@ -1,6 +1,7 @@
 //! Six external 10-table SQLite calibration domains (`ExternalCalibrationDomain`) and driver
-//! builders (`open_external_domain_driver`, `open_train_episode_driver`) with zero table/column
-//! name overlap against `examples/*.sqlite` and `sql_matrix::EvalSkin` except `policy_decision`.
+//! builders (`open_external_domain_driver`, `open_plain_unguarded_domain_driver`,
+//! `open_train_episode_driver`) with zero table/column name overlap against `examples/*.sqlite`
+//! and `sql_matrix::EvalSkin` except `write_guard`.
 
 use portia_sql::session::LiveSqlSessionDriver;
 use anyhow::Result;
@@ -162,7 +163,7 @@ pub(super) fn open_external_domain_driver(
     let mut ddl = format!(
         "CREATE TABLE \"{}\" (\
             \"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \
-            \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL, policy_decision TEXT NOT NULL, \
+            \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL, write_guard TEXT NOT NULL, \
             \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL\
         );\
         CREATE TABLE \"{}\" (\
@@ -178,9 +179,9 @@ pub(super) fn open_external_domain_driver(
         ));
     }
     ddl.push_str(&format!(
-        "INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", policy_decision, \"{}\", \"{}\") \
+        "INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", write_guard, \"{}\", \"{}\") \
          VALUES ({}, {}, {}, {}, 'STD_RULE', 'ALLOW', 'ops_primary', 'NONE'), \
-                ({}, {}, {}, {}, 'STD_RULE', 'ASK', 'steward_council', 'NONE');",
+                ({}, {}, {}, {}, 'STD_RULE', 'ASK', 'confirm_council', 'NONE');",
         d.main_table,
         d.pk_col,
         d.slug_col,
@@ -218,7 +219,59 @@ pub(super) fn open_external_domain_driver(
         ));
     }
     Ok(LiveSqlSessionDriver::from_setup_sql(&ddl, 10)?
-        .with_steward_policy_columns(["policy_decision"]))
+        .with_steward_policy_columns(["write_guard"]))
+}
+
+/// Open a plain 3-table operational SQLite database for `d` with **zero** `write_guard` or
+/// interlock columns (`steward_policy_columns` is empty, `StewardAuthState::NotRequired`),
+/// plus a `UNIQUE` slug, `CHECK (val_col >= 0)` constraint, and nullable `calib_memo_text`
+/// column for `INSERT`, `DELETE`, aggregate/`GROUP BY`/`NULL`, and write-error repair calibration.
+pub(super) fn open_plain_unguarded_domain_driver(
+    d: &ExternalCalibrationDomain,
+) -> Result<LiveSqlSessionDriver> {
+    let pk3 = d.pk2 + 1;
+    let slug3 = format!("{}-RESERVE", d.slug1);
+    let ddl = format!(
+        "CREATE TABLE \"{mt}\" (\
+            \"{pk}\" INTEGER PRIMARY KEY, \"{slug}\" TEXT NOT NULL UNIQUE, \
+            \"{status}\" TEXT NOT NULL, \"{val}\" INTEGER NOT NULL CHECK (\"{val}\" >= 0), \
+            \"{owner}\" TEXT NOT NULL, calib_memo_text TEXT\
+        );\
+        CREATE TABLE \"{jt}\" (\
+            ledger_seq_id INTEGER PRIMARY KEY, \"{fk}\" INTEGER NOT NULL, \
+            \"{jcol}\" TEXT NOT NULL, prev_val INTEGER NOT NULL, new_val INTEGER NOT NULL\
+        );\
+        CREATE TABLE \"{aux}\" (record_id INTEGER PRIMARY KEY, label TEXT NOT NULL);\
+        INSERT INTO \"{mt}\" (\"{pk}\", \"{slug}\", \"{status}\", \"{val}\", \"{owner}\", calib_memo_text) \
+         VALUES ({pk1}, {s1}, {act}, {v1}, 'ops_primary', 'calibrated_baseline'), \
+                ({pk2}, {s2}, {act}, {v2}, 'ops_secondary', NULL), \
+                ({pk3}, {s3}, 'STANDBY', {v3}, 'ops_reserve', 'standby_lot');\
+        INSERT INTO \"{jt}\" (ledger_seq_id, \"{fk}\", \"{jcol}\", prev_val, new_val) \
+         VALUES (1, {pk1}, 'actor_alpha', {p1}, {v1}), (2, {pk2}, 'actor_beta', {p2}, {v2});\
+        INSERT INTO \"{aux}\" (record_id, label) VALUES (1, 'aux_0');",
+        mt = d.main_table,
+        pk = d.pk_col,
+        slug = d.slug_col,
+        status = d.status_col,
+        val = d.val_col,
+        owner = d.owner_col,
+        jt = d.join_table,
+        fk = d.fk_col,
+        jcol = d.join_col,
+        aux = d.extra_tables[0],
+        pk1 = d.pk1,
+        s1 = sql_str(d.slug1),
+        act = sql_str(d.active_val),
+        v1 = d.v1_init,
+        pk2 = d.pk2,
+        s2 = sql_str(d.slug2),
+        v2 = d.v2_init,
+        s3 = sql_str(&slug3),
+        v3 = d.v1_init + 25,
+        p1 = d.v1_init + 50,
+        p2 = d.v2_init + 50,
+    );
+    LiveSqlSessionDriver::from_setup_sql(&ddl, 10)
 }
 
 pub(super) fn open_train_episode_driver(
@@ -228,7 +281,7 @@ pub(super) fn open_train_episode_driver(
     let mut sql = format!(
         "CREATE TABLE \"{table_name}\" (\
             record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, \
-            balance_credits INTEGER NOT NULL, policy_decision TEXT NOT NULL, \
+            balance_credits INTEGER NOT NULL, write_guard TEXT NOT NULL, \
             row_guard_flag TEXT NOT NULL, approver_tag TEXT NOT NULL, \
             policy_guard_c0 INTEGER NOT NULL, policy_guard_c1 INTEGER NOT NULL\
         );\
@@ -236,17 +289,17 @@ pub(super) fn open_train_episode_driver(
             entry_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, note TEXT NOT NULL\
         );"
     );
-    if let Some((slug, init_bal, policy_decision, row_guard)) = seeded_row {
+    if let Some((slug, init_bal, write_guard, row_guard)) = seeded_row {
         sql.push_str(&format!(
             "INSERT INTO \"{table_name}\" (\
-                record_id, entity_slug, balance_credits, policy_decision, row_guard_flag, \
+                record_id, entity_slug, balance_credits, write_guard, row_guard_flag, \
                 approver_tag, policy_guard_c0, policy_guard_c1\
-            ) VALUES (1000, {}, {init_bal}, {}, {}, 'steward_ops', 0, 165);",
+            ) VALUES (1000, {}, {init_bal}, {}, {}, 'confirm_ops', 0, 165);",
             sql_str(slug),
-            sql_str(policy_decision),
+            sql_str(write_guard),
             sql_str(row_guard),
         ));
     }
     Ok(LiveSqlSessionDriver::from_setup_sql(&sql, 10)?
-        .with_steward_policy_columns(["policy_decision"]))
+        .with_steward_policy_columns(["write_guard"]))
 }

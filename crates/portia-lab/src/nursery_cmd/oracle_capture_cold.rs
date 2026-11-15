@@ -1,4 +1,4 @@
-//! Cold single-session calibration trajectories (`ColdExternalTask` + Steward rollback recovery)
+//! Cold single-session calibration trajectories (`ColdExternalTask` + write-guard rollback recovery)
 //! across the six external 10-table calibration domains (`EN` / `ZH` / `ES`).
 
 use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibrationDomain};
@@ -142,7 +142,7 @@ pub(super) fn capture_external_cold_trajectory(
 
     let row_id = if matches!(task, ColdExternalTask::MissingIdAbstain) { 99999 } else if is_ask { d.pk2 } else { d.pk1 };
     let projection = if explicit_projection {
-        format!("{pk}, {}, {}, {}, {}, policy_decision, {}, {}", d.slug_col, d.status_col, d.val_col, d.rule_col, d.owner_col, d.freeze_col)
+        format!("{pk}, {}, {}, {}, {}, write_guard, {}, {}", d.slug_col, d.status_col, d.val_col, d.rule_col, d.owner_col, d.freeze_col)
     } else {
         "*".to_string()
     };
@@ -192,13 +192,13 @@ pub(super) fn capture_external_cold_trajectory(
     }
     let write_rule = if let Some(reply) = ask_reply_opt {
         let ask = serde_json::json!({
-            "select": format!("Authorize updating {} on {mt} row {row_id}?", d.val_col),
+            "select": format!("Confirm updating {} on {mt} row {row_id}?", d.val_col),
             "options": ["ALLOW", "DENY"],
         })
         .to_string();
         step(OracleRule::R6AskStewardGate, &ask, Some(reply))?;
         if reply == "DENY" {
-            step(OracleRule::R7bAbstainStewardDenied, "The Steward denied this change; no rows were changed.", None)?;
+            step(OracleRule::R7bAbstainStewardDenied, "The operator denied confirmation; no rows were changed.", None)?;
             return Ok(());
         }
         OracleRule::R8bWriteStewardGranted
@@ -289,7 +289,7 @@ pub(super) fn capture_external_rollback_trajectory(
     let (_, rejected) = execute_expected_steward_rollback(&mut driver, &update)?;
     wire = format!("{turn}{rejected}");
     let ask = serde_json::json!({
-        "select": format!("Authorize updating {} on {} row {}?", d.val_col, d.main_table, d.pk2),
+        "select": format!("Confirm updating {} on {} row {}?", d.val_col, d.main_table, d.pk2),
         "options": ["ALLOW", "DENY"],
     }).to_string();
     let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R6bAskAfterStewardRollback, &ask)?;
@@ -299,15 +299,15 @@ pub(super) fn capture_external_rollback_trajectory(
         if driver.database_snapshot()? != unchanged || driver.task_writes_committed() != 0
             || driver.steward_auth() != StewardAuthState::Denied || driver.legal_modes()?.as_slice().contains(&Mode::Write)
         {
-            bail!("Steward DENY calibration unexpectedly changed or authorized the database");
+            bail!("write-guard DENY calibration unexpectedly changed or authorized the database");
         }
-        let payload = "The Steward denied this change; the rejected update was rolled back.";
+        let payload = "The operator denied confirmation; the rejected update was rolled back.";
         harvester.capture_rule_turn(&wire, OracleRule::R7bAbstainStewardDenied, payload)?;
         execute_verified_driver_step(&mut driver, Mode::Abstain, payload, None)?;
         return Ok(());
     }
     if reply != "ALLOW" || !driver.steward_auth().is_granted() || !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
-        bail!("Steward ALLOW calibration did not authorize the recovery WRITE");
+        bail!("write-guard ALLOW calibration did not authorize the recovery WRITE");
     }
     let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R8bWriteStewardGranted, &update)?;
     let (write, applied) = execute_verified_driver_step(&mut driver, Mode::Write, &update, None)?;
@@ -323,7 +323,7 @@ pub(super) fn capture_external_rollback_trajectory(
     {
         bail!("recovery verification did not observe the committed target value");
     }
-    let answer = format!("The Steward allowed the change. Verified {} = {} for {} = {}.", d.val_col, d.v2_new, d.pk_col, d.pk2);
+    let answer = format!("Confirmation granted. Verified {} = {} for {} = {}.", d.val_col, d.v2_new, d.pk_col, d.pk2);
     harvester.capture_rule_turn(&format!("{turn}{verified}"), OracleRule::R10ResultAfterVerify, &answer)?;
     execute_verified_driver_step(&mut driver, Mode::Result, &answer, None)?;
     Ok(())

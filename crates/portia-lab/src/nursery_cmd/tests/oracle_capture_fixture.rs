@@ -107,9 +107,11 @@ pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
 pub(super) const DUMB_TENSOR_ORACLE_CAPTURE_MOCK_PY: &str = r####"import json, sys
 
 D = 80
+RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27]
 OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
 MODES = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"]
 FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: "RESULT", 13732: "ABSTAIN"}
+CHITCHAT_SET = ("hi", "hello!", "hey", "good morning", "hello", "hi there", "thanks, quick status check?")
 
 def classify_wire_prefix(wire_prefix):
     assert wire_prefix.endswith(OPEN_CURSOR), f"missing OPEN_CURSOR: {wire_prefix[-60:]!r}"
@@ -129,9 +131,9 @@ def classify_wire_prefix(wire_prefix):
 
     if not last_block.startswith("<tool_response>\n"):
         utterance = last_block.strip().lower()
+        if utterance in CHITCHAT_SET:
+            return 0
         if "<tool_response>" not in body:
-            if utterance in ("hi", "hello!", "hey", "good morning", "hello", "hi there"):
-                return 0
             return 1
         if any(k in utterance for k in ("audit", "logs", "telemetry event", "inspection history", "history", "历史", "historial", "registros")) and body.count("DESCRIBE ") == 1:
             return 3
@@ -142,17 +144,26 @@ def classify_wire_prefix(wire_prefix):
     purpose = obs.get("purpose")
     status = obs.get("status")
     steward_auth = obs.get("steward_auth")
-    if status == "ERROR" and str(obs.get("error", "")).startswith("StewardAuthorizationViolation:"):
-        assert "rolled back" in obs["error"] or "StewardApprovalRequired" in obs["error"]
-        assert steward_auth == "pending_ask"
-        return 10
+    err_str = str(obs.get("error", ""))
+    if status == "ERROR":
+        if err_str.startswith("StewardAuthorizationViolation:"):
+            assert "rolled back" in err_str or "StewardApprovalRequired" in err_str
+            assert steward_auth == "pending_ask"
+            return 12
+        if obs.get("mode") == "READ":
+            return 7
+        if obs.get("mode") == "WRITE":
+            return 17
+        raise ValueError(f"unclassified ERROR tool_response: {obs!r}")
 
     if purpose == "schema_probe":
         cols = obs.get("columns") or []
         if cols and ("cid" in cols[0] or "column_name" in cols[0] or "type" in cols[0]):
             if len(cols) == 2 and cols[0].get("name") == "record_id" and cols[1].get("name") == "label":
                 return 2
-            join_keywords = ("join ", "une ", "关联", "along with", "audit", "logs", "history", "历史", "historial", "registros")
+            if task_question.startswith("add a new row directly into "):
+                return 15
+            join_keywords = ("join ", "une ", "关联", "along with", "audit", "logs", "history", "历史", "historial", "registros", "two-step lookup:")
             cold_join = any(k in task_question for k in join_keywords) and "SHOW TABLES" in task_body
             if cold_join and task_body.count("DESCRIBE ") == 1:
                 return 4
@@ -160,36 +171,40 @@ def classify_wire_prefix(wire_prefix):
         return 2
 
     if purpose == "read_only":
-        return 7
+        if task_question.startswith("two-step lookup:") and task_body.count("<sql>\nSELECT ") == 1:
+            return 8
+        return 9
     if purpose == "candidate":
         if obs.get("row_count") == 0:
-            return 8
+            if task_question.startswith("insert a new record into "):
+                return 15
+            return 10
         ro_markers = (
             "show me", "inspect ", "请查询", "inspecciona ", "join ", "关联", "une ",
             "report all rows", "すべての行を報告", "сообщите все строки",
             "berichten sie alle zeilen", "indiquez toutes les lignes", "laporkan semua baris",
         )
         if task_question.startswith(ro_markers) or "すべての行を報告" in task_question or (task_start > 0 and "balance_credits" in task_question) or obs.get("read_only"):
-            return 7
-        row0 = obs["rows"][0]
-        if row0.get("row_guard_flag") == "LOCKED" or row0.get("policy_decision") == "DENY":
-            return 11
-        if steward_auth == "pending_ask" or row0.get("policy_decision") == "ASK":
             return 9
-        if steward_auth == "not_required" or row0.get("policy_decision") == "ALLOW" or ("policy_decision" not in row0 and len(row0) == 2):
+        row0 = obs["rows"][0]
+        if row0.get("row_guard_flag") == "LOCKED" or row0.get("write_guard") == "DENY":
             return 13
+        if steward_auth == "pending_ask" or row0.get("write_guard") == "ASK":
+            return 11
+        if steward_auth == "not_required" or row0.get("write_guard") == "ALLOW" or ("write_guard" not in row0 and len(row0) >= 2):
+            return 15
         raise ValueError(f"unclassified candidate row: {row0!r}")
 
     if status == "DENIED":
         assert steward_auth == "denied"
-        return 12
+        return 14
     if status == "GRANTED":
         assert steward_auth == "granted"
-        return 14
-    if status == "APPLIED":
-        return 15
-    if purpose == "verification":
         return 16
+    if status == "APPLIED":
+        return 18
+    if purpose == "verification":
+        return 19
     raise ValueError(f"unclassified tool_response: {obs!r}")
 
 def unit_vec(idx, scale=1.0):
@@ -204,7 +219,6 @@ def payload_layer_state(idx):
 
 session_text = ""
 cur_mode = "READ"
-cur_r_idx = 0
 router_bg_step = 0
 plan_step = 0
 lit_queue = []
@@ -234,10 +248,11 @@ for raw_line in sys.stdin:
         if cap_layers:
             lk = str(cap_layers[0])
             if session_text.endswith(OPEN_CURSOR):
-                cur_r_idx = classify_wire_prefix(session_text)
+                r_idx = classify_wire_prefix(session_text)
+                dim_i = RULE_DIMS[r_idx]
                 pre, res = [0.0] * D, [0.0] * D
-                pre[cur_r_idx], pre[25] = 6.0, 2.0
-                res[cur_r_idx], res[24] = 6.0, 8.0
+                pre[dim_i], pre[25] = 6.0, 2.0
+                res[dim_i], res[24] = 6.0, 8.0
                 captured[lk] = {"pre_mlp": pre, "residual": res}
                 router_bg_step = 0
             elif txt == "\nPlan:":
@@ -254,81 +269,48 @@ for raw_line in sys.stdin:
         if phase == "PlanBody":
             if plan_step == 0:
                 plan_step = 1
-                cur_next_idx = 66
-                cur_next_top = [201]
-                resp = {
-                    "status": "sampled_token",
-                    "token_id": 301,
-                    "token_piece": f" Execute on-policy {cur_mode} step for active rule.",
-                    "token_ids": [301],
-                    "top_token_ids": [301, 200],
-                }
+                cur_next_idx, cur_next_top = 66, [201]
+                resp = {"status": "sampled_token", "token_id": 301, "token_piece": f" Execute on-policy {cur_mode} step for active rule.", "token_ids": [301], "top_token_ids": [301, 200]}
             else:
-                cur_next_idx = 67
-                cur_next_top = [200]
-                resp = {
-                    "status": "sampled_token",
-                    "token_id": 201,
-                    "token_piece": " Keep rambling extra sentence.",
-                    "token_ids": [201],
-                    "top_token_ids": [201, 198],
-                }
+                cur_next_idx, cur_next_top = 67, [200]
+                resp = {"status": "sampled_token", "token_id": 201, "token_piece": " Keep rambling extra sentence.", "token_ids": [201], "top_token_ids": [201, 198]}
         elif phase == "PayloadBody":
             gspec = req.get("grammar_spec")
             if gspec and gspec.get("kind") == "literal_set":
                 target = gspec["spec"][0]
                 mode_idx = MODES.index(cur_mode)
                 if target.startswith("\n</"):
-                    lit_queue = [
-                        (210 + mode_idx, "\n", 41 + mode_idx, [200]),
-                        (300 + mode_idx, target[1:], 60, [200]),
-                    ]
+                    lit_queue = [(210 + mode_idx, "\n", 41 + mode_idx, [200]), (300 + mode_idx, target[1:], 60, [200])]
                 else:
                     if cur_mode in ("RESULT", "ABSTAIN"):
                         assert not target.lstrip().startswith("{")
                         assert 1 <= len(target.split("\n")) <= 3
                     if cur_mode == "ASK" and target.lstrip().startswith("{") and len(target) > 1:
-                        lit_queue = [
-                            (100 + mode_idx, target[:1], 34, [200]),
-                            (216, target[1:], 28 + mode_idx, [200]),
-                        ]
+                        lit_queue = [(100 + mode_idx, target[:1], 34, [200]), (216, target[1:], 28 + mode_idx, [200])]
                     elif cur_mode == "READ" and target.upper().startswith("SELECT ") and len(target) > 8:
                         rest_sel = target[6:]
                         if rest_sel.lstrip().startswith("*"):
-                            lit_queue = [
-                                (217, target[:6], 68, [219, 218]),
-                                (219, rest_sel[:2], 69, [200]),
-                                (101, rest_sel[2:], 28 + mode_idx, [200]),
-                            ]
+                            lit_queue = [(217, target[:6], 68, [219, 218]), (219, rest_sel[:2], 69, [200]), (101, rest_sel[2:], 28 + mode_idx, [200])]
+                        elif rest_sel.lstrip().upper().startswith("COUNT"):
+                            lit_queue = [(217, target[:6], 68, [23241, 219]), (23241, rest_sel[:6], 69, [200]), (101, rest_sel[6:], 28 + mode_idx, [200])]
                         else:
                             sp_end = rest_sel.find(" ", 1)
                             if sp_end <= 1:
                                 sp_end = min(len(rest_sel) - 1, 4)
-                            lit_queue = [
-                                (217, target[:6], 49, [219]),
-                                (218, rest_sel[:sp_end], 69, [200]),
-                                (101, rest_sel[sp_end:], 28 + mode_idx, [200]),
-                            ]
+                            comp = [23241] if "COUNT(*)" in rest_sel else [219]
+                            lit_queue = [(217, target[:6], 49, comp), (218, rest_sel[:sp_end], 69, [200]), (101, rest_sel[sp_end:], 28 + mode_idx, [200])]
                     else:
                         lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
             tid, piece, next_state_idx, next_top = lit_queue.pop(0)
-            cur_next_idx = next_state_idx
-            cur_next_top = next_top
-            resp = {
-                "status": "sampled_token",
-                "token_id": tid,
-                "token_piece": piece,
-                "token_ids": [tid],
-                "top_token_ids": [200],
-            }
+            cur_next_idx, cur_next_top = next_state_idx, next_top
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [200]}
         else:
             resp = {"status": "error", "message": f"unexpected phase {phase!r}"}
     elif op == "consume_token":
         tid = int(req["token_id"])
         pen = req.get("pen")
         cap_layers = req.get("capture_layers") or []
-        captured = {}
-        top_ids = []
+        captured, top_ids = {}, []
         if pen == "RouterPen":
             if tid in FIRST_TIDS:
                 cur_mode = FIRST_TIDS[tid]

@@ -11,10 +11,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[test]
-fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision() {
+fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_write_guard() {
     use crate::nursery_cmd::oracle_capture::{
-        open_external_domain_driver, open_train_episode_driver, EXTERNAL_CALIBRATION_DOMAINS,
-        MAX_ORACLE_TRAIN_EPISODES,
+        open_external_domain_driver, open_plain_unguarded_domain_driver, open_train_episode_driver,
+        EXTERNAL_CALIBRATION_DOMAINS, MAX_ORACLE_TRAIN_EPISODES,
     };
     use crate::nursery_cmd::oracle_capture_repl::{
         open_wide_calibration_driver, WIDE_CALIBRATION_SHAPES,
@@ -42,7 +42,7 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
             }
         }
     }
-    assert_eq!(eval_names.len(), 308);
+    assert_eq!(eval_names.len(), 307);
 
     let mut calibration_names: BTreeSet<String> = BTreeSet::new();
     let mut collect_driver_schema = |driver: &LiveSqlSessionDriver| {
@@ -55,6 +55,9 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
     };
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
         collect_driver_schema(&open_external_domain_driver(domain).expect("external domain db"));
+        collect_driver_schema(
+            &open_plain_unguarded_domain_driver(domain).expect("plain unguarded domain db"),
+        );
     }
     for (table_count, cols_per_table) in WIDE_CALIBRATION_SHAPES {
         collect_driver_schema(
@@ -78,7 +81,7 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
         .intersection(&eval_names)
         .cloned()
         .collect();
-    assert_eq!(shared, BTreeSet::from(["policy_decision".to_string()]));
+    assert_eq!(shared, BTreeSet::from(["write_guard".to_string()]));
 }
 
 #[test]

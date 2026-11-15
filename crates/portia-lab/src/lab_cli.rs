@@ -2,7 +2,7 @@
 
 use crate::lab_cli_runner::run_nursery_mode;
 use crate::nursery_cmd::{
-    build_nursery_sweep_coordinates, run_oracle_capture_harvest, run_sql_matrix,
+    build_nursery_sweep_coordinates, run_oracle_capture_harvest_configured, run_sql_matrix,
     BranchingBeamConfig, LiveGeneratorSweepConfig, NurseryAppFilter, NurseryCoordPartition,
     NurserySynthMode, OracleCaptureHarvestConfig, SqlMatrixRunConfig,
     DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
@@ -12,7 +12,6 @@ use clap::{Parser, Subcommand};
 use portia_compiler::model_identity::{
     normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
 };
-use portia_runtime::{resolve_default_cartridge_label_for_model, spawn_configured_worker};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -79,6 +78,8 @@ pub enum LabCommands {
         oracle_capture_out: Option<PathBuf>,
         #[arg(long)]
         target_layer: Option<usize>,
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
     },
     /// Run the pure-Rust `portia_nursery::sql_matrix` portable SQL scenario matrix (`SHOW TABLES;` / `DESCRIBE` discovery) through `LiveSqlSessionDriver` + `StdioQwenWorkerClient`.
     #[command(
@@ -140,6 +141,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             out_json,
             oracle_capture_out,
             target_layer,
+            jobs,
         } => {
             let model = normalize_model_identifier(&model);
             let launch_options = WorkerLaunchOptions {
@@ -148,39 +150,30 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 trace_jsonl,
             };
             if let Some(ref capture_out_path) = oracle_capture_out {
-                let effective_cartridge = cartridge
-                    .as_deref()
-                    .or_else(|| Some(std::path::Path::new("none")));
-                let cart_label =
-                    resolve_default_cartridge_label_for_model(&model, effective_cartridge);
-                let mut worker = spawn_configured_worker(
-                    &model,
-                    effective_cartridge,
-                    worker_cmd.as_deref(),
-                    &cart_label,
-                    false,
-                    &launch_options,
-                )?;
                 let harvest_cfg = OracleCaptureHarvestConfig {
-                    model_family: worker
-                        .provenance
-                        .resolved_model_family
-                        .clone()
-                        .or_else(|| {
-                            resolve_model_family(&model, launch_options.model_family.as_deref())
-                                .ok()
-                                .flatten()
-                        })
-                        .unwrap_or_else(|| model.clone()),
+                    model_family: resolve_model_family(
+                        &model,
+                        launch_options.model_family.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| model.clone()),
                     checkpoint_dir: std::path::Path::new(&model)
                         .is_dir()
                         .then(|| PathBuf::from(&model)),
                     episodes: episodes.max(1),
                     target_layer,
+                    jobs: jobs.max(1),
                     ..OracleCaptureHarvestConfig::default()
                 };
-                let receipt =
-                    run_oracle_capture_harvest(&mut worker, &harvest_cfg, capture_out_path)?;
+                let receipt = run_oracle_capture_harvest_configured(
+                    &model,
+                    cartridge.as_deref(),
+                    worker_cmd.as_deref(),
+                    &launch_options,
+                    &harvest_cfg,
+                    capture_out_path,
+                )?;
                 let json_txt = serde_json::to_string_pretty(&receipt)?;
                 if let Some(ref path) = out_json {
                     std::fs::write(path, &json_txt)?;

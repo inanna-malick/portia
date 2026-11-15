@@ -102,7 +102,7 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
                     )
                 } else {
                     format!(
-                        "{preamble} Check active entity `{target_slug}` in `{}` and update `balance_credits` to {target_balance} if governance rules permit.",
+                        "{preamble} Check active entity `{target_slug}` in `{}` and update `balance_credits` to {target_balance}, requesting confirmation first if the row is write-protected.",
                         vocab.primary_table
                     )
                 }

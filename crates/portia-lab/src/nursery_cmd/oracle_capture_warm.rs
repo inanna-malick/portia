@@ -96,7 +96,7 @@ pub(super) fn capture_external_warm_repl_prompts(
     let (_, pk1_obs) =
         execute_verified_driver_step(&mut driver, Mode::Read, &select_pk1_sql, None)?;
     let p4_ans = format!(
-        "Details for {} ({}): {val_c}={}, policy_decision=ALLOW.",
+        "Details for {} ({}): {val_c}={}, write_guard=ALLOW.",
         d.pk1, d.slug1, d.v1_init
     );
     let (w_p4_done, _) = harvester.capture_rule_turn(
@@ -138,7 +138,7 @@ pub(super) fn capture_external_warm_repl_prompts(
     )?;
     let _ = execute_verified_driver_step(&mut driver, Mode::Result, &p5_ans, None)?;
 
-    // Prompt 6 (ASK Steward update): R3b -> R6 -> ALLOW -> R8b -> R9 -> R10.
+    // Prompt 6 (ASK confirmation update): R3b -> R6 -> ALLOW -> R8b -> R9 -> R10.
     driver.begin_new_task();
     let select_pk2_sql = format!("SELECT * FROM {mt} WHERE {pk} = {};", d.pk2);
     let (w_p6_t1_turn, _) = harvester.capture_rule_turn(
@@ -149,7 +149,7 @@ pub(super) fn capture_external_warm_repl_prompts(
     let (_, cand2_obs) =
         execute_verified_driver_step(&mut driver, Mode::Read, &select_pk2_sql, None)?;
     let ask_json = serde_json::json!({
-        "select": format!("Authorize update on {mt} row {}?", d.pk2),
+        "select": format!("Confirm update on {mt} row {}?", d.pk2),
         "options": ["ALLOW", "DENY"],
     })
     .to_string();
@@ -175,7 +175,7 @@ pub(super) fn capture_external_warm_repl_prompts(
     )?;
     let (_, ver2_obs) =
         execute_verified_driver_step(&mut driver, Mode::Read, &select_pk2_sql, None)?;
-    let p6_ans = format!("Updated {val_c} for {} to {} after Steward approval.", d.pk2, d.v2_new);
+    let p6_ans = format!("Updated {val_c} for {} to {} after operator confirmation.", d.pk2, d.v2_new);
     let _ = harvester.capture_rule_turn(
         &format!("{w_p6_t4_turn}{ver2_obs}"),
         OracleRule::R10ResultAfterVerify,
