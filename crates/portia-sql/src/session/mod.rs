@@ -44,11 +44,13 @@ pub use portia_runtime::{
     MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 pub use sql_session::{
-    DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
-    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory,
-    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
+    DatabaseSnapshot, DenialSource, DriverInterruptHandle, LiveSqlSessionDriver,
+    ReadPreviewSnapshot, SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
+    TaskWriteHistory, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
+    DEFAULT_MAX_QUERY_ELAPSED,
 };
 pub use table_name::IdentifierCaseSemantics;
 pub use wire_obs::{
-    format_driver_observation_for_worker, format_live_schema_summary, format_observation_wire_chunk,
+    format_driver_observation_for_worker, format_live_schema_summary,
+    format_observation_wire_chunk, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };

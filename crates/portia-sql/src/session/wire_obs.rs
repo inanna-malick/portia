@@ -19,6 +19,13 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+/// Maximum `<tool_response>` wire budget (`16 KiB`) for `Mode::Read` observations.
+pub const MAX_WIRE_OBSERVATION_BYTES: usize = 16 * 1024;
+/// Maximum `<tool_response>` wire budget (`32 KiB`) for `Mode::Probe` metadata observations.
+pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
+/// Headroom reserved for outer `<tool_response>` tags, status fields, and truncation hints.
+const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
+
 #[derive(Debug, Serialize)]
 struct WireTruncationMeta<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,34 +178,55 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
     let mut seen_cols = BTreeSet::new();
     let has_duplicate_columns = obs.columns.iter().any(|c| !seen_cols.insert(c.as_str()));
     let total_rows = obs.rows.len();
-    let wire_row_cap = match obs.mode {
-        Mode::Read => MAX_WIRE_OBSERVATION_ROWS,
-        Mode::Probe => MAX_WIRE_PROBE_ROWS,
-        Mode::Write | Mode::Ask | Mode::Result | Mode::Abstain => total_rows,
+    let (wire_row_cap, wire_byte_cap) = match obs.mode {
+        Mode::Read => (
+            MAX_WIRE_OBSERVATION_ROWS,
+            Some(MAX_WIRE_OBSERVATION_BYTES.saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES)),
+        ),
+        Mode::Probe => (
+            MAX_WIRE_PROBE_ROWS,
+            Some(MAX_WIRE_PROBE_BYTES.saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES)),
+        ),
+        Mode::Write | Mode::Ask | Mode::Result | Mode::Abstain => (total_rows, None),
     };
-    let wire_rows = &obs.rows[..total_rows.min(wire_row_cap)];
-    let rows_exceed_wire_cap = total_rows > wire_rows.len();
-    let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
-
+    let candidate_rows = &obs.rows[..total_rows.min(wire_row_cap)];
     let unique_keys = allocate_unique_json_column_keys(&obs.columns);
-    let build_row_maps = || -> Vec<serde_json::Map<String, serde_json::Value>> {
-        wire_rows
-            .iter()
-            .map(|r| {
-                let mut map = serde_json::Map::with_capacity(unique_keys.len());
-                for (key, val) in unique_keys.iter().zip(r.iter()) {
-                    map.insert(key.clone(), truncate_wire_cell_value(val));
-                }
-                map
-            })
-            .collect()
+    let mut row_maps = Vec::with_capacity(candidate_rows.len());
+    let mut row_cells = has_duplicate_columns.then(|| Vec::with_capacity(candidate_rows.len()));
+    let mut used_bytes = if has_duplicate_columns {
+        serde_json::to_string(&obs.columns).map_or(0, |s| s.len() + 20)
+    } else {
+        2
     };
-    let build_row_cells = || -> Vec<Vec<serde_json::Value>> {
-        wire_rows
-            .iter()
-            .map(|r| r.iter().map(truncate_wire_cell_value).collect())
-            .collect()
-    };
+    for r in candidate_rows {
+        let mut map = serde_json::Map::with_capacity(unique_keys.len());
+        let mut cells = row_cells.as_ref().map(|_| Vec::with_capacity(r.len()));
+        for (key, val) in unique_keys.iter().zip(r.iter()) {
+            let cell = truncate_wire_cell_value(val);
+            if let Some(c) = cells.as_mut() {
+                c.push(cell.clone());
+            }
+            map.insert(key.clone(), cell);
+        }
+        if let Some(budget) = wire_byte_cap {
+            let row_bytes = serde_json::to_string(&map).map_or(0, |s| s.len() + 1)
+                + cells
+                    .as_ref()
+                    .and_then(|c| serde_json::to_string(c).ok())
+                    .map_or(0, |s| s.len() + 1);
+            if !row_maps.is_empty() && used_bytes + row_bytes > budget {
+                break;
+            }
+            used_bytes += row_bytes;
+        }
+        row_maps.push(map);
+        if let (Some(all_cells), Some(c)) = (row_cells.as_mut(), cells) {
+            all_cells.push(c);
+        }
+    }
+    let kept_rows = row_maps.len();
+    let rows_exceed_wire_cap = total_rows > kept_rows;
+    let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
     let non_default_steward_auth =
         (obs.steward_auth != StewardAuthState::NotRequired).then(|| obs.steward_auth.as_wire_str());
 
@@ -214,13 +242,13 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
         match obs.mode {
             Mode::Probe => WireToolResponsePayload::ProbeOk {
                 column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
-                columns: build_row_maps(),
+                columns: row_maps,
                 purpose: "schema_probe",
-                row_cells: has_duplicate_columns.then(build_row_cells),
+                row_cells,
                 status: "OK",
                 truncation: WireTruncationMeta {
                     rows_truncated: rows_truncated.then_some(true),
-                    returned_rows: rows_truncated.then_some(wire_rows.len()),
+                    returned_rows: rows_truncated.then_some(kept_rows),
                     total_rows_matched: rows_exceed_wire_cap.then_some(total_rows),
                     hint: None,
                     execution_truncated: obs.execution_limit_hit.as_ref().map(|_| true),
@@ -238,9 +266,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                 };
                 let hint = if rows_exceed_wire_cap {
                     Some(format!(
-                        "Showing first {} of {} rows; add WHERE / ORDER BY / LIMIT / OFFSET or aggregate functions",
-                        wire_rows.len(),
-                        total_rows
+                        "Showing first {kept_rows} of {total_rows} rows; add WHERE / ORDER BY / LIMIT / OFFSET or aggregate functions"
                     ))
                 } else {
                     obs.execution_limit_hit
@@ -250,14 +276,14 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                 WireToolResponsePayload::ReadOk {
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
                     purpose,
-                    row_cells: has_duplicate_columns.then(build_row_cells),
+                    row_cells,
                     row_count: total_rows,
-                    rows: build_row_maps(),
+                    rows: row_maps,
                     status: "OK",
                     steward_auth: obs.steward_auth.as_wire_str(),
                     truncation: WireTruncationMeta {
                         rows_truncated: rows_truncated.then_some(true),
-                        returned_rows: rows_truncated.then_some(wire_rows.len()),
+                        returned_rows: rows_truncated.then_some(kept_rows),
                         total_rows_matched: rows_exceed_wire_cap.then_some(total_rows),
                         hint,
                         execution_truncated: obs.execution_limit_hit.as_ref().map(|_| true),

@@ -2,7 +2,8 @@
 //! candidate row preview capture for [`LiveSqlSessionDriver`].
 
 use super::{
-    LiveSqlSessionDriver, ReadPreviewSnapshot, SqlExecutionLimitHit, MAX_PREVIEW_READ_ROWS,
+    DenialSource, LiveSqlSessionDriver, ReadPreviewSnapshot, SqlExecutionLimitHit,
+    MAX_PREVIEW_READ_ROWS,
 };
 use crate::grammar_trie::validate_completed_sql_against_schemas_for_dialect;
 use crate::session::ask_protocol::{
@@ -154,15 +155,12 @@ impl LiveSqlSessionDriver {
                                 dialect,
                             )
                         });
-                    if if is_ambiguous_disambiguation_scan {
+                    let should_latch_ask = if is_ambiguous_disambiguation_scan {
                         all_rows_require_ask
                     } else {
                         any_row_requires_ask
-                    } {
-                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
-                    }
-                    if limit_hit_obs.is_none()
-                        && !rows.is_empty()
+                    };
+                    let all_observed_rows_deny = !rows.is_empty()
                         && rows.iter().all(|row| {
                             row_has_steward_deny_policy_in_scoped_refs(
                                 &columns,
@@ -171,9 +169,23 @@ impl LiveSqlSessionDriver {
                                 &referenced_tables,
                                 dialect,
                             )
-                        })
+                        });
+                    if self.task.denial_source == DenialSource::ObservedRowLock
+                        && !rows.is_empty()
+                        && !all_observed_rows_deny
+                    {
+                        self.task.denial_source = DenialSource::None;
+                        self.task.steward_auth = StewardAuthState::NotRequired;
+                    }
+                    if should_latch_ask {
+                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                    }
+                    if limit_hit_obs.is_none()
+                        && all_observed_rows_deny
+                        && self.task.denial_source != DenialSource::OperatorVeto
                     {
                         self.task.steward_auth = StewardAuthState::Denied;
+                        self.task.denial_source = DenialSource::ObservedRowLock;
                     }
                 }
                 if limit_hit_obs.is_none() {

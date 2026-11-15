@@ -132,12 +132,26 @@ impl TaskWriteHistory {
     }
 }
 
+/// Causal provenance of a task-local Steward denial (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DenialSource {
+    #[default]
+    None,
+    /// Latest `SELECT` (or `SAVEPOINT` rollback) hit a hard `'DENY'`/`'LOCKED'` row:
+    /// seals `Mode::Write` and `Mode::Ask`, while keeping `Mode::Result` and `Mode::Probe` legal!
+    ObservedRowLock,
+    /// Human operator explicitly replied `DENY` to `[MODE: ASK]`:
+    /// terminal veto sealing `Mode::Write`, `Mode::Ask`, `Mode::Result`, and `Mode::Probe`.
+    OperatorVeto,
+}
+
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
     pub writes: TaskWriteHistory,
     pub db_reads_executed: u64,
     pub steward_auth: StewardAuthState,
+    pub denial_source: DenialSource,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_verification_tables: BTreeSet<TableName>,

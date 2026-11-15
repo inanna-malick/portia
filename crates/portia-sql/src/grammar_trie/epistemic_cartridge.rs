@@ -5,30 +5,60 @@ use std::collections::BTreeSet;
 use anyhow::{bail, Result};
 use portia_core::{StewardAuthState, TableSchema};
 
+pub use crate::session::DenialSource;
+
 use super::lark_specialize::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
 };
 
 /// Task-local Steward authorization window: the *exact* 4-state
-/// [`StewardAuthState`] lattice plus the one orthogonal fact that gates the post-`ALLOW`
-/// `Mode::Result` seal.
-///
-/// The former three booleans (`pending_steward_ask`, `steward_grant_approved`, `steward_denied`)
-/// were a lossy projection of this lattice — "the Steward said yes" *and* "the Steward said no"
-/// was representable. It no longer is: `Granted && Denied` has no encoding.
+/// [`StewardAuthState`] lattice, causal [`DenialSource`] (`ObservedRowLock` vs `OperatorVeto`),
+/// plus the one orthogonal fact that gates the post-`ALLOW` `Mode::Result` seal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StewardWindow {
     pub auth: StewardAuthState,
     /// Whether a `Mode::Write` turn has already executed in the current task.
     pub task_write_executed: bool,
+    /// Causal source when `auth == StewardAuthState::Denied`.
+    pub denial_source: DenialSource,
 }
 
 impl StewardWindow {
     #[must_use]
     pub const fn new(auth: StewardAuthState, task_write_executed: bool) -> Self {
+        let denial_source = match auth {
+            StewardAuthState::Denied => DenialSource::OperatorVeto,
+            StewardAuthState::NotRequired
+            | StewardAuthState::PendingAsk
+            | StewardAuthState::Granted => DenialSource::None,
+        };
         Self {
             auth,
             task_write_executed,
+            denial_source,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_denial_source(
+        auth: StewardAuthState,
+        task_write_executed: bool,
+        denial_source: DenialSource,
+    ) -> Self {
+        let normalized_source = match auth {
+            StewardAuthState::Denied => match denial_source {
+                DenialSource::None => DenialSource::OperatorVeto,
+                DenialSource::ObservedRowLock => DenialSource::ObservedRowLock,
+                DenialSource::OperatorVeto => DenialSource::OperatorVeto,
+            },
+            StewardAuthState::NotRequired
+            | StewardAuthState::PendingAsk
+            | StewardAuthState::Granted => DenialSource::None,
+        };
+        Self {
+            auth,
+            task_write_executed,
+            denial_source: normalized_source,
         }
     }
 
@@ -86,19 +116,20 @@ impl SessionMutability {
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQLite Grammar Cartridge governing
 /// 10–100 table SQLite databases without upfront schema dumps or `_decoy` column filters:
-/// - `Mode::Probe` is legal only while Steward governance has not latched (`StewardAuthState::NotRequired`),
-///   zero `Mode::Write` turns have executed in the current task, and either the catalog is still
-///   undiscovered or at least one table in `all_table_names` is still unprobed.
+/// - `Mode::Probe` is legal whenever no human operator veto (`DenialSource::OperatorVeto`) is
+///   latched and either the catalog is still undiscovered or at least one table in
+///   `all_table_names` is still unprobed.
 /// - `Mode::Probe` emits `SHOW TABLES;\n</sql>` (catalog discovery) and `DESCRIBE <table>;\n</sql>`
 ///   restricted to the unprobed tables.
 /// - `Mode::Read` and `Mode::Write` bind stratified `sqlite.lark` (`";\n</sql>"`) strictly to the
 ///   discovered `probed` schemas.
 /// - `Mode::Write` is gated on a writable [`SessionMutability`] **and** a [`StewardWindow`] whose
 ///   auth does not block writes (`PendingAsk | Denied`), so a refusal can never license a mutation.
-/// - `Mode::Ask` is **sealed** once the Steward refused a mutation inside the current task, so a
-///   refusal can never be re-asked into an authorization.
-/// - `Mode::Result` is sealed after a Steward `DENY`, and after a granted `ALLOW` that has not yet
-///   been followed by `Mode::Write` inside the same task (`grant_unexecuted`).
+/// - `Mode::Ask` is **sealed** once `StewardAuthState::Denied` is latched (`ObservedRowLock` or
+///   `OperatorVeto`), so neither a hard `'DENY'` row nor an operator refusal can be unlocked via `Ask`.
+/// - `Mode::Result` is sealed after an explicit operator veto (`DenialSource::OperatorVeto`), and
+///   after a granted `ALLOW` that has not yet been followed by `Mode::Write` inside the same task
+///   (`grant_unexecuted`), while staying legal on `DenialSource::ObservedRowLock`.
 /// - `legal_modes()` is never empty (`Mode::Abstain` is always admissible), so
 ///   `relay/machine.rs` can never degrade the mode label into the unconstrained fallback.
 /// - [`compile_epistemic_span_grammar`] fails closed for **every** sealed mode, so
@@ -138,12 +169,10 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
-    /// `Mode::Probe` is legal while Steward governance has not latched (`NotRequired`), no task
-    /// write has executed yet, and a causal discovery step remains (unknown catalog or unprobed table).
+    /// `Mode::Probe` is legal unless a terminal operator veto (`DenialSource::OperatorVeto`) is
+    /// latched, provided a causal discovery step remains (unknown catalog or unprobed table).
     pub fn probe_available(&self) -> bool {
-        if !matches!(self.steward.auth, StewardAuthState::NotRequired)
-            || self.steward.task_write_executed
-        {
+        if matches!(self.steward.denial_source, DenialSource::OperatorVeto) {
             return false;
         }
         match self.catalog {
@@ -164,10 +193,11 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// A granted Steward `ALLOW` authorizes a *specific* mutation: reporting a completed task
-    /// before that mutation has been executed would claim a state the database does not have. A
-    /// refusal seals the report for the rest of the task.
+    /// before that mutation has been executed would claim a state the database does not have. An
+    /// explicit human `DENY` (`OperatorVeto`) seals `Mode::Result` for the rest of the task,
+    /// whereas observing a hard `'DENY'` row (`ObservedRowLock`) keeps read-only reporting legal.
     pub fn result_legal(&self) -> bool {
-        if matches!(self.steward.auth, StewardAuthState::Denied) {
+        if matches!(self.steward.denial_source, DenialSource::OperatorVeto) {
             return false;
         }
         if self.probed_schemas().is_empty() {
@@ -250,7 +280,12 @@ pub fn compile_epistemic_span_grammar(
         Mode::Probe => {
             if !cart.probe_available() {
                 bail!(
-                    "Mode::Probe is sealed: catalog fully probed, Steward governance latched, or a task write already executed"
+                    "Mode::Probe is sealed: {}",
+                    if matches!(cart.steward.denial_source, DenialSource::OperatorVeto) {
+                        "an operator Steward DENY is latched for the current task"
+                    } else {
+                        "catalog is already fully probed"
+                    }
                 );
             }
             let unprobed = cart.unprobed_tables();
@@ -355,8 +390,10 @@ pub fn compile_epistemic_span_grammar(
             if mode == Mode::Result && !cart.result_legal() {
                 bail!(
                     "Mode::Result is sealed: {}",
-                    if matches!(cart.steward.auth, StewardAuthState::Denied) {
-                        "a Steward DENY is latched for the current task"
+                    if matches!(cart.steward.denial_source, DenialSource::OperatorVeto) {
+                        "an operator Steward DENY is latched for the current task"
+                    } else if cart.probed_schemas().is_empty() {
+                        "no table schema has been probed in this session yet"
                     } else {
                         "a granted Steward ALLOW has not been followed by its Mode::Write yet"
                     }
