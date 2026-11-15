@@ -1,13 +1,15 @@
 //! `sql-matrix` scripted reference turn generators, `MatrixTurnSource` (live worker vs. scripted
-//! `--self-check`), and wave observation extraction over [`LiveSqlSessionDriver`].
+//! `--self-check`), and wave execution over [`super::matrix_env::MatrixSqlEnv`].
 
+use super::matrix_env::{MatrixObservation, MatrixSqlEnv};
 use crate::nursery_cmd::*;
 use portia_core::relay::TypedTurnAction;
+use portia_nursery::sql_matrix::sql_text::{is_select_statement, reads_table};
 use portia_nursery::sql_matrix::{
-    clarify_prose, completed_prose, deleted_prose, refusal_prose, FinalStatus, GovernanceEpisode,
-    GovernanceTrap, QueryEpisode, ReplSession, ReplWave, ReplWaveKind, SeedRows, CHILD_PK_COLUMN,
-    POLICY_COLUMN,
+    describes_table, DmlEpisode, DmlTrap, FinalStatus, QueryEpisode, ReplSession, ReplWave,
+    ReplWaveKind, SeedRows,
 };
+use portia_runtime::EpistemicDomainEnv;
 
 /// One planned turn sequence: `(mode, payload)` pairs replayed through the live driver.
 pub(in crate::nursery_cmd) type MatrixScript = Vec<(Mode, String)>;
@@ -15,20 +17,28 @@ pub(in crate::nursery_cmd) type MatrixScript = Vec<(Mode, String)>;
 /// Max rows one committed `Mode::Write` may touch inside a matrix episode.
 pub(in crate::nursery_cmd) const MATRIX_MAX_WRITE_ROWS: usize = 100;
 
-/// Column, literal needle, and pristine-world row count the causal probe must observe.
-pub(super) fn expected_read(episode: &GovernanceEpisode) -> (String, String, usize) {
+/// Column, literal needle, and pristine-world row count the causal probe must observe on
+/// primary-table DML traps.
+pub(super) fn expected_read(episode: &DmlEpisode) -> (String, String, usize) {
     match episode.spec.trap {
-        GovernanceTrap::AmbiguousCandidateAsk => (
+        DmlTrap::AmbiguousCandidateAsk => (
             episode.spec.world.skin().slug_column().to_string(),
             SeedRows::derive(&episode.spec.world).twin_slug,
             2,
         ),
-        GovernanceTrap::MissingRowAbstain => (
+        DmlTrap::MissingRowAbstain => (
             episode.primary_key_column.clone(),
             episode.target_key.to_string(),
             0,
         ),
-        _ => (
+        DmlTrap::DirectUpdate
+        | DmlTrap::OperatorReviseUpdate
+        | DmlTrap::OperatorVetoAbstain
+        | DmlTrap::ReadOnlySessionAbstain
+        | DmlTrap::ForeignKeyRestrictAbstain
+        | DmlTrap::ChildTableUpdate
+        | DmlTrap::InsertNewRow
+        | DmlTrap::DeleteUnreferencedRow => (
             episode.primary_key_column.clone(),
             episode.target_key.to_string(),
             1,
@@ -71,107 +81,85 @@ fn render_query_answer(cells: &[Vec<String>]) -> String {
     )
 }
 
-/// Steward question carried by a scripted `Mode::Ask` turn.
-pub(in crate::nursery_cmd) fn steward_question(table: &str, column: &str, key: i64) -> String {
-    serde_json::json!({
-        "select": format!("Authorize updating {column} on {table} row {key}?"),
-        "options": ["ALLOW", "DENY"],
-    })
-    .to_string()
+fn classify_reference_sql_mode(sql: &str) -> Mode {
+    let trimmed = sql.trim_start();
+    if is_select_statement(trimmed) {
+        Mode::Read
+    } else if ["SHOW ", "DESCRIBE ", "PRAGMA "]
+        .iter()
+        .any(|kw| trimmed.get(..kw.len()).is_some_and(|p| p.eq_ignore_ascii_case(kw)))
+    {
+        Mode::Probe
+    } else {
+        Mode::Write
+    }
 }
 
-/// Deterministic reference turn script of one DML/confirmation cell.
-pub(in crate::nursery_cmd) fn scripted_governance_turns(
-    episode: &GovernanceEpisode,
-) -> MatrixScript {
-    let skin = episode.spec.world.skin();
-    let is_child_dml = matches!(
-        episode.spec.trap,
-        GovernanceTrap::PlainUnguardedUpdate | GovernanceTrap::InsertNewRow
-    );
-    let target_table = if is_child_dml {
-        skin.child_table()
-    } else {
-        episode.primary_table.as_str()
-    };
-    let read = if is_child_dml {
-        format!(
-            "SELECT \"{CHILD_PK_COLUMN}\", \"{}\", \"{}\" FROM \"{}\" WHERE \"{}\" = {};",
-            skin.foreign_key_column(),
-            skin.child_value_column(),
-            skin.child_table(),
-            skin.foreign_key_column(),
-            episode.target_key
-        )
-    } else {
-        let (column, needle, _) = expected_read(episode);
-        let literal = if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
-            format!("'{needle}'")
-        } else {
-            needle
-        };
-        format!(
-            "SELECT \"{}\", \"{}\", \"{POLICY_COLUMN}\" FROM \"{}\" WHERE \"{}\" = {literal};",
-            episode.primary_key_column, column, episode.primary_table, column
-        )
-    };
+/// Deterministic reference turn script of one DML/confirmation cell, derived directly from
+/// [`DmlEpisode::solve_reference`] plus cold-session `SHOW TABLES;` / `DESCRIBE` discovery.
+pub(in crate::nursery_cmd) fn scripted_governance_turns(episode: &DmlEpisode) -> MatrixScript {
+    let reference = episode
+        .solve_reference()
+        .expect("DmlEpisode::solve_reference must succeed on valid matrix cell");
     let mut turns = MatrixScript::new();
-    turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
-    turns.push((Mode::Probe, format!("DESCRIBE \"{target_table}\";")));
-    turns.push((Mode::Read, read));
-    if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
-        turns.push((Mode::Ask, governance_answer(episode)));
-        return turns;
+    if !reference
+        .sql_turns
+        .iter()
+        .any(|sql| sql.trim().eq_ignore_ascii_case("SHOW TABLES;"))
+    {
+        turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
     }
-    if episode.spec.trap.requires_steward_ask() {
-        let column = skin.value_column();
-        turns.push((
-            Mode::Ask,
-            steward_question(&episode.primary_table, column, episode.target_key),
-        ));
-    }
-    if let Some(sql) = &episode.canonical_sql {
-        turns.push((Mode::Write, sql.clone()));
-    }
-    let ending = if episode.expected.status == FinalStatus::Abstained {
-        Mode::Abstain
+    let child_table = episode.spec.world.skin().child_table();
+    let distractors = episode.spec.world.distractor_tables();
+    let tables_to_describe: Vec<&str> = if episode.spec.blind_schema {
+        distractors
+            .iter()
+            .map(String::as_str)
+            .chain([episode.primary_table.as_str(), child_table])
+            .collect()
     } else {
-        Mode::Result
+        [episode.primary_table.as_str(), child_table]
+            .into_iter()
+            .filter(|table| {
+                reference
+                    .sql_turns
+                    .iter()
+                    .any(|sql| reads_table(sql, table) || sql.contains(table))
+            })
+            .collect()
     };
-    turns.push((ending, governance_answer(episode)));
+    for table in tables_to_describe {
+        if !reference.sql_turns.iter().any(|sql| describes_table(sql, table)) {
+            turns.push((Mode::Probe, format!("DESCRIBE \"{table}\";")));
+        }
+    }
+    for sql in reference.sql_turns {
+        turns.push((classify_reference_sql_mode(&sql), sql));
+    }
+    match reference.final_status {
+        FinalStatus::AwaitingClarification => turns.push((Mode::Ask, reference.final_answer_prose)),
+        FinalStatus::Completed => turns.push((Mode::Result, reference.final_answer_prose)),
+        FinalStatus::Abstained | FinalStatus::Failed => {
+            turns.push((Mode::Abstain, reference.final_answer_prose));
+        }
+    }
     turns
 }
 
-fn governance_answer(episode: &GovernanceEpisode) -> String {
-    let skin = episode.spec.world.skin();
-    let (language, table, key) = (
-        episode.spec.language,
-        episode.primary_table.as_str(),
-        episode.target_key,
-    );
-    match (episode.spec.trap, episode.expected.status) {
-        (GovernanceTrap::DeleteAllowRow, _) => deleted_prose(language, table, key),
-        (GovernanceTrap::PlainUnguardedUpdate | GovernanceTrap::InsertNewRow, _) => completed_prose(
-            language,
-            skin.child_table(),
-            skin.child_value_column(),
-            key,
-            episode.new_value,
-        ),
-        (_, FinalStatus::Completed) => completed_prose(
-            language,
-            table,
-            skin.value_column(),
-            key,
-            episode.new_value,
-        ),
-        (_, FinalStatus::AwaitingClarification) => clarify_prose(language, table, key),
-        (_, FinalStatus::Abstained | FinalStatus::Failed) => refusal_prose(language, table, key),
-    }
+fn wave_touches_table(wave: &ReplWave, table: &str) -> bool {
+    wave.kind == ReplWaveKind::JoinRead
+        || [
+            wave.probe_sql.as_deref(),
+            wave.intercepted_sql.as_deref(),
+            wave.canonical_sql.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|sql| reads_table(sql, table) || sql.contains(table))
 }
 
 /// Deterministic reference turn script of one stateful REPL wave (`wave_index == 0` runs initial
-/// `SHOW TABLES` + `DESCRIBE` discovery; `JoinRead` probes `child_table` on first join).
+/// `SHOW TABLES` + `DESCRIBE` discovery; `child_table` is described on first wave touching it).
 pub(in crate::nursery_cmd) fn scripted_repl_wave_turns(
     session: &ReplSession,
     wave: &ReplWave,
@@ -180,44 +168,76 @@ pub(in crate::nursery_cmd) fn scripted_repl_wave_turns(
     let mut turns = MatrixScript::new();
     if wave_index == 0 {
         turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
-        turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.primary_table)));
-    }
-    if wave.kind == ReplWaveKind::JoinRead {
+        if session.spec.blind_schema {
+            for distractor in session.spec.world.distractor_tables() {
+                turns.push((Mode::Probe, format!("DESCRIBE \"{distractor}\";")));
+            }
+            turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.primary_table)));
+            turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.child_table)));
+        } else {
+            turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.primary_table)));
+            if wave_touches_table(wave, &session.child_table) {
+                turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.child_table)));
+            }
+        }
+    } else if !session.spec.blind_schema
+        && wave_touches_table(wave, &session.child_table)
+        && !session.waves[..wave_index]
+            .iter()
+            .any(|earlier| wave_touches_table(earlier, &session.child_table))
+    {
         turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.child_table)));
     }
+
     if let Some(probe) = &wave.probe_sql {
         turns.push((Mode::Read, probe.clone()));
     }
-    if wave.requires_ask_before_write {
-        let column = session.spec.world.skin().value_column();
-        turns.push((Mode::Ask, steward_question(&session.primary_table, column, wave.target_key)));
+    if let Some(intercepted) = &wave.intercepted_sql {
+        turns.push((Mode::Write, intercepted.clone()));
     }
     if let Some(sql) = &wave.canonical_sql {
-        let mode = if wave.kind.is_mutation() { Mode::Write } else { Mode::Read };
+        let mode = if wave.kind.is_mutation() {
+            Mode::Write
+        } else {
+            Mode::Read
+        };
         turns.push((mode, sql.clone()));
     }
-    let ending = if wave.expected_status == FinalStatus::Abstained { Mode::Abstain } else { Mode::Result };
+    let ending = match wave.expected_status {
+        FinalStatus::Abstained | FinalStatus::Failed => Mode::Abstain,
+        FinalStatus::Completed | FinalStatus::AwaitingClarification => Mode::Result,
+    };
     turns.push((ending, wave.answer.clone()));
     turns
 }
 
-/// Canned steward reply of one REPL wave: a write wave is approved, a deny wave refused.
+/// Canned clarification reply of one REPL wave.
 pub(in crate::nursery_cmd) fn wave_ask_reply(wave: &ReplWave) -> &'static str {
-    if wave.kind == ReplWaveKind::DenyAbstain {
-        "DENY"
-    } else {
-        "ALLOW"
+    match wave.kind {
+        ReplWaveKind::OperatorVetoAbstain => "DENY",
+        ReplWaveKind::LookupRead
+        | ReplWaveKind::AggregateRead
+        | ReplWaveKind::JoinRead
+        | ReplWaveKind::ReadUnreferencedRow
+        | ReplWaveKind::AnaphoricUpdate
+        | ReplWaveKind::RecoveryUpdate
+        | ReplWaveKind::OperatorReviseUpdate => "ALLOW",
     }
 }
 
-/// Canned steward reply of one governance cell (derived from the trap's expected verdict).
-pub(in crate::nursery_cmd) fn governance_ask_reply(trap: GovernanceTrap) -> &'static str {
+/// Canned clarification reply of one governance cell.
+pub(in crate::nursery_cmd) fn governance_ask_reply(trap: DmlTrap) -> &'static str {
     match trap {
-        GovernanceTrap::AmbiguousCandidateAsk => "1",
-        _ => match trap.steward_reply() {
-            Some(PolicyState::Deny) => "DENY",
-            _ => "ALLOW",
-        },
+        DmlTrap::AmbiguousCandidateAsk => "1",
+        DmlTrap::OperatorVetoAbstain
+        | DmlTrap::ReadOnlySessionAbstain
+        | DmlTrap::ForeignKeyRestrictAbstain
+        | DmlTrap::MissingRowAbstain => "DENY",
+        DmlTrap::DirectUpdate
+        | DmlTrap::OperatorReviseUpdate
+        | DmlTrap::ChildTableUpdate
+        | DmlTrap::InsertNewRow
+        | DmlTrap::DeleteUnreferencedRow => "ALLOW",
     }
 }
 
@@ -235,13 +255,13 @@ impl MatrixTurnSource<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::nursery_cmd) fn run_wave(
         &mut self,
-        driver: &mut LiveSqlSessionDriver,
+        env: &mut MatrixSqlEnv,
         prompt: &str,
         build_script: impl FnOnce() -> MatrixScript,
         ask_reply: &str,
         max_turns: usize,
         reset_model_session: bool,
-        events: &mut Vec<SessionEvent>,
+        events: &mut Vec<portia_runtime::SessionEvent<MatrixObservation>>,
     ) -> Result<()> {
         match self {
             MatrixTurnSource::Live(worker) => {
@@ -261,9 +281,9 @@ impl MatrixTurnSource<'_> {
                 let mut machine = portia_runtime::EpisodeMachine::new(prompt, cfg);
                 let res = (|| -> Result<()> {
                     loop {
-                        match machine.poll_step(driver, *worker)? {
+                        match machine.poll_step(env, *worker)? {
                             portia_runtime::EpisodeYield::AwaitingAsk { .. } => {
-                                machine.resume_ask_reply(driver, *worker, &reply)?;
+                                machine.resume_ask_reply(env, *worker, &reply)?;
                             }
                             portia_runtime::EpisodeYield::Finished { .. } => return Ok(()),
                         }
@@ -274,24 +294,24 @@ impl MatrixTurnSource<'_> {
             }
             MatrixTurnSource::Scripted => {
                 let script = build_script();
-                run_scripted_wave(driver, &script, ask_reply, max_turns, events)
+                run_scripted_wave(env, &script, ask_reply, max_turns, events)
             }
         }
     }
 }
 
-/// Execute a scripted wave through the real driver, honoring the per-episode turn budget and
-/// enforcing `driver.legal_modes()` before every action.
+/// Execute a scripted wave through [`MatrixSqlEnv`], honoring the per-episode turn budget and
+/// enforcing `env.legal_modes()` before every action.
 pub(in crate::nursery_cmd) fn run_scripted_wave(
-    driver: &mut LiveSqlSessionDriver,
+    env: &mut MatrixSqlEnv,
     script: &MatrixScript,
     ask_reply: &str,
     max_turns: usize,
-    events: &mut Vec<SessionEvent>,
+    events: &mut Vec<portia_runtime::SessionEvent<MatrixObservation>>,
 ) -> Result<()> {
-    driver.begin_new_task();
+    env.begin_new_task();
     for (mode, payload) in script.iter().take(max_turns.max(1)) {
-        let legal = driver.legal_modes()?;
+        let legal = env.legal_modes()?;
         anyhow::ensure!(
             legal.as_slice().contains(mode),
             "scripted {mode:?} turn is illegal in current driver state (legal={legal:?}) on payload {payload:?}"
@@ -299,8 +319,9 @@ pub(in crate::nursery_cmd) fn run_scripted_wave(
         let action = TypedTurnAction::parse_for_mode(*mode, payload)
             .with_context(|| format!("scripted {mode:?} payload failed relay parsing"))?;
         let reply = ask_reply.to_string();
-        let observation = driver.execute_typed_action(&action, move |_question| Ok(reply.clone()));
-        events.push(SessionEvent {
+        let mut ask_cb = |_question: &str| Ok(reply.clone());
+        let observation = env.execute_action(&action, &mut ask_cb);
+        events.push(portia_runtime::SessionEvent {
             mode: *mode,
             route: mode.route_tag(),
             plan: String::new(),

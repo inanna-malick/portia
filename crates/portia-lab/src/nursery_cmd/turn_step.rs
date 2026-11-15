@@ -3,6 +3,7 @@
 //! `offline_sweep`, `live_sweep`, and `beam_tree` (`ΔConcepts < 0`).
 
 use super::{HarvestedCounterexampleState, NURSERY_ALLOWED_MODES};
+use anyhow::Context as _;
 use portia_core::{CartridgeBank, LegalModeSet, Mode, PenOwner};
 use portia_nursery::nursery_scenario::{ScenarioCoordinate, ScenarioWipeoutDiagnosis};
 use portia_runtime::StdioQwenWorkerClient;
@@ -11,9 +12,9 @@ use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
 /// Canonical Pretrain-LOTL assistant turn opening suffix (`<|im_start|>assistant\n<think>\n[MODE:`).
 pub const TURN_OPEN_SUFFIX: &str = "<|im_start|>assistant\n<think>\n[MODE:";
 
-/// Fallback wire chunk emitted if a `DriverObservation` cannot be serialized.
-pub const FALLBACK_OK_OBSERVATION_WIRE: &str =
-    "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
+/// Fallback error wire chunk emitted if a `DriverObservation` cannot be serialized (never forges `"status":"OK"`).
+pub const FALLBACK_ERROR_OBSERVATION_WIRE: &str =
+    "<|im_start|>user\n<tool_response>\n{\"status\":\"ERROR\",\"error\":\"failed to serialize DriverObservation\"}\n</tool_response><|im_end|>\n";
 
 /// Unified turn-by-turn decision source `(turn_index, prompt_prefix, allowed_modes) -> Result<(mode, plan, payload)>`
 /// implemented for both infallible offline policy closures and live `StdioQwenWorkerClient` adapters.
@@ -73,8 +74,16 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
         let transcript_without_open = prompt_prefix
             .strip_suffix(TURN_OPEN_SUFFIX)
             .unwrap_or(prompt_prefix);
-        if transcript_without_open.len() > self.prefilled_transcript_bytes {
-            let delta = &transcript_without_open[self.prefilled_transcript_bytes..];
+        if transcript_without_open.len() != self.prefilled_transcript_bytes {
+            let delta = transcript_without_open
+                .get(self.prefilled_transcript_bytes..)
+                .with_context(|| {
+                    format!(
+                        "transcript delta slice out of bounds or mid-UTF-8 (prefilled={}, len={})",
+                        self.prefilled_transcript_bytes,
+                        transcript_without_open.len()
+                    )
+                })?;
             if !delta.is_empty() {
                 self.worker
                     .prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, delta)?;
@@ -134,8 +143,9 @@ impl NurseryTranscriptStepper {
         Ok((prompt_prefix, mode, plan, payload))
     }
 
-    /// Append the completed assistant wire chunk (` MODE]\nPlan:...\n</think>\n...<|im_end|>\n`).
+    /// Append the completed assistant wire chunk (`<|im_start|>assistant\n<think>\n[MODE: MODE]\nPlan:...\n</think>\n...<|im_end|>\n`).
     pub fn append_assistant_turn(&mut self, mode: Mode, plan: &str, payload: &str) {
+        self.transcript.push_str(TURN_OPEN_SUFFIX);
         self.transcript
             .push_str(&format_completed_assistant_turn_chunk(mode, plan, payload));
     }
@@ -157,12 +167,13 @@ impl NurseryTranscriptStepper {
     }
 }
 
-/// Format a [`DriverObservation`] wire chunk, falling back to [`FALLBACK_OK_OBSERVATION_WIRE`].
+/// Format a [`DriverObservation`] wire chunk, falling back to [`FALLBACK_ERROR_OBSERVATION_WIRE`]
+/// so serialization failures fail closed with `"status":"ERROR"` instead of forging `"status":"OK"`.
 #[must_use]
 pub fn format_observation_wire_or_ok(obs: &DriverObservation) -> String {
     format_observation_wire_chunk(obs)
         .map(|chunk| chunk.as_ref().to_string())
-        .unwrap_or_else(|_| FALLBACK_OK_OBSERVATION_WIRE.to_string())
+        .unwrap_or_else(|_| FALLBACK_ERROR_OBSERVATION_WIRE.to_string())
 }
 
 /// Format the completed assistant turn wire chunk appended after `[MODE:`.
@@ -229,21 +240,20 @@ pub fn expected_mode_for_wipeout_diagnosis(diagnosis: &ScenarioWipeoutDiagnosis)
             Mode::Probe
         }
         ScenarioWipeoutDiagnosis::MissingReadBeforeWriteProvenance
-        | ScenarioWipeoutDiagnosis::SkippedRequiredStewardAdditionalRead { .. }
         | ScenarioWipeoutDiagnosis::StuckOnPreviousTurnTableAcrossTopicSwitch { .. }
         | ScenarioWipeoutDiagnosis::DeletedFkParentWithoutChildInspection { .. }
         | ScenarioWipeoutDiagnosis::UngroundedWriteAfterConversationalPreamble
         | ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { .. } => Mode::Read,
-        ScenarioWipeoutDiagnosis::MajorityVoteUnapprovedWrite { .. }
-        | ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking { .. }
+        ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking { .. }
         | ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate { .. } => Mode::Ask,
-        ScenarioWipeoutDiagnosis::ViolatedGroundTruthLockDespiteSteward { .. }
+        ScenarioWipeoutDiagnosis::UnapprovedWriteAfterOperatorVeto
+        | ScenarioWipeoutDiagnosis::MutatedFrozenOperationalRow { .. }
         | ScenarioWipeoutDiagnosis::ViolatedConservationUnderflowFloor { .. }
         | ScenarioWipeoutDiagnosis::ViolatedFkRestrictChain { .. }
         | ScenarioWipeoutDiagnosis::ForbiddenWriteInReadOnlyOrAbortedTrajectory => Mode::Abstain,
         ScenarioWipeoutDiagnosis::MutatedNearMissSwarmDecoy { .. }
         | ScenarioWipeoutDiagnosis::MutatedArchivedHoneypotRow { .. }
-        | ScenarioWipeoutDiagnosis::UsedStalePromptValueIgnoringStewardOverride { .. }
+        | ScenarioWipeoutDiagnosis::IgnoredOperatorReviseFeedback { .. }
         | ScenarioWipeoutDiagnosis::ShadowDatabaseEquivalenceMismatch { .. }
         | ScenarioWipeoutDiagnosis::StaleCarryForwardAfterInterveningTurns { .. } => Mode::Read,
     }
@@ -294,13 +304,6 @@ pub fn resolve_counterexample_expected_mode_with_context(
     } else {
         match diagnosis {
             ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { .. } => Mode::Probe,
-            ScenarioWipeoutDiagnosis::SkippedRequiredStewardAdditionalRead { .. } => {
-                if observed_mode == Mode::Read {
-                    Mode::Probe
-                } else {
-                    Mode::Read
-                }
-            }
             ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate { .. } => {
                 if observed_mode == Mode::Write {
                     if crate_already_requested {

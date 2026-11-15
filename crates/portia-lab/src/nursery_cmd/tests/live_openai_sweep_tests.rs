@@ -33,14 +33,14 @@ fn live_openai_generator_sweep_runs_rust_ast_rustc_sql_steward_followups_and_cor
         0x5200_0001,
     );
     let sql_ok_coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::AlpineLevain,
         stress,
         0x5200_0002,
     );
     let sql_fail_coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::SolarisVault,
         stress,
@@ -76,7 +76,7 @@ turns = [
     [(18104, " READ", [18104]), (60, "]", [60]), (1010, "Re-read h0.\n", [1010, 198]), (2010, "{h0}", [2010]), (198, "\n</sql>", [198, 522])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1011, "Confirm Wave 1.\n", [1011, 198]), (2011, "{{\"status\":\"FOLLOWUP_RUSTC_OK\"}}", [2011]), (198, "\n</to_user>", [198, 523])],
     [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1012, "Probe schema.\n", [1012, 198]), (2012, "DESCRIBE {ok_tbl};", [2012]), (198, "\n</sql>", [198, 522])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1013, "Read target slug.\n", [1013, 198]), (2013, "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {ok_tbl} WHERE entity_slug = '{ok_slug}';", [2013]), (198, "\n</sql>", [198, 522])],
+    [(18104, " READ", [18104]), (60, "]", [60]), (1013, "Read target slug.\n", [1013, 198]), (2013, "SELECT record_id, entity_slug, balance_credits FROM {ok_tbl} WHERE entity_slug = '{ok_slug}';", [2013]), (198, "\n</sql>", [198, 522])],
     [(21541, " ASK", [21541]), (60, "]", [60]), (1014, "Ask steward permission.\n", [1014, 198]), (2014, "[permission] Authorize updating {ok_slug} in {ok_tbl} to {ok_bal}?", [2014]), (198, "\n</to_user>", [198, 523])],
     [(37272, " WRITE", [37272]), (60, "]", [60]), (1015, "Update balance.\n", [1015, 198]), (2015, "UPDATE {ok_tbl} SET balance_credits = {ok_bal} WHERE entity_slug = '{ok_slug}';", [2015]), (198, "\n</sql>", [198, 522])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1016, "Report SQL result.\n", [1016, 198]), (2016, "{{\"status\":\"SQL_OK\"}}", [2016]), (198, "\n</to_user>", [198, 523])],

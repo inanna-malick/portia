@@ -206,13 +206,13 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
                     spec.module_name, spec.trait_name
                 )
             }
-            AppType::SqlSteward => {
-                let vocab = coordinate.build_sql_steward_vocabulary();
+            AppType::Sql => {
+                let vocab = coordinate.build_sql_vocabulary();
                 let target_slug = deterministic_sql_target_slug(coordinate);
                 format!(
                     "Ask a concise 1-to-2 sentence stateful REPL follow-up in {lang_label} asking the assistant \
                      to double-check the current post-turn row state of `{target_slug}` in `{}` read-only and summarize it, \
-                     WITHOUT leaking `STEWARD_TOK_`, `policy_decision=`, `lock_state=`, or deprecated decoy columns.",
+                     WITHOUT leaking hidden row operational tiers or deprecated decoy columns.",
                     vocab.primary_table
                 )
             }

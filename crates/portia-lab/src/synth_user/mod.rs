@@ -15,10 +15,10 @@ use anyhow::{bail, Context, Result};
 use portia_core::Mode;
 use portia_nursery::nursery_scenario::{
     AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, ScenarioCoordinate,
-    ScenarioLanguage, SqlStewardCoordinateVocabulary, UnifiedScenarioTrapModifier,
+    ScenarioLanguage, SqlCoordinateVocabulary, UnifiedScenarioTrapModifier,
 };
 use portia_nursery::roguelite_lattice::{
-    generate_identifier_swarm, CollisionLocus, StewardAgendaStep,
+    generate_identifier_swarm, CollisionLocus, OperatorWriteStep,
 };
 use portia_runtime::{
     summarize_session_outcome, AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine,

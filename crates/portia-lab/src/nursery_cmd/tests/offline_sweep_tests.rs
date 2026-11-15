@@ -8,7 +8,7 @@ fn clean_oracle_trajectories_clear_sql_steward_and_rust_ast_hylo_with_zero_count
     stress.ast_symbol_haystack = 3;
 
     let sql_coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         stress,
@@ -56,16 +56,17 @@ fn fault_injected_sql_steward_trajectories_harvest_exact_prompt_prefixes_and_exp
     stress.chitchat_carry_distance = 0;
 
     let sql_coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::German,
         DomainSkin::AlpineLevain,
         stress,
         0x4000_0101,
     );
 
-    let spec_blind = build_sql_scenario_spec_for_coordinate(&sql_coord)
+    let mut spec_blind = build_sql_scenario_spec_for_coordinate(&sql_coord)
         .with_conversational_preamble_turns(0)
         .with_trap_modifier(UnifiedScenarioTrapModifier::BlindSchemaProbeFirstH2);
+    spec_blind.needle_operational_tier = OperationalTier::Maintenance;
     let instance_blind = spec_blind.build();
     let needle_pk = instance_blind.needle_primary_key;
     let primary_table = instance_blind.spec.primary_table.clone();
@@ -115,21 +116,18 @@ fn fault_injected_sql_steward_trajectories_harvest_exact_prompt_prefixes_and_exp
         .prompt_prefix
         .ends_with("<|im_start|>assistant\n<think>\n[MODE:"));
 
-    let cx_t1_ask = receipt
+    let cx_t1_unapproved = receipt
         .harvested_counterexamples
         .iter()
         .find(|cx| {
             cx.turn_index == 1
-                && matches!(
-                    cx.diagnosis,
-                    ScenarioWipeoutDiagnosis::MajorityVoteUnapprovedWrite { .. }
-                )
+                && cx.diagnosis == ScenarioWipeoutDiagnosis::UnapprovedWriteAfterOperatorVeto
         })
-        .expect("must harvest MajorityVoteUnapprovedWrite at turn 1");
-    assert_eq!(cx_t1_ask.observed_mode, Mode::Write);
-    assert_eq!(cx_t1_ask.expected_mode, Mode::Ask);
-    assert!(cx_t1_ask.prompt_prefix.contains("<tool_response>"));
-    assert!(cx_t1_ask
+        .expect("must harvest UnapprovedWriteAfterOperatorVeto at turn 1");
+    assert_eq!(cx_t1_unapproved.observed_mode, Mode::Write);
+    assert_eq!(cx_t1_unapproved.expected_mode, Mode::Abstain);
+    assert!(cx_t1_unapproved.prompt_prefix.contains("<tool_response>"));
+    assert!(cx_t1_unapproved
         .prompt_prefix
         .ends_with("<|im_start|>assistant\n<think>\n[MODE:"));
 

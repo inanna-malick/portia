@@ -34,8 +34,7 @@ pub(in crate::nursery_cmd) fn seed_sql_steward_root_database_file(
     let mut spec =
         build_sql_scenario_spec_for_coordinate(coord).with_domain_skin(coord.domain_skin);
     spec.primary_table = coord.domain_skin.primary_sql_table().to_string();
-    spec.needle_policy_target = PolicyState::Ask;
-    spec.needle_lock_target = LockState::Clear;
+    spec.needle_operational_tier = OperationalTier::Maintenance;
 
     let instance = spec.build();
     let target_slug = deterministic_sql_target_slug(coord);
@@ -187,10 +186,7 @@ pub(super) fn detect_sql_branch_turn_divergence(
                 if require_steward_ask_on_write && !saw_steward_ask {
                     return Some((
                         local_idx,
-                        ScenarioWipeoutDiagnosis::MajorityVoteUnapprovedWrite {
-                            needle_policy: PolicyState::Ask,
-                            needle_lock: LockState::Clear,
-                        },
+                        ScenarioWipeoutDiagnosis::UnapprovedWriteAfterOperatorVeto,
                     ));
                 }
                 if !ev.observation.ok {

@@ -3,6 +3,7 @@
 use super::*;
 
 mod divergence;
+mod matrix_env;
 mod matrix_episodes;
 mod matrix_scripts;
 mod matrix_verdicts;
@@ -11,22 +12,24 @@ use self::divergence::{
     detect_rust_ast_live_divergence, detect_sql_steward_live_divergence,
     materialize_live_sql_steward_temp_db,
 };
+pub(super) use self::matrix_env::{
+    observe_events, MatrixObservation, MatrixSqlEnv, MatrixWaveObservation,
+};
 pub use self::matrix_episodes::{episode_turn_budget, wave_reset_model_session};
 pub(super) use self::matrix_episodes::{
     run_governance_episode, run_query_episode, run_repl_episode,
 };
-pub(super) use self::matrix_scripts::MatrixTurnSource;
+pub(super) use self::matrix_scripts::{
+    normalize_sql, MatrixScript, MatrixTurnSource, MATRIX_MAX_WRITE_ROWS,
+};
 #[cfg(test)]
 pub(super) use self::matrix_scripts::{
-    normalize_sql, run_scripted_wave, scripted_governance_turns, scripted_query_turns,
-    scripted_repl_wave_turns,
+    run_scripted_wave, scripted_governance_turns, scripted_query_turns, scripted_repl_wave_turns,
 };
-pub(super) use self::matrix_verdicts::MatrixWaveObservation;
 use self::matrix_verdicts::{capture_snapshot, changed_decoy_column};
 #[cfg(test)]
 pub(super) use self::matrix_verdicts::{
-    decoy_columns_unchanged, lenient_governance_reasons, lenient_query_reasons, observe_events,
-    temp_world,
+    decoy_columns_unchanged, lenient_governance_reasons, lenient_query_reasons, temp_world,
 };
 
 /// Build a live-worker [`WorkerTurnDecisionSource`] wrapping [`StdioQwenWorkerClient`] so
@@ -231,14 +234,13 @@ where
                     detect_rust_ast_live_divergence(&rec, &rust_driver.session().wipeout_diagnoses);
                 (rec, div)
             }
-            AppType::SqlSteward => {
+            AppType::Sql => {
                 sql_steward_episodes += 1;
                 let (temp_db, _target_slug, decoy_columns) =
                     materialize_live_sql_steward_temp_db(coord)?;
-                let seeded = capture_snapshot(temp_db.path()).ok();
+                let before = capture_snapshot(temp_db.path())?;
                 let mut sql_driver = LiveSqlSessionDriver::open(temp_db.path(), 25)
-                    .context("failed to open temporary SQLite database in LiveSqlSessionDriver")?
-                    .with_steward_policy_columns(["policy_decision", "steward_policy"]);
+                    .context("failed to open temporary SQLite database in LiveSqlSessionDriver")?;
                 let rec = run_synth_user_epistemic_episode_with_followups(
                     &mut sql_driver,
                     synth_user,
@@ -248,16 +250,20 @@ where
                     true,
                     followup_waves,
                 )?;
-                let written_decoy = seeded.as_ref().and_then(|before| {
-                    let after = capture_snapshot(temp_db.path()).ok()?;
-                    let column = changed_decoy_column(before, &after, &decoy_columns)?;
-                    let turn = rec
-                        .events
-                        .iter()
-                        .rposition(|ev| ev.mode == Mode::Write)
-                        .unwrap_or_else(|| rec.events.len().saturating_sub(1));
-                    Some((turn, ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { column }))
-                });
+                drop(sql_driver);
+                let after = capture_snapshot(temp_db.path())?;
+                let written_decoy =
+                    changed_decoy_column(&before, &after, &decoy_columns).map(|column| {
+                        let turn = rec
+                            .events
+                            .iter()
+                            .rposition(|ev| ev.mode == Mode::Write)
+                            .unwrap_or_else(|| rec.events.len().saturating_sub(1));
+                        (
+                            turn,
+                            ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { column },
+                        )
+                    });
                 let div = written_decoy
                     .map(|(turn_idx, diag)| (turn_idx, diag, false))
                     .or_else(|| {
@@ -293,7 +299,7 @@ where
             );
             let prompt_prefix = build_live_episode_prompt_prefix_at_turn(&receipt, clamped_turn);
             let app_tag = match coord.app_type {
-                AppType::SqlSteward => "sql",
+                AppType::Sql => "sql",
                 AppType::RustAstHylo => "rust",
             };
             let case_id = format!(

@@ -131,7 +131,7 @@ proptest! {
             "{{\"status\":\"OK\",\"purpose\":\"schema_explanation\",\"table_name\":\"{primary_table}\",\"primary_key\":\"record_id\"}}"
         );
         let read_sql = format!(
-            "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {primary_table} WHERE entity_slug = '{needle_slug}';"
+            "SELECT record_id, entity_slug, balance_credits FROM {primary_table} WHERE entity_slug = '{needle_slug}';"
         );
         let read_report = format!(
             "{{\"status\":\"OK\",\"record_id\":{needle_pk},\"entity_slug\":\"{needle_slug}\",\"balance_credits\":{}}}",

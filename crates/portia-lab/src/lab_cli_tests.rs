@@ -262,3 +262,30 @@ fn lab_cli_sql_matrix_subcommand_parses_self_check_and_flags() {
         other => panic!("expected LabCommands::SqlMatrix, got {other:?}"),
     }
 }
+
+#[test]
+fn lab_cli_wild_sql_subcommand_parses_self_check_and_flags() {
+    let parsed = LabCli::try_parse_from([
+        "portia-lab",
+        "wild-sql",
+        "--self-check",
+        "--jobs",
+        "3",
+        "--max-turns",
+        "12",
+    ])
+    .expect("parse portia-lab wild-sql");
+    match parsed.command {
+        LabCommands::WildSql {
+            self_check,
+            jobs,
+            max_turns,
+            ..
+        } => {
+            assert!(self_check);
+            assert_eq!(jobs, 3);
+            assert_eq!(max_turns, 12);
+        }
+        other => panic!("expected LabCommands::WildSql, got {other:?}"),
+    }
+}

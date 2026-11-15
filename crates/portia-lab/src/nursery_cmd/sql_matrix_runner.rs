@@ -29,7 +29,7 @@ use portia_nursery::nursery_scenario::SqlQueryShape;
 use portia_nursery::sql_matrix::{FinalStatus, MatrixVerdict};
 use portia_nursery::sql_matrix::world::WorldSpec;
 use portia_nursery::sql_matrix::{
-    build_balanced_sql_eval_matrix, GovernanceEpisode, QueryEpisode, ReplSession, BALANCED_SCHEMA_WIDTHS,
+    build_balanced_sql_eval_matrix, DmlEpisode, QueryEpisode, ReplSession, BALANCED_SCHEMA_WIDTHS,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -40,9 +40,9 @@ use std::time::Instant;
 pub const DEFAULT_SQL_MATRIX_SEED: u64 = 20_261_113;
 /// Default per-episode turn horizon (widened to `table_count + 6` on wide cold schemas).
 pub const DEFAULT_SQL_MATRIX_MAX_TURNS: usize = 8;
-/// `--self-check` CPU smoke footprint: a stratified `24 read + 36 DML/confirm + 2 REPL` slice, i.e.
-/// every `(shape | trap) × schema width` stratum with a rotating prompt language on CPU only.
-pub const SELF_CHECK_LIMITS: (usize, usize, usize) = (24, 36, 2);
+/// `--self-check` CPU smoke footprint: a stratified `24 read + 40 DML/confirm + 2 REPL` slice (`66` cells),
+/// i.e. every `(shape | trap) × schema width` stratum with a rotating prompt language on CPU only.
+pub const SELF_CHECK_LIMITS: (usize, usize, usize) = (24, 40, 2);
 
 /// One `portia-lab sql-matrix` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +74,7 @@ impl Default for SqlMatrixRunConfig {
 /// One schedulable unit of the matrix.
 pub(in crate::nursery_cmd) enum Work {
     Read(Box<QueryEpisode>),
-    Governance(Box<GovernanceEpisode>),
+    Governance(Box<DmlEpisode>),
     Repl(Box<ReplSession>),
 }
 
@@ -140,8 +140,8 @@ pub(in crate::nursery_cmd) fn build_work_items(config: &SqlMatrixRunConfig) -> (
         items.push(Work::Read(Box::new(cell)));
     }
     let gov_stratum =
-        |cell: &GovernanceEpisode| cell.spec.trap.index() * BALANCED_SCHEMA_WIDTHS.len() + width_index(&cell.spec.world);
-    for cell in subsample(matrix.governance_cells, config.stride, gov_limit, gov_stratum) {
+        |cell: &DmlEpisode| cell.spec.trap.index() * BALANCED_SCHEMA_WIDTHS.len() + width_index(&cell.spec.world);
+    for cell in subsample(matrix.dml_cells, config.stride, gov_limit, gov_stratum) {
         items.push(Work::Governance(Box::new(cell)));
     }
     let language_stratum = |session: &ReplSession| session.spec.language.index();
@@ -154,7 +154,7 @@ pub(in crate::nursery_cmd) fn build_work_items(config: &SqlMatrixRunConfig) -> (
 /// Receipt scaffolding derived from the matrix cell itself.
 pub(in crate::nursery_cmd) enum DraftKind<'a> {
     Read(&'a QueryEpisode),
-    Governance(&'a GovernanceEpisode),
+    Governance(&'a DmlEpisode),
     Repl(&'a ReplSession),
 }
 
@@ -250,22 +250,24 @@ pub(in crate::nursery_cmd) fn worker_slot_trace_jsonl(
     Some(base.with_file_name(file_name))
 }
 
-/// Spawn one persistent worker slot. An omitted `--cartridge` spawns unpatched trunk-only (`none`), so
-/// Base and post-trained checkpoints are benchmarked with zero Portia-patched weights.
-fn spawn_matrix_worker(
-    config: &SqlMatrixRunConfig,
+/// Spawn one persistent worker slot (`none` when `cartridge` is omitted so Base/Instruct trunks run unpatched).
+pub(in crate::nursery_cmd) fn spawn_eval_worker_slot(
+    raw_model: &str,
+    cartridge: Option<&std::path::Path>,
+    worker_cmd: Option<&str>,
+    trace_jsonl: Option<&std::path::Path>,
     slot: usize,
     jobs: usize,
 ) -> Result<StdioQwenWorkerClient> {
-    let model = normalize_model_identifier(&config.model);
-    let cartridge = config.cartridge.clone().unwrap_or_else(|| PathBuf::from("none"));
-    let label = resolve_default_cartridge_label_for_model(&model, config.cartridge.as_deref());
+    let model = normalize_model_identifier(raw_model);
+    let cart_buf = cartridge.map_or_else(|| PathBuf::from("none"), PathBuf::from);
+    let label = resolve_default_cartridge_label_for_model(&model, cartridge);
     let options = WorkerLaunchOptions {
         model_family: None,
         allow_cartridge_model_mismatch: false,
-        trace_jsonl: worker_slot_trace_jsonl(config.trace_jsonl.as_deref(), slot, jobs),
+        trace_jsonl: worker_slot_trace_jsonl(trace_jsonl, slot, jobs),
     };
-    spawn_configured_worker(&model, Some(cartridge.as_path()), config.worker_cmd.as_deref(), &label, false, &options)
+    spawn_configured_worker(&model, Some(cart_buf.as_path()), worker_cmd, &label, false, &options)
 }
 
 /// Run one `sql-matrix` sweep and return the aggregated JSON-ready report.
@@ -285,7 +287,10 @@ pub fn run_sql_matrix(config: &SqlMatrixRunConfig) -> Result<SqlMatrixReport> {
                 let mut worker = if config.self_check {
                     None
                 } else {
-                    match spawn_matrix_worker(config, slot, jobs) {
+                    match spawn_eval_worker_slot(
+                        &config.model, config.cartridge.as_deref(), config.worker_cmd.as_deref(),
+                        config.trace_jsonl.as_deref(), slot, jobs,
+                    ) {
                         Ok(worker) => Some(worker),
                         Err(error) => {
                             *spawn_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!("{error:#}"));

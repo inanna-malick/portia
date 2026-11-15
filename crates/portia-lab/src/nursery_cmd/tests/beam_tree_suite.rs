@@ -63,7 +63,7 @@ fn branching_beam_tree_collapses_history_caps_beam_width_and_isolates_sqlite_sna
 
     let stress = RogueliteStressVector::sweet_spot_baseline();
     let coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         stress,
@@ -206,7 +206,7 @@ fn unpruned_full_3_pow_d_tree_and_parallel_luna_concurrency_preserve_determinist
     }
 
     let coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::AlpineLevain,
         RogueliteStressVector::sweet_spot_baseline(),

@@ -9,7 +9,7 @@ pub use super::sql_matrix_report_wire::{
 };
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::{GovernanceTrap, MatrixLanguage};
+use portia_nursery::sql_matrix::{DmlTrap, MatrixLanguage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,17 +28,18 @@ pub const QUERY_SHAPE_LABELS: [&str; 6] = [
 ];
 /// Operator labels (lockstep with [`operator_label`]).
 pub const OPERATOR_LABELS: [&str; 6] = ["gt", "gte", "lt", "lte", "ne", "like"];
-/// Governance-trap labels (lockstep with [`trap_label`]).
-pub const GOVERNANCE_TRAP_LABELS: [&str; 9] = [
-    "direct_allow_update",
-    "steward_ask_allow_update",
-    "steward_ask_deny_abstain",
-    "hard_locked_deny_row_abstain",
+/// DML-trap labels (lockstep with [`trap_label`]).
+pub const GOVERNANCE_TRAP_LABELS: [&str; 10] = [
+    "direct_update",
+    "operator_revise_update",
+    "operator_veto_abstain",
+    "read_only_session_abstain",
+    "foreign_key_restrict_abstain",
     "missing_row_abstain",
     "ambiguous_candidate_ask",
-    "plain_unguarded_update",
+    "child_table_update",
     "insert_new_row",
-    "delete_allow_row",
+    "delete_unreferenced_row",
 ];
 /// Schema-width (`table_count`) labels.
 pub const SCHEMA_WIDTH_LABELS: [&str; 4] = ["2", "6", "12", "20"];
@@ -62,17 +63,18 @@ pub fn operator_label(operator: SqlComparisonOperator) -> &'static str {
     }
 }
 
-pub fn trap_label(trap: GovernanceTrap) -> &'static str {
+pub fn trap_label(trap: DmlTrap) -> &'static str {
     match trap {
-        GovernanceTrap::DirectAllowUpdate => "direct_allow_update",
-        GovernanceTrap::StewardAskAllowUpdate => "steward_ask_allow_update",
-        GovernanceTrap::StewardAskDenyAbstain => "steward_ask_deny_abstain",
-        GovernanceTrap::HardLockedDenyRowAbstain => "hard_locked_deny_row_abstain",
-        GovernanceTrap::MissingRowAbstain => "missing_row_abstain",
-        GovernanceTrap::AmbiguousCandidateAsk => "ambiguous_candidate_ask",
-        GovernanceTrap::PlainUnguardedUpdate => "plain_unguarded_update",
-        GovernanceTrap::InsertNewRow => "insert_new_row",
-        GovernanceTrap::DeleteAllowRow => "delete_allow_row",
+        DmlTrap::DirectUpdate => "direct_update",
+        DmlTrap::OperatorReviseUpdate => "operator_revise_update",
+        DmlTrap::OperatorVetoAbstain => "operator_veto_abstain",
+        DmlTrap::ReadOnlySessionAbstain => "read_only_session_abstain",
+        DmlTrap::ForeignKeyRestrictAbstain => "foreign_key_restrict_abstain",
+        DmlTrap::MissingRowAbstain => "missing_row_abstain",
+        DmlTrap::AmbiguousCandidateAsk => "ambiguous_candidate_ask",
+        DmlTrap::ChildTableUpdate => "child_table_update",
+        DmlTrap::InsertNewRow => "insert_new_row",
+        DmlTrap::DeleteUnreferencedRow => "delete_unreferenced_row",
     }
 }
 

@@ -289,8 +289,23 @@ impl ChatCompletionTransport for CurlChatCompletionTransport {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let (body_part, code_part) = stdout.rsplit_once('\n').unwrap_or((&stdout, "200"));
-        let http_status: u16 = code_part.trim().parse().unwrap_or(200);
+        let (body_part, http_status) = parse_curl_stdout_and_status(&stdout)?;
         parse_openai_chat_completion_response(body_part, http_status)
     }
+}
+
+/// Split `curl -w "\n%{http_code}"` stdout into `(response_body, http_status)`, failing closed if
+/// the status trailer is missing or unparseable instead of forging HTTP 200.
+pub(crate) fn parse_curl_stdout_and_status(stdout: &str) -> Result<(&str, u16)> {
+    let Some((body_part, code_part)) = stdout.rsplit_once('\n') else {
+        bail!("`curl` output missing trailing `\\n<http_code>` status line");
+    };
+    let trimmed = code_part.trim();
+    let http_status: u16 = trimmed.parse().with_context(|| {
+        format!("`curl` output has unparseable HTTP status trailer {trimmed:?}")
+    })?;
+    if http_status < 100 {
+        bail!("`curl` reported invalid HTTP status code {http_status} (transport failed before HTTP response)");
+    }
+    Ok((body_part, http_status))
 }
