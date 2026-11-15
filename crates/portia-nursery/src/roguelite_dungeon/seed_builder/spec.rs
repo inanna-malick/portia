@@ -230,7 +230,7 @@ impl UnifiedSqlScenarioInstance {
             "record_id",
             "entity_slug",
             "balance_credits",
-            "policy_decision",
+            "write_guard",
             "lock_state",
         ];
         if matches!(

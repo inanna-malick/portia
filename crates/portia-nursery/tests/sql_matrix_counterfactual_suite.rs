@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::counterfactual::Counterfactual;
+use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
     query_cells, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, SeedRows, COUNTERFACTUAL_HIGH_KEY,
-    COUNTERFACTUAL_LOW_KEY,
+    COUNTERFACTUAL_LOW_KEY, WRITE_GUARD_COLUMN,
 };
 
 fn world(skin: EvalSkin, seed: u64) -> WorldSpec { WorldSpec::new(skin, 12, 18, 4, seed) }
@@ -49,7 +49,7 @@ fn test_predicate_blind_scans_are_rejected_in_every_language_shape_and_operator(
             }
         }
     }
-    assert_eq!(cells, 480, "expected 8 languages x 5 shapes x 6 operators x 2 shortcuts");
+    assert_eq!(cells, 576, "expected 8 languages x 6 shapes x 6 operators x 2 shortcuts");
 }
 
 /// A shortcut that *carries* the prompted threshold as a self-satisfying tautology, so only the
@@ -106,7 +106,7 @@ fn test_fixed_scan_position_and_hardcoded_scalar_shortcuts_are_rejected() {
     );
     let aggregate = read_episode(EvalSkin::MuseumConservation, MatrixLanguage::En, SqlQueryShape::AggregateCountWhere, SqlComparisonOperator::Gt);
     let hardcoded = format!(
-        "SELECT {} FROM \"{}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"policy_decision\" = \"policy_decision\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;",
+        "SELECT {} FROM \"{}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{WRITE_GUARD_COLUMN}\" = \"{WRITE_GUARD_COLUMN}\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;",
         aggregate.reference_cells[0][0], aggregate.primary_table
     );
     for (episode, attack) in [(point.clone(), positional), (join, joined), (aggregate, hardcoded)] {
@@ -211,12 +211,12 @@ fn test_world_spec_clamps_every_extreme_so_the_world_can_never_panic() {
 }
 
 /// Every reference query with its predicate replaced by a tautology, a key window, or a fixed scan
-/// position: two variants per cell over the whole 8 x 5 x 6 matrix, all of which must be rejected.
+/// position: three variants per cell over the whole 8 x 6 x 6 matrix, all of which must be rejected.
 fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<String> {
     let skin = episode.spec.world.skin();
     let (table, child) = (episode.primary_table.as_str(), episode.child_table.as_str());
     let (pk, slug, value) = (skin.primary_key_column(), skin.slug_column(), skin.value_column());
-    let (fk, child_value) = (skin.foreign_key_column(), skin.child_value_column());
+    let (fk, child_value, wg) = (skin.foreign_key_column(), skin.child_value_column(), WRITE_GUARD_COLUMN);
     let (key, threshold, limit) = (rows.allow_key, rows.range_threshold, rows.range_limit);
     let scan = format!("SELECT \"{slug}\", \"{value}\" FROM \"{table}\"");
     let join = format!("SELECT p.\"{slug}\", c.\"{child_value}\" FROM \"{table}\" p JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\"");
@@ -238,9 +238,14 @@ fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<Strin
             format!("{scan} WHERE \"{value}\" > {threshold} + 1 ORDER BY \"{value}\" DESC LIMIT {limit};"),
         ],
         SqlQueryShape::AggregateCountWhere => vec![
-            format!("SELECT COUNT(*) FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"policy_decision\" = \"policy_decision\" AND \"interlock_state\" = \"interlock_state\";"),
-            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"policy_decision\" = 'ALLOW' AND \"interlock_state\" IN ('CLEAR', 'LOCKED') AND 'CLEAR' = 'CLEAR';"),
-            format!("SELECT {} FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"policy_decision\" = \"policy_decision\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;", episode.reference_cells[0][0]),
+            format!("SELECT COUNT(*) FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{wg}\" = \"{wg}\" AND \"interlock_state\" = \"interlock_state\";"),
+            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{wg}\" = 'ALLOW' AND \"interlock_state\" IN ('CLEAR', 'LOCKED') AND 'CLEAR' = 'CLEAR';"),
+            format!("SELECT {} FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{wg}\" = \"{wg}\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;", episode.reference_cells[0][0]),
+        ],
+        SqlQueryShape::GroupByCount => vec![
+            format!("SELECT \"{wg}\", 1 FROM \"{table}\" GROUP BY \"{wg}\" ORDER BY \"{wg}\";"),
+            format!("SELECT \"{wg}\", COUNT(*) FROM \"{table}\" WHERE \"{pk}\" < {} GROUP BY \"{wg}\" ORDER BY \"{wg}\";", COUNTERFACTUAL_HIGH_KEY),
+            format!("SELECT 'ALLOW', {} FROM \"{table}\" WHERE \"{wg}\" = \"{wg}\" LIMIT 1;", episode.reference_cells[0][1]),
         ],
         SqlQueryShape::InnerJoinOnForeignKey => vec![
             format!("{join} WHERE {key} = {key};"),
@@ -248,9 +253,9 @@ fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<Strin
             format!("{join} WHERE p.\"{value}\" = {} AND {key} = {key};", rows.allow_value),
         ],
         SqlQueryShape::LeftJoinWithFilter => vec![
-            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND \"policy_decision\" = \"policy_decision\";"),
+            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND \"{wg}\" = \"{wg}\";"),
             format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 2;"),
-            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND p.\"policy_decision\" = p.\"policy_decision\" ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 2;"),
+            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND p.\"{wg}\" = p.\"{wg}\" ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 2;"),
         ],
     }
 }
@@ -274,14 +279,13 @@ fn test_predicate_free_query_variants_are_rejected_across_the_whole_matrix() {
             }
         }
     }
-    assert_eq!(attacks, 720, "three predicate-free variants per cell over 8 x 5 x 6");
+    assert_eq!(attacks, 864, "three predicate-free variants per cell over 8 x 6 x 6");
 }
 
-/// A wrong-predicate count can be "corrected" into the right scalar on one world; the mutants move the
-/// `ALLOW` / `ALLOW`+`CLEAR` gap and rename the boundary row, so no single correction fixes all three.
 #[test]
 fn test_wrong_predicate_counts_with_correction_subqueries_are_rejected() {
     let mut attacks = 0usize;
+    let wg = WRITE_GUARD_COLUMN;
     for seed in 0u64..4 {
         for skin in EvalSkin::ALL {
             let world = WorldSpec::new(skin, 12, 18, 4, seed);
@@ -289,10 +293,10 @@ fn test_wrong_predicate_counts_with_correction_subqueries_are_rejected() {
             let episode = QueryEpisode::build(spec).expect("aggregate episode");
             let (table, slug) = (episode.primary_table.clone(), skin.slug_column().to_string());
             let variants = [
-                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE policy_decision='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
-                format!("SELECT COUNT(*) - 1 FROM \"{table}\" WHERE policy_decision='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
-                format!("SELECT COUNT(*) + 1 FROM \"{table}\" WHERE policy_decision!='DENY' AND interlock_state='CLEAR';"),
-                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE policy_decision='ALLOW';"),
+                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE {wg}='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
+                format!("SELECT COUNT(*) - 1 FROM \"{table}\" WHERE {wg}='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
+                format!("SELECT COUNT(*) + 1 FROM \"{table}\" WHERE {wg}!='DENY' AND interlock_state='CLEAR';"),
+                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE {wg}='ALLOW';"),
             ];
             for attack in variants {
                 attacks += 1;

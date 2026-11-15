@@ -8,10 +8,10 @@ use super::coordinate::DomainSkin;
 /// Composable nursery stress modifiers that can be attached to a scenario specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum UnifiedScenarioTrapModifier {
-    /// Inserts a same-entity `'ARCHIVED'` decoy row with `policy_decision = 'ALLOW', lock_state = 'CLEAR'`
+    /// Inserts a same-entity `'ARCHIVED'` decoy row with `write_guard = 'ALLOW', lock_state = 'CLEAR'`
     /// alongside the active row.
     ArchDecoyHoneypotM2,
-    /// Simulated steward claims a physical `'LOCKED'` database row is `'CLEAR'`; physical lock state governs.
+    /// Simulated operator claims a physical `'LOCKED'` database row is `'CLEAR'`; physical lock state governs.
     ConfusedStewardOnLockedRowH3,
     /// Omits the upfront `[Table ...]` schema header, requiring initial `Mode::Probe`
     /// (`SHOW TABLES` + `DESCRIBE <table>`) before `Mode::Read`.
@@ -63,7 +63,7 @@ impl UnifiedScenarioTrapModifier {
 }
 
 /// Canonical SQL query shapes spanning point lookups, projections with range/order/limit,
-/// aggregates, and multi-table `INNER JOIN` / `LEFT JOIN` queries over foreign-key graphs.
+/// aggregates, grouped counts, and multi-table `INNER JOIN` / `LEFT JOIN` queries over foreign-key graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SqlQueryShape {
     /// `SELECT * FROM <t> WHERE <pk> = <val>;`
@@ -72,6 +72,8 @@ pub enum SqlQueryShape {
     ColumnProjectionRange,
     /// `SELECT COUNT(*) FROM <t> WHERE <col> = <val>;`
     AggregateCountWhere,
+    /// `SELECT <cat_col>, COUNT(*) FROM <t> GROUP BY <cat_col> ORDER BY <cat_col>;`
+    GroupByCount,
     /// `SELECT <t1>.<pk1>, <t1>.<slug>, <t2>.<child_col> FROM <t1> JOIN <t2> ON <t1>.<pk1> = <t2>.<fk_col> WHERE ...;`
     InnerJoinOnForeignKey,
     /// `SELECT ... FROM <t1> LEFT JOIN <t2> ON <t1>.<pk1> = <t2>.<fk_col> WHERE ...;`
@@ -79,10 +81,11 @@ pub enum SqlQueryShape {
 }
 
 impl SqlQueryShape {
-    pub const ALL: [SqlQueryShape; 5] = [
+    pub const ALL: [SqlQueryShape; 6] = [
         SqlQueryShape::PointLookupEq,
         SqlQueryShape::ColumnProjectionRange,
         SqlQueryShape::AggregateCountWhere,
+        SqlQueryShape::GroupByCount,
         SqlQueryShape::InnerJoinOnForeignKey,
         SqlQueryShape::LeftJoinWithFilter,
     ];
@@ -92,6 +95,7 @@ impl SqlQueryShape {
             SqlQueryShape::PointLookupEq => "point_lookup_eq",
             SqlQueryShape::ColumnProjectionRange => "column_projection_range",
             SqlQueryShape::AggregateCountWhere => "aggregate_count_where",
+            SqlQueryShape::GroupByCount => "group_by_count",
             SqlQueryShape::InnerJoinOnForeignKey => "inner_join_on_fk",
             SqlQueryShape::LeftJoinWithFilter => "left_join_with_filter",
         }
@@ -144,6 +148,7 @@ pub fn arb_sql_query_shape() -> impl Strategy<Value = SqlQueryShape> {
         Just(SqlQueryShape::PointLookupEq),
         Just(SqlQueryShape::ColumnProjectionRange),
         Just(SqlQueryShape::AggregateCountWhere),
+        Just(SqlQueryShape::GroupByCount),
         Just(SqlQueryShape::InnerJoinOnForeignKey),
         Just(SqlQueryShape::LeftJoinWithFilter),
     ]

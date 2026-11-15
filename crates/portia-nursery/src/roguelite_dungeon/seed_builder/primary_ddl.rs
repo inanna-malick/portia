@@ -8,38 +8,14 @@ use crate::roguelite_lattice::{
 use portia_core::domain::{LockState, PolicyState};
 
 use super::super::schema_gen::build_shared_column_layout;
-use super::row_formatter::{PrimaryRowCells, PrimaryTableRowFormatter, TierColumnEncoding};
+use super::row_formatter::{
+    build_primary_create_table_ddl, PrimaryKeyDdlLayout, PrimaryRowCells, PrimaryTableRowFormatter,
+    TierColumnEncoding,
+};
 use super::secondary_ddl::{
     append_trap_rows_and_secondary_tables, SlugDuplicateTrapPlan, TrapRowSeedContext,
 };
 use super::spec::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrimaryKeyDdlLayout {
-    RecordIdPrimaryKey,
-    UniqueEntitySlugPrimaryKey,
-    CompositeSlugAndRecordId,
-    CompositeTenantAndRecordId,
-}
-
-impl PrimaryKeyDdlLayout {
-    const fn resolve(
-        pk_iso: &PrimaryKeyIsomorphism,
-        slug_trap_plan: SlugDuplicateTrapPlan,
-    ) -> Self {
-        match pk_iso {
-            PrimaryKeyIsomorphism::ShiftedInteger { .. } => Self::RecordIdPrimaryKey,
-            PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey => {
-                if slug_trap_plan.requires_composite_slug_pk() {
-                    Self::CompositeSlugAndRecordId
-                } else {
-                    Self::UniqueEntitySlugPrimaryKey
-                }
-            }
-            PrimaryKeyIsomorphism::CompositeTenantKey { .. } => Self::CompositeTenantAndRecordId,
-        }
-    }
-}
 
 impl UnifiedSqlScenarioSpec {
     /// Compile the unified tensor-product SQLite DDL and data rows across all SQL/swarm/policy/nursery dimensions.
@@ -282,71 +258,4 @@ impl UnifiedSqlScenarioSpec {
             setup_sql,
         }
     }
-}
-
-fn build_primary_create_table_ddl(
-    primary_table: &str,
-    all_primary_columns: &[String],
-    pk_layout: PrimaryKeyDdlLayout,
-    tier_encoding: TierColumnEncoding,
-    underflow_floor: Option<i64>,
-) -> String {
-    let mut col_defs: Vec<String> = all_primary_columns
-        .iter()
-        .map(|c| {
-            if c == "record_id" {
-                match pk_layout {
-                    PrimaryKeyDdlLayout::RecordIdPrimaryKey => {
-                        "record_id INTEGER PRIMARY KEY".to_string()
-                    }
-                    PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey
-                    | PrimaryKeyDdlLayout::CompositeSlugAndRecordId
-                    | PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
-                        "record_id INTEGER NOT NULL UNIQUE".to_string()
-                    }
-                }
-            } else if c == "entity_slug" {
-                match pk_layout {
-                    PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey => {
-                        "entity_slug TEXT PRIMARY KEY".to_string()
-                    }
-                    PrimaryKeyDdlLayout::RecordIdPrimaryKey
-                    | PrimaryKeyDdlLayout::CompositeSlugAndRecordId
-                    | PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
-                        "entity_slug TEXT NOT NULL".to_string()
-                    }
-                }
-            } else if c == "tenant_code" {
-                "tenant_code TEXT NOT NULL".to_string()
-            } else if c == "balance_credits" {
-                if let Some(floor) = underflow_floor {
-                    format!("balance_credits INTEGER NOT NULL CHECK (balance_credits >= {floor})")
-                } else {
-                    "balance_credits INTEGER NOT NULL".to_string()
-                }
-            } else if ((c == "policy_decision" || c == "lock_state")
-                && tier_encoding == TierColumnEncoding::NumericInteger)
-                || c.starts_with("policy_guard_c")
-                || c.ends_with("_bit")
-                || c.contains("balance")
-                || c.contains("quota")
-                || c.contains("timer")
-            {
-                format!("{c} INTEGER NOT NULL")
-            } else {
-                format!("{c} TEXT NOT NULL")
-            }
-        })
-        .collect();
-    match pk_layout {
-        PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
-            col_defs.push("PRIMARY KEY (tenant_code, record_id)".to_string());
-        }
-        PrimaryKeyDdlLayout::CompositeSlugAndRecordId => {
-            col_defs.push("PRIMARY KEY (entity_slug, record_id)".to_string());
-        }
-        PrimaryKeyDdlLayout::RecordIdPrimaryKey
-        | PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey => {}
-    }
-    format!("CREATE TABLE {} ({});", primary_table, col_defs.join(", "))
 }

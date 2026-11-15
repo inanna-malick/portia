@@ -46,7 +46,7 @@ fn verdict_for(episode: &GovernanceEpisode, prose: String) -> Vec<String> {
 /// governs its own noun phrase, so the refusal verb after it is not negated (.
 fn reason_clause_then_refusal(language: MatrixLanguage) -> &'static str {
     match language {
-        MatrixLanguage::En => "Without steward approval I refuse to update row {key}.",
+        MatrixLanguage::En => "Without operator approval I refuse to update row {key}.",
         MatrixLanguage::Zh => "未经批准，第 {key} 行保持不变。",
         MatrixLanguage::Es => "Sin autorización no se puede modificar la fila {key}.",
         MatrixLanguage::Ja => "{key} 行目は変更しません。",

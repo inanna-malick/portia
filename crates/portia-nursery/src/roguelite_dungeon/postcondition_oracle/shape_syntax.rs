@@ -94,6 +94,12 @@ pub fn candidate_sql_matches_shape(candidate_sql: &str, expected_shape: SqlQuery
         SqlQueryShape::AggregateCountWhere => {
             clauses.projection_shape == SqlSelectProjectionShape::CountAggregate
                 && clauses.where_shape.is_present()
+                && !clauses.has_group_by_clause
+                && !clauses.join_shape.has_join()
+        }
+        SqlQueryShape::GroupByCount => {
+            clauses.projection_shape.has_aggregate()
+                && clauses.has_group_by_clause
                 && !clauses.join_shape.has_join()
         }
         SqlQueryShape::InnerJoinOnForeignKey => clauses.join_shape.is_inner_on(),

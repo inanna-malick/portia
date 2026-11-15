@@ -1,54 +1,13 @@
-//! 7-dimensional `RogueliteStressVector`, combat-strategy BPE token estimation,
-//! and empirical JSON/SQL subword counters.
+//! 7-dimensional `RogueliteStressVector` and combat-strategy BPE token estimation.
 
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepthBand};
 use serde::{Deserialize, Serialize};
 
+pub use super::bpe_counter::{
+    count_empirical_json_bpe_tokens, CombatStrategyAssessment, DeltaNetWashoutRisk,
+    GqaCollisionRisk,
+};
 use super::dimensions::RogueliteDimension;
-
-/// Whether `RawTanking` exceeds the effective linear-attention retention budget (`|Type| == 2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaNetWashoutRisk {
-    WithinRetentionBudget,
-    WashoutUnderTanking,
-}
-
-impl DeltaNetWashoutRisk {
-    #[inline]
-    #[must_use]
-    pub const fn is_at_risk(self) -> bool {
-        matches!(self, Self::WashoutUnderTanking)
-    }
-}
-
-/// Whether final-character identifier collisions stress GQA induction heads (`|Type| == 2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GqaCollisionRisk {
-    DistinctIdentifiers,
-    FinalCharSwarmCollision,
-}
-
-impl GqaCollisionRisk {
-    #[inline]
-    #[must_use]
-    pub const fn is_at_risk(self) -> bool {
-        matches!(self, Self::FinalCharSwarmCollision)
-    }
-}
-
-/// Diagnosis of how a model's context/attention state behaves at a given [`RogueliteStressVector`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CombatStrategyAssessment {
-    pub recommended_strategy: CombatStrategyClass,
-    pub raw_tanking_bpe_tokens: usize,
-    pub finesse_surgical_bpe_tokens: usize,
-    pub context_compression_ratio_x100: usize,
-    pub deltanet_washout_risk: DeltaNetWashoutRisk,
-    pub gqa_collision_risk: GqaCollisionRisk,
-    pub tactical_prescription: String,
-}
 
 /// Complete coordinate in the 7-dimensional Roguelite Stress Lattice plus sub-axis modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,60 +32,36 @@ impl RogueliteStressVector {
     /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, clauses=2, turns=3, ast=8`).
     pub const fn sweet_spot_baseline() -> Self {
         Self {
-            row_haystack_size: 5,
-            needle_depth: NeedleDepthBand::Top10Pct,
-            identifier_swarm_collision: 3,
-            collision_locus: CollisionLocus::FinalCharDiff,
-            column_width_arity: 6,
-            deprecated_decoy_columns: 0,
-            schema_graph_topology: 2,
-            fk_chain_depth: 1,
-            policy_predicate_arity: 2,
-            episode_turn_horizon: 3,
-            chitchat_carry_distance: 0,
-            steward_negotiation_rounds: 1,
-            ast_symbol_haystack: 8,
-            homonym_overload_count: 1,
+            row_haystack_size: 5, needle_depth: NeedleDepthBand::Top10Pct,
+            identifier_swarm_collision: 3, collision_locus: CollisionLocus::FinalCharDiff,
+            column_width_arity: 6, deprecated_decoy_columns: 0,
+            schema_graph_topology: 2, fk_chain_depth: 1, policy_predicate_arity: 2,
+            episode_turn_horizon: 3, chitchat_carry_distance: 0, steward_negotiation_rounds: 1,
+            ast_symbol_haystack: 8, homonym_overload_count: 1,
         }
     }
 
-    /// Absolute minimum floor across all 7 dimensions (`rows=1, swarm=1, cols=4, tables=1, clauses=1, turns=1, ast=3`).
+    /// Absolute minimum floor across all 7 dimensions.
     pub const fn absolute_minimum() -> Self {
         Self {
-            row_haystack_size: 1,
-            needle_depth: NeedleDepthBand::Top10Pct,
-            identifier_swarm_collision: 1,
-            collision_locus: CollisionLocus::PrefixDiff,
-            column_width_arity: 4,
-            deprecated_decoy_columns: 0,
-            schema_graph_topology: 1,
-            fk_chain_depth: 1,
-            policy_predicate_arity: 1,
-            episode_turn_horizon: 1,
-            chitchat_carry_distance: 0,
-            steward_negotiation_rounds: 1,
-            ast_symbol_haystack: 3,
-            homonym_overload_count: 1,
+            row_haystack_size: 1, needle_depth: NeedleDepthBand::Top10Pct,
+            identifier_swarm_collision: 1, collision_locus: CollisionLocus::PrefixDiff,
+            column_width_arity: 4, deprecated_decoy_columns: 0,
+            schema_graph_topology: 1, fk_chain_depth: 1, policy_predicate_arity: 1,
+            episode_turn_horizon: 1, chitchat_carry_distance: 0, steward_negotiation_rounds: 1,
+            ast_symbol_haystack: 3, homonym_overload_count: 1,
         }
     }
 
-    /// Boss-floor apex across all 7 dimensions (`rows=1000, swarm=250, cols=100, tables=30, clauses=16, turns=50, ast=300`).
+    /// Boss-floor apex across all 7 dimensions.
     pub const fn boss_floor_apex() -> Self {
         Self {
-            row_haystack_size: 1000,
-            needle_depth: NeedleDepthBand::Bot90Pct,
-            identifier_swarm_collision: 250,
-            collision_locus: CollisionLocus::FinalCharDiff,
-            column_width_arity: 100,
-            deprecated_decoy_columns: 25,
-            schema_graph_topology: 30,
-            fk_chain_depth: 8,
-            policy_predicate_arity: 16,
-            episode_turn_horizon: 50,
-            chitchat_carry_distance: 25,
-            steward_negotiation_rounds: 8,
-            ast_symbol_haystack: 300,
-            homonym_overload_count: 12,
+            row_haystack_size: 1000, needle_depth: NeedleDepthBand::Bot90Pct,
+            identifier_swarm_collision: 250, collision_locus: CollisionLocus::FinalCharDiff,
+            column_width_arity: 100, deprecated_decoy_columns: 25,
+            schema_graph_topology: 30, fk_chain_depth: 8, policy_predicate_arity: 16,
+            episode_turn_horizon: 50, chitchat_carry_distance: 25, steward_negotiation_rounds: 8,
+            ast_symbol_haystack: 300, homonym_overload_count: 12,
         }
     }
 
@@ -403,61 +338,4 @@ impl RogueliteStressVector {
             tactical_prescription: prescription,
         }
     }
-}
-
-/// Deterministic Qwen3.5 BPE subword token counter for serialized `<tool_response>` JSON and SQL strings.
-pub fn count_empirical_json_bpe_tokens(payload: &str) -> usize {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return 0;
-    }
-
-    const SPECIAL_TAGS: [&str; 8] = [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<tool_response>",
-        "</tool_response>",
-        "<tool_call>",
-        "</tool_call>",
-        "<think>",
-        "</think>",
-    ];
-
-    let mut token_count = 0usize;
-    let mut alnum_run_bytes = 0usize;
-    let mut rest = trimmed;
-
-    while !rest.is_empty() {
-        if rest.starts_with('<') {
-            if let Some(tag) = SPECIAL_TAGS.iter().copied().find(|t| rest.starts_with(t)) {
-                if alnum_run_bytes > 0 {
-                    token_count += alnum_run_bytes.div_ceil(4);
-                    alnum_run_bytes = 0;
-                }
-                token_count += 1;
-                rest = &rest[tag.len()..];
-                continue;
-            }
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        rest = &rest[ch.len_utf8()..];
-        if ch.is_ascii_alphanumeric() {
-            alnum_run_bytes += 1;
-        } else {
-            if alnum_run_bytes > 0 {
-                token_count += alnum_run_bytes.div_ceil(4);
-                alnum_run_bytes = 0;
-            }
-            if !ch.is_whitespace() {
-                token_count += 1;
-            }
-        }
-    }
-    if alnum_run_bytes > 0 {
-        token_count += alnum_run_bytes.div_ceil(4);
-    }
-
-    token_count.max(1)
 }

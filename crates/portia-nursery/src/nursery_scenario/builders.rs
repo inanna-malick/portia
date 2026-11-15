@@ -43,9 +43,9 @@ impl ScenarioCoordinate {
             "record_id".to_string(),
             "entity_slug".to_string(),
             "balance_credits".to_string(),
-            "policy_decision".to_string(),
+            "write_guard".to_string(),
             "lock_state".to_string(),
-            "steward_handle".to_string(),
+            "operator_handle".to_string(),
         ];
         let deceptive_decoy_columns = crate::roguelite_dungeon::canonical_deceptive_decoy_columns(
             self.stress_vector.deprecated_decoy_columns,

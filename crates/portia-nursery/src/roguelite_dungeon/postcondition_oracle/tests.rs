@@ -191,6 +191,10 @@ proptest! {
         ));
         prop_assert!(!candidate_sql_matches_shape(
             &point_lookup_sql,
+            SqlQueryShape::GroupByCount
+        ));
+        prop_assert!(!candidate_sql_matches_shape(
+            &point_lookup_sql,
             SqlQueryShape::InnerJoinOnForeignKey
         ));
         prop_assert!(!candidate_sql_matches_shape(

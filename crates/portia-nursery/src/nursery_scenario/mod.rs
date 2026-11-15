@@ -1,13 +1,14 @@
 //! Shared Nursery Scenario Coordinate Spine (`AppType` × `(ScenarioLanguage, DomainSkin, RogueliteStressVector)`).
 //!
 //! Provides the shared scenario coordinate, relational query shapes, failure attribution coroner,
-//! steward agenda builder, and `RustAstHylo` specification types for both [`AppType::SqlSteward`]
+//! confirmation agenda builder, and `RustAstHylo` specification types for both [`AppType::SqlSteward`]
 //! and [`AppType::RustAstHylo`].
 
 pub mod builders;
 pub mod coordinate;
 pub mod coroner;
 pub mod rust_hylo_spec;
+pub mod rustc_harness;
 pub mod sql_shapes;
 
 #[cfg(test)]
