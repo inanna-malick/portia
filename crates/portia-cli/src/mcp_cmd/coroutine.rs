@@ -92,7 +92,6 @@ impl ManagedSqlSubagent {
         if !reset_kv {
             self.worker.begin_task()?;
         }
-        self.driver.sync_worker_context(&mut self.worker)?;
         if reset_kv {
             self.driver.reset_epistemic_session();
             self.worker.reset_session()?;

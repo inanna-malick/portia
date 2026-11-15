@@ -106,7 +106,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let mut tui_state = TwoPaneTuiState::new(
         "clamped_metric_mod.rs",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![],
     );
 

@@ -22,7 +22,7 @@ mod tests;
 
 use crate::compile::{
     verify_wire_cartridge_bisimulation, CompileProvenanceReceipt, PipeSlotObligationSpec,
-    SchemaGovernanceColumns,
+    SchemaGovernanceColumns, TargetReadoutPolicy,
 };
 use anyhow::{bail, Context, Result};
 use portia_compiler::ir::regalloc::AllocatedWireLeaf;
@@ -30,7 +30,9 @@ use portia_compiler::lowering::compile_circuit;
 use portia_compiler::numerics::normalize_unit_vec;
 use portia_compiler::wire::{WireCartridgeHeader, WireCartridgeManifestJson};
 use portia_core::{CartridgeBank, MountPolicy};
+use portia_sql::SessionMutability;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Compile a [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`] via `portia-compiler`.
@@ -38,18 +40,18 @@ pub fn compile_cartridge_v2_with_governance(
     input_json: &Path,
     db_path: Option<&Path>,
     regime_json: Option<&Path>,
-    read_only: bool,
+    mutability: SessionMutability,
     governance: &SchemaGovernanceColumns,
-    allow_synthetic_fixture_targets: bool,
+    target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     let prep = obligations::prepare_v2_compile_inputs(
         input_json,
         db_path,
         regime_json,
-        read_only,
+        mutability,
         governance,
-        allow_synthetic_fixture_targets,
+        target_policy,
     )?;
 
     let mut lowered = geometry::build_v2_intent_and_geometry(&prep)?;
@@ -80,6 +82,7 @@ pub fn compile_cartridge_v2_with_governance(
 
     let capture_sha256 = format!("{:x}", Sha256::digest(prep.raw_json.as_bytes()));
     let mut cartridge = compiled.manifest;
+    cartridge.mode_grammars = BTreeMap::new();
     cartridge.header = Some(WireCartridgeHeader {
         model_family: prep.model_family.clone(),
         checkpoint_revision: prep.checkpoint_revision.clone(),
@@ -134,7 +137,7 @@ pub fn compile_cartridge_v2_with_governance(
         hidden_dim: prep.hidden_dim,
         matched_steward_columns: prep.matched_steward_columns,
         matched_lock_columns: prep.matched_lock_columns,
-        read_only,
+        read_only: mutability.is_read_only(),
         active_modes: prep.active_modes,
         guarded_rules: prep.guarded_rules,
         rule_state_bindings: prep.rule_state_bindings,

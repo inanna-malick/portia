@@ -1,12 +1,10 @@
 //! Guarded `RegimeExpr` rule-state binding -> `PipeSlotObligationSpec` derivation (`compile_v2::derive_bindings`).
 
-use crate::compile::PipeSlotObligationSpec;use crate::compile::{MountTarget, SlotRange};
-
+use crate::compile::{MountTarget, PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy};
 use anyhow::{bail, Result};
 use portia_compiler::wire::canonical_mode_readout_vector;
 use portia_core::pocket_dsl::GuardedRuleStateBinding;
-use portia_core::{CartridgeBank, Mode, MountPolicy};
-
+use portia_core::{CartridgeBank, Mode, MountPolicy, WireBankKey};
 use std::collections::BTreeMap;
 
 fn mode_target_vector(mode: Mode, d: usize) -> Result<(Vec<f64>, f64)> {
@@ -39,26 +37,40 @@ fn split_non_empty_indices(
     None
 }
 
-pub(crate) fn lookup_mode_target_override<'a>(
-    map: &'a BTreeMap<String, Vec<f64>>,
+pub(crate) fn checked_mode_target(
+    map: &BTreeMap<Mode, Vec<f64>>,
     mode: Mode,
     d: usize,
-    field_name: &str,
-) -> Result<Option<&'a Vec<f64>>> {
-    for (k, v) in map {
-        let matched = k.eq_ignore_ascii_case(mode.as_str())
-            || Mode::parse_flexible(&k.to_ascii_uppercase()) == Some(mode);
-        if matched {
-            if v.len() != d {
-                bail!(
-                    "{field_name}[{k:?}] length ({}) does not match hidden_dim ({d})",
-                    v.len()
-                );
-            }
-            return Ok(Some(v));
-        }
+) -> Result<Option<&Vec<f64>>> {
+    let Some(v) = map.get(&mode) else {
+        return Ok(None);
+    };
+    if v.len() != d {
+        bail!(
+            "mode_target_vectors[{:?}] length ({}) does not match hidden_dim ({d})",
+            mode.as_str(),
+            v.len()
+        );
     }
-    Ok(None)
+    Ok(Some(v))
+}
+
+fn checked_payload_target(
+    map: &BTreeMap<WireBankKey, Vec<f64>>,
+    bank_key: WireBankKey,
+    d: usize,
+) -> Result<Option<&Vec<f64>>> {
+    let Some(v) = map.get(&bank_key) else {
+        return Ok(None);
+    };
+    if v.len() != d {
+        bail!(
+            "payload_target_vectors[{:?}] length ({}) does not match hidden_dim ({d})",
+            bank_key.0.wire_key(),
+            v.len()
+        );
+    }
+    Ok(Some(v))
 }
 
 fn partition_payload_indices_for_mode(
@@ -106,9 +118,9 @@ pub(crate) fn derive_obligations_from_bindings(
     layer: usize,
     active_modes: &[Mode],
     bindings: &[GuardedRuleStateBinding],
-    mode_targets: Option<&BTreeMap<String, Vec<f64>>>,
-    payload_targets: Option<&BTreeMap<String, Vec<f64>>>,
-    allow_synthetic: bool,
+    mode_targets: Option<&BTreeMap<Mode, Vec<f64>>>,
+    payload_targets: Option<&BTreeMap<WireBankKey, Vec<f64>>>,
+    target_policy: TargetReadoutPolicy,
 ) -> Result<Vec<PipeSlotObligationSpec>> {
     let mut obs = Vec::new();
     for (slot_idx, b) in bindings.iter().enumerate() {
@@ -120,7 +132,7 @@ pub(crate) fn derive_obligations_from_bindings(
             continue;
         };
         let explicit_v = match mode_targets {
-            Some(m) => lookup_mode_target_override(m, b.mode, d, "mode_target_vectors")?.cloned(),
+            Some(m) => checked_mode_target(m, b.mode, d)?.cloned(),
             None => None,
         };
         let theta_rad = match b.mode {
@@ -133,7 +145,7 @@ pub(crate) fn derive_obligations_from_bindings(
         };
         let v_target = match explicit_v {
             Some(v) => v,
-            None if allow_synthetic => mode_target_vector(b.mode, d)?.0,
+            None if target_policy.allows_synthetic() => mode_target_vector(b.mode, d)?.0,
             None => bail!(
                 "Production compile missing readout target vector for mode {:?} in `compiler_weight_geometry` / `mode_target_vectors`",
                 b.mode
@@ -164,8 +176,8 @@ pub(crate) fn derive_obligations_from_bindings(
     }
     if let Some(pmap) = payload_targets {
         for (p_idx, &mode) in active_modes.iter().enumerate() {
-            if let Some(vp) = lookup_mode_target_override(pmap, mode, d, "payload_target_vectors")?
-            {
+            let bank_key = WireBankKey(CartridgeBank::ModePayload(mode));
+            if let Some(vp) = checked_payload_target(pmap, bank_key, d)? {
                 let (pos, neg, bg) = partition_payload_indices_for_mode(mode, bindings)?;
                 let slot_lo = 32 + 2 * (p_idx % 16);
                 obs.push(PipeSlotObligationSpec {

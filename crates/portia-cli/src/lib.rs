@@ -35,7 +35,8 @@ pub use compile::{
     compile_cartridge_command, compile_cartridge_for_target,
     compile_cartridge_for_target_with_governance, specialize_regime_and_columns_for_compile_target,
     specialize_regime_and_columns_with_governance, specialize_regime_for_compile_target,
-    verify_wire_cartridge_bisimulation, CompileProvenanceReceipt, SchemaGovernanceColumns,
+    verify_wire_cartridge_bisimulation, CaptureSource, CompileProvenanceReceipt, RegimeSource,
+    SchemaGovernanceColumns, TargetReadoutPolicy,
 };
 pub use driver::{
     classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
@@ -43,7 +44,7 @@ pub use driver::{
     parse_read_or_probe_tables, parse_single_write_target_table, resolve_ask_interaction_mode,
     AskDecision, AskInteractionMode, AskObservationState, AskPromptKind, AskUserReply,
     ColumnSchemaInfo, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
-    LiveSqlSessionDriver, LiveSqliteDailyDriver, ReadObservation, ReadPreviewSnapshot,
+    LiveSqlSessionDriver, LiveSqliteDailyDriver, ReadObservation, ReadPreviewSnapshot, TableName,
     TableSchemaInfo, TaskEpistemicState, TaskWriteHistory, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
 pub use mcp_cmd::workspace::redact_db_url_credentials;

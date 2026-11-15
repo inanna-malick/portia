@@ -67,12 +67,12 @@ pub(crate) fn build_v2_intent_and_geometry(
             disamb
         };
 
-        let layer_key = eff_ob.layer.to_string();
+        let host_layer = LayerIndex::new(eff_ob.layer);
         let layer_acts = prep
             .capture
             .activations
-            .get(&layer_key)
-            .with_context(|| format!("missing layer {layer_key} in activations"))?;
+            .get(&host_layer)
+            .with_context(|| format!("missing layer {host_layer} in activations"))?;
         let pos_labels = positive_strata_for_scope(
             &sibling_strata,
             &rule_strata,
@@ -99,7 +99,7 @@ pub(crate) fn build_v2_intent_and_geometry(
             .capture
             .residuals
             .as_ref()
-            .and_then(|m| m.get(&layer_key))
+            .and_then(|m| m.get(&host_layer))
             .filter(|rows| !rows.is_empty())
         {
             kept_pos
@@ -111,14 +111,14 @@ pub(crate) fn build_v2_intent_and_geometry(
                         .with_context(|| format!("res row {r} out of bounds"))
                 })
                 .collect::<Result<_>>()?
-        } else if prep.allow_synthetic {
+        } else if prep.target_policy.allows_synthetic() {
             pos_rows
                 .iter()
                 .map(|row| row.iter().map(|&v| v * DEFAULT_RESIDUAL_RADIUS_SCALE).collect())
                 .collect()
         } else {
             bail!(
-                "production compile requires observed pre-RMSNorm `residuals` at layer {layer_key} \
+                "production compile requires observed pre-RMSNorm `residuals` at layer {host_layer} \
                  (refusing synthetic 7.25x fallback when allow_synthetic_fixture_targets=false)"
             );
         };
@@ -153,13 +153,12 @@ pub(crate) fn build_v2_intent_and_geometry(
             );
         }
         if let Some(ref bg_spec) = prep.background_activations {
-            if let Some(extra) = bg_spec.rows_for_layer(eff_ob.layer) {
+            if let Some(extra) = bg_spec.rows_for_layer(host_layer) {
                 neg_rows.extend(extra.iter().cloned());
             }
         }
         let off_mat = StateMatrix::from_rows("off_cursor", &neg_rows)?;
 
-        let host_layer = LayerIndex::new(eff_ob.layer);
         let angle = ChordalAngleRad::try_new(if eff_ob.theta_rad == 0.0 {
             0.25
         } else {
@@ -228,14 +227,14 @@ pub(crate) fn build_v2_intent_and_geometry(
                         .targets
                         .geometry()
                         .as_ref()
-                        .and_then(|g| g.qk_layer_vectors.get(&layer_key))
+                        .and_then(|g| g.qk_layer_vectors.get(&host_layer))
                     {
                         eff_ob.v_target = qk_spec.resolve_combined_direction(eff_ob.layer, d)?;
                     }
                 }
                 let unit_v = normalize_unit_vec(&eff_ob.v_target).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "ResidualRotation obligation {} at layer {} requires non-empty v_target or qk_layer_vectors[\"{layer_key}\"]",
+                        "ResidualRotation obligation {} at layer {} requires non-empty v_target or qk_layer_vectors[\"{host_layer}\"]",
                         eff_ob.obligation_id,
                         eff_ob.layer
                     )

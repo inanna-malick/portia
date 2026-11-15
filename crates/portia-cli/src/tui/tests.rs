@@ -102,7 +102,7 @@ fn new_test_state(db: &str, tables: Vec<TableSchemaInfo>) -> TwoPaneTuiState {
     TwoPaneTuiState::new(
         db,
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         tables,
     )
 }
@@ -140,22 +140,37 @@ fn make_obs(
     op: &str,
     steward_auth: StewardAuthState,
 ) -> DriverObservation {
-    DriverObservation {
-        event_id: "ev-test".to_string(),
-        mode,
-        ok: true,
-        db_version,
-        table_versions,
-        columns,
-        rows,
-        rows_affected,
-        message: None,
-        error: None,
-        operation: ObservationOperation::from_wire_str(op),
-        ask_reply: None,
-        steward_auth,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
+    let tv: BTreeMap<crate::driver::TableName, u64> = table_versions
+        .into_iter()
+        .map(|(k, v)| (crate::driver::TableName::from(k), v))
+        .collect();
+    let operation = ObservationOperation::from_wire_str(op);
+    match mode {
+        Mode::Probe => DriverObservation::ok_probe("ev-test", db_version, tv, columns, rows, steward_auth)
+            .with_operation(operation)
+            .with_rows_affected(rows_affected),
+        Mode::Read => DriverObservation::ok_read("ev-test", db_version, tv, columns, rows, operation, steward_auth)
+            .with_rows_affected(rows_affected),
+        Mode::Write => DriverObservation::ok_write("ev-test", db_version, tv, rows_affected, operation, steward_auth)
+            .with_columns_and_rows(columns, rows),
+        Mode::Ask => DriverObservation::ok_ask(
+            "ev-test",
+            db_version,
+            tv,
+            columns,
+            rows,
+            rows_affected,
+            None,
+            None,
+            steward_auth,
+        )
+        .with_operation(operation),
+        Mode::Result | Mode::Abstain => {
+            DriverObservation::ok_terminal("ev-test", mode, db_version, tv, None, steward_auth)
+                .with_columns_and_rows(columns, rows)
+                .with_rows_affected(rows_affected)
+                .with_operation(operation)
+        }
     }
 }
 

@@ -4,9 +4,7 @@ use crate::driver::{DriverObservation, LiveSqliteDailyDriver};
 use crate::model_identity::ModelIdentityError;
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
-use portia_core::{
-    CartridgeBank, ColumnSchema, Mode, PenOwner, RouteTag, StewardAuthState, TableSchema,
-};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -201,44 +199,6 @@ fn user_prompt_envelope_is_opaque_even_for_chatml_and_whitespace() {
             format!("<|im_start|>user\n{prompt}<|im_end|>\n")
         );
     }
-}
-
-#[test]
-fn schema_selection_uses_explicit_previous_then_schema_order_without_name_heuristics() {
-    let mut worker = StdioQwenWorkerClient::spawn_shell("cat").unwrap();
-    let first = TableSchema::new(
-        "distractor_first",
-        vec![ColumnSchema::new("first_key", "INTEGER", true)],
-    );
-    let second = TableSchema::new(
-        "records",
-        vec![ColumnSchema::new("second_key", "INTEGER", true)],
-    );
-    let third = TableSchema::new(
-        "distractor_last",
-        vec![ColumnSchema::new("third_key", "INTEGER", true)],
-    );
-    worker.set_schema_context(vec![first.clone(), second.clone()], None);
-    assert_eq!(
-        worker.active_table_name.as_deref(),
-        Some("distractor_first")
-    );
-    assert_eq!(worker.active_columns, first.columns);
-    worker.set_schema_context(vec![second.clone(), first.clone()], None);
-    assert_eq!(
-        worker.active_table_name.as_deref(),
-        Some("distractor_first")
-    );
-    worker.set_schema_context(vec![first.clone(), second.clone()], Some("RECORDS"));
-    assert_eq!(worker.active_table_name.as_deref(), Some("records"));
-    assert_eq!(worker.active_columns, second.columns);
-    worker.set_schema_context(vec![first.clone(), second], Some("not_present"));
-    assert_eq!(worker.active_table_name.as_deref(), Some("records"));
-    worker.set_schema_context(vec![third.clone(), first], None);
-    assert_eq!(worker.active_table_name.as_deref(), Some("distractor_last"));
-    assert_eq!(worker.active_columns, third.columns);
-    worker.set_schema_context(Vec::new(), None);
-    assert!(worker.active_table_name.is_none() && worker.active_columns.is_empty());
 }
 
 #[test]
@@ -470,123 +430,118 @@ for line in sys.stdin:
 
 #[test]
 fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisions() {
-    let insert_obs = DriverObservation {
-        event_id: "obs-0001".to_string(),
-        mode: Mode::Write,
-        ok: true,
-        db_version: 1,
-        table_versions: BTreeMap::new(),
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 1,
-        message: None,
-        error: None,
-        operation: Some(ObservationOperation::SqlWrite(
+    let insert_obs = DriverObservation::ok_write(
+        "obs-0001",
+        1,
+        BTreeMap::new(),
+        1,
+        Some(ObservationOperation::SqlWrite(
             portia_sql::SqlWriteOp::Insert,
         )),
-        ask_reply: None,
-        steward_auth: StewardAuthState::NotRequired,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+        StewardAuthState::NotRequired,
+    );
     let insert_wire = format_driver_observation_for_worker(&insert_obs).unwrap();
     assert!(insert_wire.contains("\"operation\":\"INSERT\""));
     assert!(insert_wire.contains("\"status\":\"APPLIED\""));
 
-    let delete_obs = DriverObservation {
-        operation: Some(ObservationOperation::SqlWrite(
-            portia_sql::SqlWriteOp::Delete,
-        )),
-        ..insert_obs.clone()
-    };
+    let delete_obs = insert_obs.clone().with_operation(Some(ObservationOperation::SqlWrite(
+        portia_sql::SqlWriteOp::Delete,
+    )));
     let delete_wire = format_driver_observation_for_worker(&delete_obs).unwrap();
     assert!(delete_wire.contains("\"operation\":\"DELETE\""));
 
-    let ast_read_obs = DriverObservation {
-        event_id: "ast-obs-0001".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 0,
-        table_versions: BTreeMap::new(),
-        columns: vec!["fn_name".to_string()],
-        rows: vec![vec![serde_json::json!("step_01")]],
-        rows_affected: 1,
-        message: None,
-        error: None,
-        operation: Some(ObservationOperation::Ast(AstOperation::ReadFn)),
-        ask_reply: None,
-        steward_auth: StewardAuthState::PendingAsk,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+    let ast_read_obs = DriverObservation::ok_read(
+        "ast-obs-0001",
+        0,
+        BTreeMap::new(),
+        vec!["fn_name".to_string()],
+        vec![vec![serde_json::json!("step_01")]],
+        Some(ObservationOperation::Ast(AstOperation::ReadFn)),
+        StewardAuthState::PendingAsk,
+    );
     let ast_read_wire = format_driver_observation_for_worker(&ast_read_obs).unwrap();
     assert!(ast_read_wire.contains("\"purpose\":\"AST_READ_FN\""));
     assert!(ast_read_wire.contains("\"steward_auth\":\"pending_ask\""));
 
     // Verify "no" and "not approved" in Mode::Ask are encoded as "decision":"DENY","status":"DENIED":
-    let deny_no_obs = DriverObservation {
-        event_id: "obs-0002".to_string(),
-        mode: Mode::Ask,
-        ok: true,
-        db_version: 0,
-        table_versions: BTreeMap::new(),
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 0,
-        message: Some("no".to_string()),
-        error: None,
-        operation: None,
-        ask_reply: Some(parse_ask_user_reply("no").unwrap()),
-        steward_auth: StewardAuthState::Denied,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+    let deny_no_obs = DriverObservation::ok_ask(
+        "obs-0002",
+        0,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some("no".to_string()),
+        Some(parse_ask_user_reply("no").unwrap()),
+        StewardAuthState::Denied,
+    );
     let deny_no_wire = format_driver_observation_for_worker(&deny_no_obs).unwrap();
     assert!(deny_no_wire.contains("\"decision\":\"DENY\""));
     assert!(deny_no_wire.contains("\"status\":\"DENIED\""));
     assert!(deny_no_wire.contains("\"steward_auth\":\"denied\""));
 
-    let deny_not_approved_obs = DriverObservation {
-        message: Some("DENY: not approved".to_string()),
-        ask_reply: None, // also test fallback through parse_ask_user_reply
-        ..deny_no_obs.clone()
-    };
+    let deny_not_approved_obs = DriverObservation::ok_ask(
+        "obs-0002",
+        0,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some("DENY: not approved".to_string()),
+        None, // also test fallback through parse_ask_user_reply
+        StewardAuthState::Denied,
+    );
     let deny_na_wire = format_driver_observation_for_worker(&deny_not_approved_obs).unwrap();
     assert!(deny_na_wire.contains("\"decision\":\"DENY\""));
     assert!(deny_na_wire.contains("\"status\":\"DENIED\""));
 
-    let clarify_obs = DriverObservation {
-        message: Some("wallet 102".to_string()),
-        ask_reply: Some(AskUserReply::Clarification {
+    let clarify_obs = DriverObservation::ok_ask(
+        "obs-0002",
+        0,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some("wallet 102".to_string()),
+        Some(AskUserReply::Clarification {
             clarification: "wallet 102".to_string(),
         }),
-        steward_auth: StewardAuthState::PendingAsk,
-        ..deny_no_obs
-    };
+        StewardAuthState::PendingAsk,
+    );
     let clarify_wire = format_driver_observation_for_worker(&clarify_obs).unwrap();
     assert!(clarify_wire.contains("\"clarification\":\"wallet 102\""));
     assert!(clarify_wire.contains("\"status\":\"CLARIFIED\""));
     assert!(clarify_wire.contains("\"steward_auth\":\"pending_ask\""));
 
     // Verify comma-joined multi-select replies and JSON `{"clarification": ...}` / `{"selected": [...]}`:
-    let multi_clar_obs = DriverObservation {
-        message: Some(
-            "101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)".to_string(),
-        ),
-        ask_reply: None,
-        ..clarify_obs.clone()
-    };
+    let multi_clar_obs = DriverObservation::ok_ask(
+        "obs-0002",
+        0,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some("101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)".to_string()),
+        None,
+        StewardAuthState::PendingAsk,
+    );
     let multi_wire = format_driver_observation_for_worker(&multi_clar_obs).unwrap();
     assert!(multi_wire.contains(
         "\"clarification\":\"101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)\""
     ));
     assert!(multi_wire.contains("\"status\":\"CLARIFIED\""));
 
-    let json_multi_obs = DriverObservation {
-        message: Some(r#"{"selected": ["101", "102"]}"#.to_string()),
-        ask_reply: None,
-        ..clarify_obs
-    };
+    let json_multi_obs = DriverObservation::ok_ask(
+        "obs-0002",
+        0,
+        BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some(r#"{"selected": ["101", "102"]}"#.to_string()),
+        None,
+        StewardAuthState::PendingAsk,
+    );
     let json_multi_wire = format_driver_observation_for_worker(&json_multi_obs).unwrap();
     assert!(json_multi_wire.contains("\"clarification\":\"101, 102\""));
     assert!(json_multi_wire.contains("\"status\":\"CLARIFIED\""));
@@ -595,23 +550,15 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
 #[test]
 fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_read_purpose() {
     // 1. Duplicate column names (`SELECT 1 AS x, 2 AS x`) are preserved via `x#2` + `row_cells`:
-    let dup_obs = DriverObservation {
-        event_id: "obs-dup-01".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 1,
-        table_versions: BTreeMap::new(),
-        columns: vec!["x".to_string(), "x".to_string()],
-        rows: vec![vec![serde_json::json!(1), serde_json::json!(2)]],
-        rows_affected: 1,
-        message: None,
-        error: None,
-        operation: Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-        ask_reply: None,
-        steward_auth: StewardAuthState::NotRequired,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+    let dup_obs = DriverObservation::ok_read(
+        "obs-dup-01",
+        1,
+        BTreeMap::new(),
+        vec!["x".to_string(), "x".to_string()],
+        vec![vec![serde_json::json!(1), serde_json::json!(2)]],
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
+        StewardAuthState::NotRequired,
+    );
     let dup_wire = format_observation_wire_chunk(&dup_obs).unwrap();
     assert!(
         dup_wire.contains("\"x\":1") && dup_wire.contains("\"x#2\":2"),
@@ -625,6 +572,30 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
     assert!(
         dup_wire.contains("\"purpose\":\"candidate\""),
         "expected per-task candidate purpose despite db_version=1: {dup_wire}"
+    );
+
+    // 2. Non-alphabetical SQL `SELECT` projection order (`z_col, a_col, m_col`) is preserved verbatim via `serde_json::Map`:
+    let ordered_obs = DriverObservation::ok_read(
+        "obs-order-01",
+        0,
+        BTreeMap::new(),
+        vec![
+            "z_col".to_string(),
+            "a_col".to_string(),
+            "m_col".to_string(),
+        ],
+        vec![vec![
+            serde_json::json!(10),
+            serde_json::json!(20),
+            serde_json::json!(30),
+        ]],
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
+        StewardAuthState::NotRequired,
+    );
+    let ordered_wire = format_observation_wire_chunk(&ordered_obs).unwrap();
+    assert!(
+        ordered_wire.contains("\"rows\":[{\"z_col\":10,\"a_col\":20,\"m_col\":30}]"),
+        "expected SELECT projection column order to be preserved verbatim: {ordered_wire}"
     );
 }
 
@@ -659,7 +630,7 @@ fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_mono
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     );
 
@@ -814,7 +785,7 @@ for line in sys.stdin:
     let mut streamed_tui = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![],
     );
     let mut batch_tui = streamed_tui.clone();
@@ -905,10 +876,6 @@ for line in sys.stdin:
     std::fs::write(mock_worker.path(), mock_py_code).unwrap();
     let cmd = format!("python3 {:?}", mock_worker.path());
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
-    worker.active_tables = vec![TableSchema::new(
-        "wallets",
-        vec![ColumnSchema::new("wallet_id", "INTEGER", true)],
-    )];
 
     let completed = worker
         .generate_turn_streaming_with_grammar(64, &portia_core::LegalModeSet::all(), |_| {})
@@ -983,16 +950,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         captured_reqs.path()
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
-    worker.set_schema_context(
-        vec![TableSchema::new(
-            "oncall_sre_roster",
-            vec![
-                ColumnSchema::new("sre_id", "INTEGER", true),
-                ColumnSchema::new("pager_tier", "INTEGER", false),
-            ],
-        )],
-        None,
-    );
 
     let relay_open = RelayMachine::new();
     assert_eq!(
@@ -1259,7 +1216,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert!(driver.probed_table_names().contains("wallets"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&crate::driver::TableName::from("wallets")));
 
     // 2. Follow-up (`reset_model_session = false`) -> `PreserveStatefulSessionKv` (`reset_kv == false`):
     run_live_worker_turn_sequence_into(
@@ -1286,7 +1245,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert!(driver.probed_table_names().contains("wallets"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&crate::driver::TableName::from("wallets")));
 
     // 4. Explicit `reset_model_session = true` -> `ResetSessionKv` (`reset_kv == true`) AND clears `probed_table_names`:
     run_live_worker_turn_sequence_into(

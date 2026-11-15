@@ -7,6 +7,7 @@ use super::TokenReadoutContrastSpec;
 use anyhow::{bail, Result};
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, StateMatrix};
+use portia_compiler::wire_layer::LayerMap;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,10 +27,10 @@ pub struct CompilerWeightGeometrySpec {
     pub norm_weight: Vec<f64>,
     #[serde(default = "default_mean_natural_token_norm")]
     pub mean_natural_token_norm: f64,
-    #[serde(default)]
-    pub qk_layer_vectors: BTreeMap<String, QkLayerVectorsSpec>,
-    #[serde(default)]
-    pub deltanet_layer_weights: BTreeMap<String, DeltaNetLayerWeightSpec>,
+    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_layer")]
+    pub qk_layer_vectors: LayerMap<QkLayerVectorsSpec>,
+    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_layer")]
+    pub deltanet_layer_weights: LayerMap<DeltaNetLayerWeightSpec>,
     #[serde(default)]
     pub named_token_unembeddings: BTreeMap<String, Vec<f64>>,
     #[serde(default)]

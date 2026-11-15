@@ -6,7 +6,7 @@ use super::oracle_capture::{
     execute_expected_steward_rollback, execute_verified_driver_step,
     is_compiled_structural_payload_boundary, open_external_domain_driver,
     open_train_episode_driver, validate_terminal_prose, OracleCaptureHarvestConfig, OracleRule,
-    CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS, UNIMODAL_ORACLE_RULES,
+    CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS,
 };
 use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
@@ -17,12 +17,16 @@ use portia_cli::worker::CaptureBoundary;
 use portia_core::{Mode, StewardAuthState};
 
 #[test]
-fn oracle_rule_enum_matches_unimodal_oracle_rules_bijectively() {
-    assert_eq!(OracleRule::ALL.len(), UNIMODAL_ORACLE_RULES.len());
+fn oracle_rule_enum_wire_serde_is_bijective_over_all_17_rules() {
+    assert_eq!(OracleRule::ALL.len(), 17);
     assert_eq!(CALIBRATION_LEXICON_ANCHORS, ("kiln_glaze_firings", "policy_decision"));
-    for (rule, (id, mode)) in OracleRule::ALL.iter().zip(UNIMODAL_ORACLE_RULES.iter()) {
-        assert_eq!(rule.as_str(), *id);
-        assert_eq!(rule.expected_mode(), *mode);
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in OracleRule::ALL {
+        assert!(seen.insert(rule.as_str()));
+        let json = serde_json::to_string(&rule).unwrap();
+        assert_eq!(json, format!("\"{}\"", rule.as_str()));
+        let roundtrip: OracleRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, rule);
     }
 }
 

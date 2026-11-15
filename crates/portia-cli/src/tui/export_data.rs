@@ -172,29 +172,22 @@ pub fn export_observation_to_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_core::{Mode, StewardAuthState};
+    use portia_core::StewardAuthState;
     use serde_json::json;
     use std::collections::BTreeMap;
 
     #[test]
     fn format_observation_json_disambiguates_duplicate_column_names_without_cell_loss() {
-        let obs = DriverObservation {
-            event_id: "evt_1".to_string(),
-            mode: Mode::Read,
-            ok: true,
-            db_version: 0,
-            table_versions: BTreeMap::new(),
-            columns: vec!["x".to_string(), "x".to_string(), "x".to_string()],
-            rows: vec![vec![json!(1), json!(2), json!(3)]],
-            rows_affected: 0,
-            message: None,
-            error: None,
-            operation: None,
-            ask_reply: None,
-            steward_auth: StewardAuthState::NotRequired,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        };
+        let obs = DriverObservation::ok_read(
+            "evt_1",
+            0,
+            BTreeMap::new(),
+            vec!["x".to_string(), "x".to_string(), "x".to_string()],
+            vec![vec![json!(1), json!(2), json!(3)]],
+            None,
+            StewardAuthState::NotRequired,
+        )
+        .with_rows_affected(0);
         let rendered = format_observation_json(&obs).unwrap();
         let parsed: Vec<Value> = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed, vec![json!({ "x": 1, "x#2": 2, "x#3": 3 })]);

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 #[command(
     name = "portia-lab",
     version,
-    about = "Portia Lab — Nursery Counterexample Sweeps, Synthetic User Beam Trees, & SQL Matrix Benchmarks",
+    about = "Portia Lab — Nursery Counterexample Sweeps, Synthetic User Beam Trees, & Portable SQL Matrix Benchmarks (`SHOW TABLES;` / `DESCRIBE`)",
     after_help = "Examples:\n  portia-lab nursery --episodes 8\n  portia-lab nursery --episodes 2 --synth-user luna --out-json /tmp/luna_sql_tree.json\n  portia-lab sql-matrix --self-check"
 )]
 pub struct LabCli {
@@ -78,7 +78,7 @@ pub enum LabCommands {
         #[arg(long)]
         target_layer: Option<usize>,
     },
-    /// Run the pure-Rust `portia_nursery::sql_matrix` composable scenario matrix through `LiveSqlSessionDriver` + `StdioQwenWorkerClient`.
+    /// Run the pure-Rust `portia_nursery::sql_matrix` portable SQL scenario matrix (`SHOW TABLES;` / `DESCRIBE` discovery) through `LiveSqlSessionDriver` + `StdioQwenWorkerClient`.
     #[command(
         name = "sql-matrix",
         after_help = "Examples:\n  portia-lab sql-matrix --self-check\n  portia-lab sql-matrix --model Qwen/Qwen3.5-2B-Base --jobs 4 --stride 8 --max-read-cells 24 --out-json /tmp/matrix_2b_base.json"

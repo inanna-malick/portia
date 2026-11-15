@@ -322,16 +322,16 @@ pub fn build_sql_nursery_initial_user_prompt(
         let cols: Vec<String> = instance
             .all_primary_columns
             .iter()
-            .map(|c| format!("`{c}`"))
+            .map(|c| format!("\"{c}\""))
             .collect();
         let mut lines = vec![format!(
-            "[Table `{}` ({})]",
+            "[Table \"{}\" ({})]",
             instance.spec.primary_table,
             cols.join(", ")
         )];
         for child_tbl in instance.fk_chain_tables.iter().skip(1) {
             lines.push(format!(
-                "[Table `{child_tbl}` (`lock_id`, `parent_record_id`, `dependency_status`)]"
+                "[Table \"{child_tbl}\" (\"lock_id\", \"parent_record_id\", \"dependency_status\")]"
             ));
         }
         lines.join("\n")
