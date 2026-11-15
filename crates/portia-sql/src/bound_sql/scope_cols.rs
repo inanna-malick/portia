@@ -42,6 +42,36 @@ impl<'a> BoundRelationCols<'a> {
             Self::DerivedCols(_) | Self::OpaqueDerived => None,
         }
     }
+
+    pub(super) fn append_known_cols_and_arity(
+        &self,
+        dialect: SqlDialectKind,
+        cols: &mut Option<BTreeSet<String>>,
+        arity: &mut Option<usize>,
+    ) {
+        match self {
+            Self::Physical(sc) => {
+                if let Some(c) = cols {
+                    c.extend(
+                        sc.columns
+                            .iter()
+                            .map(|col| normalize_schema_column_name(&col.name, dialect)),
+                    );
+                }
+                *arity = arity.and_then(|n| n.checked_add(sc.columns.len()));
+            }
+            Self::DerivedCols(dcols) => {
+                if let Some(c) = cols {
+                    c.extend(dcols.iter().cloned());
+                }
+                *arity = None;
+            }
+            Self::OpaqueDerived => {
+                *cols = None;
+                *arity = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

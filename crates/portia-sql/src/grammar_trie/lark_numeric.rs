@@ -51,8 +51,9 @@ pub(super) fn classify_typed_column_partition(
                 continue;
             }
             let key = match dialect {
-                SqlDialectKind::Sqlite | SqlDialectKind::Postgres => trimmed.to_ascii_lowercase(),
-                SqlDialectKind::MySql => trimmed.to_string(),
+                SqlDialectKind::Sqlite | SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                    trimmed.to_ascii_lowercase()
+                }
             };
             if col.col_type.is_numeric() {
                 num_raw.push(trimmed);

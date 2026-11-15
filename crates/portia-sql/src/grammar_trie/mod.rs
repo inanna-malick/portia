@@ -2,6 +2,7 @@
 //! `llguidance` Lark grammar cartridges, and `sqlparser` AST validation.
 
 mod epistemic_cartridge;
+mod epistemic_span_grammar;
 mod introspect;
 mod lark_numeric;
 mod lark_specialize;

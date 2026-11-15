@@ -17,7 +17,7 @@ use crate::{
     parse_normalized_probe_command_for_dialect, ReadonlyQueryError, ReadonlyQueryOutcome,
     SqlDialectKind, SqlQueryBudget,
 };
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
 use portia_runtime::truncate_wire_cell_value;
 use std::sync::atomic::Ordering;
 
@@ -174,18 +174,16 @@ impl LiveSqlSessionDriver {
                         && !rows.is_empty()
                         && !all_observed_rows_deny
                     {
-                        self.task.denial_source = DenialSource::None;
-                        self.task.steward_auth = StewardAuthState::NotRequired;
+                        self.task.clear_observed_row_lock();
                     }
                     if should_latch_ask {
-                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                        self.task.latch_ask_requirement();
                     }
                     if limit_hit_obs.is_none()
                         && all_observed_rows_deny
                         && self.task.denial_source != DenialSource::OperatorVeto
                     {
-                        self.task.steward_auth = StewardAuthState::Denied;
-                        self.task.denial_source = DenialSource::ObservedRowLock;
+                        self.task.latch_observed_row_lock();
                     }
                 }
                 if limit_hit_obs.is_none() {

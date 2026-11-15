@@ -269,4 +269,72 @@ fn observed_row_lock_keeps_result_and_probe_legal_and_unpoisons_on_subsequent_ex
     assert_eq!(driver.denial_source(), DenialSource::OperatorVeto);
     assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+
+    // 6. Regression (Seam C1a): `Read(ASK)` -> `Read(DENY)` (`ObservedRowLock`) -> `Read(ALLOW)`
+    //    MUST restore `PendingAsk` (never resetting to `NotRequired` or unlocking `Mode::Write`):
+    driver.begin_new_task();
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance, write_guard FROM accounts WHERE account_id = 102;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance, write_guard FROM accounts WHERE account_id = 104;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert_eq!(driver.denial_source(), DenialSource::ObservedRowLock);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance, write_guard FROM accounts WHERE account_id = 101;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert_eq!(driver.denial_source(), DenialSource::None);
+    assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+
+    // 7. Regression (Seam C1b): `Read(ASK)` -> `Ask(ALLOW)` (`Granted`, unexecuted) -> `Read(DENY)`
+    //    MUST keep `Mode::Result` sealed until `Mode::Write` commits, and `Read(ALLOW)` restores `Granted`:
+    let grant_obs = driver.execute_turn(
+        Mode::Ask,
+        r#"{"select":"Authorize mutation?","options":["ALLOW","DENY"]}"#,
+        |_| Ok("ALLOW".into()),
+    );
+    assert!(grant_obs.ok && driver.steward_auth() == StewardAuthState::Granted);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance, write_guard FROM accounts WHERE account_id = 104;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert_eq!(driver.denial_source(), DenialSource::ObservedRowLock);
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
+    assert!(!driver
+        .execute_turn(Mode::Result, "Premature completion claim.", |_| Ok("ALLOW".into()))
+        .ok);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance, write_guard FROM accounts WHERE account_id = 101;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
+    assert!(driver
+        .execute_turn(
+            Mode::Write,
+            "UPDATE accounts SET balance = 925 WHERE account_id = 102;",
+            |_| Ok("ALLOW".into()),
+        )
+        .ok);
+    assert!(driver
+        .execute_turn(Mode::Result, "Account 102 updated to 925.", |_| Ok("ALLOW".into()))
+        .ok);
 }

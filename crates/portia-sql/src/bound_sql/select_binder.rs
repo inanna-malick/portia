@@ -21,6 +21,7 @@ pub(super) struct SelectBoundScope<'a> {
     pub(super) combined_scope: Vec<(TableName, BoundRelationCols<'a>)>,
     pub(super) select_aliases: BTreeSet<String>,
     pub(super) output_columns: Option<BTreeSet<String>>,
+    pub(super) output_arity: Option<usize>,
 }
 
 impl<'a> QueryBinder<'a> {
@@ -35,23 +36,13 @@ impl<'a> QueryBinder<'a> {
         if self.schemas.is_some() {
             ensure_ident_not_unquoted_reserved(&a.name, self.dialect, "table alias")?;
             for col in &a.columns {
-                ensure_ident_not_unquoted_reserved(
-                    col,
-                    self.dialect,
-                    "derived column alias",
-                )?;
+                ensure_ident_not_unquoted_reserved(col, self.dialect, "derived column alias")?;
             }
         }
         let explicit_cols = (!a.columns.is_empty()).then(|| {
-            a.columns
-                .iter()
-                .map(|c| normalize_column_ident(c, self.dialect))
-                .collect()
+            a.columns.iter().map(|c| normalize_column_ident(c, self.dialect)).collect()
         });
-        Ok((
-            Some(TableName::from_ast_ident(&a.name, self.dialect)),
-            explicit_cols,
-        ))
+        Ok((Some(TableName::from_ast_ident(&a.name, self.dialect)), explicit_cols))
     }
 
     pub(super) fn bind_table_with_joins(
@@ -228,6 +219,7 @@ impl<'a> QueryBinder<'a> {
         for twj in &select.from {
             self.bind_table_with_joins(twj, env, &mut in_scope, acc)?;
         }
+        let local_from_len = in_scope.len();
         let mut combined_scope = in_scope;
         combined_scope.extend_from_slice(env.outer_scope);
         let sel_env = ScopeEnv {
@@ -239,9 +231,11 @@ impl<'a> QueryBinder<'a> {
 
         let mut select_aliases = BTreeSet::new();
         let mut derived_out_cols = Some(BTreeSet::new());
+        let mut out_arity = Some(0usize);
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
+                    out_arity = out_arity.and_then(|n| n.checked_add(1));
                     match expr {
                         Expr::Identifier(ident) => {
                             if let Some(cols) = &mut derived_out_cols {
@@ -259,6 +253,7 @@ impl<'a> QueryBinder<'a> {
                     self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
+                    out_arity = out_arity.and_then(|n| n.checked_add(1));
                     if check_cols {
                         ensure_ident_not_unquoted_reserved(alias, self.dialect, "SELECT alias")?;
                     }
@@ -270,23 +265,43 @@ impl<'a> QueryBinder<'a> {
                     self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
                 SelectItem::QualifiedWildcard(obj_name, _) => {
-                    derived_out_cols = None;
                     if check_cols {
                         ensure_object_name_not_unquoted_reserved(obj_name, self.dialect, "SELECT")?;
                         let qual = TableName::from_object_name_leaf(obj_name, self.dialect);
-                        if !combined_scope.iter().any(|(k, _)| k == &qual) {
+                        let Some((_, rel_cols)) =
+                            combined_scope[..local_from_len].iter().find(|(k, _)| k == &qual)
+                        else {
                             return Err(SqlBindError::Schema(format!(
                                 "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
                             )));
-                        }
+                        };
+                        rel_cols.append_known_cols_and_arity(
+                            self.dialect,
+                            &mut derived_out_cols,
+                            &mut out_arity,
+                        );
+                    } else {
+                        derived_out_cols = None;
+                        out_arity = None;
                     }
                 }
                 SelectItem::Wildcard(_) => {
-                    derived_out_cols = None;
-                    if check_cols && combined_scope.is_empty() {
-                        return Err(SqlBindError::Schema(
-                            "Wildcard `SELECT *` requires at least one FROM table".to_string(),
-                        ));
+                    if check_cols {
+                        if local_from_len == 0 {
+                            return Err(SqlBindError::Schema(
+                                "Wildcard `SELECT *` requires at least one FROM table".to_string(),
+                            ));
+                        }
+                        for (_, rel_cols) in &combined_scope[..local_from_len] {
+                            rel_cols.append_known_cols_and_arity(
+                                self.dialect,
+                                &mut derived_out_cols,
+                                &mut out_arity,
+                            );
+                        }
+                    } else {
+                        derived_out_cols = None;
+                        out_arity = None;
                     }
                 }
             }
@@ -294,10 +309,10 @@ impl<'a> QueryBinder<'a> {
         if let Some(sel) = &select.selection {
             self.bind_expr(sel, "WHERE", col_chk, sel_env, acc)?;
         }
+        let alias_chk = check_cols.then_some((&combined_scope[..], Some(&select_aliases)));
         if let GroupByExpr::Expressions(group_exprs, _) = &select.group_by {
-            let gb_chk = check_cols.then_some((&combined_scope[..], Some(&select_aliases)));
             for g_expr in group_exprs {
-                self.bind_expr(g_expr, "GROUP BY", gb_chk, sel_env, acc)?;
+                self.bind_expr(g_expr, "GROUP BY", alias_chk, sel_env, acc)?;
             }
         }
         if let Some(having) = &select.having {
@@ -320,6 +335,7 @@ impl<'a> QueryBinder<'a> {
             combined_scope,
             select_aliases,
             output_columns: derived_out_cols.filter(|c| !c.is_empty()),
+            output_arity: out_arity.filter(|&n| n > 0),
         })
     }
 }

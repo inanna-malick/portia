@@ -39,6 +39,9 @@ pub(super) struct QueryBinder<'a> {
     pub(super) cte_output_cols: Vec<Option<BTreeSet<String>>>,
 }
 
+type InferredProj = (Option<BTreeSet<String>>, Option<usize>);
+type ScopedQueryProj = (QueryScopeAcc, InferredProj);
+
 impl<'a> QueryBinder<'a> {
     pub(super) fn new(dialect: SqlDialectKind, schemas: Option<&'a [TableSchema]>) -> Self {
         Self {
@@ -73,31 +76,47 @@ impl<'a> QueryBinder<'a> {
         set_expr: &SetExpr,
         env: ScopeEnv<'a, '_>,
         acc: &mut QueryScopeAcc,
-    ) -> Result<(Option<SelectBoundScope<'a>>, Option<BTreeSet<String>>), SqlBindError> {
+    ) -> Result<(Option<SelectBoundScope<'a>>, InferredProj), SqlBindError> {
         match set_expr {
             SetExpr::Select(select) => {
                 let sel = self.bind_select(select, env, acc)?;
-                let cols = sel.output_columns.clone();
-                Ok((Some(sel), cols))
+                let proj = (sel.output_columns.clone(), sel.output_arity);
+                Ok((Some(sel), proj))
             }
             SetExpr::SetOperation { left, right, .. } => {
-                let (_, left_cols) = self.bind_set_expr(left, env, acc)?;
-                self.bind_set_expr(right, env, acc)?;
-                Ok((None, left_cols))
+                let (_, (left_cols, left_arity)) = self.bind_set_expr(left, env, acc)?;
+                let (_, (_, right_arity)) = self.bind_set_expr(right, env, acc)?;
+                if let (true, Some(l_n), Some(r_n)) = (self.schemas.is_some(), left_arity, right_arity) {
+                    if l_n != r_n {
+                        return Err(SqlBindError::Schema(format!(
+                            "Compound query arity mismatch: left projects {l_n} columns, right projects {r_n}"
+                        )));
+                    }
+                }
+                Ok((None, (left_cols, left_arity.or(right_arity))))
             }
             SetExpr::Query(sub) => {
-                let (sub_acc, cols) = self.bind_query_scoped_with_cols(sub, env)?;
+                let (sub_acc, proj) = self.bind_query_scoped_with_proj(sub, env)?;
                 acc.merge(sub_acc);
-                Ok((None, cols))
+                Ok((None, proj))
             }
             SetExpr::Values(values) => {
                 let col_chk = self.schemas.is_some().then_some((env.outer_scope, None));
-                for row in &values.rows {
+                let first_len = values.rows.first().map(Vec::len);
+                for (r_idx, row) in values.rows.iter().enumerate() {
+                    if let Some(exp) = first_len {
+                        if row.len() != exp {
+                            return Err(SqlBindError::Schema(format!(
+                                "VALUES row {r_idx} has {} expressions, expected {exp}",
+                                row.len()
+                            )));
+                        }
+                    }
                     for expr in row {
                         self.bind_expr(expr, "VALUES", col_chk, env, acc)?;
                     }
                 }
-                Ok((None, None))
+                Ok((None, (None, first_len)))
             }
             SetExpr::Table(tbl) => {
                 if let Some(sch) = &tbl.schema_name {
@@ -124,11 +143,11 @@ impl<'a> QueryBinder<'a> {
                 if tbl.schema_name.is_none() {
                     if let Some(&cte_id) = env.ctes.get(&resolved) {
                         acc.referenced_cte_ids.insert(cte_id);
-                        return Ok((None, self.cte_output_cols.get(cte_id).cloned().flatten()));
+                        return Ok((None, (self.cte_output_cols.get(cte_id).cloned().flatten(), None)));
                     }
                 }
                 if is_ignored_sqlite_system_table(resolved.as_str(), self.dialect) {
-                    return Ok((None, None));
+                    return Ok((None, (None, None)));
                 }
                 let mut out_cols = None;
                 if let Some(sc_list) = self.schemas {
@@ -146,7 +165,7 @@ impl<'a> QueryBinder<'a> {
                 }
                 acc.direct_tables.insert(resolved);
                 acc.direct_qualified.insert(qref);
-                Ok((None, out_cols))
+                Ok((None, (out_cols, None)))
             }
             SetExpr::Insert(_) | SetExpr::Update(_) => Err(SqlBindError::Schema(
                 "Nested DML inside query expression is not permitted".to_string(),
@@ -159,7 +178,7 @@ impl<'a> QueryBinder<'a> {
         query: &Query,
         outer_env: ScopeEnv<'a, '_>,
     ) -> Result<QueryScopeAcc, SqlBindError> {
-        self.bind_query_scoped_with_cols(query, outer_env)
+        self.bind_query_scoped_with_proj(query, outer_env)
             .map(|(acc, _)| acc)
     }
 
@@ -168,6 +187,15 @@ impl<'a> QueryBinder<'a> {
         query: &Query,
         outer_env: ScopeEnv<'a, '_>,
     ) -> Result<(QueryScopeAcc, Option<BTreeSet<String>>), SqlBindError> {
+        self.bind_query_scoped_with_proj(query, outer_env)
+            .map(|(acc, (cols, _))| (acc, cols))
+    }
+
+    pub(super) fn bind_query_scoped_with_proj(
+        &mut self,
+        query: &Query,
+        outer_env: ScopeEnv<'a, '_>,
+    ) -> Result<ScopedQueryProj, SqlBindError> {
         let mut body_ctes = outer_env.ctes.clone();
         if let Some(with) = &query.with {
             let base_id = self.cte_defs.len();
@@ -251,7 +279,7 @@ impl<'a> QueryBinder<'a> {
             outer_scope: outer_env.outer_scope,
         };
         let mut acc = QueryScopeAcc::default();
-        let (select_scope, out_cols) = self.bind_set_expr(&query.body, body_env, &mut acc)?;
+        let (select_scope, (out_cols, out_arity)) = self.bind_set_expr(&query.body, body_env, &mut acc)?;
 
         if let Some(order_by) = &query.order_by {
             if let Some(sel) = &select_scope {
@@ -270,6 +298,17 @@ impl<'a> QueryBinder<'a> {
                     )?;
                 }
                 self.bind_aux(&order_by.interpolate, ob_env, &mut acc)?;
+            } else if let (true, Some(cols)) = (self.schemas.is_some(), &out_cols) {
+                for ob_expr in &order_by.exprs {
+                    self.bind_expr(
+                        &ob_expr.expr,
+                        "ORDER BY",
+                        Some((&[], Some(cols))),
+                        body_env,
+                        &mut acc,
+                    )?;
+                }
+                self.bind_aux(&order_by.interpolate, body_env, &mut acc)?;
             } else {
                 self.bind_aux(order_by, body_env, &mut acc)?;
             }
@@ -282,7 +321,7 @@ impl<'a> QueryBinder<'a> {
         self.bind_aux(&query.for_clause, body_env, &mut acc)?;
         self.bind_aux(&query.settings, body_env, &mut acc)?;
         self.bind_aux(&query.format_clause, body_env, &mut acc)?;
-        Ok((acc, out_cols))
+        Ok((acc, (out_cols, out_arity)))
     }
 }
 

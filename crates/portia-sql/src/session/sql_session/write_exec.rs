@@ -1,7 +1,7 @@
 //! Guarded SQL `Mode::Write` execution, single-pass `BoundSqlStatement`
 //! validation (`Stụd #125`), multi-table epoch advancement, and failure classification.
 
-use super::{DenialSource, LiveSqlSessionDriver};
+use super::LiveSqlSessionDriver;
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlAstError};
 use crate::engine::{parse_single_write_qualified_target_and_op_for_dialect, EngineError};
 use crate::session::observation::{
@@ -184,16 +184,13 @@ impl LiveSqlSessionDriver {
                         .to_string()
                     }
                     GuardedWriteError::StewardRowDenied { .. } => {
-                        self.task.steward_auth = StewardAuthState::Denied;
-                        if self.task.denial_source != DenialSource::OperatorVeto {
-                            self.task.denial_source = DenialSource::ObservedRowLock;
-                        }
+                        self.task.latch_observed_row_lock();
                         format!(
                             "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
                         )
                     }
                     GuardedWriteError::StewardApprovalRequired { .. } => {
-                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                        self.task.latch_ask_requirement();
                         format!(
                             "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
                         )
@@ -221,10 +218,7 @@ impl LiveSqlSessionDriver {
                         .to_string()
                     }
                     GuardedWriteError::StewardDenied => {
-                        self.task.steward_auth = StewardAuthState::Denied;
-                        if self.task.denial_source != DenialSource::OperatorVeto {
-                            self.task.denial_source = DenialSource::ObservedRowLock;
-                        }
+                        self.task.latch_observed_row_lock();
                         "StewardAuthorizationViolation: Steward DENY recorded for current task; WRITE blocked"
                             .to_string()
                     }

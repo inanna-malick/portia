@@ -194,10 +194,11 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            steward: StewardWindow::with_denial_source(
+            steward: StewardWindow::with_row_lock_prior_auth(
                 self.task.steward_auth,
                 self.task.writes.has_committed_write(),
                 self.task.denial_source,
+                self.task.auth_before_row_lock,
             ),
             ambiguous_candidates: self.task_candidate_choices(),
             mutability: if self.is_read_only() {

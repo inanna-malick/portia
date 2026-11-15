@@ -71,34 +71,23 @@ impl ObservationWireChunk {
 
 impl std::ops::Deref for ObservationWireChunk {
     type Target = str;
-
-    fn deref(&self) -> &str {
-        self.0.as_str()
-    }
+    fn deref(&self) -> &str { self.0.as_str() }
 }
 
 impl AsRef<str> for ObservationWireChunk {
-    fn as_ref(&self) -> &str {
-        self.0.as_str()
-    }
+    fn as_ref(&self) -> &str { self.0.as_str() }
 }
 
 impl std::fmt::Display for ObservationWireChunk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.as_str())
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0.as_str()) }
 }
 
 impl From<ObservationWireChunk> for LotlNormalizedWireChunk {
-    fn from(chunk: ObservationWireChunk) -> Self {
-        chunk.0
-    }
+    fn from(chunk: ObservationWireChunk) -> Self { chunk.0 }
 }
 
 impl From<ObservationWireChunk> for String {
-    fn from(chunk: ObservationWireChunk) -> Self {
-        chunk.0.into_inner()
-    }
+    fn from(chunk: ObservationWireChunk) -> Self { chunk.0.into_inner() }
 }
 
 /// Truncate oversized string cells cleanly on an exact UTF-8 `char` boundary.
@@ -173,12 +162,20 @@ pub struct PlannedPrefillSpan {
     pub chunk: LotlNormalizedWireChunk,
 }
 
+fn find_schema_close_outside_sql_quotes(ddl_and_rest: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = ddl_and_rest[from..].find("</schema>") {
+        let pos = from + rel;
+        if !portia_core::relay::sql_has_unclosed_quote(&ddl_and_rest[..pos]) {
+            return Some(pos);
+        }
+        from = pos + "</schema>".len();
+    }
+    None
+}
+
 /// Partition `<|im_start|>user\n{user_prompt}<|im_end|>\n` into `Prefill:User` and optional
 /// `Prefill:Schema` (`<schema>...</schema>`) prefill segments under `bank_policy`.
-///
-/// When `Prefill:Schema` resolves to itself (manifest-mounted or `AllRequestedMounted`), splits
-/// `<schema>...</schema>` into its own `Prefill:Schema` span; otherwise emits a single `Prefill:User`
-/// span so unpatched/non-ASID runs issue one prefill RPC.
 #[must_use]
 pub fn partition_user_prompt_prefill_spans(
     user_prompt: &str,
@@ -193,8 +190,10 @@ pub fn partition_user_prompt_prefill_spans(
 
     if schema_res == schema_req {
         if let Some(s_open) = envelope.find("<schema>") {
-            if let Some(s_close_rel) = envelope[s_open..].find("</schema>") {
-                let s_end = s_open + s_close_rel + "</schema>".len();
+            let body_start = s_open + "<schema>".len();
+            if let Some(s_close_rel) = find_schema_close_outside_sql_quotes(&envelope[body_start..]) {
+                let raw_end = body_start + s_close_rel + "</schema>".len();
+                let s_end = raw_end + usize::from(&envelope[raw_end..] == "\n<|im_end|>\n");
                 let mut cur_disp = initial_disposition;
                 let mut out = Vec::with_capacity(3);
                 for (seg, req_bank, res_bank, slice) in [
