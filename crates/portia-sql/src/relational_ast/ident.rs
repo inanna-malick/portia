@@ -251,6 +251,44 @@ impl SqlColumnRef {
                 .as_ref()
                 .is_none_or(|tbl| tbl.matches_ascii_case_insensitive(table_name))
     }
+
+    /// Dialect-aware `(actual_table, col_name)` match using [`crate::TableName`] case semantics:
+    /// - `Sqlite`: table and column match case-insensitively.
+    /// - `Postgres`: unquoted `table_qualifier` folds lowercase (`wallets.tier` matches `"wallets"`,
+    ///   never `"Wallets"`); quoted `"\"Items\".tier"` matches exact `"Items"`. Quoted column
+    ///   specifiers match exact case; unquoted column specifiers fold lowercase.
+    /// - `MySql` (`lower_case_table_names = 0`): `table_qualifier` matches exact table case;
+    ///   column names are case-insensitive in MySQL across all collations.
+    #[must_use]
+    pub fn matches_table_and_column_for_dialect(
+        &self,
+        actual_table: &str,
+        col_name: &str,
+        dialect: crate::SqlDialectKind,
+    ) -> bool {
+        let col_ok = match dialect {
+            crate::SqlDialectKind::Postgres if self.column.quoted => {
+                self.column.matches_exact(col_name)
+            }
+            crate::SqlDialectKind::Postgres
+            | crate::SqlDialectKind::Sqlite
+            | crate::SqlDialectKind::MySql => self.column.matches_ascii_case_insensitive(col_name),
+        };
+        if !col_ok {
+            return false;
+        }
+        match &self.table_qualifier {
+            None => true,
+            Some(spec_tbl) => {
+                let expected = crate::TableName::from_value_and_quote_style(
+                    &spec_tbl.name,
+                    spec_tbl.quoted.then_some('"'),
+                    dialect,
+                );
+                expected == crate::TableName::for_dialect(actual_table, dialect)
+            }
+        }
+    }
 }
 
 impl From<SqlIdent> for SqlColumnRef {

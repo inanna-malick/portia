@@ -1,9 +1,9 @@
 //! Mode-decode helpers for the `bf16` SwiGLU forward-pass verifier (`compile::bisimulation`).
 
 use super::super::input_specs::PipeSlotObligationSpec;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use portia_compiler::numerics::{
-    dot_f64, normalize_unit_vec, quantize_slice_bf16_f64, silu_f64,
+    dot_f64, l2_norm, normalize_unit_vec, quantize_slice_bf16_f64, silu_f64,
 };
 use portia_compiler::wire::{
     canonical_mode_readout_vector, WireSlotEntryJson,
@@ -166,4 +166,75 @@ pub(super) fn decode_synthetic_mode_from_tangential_delta(
         }
     }
     best.filter(|&(_, s)| s > 0.25).map(|(m, _)| m)
+}
+
+pub(super) fn eval_composed_tangential_push(
+    target_entries: &[WireSlotEntryJson],
+    extra_entries: &[WireSlotEntryJson],
+    x_bf16: &[f64],
+    u_rad: &[f64],
+    u_tan: &[f64],
+) -> Result<(Vec<f64>, f64)> {
+    let d = x_bf16.len();
+    let mut dh_comp = vec![0.0_f64; d];
+    for e in target_entries.iter().chain(extra_entries.iter()) {
+        let (_, _, dh_e) = evaluate_wire_entry_bf16(e, x_bf16)?;
+        for c in 0..d {
+            dh_comp[c] += dh_e[c];
+        }
+    }
+    let comp_rad = dot_f64(u_rad, &dh_comp);
+    let delta_comp_tan: Vec<f64> = (0..d).map(|c| dh_comp[c] - comp_rad * u_rad[c]).collect();
+    let comp_tan_norm = l2_norm(&delta_comp_tan);
+    let composed_cos = if comp_tan_norm > 1e-12 {
+        dot_f64(&delta_comp_tan, u_tan) / comp_tan_norm
+    } else {
+        0.0
+    };
+    Ok((delta_comp_tan, composed_cos))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_positive_row_mode_decode(
+    obligation_id: &str,
+    row_idx: usize,
+    gates_and_cos_positive: bool,
+    delta_comp_tan: &[f64],
+    u_rad: &[f64],
+    expected_canonical_mode: Option<Mode>,
+    decode_basis: Option<&ModeReadoutBasis>,
+    expected_mode: Option<Mode>,
+    decode_checked: &mut usize,
+    decode_matches: &mut usize,
+) -> Result<()> {
+    if let Some(exp_mode) = expected_canonical_mode {
+        *decode_checked += 1;
+        if !gates_and_cos_positive {
+            return Ok(());
+        }
+        let decoded = decode_synthetic_mode_from_tangential_delta(delta_comp_tan, u_rad);
+        if decoded != Some(exp_mode) {
+            bail!(
+                "Obligation {obligation_id} composed bank-layer output decoded mode {decoded:?} != expected {exp_mode:?}"
+            );
+        }
+        *decode_matches += 1;
+    } else if let (Some(basis), Some(exp_mode)) = (decode_basis, expected_mode) {
+        *decode_checked += 1;
+        if !gates_and_cos_positive {
+            return Ok(());
+        }
+        match decode_mode_from_readout_basis(delta_comp_tan, u_rad, basis) {
+            Some((decoded, _)) if decoded == exp_mode => {
+                *decode_matches += 1;
+            }
+            other => {
+                let decoded = other.map(|(m, _)| m);
+                bail!(
+                    "Obligation {obligation_id} positive row {row_idx} composed bank-layer output decoded mode {decoded:?} != expected {exp_mode:?} over the declared mode readout basis"
+                );
+            }
+        }
+    }
+    Ok(())
 }

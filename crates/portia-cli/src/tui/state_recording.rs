@@ -240,6 +240,30 @@ impl TwoPaneTuiState {
         });
     }
 
+    pub fn record_user_prompt_segments(
+        &mut self,
+        turn_index: usize,
+        schema_header: &str,
+        user_prompt: &str,
+        segments: Vec<(CartridgeBank, String, Vec<u32>)>,
+    ) {
+        self.interactions.push(InteractionItem::UserPrompt {
+            turn_index,
+            schema_header: schema_header.to_string(),
+            user_text: user_prompt.to_string(),
+        });
+        for (bank, seg_text, token_ids) in segments {
+            self.push_context_span(
+                ContextSpanKind::UserPromptEnvelope { turn_index },
+                PenOwner::HarnessPen,
+                None,
+                bank,
+                seg_text,
+                token_ids,
+            );
+        }
+    }
+
     pub fn record_user_prompt_envelope(
         &mut self,
         turn_index: usize,
@@ -248,18 +272,11 @@ impl TwoPaneTuiState {
         full_envelope: &str,
         token_ids: Vec<u32>,
     ) {
-        self.interactions.push(InteractionItem::UserPrompt {
+        self.record_user_prompt_segments(
             turn_index,
-            schema_header: schema_header.to_string(),
-            user_text: user_prompt.to_string(),
-        });
-        self.push_context_span(
-            ContextSpanKind::UserPromptEnvelope { turn_index },
-            PenOwner::HarnessPen,
-            None,
-            CartridgeBank::Base,
-            full_envelope.to_string(),
-            token_ids,
+            schema_header,
+            user_prompt,
+            vec![(CartridgeBank::Base, full_envelope.to_string(), token_ids)],
         );
     }
 
@@ -410,11 +427,12 @@ impl TwoPaneTuiState {
         );
     }
 
-    pub fn record_observation(
+    pub fn record_observation_with_bank(
         &mut self,
         turn_index: usize,
         route: RouteTag,
         obs: &DriverObservation,
+        bank: CartridgeBank,
         wire_chunk: &str,
         token_ids: Vec<u32>,
     ) {
@@ -430,8 +448,26 @@ impl TwoPaneTuiState {
             },
             PenOwner::HarnessPen,
             None,
-            CartridgeBank::Base,
+            bank,
             wire_chunk.to_string(),
+            token_ids,
+        );
+    }
+
+    pub fn record_observation(
+        &mut self,
+        turn_index: usize,
+        route: RouteTag,
+        obs: &DriverObservation,
+        wire_chunk: &str,
+        token_ids: Vec<u32>,
+    ) {
+        self.record_observation_with_bank(
+            turn_index,
+            route,
+            obs,
+            CartridgeBank::Base,
+            wire_chunk,
             token_ids,
         );
     }

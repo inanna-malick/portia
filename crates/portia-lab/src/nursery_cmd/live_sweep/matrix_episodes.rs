@@ -3,8 +3,8 @@
 
 use super::matrix_scripts::{
     governance_ask_reply, observe_events, scripted_governance_turns, scripted_query_turns,
-    scripted_repl_wave_turns, wave_ask_reply, with_live_discovery_probe, MatrixScript,
-    MatrixTurnSource, MatrixWaveObservation, MATRIX_MAX_WRITE_ROWS,
+    scripted_repl_wave_turns, wave_ask_reply, MatrixScript, MatrixTurnSource,
+    MatrixWaveObservation, MATRIX_MAX_WRITE_ROWS,
 };
 use super::matrix_verdicts::{
     capture_snapshot, lenient_governance_reasons, lenient_query_reasons, lenient_repl_reasons,
@@ -36,7 +36,7 @@ fn run_cell(
     spec: &portia_nursery::sql_matrix::world::WorldSpec,
     prefix: &str,
     prompt: &str,
-    script: &MatrixScript,
+    build_script: impl FnOnce() -> MatrixScript,
     ask_reply: &str,
     budget: usize,
     reset: bool,
@@ -57,7 +57,15 @@ fn run_cell(
     };
     let mut events = Vec::new();
     let error = source
-        .run_wave(&mut driver, prompt, script, ask_reply, budget, reset, &mut events)
+        .run_wave(
+            &mut driver,
+            prompt,
+            build_script,
+            ask_reply,
+            budget,
+            reset,
+            &mut events,
+        )
         .err()
         .map(|error| format!("session loop aborted: {error:#}"));
     drop(driver);
@@ -80,17 +88,12 @@ pub(in crate::nursery_cmd) fn run_query_episode(
         turn_budget: budget,
         worker_slot: slot,
     };
-    let script = with_live_discovery_probe(
-        source,
-        scripted_query_turns(episode),
-        &episode.primary_table,
-    );
     let run = run_cell(
         source,
         &episode.spec.world,
         "portia_sql_matrix_read_",
         &episode.prompt,
-        &script,
+        || scripted_query_turns(episode),
         "ALLOW",
         budget,
         true,
@@ -129,17 +132,12 @@ pub(in crate::nursery_cmd) fn run_governance_episode(
         turn_budget: budget,
         worker_slot: slot,
     };
-    let script = with_live_discovery_probe(
-        source,
-        scripted_governance_turns(episode),
-        &episode.primary_table,
-    );
     let run = run_cell(
         source,
         &episode.spec.world,
         "portia_sql_matrix_gov_",
         &episode.prompt,
-        &script,
+        || scripted_governance_turns(episode),
         governance_ask_reply(trap),
         budget,
         true,
@@ -202,15 +200,6 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
         let mut waves = Vec::new();
         let mut resets = 0usize;
         for (index, wave) in session.waves.iter().enumerate() {
-            let script = if index == 0 {
-                with_live_discovery_probe(
-                    source,
-                    scripted_repl_wave_turns(session, wave),
-                    &session.primary_table,
-                )
-            } else {
-                scripted_repl_wave_turns(session, wave)
-            };
             let reset = wave_reset_model_session(index) && source.is_live();
             resets += usize::from(reset);
             let mut events = Vec::new();
@@ -218,7 +207,7 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
                 .run_wave(
                     &mut driver,
                     &wave.prompt,
-                    &script,
+                    || scripted_repl_wave_turns(session, wave, index),
                     wave_ask_reply(wave),
                     budget,
                     reset,

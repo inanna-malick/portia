@@ -132,8 +132,9 @@ pub fn run_live_worker_turn_sequence_into(
     )
 }
 
-struct CachedTurnGrammar {
-    legal_modes: portia_core::LegalModeSet,
+/// Prompt-blind (`∀prompt`) per-turn grammar cache shared across CLI, REPL/TUI, and MCP coroutine loops.
+pub struct CachedTurnGrammar {
+    pub legal_modes: portia_core::LegalModeSet,
     specs_by_mode: BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
 }
 
@@ -141,7 +142,7 @@ impl CachedTurnGrammar {
     /// Pre-compute and validate all legal mode payload grammars upfront (`∀prompt`-parametric,
     /// fail-closed) before a single token is generated so an environment error can never fall
     /// back to `GrammarCartridgeSpec::Unconstrained`.
-    fn new<E: EpistemicDomainEnv + ?Sized>(env: &E) -> Result<Self> {
+    pub fn new<E: EpistemicDomainEnv + ?Sized>(env: &E) -> Result<Self> {
         let legal_modes = env.legal_modes()?;
         let mut specs_by_mode = BTreeMap::new();
         for &mode in legal_modes.as_slice() {
@@ -153,6 +154,30 @@ impl CachedTurnGrammar {
             specs_by_mode,
         })
     }
+}
+
+/// Unified interactive session `/reset` helper shared across REPL and TUI actors.
+///
+/// Clears `TwoPaneTuiState` conversation/KV/preview state, resets `LiveSqlSessionDriver`
+/// per-task and session-level epistemic provenance + candidate rows, latches
+/// `*needs_session_reset = true` before the worker RPC so failed/timed-out resets never leave
+/// stale KV state paired with `needs_session_reset == false`, and refreshes `tui_state.tables`.
+pub fn reset_interactive_sql_session(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut StdioQwenWorkerClient,
+    tui_state: &mut TwoPaneTuiState,
+    needs_session_reset: &mut bool,
+) -> Result<()> {
+    *needs_session_reset = true;
+    tui_state.reset_conversation_context();
+    driver.begin_new_task();
+    driver.reset_epistemic_session();
+    driver.clear_session_candidate_rows();
+    worker.reset_session()?;
+    if let Ok(fresh_tables) = driver.inspect_schema() {
+        tui_state.tables = fresh_tables;
+    }
+    Ok(())
 }
 
 impl portia_core::PayloadGrammarAutomaton for CachedTurnGrammar {
@@ -259,10 +284,12 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
         } else {
             KvPrefillDisposition::PreserveStatefulSessionKv
         };
-        let schema_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
+        let schema_bank =
+            worker.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema));
         let user_bank =
             worker.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::User));
-        let prompt_tids = if worker.has_manifest_bank(schema_bank) {
+        let mut prompt_spans: Vec<(CartridgeBank, String, Vec<u32>)> = Vec::new();
+        if worker.has_manifest_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)) {
             if let (Some(s_open), Some(s_close_rel)) = (
                 prompt_envelope.find("<schema>"),
                 prompt_envelope
@@ -270,7 +297,6 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
                     .and_then(|i| prompt_envelope[i..].find("</schema>")),
             ) {
                 let s_end = s_open + s_close_rel + "</schema>".len();
-                let mut all_tids = Vec::new();
                 let mut cur_disp = kv_disp;
                 for (seg_bank, seg_str) in [
                     (user_bank, &prompt_envelope[..s_open]),
@@ -279,36 +305,38 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
                 ] {
                     if !seg_str.is_empty() {
                         let chunk = LotlNormalizedWireChunk::from_user_prompt_envelope(seg_str);
-                        all_tids.extend(worker.prefill_chunk_typed(
+                        let tids = worker.prefill_chunk_typed(
                             seg_bank,
                             PenOwner::HarnessPen,
                             chunk,
                             cur_disp,
-                        )?);
+                        )?;
+                        prompt_spans.push((seg_bank, seg_str.to_string(), tids));
                         cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                     }
                 }
-                all_tids
             } else {
                 let normalized_prompt =
                     LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt_envelope);
-                worker.prefill_chunk_typed(
+                let tids = worker.prefill_chunk_typed(
                     user_bank,
                     PenOwner::HarnessPen,
                     normalized_prompt,
                     kv_disp,
-                )?
+                )?;
+                prompt_spans.push((user_bank, prompt_envelope.clone(), tids));
             }
         } else {
             let normalized_prompt =
                 LotlNormalizedWireChunk::from_user_prompt_envelope(&prompt_envelope);
-            worker.prefill_chunk_typed(
+            let tids = worker.prefill_chunk_typed(
                 user_bank,
                 PenOwner::HarnessPen,
                 normalized_prompt,
                 kv_disp,
-            )?
-        };
+            )?;
+            prompt_spans.push((user_bank, prompt_envelope.clone(), tids));
+        }
         let base_turn_idx = tui_state.as_deref().map_or(0, |tui| {
             tui.interactions
                 .iter()
@@ -323,12 +351,11 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
         });
         if let Some(tui) = tui_state.as_deref_mut() {
             env.on_tui_session_open(tui);
-            tui.record_user_prompt_envelope(
+            tui.record_user_prompt_segments(
                 base_turn_idx,
                 &schema_header,
                 user_prompt.trim(),
-                &prompt_envelope,
-                prompt_tids,
+                prompt_spans,
             );
             on_tui_frame(tui);
         }
@@ -508,14 +535,17 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
             match step_effect {
                 CoroutineStepEffect::AutoContinueDb
                 | CoroutineStepEffect::SuspendForGuiChoice { .. } => {
-                    let obs_chunk = format_observation_wire_chunk(&obs)?;
-                    let obs_tids = worker.prefill_observation(completed.route, &obs)?;
+                    let obs_chunk = observation_wire
+                        .expect("formatted above for AutoContinueDb / SuspendForGuiChoice");
+                    let obs_str = obs_chunk.as_str().to_string();
+                    let (obs_bank, obs_tids) = worker.prefill_observation_chunk(obs_chunk)?;
                     if let Some(tui) = tui_state.as_deref_mut() {
-                        tui.record_observation(
+                        tui.record_observation_with_bank(
                             tui_turn_idx,
                             completed.route,
                             &obs,
-                            &obs_chunk,
+                            obs_bank,
+                            &obs_str,
                             obs_tids,
                         );
                         on_tui_frame(tui);

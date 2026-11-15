@@ -37,15 +37,21 @@ pub fn min_positive_chordal_push_cosine(
     let gates: Vec<Vec<f64>> = entry
         .w_gate
         .iter()
-        .map(|r| r.iter().map(|&v| f64::from(v)).collect())
+        .map(|r| r.iter().map(|&v| half::bf16::from_f32(v).to_f64()).collect())
         .collect();
     let ups: Vec<Vec<f64>> = entry
         .w_up
         .iter()
-        .map(|r| r.iter().map(|&v| f64::from(v)).collect())
+        .map(|r| r.iter().map(|&v| half::bf16::from_f32(v).to_f64()).collect())
         .collect();
     let downs: Vec<Vec<f64>> = (0..span)
-        .map(|s| entry.w_down.iter().map(|r| f64::from(r[s])).collect())
+        .map(|s| {
+            entry
+                .w_down
+                .iter()
+                .map(|r| half::bf16::from_f32(r[s]).to_f64())
+                .collect()
+        })
         .collect();
     let t_norm = l2_norm(target_hat);
     if t_norm < 1e-12 {

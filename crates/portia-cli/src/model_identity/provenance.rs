@@ -41,6 +41,10 @@ pub enum SnapshotProvenanceError {
     MissingConfigJson(PathBuf),
     #[error("missing required weight metadata (model.safetensors.index.json or model.safetensors) in {0}")]
     MissingWeightMetadata(PathBuf),
+    #[error("invalid model.safetensors.index.json at {path}: {detail}")]
+    InvalidWeightIndex { path: PathBuf, detail: String },
+    #[error("missing safetensors weight shard {shard:?} referenced by {index_path}")]
+    MissingWeightShard { index_path: PathBuf, shard: String },
     #[error("missing required tokenizer metadata (tokenizer.json or tokenizer_config.json) in {0}")]
     MissingTokenizerMetadata(PathBuf),
     #[error("malformed safetensors shard at {path}: {detail}")]
@@ -81,21 +85,19 @@ pub fn inspect_runtime_provenance(
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
-    let local_compat = model_path.is_dir().then(|| {
+    let compat_res = model_path.is_dir().then(|| {
         compute_snapshot_compatibility_key(model_path, family.as_deref(), ComputeDtype::Bfloat16, None)
-            .ok()
-            .map(Box::new)
-    }).flatten();
+    });
     let mut result = RuntimeProvenance {
         requested_model: model.to_string(),
         resolved_model_family: family.clone(),
         model_mismatch_override: options.allow_cartridge_model_mismatch,
         checkpoint_revision: local_revision.clone(),
         resolved_model_path: model_path.is_dir().then(|| model.to_string()),
-        compatibility_key: local_compat,
         ..Default::default()
     };
     if crate::worker::is_unpatched_base_cartridge_sentinel(cartridge) {
+        result.compatibility_key = compat_res.and_then(Result::ok).map(Box::new);
         return Ok(result);
     }
     let bytes = std::fs::read(cartridge)
@@ -110,6 +112,28 @@ pub fn inspect_runtime_provenance(
             cartridge.display()
         ))
     })?;
+    let has_compat_attestation =
+        probe.provenance_record.is_some() || manifest.checkpoint_compatibility.is_some();
+    result.compatibility_key = match compat_res {
+        Some(Ok(key)) => Some(Box::new(key)),
+        Some(Err(err)) if !options.allow_cartridge_model_mismatch && has_compat_attestation => {
+            return Err(err);
+        }
+        Some(Err(err))
+            if !options.allow_cartridge_model_mismatch
+                && matches!(
+                    err.downcast_ref::<SnapshotProvenanceError>(),
+                    Some(
+                        SnapshotProvenanceError::InvalidSafetensorsHeader { .. }
+                            | SnapshotProvenanceError::InvalidWeightIndex { .. }
+                            | SnapshotProvenanceError::MissingWeightShard { .. }
+                    )
+                ) =>
+        {
+            return Err(err);
+        }
+        Some(Err(_)) | None => None,
+    };
     let artifact_family = manifest.model_family()?.map(str::to_string);
     if !options.allow_cartridge_model_mismatch {
         if family.is_none() {
@@ -205,9 +229,53 @@ pub fn compute_snapshot_compatibility_key(
     cfg_hasher.update(std::fs::read(&config_path)?);
 
     let (index_path, single_shard) = (snapshot_dir.join("model.safetensors.index.json"), snapshot_dir.join("model.safetensors"));
+    let mut required_shards = std::collections::BTreeSet::new();
     if index_path.is_file() {
+        let index_bytes = std::fs::read(&index_path)?;
+        let index_val: serde_json::Value = serde_json::from_slice(&index_bytes).map_err(|e| {
+            SnapshotProvenanceError::InvalidWeightIndex {
+                path: index_path.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+        let weight_map = index_val
+            .get("weight_map")
+            .and_then(serde_json::Value::as_object)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| SnapshotProvenanceError::InvalidWeightIndex {
+                path: index_path.clone(),
+                detail: "missing or empty weight_map object".into(),
+            })?;
+        for shard_val in weight_map.values() {
+            let shard_str = shard_val.as_str().ok_or_else(|| {
+                SnapshotProvenanceError::InvalidWeightIndex {
+                    path: index_path.clone(),
+                    detail: "weight_map entry is not a string".into(),
+                }
+            })?;
+            if shard_str.is_empty()
+                || shard_str.contains('/')
+                || shard_str.contains('\\')
+                || shard_str == ".."
+                || shard_str == "."
+            {
+                return Err(SnapshotProvenanceError::InvalidWeightIndex {
+                    path: index_path.clone(),
+                    detail: format!("unsafe shard filename {shard_str:?}"),
+                }
+                .into());
+            }
+            if !snapshot_dir.join(shard_str).is_file() {
+                return Err(SnapshotProvenanceError::MissingWeightShard {
+                    index_path: index_path.clone(),
+                    shard: shard_str.to_string(),
+                }
+                .into());
+            }
+            required_shards.insert(shard_str.to_string());
+        }
         cfg_hasher.update(b"\0model.safetensors.index.json\0");
-        cfg_hasher.update(std::fs::read(&index_path)?);
+        cfg_hasher.update(index_bytes);
     } else if single_shard.is_file() {
         cfg_hasher.update(b"\0model.safetensors:header\0");
         cfg_hasher.update(read_validated_safetensors_header_bytes(&single_shard)?.1);
@@ -220,6 +288,11 @@ pub fn compute_snapshot_compatibility_key(
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok().filter(|n| n.ends_with(".safetensors")))
         .collect();
+    for req in required_shards {
+        if !shard_names.contains(&req) {
+            shard_names.push(req);
+        }
+    }
     shard_names.sort();
     for shard_name in &shard_names {
         hash_safetensors_payload_window(&mut cfg_hasher, shard_name, &snapshot_dir.join(shard_name))?;

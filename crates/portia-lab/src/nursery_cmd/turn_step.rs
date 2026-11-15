@@ -172,7 +172,9 @@ impl NurseryTranscriptStepper {
 /// Format a [`DriverObservation`] wire chunk, falling back to [`FALLBACK_OK_OBSERVATION_WIRE`].
 #[must_use]
 pub fn format_observation_wire_or_ok(obs: &DriverObservation) -> String {
-    format_observation_wire_chunk(obs).unwrap_or_else(|_| FALLBACK_OK_OBSERVATION_WIRE.to_string())
+    format_observation_wire_chunk(obs)
+        .map(|chunk| chunk.as_ref().to_string())
+        .unwrap_or_else(|_| FALLBACK_OK_OBSERVATION_WIRE.to_string())
 }
 
 /// Format the completed assistant turn wire chunk appended after `[MODE:`.

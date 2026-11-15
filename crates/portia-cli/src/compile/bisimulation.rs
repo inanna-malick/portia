@@ -11,13 +11,13 @@ use crate::compile::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureRespo
 use anyhow::{bail, Result};
 use coverage::{audit_entries_covered, CoveredEntry, CoveredEntrySource};
 use mode_decode::{
-    basis_is_decodable, decode_mode_from_readout_basis, decode_synthetic_mode_from_tangential_delta,
-    evaluate_wire_entry_bf16, match_synthetic_canonical_mode, mode_readout_bases,
+    basis_is_decodable, eval_composed_tangential_push, evaluate_wire_entry_bf16,
+    match_synthetic_canonical_mode, mode_readout_bases, verify_positive_row_mode_decode,
 };
 use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use portia_compiler::wire::{
-    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
-    WireCartridgeManifestJson, WireSlotEntryJson, TOTAL_RESERVED_SLOTS,
+    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,
+    WireSlotEntryJson, DEFAULT_SWIGLU_LEAK_CEILING, TOTAL_RESERVED_SLOTS,
 };
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +43,13 @@ pub fn verify_wire_cartridge_bisimulation(
         bail!("verify_wire_cartridge_bisimulation requires at least 1 obligation");
     }
     cartridge.verify_schema_integrity()?;
+    let leak_ceiling = cartridge
+        .bisimulation_receipt
+        .as_ref()
+        .map_or(DEFAULT_SWIGLU_LEAK_CEILING, |r| r.leak_ceiling);
+    if !leak_ceiling.is_finite() || leak_ceiling <= 0.0 {
+        bail!("invalid bisimulation leak_ceiling {leak_ceiling}");
+    }
     let d = capture.infer_hidden_dim()?;
     let base_inter = cartridge.base_intermediate_size;
     let cap = if cartridge.widened_slots == 0 {
@@ -135,16 +142,45 @@ pub fn verify_wire_cartridge_bisimulation(
             );
         }
 
-        let co_mounted_static: &[WireSlotEntryJson] =
-            if matches!(mount_policy, MountPolicy::DynamicBank(_)) {
-                cartridge
+        let co_mounted_configs: Vec<(&[WireSlotEntryJson], BTreeSet<usize>)> = match mount_policy {
+            MountPolicy::DynamicBank(_) => {
+                let static_entries = cartridge
                     .permanent_static
                     .get(&layer_idx)
                     .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
+                    .unwrap_or(&[]);
+                let mut u_pos = union_pos_by_mount_layer
+                    .get(&(mount_policy, layer_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(s_pos) =
+                    union_pos_by_mount_layer.get(&(MountPolicy::PermanentStatic, layer_idx))
+                {
+                    u_pos.extend(s_pos.iter().copied());
+                }
+                vec![(static_entries, u_pos)]
+            }
+            MountPolicy::PermanentStatic => {
+                let base_pos = union_pos_by_mount_layer
+                    .get(&(MountPolicy::PermanentStatic, layer_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut cfgs: Vec<(&[WireSlotEntryJson], BTreeSet<usize>)> =
+                    vec![(&[], base_pos.clone())];
+                for (bank_key, layer_map) in &cartridge.banks {
+                    if let Some(dyn_entries) = layer_map.get(&layer_idx) {
+                        let mut u_pos = base_pos.clone();
+                        if let Some(b_pos) = union_pos_by_mount_layer
+                            .get(&(MountPolicy::DynamicBank(bank_key.bank()), layer_idx))
+                        {
+                            u_pos.extend(b_pos.iter().copied());
+                        }
+                        cfgs.push((dyn_entries.as_slice(), u_pos));
+                    }
+                }
+                cfgs
+            }
+        };
 
         let pos_pre = StateMatrix::from_rows(
             "pos_pre",
@@ -207,82 +243,60 @@ pub fn verify_wire_cartridge_bisimulation(
                 0.0
             };
 
-            let mut dh_comp = vec![0.0_f64; d];
-            for e in target_entries.iter().chain(co_mounted_static.iter()) {
-                let (_, _, dh_e) = evaluate_wire_entry_bf16(e, x_row)?;
-                for c in 0..d {
-                    dh_comp[c] += dh_e[c];
-                }
+            let (delta_comp_tan, mut composed_cos) = eval_composed_tangential_push(
+                target_entries,
+                co_mounted_configs[0].0,
+                x_row,
+                &u_rad,
+                &u_tan,
+            )?;
+            for (extra_entries, _) in co_mounted_configs.iter().skip(1) {
+                let (_, bank_cos) = eval_composed_tangential_push(
+                    target_entries,
+                    extra_entries,
+                    x_row,
+                    &u_rad,
+                    &u_tan,
+                )?;
+                composed_cos = composed_cos.min(bank_cos);
             }
-            let comp_rad = dot_f64(&u_rad, &dh_comp);
-            let delta_comp_tan: Vec<f64> =
-                (0..d).map(|c| dh_comp[c] - comp_rad * u_rad[c]).collect();
-            let comp_tan_norm = l2_norm(&delta_comp_tan);
-            let composed_cos = if comp_tan_norm > 1e-12 {
-                dot_f64(&delta_comp_tan, &u_tan) / comp_tan_norm
-            } else {
-                0.0
-            };
 
             min_positive_chordal_cosine =
                 min_positive_chordal_cosine.min(pair_cos.min(composed_cos));
 
-            if g1 > 0.0 && g2 > 0.0 && pair_cos > 0.0 && composed_cos > 0.0 {
-                if let Some(exp_mode) = expected_canonical_mode {
-                    let decoded =
-                        decode_synthetic_mode_from_tangential_delta(&delta_comp_tan, &u_rad);
-                    if decoded != Some(exp_mode) {
-                        bail!(
-                            "Obligation {} composed bank-layer output decoded mode {decoded:?} != expected {exp_mode:?}",
-                            spec.obligation_id
-                        );
-                    }
-                    decode_checked += 1;
-                    decode_matches += 1;
-                } else if let (Some(basis), Some(exp_mode)) = (decode_basis, spec.expected_mode) {
-                    // Real-readout decode: the composed tangential push must point at *its own*
-                    // declared mode readout more than at any sibling mode's. Rows that are not
-                    // decodably close to any declared mode stay uncounted rather than silently
-                    // "matching".
-                    if let Some((decoded, _)) =
-                        decode_mode_from_readout_basis(&delta_comp_tan, &u_rad, basis)
-                    {
-                        if decoded != exp_mode {
-                            bail!(
-                                "Obligation {} composed bank-layer output decoded mode {decoded:?} != expected {exp_mode:?} over the declared mode readout basis",
-                                spec.obligation_id
-                            );
-                        }
-                        decode_checked += 1;
-                        decode_matches += 1;
-                    }
-                }
-            }
+            verify_positive_row_mode_decode(
+                &spec.obligation_id,
+                r,
+                g1 > 0.0 && g2 > 0.0 && pair_cos > 0.0 && composed_cos > 0.0,
+                &delta_comp_tan,
+                &u_rad,
+                expected_canonical_mode,
+                decode_basis,
+                spec.expected_mode,
+                &mut decode_checked,
+                &mut decode_matches,
+            )?;
             positive_rows_checked += 1;
         }
 
-        let mut co_mounted_union_pos = BTreeSet::new();
-        for (&(mp, lk), pset) in &union_pos_by_mount_layer {
-            if lk == layer_idx && mp.co_mounted_with(mount_policy) {
-                co_mounted_union_pos.extend(pset.iter().copied());
-            }
-        }
         for (r, &prompt_idx) in all_neg_indices.iter().enumerate().take(neg_pre.nrows()) {
             let x_row = neg_pre.row(r);
             let (g1, g2, dh_neg) = evaluate_wire_entry_bf16(entry, x_row)?;
             max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(g1.max(g2));
             max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_neg));
 
-            if !co_mounted_union_pos.contains(&prompt_idx) {
-                let mut dh_comp_neg = vec![0.0_f64; d];
-                for e in target_entries.iter().chain(co_mounted_static.iter()) {
-                    let (_, _, dh_e) = evaluate_wire_entry_bf16(e, x_row)?;
-                    for c in 0..d {
-                        dh_comp_neg[c] += dh_e[c];
+            for (extra_entries, u_pos) in &co_mounted_configs {
+                if !u_pos.contains(&prompt_idx) {
+                    let mut dh_comp_neg = vec![0.0_f64; d];
+                    for e in target_entries.iter().chain(extra_entries.iter()) {
+                        let (_, _, dh_e) = evaluate_wire_entry_bf16(e, x_row)?;
+                        for c in 0..d {
+                            dh_comp_neg[c] += dh_e[c];
+                        }
                     }
+                    max_negative_swiglu_leak_l2 =
+                        max_negative_swiglu_leak_l2.max(l2_norm(&dh_comp_neg));
                 }
-                max_negative_swiglu_leak_l2 =
-                    max_negative_swiglu_leak_l2.max(l2_norm(&dh_comp_neg));
             }
             negative_rows_checked += 1;
         }
@@ -294,15 +308,11 @@ pub fn verify_wire_cartridge_bisimulation(
     let bisimulation_holds = !obligations.is_empty()
         && positive_rows_checked > 0
         && negative_rows_checked > 0
-        // Every mode decode that was actually performed must have matched; a cartridge where no
-        // decode was possible is not credited with mode decoding it never tested.
         && mode_decode.matches() == mode_decode.checked()
         && min_positive_gate_pre_silu > 0.0
         && min_positive_chordal_cosine > 0.0
-        // Raw (uncompressed) rows are gated deep inside the SiLU suppression region, not merely
-        // below zero: a stratum prototype can be feasible while a row folded into it leaks.
         && max_negative_gate_pre_silu <= RAW_NEGATIVE_GATE_CEILING
-        && max_negative_swiglu_leak_l2 < 0.25;
+        && max_negative_swiglu_leak_l2 < leak_ceiling;
 
     let residual_source = ResidualSource::ObservedResiduals;
 
@@ -313,6 +323,7 @@ pub fn verify_wire_cartridge_bisimulation(
         min_positive_gate_pre_silu,
         max_negative_gate_pre_silu,
         max_negative_swiglu_leak_l2,
+        leak_ceiling,
         min_positive_chordal_cosine,
         mode_decode,
         residual_source,

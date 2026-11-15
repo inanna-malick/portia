@@ -376,4 +376,47 @@ mod tests {
         .is_err());
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
     }
+
+    #[test]
+    fn preserves_provenance_vocab_merges_jinja_and_preprocessor_auxiliaries() {
+        use crate::{apply_checkpoint_patch, RowFill, TensorEdit};
+        use safetensors::{tensor::TensorView, Dtype};
+        let input = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("out");
+        let raw = 1.0_f32.to_le_bytes();
+        let view = TensorView::new(Dtype::F32, vec![1, 1], &raw).unwrap();
+        fs::write(
+            input.path().join("model.safetensors"),
+            safetensors::serialize([("w", view)], None).unwrap(),
+        )
+        .unwrap();
+        let aux_files = [
+            "portia_model_provenance.json",
+            "vocab.json",
+            "merges.txt",
+            "chat_template.jinja",
+            "preprocessor_config.json",
+        ];
+        for name in aux_files {
+            fs::write(input.path().join(name), format!("aux:{name}")).unwrap();
+        }
+        let mut plan = CheckpointPatchPlan::default();
+        plan.insert_edit(
+            "w",
+            TensorEdit::AppendRows2D {
+                fill: RowFill::Zeros {
+                    added_rows: std::num::NonZeroUsize::new(1).unwrap(),
+                },
+            },
+        )
+        .unwrap();
+        apply_checkpoint_patch(input.path(), &dest, &plan).unwrap();
+        for name in aux_files {
+            assert_eq!(
+                fs::read_to_string(dest.join(name)).unwrap(),
+                format!("aux:{name}")
+            );
+        }
+    }
 }

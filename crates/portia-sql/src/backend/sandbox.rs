@@ -134,7 +134,11 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub const fn is_read_only(&self) -> bool { self.access_mode.is_read_only() }
     #[must_use]
+    pub const fn opened_read_only(&self) -> bool { self.initial_access_mode.is_read_only() }
+    #[must_use]
     pub const fn access_mode(&self) -> DbAccessMode { self.access_mode }
+    #[must_use]
+    pub const fn configured_max_write_rows(&self) -> usize { self.initial_access_mode.max_write_rows() }
     #[must_use]
     pub const fn source_db_display(&self) -> &RedactedDbDisplay { &self.source_display }
     #[must_use]
@@ -142,15 +146,29 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub fn is_isolated_copy(&self) -> bool { self.isolated_sandbox.is_some() }
 
-    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
-        if !read_only && self.opened_read_only {
-            bail!("ReadOnlyBackend: cannot clear read_only on a handle opened read-only");
+    pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
+        if self.initial_access_mode.is_read_only() {
+            bail!("ReadOnlyBackend: cannot set max_write_rows on a handle opened read-only");
         }
-        self.access_mode = match (read_only, self.access_mode) {
-            (true, _) => DbAccessMode::ReadOnly,
-            (false, DbAccessMode::ReadWrite { max_write_rows }) => DbAccessMode::ReadWrite { max_write_rows },
-            (false, DbAccessMode::ReadOnly) => DbAccessMode::ReadWrite { max_write_rows: usize::MAX },
-        };
+        self.initial_access_mode = DbAccessMode::ReadWrite { max_write_rows };
+        if !self.access_mode.is_read_only() {
+            self.access_mode = DbAccessMode::ReadWrite { max_write_rows };
+        }
+        Ok(())
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
+        match (read_only, self.initial_access_mode) {
+            (false, DbAccessMode::ReadOnly) => {
+                bail!("ReadOnlyBackend: cannot clear read_only on a handle opened read-only");
+            }
+            (true, _) => {
+                self.access_mode = DbAccessMode::ReadOnly;
+            }
+            (false, DbAccessMode::ReadWrite { max_write_rows }) => {
+                self.access_mode = DbAccessMode::ReadWrite { max_write_rows };
+            }
+        }
         if !read_only {
             if let LiveSqlxPool::Sqlite(pool) = &self.pool {
                 self.runtime.block_on(async {

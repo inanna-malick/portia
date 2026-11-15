@@ -54,6 +54,13 @@ fn describe_mount_trigger(
             format!("Turn {turn_index} open: Prefilled user prompt under Base W_0")
         }
         (
+            ContextSpanKind::UserPromptEnvelope { turn_index },
+            CartridgeBank::PrefillSegment(seg),
+        ) => format!(
+            "Turn {turn_index} open: Prefilled user prompt segment under {}",
+            seg.wire_key()
+        ),
+        (
             ContextSpanKind::RelayPenSpan {
                 turn_index,
                 phase: RelayPhase::TurnOpenPrefill,
@@ -67,6 +74,19 @@ fn describe_mount_trigger(
         (
             ContextSpanKind::RelayPenSpan {
                 turn_index,
+                phase: RelayPhase::PostModePrefill | RelayPhase::PlanBody,
+                ..
+            },
+            CartridgeBank::ModePlan(mode),
+        ) => format!(
+            "Turn {turn_index} @ '\\nPlan:' (after '{}]'): Switched {:?} -> ModePlan({})",
+            mode.as_str(),
+            prev_bank.unwrap_or(CartridgeBank::OrientTrunk),
+            mode.as_str()
+        ),
+        (
+            ContextSpanKind::RelayPenSpan {
+                turn_index,
                 phase: RelayPhase::PostModePrefill,
                 ..
             },
@@ -75,6 +95,19 @@ fn describe_mount_trigger(
             "Turn {turn_index} @ '\\n' (tid=198 after '{}]'): Switched {:?} -> ModePayload({}) ({})",
             mode.as_str(),
             prev_bank.unwrap_or(CartridgeBank::OrientTrunk),
+            mode.as_str(),
+            scale.format_payload_slots()
+        ),
+        (
+            ContextSpanKind::RelayPenSpan {
+                turn_index,
+                phase: RelayPhase::PostPlanPrefill,
+                ..
+            },
+            CartridgeBank::ModePayload(mode),
+        ) => format!(
+            "Turn {turn_index} @ '</think>': Switched {:?} -> ModePayload({}) ({})",
+            prev_bank.unwrap_or(CartridgeBank::Base),
             mode.as_str(),
             scale.format_payload_slots()
         ),
@@ -99,15 +132,28 @@ fn describe_mount_trigger(
         ) => format!(
             "Turn {turn_index} obs {event_id}: Consumed <tool_response> into KV/DeltaNet under Base W_0"
         ),
+        (
+            ContextSpanKind::ToolResponseEnvelope {
+                turn_index,
+                event_id,
+                ..
+            },
+            CartridgeBank::PrefillSegment(seg),
+        ) => format!(
+            "Turn {turn_index} obs {event_id}: Consumed <tool_response> into KV/DeltaNet under {}",
+            seg.wire_key()
+        ),
         (_, CartridgeBank::OrientTrunk) => format!(
             "Mounted OrientTrunk ({})",
             scale.format_orient_slots()
         ),
+        (_, CartridgeBank::ModePlan(mode)) => format!("Mounted ModePlan({})", mode.as_str()),
         (_, CartridgeBank::ModePayload(mode)) => format!(
             "Mounted ModePayload({}) ({})",
             mode.as_str(),
             scale.format_payload_slots()
         ),
+        (_, CartridgeBank::PrefillSegment(seg)) => format!("Mounted {}", seg.wire_key()),
         (_, bank) => format!("Mounted {bank:?}"),
     }
 }
@@ -173,7 +219,7 @@ fn describe_epoch_summary(spans: &[AnnotatedContextSpan], bank: CartridgeBank) -
                 .iter()
                 .any(|s| matches!(s.kind, ContextSpanKind::ToolResponseEnvelope { .. }))
             {
-                "Turn close <|im_end|> + SQLite <tool_response> prefill (0 active slots)"
+                "Turn close <|im_end|> + SQL <tool_response> prefill (0 active slots)"
                     .to_string()
             } else {
                 "Turn close <|im_end|> under un-steered Base W_0".to_string()
@@ -265,7 +311,10 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
             ),
             mechanism: "Carries user prompts, <tool_response>, and <|im_end|> with 0 drift"
                 .to_string(),
-            is_currently_mounted: last == Some(CartridgeBank::Base) || last.is_none(),
+            is_currently_mounted: matches!(
+                last,
+                Some(CartridgeBank::Base | CartridgeBank::PrefillSegment(_))
+            ) || last.is_none(),
             mount_count: b_m,
             tokens_processed: b_t,
         },
@@ -294,7 +343,10 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
             ),
             mechanism: "Mounted at '\\n' (tid=198) -> detaches at '</sql>'/'</to_user>'"
                 .to_string(),
-            is_currently_mounted: matches!(last, Some(CartridgeBank::ModePayload(_))),
+            is_currently_mounted: matches!(
+                last,
+                Some(CartridgeBank::ModePlan(_) | CartridgeBank::ModePayload(_))
+            ),
             mount_count: p_m,
             tokens_processed: p_t,
         },

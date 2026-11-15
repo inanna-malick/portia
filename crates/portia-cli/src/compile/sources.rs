@@ -6,10 +6,7 @@
 //! independently at five sites — including one `unreachable!()` that turned a missing capture field
 //! into a panic. Each is now classified exactly once, into the only states that exist.
 
-use crate::compile::{
-    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,
-    TargetReadoutPolicy,
-};
+use crate::compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec, TargetReadoutPolicy};
 use anyhow::{bail, Context, Result};
 use portia_core::pocket_dsl::PocketObsState;
 use portia_core::{Mode, MountPolicy};
@@ -115,11 +112,7 @@ impl TargetSource {
                 ),
             };
         };
-        // Strip the static anti-echo heuristic during raw unembedding extraction so contextual
-        // chordal-secant `DownstreamSwigluBlock` discovery operates directly on `pos_residuals`.
-        let mut raw_geometry = geometry;
-        raw_geometry.downstream_mlp_anti_echo = None;
-        let mut mode_targets = raw_geometry
+        let mut mode_targets = geometry
             .derive_mode_readout_targets()
             .context("failed to derive natural BPE mode readout targets")?;
         let overrides_present = spec.mode_target_vectors.is_some();
@@ -129,13 +122,13 @@ impl TargetSource {
             }
         }
         Ok(Self::Geometry {
-            geometry: Box::new(raw_geometry),
+            geometry: Box::new(geometry),
             mode_targets,
             overrides_present,
         })
     }
 
-    /// The checkpoint geometry (anti-echo already stripped), when the capture carried one.
+    /// The checkpoint geometry, when the capture carried one.
     #[must_use]
     pub fn geometry(&self) -> Option<&CompilerWeightGeometrySpec> {
         match self {
@@ -180,9 +173,4 @@ pub fn is_orient_trunk(policy: MountPolicy) -> bool {
         policy,
         MountPolicy::DynamicBank(portia_core::CartridgeBank::OrientTrunk)
     )
-}
-
-/// Keep obligations whose mount policy is not `OrientTrunk` (rebound rules own that bank).
-pub(crate) fn retain_non_orient_trunk(obligations: &mut Vec<PipeSlotObligationSpec>) {
-    obligations.retain(|ob| !is_orient_trunk(ob.mount.policy()));
 }

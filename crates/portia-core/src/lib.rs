@@ -175,18 +175,13 @@ impl RouteTag {
         }
     }
 
-    /// Accepted closing tags for this route (`</sql>` and `</to_user>` canonical, with aliases
-    /// accepted when parsing historical transcripts).
+    /// Accepted closing tags for this route (`</sql>` and `</to_user>` canonical; `ToDatabase`
+    /// retains unconstrained Qwen `<tool_call>` compatibility while `ToInquirer` accepts only
+    /// canonical `</to_user>` so prose mentioning `</report>` or `</tool_call>` never truncates).
     pub const fn accepted_close_tags(self) -> &'static [&'static str] {
         match self {
             RouteTag::ToDatabase => &["</sql>", "</tool_call>", "</to_database>", "</to_sql>"],
-            RouteTag::ToInquirer => &[
-                "</to_user>",
-                "</report>",
-                "</tool_call>",
-                "</to_inquirer>",
-                "</to_report>",
-            ],
+            RouteTag::ToInquirer => &["</to_user>"],
         }
     }
 }

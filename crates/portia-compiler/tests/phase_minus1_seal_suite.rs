@@ -22,7 +22,8 @@ use portia_compiler::solvers::deltanet_control::{DeltaNetControlAudit, DeltaNetC
 use portia_compiler::solvers::mlp_control::ReflexClampAudit;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::{
-    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,
+    DEFAULT_SWIGLU_LEAK_CEILING, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
+    WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use portia_compiler::EpistemicAxis;
 use portia_core::LayerIndex;
@@ -92,7 +93,8 @@ fn sample_valid_receipt() -> WireBisimulationReceipt {
     WireBisimulationReceipt {
         total_leaves_verified: 4, positive_rows_checked: 8, negative_rows_checked: 16,
         min_positive_gate_pre_silu: 3.1, max_negative_gate_pre_silu: -8.1,
-        max_negative_swiglu_leak_l2: 0.004, min_positive_chordal_cosine: 0.96,
+        max_negative_swiglu_leak_l2: 0.004, leak_ceiling: DEFAULT_SWIGLU_LEAK_CEILING,
+        min_positive_chordal_cosine: 0.96,
         mode_decode: ModeDecodeAudit::new(8, 8).unwrap(),
         residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
         epistemic_bridges: vec![bridge], deltanet_controls: vec![dn_scrub, dn_shield],
@@ -233,11 +235,24 @@ fn focus_head_gates_preserves_signed_gate_theta_and_cancels_opposite_angles() {
 fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_audit() {
     let clean = sample_valid_receipt();
     assert!(clean.compute_acceptance().all_passed());
-    let wrap = |rcpt: WireBisimulationReceipt| WireCartridgeManifestJson {
-        header: None, model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
-        checkpoint_compatibility: None, base_intermediate_size: 3584,
-        widened_slots: 64, banks: BTreeMap::new(), permanent_static: BTreeMap::new(),
-        mode_grammars: BTreeMap::new(), bisimulation_receipt: Some(rcpt),
+    let wrap = |rcpt: WireBisimulationReceipt| {
+        let mut permanent_static = BTreeMap::new();
+        permanent_static.insert(
+            LayerIndex::new(14),
+            vec![WireSlotEntryJson {
+                slot_lo: 3584,
+                slot_hi: 3585,
+                w_gate: vec![vec![0.0_f32; 8]],
+                w_up: vec![vec![0.0_f32; 8]],
+                w_down: vec![vec![0.0_f32; 1]; 8],
+            }],
+        );
+        WireCartridgeManifestJson {
+            header: None, model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+            checkpoint_compatibility: None, base_intermediate_size: 3584,
+            widened_slots: 64, banks: BTreeMap::new(), permanent_static,
+            mode_grammars: BTreeMap::new(), bisimulation_receipt: Some(rcpt),
+        }
     };
     assert!(WireCartridgeManifestJson::from_json_str(&wrap(clean.clone()).to_json_compact().unwrap()).is_ok());
 

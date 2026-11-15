@@ -10,7 +10,7 @@ use crate::concolic::ConcolicDiodeLens;
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::{AllocatedCoalescedGroup, AllocatedWireLeaf};
 use crate::ir::GqaWindow;
-use crate::lowering::organ_audit::run_post_bf16_pending_audit;
+use crate::lowering::organ_audit::{run_post_bf16_pending_audit, PendingOrganAudit};
 use crate::lowering::rule_worker::{
     extract_leaf_generator, CompiledGroupArtifact, PrebuiltBusCodebook,
 };
@@ -157,7 +157,7 @@ pub(crate) fn compile_coalesced_group(
         let high_cap = registry.resolve(inh.trigger, inh.layer)?;
         neg_blocks.push(&high_cap.on_cursor_pre_mlp);
     }
-    let merged_off = StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?;
+    let merged_off = StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?.quantize_bf16();
 
     let mut member_labels = Vec::with_capacity(group.member_wire_indices.len());
     let mut mode_grammar_entries = Vec::new();
@@ -230,6 +230,15 @@ pub(crate) fn compile_coalesced_group(
 
     let raw_norm = l2_norm(&omega_raw);
     if raw_norm <= LIE_EXACT_CANCELLATION_TOL {
+        if pending_audits
+            .iter()
+            .any(|a| !matches!(a, PendingOrganAudit::None))
+        {
+            return Err(V2CompilerError::DegenerateProjectedTarget {
+                rule: group.group_label.clone(),
+                norm: raw_norm,
+            });
+        }
         return Ok(CompiledGroupArtifact {
             group_name: group.group_label.clone(),
             member_labels,
@@ -245,6 +254,7 @@ pub(crate) fn compile_coalesced_group(
             max_neg_gate: f64::NEG_INFINITY,
             max_neg_leak_l2: 0.0,
             target_hat: vec![0.0; d],
+            resolved_unit_omega: vec![0.0; d],
             deltanet_audits: Vec::new(),
             reflex_audits: Vec::new(),
             bus_post_bf16_wv_leaks: Vec::new(),
@@ -325,6 +335,7 @@ pub(crate) fn compile_coalesced_group(
         max_neg_gate,
         max_neg_leak_l2,
         target_hat: pair.frame.v_tangent_hat,
+        resolved_unit_omega: unit_omega,
         deltanet_audits,
         reflex_audits,
         bus_post_bf16_wv_leaks,

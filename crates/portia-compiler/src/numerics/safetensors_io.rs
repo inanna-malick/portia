@@ -119,23 +119,13 @@ pub fn load_qwen35_gqa_pointer_layer(
             ),
         });
     }
-    if w_q_proj.hidden_dim() != hidden_dim
-        || w_k_proj.hidden_dim() != hidden_dim
-        || w_v_proj.hidden_dim() != hidden_dim
-        || w_q_proj.nrows() % (2 * head_dim) != 0
-        || w_k_proj.nrows() % head_dim != 0
-        || w_v_proj.nrows() != w_k_proj.nrows()
-    {
+    if w_q_proj.nrows() % (2 * head_dim) != 0 || w_k_proj.nrows() % head_dim != 0 {
         return Err(V2CompilerError::InvalidConfig {
             context: "load_qwen35_gqa_pointer_layer",
             reason: format!(
-                "projection shape mismatch at layer {layer_idx}: q=({},{}), k=({},{}), v=({},{})",
+                "projection row count not divisible by head_dim ({head_dim}) at layer {layer_idx}: q={}, k={}",
                 w_q_proj.nrows(),
-                w_q_proj.hidden_dim(),
-                w_k_proj.nrows(),
-                w_k_proj.hidden_dim(),
-                w_v_proj.nrows(),
-                w_v_proj.hidden_dim()
+                w_k_proj.nrows()
             ),
         });
     }
@@ -143,7 +133,7 @@ pub fn load_qwen35_gqa_pointer_layer(
     let num_kv_heads = w_k_proj.nrows() / head_dim;
     let rotary_dim = ((head_dim as f64) * partial_rotary_factor.clamp(0.0, 1.0)).round() as usize;
 
-    Ok(crate::discovery::gqa_bus::GqaPointerLayer {
+    crate::discovery::gqa_bus::GqaPointerLayer::try_new(
         layer_idx,
         hidden_dim,
         num_q_heads,
@@ -156,7 +146,7 @@ pub fn load_qwen35_gqa_pointer_layer(
         w_q_proj,
         w_k_proj,
         w_v_proj,
-    })
+    )
 }
 
 /// Load a `Qwen3_5GatedDeltaNet` linear-attention sublayer (`layer_idx`) including `A_log`,
@@ -271,20 +261,11 @@ pub fn load_qwen35_downstream_swiglu_block(
     let w_up = load_safetensor_matrix_2d(snapshot_dir, &format!("{pfx}.mlp.up_proj.weight"))?;
     let w_down_raw =
         load_safetensor_matrix_2d(snapshot_dir, &format!("{pfx}.mlp.down_proj.weight"))?;
-    let (d, m) = (w_down_raw.nrows(), w_down_raw.hidden_dim());
-    let mut w_down_cols_flat = vec![0.0_f64; m * d];
-    for r_d in 0..d {
-        let row = w_down_raw.row(r_d);
-        for c_m in 0..m {
-            w_down_cols_flat[c_m * d + r_d] = row[c_m];
-        }
-    }
-    let w_down_cols = StateMatrix::try_new("down_proj_cols", m, d, w_down_cols_flat)?;
-    crate::discovery::DownstreamSwigluBlock::try_new(
+    crate::discovery::DownstreamSwigluBlock::from_raw_weights(
         layer_idx,
         post_attn_norm_scale,
         w_gate,
         w_up,
-        w_down_cols,
+        &w_down_raw,
     )
 }

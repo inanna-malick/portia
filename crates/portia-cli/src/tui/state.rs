@@ -19,6 +19,14 @@ pub enum SidebarMode {
     RawTokenTrace,
 }
 
+impl SidebarMode {
+    #[inline]
+    #[must_use]
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::RawTokenTrace)
+    }
+}
+
 const fn default_row_display_limit() -> Option<usize> {
     Some(12)
 }
@@ -175,9 +183,6 @@ pub struct TwoPaneTuiState {
     #[serde(default)]
     pub right_viewport: PaneScrollViewport,
     pub show_inline_token_ids: bool,
-    /// Whether `RawTokenTrace` (`PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES`) is active.
-    #[serde(default)]
-    pub show_debug_sidebar: bool,
     /// Active right-drawer mode (`Hidden` or `RawTokenTrace`).
     #[serde(default)]
     pub sidebar_mode: SidebarMode,
@@ -224,7 +229,6 @@ impl TwoPaneTuiState {
             left_viewport: PaneScrollViewport::new_follow_tail(),
             right_viewport: PaneScrollViewport::new_follow_tail(),
             show_inline_token_ids: true,
-            show_debug_sidebar: false,
             sidebar_mode: SidebarMode::Hidden,
             read_only: false,
             session_preview_rows: Vec::new(),
@@ -261,20 +265,12 @@ impl TwoPaneTuiState {
     }
 
     #[must_use]
-    pub fn effective_sidebar_mode(&self) -> SidebarMode {
-        if self.show_debug_sidebar {
-            SidebarMode::RawTokenTrace
-        } else {
-            self.sidebar_mode
-        }
+    pub const fn effective_sidebar_mode(&self) -> SidebarMode {
+        self.sidebar_mode
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode) {
         self.sidebar_mode = mode;
-        self.show_debug_sidebar = match mode {
-            SidebarMode::RawTokenTrace => true,
-            SidebarMode::Hidden => false,
-        };
     }
 
     pub fn set_debug_sidebar(&mut self, enabled: bool) {
@@ -320,9 +316,10 @@ impl TwoPaneTuiState {
         self
     }
 
-    /// Clear accumulated interaction turns and context-window spans (`/clear` or `/reset`).
+    /// Clear accumulated interaction turns, session candidate preview rows, and context-window spans (`/clear` or `/reset`).
     pub fn reset_conversation_context(&mut self) {
         self.interactions.clear();
+        self.session_preview_rows.clear();
         self.reset_kv_window_tracking();
         self.left_viewport = PaneScrollViewport::new_follow_tail();
     }

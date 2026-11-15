@@ -313,6 +313,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         min_positive_gate_pre_silu: min_gp,
         max_negative_gate_pre_silu: max_gn,
         max_negative_swiglu_leak_l2: max_leak,
+        leak_ceiling: crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
         min_positive_chordal_cosine: if min_cos.is_finite() { min_cos } else { 0.0 },
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::IntraPhaseKroneckerCursor4ColorAsid,
@@ -321,22 +322,21 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         reflex_clamps: Vec::new(),
     };
 
-    Ok((
-        WireCartridgeManifestJson {
-            header: Some(WireCartridgeHeader {
-                model_family: cfg.model_id.clone(),
-                checkpoint_revision: None,
-                capture_sha256: None,
-            }),
-            model_id: Some(cfg.model_id.clone()),
-            checkpoint_compatibility: None,
-            base_intermediate_size: base_m,
-            widened_slots: 2,
-            banks,
-            permanent_static: BTreeMap::new(),
-            mode_grammars,
-            bisimulation_receipt: Some(receipt),
-        },
-        codebook,
-    ))
+    let manifest = WireCartridgeManifestJson {
+        header: Some(WireCartridgeHeader {
+            model_family: cfg.model_id.clone(),
+            checkpoint_revision: None,
+            capture_sha256: None,
+        }),
+        model_id: Some(cfg.model_id.clone()),
+        checkpoint_compatibility: None,
+        base_intermediate_size: base_m,
+        widened_slots: 2,
+        banks,
+        permanent_static: BTreeMap::new(),
+        mode_grammars,
+        bisimulation_receipt: Some(receipt),
+    };
+    manifest.verify_schema_integrity()?;
+    Ok((manifest, codebook))
 }

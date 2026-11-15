@@ -6,38 +6,43 @@ use std::collections::BTreeSet;
 use portia_core::TableSchema;
 
 use crate::backend::SqlDialectKind;
+use crate::TableName;
 
 use super::validate_expr::{
-    ast_object_name_leaf, ensure_ident_not_unquoted_reserved,
-    ensure_object_name_not_unquoted_reserved, find_table_schema, validate_column_ref_in_scope,
-    validate_expr_refs_only, validate_expr_subqueries,
+    ensure_ident_not_unquoted_reserved, ensure_object_name_not_unquoted_reserved,
+    find_table_schema, validate_column_ref_in_scope, validate_expr_refs_only,
+    validate_expr_subqueries,
 };
 
 pub(super) fn collect_and_validate_table_factor<'a>(
     tf: &sqlparser::ast::TableFactor,
     dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
-    cte_names: &BTreeSet<String>,
-    in_scope: &mut Vec<(String, &'a TableSchema)>,
+    cte_names: &BTreeSet<TableName>,
+    in_scope: &mut Vec<(TableName, &'a TableSchema)>,
     has_untracked_source: &mut bool,
 ) -> Result<(), String> {
     use sqlparser::ast::TableFactor;
     match tf {
         TableFactor::Table { name, alias, .. } => {
             ensure_object_name_not_unquoted_reserved(name, dialect, "table reference")?;
-            let tbl_name = ast_object_name_leaf(name);
-            let tbl_low = tbl_name.to_ascii_lowercase();
-            if cte_names.contains(&tbl_low) || tbl_low.starts_with("sqlite_") {
+            let resolved_tbl = TableName::from_object_name_leaf(name, dialect);
+            let is_sqlite_sys = dialect == SqlDialectKind::Sqlite
+                && resolved_tbl.as_str().to_ascii_lowercase().starts_with("sqlite_");
+            if (name.0.len() == 1 && cte_names.contains(&resolved_tbl)) || is_sqlite_sys {
                 *has_untracked_source = true;
                 return Ok(());
             }
-            let Some(sc) = find_table_schema(schemas, &tbl_name) else {
-                return Err(format!("Unknown table `{tbl_name}`"));
+            let Some(sc) = find_table_schema(schemas, &resolved_tbl, dialect) else {
+                return Err(format!("Unknown table `{resolved_tbl}`"));
             };
-            let scope_key = alias
-                .as_ref()
-                .map(|a| a.name.value.to_ascii_lowercase())
-                .unwrap_or(tbl_low);
+            let scope_key = match alias {
+                Some(a) => {
+                    ensure_ident_not_unquoted_reserved(&a.name, dialect, "table alias")?;
+                    TableName::from_ast_ident(&a.name, dialect)
+                }
+                None => resolved_tbl,
+            };
             in_scope.push((scope_key, sc));
             Ok(())
         }
@@ -95,12 +100,12 @@ fn validate_set_expr<'a>(
     set_expr: &sqlparser::ast::SetExpr,
     dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
-    cte_names: &BTreeSet<String>,
-    outer_scope: &[(String, &'a TableSchema)],
+    cte_names: &BTreeSet<TableName>,
+    outer_scope: &[(TableName, &'a TableSchema)],
 ) -> Result<(), String> {
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
-            let mut in_scope: Vec<(String, &TableSchema)> = Vec::new();
+            let mut in_scope: Vec<(TableName, &TableSchema)> = Vec::new();
             let mut has_untracked_source = false;
             for twj in &select.from {
                 collect_and_validate_table_factor(
@@ -185,7 +190,7 @@ fn validate_set_expr<'a>(
                 validate_expr_subqueries(sel, dialect, schemas, cte_names, &combined_scope)?;
             }
 
-            if !has_untracked_source && !in_scope.is_empty() {
+            if !has_untracked_source {
                 let mut select_aliases = BTreeSet::new();
                 for item in &select.projection {
                     match item {
@@ -210,28 +215,25 @@ fn validate_set_expr<'a>(
                         }
                         sqlparser::ast::SelectItem::QualifiedWildcard(obj_name, _) => {
                             ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SELECT")?;
-                            let qual = ast_object_name_leaf(obj_name);
-                            let qual_low = qual.to_ascii_lowercase();
-                            if !combined_scope.iter().any(|(alias_or_tbl, sc)| {
-                                alias_or_tbl == &qual_low
-                                    || sc.table_name.eq_ignore_ascii_case(&qual)
-                            }) {
+                            let qual = TableName::from_object_name_leaf(obj_name, dialect);
+                            if !combined_scope.iter().any(|(scope_key, _)| scope_key == &qual) {
                                 return Err(format!(
                                     "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
                                 ));
                             }
                         }
-                        sqlparser::ast::SelectItem::Wildcard(_) => {}
+                        sqlparser::ast::SelectItem::Wildcard(_) => {
+                            if combined_scope.is_empty() {
+                                return Err(
+                                    "Wildcard `SELECT *` requires at least one FROM table"
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 }
                 if let Some(sel) = &select.selection {
-                    validate_expr_refs_only(
-                        sel,
-                        dialect,
-                        &combined_scope,
-                        Some(&select_aliases),
-                        "WHERE",
-                    )?;
+                    validate_expr_refs_only(sel, dialect, &combined_scope, None, "WHERE")?;
                 }
                 if let sqlparser::ast::GroupByExpr::Expressions(group_exprs, _) = &select.group_by {
                     for g_expr in group_exprs {
@@ -259,13 +261,7 @@ fn validate_set_expr<'a>(
                         cte_names,
                         &combined_scope,
                     )?;
-                    validate_expr_refs_only(
-                        having_expr,
-                        dialect,
-                        &combined_scope,
-                        Some(&select_aliases),
-                        "HAVING",
-                    )?;
+                    validate_expr_refs_only(having_expr, dialect, &combined_scope, None, "HAVING")?;
                 }
             }
             Ok(())
@@ -281,6 +277,7 @@ fn validate_set_expr<'a>(
             for row in &values.rows {
                 for expr in row {
                     validate_expr_subqueries(expr, dialect, schemas, cte_names, outer_scope)?;
+                    validate_expr_refs_only(expr, dialect, outer_scope, None, "VALUES")?;
                 }
             }
             Ok(())
@@ -301,11 +298,14 @@ fn validate_set_expr<'a>(
                     "Unquoted reserved SQL keyword `{tbl_name}` in TABLE query must be double-quoted"
                 ));
             }
-            let tbl_low = tbl_name.to_ascii_lowercase();
-            if cte_names.contains(&tbl_low) || tbl_low.starts_with("sqlite_") {
+            let ident = sqlparser::ast::Ident::new(tbl_name.clone());
+            let resolved = TableName::from_ast_ident(&ident, dialect);
+            let is_sqlite_sys = dialect == SqlDialectKind::Sqlite
+                && resolved.as_str().to_ascii_lowercase().starts_with("sqlite_");
+            if (tbl.schema_name.is_none() && cte_names.contains(&resolved)) || is_sqlite_sys {
                 return Ok(());
             }
-            if find_table_schema(schemas, tbl_name).is_none() {
+            if find_table_schema(schemas, &resolved, dialect).is_none() {
                 return Err(format!("Unknown table `{tbl_name}` in TABLE query"));
             }
             Ok(())
@@ -320,22 +320,46 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
     query: &sqlparser::ast::Query,
     dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
-    outer_ctes: &BTreeSet<String>,
-    outer_scope: &[(String, &'a TableSchema)],
+    outer_ctes: &BTreeSet<TableName>,
+    outer_scope: &[(TableName, &'a TableSchema)],
 ) -> Result<(), String> {
     let mut cte_names = outer_ctes.clone();
     if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            cte_names.insert(cte.alias.name.value.to_ascii_lowercase());
-        }
-        for cte in &with.cte_tables {
+        let resolved_keys: Vec<TableName> = with
+            .cte_tables
+            .iter()
+            .map(|cte| {
+                ensure_ident_not_unquoted_reserved(&cte.alias.name, dialect, "WITH CTE")?;
+                Ok(TableName::from_ast_ident(&cte.alias.name, dialect))
+            })
+            .collect::<Result<_, String>>()?;
+        for (idx, cte) in with.cte_tables.iter().enumerate() {
+            let mut inner_ctes = outer_ctes.clone();
+            match dialect {
+                SqlDialectKind::Sqlite => {
+                    for (j, k) in resolved_keys.iter().enumerate() {
+                        if with.recursive || j != idx {
+                            inner_ctes.insert(k.clone());
+                        }
+                    }
+                }
+                SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                    let end = if with.recursive { idx + 1 } else { idx };
+                    for k in &resolved_keys[..end] {
+                        inner_ctes.insert(k.clone());
+                    }
+                }
+            }
             validate_query_ast_with_outer_scope(
                 &cte.query,
                 dialect,
                 schemas,
-                &cte_names,
+                &inner_ctes,
                 outer_scope,
             )?;
+        }
+        for k in resolved_keys {
+            cte_names.insert(k);
         }
     }
     validate_set_expr(query.body.as_ref(), dialect, schemas, &cte_names, outer_scope)?;
@@ -363,7 +387,7 @@ pub(super) fn validate_query_ast_with_outer_scope<'a>(
                     )?;
                 }
             }
-            if !has_untracked_source && !in_scope.is_empty() {
+            if !has_untracked_source {
                 let mut combined_scope = in_scope;
                 combined_scope.extend_from_slice(outer_scope);
                 let mut select_aliases = BTreeSet::new();
@@ -398,7 +422,7 @@ pub(super) fn validate_query_ast(
     query: &sqlparser::ast::Query,
     dialect: SqlDialectKind,
     schemas: &[TableSchema],
-    outer_ctes: &BTreeSet<String>,
+    outer_ctes: &BTreeSet<TableName>,
 ) -> Result<(), String> {
     validate_query_ast_with_outer_scope(query, dialect, schemas, outer_ctes, &[])
 }

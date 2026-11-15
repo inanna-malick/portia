@@ -8,9 +8,11 @@ mod tests;
 
 pub use policy_match::{
     format_ask_context_hint, parse_steward_policy_cell, resolve_clarification_steward_ask_from_rows,
-    resolve_clarification_steward_ask_from_rows_with_columns, row_has_steward_ask_policy,
-    row_has_steward_ask_policy_in_columns, row_has_steward_deny_policy_in_columns,
-    steward_column_matches,
+    resolve_clarification_steward_ask_from_rows_with_columns,
+    resolve_clarification_steward_ask_from_rows_with_scoped_columns, row_has_steward_ask_policy,
+    row_has_steward_ask_policy_in_columns, row_has_steward_ask_policy_in_scoped_columns,
+    row_has_steward_deny_policy_in_columns, row_has_steward_deny_policy_in_scoped_columns,
+    steward_column_matches, steward_column_matches_in_tables,
 };
 pub use widget::{
     classify_ask_prompt_kind, extract_ask_interaction_mode, extract_ask_select_choices,

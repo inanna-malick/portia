@@ -1,4 +1,4 @@
-//! Genuine On-Policy Oracle Capture Harvester (`portia-cli nursery --oracle-capture-out <PATH>`)
+//! Genuine On-Policy Oracle Capture Harvester (`portia-lab nursery --oracle-capture-out <PATH>`)
 //! assembling a 17-rule `OrientTrunk` + 6-bank `ModePayload` [`CompileCartridgeInputSpec`].
 //! Calibration table/column names (`"kiln_glaze_firings"`, `"pipeline_stage_00"`, …) have zero
 //! overlap with `examples/*.sqlite` and `sql_matrix::EvalSkin` except `"policy_decision"`.
@@ -9,7 +9,8 @@ pub(super) use super::oracle_capture_domains::EXTERNAL_CALIBRATION_DOMAINS;
 pub(super) use super::{
     oracle_capture_domains::{open_external_domain_driver, open_train_episode_driver},
     oracle_capture_harvester::{
-        execute_expected_steward_rollback, execute_verified_driver_step, validate_terminal_prose,
+        execute_expected_steward_rollback, execute_verified_driver_step,
+        validate_alternating_chatml_roles, validate_terminal_prose,
     },
 };
 
@@ -72,9 +73,25 @@ impl Default for OracleCaptureHarvestConfig {
     }
 }
 
+/// Closed status witness for [`OracleCaptureHarvestReceipt`] (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OracleCaptureHarvestStatus {
+    #[serde(rename = "ORACLE_CAPTURE_OK")]
+    Ok,
+}
+
+impl OracleCaptureHarvestStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ORACLE_CAPTURE_OK",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleCaptureHarvestReceipt {
-    pub status: String,
+    pub status: OracleCaptureHarvestStatus,
     pub model_family: String,
     pub target_layer: usize,
     pub base_intermediate_size: usize,
@@ -293,7 +310,7 @@ pub fn run_oracle_capture_harvest(
         .with_context(|| format!("failed writing oracle capture bundle to {output_path:?}"))?;
 
     Ok(OracleCaptureHarvestReceipt {
-        status: "ORACLE_CAPTURE_OK".to_string(),
+        status: OracleCaptureHarvestStatus::Ok,
         model_family,
         target_layer: resolved_layer,
         base_intermediate_size,

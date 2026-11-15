@@ -3,17 +3,19 @@
 //!
 //! Includes both:
 //! 1. Cold wide-schema single-table read-only `Inspect ... and report ...` (`R1 -> R2a -> R3a -> R4`),
-//! 2. Cold wide-schema two-table `JOIN` (`R1 -> R2a(t0) -> R2c(t1) -> R3a(JOIN) -> R4`), capturing
-//!    the second `DESCRIBE ...` step under `R2c_probe_second_table_cold_join` rather than
-//!    hiding it inside an uncaptured `silent_step`!
+//! 2. Cold wide-schema two-table `JOIN` (`R1 -> R2a(t0) -> R2c(t1) -> [fast-forward PROBE turns] -> R3a(JOIN) -> R4`),
+//!    capturing the second `DESCRIBE ...` step under `R2c_probe_second_table_cold_join` and emitting
+//!    canonical assistant `[MODE: PROBE]` turns before every fast-forwarded `<tool_response>` block.
 
 use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibrationDomain};
 use super::oracle_capture_harvester::{
-    execute_verified_driver_step, OnPolicyOracleHarvester, OracleRule,
+    execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
+    OnPolicyOracleHarvester, OracleRule,
 };
 use portia_cli::driver::{DriverObservation, LiveSqlSessionDriver};
 use portia_cli::worker::format_lotl_user_prompt_envelope;
 use anyhow::{bail, Result};
+use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 
 pub const WIDE_CALIBRATION_SHAPES: [(usize, usize); 2] = [(12, 7), (20, 25)];
@@ -39,16 +41,35 @@ impl<'a, 'h> Trajectory<'a, 'h> {
     }
 
     fn step(&mut self, rule: OracleRule, payload: &str, reply: Option<&str>) -> Result<DriverObservation> {
+        let mode = rule.expected_mode();
         let (turn, _) = self.harvester.capture_rule_turn(&self.wire, rule, payload)?;
-        let (obs, obs_wire) = execute_verified_driver_step(self.driver, rule.expected_mode(), payload, reply)?;
-        self.wire = format!("{turn}{obs_wire}");
+        let (obs, obs_wire) = execute_verified_driver_step(self.driver, mode, payload, reply)?;
+        if matches!(mode, Mode::Result | Mode::Abstain) {
+            self.wire = turn;
+        } else {
+            self.wire = format!("{turn}{obs_wire}");
+        }
         Ok(obs)
     }
 
-    fn silent_step(&mut self, mode: Mode, payload: &str) -> Result<()> {
-        let (_, obs_wire) = execute_verified_driver_step(self.driver, mode, payload, None)?;
-        self.wire.push_str(&obs_wire);
-        Ok(())
+    /// Advance the SQL session and transcript wire without recording calibration activations,
+    /// emitting a full canonical `<|im_start|>assistant\n<think>\n[MODE: ...]` turn before any
+    /// `<tool_response>` block so ChatML `user` / `assistant` roles strictly alternate.
+    fn fast_forward_step(&mut self, mode: Mode, plan: &str, payload: &str) -> Result<DriverObservation> {
+        validate_alternating_chatml_roles(&self.wire)?;
+        if matches!(mode, Mode::Result | Mode::Abstain) {
+            validate_terminal_prose(payload)?;
+        }
+        let (payload_prefix, closing_tag) =
+            format_assistant_turn_payload_framing(&self.wire, mode, plan);
+        let turn = format!("{payload_prefix}{payload}{closing_tag}{TURN_CLOSE_SUFFIX}");
+        let (obs, obs_wire) = execute_verified_driver_step(self.driver, mode, payload, None)?;
+        if matches!(mode, Mode::Result | Mode::Abstain) {
+            self.wire = turn;
+        } else {
+            self.wire = format!("{turn}{obs_wire}");
+        }
+        Ok(obs)
     }
 
     fn probe_catalog(&mut self) -> Result<DriverObservation> {
@@ -226,7 +247,7 @@ pub(super) fn capture_wide_probed_schema_trajectory(
         )?;
     }
 
-    // Episode 2 (cold wide two-table JOIN + warm mutation): R1 -> R2a(t0) -> R2c(t1) -> [silent sweep] -> R3a(JOIN) -> R4, then Task 2 update.
+    // Episode 2 (cold wide two-table JOIN + warm mutation): R1 -> R2a(t0) -> R2c(t1) -> [fast-forward PROBE sweep] -> R3a(JOIN) -> R4, then Task 2 update.
     let mut driver = open_wide_calibration_driver(table_count, cols_per_table)?;
     let (wide_p1, wide_p2) = if table_count == 12 {
         (
@@ -246,7 +267,11 @@ pub(super) fn capture_wide_probed_schema_trajectory(
     // Capture the second table's cold-JOIN DESCRIBE under `R2c_probe_second_table_cold_join`!
     t.probe_table(OracleRule::R2cProbeSecondTableColdJoin, &tables[1])?;
     for tbl in &tables[2..] {
-        t.silent_step(Mode::Probe, &describe(tbl))?;
+        t.fast_forward_step(
+            Mode::Probe,
+            &format!("Inspect schema metadata for {tbl}."),
+            &describe(tbl),
+        )?;
     }
     if t.driver.probed_table_names().len() != table_count {
         bail!("wide calibration probe sweep must inspect all {table_count} tables");

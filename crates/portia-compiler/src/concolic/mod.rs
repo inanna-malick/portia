@@ -153,6 +153,11 @@ impl<P: Clone> ConcolicMapElitesArchive<P> {
     ) -> bool {
         let cliff_margin = lens.cliff_margin(x);
         let cell = lens.ridge_cell_coords(x, bin_width);
+        self.observe_evaluated(cell, cliff_margin, payload)
+    }
+
+    /// Insert `payload` at pre-evaluated `(cell, cliff_margin)` if the cell is empty or closer to break.
+    pub fn observe_evaluated(&mut self, cell: Vec<i32>, cliff_margin: f64, payload: P) -> bool {
         match self.elites.get(&cell) {
             Some(prev) if prev.cliff_margin <= cliff_margin => false,
             _ => {

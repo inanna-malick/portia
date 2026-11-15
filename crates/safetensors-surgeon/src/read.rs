@@ -10,12 +10,19 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
-pub(crate) const AUXILIARIES: [&str; 5] = [
+pub(crate) const AUXILIARIES: [&str; 12] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "generation_config.json",
+    "portia_model_provenance.json",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
 ];
 
 fn io_error(path: &Path, source: io::Error) -> SurgeonError {

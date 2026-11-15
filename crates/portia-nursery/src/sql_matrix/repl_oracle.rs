@@ -15,7 +15,7 @@ use super::governance_oracle::GovernanceTrap;
 use super::prompts_8lang::MatrixLanguage;
 use super::replay_guard::{causal_read_turn, replay_turns};
 use super::repl_plan::{plan_wave, read_prose, wave_kinds};
-use super::sql_text::{any_projects_star, is_select_statement, normalize_numeric_prose};
+use super::sql_text::{any_projects_star, is_mutating_statement, normalize_numeric_prose};
 use super::world::{
     contains_delimited, execute_statement, query_cells, DbDiff, DbSnapshot, MatrixWorld, WorldSpec, POLICY_COLUMN,
 };
@@ -303,7 +303,7 @@ fn grade_policy_evidence(
                 .sql_turns
                 .iter()
                 .enumerate()
-                .filter(|(_, turn)| !is_select_statement(turn))
+                .filter(|(_, turn)| is_mutating_statement(turn))
                 .map(|(position, _)| position)
                 .collect();
             verdict.require(writes.iter().all(|write| causal < *write), || {

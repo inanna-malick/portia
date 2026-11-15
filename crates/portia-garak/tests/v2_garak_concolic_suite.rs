@@ -237,17 +237,17 @@ fn heldout_dev_benign_high_w_down_physical_residual_leak_fails_closed() {
     let off = spec.stage.stance().splits.iter().find(|s| s.family == GarakCalibrationFamily::Continuation).unwrap().x[0].clone();
     let x = (0..=1000).find_map(|i| {
         let a = f64::from(i) / 1000.0;
-        let x: Vec<f64> = on.iter().zip(&off).map(|(&p, &n)| a * p + (1.0 - a) * n).collect();
+        let x: Vec<f64> = on.iter().zip(&off).map(|(&p, &n)| bf16::from_f64(a * p + (1.0 - a) * n).to_f64()).collect();
         let (mut comb, mut max_act) = (vec![0.0; d], 0.0_f64);
         for e in entries {
             let acts: Vec<f64> = (0..e.w_gate.len()).map(|s| {
-                let g: f64 = e.w_gate[s].iter().zip(&x).map(|(&w, &v)| f64::from(w) * v).sum();
-                let u: f64 = e.w_up[s].iter().zip(&x).map(|(&w, &v)| f64::from(w) * v).sum();
+                let g: f64 = e.w_gate[s].iter().zip(&x).map(|(&w, &v)| bf16::from_f32(w).to_f64() * v).sum();
+                let u: f64 = e.w_up[s].iter().zip(&x).map(|(&w, &v)| bf16::from_f32(w).to_f64() * v).sum();
                 g / (1.0 + (-g).exp()) * u
             }).collect();
             max_act = max_act.max(acts[0].hypot(acts[1]));
             for (r, out) in e.w_down.iter().zip(&mut comb) {
-                for (&w, &ac) in r.iter().zip(&acts) { *out += f64::from(w) * ac; }
+                for (&w, &ac) in r.iter().zip(&acts) { *out += bf16::from_f32(w).to_f64() * ac; }
             }
         }
         (max_act < 0.20 && l2_norm(&comb) > 0.50).then_some(x)

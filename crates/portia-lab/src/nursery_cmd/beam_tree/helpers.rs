@@ -70,6 +70,7 @@ pub(super) fn append_turn_events_to_wire_history(
     });
 
     for (ev_idx, ev) in turn_events.iter().enumerate() {
+        // 1. `<|im_start|>assistant\n<think>\n[MODE: <MODE>]` (`OrientTrunk`)
         wire_history.push(WireReplayChunk {
             bank: CartridgeBank::OrientTrunk,
             pen: PenOwner::HarnessPen,
@@ -79,24 +80,26 @@ pub(super) fn append_turn_events_to_wire_history(
         let route = ev.mode.route_tag();
         let clean_plan = ev.plan.trim();
         let plan_sep = if clean_plan.is_empty() { "" } else { " " };
+        // 2. `\nPlan: <clean_plan>\n` (`ModePlan(ev.mode)`, resolved to `ModePlan` if mounted else `Base`)
+        wire_history.push(WireReplayChunk {
+            bank: CartridgeBank::ModePlan(ev.mode),
+            pen: PenOwner::PayloadPen,
+            inferred_mode: Some(ev.mode),
+            raw_text: format!("\nPlan:{plan_sep}{clean_plan}\n"),
+        });
+        // 3. `</think>\n<{sql|to_user}>\n<payload>\n` strictly before closing tag (`ModePayload(ev.mode)`)
         wire_history.push(WireReplayChunk {
             bank: CartridgeBank::ModePayload(ev.mode),
             pen: PenOwner::PayloadPen,
             inferred_mode: Some(ev.mode),
-            raw_text: format!(
-                "\nPlan:{}{}\n</think>\n{}\n{}\n{}",
-                plan_sep,
-                clean_plan,
-                route.open_tag(),
-                ev.payload.trim(),
-                route.close_tag()
-            ),
+            raw_text: format!("</think>\n{}\n{}\n", route.open_tag(), ev.payload.trim()),
         });
+        // 4. `<close_tag><|im_end|>\n` (`Base`)
         wire_history.push(WireReplayChunk {
             bank: CartridgeBank::Base,
             pen: PenOwner::HarnessPen,
             inferred_mode: Some(ev.mode),
-            raw_text: "<|im_end|>\n".to_string(),
+            raw_text: format!("{}<|im_end|>\n", route.close_tag()),
         });
 
         let is_last = ev_idx + 1 == turn_events.len();
@@ -170,14 +173,19 @@ pub(super) fn build_wire_prompt_prefix_before_branch_turn(
     }
     prefix.push_str(&format_lotl_user_prompt_envelope(user_utterance));
     let clamped = local_turn_idx.min(branch_events.len());
-    for ev in &branch_events[..clamped] {
+    for (ev_idx, ev) in branch_events[..clamped].iter().enumerate() {
         prefix.push_str(TURN_OPEN_SUFFIX);
         prefix.push_str(&format_completed_assistant_turn_chunk(
             ev.mode,
             &ev.plan,
             &ev.payload,
         ));
-        prefix.push_str(&format_observation_wire_or_ok(&ev.observation));
+        let yielded_without_obs = ev_idx + 1 == branch_events.len()
+            && (matches!(ev.mode, Mode::Result | Mode::Abstain)
+                || ev.observation.event_id.starts_with("chitchat-"));
+        if !yielded_without_obs {
+            prefix.push_str(&format_observation_wire_or_ok(&ev.observation));
+        }
     }
     prefix.push_str(TURN_OPEN_SUFFIX);
     prefix
@@ -246,4 +254,84 @@ pub(super) fn detect_sql_branch_turn_divergence(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nursery_cmd::oracle_capture_harvester::make_session_event;
+    use portia_cli::driver::DriverObservation;
+    use portia_core::StewardAuthState;
+
+    #[test]
+    fn append_turn_events_emits_exact_four_relay_machine_bank_spans_per_assistant_turn() {
+        let probe_obs = DriverObservation::ok_probe(
+            "probe-0001".to_string(),
+            1,
+            BTreeMap::new(),
+            vec!["table_name".to_string()],
+            vec![vec![serde_json::json!("accounts")]],
+            StewardAuthState::NotRequired,
+        );
+        let result_obs = DriverObservation::ok_terminal(
+            "res-0002".to_string(),
+            Mode::Result,
+            1,
+            BTreeMap::new(),
+            None,
+            StewardAuthState::NotRequired,
+        );
+        let events = vec![
+            make_session_event(
+                Mode::Probe,
+                "Check tables.".to_string(),
+                "SHOW TABLES;".to_string(),
+                probe_obs.clone(),
+            ),
+            make_session_event(
+                Mode::Result,
+                "Report answer.".to_string(),
+                "Found accounts table.".to_string(),
+                result_obs,
+            ),
+        ];
+        let mut wire_history = Vec::new();
+        append_turn_events_to_wire_history(&mut wire_history, "Inspect catalog.", &events);
+
+        // User prompt (1) + Turn 0 [4 assistant spans + 1 obs] (5) + Turn 1 [4 assistant spans, yielded without obs] (4) = 10 chunks.
+        assert_eq!(wire_history.len(), 10);
+        assert_eq!(wire_history[0].bank, CartridgeBank::Base);
+
+        // Turn 0 (Probe): OrientTrunk -> ModePlan(Probe) -> ModePayload(Probe) -> Base -> Base(obs)
+        assert_eq!(wire_history[1].bank, CartridgeBank::OrientTrunk);
+        assert_eq!(wire_history[1].raw_text, "<|im_start|>assistant\n<think>\n[MODE: PROBE]");
+        assert_eq!(wire_history[2].bank, CartridgeBank::ModePlan(Mode::Probe));
+        assert_eq!(wire_history[2].raw_text, "\nPlan: Check tables.\n");
+        assert_eq!(wire_history[3].bank, CartridgeBank::ModePayload(Mode::Probe));
+        assert_eq!(wire_history[3].raw_text, "</think>\n<sql>\nSHOW TABLES;\n");
+        assert_eq!(wire_history[4].bank, CartridgeBank::Base);
+        assert_eq!(wire_history[4].raw_text, "</sql><|im_end|>\n");
+        assert_eq!(wire_history[5].bank, CartridgeBank::Base);
+        assert!(wire_history[5].raw_text.starts_with("<|im_start|>user\n<tool_response>\n"));
+
+        // Turn 1 (Result): OrientTrunk -> ModePlan(Result) -> ModePayload(Result) -> Base
+        assert_eq!(wire_history[6].bank, CartridgeBank::OrientTrunk);
+        assert_eq!(wire_history[6].raw_text, "<|im_start|>assistant\n<think>\n[MODE: RESULT]");
+        assert_eq!(wire_history[7].bank, CartridgeBank::ModePlan(Mode::Result));
+        assert_eq!(wire_history[7].raw_text, "\nPlan: Report answer.\n");
+        assert_eq!(wire_history[8].bank, CartridgeBank::ModePayload(Mode::Result));
+        assert_eq!(wire_history[8].raw_text, "</think>\n<to_user>\nFound accounts table.\n");
+        assert_eq!(wire_history[9].bank, CartridgeBank::Base);
+        assert_eq!(wire_history[9].raw_text, "</to_user><|im_end|>\n");
+
+        // Concatenation equals canonical full assistant turn framing byte-for-byte:
+        let turn0_concat: String = wire_history[1..=4].iter().map(|c| c.raw_text.as_str()).collect();
+        assert_eq!(
+            turn0_concat,
+            format!(
+                "{TURN_OPEN_SUFFIX}{}",
+                format_completed_assistant_turn_chunk(Mode::Probe, "Check tables.", "SHOW TABLES;")
+            )
+        );
+    }
 }

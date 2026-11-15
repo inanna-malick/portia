@@ -181,6 +181,15 @@ fn stamp_entry_into_layer_buffers(
     Ok(())
 }
 
+/// Options controlling `export-safetensors` provenance and dynamic-bank export gates.
+#[derive(Debug, Clone, Default)]
+pub struct ExportSafetensorsOptions {
+    /// Allow exporting only `permanent_static` even when the cartridge also declares dynamic `banks`.
+    pub static_only: bool,
+    /// Worker/model provenance override options (e.g. `allow_cartridge_model_mismatch` or explicit `model_family`).
+    pub launch_options: crate::model_identity::WorkerLaunchOptions,
+}
+
 /// Stream-patch `checkpoint_dir` into `out_dir` with `< 12 MiB` bounded working memory, widening
 /// all layers `M -> M + added_slots` and stamping `cartridge`'s `permanent_static` (+ `include_banks`).
 pub fn export_cartridge_to_safetensors_dir(
@@ -190,6 +199,31 @@ pub fn export_cartridge_to_safetensors_dir(
     include_banks: &[String],
     copy_unmodified_shards: bool,
 ) -> Result<PatchReceipt> {
+    export_cartridge_to_safetensors_dir_with_options(
+        checkpoint_dir,
+        cartridge_json,
+        out_dir,
+        include_banks,
+        copy_unmodified_shards,
+        &ExportSafetensorsOptions::default(),
+    )
+}
+
+/// Stream-patch `checkpoint_dir` into `out_dir` with explicit [`ExportSafetensorsOptions`].
+pub fn export_cartridge_to_safetensors_dir_with_options(
+    checkpoint_dir: &Path,
+    cartridge_json: &Path,
+    out_dir: &Path,
+    include_banks: &[String],
+    copy_unmodified_shards: bool,
+    options: &ExportSafetensorsOptions,
+) -> Result<PatchReceipt> {
+    let prov = crate::model_identity::inspect_runtime_provenance(
+        &checkpoint_dir.to_string_lossy(),
+        cartridge_json,
+        &options.launch_options,
+    )
+    .context("checkpoint <-> cartridge provenance verification failed before safetensors export")?;
     let hf = inspect_hf_config(checkpoint_dir)?;
     let raw_cart = std::fs::read_to_string(cartridge_json)
         .with_context(|| format!("failed to read {}", cartridge_json.display()))?;
@@ -209,10 +243,17 @@ pub fn export_cartridge_to_safetensors_dir(
             hf.intermediate_size
         );
     }
-    // Model identity: a matching `intermediate_size` alone does not identify a checkpoint, so the
-    // checkpoint's `hidden_size` and (when declared) `model_type` are checked against the cartridge
-    // before any slot is stamped.
     validate_checkpoint_identity(&cart, &hf)?;
+    if !cart.banks.is_empty() && include_banks.is_empty() && !options.static_only {
+        let available: Vec<String> = cart
+            .banks
+            .keys()
+            .map(|k| k.0.wire_key().to_string())
+            .collect();
+        bail!(
+            "cartridge declares dynamic banks {available:?}; pass explicit --include-bank or set static_only=true"
+        );
+    }
     let added_slots = cart.widened_slots;
     if added_slots == 0 {
         bail!("cartridge widened_slots must be > 0 for safetensors export");
@@ -222,15 +263,17 @@ pub fn export_cartridge_to_safetensors_dir(
     for (lk, entries) in &cart.permanent_static {
         by_layer.entry(lk.get()).or_default().extend(entries.iter());
     }
-    for raw_bank in include_banks {
-        let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
-            .map(portia_core::WireBankKey)
-            .ok_or_else(|| anyhow::anyhow!("invalid --include-bank wire key {raw_bank:?}"))?;
-        let bank_map = cart.banks.get(&bank).ok_or_else(|| {
-            anyhow::anyhow!("requested --include-bank {bank:?} not found in cartridge")
-        })?;
-        for (lk, entries) in bank_map {
-            by_layer.entry(lk.get()).or_default().extend(entries.iter());
+    if !options.static_only {
+        for raw_bank in include_banks {
+            let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
+                .map(portia_core::WireBankKey)
+                .ok_or_else(|| anyhow::anyhow!("invalid --include-bank wire key {raw_bank:?}"))?;
+            let bank_map = cart.banks.get(&bank).ok_or_else(|| {
+                anyhow::anyhow!("requested --include-bank {bank:?} not found in cartridge")
+            })?;
+            for (lk, entries) in bank_map {
+                by_layer.entry(lk.get()).or_default().extend(entries.iter());
+            }
         }
     }
     if by_layer.is_empty() {
@@ -274,8 +317,48 @@ pub fn export_cartridge_to_safetensors_dir(
     .into_patch_plan()
     .context("safetensors-surgeon MlpWidenPlan validation failed")?;
 
-    apply_checkpoint_patch(checkpoint_dir, out_dir, &plan)
-        .context("safetensors-surgeon apply_checkpoint_patch failed")
+    let receipt = apply_checkpoint_patch(checkpoint_dir, out_dir, &plan)
+        .context("safetensors-surgeon apply_checkpoint_patch failed")?;
+
+    write_exported_model_provenance(out_dir, &prov, added_slots, include_banks)?;
+    Ok(receipt)
+}
+
+fn write_exported_model_provenance(
+    out_dir: &Path,
+    prov: &crate::model_identity::RuntimeProvenance,
+    added_slots: usize,
+    include_banks: &[String],
+) -> Result<()> {
+    let prov_path = out_dir.join("portia_model_provenance.json");
+    let mut doc = if prov_path.is_file() {
+        let raw = std::fs::read_to_string(&prov_path)
+            .with_context(|| format!("failed to read {}", prov_path.display()))?;
+        serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    let Some(obj) = doc.as_object_mut() else {
+        bail!("existing {} is not a JSON object", prov_path.display());
+    };
+    if let Some(fam) = prov
+        .resolved_model_family
+        .as_deref()
+        .or(prov.cartridge_model_family.as_deref())
+    {
+        obj.insert("model_family".into(), Value::String(fam.to_string()));
+    }
+    if let Some(ref sha) = prov.cartridge_sha256 {
+        obj.insert("cartridge_sha256".into(), Value::String(sha.clone()));
+    }
+    if let Some(ref rev) = prov.checkpoint_revision {
+        obj.insert("checkpoint_revision".into(), Value::String(rev.clone()));
+    }
+    obj.insert("exported_widened_slots".into(), serde_json::json!(added_slots));
+    obj.insert("included_banks".into(), serde_json::json!(include_banks));
+    std::fs::write(&prov_path, serde_json::to_string_pretty(&doc)?)
+        .with_context(|| format!("failed to write {}", prov_path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,7 +378,7 @@ mod tests {
 
         std::fs::write(
             in_dir.join("config.json"),
-            r#"{"model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":4,"intermediate_size":6}}"#,
+            r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B-Base","model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":4,"intermediate_size":6}}"#,
         )
         .unwrap();
 
@@ -368,5 +451,76 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(patched_cfg["text_config"]["intermediate_size"], 8);
+        let exported_prov: Value = serde_json::from_str(
+            &std::fs::read_to_string(out_dir.join("portia_model_provenance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exported_prov["model_family"], "Qwen/Qwen3.5-0.8B-Base");
+        assert_eq!(exported_prov["exported_widened_slots"], 2);
+
+        // 1. Base cartridge against Instruct checkpoint must fail closed:
+        let instruct_dir = tmp.path().join("hf_instruct");
+        std::fs::create_dir_all(&instruct_dir).unwrap();
+        std::fs::write(
+            instruct_dir.join("config.json"),
+            r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B","model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":4,"intermediate_size":6}}"#,
+        )
+        .unwrap();
+        std::fs::copy(
+            in_dir.join("model.safetensors"),
+            instruct_dir.join("model.safetensors"),
+        )
+        .unwrap();
+        assert!(export_cartridge_to_safetensors_dir(
+            &instruct_dir,
+            &cart_path,
+            &tmp.path().join("bad_out_instruct"),
+            &[],
+            false,
+        )
+        .is_err());
+
+        // 2. Non-empty dynamic `banks` without `--include-bank` must fail closed unless `static_only=true`:
+        let mut dyn_cart = cart.clone();
+        let mut l1_map = BTreeMap::new();
+        l1_map.insert(
+            LayerIndex::new(0),
+            vec![WireSlotEntryJson {
+                slot_lo: 6,
+                slot_hi: 8,
+                w_gate: vec![vec![1.0; 4], vec![2.0; 4]],
+                w_up: vec![vec![0.5; 4], vec![-0.5; 4]],
+                w_down: vec![vec![0.25, -0.25]; 4],
+            }],
+        );
+        dyn_cart.banks.insert(
+            portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk),
+            l1_map,
+        );
+        let dyn_cart_path = tmp.path().join("dyn_cart.json");
+        std::fs::write(&dyn_cart_path, dyn_cart.to_json_compact().unwrap()).unwrap();
+        let err = export_cartridge_to_safetensors_dir(
+            &in_dir,
+            &dyn_cart_path,
+            &tmp.path().join("bad_out_dyn"),
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("declares dynamic banks"));
+
+        let ok_static = export_cartridge_to_safetensors_dir_with_options(
+            &in_dir,
+            &dyn_cart_path,
+            &tmp.path().join("ok_out_static_only"),
+            &[],
+            false,
+            &ExportSafetensorsOptions {
+                static_only: true,
+                ..ExportSafetensorsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_static.tensors_modified, 6);
     }
 }

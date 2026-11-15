@@ -15,6 +15,7 @@ use super::*;
 /// Nothing discovered yet, no Steward posture, writable session.
 fn cart_undiscovered<'a>(all_table_names: &'a [String]) -> EpistemicSqlGrammarCartridge<'a> {
     EpistemicSqlGrammarCartridge {
+        dialect: crate::SqlDialectKind::Sqlite,
         all_table_names,
         catalog: CatalogDiscovery::Undiscovered,
         steward: StewardWindow::default(),
@@ -259,9 +260,10 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     for valid_sql in [
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET x = 1', mitigation_rule = 'FROM other_table WHERE bad_col = 2' WHERE incident_id = 501;",
         "WITH recent_bgp AS (SELECT incident_id, pop_code FROM bgp_incidents WHERE lifecycle_state = 'ACTIVE') SELECT * FROM recent_bgp;",
-        "WITH fwd AS (SELECT * FROM base_pops), base_pops AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM fwd;",
+        "WITH base_pops AS (SELECT facility_id, pop_code FROM pop_facilities), fwd AS (SELECT * FROM base_pops) SELECT * FROM fwd;",
+        "WITH pop_facilities AS (SELECT facility_id, pop_code FROM pop_facilities) SELECT * FROM pop_facilities;",
         "SHOW TABLES;",
-        "DESCRIBE BGP_INCIDENTS;",
+        "DESCRIBE bgp_incidents;",
         "SELECT COUNT(*) FROM bgp_incidents WHERE drop_rate_bps >= 500;",
         "SELECT incident_id FROM bgp_incidents WHERE EXISTS (SELECT facility_id FROM pop_facilities WHERE pop_facilities.pop_code = bgp_incidents.pop_code);",
         "SELECT bgp_incidents.incident_id, pop_facilities.region_name FROM bgp_incidents JOIN pop_facilities ON bgp_incidents.pop_code = pop_facilities.pop_code WHERE pop_facilities.capacity_gbps >= 100 AND bgp_incidents.lifecycle_state LIKE 'ACT%';",
@@ -279,6 +281,27 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
             );
         }
     }
+
+    // Unquoted uppercase `BGP_INCIDENTS` folds to `bgp_incidents` on SQLite & PostgreSQL,
+    // and fails closed on MySQL (`lower_case_table_names = 0` exact table case):
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        SqlDialectKind::Sqlite,
+        "DESCRIBE BGP_INCIDENTS;",
+        &schemas,
+    )
+    .is_ok());
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        SqlDialectKind::Postgres,
+        "DESCRIBE BGP_INCIDENTS;",
+        &schemas,
+    )
+    .is_ok());
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        SqlDialectKind::MySql,
+        "DESCRIBE BGP_INCIDENTS;",
+        &schemas,
+    )
+    .is_err());
 
     let dup_err = validate_completed_sql_against_schemas(
         "UPDATE bgp_incidents SET lifecycle_state = 'WHERE SET', lifecycle_state = 'ACTIVE' WHERE incident_id = 501;",
@@ -896,6 +919,7 @@ proptest! {
             CatalogDiscovery::Undiscovered
         };
         let cart = EpistemicSqlGrammarCartridge {
+            dialect: crate::SqlDialectKind::Sqlite,
             all_table_names: &all_table_names,
             catalog,
             steward: StewardWindow::new(steward_auth, task_write_executed),
@@ -1229,7 +1253,7 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
     };
 
     // Reserved keyword queries succeed when ANSI double-quoted across SQLite AND all 3 dialect validators:
-    for probe_sql in ["DESCRIBE \"order\";", "DESCRIBE \"group\";", "DESCRIBE view;"] {
+    for probe_sql in ["DESCRIBE \"order\";", "DESCRIBE \"group\";", "DESCRIBE \"view\";"] {
         for dialect in crate::backend::SqlDialectKind::ALL {
             assert!(
                 validate_completed_sql_against_schemas_for_dialect(dialect, probe_sql, &schemas)
@@ -1238,6 +1262,18 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
             );
         }
     }
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        crate::backend::SqlDialectKind::Sqlite,
+        "DESCRIBE view;",
+        &schemas,
+    )
+    .is_ok());
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        crate::backend::SqlDialectKind::Postgres,
+        "DESCRIBE view;",
+        &schemas,
+    )
+    .is_err());
     for valid_sql in [
         "SELECT \"select\", \"where\", \"key\", \"a\"\"b\" FROM \"order\" JOIN \"group\" ON \"order\".\"index\" = \"group\".\"index\" WHERE \"limit\" >= 1 ORDER BY \"group\".\"order\" DESC LIMIT 5;",
         "SELECT \"row\", \"plan\" FROM \"view\" WHERE \"row\" = 1;",
@@ -1562,11 +1598,12 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             valid_inputs: vec![
                 "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
                 "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
+                "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             ],
             invalid_inputs: vec![
                 "SELECT order FROM domain_table_49;\n</sql>".into(),
                 "SELECT `order` FROM domain_table_49;\n</sql>".into(),
-                "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
+                "SELECT a.missing_col FROM domain_table_49 a;\n</sql>".into(),
                 "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
                 "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;\n</sql>".into(),
             ],
@@ -1834,6 +1871,7 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                         _ => CatalogDiscovery::Discovered { probed: &probed },
                     };
                     let cart = EpistemicSqlGrammarCartridge {
+                        dialect: crate::SqlDialectKind::Sqlite,
                         all_table_names: &all_tables,
                         catalog,
                         steward: StewardWindow::new(auth, task_write_executed),
@@ -2423,4 +2461,232 @@ fn expr_visitor_catches_hallucinated_columns_inside_distinct_from_tuple_extract_
     let del_summary = inspect_top_level_sql_clauses("DELETE FROM events WHERE \"id\" = 1;", &schemas);
     assert_eq!(del_summary.statement_keyword, Some(SqlStatementVerb::Delete));
     assert_eq!(del_summary.statement_keyword.as_deref(), Some("DELETE"));
+}
+
+#[test]
+fn wave6_mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope() {
+    use portia_core::relay::PayloadGrammarAutomaton;
+    use portia_core::{GrammarCartridgeSpec, Mode};
+
+    let upper_items = TableSchema::new(
+        "Items",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("upper_only_col", "TEXT", false),
+        ],
+    );
+    let lower_items = TableSchema::new(
+        "items",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("lower_only_col", "TEXT", false),
+        ],
+    );
+    let all_names = vec!["Items".to_string(), "items".to_string()];
+    let only_lower_probed = vec![lower_items.clone()];
+    let both_schemas = vec![upper_items, lower_items];
+
+    // 1. On Postgres & MySQL, probing `"items"` leaves `"Items"` unprobed (`Mode::Probe` remains legal):
+    for dialect in [crate::SqlDialectKind::Postgres, crate::SqlDialectKind::MySql] {
+        let cart = EpistemicSqlGrammarCartridge {
+            dialect,
+            all_table_names: &all_names,
+            catalog: CatalogDiscovery::Discovered {
+                probed: &only_lower_probed,
+            },
+            steward: StewardWindow::default(),
+            ambiguous_candidates: &[],
+            mutability: SessionMutability::ReadWrite,
+        };
+        assert!(
+            cart.probe_available(),
+            "{dialect} must keep Mode::Probe open while `Items` is still unprobed"
+        );
+        assert!(cart.legal_modes().contains(&Mode::Probe));
+        let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
+            compile_epistemic_span_grammar(&cart, Mode::Probe).unwrap()
+        else {
+            panic!("expected Probe LarkGrammar on {dialect}");
+        };
+        assert!(
+            probe_lark.contains("\\\"(?:Items)\\\""),
+            "expected quoted `Items` in remaining Probe grammar on {dialect}:\n{probe_lark}"
+        );
+        assert!(
+            !probe_lark.contains("items"),
+            "already-probed `items` must not reappear in Probe grammar on {dialect}:\n{probe_lark}"
+        );
+
+        // Schema lookup never lets `"Items"` shadow `"items"`:
+        validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT lower_only_col FROM items;",
+            &both_schemas,
+        )
+        .unwrap();
+        validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT upper_only_col FROM \"Items\";",
+            &both_schemas,
+        )
+        .unwrap();
+        assert!(validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT upper_only_col FROM items;",
+            &both_schemas,
+        )
+        .is_err());
+        assert!(validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT lower_only_col FROM \"Items\";",
+            &both_schemas,
+        )
+        .is_err());
+    }
+
+    // 2. MySQL `SCHEMA_TABLE_IDENT` emits exact `(?:users)` (NOT `(?i:users)`), and `CAST` types specialize per dialect:
+    let users_schema = [TableSchema::new(
+        "users",
+        vec![col_new("id", "INTEGER", true), col_new("name", "TEXT", false)],
+    )];
+    let GrammarCartridgeSpec::LarkGrammar(mysql_read_lark) =
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &users_schema,
+            Mode::Read,
+            crate::SqlDialectKind::MySql,
+        )
+    else {
+        panic!("expected MySQL Read LarkGrammar");
+    };
+    assert!(
+        mysql_read_lark.contains("(?:users)") && !mysql_read_lark.contains("(?i:users)"),
+        "MySQL must emit case-exact `(?:users)` for `lower_case_table_names = 0`:\n{mysql_read_lark}"
+    );
+    assert!(
+        mysql_read_lark.contains("SIGNED") && !mysql_read_lark.contains("TEXT"),
+        "MySQL CAST_TYPE must allow SIGNED and omit invalid CAST(... AS TEXT):\n{mysql_read_lark}"
+    );
+
+    if let Some((python_bin, _)) = discover_llguidance_python() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let GrammarCartridgeSpec::LarkGrammar(pg_read_lark) =
+            compile_portable_lark_grammar_for_schemas_for_dialect(
+                &users_schema,
+                Mode::Read,
+                crate::SqlDialectKind::Postgres,
+            )
+        else {
+            panic!("expected Postgres Read LarkGrammar");
+        };
+        let payload = serde_json::json!([
+            {
+                "lark": mysql_read_lark,
+                "valid": [
+                    "SELECT id, CAST(id AS SIGNED), CAST(id AS CHAR) FROM users;",
+                    "SELECT u.id FROM users AS u;",
+                    "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;"
+                ],
+                "invalid": [
+                    "SELECT id FROM USERS;",
+                    "SELECT CAST(id AS TEXT) FROM users;"
+                ]
+            },
+            {
+                "lark": pg_read_lark,
+                "valid": [
+                    "SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;",
+                    "WITH cte_u AS (SELECT id FROM users) SELECT * FROM cte_u;"
+                ],
+                "invalid": [
+                    "SELECT CAST(id AS SIGNED) FROM users;"
+                ]
+            }
+        ]);
+        let py = r#"
+import json, sys, llguidance
+tok = llguidance.LLTokenizer("byte")
+for item in json.load(sys.stdin):
+    g = llguidance.grammar_from("lark", item["lark"])
+    for s in item["valid"]:
+        m = llguidance.LLMatcher(tok, g)
+        assert all(m.consume_token(tid) for tid in tok.tokenize_str(s)), f"rejected valid {s!r}: {m.get_error()}"
+        assert m.is_accepting() or (m.is_stopped() and m.stop_reason() == "NoExtension"), f"not accepting {s!r}"
+    for s in item["invalid"]:
+        m = llguidance.LLMatcher(tok, g)
+        ok_all = all(m.consume_token(tid) for tid in tok.tokenize_str(s))
+        assert not (ok_all and (m.is_accepting() or (m.is_stopped() and m.stop_reason() == "NoExtension"))), f"accepted invalid {s!r}"
+"#;
+        let mut child = Command::new(&python_bin)
+            .args(["-c", py])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "llguidance Wave 6 dialect check failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Alias shadowing, non-recursive CTE lexical scope, WHERE/HAVING alias ban, tableless SELECT, VALUES col refs, and UPSERT rejection:
+    for dialect in crate::SqlDialectKind::ALL {
+        // Non-recursive CTE `WITH users AS (SELECT id FROM users)` resolves physical `users`:
+        validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "WITH users AS (SELECT id FROM users) SELECT id FROM users;",
+            &users_schema,
+        )
+        .unwrap();
+
+        for bad_sql in [
+            "SELECT users.id FROM users AS u;",
+            "SELECT users.* FROM users AS u;",
+            "WITH users AS (SELECT bogus_col FROM users) SELECT * FROM users;",
+            "SELECT id AS uid FROM users WHERE uid = 1;",
+            "SELECT name, COUNT(*) AS cnt FROM users GROUP BY name HAVING cnt > 1;",
+            "SELECT id;",
+            "SELECT *;",
+            "INSERT INTO users (id, name) VALUES (id, 'Ada');",
+            "REPLACE INTO users (id, name) VALUES (1, 'Ada');",
+        ] {
+            assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, bad_sql, &users_schema)
+                    .is_err(),
+                "expected `{bad_sql}` to fail validation on {dialect}"
+            );
+        }
+        let fwd_cte = "WITH a AS (SELECT * FROM b), b AS (SELECT id FROM users) SELECT * FROM a;";
+        match dialect {
+            crate::SqlDialectKind::Sqlite => assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, fwd_cte, &users_schema)
+                    .is_ok()
+            ),
+            crate::SqlDialectKind::Postgres | crate::SqlDialectKind::MySql => assert!(
+                validate_completed_sql_against_schemas_for_dialect(dialect, fwd_cte, &users_schema)
+                    .is_err()
+            ),
+        }
+    }
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        crate::SqlDialectKind::Postgres,
+        "INSERT INTO users (id, name) VALUES (1, 'Ada') ON CONFLICT (id) DO UPDATE SET name = 'Ada';",
+        &users_schema,
+    )
+    .is_err());
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        crate::SqlDialectKind::MySql,
+        "INSERT INTO users (id, name) VALUES (1, 'Ada') ON DUPLICATE KEY UPDATE name = 'Ada';",
+        &users_schema,
+    )
+    .is_err());
 }

@@ -5,7 +5,8 @@
 use super::oracle_capture::{
     execute_expected_steward_rollback, execute_verified_driver_step,
     is_compiled_structural_payload_boundary, open_external_domain_driver,
-    open_train_episode_driver, validate_terminal_prose, OracleCaptureHarvestConfig, OracleRule,
+    open_train_episode_driver, validate_alternating_chatml_roles, validate_terminal_prose,
+    OracleCaptureHarvestConfig, OracleCaptureHarvestStatus, OracleRule,
     CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS,
 };
 use super::{
@@ -258,4 +259,49 @@ fn rollback_calibration_uses_real_sqlite_and_keeps_the_pending_permission() {
             }
         }
     }
+}
+
+#[test]
+fn chatml_role_alternation_and_orient_bracket_contracts_hold() {
+    use portia_cli::worker::format_lotl_user_prompt_envelope;
+    use portia_core::bpe::{canonical_mode_header_tokens_under_orient, TOKEN_CLOSE_BRACKET};
+    use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
+
+    let status_json = serde_json::to_string(&OracleCaptureHarvestStatus::Ok).unwrap();
+    assert_eq!(status_json, "\"ORACLE_CAPTURE_OK\"");
+    let status_rt: OracleCaptureHarvestStatus = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(status_rt, OracleCaptureHarvestStatus::Ok);
+
+    for mode in Mode::ALL {
+        let tids = canonical_mode_header_tokens_under_orient(mode);
+        assert_eq!(tids.last().copied(), Some(TOKEN_CLOSE_BRACKET));
+        let expected_len = match mode {
+            Mode::Read | Mode::Write | Mode::Result => 2,
+            Mode::Probe | Mode::Ask => 3,
+            Mode::Abstain => 4,
+        };
+        assert_eq!(tids.len(), expected_len);
+    }
+
+    let u1 = format_lotl_user_prompt_envelope("Inspect stage_id = 801.");
+    validate_alternating_chatml_roles(&u1).unwrap();
+
+    // Consecutive `<|im_start|>user\n` blocks (former `silent_step` / `Result` obs bug) MUST fail!
+    let orphan_obs = "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
+    let broken_wire = format!("{u1}{orphan_obs}");
+    assert!(
+        validate_alternating_chatml_roles(&broken_wire).is_err(),
+        "consecutive user blocks must be rejected"
+    );
+
+    // Canonical fast-forward assistant PROBE turn + observation preserves strict role alternation:
+    let (prefix, close_tag) = format_assistant_turn_payload_framing(
+        &u1,
+        Mode::Probe,
+        "Inspect schema metadata for pipeline_stage_02.",
+    );
+    let fast_forwarded = format!(
+        "{prefix}DESCRIBE \"pipeline_stage_02\";{close_tag}{TURN_CLOSE_SUFFIX}{orphan_obs}"
+    );
+    validate_alternating_chatml_roles(&fast_forwarded).unwrap();
 }

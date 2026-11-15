@@ -1,6 +1,6 @@
 //! Core relational cell values, snapshot differentials, provenance traces, and engine error types.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
@@ -244,30 +244,6 @@ impl ColumnRef {
     }
 }
 
-/// C-level bytecode provenance captured during `sqlite3_prepare_v2` via `conn.authorizer`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BytecodeAuthorizerTrace {
-    /// Exact `(table_lowercase, column_lowercase)` references accessed by the compiled query plan.
-    pub compiled_column_reads: BTreeSet<ColumnRef>,
-    /// Tables referenced via `SELECT` / `READ`.
-    pub compiled_tables: BTreeSet<String>,
-    /// Any `PRAGMA` names invoked.
-    pub compiled_pragmas: BTreeSet<String>,
-    /// Any forbidden actions blocked by the C-level authorizer.
-    pub denied_actions: Vec<String>,
-}
-
-/// Row-level mutation captured by C-level `conn.preupdate_hook` or relational snapshot diffing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RowMutationRecord {
-    pub op: String,
-    pub table: String,
-    pub old_rowid: Option<i64>,
-    pub new_rowid: Option<i64>,
-    pub old_values: Vec<SqlValue>,
-    pub new_values: Vec<SqlValue>,
-}
-
 /// Whether a Fog-of-War page was truncated, and if so exactly how to continue it.
 ///
 /// Split out of [`FogOfWarPageMetadata`] because `has_more`, `next_offset` and `hint` were three
@@ -282,7 +258,7 @@ pub enum PageContinuation {
     More { next_offset: usize, hint: String },
 }
 
-/// Structured Fog-of-War pagination metadata attached to [`ReadReceipt`] when a page is truncated.
+/// Structured Fog-of-War pagination metadata attached when a page is truncated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FogOfWarPageMetadata {
     pub total_matching_rows: usize,
@@ -306,33 +282,4 @@ impl FogOfWarPageMetadata {
             PageContinuation::Complete => None,
         }
     }
-}
-
-/// Structured read observation receipt for SQLite `PROBE` / `READ` queries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadReceipt {
-    pub event_id: String,
-    pub step_index: usize,
-    pub mutation_epoch: u64,
-    pub mode: Mode,
-    pub sql: String,
-    pub columns: Vec<String>,
-    pub rows: Vec<SqlRow>,
-    pub authorizer_trace: BytecodeAuthorizerTrace,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fog_metadata: Option<FogOfWarPageMetadata>,
-}
-
-/// Structured write mutation receipt for SQLite `WRITE` statements.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteReceipt {
-    pub event_id: String,
-    pub step_index: usize,
-    pub mutation_epoch_before: u64,
-    pub mutation_epoch_after: u64,
-    pub sql: String,
-    pub rows_affected: usize,
-    pub changeset_bytes: Vec<u8>,
-    pub row_mutations: Vec<RowMutationRecord>,
-    pub touched_tables: BTreeSet<String>,
 }

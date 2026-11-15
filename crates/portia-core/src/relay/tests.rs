@@ -389,14 +389,42 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
     let unsorted_tr = "<|im_start|>user\n<tool_response>\n{\"z\": 1, \"a\": 2, \"m\": 3}\n</tool_response><|im_end|>\n";
     assert_eq!(
         normalize_lotl_wire_chunk(unsorted_tr, None),
-        "<|im_start|>user\n<tool_response>\n{\"a\":2,\"m\":3,\"z\":1}\n</tool_response><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\n{\"z\":1,\"a\":2,\"m\":3}\n</tool_response><|im_end|>\n"
     );
     let surrounded_tr =
         "prefix <to_database>\n<tool_response>\n{\"b\":2,\"a\":1}\n</tool_response>\nsuffix <to_inquirer>";
     assert_eq!(
         normalize_lotl_wire_chunk(surrounded_tr, None),
-        "prefix <to_database>\n<tool_response>\n{\"a\":1,\"b\":2}\n</tool_response>\nsuffix <to_inquirer>"
+        "prefix <to_database>\n<tool_response>\n{\"b\":2,\"a\":1}\n</tool_response>\nsuffix <to_inquirer>"
     );
+
+    // SQL comments with apostrophes (`-- don't`), block comments, and Postgres `$$` must never
+    // blind `</sql>`, while `</sql>` inside comments/dollar-quotes stays masked:
+    assert!(has_completed_close_tag_outside_literals(
+        "SELECT id FROM incidents -- don't include archived rows\nWHERE status = 'OPEN';\n</sql>",
+        Mode::Read
+    ));
+    assert!(!has_completed_close_tag_outside_literals(
+        "SELECT id FROM incidents -- </sql>",
+        Mode::Read
+    ));
+    assert!(has_completed_close_tag_outside_literals(
+        "SELECT id /* don't </sql> */ FROM incidents;\n</sql>",
+        Mode::Read
+    ));
+    assert!(has_completed_close_tag_outside_literals(
+        "SELECT $$ it's </sql> $$ FROM incidents;\n</sql>",
+        Mode::Read
+    ));
+    // Natural-language prose mentioning `</report>` or `</tool_call>` must not truncate before `</to_user>`:
+    assert!(!has_completed_close_tag_outside_literals(
+        "Legacy logs used </report> and </tool_call> tags.",
+        Mode::Result
+    ));
+    assert!(has_completed_close_tag_outside_literals(
+        "Legacy logs used </report> and </tool_call> tags.\n</to_user>",
+        Mode::Result
+    ));
 }
 
 #[test]
@@ -636,7 +664,7 @@ proptest! {
         );
         let norm_tr = normalize_lotl_wire_chunk(&raw_tr, None);
         let expected_tr = format!(
-            "<|im_start|>user\n<tool_response>\n{{\"a_key\":{val_a},\"z_key\":{val_z}}}\n</tool_response><|im_end|>\n"
+            "<|im_start|>user\n<tool_response>\n{{\"z_key\":{val_z},\"a_key\":{val_a}}}\n</tool_response><|im_end|>\n"
         );
         prop_assert_eq!(norm_tr, expected_tr);
     }

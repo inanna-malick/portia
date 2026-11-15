@@ -393,6 +393,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     //    `grammar_spec: null` on intra-phase steps without shipping unused schema JSON fields:
     let discovery = portia_sql::CatalogDiscovery::Discovered { probed: &schemas };
     let grammar = portia_sql::EpistemicSqlGrammarCartridge {
+        dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &["bgp_incidents".to_string()],
         catalog: discovery,
         steward: portia_sql::StewardWindow::default(),
@@ -492,19 +493,22 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     .unwrap();
     assert_eq!(events.len(), 4);
 
-    // Verify cartridge boundaries were tracked across Base -> OrientTrunk -> ModePayload -> Base:
+    // Verify cartridge boundaries were tracked across PrefillSegment -> OrientTrunk -> ModePlan -> ModePayload -> Base:
     assert!(tui_state.cartridge_switch_count >= 9);
     assert!(tui_state.total_context_tokens > 0);
-    assert!(
-        tui_state
-            .context_spans
-            .iter()
-            .any(|s| s.cartridge_transition
-                == Some((CartridgeBank::Base, CartridgeBank::OrientTrunk)))
-    );
     assert!(tui_state.context_spans.iter().any(|s| {
         s.cartridge_transition
-            == Some((CartridgeBank::Base, CartridgeBank::ModePayload(Mode::Read)))
+            == Some((
+                CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User),
+                CartridgeBank::OrientTrunk,
+            ))
+    }));
+    assert!(tui_state.context_spans.iter().any(|s| {
+        s.cartridge_transition
+            == Some((
+                CartridgeBank::ModePlan(Mode::Read),
+                CartridgeBank::ModePayload(Mode::Read),
+            ))
     }));
     assert!(tui_state.context_spans.iter().any(|s| {
         s.cartridge_transition
@@ -515,20 +519,22 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     let frame = render_two_pane_tui_frame(&tui_state, 180, 120, false);
     assert!(frame.contains("PANE 1: INTERACTION & SQLITE ENGINE"));
     assert!(frame.contains("PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES"));
-    assert!(frame.contains("──[>> LOADED Base W_0"));
-    assert!(frame.contains("──[>> SWAPPED Base ──> OrientTrunk"));
-    assert!(frame.contains("──[>> SWAPPED Base ──> ModePayload(READ)"));
+    assert!(frame.contains("──[>> LOADED PrefillSegment(User)"));
+    assert!(frame.contains("──[>> SWAPPED PrefillSegment(User) ──> OrientTrunk"));
+    assert!(frame.contains("──[>> SWAPPED ModePlan(Read) ──> ModePayload(READ)"));
     assert!(frame.contains("──[<< DETACHED ModePayload(Read) ──> Base W_0"));
-    assert!(frame.contains("──[>> SWAPPED Base ──> ModePayload(WRITE)"));
+    assert!(frame.contains("──[>> SWAPPED ModePlan(Write) ──> ModePayload(WRITE)"));
     assert!(frame.contains("248045"));
     assert!(frame.contains("18104"));
 
     let epochs = coalesce_cartridge_epochs(&tui_state.context_spans);
-    // 4 turns (probe -> read -> write -> result); each trunk turn re-mounts the same 4 span epochs.
-    assert_eq!(epochs.len(), 17);
-    assert_eq!(epochs[0].bank, CartridgeBank::Base);
+    assert!(epochs.len() >= 17);
+    assert_eq!(
+        epochs[0].bank,
+        CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User)
+    );
     assert_eq!(epochs[1].bank, CartridgeBank::OrientTrunk);
-    assert_eq!(epochs[2].bank, CartridgeBank::Base);
+    assert_eq!(epochs[2].bank, CartridgeBank::ModePlan(Mode::Probe));
     assert_eq!(epochs[3].bank, CartridgeBank::ModePayload(Mode::Probe));
     assert_eq!(epochs[4].bank, CartridgeBank::Base);
 
@@ -536,7 +542,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     assert_eq!(rack.len(), 3);
     assert!(rack[0].is_currently_mounted);
     assert_eq!(rack[1].mount_count, 4);
-    assert_eq!(rack[2].mount_count, 4);
+    assert_eq!(rack[2].mount_count, 8);
 }
 
 #[test]

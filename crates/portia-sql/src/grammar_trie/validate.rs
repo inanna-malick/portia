@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use portia_core::TableSchema;
 
 use crate::backend::SqlDialectKind;
+use crate::TableName;
 
 use super::validate_expr::{
     ast_object_name_leaf, ensure_ident_not_unquoted_reserved,
@@ -17,7 +18,7 @@ use super::validate_query::{collect_and_validate_table_factor, validate_query_as
 /// Validate a completed SQL statement against `schemas` under `dialect` (`Sqlite`, `Postgres`, or `MySql`),
 /// verifying that referenced tables exist in `schemas`, every referenced `WHERE` / `SET` / `INSERT` /
 /// `SELECT` column belongs to the target table's discovered schema, and no column is assigned twice
-/// in `UPDATE ... SET`. Raw `PRAGMA` and DDL statements are rejected outright.
+/// in `UPDATE ... SET`. Raw `PRAGMA`, `UPSERT`/`REPLACE`/`ON CONFLICT`, and DDL statements are rejected.
 pub fn validate_completed_sql_against_schemas_for_dialect(
     dialect: SqlDialectKind,
     sql: &str,
@@ -27,11 +28,14 @@ pub fn validate_completed_sql_against_schemas_for_dialect(
     if trimmed.is_empty() {
         return Err("Empty SQL statement".to_string());
     }
-    if let Some(probe_cmd) = crate::engine::parse_normalized_probe_command(trimmed)? {
+    if let Some(probe_cmd) =
+        crate::engine::parse_normalized_probe_command_for_dialect(trimmed, dialect)?
+    {
         return match probe_cmd {
             crate::engine::NormalizedProbeCommand::ShowTables => Ok(()),
             crate::engine::NormalizedProbeCommand::DescribeTable(tbl) => {
-                if !schemas.is_empty() && find_table_schema(schemas, &tbl).is_none() {
+                let target = TableName::for_dialect(&tbl, dialect);
+                if !schemas.is_empty() && find_table_schema(schemas, &target, dialect).is_none() {
                     Err(format!("Unknown table `{tbl}` in DESCRIBE"))
                 } else {
                     Ok(())
@@ -56,6 +60,15 @@ pub fn validate_completed_sql_against_schemas_for_dialect(
             "Expected exactly 1 SQL statement, got {}",
             stmts.len()
         ));
+    }
+
+    if let sqlparser::ast::Statement::Insert(ins) = &stmts[0] {
+        if crate::engine::insert_has_destructive_conflict_clause(ins) {
+            return Err(
+                "UPSERT / REPLACE / ON CONFLICT DO UPDATE is not permitted in portable DML"
+                    .to_string(),
+            );
+        }
     }
 
     if schemas.is_empty() {
@@ -144,9 +157,9 @@ pub fn validate_completed_sql_against_schemas_for_dialect(
         }
         sqlparser::ast::Statement::Insert(ins) => {
             ensure_object_name_not_unquoted_reserved(&ins.table_name, dialect, "INSERT INTO")?;
-            let tbl_name = ast_object_name_leaf(&ins.table_name);
-            let Some(target_sc) = find_table_schema(schemas, &tbl_name) else {
-                return Err(format!("Unknown table `{tbl_name}` in INSERT INTO"));
+            let target_tbl = TableName::from_object_name_leaf(&ins.table_name, dialect);
+            let Some(target_sc) = find_table_schema(schemas, &target_tbl, dialect) else {
+                return Err(format!("Unknown table `{target_tbl}` in INSERT INTO"));
             };
             let valid_cols: BTreeSet<String> = target_sc
                 .columns

@@ -348,6 +348,111 @@ fn live_postgres_17_discovery_ooda_steward_write_and_rollback_end_to_end() {
         ))
     );
 
+    // 6. Wave 6 mixed-case `"Items"` + lowercase `items` coexistence and reserved-keyword `"order"`
+    //    `mutated_tables` without quote pollution on live PostgreSQL 17:
+    direct_pg
+        .execute_raw_setup(
+            "CREATE TABLE \"Items\" (id INT PRIMARY KEY, upper_label TEXT NOT NULL);
+             CREATE TABLE items (id INT PRIMARY KEY, lower_label TEXT NOT NULL);
+             CREATE TABLE \"order\" (\"index\" INT PRIMARY KEY, status_note TEXT NOT NULL);
+             INSERT INTO \"Items\" VALUES (1, 'UPPER-A');
+             INSERT INTO items VALUES (1, 'lower-a');
+             INSERT INTO \"order\" VALUES (7, 'queued');",
+        )
+        .expect("seed mixed-case Items/items and quoted order tables on PG17");
+    direct_pg.clear_session_candidate_rows();
+
+    let show_obs = direct_pg.execute_turn(portia_core::Mode::Probe, "SHOW TABLES;", |_| unreachable!());
+    assert!(show_obs.ok, "{:?}", show_obs.error);
+    let desc_lower = direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE items;", |_| unreachable!());
+    assert!(desc_lower.ok, "{:?}", desc_lower.error);
+    assert!(
+        direct_pg
+            .legal_modes()
+            .unwrap()
+            .as_slice()
+            .contains(&portia_core::Mode::Probe),
+        "probing lowercase `items` must NOT seal Mode::Probe while `\"Items\"` and `\"order\"` remain unprobed"
+    );
+    let desc_upper = direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE \"Items\";", |_| unreachable!());
+    assert!(desc_upper.ok, "{:?}", desc_upper.error);
+    let desc_order = direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE \"order\";", |_| unreachable!());
+    assert!(desc_order.ok, "{:?}", desc_order.error);
+
+    let upper_key = portia_cli::TableName::for_dialect("Items", portia_sql::SqlDialectKind::Postgres);
+    let lower_key = portia_cli::TableName::for_dialect("items", portia_sql::SqlDialectKind::Postgres);
+    let order_key = portia_cli::TableName::for_dialect("order", portia_sql::SqlDialectKind::Postgres);
+    let quoted_order_ghost = portia_cli::TableName::for_dialect("\"order\"", portia_sql::SqlDialectKind::Postgres);
+
+    let write_upper = direct_pg.execute_turn(
+        portia_core::Mode::Write,
+        "UPDATE \"Items\" SET upper_label = 'UPPER-B' WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(write_upper.ok, "{:?}", write_upper.error);
+    assert_eq!(write_upper.table_versions.get(&upper_key), Some(&1));
+    assert_eq!(write_upper.table_versions.get(&lower_key), Some(&0));
+
+    let verify_upper = direct_pg.execute_turn(
+        portia_core::Mode::Read,
+        "SELECT upper_label FROM \"Items\" WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(verify_upper.ok, "{:?}", verify_upper.error);
+    assert_eq!(verify_upper.rows, vec![vec![json!("UPPER-B")]]);
+    assert_eq!(
+        verify_upper.operation,
+        Some(portia_cli::driver::ObservationOperation::SqlRead(
+            portia_cli::driver::ReadPurpose::Verification,
+        ))
+    );
+
+    let write_order = direct_pg.execute_turn(
+        portia_core::Mode::Write,
+        "UPDATE \"order\" SET status_note = 'shipped' WHERE \"index\" = 7;",
+        |_| unreachable!(),
+    );
+    assert!(write_order.ok, "{:?}", write_order.error);
+    assert_eq!(write_order.table_versions.get(&order_key), Some(&1));
+    assert!(
+        !write_order.table_versions.contains_key(&quoted_order_ghost),
+        "GuardedWriteOutcome.mutated_tables must not insert quoted `\"order\"` ghost key"
+    );
+    let verify_order = direct_pg.execute_turn(
+        portia_core::Mode::Read,
+        "SELECT status_note FROM \"order\" WHERE \"index\" = 7;",
+        |_| unreachable!(),
+    );
+    assert!(verify_order.ok, "{:?}", verify_order.error);
+    assert_eq!(
+        verify_order.operation,
+        Some(portia_cli::driver::ObservationOperation::SqlRead(
+            portia_cli::driver::ReadPurpose::Verification,
+        ))
+    );
+
+    // Non-recursive `WITH items AS (SELECT id, lower_label FROM items)` validates & attributes
+    // physical `items` on live PostgreSQL 17:
+    let write_lower = direct_pg.execute_turn(
+        portia_core::Mode::Write,
+        "UPDATE items SET lower_label = 'lower-b' WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(write_lower.ok, "{:?}", write_lower.error);
+    let verify_cte_shadow = direct_pg.execute_turn(
+        portia_core::Mode::Read,
+        "WITH items AS (SELECT id, lower_label FROM items) SELECT lower_label FROM items WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(verify_cte_shadow.ok, "{:?}", verify_cte_shadow.error);
+    assert_eq!(verify_cte_shadow.rows, vec![vec![json!("lower-b")]]);
+    assert_eq!(
+        verify_cte_shadow.operation,
+        Some(portia_cli::driver::ObservationOperation::SqlRead(
+            portia_cli::driver::ReadPurpose::Verification,
+        ))
+    );
+
     rt.block_on(async {
         ext_pool.close().await;
     });

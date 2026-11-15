@@ -42,7 +42,7 @@ impl CompilerWeightGeometrySpec {
         promote_indices: &[usize],
         suppress_indices: &[usize],
         suppress_weight: f64,
-    ) -> Result<(Vec<f64>, Option<OrthonormalSubspace>)> {
+    ) -> Result<Vec<f64>> {
         if promote_indices.is_empty() {
             bail!("token contrast requires at least 1 promoted row");
         }
@@ -89,30 +89,19 @@ impl CompilerWeightGeometrySpec {
             }
         }
 
-        let (mut v_dir, q_anti) = if sup_dedup.is_empty() {
-            (u_promo_mean, None)
+        let v_dir = if sup_dedup.is_empty() {
+            u_promo_mean
         } else {
             let inv_s = 1.0 / (sup_dedup.len() as f64);
             for val in &mut u_sup_mean {
                 *val *= inv_s;
             }
-            let v_raw: Vec<f64> = (0..d)
+            (0..d)
                 .map(|c| u_promo_mean[c] - suppress_weight * u_sup_mean[c])
-                .collect();
-            let q = match &self.downstream_mlp_anti_echo {
-                Some(ds) => ds.build_anti_echo_subspace(d, &u_promo_mean, &u_sup_mean)?,
-                None => None,
-            };
-            let proj = match &q {
-                Some(sub) => sub.project_out(&v_raw),
-                None => v_raw,
-            };
-            (proj, q)
+                .collect()
         };
 
-        v_dir = normalize_unit_vec(&v_dir)
-            .ok_or_else(|| anyhow::anyhow!("degenerate readout contrast vector"))?;
-        Ok((v_dir, q_anti))
+        normalize_unit_vec(&v_dir).ok_or_else(|| anyhow::anyhow!("degenerate readout contrast vector"))
     }
 
     /// Derive a unit-normalized readout vector for an explicit [`TokenReadoutContrastSpec`].
@@ -150,13 +139,12 @@ impl CompilerWeightGeometrySpec {
                 .map(|tid| token_ids.binary_search(tid).expect("collected token"))
                 .collect()
         };
-        let (unit_v, _) = self.compile_contrast_from_rows(
+        self.compile_contrast_from_rows(
             &rows,
             &remap(&contrast.promote_token_ids),
             &remap(&contrast.suppress_token_ids),
             contrast.suppress_weight,
-        )?;
-        Ok(unit_v)
+        )
     }
 
     /// Derive unit-normalized natural BPE mode readout directions orthogonal to `protected_sql_embeddings`.
@@ -207,13 +195,10 @@ impl CompilerWeightGeometrySpec {
         let mut out = BTreeMap::new();
         for (idx, &(mode, _)) in ordered_modes.iter().enumerate() {
             let others: Vec<usize> = (0..n_m).filter(|&j| j != idx).collect();
-            let (mut unit_v, q_anti) =
+            let mut unit_v =
                 self.compile_contrast_from_rows(&rows, &[idx], &others, 1.0)?;
             if let Some(ref q_sql) = sql_basis {
-                let mut proj = q_sql.project_out(&unit_v);
-                if let Some(ref qa) = q_anti {
-                    proj = qa.project_out(&proj);
-                }
+                let proj = q_sql.project_out(&unit_v);
                 unit_v = normalize_unit_vec(&proj).ok_or_else(|| {
                     anyhow::anyhow!("degenerate mode readout target for {mode:?}")
                 })?;

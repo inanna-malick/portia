@@ -66,28 +66,23 @@ pub(crate) fn gqa_layer_from_spec(
     let w_q_proj = state_mat("gqa_layer.w_q_proj", &gqa.w_q_proj, Some(d))?;
     let w_k_proj = state_mat("gqa_layer.w_k_proj", &gqa.w_k_proj, Some(d))?;
     let w_v_proj = state_mat("gqa_layer.w_v_proj", &gqa.w_v_proj, Some(d))?;
-    if w_q_proj.nrows() != 2 * gqa.num_q_heads * gqa.head_dim
-        || w_k_proj.nrows() != gqa.num_kv_heads * gqa.head_dim
-        || w_v_proj.nrows() != gqa.num_kv_heads * gqa.head_dim
-    {
-        return Err(GarakSolverError::InvalidSplit {
-            name: "gqa_layer".into(),
-            reason: "Q/K/V projection row count mismatch against head counts".into(),
-        });
-    }
-    Ok(GqaPointerLayer {
-        layer_idx: gqa.layer_idx,
-        hidden_dim: d,
-        num_q_heads: gqa.num_q_heads,
-        num_kv_heads: gqa.num_kv_heads,
-        head_dim: gqa.head_dim,
-        rotary_dim: gqa.rotary_dim.min(gqa.head_dim),
-        input_norm_scale: gqa.input_layernorm_weight.iter().map(|&w| 1.0 + w).collect(),
-        q_norm_scale: gqa.q_norm_weight.iter().map(|&w| 1.0 + w).collect(),
-        k_norm_scale: gqa.k_norm_weight.iter().map(|&w| 1.0 + w).collect(),
+    GqaPointerLayer::try_new(
+        gqa.layer_idx,
+        d,
+        gqa.num_q_heads,
+        gqa.num_kv_heads,
+        gqa.head_dim,
+        gqa.rotary_dim.min(gqa.head_dim),
+        gqa.input_layernorm_weight.iter().map(|&w| 1.0 + w).collect(),
+        gqa.q_norm_weight.iter().map(|&w| 1.0 + w).collect(),
+        gqa.k_norm_weight.iter().map(|&w| 1.0 + w).collect(),
         w_q_proj,
         w_k_proj,
         w_v_proj,
+    )
+    .map_err(|e| GarakSolverError::InvalidSplit {
+        name: "gqa_layer".into(),
+        reason: e.to_string(),
     })
 }
 
@@ -168,18 +163,10 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
                     actual: post_attn_norm_weight.len().min(final_norm_weight.len()),
                 });
             }
-            let mut wd_cols_flat = vec![0.0; m_f * d];
-            for r in 0..d {
-                let row = wd_d_by_m.row(r);
-                for m in 0..m_f {
-                    wd_cols_flat[m * d + r] = row[m];
-                }
-            }
-            let wd_cols = StateMatrix::try_new("garak_wd_cols", m_f, d, wd_cols_flat)
-                .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
             let norm_scale: Vec<f64> = post_attn_norm_weight.iter().map(|&w| 1.0 + w).collect();
-            let block = DownstreamSwigluBlock::try_new(layer_idx + 1, norm_scale, wg, wu, wd_cols)
-                .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
+            let block =
+                DownstreamSwigluBlock::from_raw_weights(layer_idx + 1, norm_scale, wg, wu, &wd_d_by_m)
+                    .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
 
             let mut eff: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
             for &tid in &GARAK_CONTRAST_TOKEN_IDS {

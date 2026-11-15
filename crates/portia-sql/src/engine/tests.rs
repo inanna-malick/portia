@@ -130,14 +130,22 @@ fn hylo_visitor_matches_sqlite_cte_forward_shadowing_and_window_trim_tuple_subqu
     )
     .unwrap();
 
-    let forward_cte_sql =
-        "WITH b AS (SELECT id FROM c), c AS (SELECT id FROM actual) SELECT * FROM b;";
-    let out = db.query_readonly(forward_cte_sql, SqlQueryBudget::default(), None).unwrap();
+    let seq_cte_sql =
+        "WITH c AS (SELECT id FROM actual), b AS (SELECT id FROM c) SELECT * FROM b;";
+    let out = db.query_readonly(seq_cte_sql, SqlQueryBudget::default(), None).unwrap();
     assert_eq!(out.rows, vec![vec![serde_json::json!(7)]]);
-    let ast_forward = parse_read_or_probe_tables(forward_cte_sql).unwrap();
-    let auth_forward = collect_read_tables_via_sqlite_authorizer(&db, forward_cte_sql).unwrap();
-    assert_eq!(ast_forward, BTreeSet::from(["actual".to_string()]));
-    assert_eq!(ast_forward, auth_forward);
+    let ast_seq = parse_read_or_probe_tables(seq_cte_sql).unwrap();
+    let auth_seq = collect_read_tables_via_sqlite_authorizer(&db, seq_cte_sql).unwrap();
+    assert_eq!(ast_seq, BTreeSet::from(["actual".to_string()]));
+    assert_eq!(ast_seq, auth_seq);
+
+    // Non-recursive `WITH actual AS (SELECT id FROM actual)` resolves `actual` inside `cte_0`
+    // against physical base table `actual` (matching PostgreSQL/MySQL/ANSI lexical scope):
+    let self_shadow_cte = "WITH actual AS (SELECT id FROM actual) SELECT * FROM actual;";
+    assert_eq!(
+        parse_read_or_probe_tables(self_shadow_cte).unwrap(),
+        BTreeSet::from(["actual".to_string()])
+    );
 
     let outer_inner_sql = "SELECT a.id FROM c a JOIN (
             WITH c AS (SELECT id FROM actual)
@@ -356,4 +364,97 @@ fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
     );
     assert!(parse_single_write_statement_target_and_op("INSERT INTO a.b.c VALUES (1);").is_err());
     assert!(parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err());
+}
+
+#[test]
+fn wave6_dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
+    use crate::backend::{SqlDialectKind, SqlQueryBudget};
+    use crate::engine::{
+        dump_all_tables, parse_normalized_probe_command_for_dialect,
+        parse_read_or_probe_tables_for_dialect,
+    };
+
+    // 1. Mixed-case `"Items"` vs `items` preserved on Postgres & MySQL, folded on SQLite:
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE \"Items\";", SqlDialectKind::Postgres)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+    );
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::Postgres)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("items".to_string()))
+    );
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::MySql)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+    );
+    assert_eq!(
+        parse_read_or_probe_tables_for_dialect(
+            "SELECT * FROM \"Items\" JOIN items ON \"Items\".id = items.id;",
+            SqlDialectKind::Postgres,
+        )
+        .unwrap(),
+        BTreeSet::from(["Items".to_string(), "items".to_string()])
+    );
+
+    // 2. Non-recursive `WITH` lexical scope (`outer_ctes ∪ {cte_0 .. cte_{i-1}}`):
+    //    `WITH orders AS (SELECT id FROM orders)` attributes physical base table `orders`, and
+    //    `WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders)` attributes `{"c2", "orders"}`:
+    for dialect in SqlDialectKind::ALL {
+        assert_eq!(
+            parse_read_or_probe_tables_for_dialect(
+                "WITH orders AS (SELECT id FROM orders) SELECT * FROM orders;",
+                dialect,
+            )
+            .unwrap(),
+            BTreeSet::from(["orders".to_string()]),
+            "non-recursive CTE shadowing base table must still attribute physical `orders` on {dialect}"
+        );
+        let expected_fwd = match dialect {
+            SqlDialectKind::Sqlite => BTreeSet::from(["orders".to_string()]),
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                BTreeSet::from(["c2".to_string(), "orders".to_string()])
+            }
+        };
+        assert_eq!(
+            parse_read_or_probe_tables_for_dialect(
+                "WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders) SELECT * FROM c1 JOIN c2 ON c1.id != c2.id;",
+                dialect,
+            )
+            .unwrap(),
+            expected_fwd,
+        );
+    }
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY);
+         CREATE TABLE c2 (id INTEGER PRIMARY KEY);
+         INSERT INTO orders VALUES (1), (2), (3);
+         INSERT INTO c2 VALUES (10);",
+    )
+    .unwrap();
+    assert_eq!(
+        collect_read_tables_via_sqlite_authorizer(
+            &db,
+            "WITH c2 AS (SELECT id FROM orders), c1 AS (SELECT id FROM c2) SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;"
+        )
+        .unwrap(),
+        BTreeSet::from(["orders".to_string()])
+    );
+    assert_eq!(
+        db.query_readonly(
+            "WITH c2 AS (SELECT id FROM orders), c1 AS (SELECT id FROM c2) SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .referenced_tables,
+        BTreeSet::from(["orders".to_string()])
+    );
+
+    // 3. `dump_all_tables` succeeds cleanly on intact tables:
+    let snap = dump_all_tables(&db).unwrap();
+    assert_eq!(snap["orders"].len(), 3);
 }

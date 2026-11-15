@@ -68,8 +68,9 @@ pub(super) fn execute_beam_child_node(
             } else {
                 LotlNormalizedWireChunk::normalize(&chunk.raw_text, chunk.inferred_mode)
             };
+            let resolved_bank = worker.resolve_runtime_bank(chunk.bank);
             worker.prefill_chunk_typed(
-                chunk.bank,
+                resolved_bank,
                 chunk.pen,
                 norm,
                 KvPrefillDisposition::AppendIntraTurnKv,

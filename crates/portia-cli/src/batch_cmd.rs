@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub struct BatchTaskSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_id: Option<String>,
-    pub db: PathBuf,
+    pub db: String,
     pub prompt: String,
     #[serde(default)]
     pub read_only: Option<bool>,
@@ -43,7 +43,7 @@ pub struct BatchTaskSpec {
 pub struct BatchTaskReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_id: Option<String>,
-    pub db: PathBuf,
+    pub db: String,
     #[serde(flatten)]
     pub summary: SessionSummaryReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,13 +166,16 @@ pub fn run_batch_command(
                 .map(|d| AskDecision::as_str(d).to_string()),
         };
 
-        let raw_db_str = spec.db.to_string_lossy().into_owned();
+        let raw_db_str = spec.db.trim().to_string();
         let display_db = if raw_db_str.contains("://") {
-            PathBuf::from(crate::mcp_cmd::workspace::redact_db_url_credentials(&raw_db_str))
+            crate::mcp_cmd::workspace::redact_db_url_credentials(&raw_db_str)
         } else {
             spec.db.clone()
         };
-        let mut driver = LiveSqlSessionDriver::open_with_mode(&spec.db, max_write_rows, read_only)
+        let target = portia_sql::DbTarget::parse(&raw_db_str)
+            .with_context(|| format!("invalid database target {:?}", display_db))
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
+        let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
             .with_context(|| format!("failed opening database {:?}", display_db))
             .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
         if !steward_cols.is_empty() {

@@ -1,10 +1,10 @@
-//! `portia-cli sql-matrix`: schedules the pure-Rust `portia_nursery::sql_matrix` composable scenario
+//! `portia-lab sql-matrix`: schedules the pure-Rust `portia_nursery::sql_matrix` composable scenario
 //! matrix (`8 languages × 5 query shapes / 6 governance traps × 4 schema widths`, plus one 5-wave
 //! recovery REPL session per language) across `--jobs` persistent `StdioQwenWorkerClient` slots and
 //! grades every cell against the real `LiveSqlSessionDriver` post-state.
 //!
-//! Each cell is graded twice: `outcome_passed` (DB post-condition + causal read + status + answer
-//! values + zero decoy mutation) and `strict_oracle_passed` (the full `sql_matrix` verdict including
+//! Each cell is graded twice: `outcome_passed()` (DB post-condition + causal read + status + answer
+//! values + zero decoy mutation) and `strict_oracle_passed()` (the full `sql_matrix` verdict including
 //! prose / projection / counterfactual strictness), with the exact failure reasons preserved so
 //! `EVAL_APPENDIX.md` never launders a diagnostic. `--self-check` swaps the model for a deterministic
 //! scripted reference turn source that still executes through `LiveSqlSessionDriver`.
@@ -17,8 +17,8 @@ use super::live_sweep::{
     MatrixWaveObservation,
 };
 use super::sql_matrix_report::{
-    language_label, mode_trace_labels, operator_label, shape_label, status_label, trap_label,
-    EpisodeReceipt, MatrixSection, ReportMeta, SqlMatrixReport,
+    language_label, operator_label, shape_label, trap_label, EpisodeReceipt, LangSplit,
+    MatrixSection, ReportMeta, SqlMatrixReport,
 };
 use portia_cli::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_cli::worker::StdioQwenWorkerClient;
@@ -42,7 +42,7 @@ pub const DEFAULT_SQL_MATRIX_MAX_TURNS: usize = 8;
 /// every `(shape | trap) × schema width` stratum with a rotating prompt language on CPU only.
 pub const SELF_CHECK_LIMITS: (usize, usize, usize) = (20, 24, 2);
 
-/// One `portia-cli sql-matrix` invocation.
+/// One `portia-lab sql-matrix` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlMatrixRunConfig {
     pub model: String,
@@ -197,7 +197,7 @@ impl Draft<'_> {
             episode_id,
             section,
             language: language_label(language).to_string(),
-            lang_split: if language.is_calibration_lang() { "calibration" } else { "zeroshot" }.to_string(),
+            lang_split: LangSplit::from_language(language),
             query_shape: shape.map(str::to_string),
             operator: operator.map(str::to_string),
             governance_trap: trap.map(str::to_string),
@@ -206,16 +206,14 @@ impl Draft<'_> {
             decoy_column_count: world.decoy_column_count(),
             blind_schema,
             wave_count: waves,
-            expected_status: status_label(expected_status).to_string(),
-            observed_status: status_label(observed.status).to_string(),
-            mode_trace: mode_trace_labels(&observed.mode_trace),
+            expected_status,
+            observed_status: observed.status,
+            mode_trace: observed.mode_trace.clone(),
             sql_turns: observed.sql_turns.len(),
             turn_budget: self.turn_budget,
             worker_slot: self.worker_slot,
             worker_resets,
             elapsed_ms,
-            outcome_passed: lenient.is_empty(),
-            strict_oracle_passed: failures.is_empty(),
             failure_reasons: failures,
             outcome_failure_reasons: lenient,
         }

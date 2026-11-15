@@ -187,12 +187,20 @@ impl StdioQwenWorkerClient {
             worker.set_trace_jsonl(path)?;
         }
         match worker.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
-            WorkerResponse::RuntimeMetadata { mut provenance } => {
+            WorkerResponse::RuntimeMetadata {
+                mut provenance,
+                available_banks,
+            } => {
                 if provenance.cartridge_sha256 != worker.provenance.cartridge_sha256 {
                     bail!("cartridge changed between preflight validation and worker mounting");
                 }
                 provenance.requested_model = model.to_string();
                 worker.provenance = provenance;
+                if !unpatched_base_trunk && !available_banks.is_empty() {
+                    worker.mounted_cartridge = super::protocol::MountedCartridgeState::LoadedManifest {
+                        available_banks,
+                    };
+                }
             }
             other => bail!("expected runtime_metadata handshake, got {other:?}"),
         }
@@ -219,7 +227,7 @@ impl StdioQwenWorkerClient {
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars: BTreeMap::new(),
-            mounted_cartridge: super::protocol::MountedCartridgeState::CustomWorkerNoManifest,
+            mounted_cartridge: super::protocol::MountedCartridgeState::ShellWorkerAllBanks,
             trace_file: None,
             trace_task_id: 0,
             provenance: RuntimeProvenance::default(),

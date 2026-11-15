@@ -26,7 +26,7 @@ pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
 #[allow(clippy::too_many_arguments)]
 pub fn compile_subcommand(
     input_json: &Path,
-    db: Option<&Path>,
+    db: Option<&str>,
     regime_json: Option<&Path>,
     read_only: bool,
     steward_columns: Vec<String>,
@@ -49,7 +49,7 @@ pub fn compile_subcommand(
         TargetReadoutPolicy::from_allow_synthetic(allow_synthetic_fixture_targets);
     let (cartridge, provenance) = compile_cartridge_for_target_with_governance(
         input_json,
-        db,
+        db.map(Path::new),
         regime_json,
         mutability,
         &governance,

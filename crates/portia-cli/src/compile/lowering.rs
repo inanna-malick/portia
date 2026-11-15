@@ -61,6 +61,7 @@ pub(crate) fn compile_cartridge_with_governance(
         );
     }
 
+    let resolved_target_dirs = compiled.resolved_target_dirs;
     let capture_sha256 = format!("{:x}", Sha256::digest(prep.raw_json.as_bytes()));
     let mut cartridge = compiled.manifest;
     cartridge.mode_grammars = BTreeMap::new();
@@ -78,6 +79,7 @@ pub(crate) fn compile_cartridge_with_governance(
         &prep,
         &mut lowered,
         &compiled.allocated,
+        &resolved_target_dirs,
         &cartridge,
     )?;
     let bisim_receipt =
@@ -132,6 +134,7 @@ pub(crate) fn bisimulation_obligations_from_compile(
     prep: &obligations::PreparedV2CompileSpec,
     lowered: &mut lowering_geometry::LoweredV2ProgramInputs,
     allocated: &[AllocatedWireLeaf],
+    resolved_target_dirs: &BTreeMap<String, Vec<f64>>,
     cartridge: &WireCartridgeManifestJson,
 ) -> Result<Vec<PipeSlotObligationSpec>> {
     let mut bisim_obligations: Vec<PipeSlotObligationSpec> = Vec::with_capacity(allocated.len());
@@ -145,7 +148,12 @@ pub(crate) fn bisimulation_obligations_from_compile(
         ob.slots = SlotRange::try_new(abs_lo, abs_hi)
             .with_context(|| format!("invalid allocated slot span [{abs_lo}..{abs_hi})"))?;
 
-        if ob.v_target.is_empty() {
+        if let Some(resolved_omega) = resolved_target_dirs
+            .get(&alloc.label)
+            .filter(|v| v.iter().any(|x| x.abs() > 1e-12))
+        {
+            ob.v_target = resolved_omega.clone();
+        } else if ob.v_target.is_empty() {
             let layer_key = portia_core::LayerIndex::new(alloc.host_mlp_layer);
             let entries = match alloc.span.mount {
                 MountPolicy::PermanentStatic => cartridge.permanent_static.get(&layer_key),

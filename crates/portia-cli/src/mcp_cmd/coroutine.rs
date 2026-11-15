@@ -10,48 +10,14 @@ use super::gui_form::{
 };
 use super::subagent::ManagedSqlSubagent;
 use super::types::{
-    McpTurnCycleDetector, MessageSubagentArgs, PendingOodaTask, SubagentRunState,
-    SuspendedAskState,
+    MessageSubagentArgs, PendingOodaTask, SubagentRunState, SuspendedAskState, TurnCycleDetector,
 };
 use crate::driver::EpistemicDomainEnv;
 use crate::tui::InteractionItem;
-use crate::worker::SessionEvent;
+use crate::worker::{CachedTurnGrammar, SessionEvent};
 use anyhow::{bail, Result};
-use portia_core::{GrammarCartridgeSpec, Mode, PayloadGrammarAutomaton};
+use portia_core::Mode;
 use serde_json::Value;
-use std::collections::BTreeMap;
-
-struct CachedMcpTurnGrammar {
-    legal_modes: portia_core::LegalModeSet,
-    specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
-}
-
-impl CachedMcpTurnGrammar {
-    fn new(env: &dyn EpistemicDomainEnv) -> Result<Self> {
-        let legal_modes = env.legal_modes()?;
-        let mut specs_by_mode = BTreeMap::new();
-        for &mode in legal_modes.as_slice() {
-            specs_by_mode.insert(mode, env.payload_grammar_spec(mode)?);
-        }
-        Ok(Self {
-            legal_modes,
-            specs_by_mode,
-        })
-    }
-}
-
-impl PayloadGrammarAutomaton for CachedMcpTurnGrammar {
-    fn legal_modes(&self) -> Vec<Mode> {
-        self.legal_modes.as_slice().to_vec()
-    }
-
-    fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
-        self.specs_by_mode
-            .get(&mode)
-            .cloned()
-            .unwrap_or_else(|| portia_sql::sealed_mode_empty_payload_spec(mode))
-    }
-}
 
 impl ManagedSqlSubagent {
     /// Drive a new task (`Idle`) or resolve a paused `[MODE: ASK]` `gui_form` (`AwaitingAskReply`).
@@ -116,7 +82,7 @@ impl ManagedSqlSubagent {
             base_tui_turn_idx,
             next_turn_idx: 0,
             db_version_before,
-            cycles: McpTurnCycleDetector::default(),
+            cycles: TurnCycleDetector::default(),
             task_events: Vec::new(),
             task_mounted_banks,
         };
@@ -180,7 +146,7 @@ impl ManagedSqlSubagent {
         while task.next_turn_idx < task.max_turns {
             let turn_idx = task.next_turn_idx;
             let tui_turn_idx = task.base_tui_turn_idx + turn_idx;
-            let turn_grammar = match CachedMcpTurnGrammar::new(&self.driver) {
+            let turn_grammar = match CachedTurnGrammar::new(&self.driver) {
                 Ok(g) => g,
                 Err(err) => return self.abort_failed_task(err),
             };

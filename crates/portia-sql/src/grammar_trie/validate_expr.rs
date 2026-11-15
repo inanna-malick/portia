@@ -7,6 +7,7 @@ use portia_core::TableSchema;
 use sqlparser::ast::{Visit, Visitor};
 
 use crate::backend::SqlDialectKind;
+use crate::TableName;
 
 use super::lark_specialize::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
 use super::validate_query::validate_query_ast_with_outer_scope;
@@ -53,18 +54,19 @@ pub(super) fn ast_object_name_leaf(name: &sqlparser::ast::ObjectName) -> String 
 
 pub(super) fn find_table_schema<'a>(
     schemas: &'a [TableSchema],
-    name: &str,
+    target: &TableName,
+    dialect: SqlDialectKind,
 ) -> Option<&'a TableSchema> {
     schemas
         .iter()
-        .find(|sc| sc.table_name.eq_ignore_ascii_case(name))
+        .find(|sc| &TableName::for_dialect(sc.table_name.trim(), dialect) == target)
 }
 
 struct ShallowColumnRefVisitor<'a> {
     dialect: SqlDialectKind,
     clause_label: &'a str,
     nested_query_depth: usize,
-    out: &'a mut Vec<(Option<String>, String)>,
+    out: &'a mut Vec<(Option<TableName>, String)>,
 }
 
 impl Visitor for ShallowColumnRefVisitor<'_> {
@@ -102,7 +104,8 @@ impl Visitor for ShallowColumnRefVisitor<'_> {
                     }
                 }
                 if let Some(col_ident) = idents.last() {
-                    let qual = (idents.len() >= 2).then(|| idents[idents.len() - 2].value.clone());
+                    let qual = (idents.len() >= 2)
+                        .then(|| TableName::from_ast_ident(&idents[idents.len() - 2], self.dialect));
                     self.out.push((qual, col_ident.value.clone()));
                 }
             }
@@ -115,8 +118,8 @@ impl Visitor for ShallowColumnRefVisitor<'_> {
 struct ImmediateSubqueryValidatorVisitor<'a, 'b> {
     dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
-    cte_names: &'b BTreeSet<String>,
-    outer_scope: &'b [(String, &'a TableSchema)],
+    cte_names: &'b BTreeSet<TableName>,
+    outer_scope: &'b [(TableName, &'a TableSchema)],
     nested_query_depth: usize,
 }
 
@@ -149,7 +152,7 @@ fn collect_expr_column_refs(
     expr: &sqlparser::ast::Expr,
     dialect: SqlDialectKind,
     clause_label: &str,
-    out: &mut Vec<(Option<String>, String)>,
+    out: &mut Vec<(Option<TableName>, String)>,
 ) -> Result<(), String> {
     let mut visitor = ShallowColumnRefVisitor {
         dialect,
@@ -167,8 +170,8 @@ pub(super) fn validate_expr_subqueries<'a>(
     expr: &sqlparser::ast::Expr,
     dialect: SqlDialectKind,
     schemas: &'a [TableSchema],
-    cte_names: &BTreeSet<String>,
-    outer_scope: &[(String, &'a TableSchema)],
+    cte_names: &BTreeSet<TableName>,
+    outer_scope: &[(TableName, &'a TableSchema)],
 ) -> Result<(), String> {
     let mut visitor = ImmediateSubqueryValidatorVisitor {
         dialect,
@@ -184,20 +187,19 @@ pub(super) fn validate_expr_subqueries<'a>(
 }
 
 pub(super) fn validate_column_ref_in_scope(
-    qual: Option<&str>,
+    qual: Option<&TableName>,
     col_name: &str,
-    in_scope: &[(String, &TableSchema)],
+    in_scope: &[(TableName, &TableSchema)],
     clause_label: &str,
 ) -> Result<(), String> {
     if in_scope.is_empty() {
-        return Ok(());
+        return Err(format!(
+            "Hallucinated or out-of-scope column `{col_name}` in {clause_label} clause without an in-scope FROM table"
+        ));
     }
     let col_low = col_name.to_ascii_lowercase();
     if let Some(q) = qual {
-        let q_low = q.to_ascii_lowercase();
-        let Some((_, sc)) = in_scope.iter().find(|(alias, sc)| {
-            alias.eq_ignore_ascii_case(&q_low) || sc.table_name.eq_ignore_ascii_case(&q_low)
-        }) else {
+        let Some((_, sc)) = in_scope.iter().find(|(scope_key, _)| scope_key == q) else {
             return Err(format!(
                 "Unknown table or alias qualifier `{q}` for column `{col_name}` in {clause_label} clause"
             ));
@@ -239,7 +241,7 @@ pub(super) fn validate_column_ref_in_scope(
 pub(super) fn validate_expr_refs_only(
     expr: &sqlparser::ast::Expr,
     dialect: SqlDialectKind,
-    scope: &[(String, &TableSchema)],
+    scope: &[(TableName, &TableSchema)],
     select_aliases: Option<&BTreeSet<String>>,
     clause_label: &str,
 ) -> Result<(), String> {
@@ -250,7 +252,7 @@ pub(super) fn validate_expr_refs_only(
         {
             continue;
         }
-        validate_column_ref_in_scope(qual.as_deref(), &col, scope, clause_label)?;
+        validate_column_ref_in_scope(qual.as_ref(), &col, scope, clause_label)?;
     }
     Ok(())
 }

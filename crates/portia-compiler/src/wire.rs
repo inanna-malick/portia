@@ -5,19 +5,22 @@ use crate::ir::EpistemicBridgeAudit;
 use crate::numerics::{dot_f64, silu_f64};
 use crate::solvers::deltanet_control::DeltaNetControlAudit;
 use crate::solvers::mlp_control::ReflexClampAudit;
-use crate::wire_layer::LayerMap;
+pub use crate::wire_manifest::WireCartridgeManifestJson;
 pub use crate::wire_receipt::{
     ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,
 };
 use half::bf16;
-use portia_core::{
-    CheckpointCompatibilityKey, GrammarCartridgeSpec, Mode, MountPolicy, PenOwner, WireBankKey,
-};
+use portia_core::{Mode, MountPolicy, PenOwner};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Default dynamic widened slot bank capacity (`128`).
 pub const TOTAL_RESERVED_SLOTS: usize = 128;
+
+/// Hard runtime ceiling on widened MLP slots per layer (`128`).
+pub const MAX_WIDENED_SLOTS: usize = TOTAL_RESERVED_SLOTS;
+
+/// Default maximum background off-cursor SwiGLU leakage (`0.25` L2).
+pub const DEFAULT_SWIGLU_LEAK_CEILING: f64 = 0.25;
 
 /// Parse a raw bank / mount policy wire key into `(normalized_wire_key, MountPolicy, PenOwner)`.
 pub fn parse_mount_policy_and_pen(
@@ -125,6 +128,11 @@ impl WireSlotEntryJson {
                     actual: r.len(),
                 });
             }
+            if r.iter().any(|v| !v.is_finite()) {
+                return Err(V2CompilerError::NonFiniteValue {
+                    context: "WireSlotEntryJson::w_gate/w_up",
+                });
+            }
         }
         for r in &self.w_down {
             if r.len() != span {
@@ -132,6 +140,11 @@ impl WireSlotEntryJson {
                     context: "WireSlotEntryJson::w_down_cols",
                     expected: span,
                     actual: r.len(),
+                });
+            }
+            if r.iter().any(|v| !v.is_finite()) {
+                return Err(V2CompilerError::NonFiniteValue {
+                    context: "WireSlotEntryJson::w_down",
                 });
             }
         }
@@ -144,18 +157,24 @@ impl WireSlotEntryJson {
         base_intermediate_size: usize,
     ) -> Result<Self, V2CompilerError> {
         let Some(first) = slots.first() else {
-            return Err(V2CompilerError::WireIntegrity("cannot pack empty CompiledSlotBf16 slice".to_string()));
+            return Err(V2CompilerError::WireIntegrity(
+                "cannot pack empty CompiledSlotBf16 slice".to_string(),
+            ));
         };
         let (d, span) = (first.hidden_dim(), slots.len());
         for (i, s) in slots.iter().enumerate() {
             if s.slot_offset != first.slot_offset + i {
                 return Err(V2CompilerError::WireIntegrity(format!(
-                    "non-contiguous slot offsets: expected {}, got {}", first.slot_offset + i, s.slot_offset
+                    "non-contiguous slot offsets: expected {}, got {}",
+                    first.slot_offset + i,
+                    s.slot_offset
                 )));
             }
             if s.hidden_dim() != d || s.w_up.len() != d || s.w_down.len() != d {
                 return Err(V2CompilerError::DimensionMismatch {
-                    context: "WireSlotEntryJson::from_contiguous_slots", expected: d, actual: s.hidden_dim(),
+                    context: "WireSlotEntryJson::from_contiguous_slots",
+                    expected: d,
+                    actual: s.hidden_dim(),
                 });
             }
         }
@@ -165,7 +184,9 @@ impl WireSlotEntryJson {
         Ok(Self {
             slot_lo: base_intermediate_size + first.slot_offset,
             slot_hi: base_intermediate_size + first.slot_offset + span,
-            w_gate, w_up, w_down,
+            w_gate,
+            w_up,
+            w_down,
         })
     }
 }
@@ -187,6 +208,7 @@ pub struct WireBisimulationReceipt {
     pub min_positive_gate_pre_silu: f64,
     pub max_negative_gate_pre_silu: f64,
     pub max_negative_swiglu_leak_l2: f64,
+    pub leak_ceiling: f64,
     pub min_positive_chordal_cosine: f64,
     pub mode_decode: ModeDecodeAudit,
     pub residual_source: ResidualSource,
@@ -207,141 +229,5 @@ impl WireBisimulationReceipt {
     #[must_use]
     pub fn bisimulation_holds(&self) -> bool {
         self.compute_acceptance().all_passed()
-    }
-}
-
-/// Complete executable runtime manifest consumed by `portia_qwen_stdio_worker.py` and `portia-cli`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WireCartridgeManifestJson {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<WireCartridgeHeader>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
-    pub base_intermediate_size: usize,
-    pub widened_slots: usize,
-    #[serde(default, with = "crate::wire_layer::banks_keyed_by_layer")]
-    pub banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire_layer::keyed_by_layer"
-    )]
-    pub permanent_static: LayerMap<Vec<WireSlotEntryJson>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bisimulation_receipt: Option<WireBisimulationReceipt>,
-}
-
-impl WireCartridgeManifestJson {
-    /// Resolve canonical model family while rejecting conflicting metadata.
-    pub fn model_family(&self) -> Result<Option<&str>, V2CompilerError> {
-        let mut family = None;
-        for id in [
-            self.header.as_ref().map(|h| h.model_family.as_str()),
-            self.model_id.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if id.trim().is_empty() || family.is_some_and(|prev| prev != id) {
-                return Err(V2CompilerError::WireIntegrity(
-                    "conflicting or empty cartridge model identities".to_string(),
-                ));
-            }
-            family = Some(id);
-        }
-        Ok(family)
-    }
-
-    pub fn to_json_compact(&self) -> Result<String, V2CompilerError> {
-        serde_json::to_string(self).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
-    }
-
-    pub fn to_json_pretty(&self) -> Result<String, V2CompilerError> {
-        serde_json::to_string_pretty(self)
-            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
-    }
-
-    pub fn from_json_str(raw: &str) -> Result<Self, V2CompilerError> {
-        let parsed: Self =
-            serde_json::from_str(raw).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        parsed.verify_schema_integrity()?;
-        Ok(parsed)
-    }
-
-    /// Verify bounds, non-overlapping slot intervals, a self-consistent receipt, and a consistent `d`.
-    pub fn verify_schema_integrity(&self) -> Result<(), V2CompilerError> {
-        self.model_family()?;
-        if let Some(compat) = &self.checkpoint_compatibility {
-            compat
-                .validate()
-                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        }
-        if self.widened_slots == 0 || self.base_intermediate_size == 0 {
-            return Err(V2CompilerError::WireIntegrity(
-                "widened_slots and base_intermediate_size must be > 0".to_string(),
-            ));
-        }
-        let base_m = self.base_intermediate_size;
-        let max_slot = base_m + self.widened_slots;
-        let mut inferred_d: Option<usize> = None;
-        let mut static_by_layer: LayerMap<BTreeSet<usize>> = BTreeMap::new();
-
-        for (l_key, entries) in &self.permanent_static {
-            let used = static_by_layer.entry(*l_key).or_default();
-            for e in entries {
-                if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                    return Err(V2CompilerError::WireIntegrity(format!(
-                        "permanent_static slot [{}, {}) out of [{base_m}, {max_slot})",
-                        e.slot_lo, e.slot_hi
-                    )));
-                }
-                let d = *inferred_d.get_or_insert(e.w_down.len());
-                e.verify_dimensions(d)?;
-                for s in e.slot_lo..e.slot_hi {
-                    if !used.insert(s) {
-                        return Err(V2CompilerError::WireIntegrity(format!(
-                            "overlapping permanent_static slot {s} on layer {l_key}"
-                        )));
-                    }
-                }
-            }
-        }
-
-        for (bank_key, layers) in &self.banks {
-            for (l_key, entries) in layers {
-                let mut used = BTreeSet::new();
-                let st_slots = static_by_layer.get(l_key);
-                for e in entries {
-                    if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                        return Err(V2CompilerError::WireIntegrity(format!(
-                            "bank {bank_key} slot [{}, {}) out of [{base_m}, {max_slot})",
-                            e.slot_lo, e.slot_hi
-                        )));
-                    }
-                    let d = *inferred_d.get_or_insert(e.w_down.len());
-                    e.verify_dimensions(d)?;
-                    for s in e.slot_lo..e.slot_hi {
-                        if !used.insert(s) || st_slots.is_some_and(|st| st.contains(&s)) {
-                            return Err(V2CompilerError::WireIntegrity(format!(
-                                "slot {s} collision in bank {bank_key} layer {l_key}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(rcpt) = &self.bisimulation_receipt {
-            if !rcpt.bisimulation_holds() {
-                return Err(V2CompilerError::WireIntegrity(
-                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(())
     }
 }

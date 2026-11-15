@@ -3,14 +3,14 @@
 
 pub use super::wire_obs::{
     format_driver_observation_for_worker, format_live_schema_summary,
-    format_observation_wire_chunk, truncate_wire_cell_value, MAX_WIRE_CELL_CHARS,
-    MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
+    format_observation_wire_chunk, truncate_wire_cell_value, ObservationWireChunk,
+    MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 
 use crate::model_identity::RuntimeProvenance;
 use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
-use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind};
+use portia_core::{CartridgeBank, LotlNormalizedWireChunk, PenOwner};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -64,15 +64,16 @@ impl CartridgeSelection {
     }
 }
 
-/// Runtime cartridge mount state (`|Type| == |ValidStates|`: replaces `unpatched_trunk: bool` +
-/// `has_loaded_manifest_file: bool` + untyped `BTreeSet<String>` bank sets).
+/// Runtime cartridge mount state (`|Type| == |ValidStates|`: distinguishes `--cartridge none`
+/// unpatched trunk from manifest/worker-reported [`CartridgeBank`] sets).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountedCartridgeState {
     /// `--cartridge none`: zero widened MLP slots mounted; every bank resolves to `CartridgeBank::Base`.
     UnpatchedBaseTrunk,
-    /// Custom `--worker-cmd` subprocess without a disk manifest file.
-    CustomWorkerNoManifest,
-    /// Validated cartridge manifest JSON loaded from disk with parsed [`CartridgeBank`] keys.
+    /// `--worker-cmd` custom shell worker without a manifest handshake: forwards all requested banks.
+    ShellWorkerAllBanks,
+    /// Cartridge manifest or worker handshake with parsed dynamic [`CartridgeBank`] keys
+    /// (empty when only `permanent_static` slots or no dynamic banks are mounted).
     LoadedManifest {
         available_banks: BTreeSet<CartridgeBank>,
     },
@@ -87,7 +88,8 @@ impl MountedCartridgeState {
     #[must_use]
     pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool {
         match self {
-            Self::UnpatchedBaseTrunk | Self::CustomWorkerNoManifest => false,
+            Self::UnpatchedBaseTrunk => false,
+            Self::ShellWorkerAllBanks => true,
             Self::LoadedManifest { available_banks } => available_banks.contains(&bank),
         }
     }
@@ -96,21 +98,9 @@ impl MountedCartridgeState {
     pub fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         match self {
             Self::UnpatchedBaseTrunk => BankResolutionPolicy::UnpatchedBaseTrunk,
-            Self::CustomWorkerNoManifest => BankResolutionPolicy::ManifestMounted(BTreeSet::new()),
+            Self::ShellWorkerAllBanks => BankResolutionPolicy::AllRequestedMounted,
             Self::LoadedManifest { available_banks } => {
                 BankResolutionPolicy::ManifestMounted(available_banks.clone())
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn resolve_prefill_bank(&self, seg: PrefillSegmentKind) -> CartridgeBank {
-        let preferred = CartridgeBank::PrefillSegment(seg);
-        match self {
-            Self::UnpatchedBaseTrunk => CartridgeBank::Base,
-            Self::CustomWorkerNoManifest => preferred,
-            Self::LoadedManifest { available_banks } => {
-                preferred.resolve_runtime_bank(available_banks)
             }
         }
     }
@@ -119,7 +109,7 @@ impl MountedCartridgeState {
     pub const fn widened_slots(&self, scale_default: usize) -> usize {
         match self {
             Self::UnpatchedBaseTrunk => 0,
-            Self::CustomWorkerNoManifest | Self::LoadedManifest { .. } => scale_default,
+            Self::ShellWorkerAllBanks | Self::LoadedManifest { .. } => scale_default,
         }
     }
 }
@@ -353,12 +343,66 @@ pub struct PayloadActivationRow {
     pub competitor_token_id: u32,
 }
 
+mod available_banks_wire_serde {
+    use portia_core::CartridgeBank;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeSet;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireOrEnumBank {
+        WireKey(String),
+        EnumForm(CartridgeBank),
+    }
+
+    pub fn serialize<S: Serializer>(
+        banks: &BTreeSet<CartridgeBank>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let keys: Vec<&'static str> = banks.iter().map(|b| b.wire_key()).collect();
+        keys.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeSet<CartridgeBank>, D::Error> {
+        let raw_items = Vec::<WireOrEnumBank>::deserialize(deserializer)?;
+        let mut out = BTreeSet::new();
+        for item in raw_items {
+            match item {
+                WireOrEnumBank::WireKey(raw) => {
+                    let bank = CartridgeBank::from_wire_key(&raw).ok_or_else(|| {
+                        serde::de::Error::custom(format!(
+                            "unknown CartridgeBank wire key in available_banks: {raw:?}"
+                        ))
+                    })?;
+                    if bank != CartridgeBank::Base {
+                        out.insert(bank);
+                    }
+                }
+                WireOrEnumBank::EnumForm(bank) => {
+                    if bank != CartridgeBank::Base {
+                        out.insert(bank);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// JSON-over-stdio response returned by the PyTorch Qwen3.5 worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WorkerResponse {
     RuntimeMetadata {
         provenance: RuntimeProvenance,
+        #[serde(
+            default,
+            skip_serializing_if = "BTreeSet::is_empty",
+            with = "available_banks_wire_serde"
+        )]
+        available_banks: BTreeSet<CartridgeBank>,
     },
     Prefilled {
         token_ids: Vec<u32>,

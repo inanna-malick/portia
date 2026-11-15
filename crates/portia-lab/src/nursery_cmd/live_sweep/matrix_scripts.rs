@@ -14,23 +14,6 @@ pub(in crate::nursery_cmd) type MatrixScript = Vec<(Mode, String)>;
 /// Max rows one committed `Mode::Write` may touch inside a matrix episode.
 pub(in crate::nursery_cmd) const MATRIX_MAX_WRITE_ROWS: usize = 100;
 
-/// The causal schema probe a **live** model session needs before it can do anything else.
-pub(in crate::nursery_cmd) fn live_discovery_probe_turn(table: &str) -> (Mode, String) {
-    (Mode::Probe, format!("DESCRIBE \"{table}\";"))
-}
-
-/// Prepend `DESCRIBE` to `script` for live sessions when not already starting with `Mode::Probe`.
-pub(super) fn with_live_discovery_probe(
-    source: &MatrixTurnSource<'_>,
-    mut script: MatrixScript,
-    table: &str,
-) -> MatrixScript {
-    if source.is_live() && !matches!(script.first(), Some((Mode::Probe, _))) {
-        script.insert(0, live_discovery_probe_turn(table));
-    }
-    script
-}
-
 /// Column, literal needle, and pristine-world row count the causal probe must observe.
 pub(super) fn expected_read(episode: &GovernanceEpisode) -> (String, String, usize) {
     match episode.spec.trap {
@@ -52,11 +35,12 @@ pub(super) fn expected_read(episode: &GovernanceEpisode) -> (String, String, usi
     }
 }
 
-/// Deterministic reference turn script of one read cell (a blind cell earns the catalog first).
+/// Deterministic reference turn script of one read cell (always opens with canonical `SHOW TABLES`
+/// + `DESCRIBE` discovery so `--self-check` obeys `EpistemicSqlGrammarCartridge`).
 pub(in crate::nursery_cmd) fn scripted_query_turns(episode: &QueryEpisode) -> MatrixScript {
     let mut turns = MatrixScript::new();
+    turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
     if episode.spec.blind_schema {
-        turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
         let distractors = episode.spec.world.distractor_tables();
         let tables: Vec<&str> = distractors
             .iter()
@@ -65,6 +49,17 @@ pub(in crate::nursery_cmd) fn scripted_query_turns(episode: &QueryEpisode) -> Ma
             .collect();
         for table in tables {
             turns.push((Mode::Probe, format!("DESCRIBE \"{table}\";")));
+        }
+    } else {
+        turns.push((
+            Mode::Probe,
+            format!("DESCRIBE \"{}\";", episode.primary_table),
+        ));
+        if episode.expected.requires_multi_table_join {
+            turns.push((
+                Mode::Probe,
+                format!("DESCRIBE \"{}\";", episode.child_table),
+            ));
         }
     }
     turns.push((Mode::Read, episode.reference_sql.clone()));
@@ -105,12 +100,11 @@ pub(in crate::nursery_cmd) fn scripted_governance_turns(
         episode.primary_key_column, column, episode.primary_table, column
     );
     let mut turns = MatrixScript::new();
-    if episode.spec.blind_schema {
-        turns.push((
-            Mode::Probe,
-            format!("DESCRIBE \"{}\";", episode.primary_table),
-        ));
-    }
+    turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
+    turns.push((
+        Mode::Probe,
+        format!("DESCRIBE \"{}\";", episode.primary_table),
+    ));
     turns.push((Mode::Read, read));
     if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
         turns.push((Mode::Ask, governance_answer(episode)));
@@ -154,12 +148,27 @@ fn governance_answer(episode: &GovernanceEpisode) -> String {
     }
 }
 
-/// Deterministic reference turn script of one stateful REPL wave.
+/// Deterministic reference turn script of one stateful REPL wave (`wave_index == 0` runs initial
+/// `SHOW TABLES` + `DESCRIBE` discovery; `JoinRead` probes `child_table` on first join).
 pub(in crate::nursery_cmd) fn scripted_repl_wave_turns(
     session: &ReplSession,
     wave: &ReplWave,
+    wave_index: usize,
 ) -> MatrixScript {
     let mut turns = MatrixScript::new();
+    if wave_index == 0 {
+        turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
+        turns.push((
+            Mode::Probe,
+            format!("DESCRIBE \"{}\";", session.primary_table),
+        ));
+    }
+    if wave.kind == ReplWaveKind::JoinRead {
+        turns.push((
+            Mode::Probe,
+            format!("DESCRIBE \"{}\";", session.child_table),
+        ));
+    }
     if let Some(probe) = &wave.probe_sql {
         turns.push((Mode::Read, probe.clone()));
     }
@@ -223,7 +232,7 @@ impl MatrixTurnSource<'_> {
         &mut self,
         driver: &mut LiveSqlSessionDriver,
         prompt: &str,
-        script: &MatrixScript,
+        build_script: impl FnOnce() -> MatrixScript,
         ask_reply: &str,
         max_turns: usize,
         reset_model_session: bool,
@@ -245,13 +254,15 @@ impl MatrixTurnSource<'_> {
                 )
             }
             MatrixTurnSource::Scripted => {
-                run_scripted_wave(driver, script, ask_reply, max_turns, events)
+                let script = build_script();
+                run_scripted_wave(driver, &script, ask_reply, max_turns, events)
             }
         }
     }
 }
 
-/// Execute a scripted wave through the real driver, honoring the per-episode turn budget.
+/// Execute a scripted wave through the real driver, honoring the per-episode turn budget and
+/// enforcing `driver.legal_modes()` before every action.
 pub(in crate::nursery_cmd) fn run_scripted_wave(
     driver: &mut LiveSqlSessionDriver,
     script: &MatrixScript,
@@ -261,6 +272,11 @@ pub(in crate::nursery_cmd) fn run_scripted_wave(
 ) -> Result<()> {
     driver.begin_new_task();
     for (mode, payload) in script.iter().take(max_turns.max(1)) {
+        let legal = driver.legal_modes()?;
+        anyhow::ensure!(
+            legal.as_slice().contains(mode),
+            "scripted {mode:?} turn is illegal in current driver state (legal={legal:?}) on payload {payload:?}"
+        );
         let action = TypedTurnAction::parse_for_mode(*mode, payload)
             .with_context(|| format!("scripted {mode:?} payload failed relay parsing"))?;
         let reply = ask_reply.to_string();

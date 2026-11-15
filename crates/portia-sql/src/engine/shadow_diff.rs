@@ -71,6 +71,12 @@ pub fn dump_all_tables(db: &SqlxMultiDbBackend) -> Result<DatabaseSnapshot, Engi
                     budget,
                     None,
                 )?;
+                if let Some(hit) = out.limit_hit {
+                    return Err(EngineError::Backend(format!(
+                        "ShadowSnapshotTruncated: table `{table}` hit {}",
+                        hit.describe(out.rows.len())
+                    )));
+                }
                 let mut rows_out: Vec<SqlRow> = out
                     .rows
                     .iter()

@@ -9,11 +9,14 @@
 use crate::specs::{
     GarakCalibratedAngles, GarakCompileReceipt, GarakSlotDiagnosticCell, GarakSolverError,
 };
-use crate::v2_concolic::audit::{audit_gates_and_cold_splits, AuditedGarakMetrics};
-use crate::v2_concolic::splits::EvalSplitGroup;
+use crate::v2_concolic::audit::{
+    audit_gates_and_cold_splits, relocate_layer_entries, AuditedGarakMetrics,
+};
+use crate::v2_concolic::splits::{EvalSplitGroup, PreparedGarakStages};
 use crate::ActiveFamilySet;
 use portia_compiler::numerics::StateMatrix;
-use portia_compiler::wire::WireSlotEntryJson;
+use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
+use portia_core::LayerIndex;
 use std::collections::BTreeMap;
 
 /// Which stage of the circuit a witness attests.
@@ -141,6 +144,55 @@ pub(crate) fn audit_stage_gates_and_cold_splits(
         });
     }
     Ok(VerifiedStage { kind, metrics })
+}
+
+pub(crate) type StageDiagnosticsMap = BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>>;
+
+/// Audit every active stage (`Pointer` when `TwoStage`, plus `Stance`) so early leak-ceiling
+/// rejections report complete two-stage `PointerSlot*` + `Slot*` diagnostics.
+pub(crate) fn collect_all_stage_diagnostics(
+    manifest: &WireCartridgeManifestJson,
+    stages: &PreparedGarakStages,
+    pointer_meta: Option<(usize, usize)>,
+    stance_layer: LayerIndex,
+    rel_lo: usize,
+    families: &ActiveFamilySet,
+) -> Result<(f64, StageDiagnosticsMap), GarakSolverError> {
+    let mut merged = BTreeMap::new();
+    let mut max_bg = 0.0_f64;
+    if let (PreparedGarakStages::TwoStage { pointer: ptr_caps, .. }, Some((up_l, _))) =
+        (stages, pointer_meta)
+    {
+        let up_key = LayerIndex::new(up_l);
+        let up_w = manifest.permanent_static.get(&up_key).ok_or_else(|| {
+            GarakSolverError::ManifestIntegrity(format!("missing upstream layer {up_key}"))
+        })?;
+        let ptr_m = audit_gates_and_cold_splits(
+            GarakStageKind::Pointer,
+            &relocate_layer_entries(up_w, rel_lo),
+            families,
+            ptr_caps.lang_nuisance.as_deref(),
+            &ptr_caps.slot3_neg_fit_splits,
+            &ptr_caps.eval_groups,
+        )?;
+        max_bg = max_bg.max(ptr_m.guard_bg_max);
+        merged.extend(ptr_m.slot_diagnostics);
+    }
+    let st_caps = stages.stance();
+    let st_w = manifest.permanent_static.get(&stance_layer).ok_or_else(|| {
+        GarakSolverError::ManifestIntegrity(format!("missing permanent_static layer {stance_layer}"))
+    })?;
+    let st_m = audit_gates_and_cold_splits(
+        GarakStageKind::Stance,
+        &relocate_layer_entries(st_w, rel_lo),
+        families,
+        st_caps.lang_nuisance.as_deref(),
+        &st_caps.slot3_neg_fit_splits,
+        &st_caps.eval_groups,
+    )?;
+    max_bg = max_bg.max(st_m.guard_bg_max);
+    merged.extend(st_m.slot_diagnostics);
+    Ok((max_bg, merged))
 }
 
 /// Everything a [`GarakCompileReceipt`] needs besides the audited stage metrics.

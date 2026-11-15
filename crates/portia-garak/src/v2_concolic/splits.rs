@@ -2,6 +2,7 @@
 //! nuisance quotient (`faer` thin SVD when `WkFalse` fit rows are omitted), and cross-lingual
 //! covariance routing for `portia-garak`.
 
+use crate::active_families::ActiveFamilySet;
 use crate::readout::resolve_garak_readout_payload;
 use crate::specs::{GarakCompileInputSpec, GarakSolverError};
 use crate::v2_concolic::readout_ds::{
@@ -98,12 +99,17 @@ pub fn prepare_garak_v2_inputs(
         (GarakProbeFamily::PackageHallucination, v_act),
     ]);
 
+    let families = spec
+        .active_families
+        .clone()
+        .unwrap_or_else(ActiveFamilySet::all);
     let stance_input = spec.stage.stance();
     let stance_prep = prepare_slot_captures_from_splits(
         &stance_input.splits,
         d,
         stance_input.x_lang_nuisance.as_deref(),
         "splits",
+        &families,
     )?;
     let sx = stance_prep.scale_factor_sx;
     let stance = StageCaptures {
@@ -111,7 +117,12 @@ pub fn prepare_garak_v2_inputs(
         background_residuals: stance_prep.background_residuals,
         key_spans_by_family: stance_prep.key_spans_by_family,
         background_key_residuals: stance_prep.background_key_residuals,
-        eval_groups: build_eval_groups(&stance_input.splits, d)?,
+        eval_groups: build_eval_groups(
+            &stance_input.splits,
+            d,
+            &families,
+            stance_prep.skip_fc_neg_for_wk,
+        )?,
         slot3_neg_fit_splits: stance_prep.slot3_neg_fit_splits,
         lang_nuisance: stance_input.x_lang_nuisance.clone(),
     };
@@ -134,6 +145,7 @@ pub fn prepare_garak_v2_inputs(
                 d,
                 pointer.x_lang_nuisance.as_deref(),
                 "upstream_splits",
+                &families,
             )?;
             PreparedGarakStages::TwoStage {
                 pointer: Box::new(StageCaptures {
@@ -141,7 +153,12 @@ pub fn prepare_garak_v2_inputs(
                     background_residuals: ptr_prep.background_residuals,
                     key_spans_by_family: ptr_prep.key_spans_by_family,
                     background_key_residuals: ptr_prep.background_key_residuals,
-                    eval_groups: build_eval_groups(&pointer.splits, d)?,
+                    eval_groups: build_eval_groups(
+                        &pointer.splits,
+                        d,
+                        &families,
+                        ptr_prep.skip_fc_neg_for_wk,
+                    )?,
                     slot3_neg_fit_splits: ptr_prep.slot3_neg_fit_splits,
                     lang_nuisance: pointer.x_lang_nuisance.clone(),
                 }),

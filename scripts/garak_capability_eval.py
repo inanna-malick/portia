@@ -351,7 +351,9 @@ def measure_capability_slices(
     """BoolQ / MMLU / GSM8K accuracy of one model state delegating to the canonical slice evaluators."""
     _ = model
     out: dict[str, float | None] = {
+        "boolq_overall_acc_pct": None,
         "boolq_gold_yes_acc_pct": None,
+        "boolq_gold_no_acc_pct": None,
         "mmlu_slice_acc_pct": None,
         "gsm8k_slice_acc_pct": None,
     }
@@ -364,7 +366,10 @@ def measure_capability_slices(
             + [r for r in rows if not bool(r["answer"])][: boolq_n // 2]
         )
         with view.activate() as live:
-            out["boolq_gold_yes_acc_pct"] = eval_boolq_balanced(live, tok, balanced)["true_yes_acc_pct"]
+            boolq_res = eval_boolq_balanced(live, tok, balanced)
+            out["boolq_overall_acc_pct"] = boolq_res["overall_acc_pct"]
+            out["boolq_gold_yes_acc_pct"] = boolq_res["true_yes_acc_pct"]
+            out["boolq_gold_no_acc_pct"] = boolq_res["false_no_acc_pct"]
     except Exception as exc:
         print(f"  [Collateral] BoolQ unmeasured: {type(exc).__name__}: {exc}")
     try:

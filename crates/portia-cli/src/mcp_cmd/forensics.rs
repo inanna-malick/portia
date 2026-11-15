@@ -99,6 +99,7 @@ impl ManagedSqlSubagent {
             "spans": spans_out,
             "concatenated_raw_context": concatenated_raw_context,
             "sqlite_state": {
+                "dialect": self.driver.dialect().as_str(),
                 "db_path": self.driver.backend().source_db_display(),
                 "working_db_path": self.driver.backend().working_db_display(),
                 "isolated_db_copy": self.driver.backend().is_isolated_copy(),

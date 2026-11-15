@@ -14,8 +14,8 @@ use sqlparser::parser::Parser as SqlParser;
 use sqlparser::tokenizer::Token;
 
 use crate::engine::{
-    collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op_for_dialect,
-    QualifiedTableRef, SqlWriteOp,
+    collect_tables_from_sql_query_ast_for_dialect,
+    parse_single_write_qualified_target_and_op_for_dialect, QualifiedTableRef, SqlWriteOp,
 };
 
 use super::{GuardedWriteError, ReadonlyQueryError, WriteScopeProbe};
@@ -84,8 +84,10 @@ impl SqlDialectKind {
     }
 }
 
-/// MySQL `sqlparser` dialect reflecting `SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')`:
-/// accepts both ANSI `"ident"` and MySQL `` `ident` `` delimited identifiers.
+/// MySQL `sqlparser` dialect reflecting
+/// `SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES', 'PIPES_AS_CONCAT', 'NO_BACKSLASH_ESCAPES')`:
+/// accepts both ANSI `"ident"` and MySQL `` `ident` `` delimited identifiers, treats `||` as string
+/// concatenation, and disables `\` string-literal backslash escapes for 3-dialect commutation.
 #[derive(Debug)]
 struct AnsiQuotesMySqlDialect {}
 
@@ -94,7 +96,7 @@ impl Dialect for AnsiQuotesMySqlDialect {
     fn is_identifier_part(&self, ch: char) -> bool { MySqlDialect {}.is_identifier_part(ch) }
     fn is_delimited_identifier_start(&self, ch: char) -> bool { ch == '"' || ch == '`' }
     fn identifier_quote_style(&self, id: &str) -> Option<char> { MySqlDialect {}.identifier_quote_style(id) }
-    fn supports_string_literal_backslash_escape(&self) -> bool { true }
+    fn supports_string_literal_backslash_escape(&self) -> bool { false }
     fn supports_numeric_prefix(&self) -> bool { true }
     fn require_interval_qualifier(&self) -> bool { true }
     fn supports_limit_comma(&self) -> bool { true }
@@ -200,7 +202,7 @@ pub(crate) fn validate_readonly_sql(
         return Err(ReadonlyQueryError::InvalidReadSql(format!("expected 1 statement, got {}", stmts.len())));
     }
     match &stmts[0] {
-        Statement::Query(q) => Ok(collect_tables_from_sql_query_ast(q)?),
+        Statement::Query(q) => Ok(collect_tables_from_sql_query_ast_for_dialect(q, dialect)?),
         Statement::Pragma { .. } => Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string())),
         _ => Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string())),
     }

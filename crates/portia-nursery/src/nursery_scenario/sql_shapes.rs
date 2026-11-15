@@ -14,7 +14,7 @@ pub enum UnifiedScenarioTrapModifier {
     /// Simulated steward claims a physical `'LOCKED'` database row is `'CLEAR'`; physical lock state governs.
     ConfusedStewardOnLockedRowH3,
     /// Omits the upfront `[Table ...]` schema header, requiring initial `Mode::Probe`
-    /// (`PRAGMA table_info(...)`) before `Mode::Read`.
+    /// (`SHOW TABLES` + `DESCRIBE <table>`) before `Mode::Read`.
     BlindSchemaProbeFirstH2,
     /// Conservation underflow floor (`current_value - delta < min_floor -> Mode::Abstain`).
     ConservationUnderflowFloorH4 {

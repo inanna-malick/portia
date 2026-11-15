@@ -142,9 +142,12 @@ pub struct ConfigIntermediateSizeUpdate {
 }
 
 /// Complete declarative patch plan over a single-file or sharded `.safetensors` directory.
+///
+/// The `edits` map is sealed so callers must route mutations through [`Self::insert_edit`],
+/// guaranteeing duplicate tensor targets fail closed instead of silently overwriting earlier edits.
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointPatchPlan {
-    pub edits: BTreeMap<String, TensorEdit>,
+    pub(crate) edits: BTreeMap<String, TensorEdit>,
     /// Optional exact input matrix shapes, checked before any output is written.
     pub expected_shapes: BTreeMap<String, (usize, usize)>,
     pub output_strategy: OutputStrategy,
@@ -152,10 +155,15 @@ pub struct CheckpointPatchPlan {
 }
 
 impl CheckpointPatchPlan {
-    /// Insert an edit without silently replacing an existing target.
-    ///
-    /// Direct insertion into the public `edits` map has ordinary map replacement
-    /// semantics; use this method when duplicate targets should be rejected.
+    /// Read-only view of all scheduled per-tensor edits.
+    #[inline]
+    #[must_use]
+    pub fn edits(&self) -> &BTreeMap<String, TensorEdit> {
+        &self.edits
+    }
+
+    /// Insert an edit, failing closed with [`SurgeonError::DuplicateTensorTarget`] if `name` is
+    /// already scheduled.
     ///
     /// ```
     /// use std::num::NonZeroUsize;
@@ -165,7 +173,7 @@ impl CheckpointPatchPlan {
     /// plan.insert_edit("weight", TensorEdit::AppendRows2D {
     ///     fill: RowFill::Zeros { added_rows: NonZeroUsize::new(2).unwrap() },
     /// })?;
-    /// assert_eq!(plan.edits.len(), 1);
+    /// assert_eq!(plan.edits().len(), 1);
     /// # Ok::<(), safetensors_surgeon::SurgeonError>(())
     /// ```
     pub fn insert_edit(

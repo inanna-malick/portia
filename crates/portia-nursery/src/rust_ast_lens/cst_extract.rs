@@ -108,6 +108,19 @@ fn find_todo_macro_in_cst_node(
     None
 }
 
+fn is_test_attribute_item(attr_txt: &str) -> bool {
+    let wrapped = format!("{attr_txt} fn _portia_attr_probe() {{}}");
+    let Ok(parsed) = syn::parse_str::<syn::ItemFn>(&wrapped) else {
+        return false;
+    };
+    parsed.attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "test" || seg.ident == "test_case")
+    })
+}
+
 /// Collect concrete `function_item` nodes (with `{ ... }` bodies) from a `tree-sitter-rust` CST node
 /// in source order, including functions inside `impl_item` and `mod_item` blocks.
 fn collect_rust_fn_items_from_cst(
@@ -132,7 +145,7 @@ fn collect_rust_fn_items_from_cst(
             match sib.kind() {
                 "attribute_item" => {
                     let attr_txt = rust_source[sib.byte_range()].trim();
-                    if attr_txt.contains("test") {
+                    if is_test_attribute_item(attr_txt) {
                         is_test = true;
                     }
                     item_start = sib.start_byte();

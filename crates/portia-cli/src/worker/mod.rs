@@ -22,15 +22,15 @@ pub use protocol::{
     format_driver_observation_for_worker, format_live_schema_summary,
     format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,
     validate_explicit_cartridge_path, ActivationState, CaptureBoundary, CartridgeSelection,
-    MountedCartridgeState, OnPolicyCaptureWithBackground, PayloadActivationRow, WorkerRequest,
-    WorkerResponse, WorkerWeightGeometryPayload,
+    MountedCartridgeState, ObservationWireChunk, OnPolicyCaptureWithBackground,
+    PayloadActivationRow, WorkerRequest, WorkerResponse, WorkerWeightGeometryPayload,
 };
 pub use session_loop::{
-    run_epistemic_env_turn_sequence_streaming_cancellable_into,
+    reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,
     run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session,
     run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
     run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
-    run_live_worker_turn_sequence_streaming_into,
+    run_live_worker_turn_sequence_streaming_into, CachedTurnGrammar,
 };
 pub use spawn::{
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
@@ -39,5 +39,5 @@ pub use spawn::{
 pub use summary::{
     attach_session_error, build_lotl_followup_prompt, build_lotl_initial_prompt,
     emit_session_outcome_stderr, format_lotl_user_prompt_envelope, summarize_session_outcome,
-    SessionEvent, SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt,
+    SessionEvent, SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt, TurnCycleDetector,
 };

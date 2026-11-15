@@ -103,10 +103,28 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
             "tokenizer_config.json",
             "special_tokens_map.json",
             "generation_config.json",
+            "portia_model_provenance.json",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "chat_template.jinja",
+            "preprocessor_config.json",
         ] {
             fs::write(input.join(filename), b"{\n  \"untouched\": true\n}\n").unwrap();
         }
         let mut plan = append("a");
+        assert!(matches!(
+            plan.insert_edit(
+                "a",
+                TensorEdit::AppendRows2D {
+                    fill: RowFill::Zeros {
+                        added_rows: std::num::NonZeroUsize::new(1).unwrap(),
+                    },
+                },
+            ),
+            Err(SurgeonError::DuplicateTensorTarget { name }) if name == "a"
+        ));
+        assert_eq!(plan.edits().len(), 1);
         plan.output_strategy = strategy;
         let receipt = apply_checkpoint_patch(&input, &output, &plan).unwrap();
         assert_eq!(
@@ -171,6 +189,12 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
             "tokenizer_config.json",
             "special_tokens_map.json",
             "generation_config.json",
+            "portia_model_provenance.json",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "chat_template.jinja",
+            "preprocessor_config.json",
         ] {
             assert_eq!(
                 fs::read(input.join(filename)).unwrap(),
@@ -308,10 +332,8 @@ fn cache_symlink_shards_work_for_copy_and_hardlink() {
         shard(&blobs, "blob", &[matrix("w", 1.)], None);
         symlink("../blobs/blob", input.join("cached.safetensors")).unwrap();
         index(&input, json!({"w":"cached.safetensors"}));
-        let plan = CheckpointPatchPlan {
-            output_strategy: strategy,
-            ..CheckpointPatchPlan::default()
-        };
+        let mut plan = CheckpointPatchPlan::default();
+        plan.output_strategy = strategy;
         let receipt = apply_checkpoint_patch(&input, &output, &plan).unwrap();
         assert!(!fs::symlink_metadata(output.join("cached.safetensors"))
             .unwrap()
@@ -331,13 +353,12 @@ fn cache_symlink_shards_work_for_copy_and_hardlink() {
 }
 
 fn config_plan() -> CheckpointPatchPlan {
-    CheckpointPatchPlan {
-        config_intermediate_size: Some(ConfigIntermediateSizeUpdate {
-            expected_old_size: 4,
-            new_size: 7,
-        }),
-        ..CheckpointPatchPlan::default()
-    }
+    let mut plan = CheckpointPatchPlan::default();
+    plan.config_intermediate_size = Some(ConfigIntermediateSizeUpdate {
+        expected_old_size: 4,
+        new_size: 7,
+    });
+    plan
 }
 
 #[test]

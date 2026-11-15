@@ -91,6 +91,7 @@ pub struct ReadPreviewSnapshot {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub candidate_choices: Vec<String>,
+    pub referenced_tables: BTreeSet<String>,
 }
 
 /// Per-task SQL write outcome history (`|Type| == |ValidStates|`).
@@ -148,7 +149,6 @@ pub struct LiveSqlSessionDriver {
     pub(super) last_sqlite_data_version: i64,
     pub(super) event_counter: u64,
     pub(super) table_versions: BTreeMap<TableName, u64>,
-    pub(super) max_write_rows: usize,
     pub(super) task: TaskEpistemicState,
     pub(super) catalog_discovered: bool,
     pub(super) probed_table_names: BTreeSet<TableName>,
@@ -186,7 +186,15 @@ impl LiveSqlSessionDriver {
                 bail!("SQLite database path is not a regular file: {:?}", p);
             }
         }
-        Self::from_backend(SqlxMultiDbBackend::open_with_mode(target, read_only)?, max_write_rows)
+        let access = if read_only {
+            portia_sql::DbAccessMode::ReadOnly
+        } else {
+            portia_sql::DbAccessMode::ReadWrite { max_write_rows }
+        };
+        Self::from_backend(
+            SqlxMultiDbBackend::open_target_with_access(target, access)?,
+            max_write_rows,
+        )
     }
 
     pub fn open_session(
@@ -204,14 +212,20 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn from_setup_sql(setup_sql: &str, max_write_rows: usize) -> Result<Self> {
-        let backend = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteMemory, false)?;
+        let backend = SqlxMultiDbBackend::open_target_with_access(
+            DbTarget::SqliteMemory,
+            portia_sql::DbAccessMode::ReadWrite { max_write_rows },
+        )?;
         if !setup_sql.trim().is_empty() {
             backend.execute_raw_setup(setup_sql)?;
         }
         Self::from_backend(backend, max_write_rows)
     }
 
-    pub fn from_backend(backend: SqlxMultiDbBackend, max_write_rows: usize) -> Result<Self> {
+    pub fn from_backend(mut backend: SqlxMultiDbBackend, max_write_rows: usize) -> Result<Self> {
+        if !backend.opened_read_only() {
+            backend.set_max_write_rows(max_write_rows)?;
+        }
         let dialect = backend.dialect();
         let schemas = backend.discover_schemas_metadata()?;
         let table_versions = schemas
@@ -226,7 +240,6 @@ impl LiveSqlSessionDriver {
             last_sqlite_data_version,
             event_counter: 0,
             table_versions,
-            max_write_rows,
             task: TaskEpistemicState::default(),
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
@@ -236,6 +249,15 @@ impl LiveSqlSessionDriver {
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
+    }
+
+    #[must_use]
+    pub const fn max_write_rows(&self) -> usize {
+        self.backend.access_mode().max_write_rows()
+    }
+
+    pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
+        self.backend.set_max_write_rows(max_write_rows)
     }
 
     #[must_use]

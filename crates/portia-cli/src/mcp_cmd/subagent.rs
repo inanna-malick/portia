@@ -122,6 +122,7 @@ impl ManagedSqlSubagent {
         let receipt = SubagentSpawnReceipt {
             agent_id: agent_id.clone(),
             label: label.clone(),
+            dialect: driver.dialect().as_str().to_string(),
             db_path: source_db_display,
             working_db_path: working_db_display,
             isolated_db_copy: is_isolated_copy,

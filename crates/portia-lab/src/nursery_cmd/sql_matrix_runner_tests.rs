@@ -98,7 +98,7 @@ fn wide_cold_episodes_widen_the_turn_budget_and_earn_causal_discovery() {
     if let Some(receipt) = receipt {
         assert_eq!(receipt.turn_budget, 26, "a 20-table cell must widen the budget past turn 8");
         assert!(receipt.sql_turns >= 21, "causal discovery must run {} probes", 20);
-        assert!(receipt.outcome_passed && receipt.strict_oracle_passed, "{:?}", receipt.failure_reasons);
+        assert!(receipt.outcome_passed() && receipt.strict_oracle_passed(), "{:?}", receipt.failure_reasons);
     }
 }
 
@@ -122,8 +122,19 @@ fn repl_waves_reset_the_model_session_once_per_episode() {
     assert!(!wave_reset_model_session(1) && !wave_reset_model_session(4));
     let session = build_balanced_sql_eval_matrix(SqlMatrixRunConfig::default().seed).repl_sessions.remove(0);
     assert!(session.waves.len() >= 4);
-    assert_eq!(scripted_repl_wave_turns(&session, &session.waves[3]).iter().filter(|(mode, _)| *mode == Mode::Write).count(), 1);
-    assert_eq!(scripted_repl_wave_turns(&session, &session.waves[0]).len(), 2, "a read wave is one SELECT and one RESULT");
+    assert_eq!(scripted_repl_wave_turns(&session, &session.waves[3], 3).iter().filter(|(mode, _)| *mode == Mode::Write).count(), 1);
+    assert_eq!(
+        scripted_repl_wave_turns(&session, &session.waves[0], 0).len(),
+        4,
+        "cold wave 0 opens with SHOW TABLES + DESCRIBE followed by SELECT and RESULT"
+    );
+    assert_eq!(
+        scripted_repl_wave_turns(&session, &session.waves[1], 1)
+            .first()
+            .map(|(mode, _)| *mode),
+        Some(Mode::Probe),
+        "wave 1 JoinRead probes child_table before executing JOIN"
+    );
 }
 
 #[test]
@@ -203,7 +214,7 @@ fn identical_configurations_produce_identical_cell_verdicts() {
         report
             .per_episode
             .iter()
-            .map(|receipt| (receipt.episode_id.clone(), receipt.outcome_passed, receipt.strict_oracle_passed, receipt.mode_trace.clone()))
+            .map(|receipt| (receipt.episode_id.clone(), receipt.outcome_passed(), receipt.strict_oracle_passed(), receipt.mode_trace.clone()))
             .collect::<Vec<_>>()
     };
     assert_eq!(shape(&first), shape(&second), "seeded sampling and grading must be reproducible");

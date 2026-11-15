@@ -35,9 +35,9 @@ impl VerifiedModeDecodes {
 /// Numerator/denominator of a mode-decode audit.
 ///
 /// `matches <= checked` holds **by construction** (smart constructor [`Self::new`] + sealed
-/// [`VerifiedModeDecodes`]), so `matches > checked` is unrepresentable outside this module; the
-/// `0/0` "never claimed" pair is [`Self::Unchecked`]. On the wire all forms keep the flat
-/// `{"decoded_mode_matches": n, "mode_decode_checked": m}` pair unchanged.
+/// [`VerifiedModeDecodes`]), so `matches > checked` (including undenominated `N / 0` with `N >= 1`)
+/// is unrepresentable outside this module; the `0 / 0` "never claimed" pair is [`Self::Unchecked`].
+/// On the wire all forms keep the flat `{"decoded_mode_matches": n, "mode_decode_checked": m}` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum ModeDecodeAudit {
     /// The verifier never claimed to decode a mode on this cartridge (`0 / 0`).
@@ -45,18 +45,17 @@ pub enum ModeDecodeAudit {
     Unchecked,
     /// `v.matches()` of `v.checked()` (`checked >= 1`, `matches <= checked`) decodes matched.
     Decoded(VerifiedModeDecodes),
-    /// Legacy artifacts that recorded a numerator but **no** denominator (`N / 0`, `N >= 1`).
-    LegacyUndenominated { matches: NonZeroUsize },
 }
 
 impl ModeDecodeAudit {
-    /// Total smart constructor: rejects the impossible `matches > checked > 0` pair, folds `0/0` into
-    /// [`Self::Unchecked`], and maps the legacy `N/0` shape onto [`Self::LegacyUndenominated`].
+    /// Total smart constructor: rejects any `matches > checked` pair (including `checked == 0 && matches > 0`)
+    /// and folds `0 / 0` into [`Self::Unchecked`].
     pub fn new(checked: usize, matches: usize) -> Result<Self, V2CompilerError> {
         match (NonZeroUsize::new(checked), NonZeroUsize::new(matches)) {
             (None, None) => Ok(Self::Unchecked),
-            // Legacy `N / 0` form: the numerator is a claim, the denominator was never recorded.
-            (None, Some(matches)) => Ok(Self::LegacyUndenominated { matches }),
+            (None, Some(matches)) => Err(V2CompilerError::WireIntegrity(format!(
+                "mode-decode audit claims {matches} matches with 0 rows checked"
+            ))),
             (Some(checked), _) if matches > checked.get() => {
                 Err(V2CompilerError::WireIntegrity(format!(
                     "mode-decode audit claims {matches} matches of {checked} rows checked"
@@ -70,7 +69,7 @@ impl ModeDecodeAudit {
     #[must_use]
     pub const fn checked(self) -> usize {
         match self {
-            Self::Unchecked | Self::LegacyUndenominated { .. } => 0,
+            Self::Unchecked => 0,
             Self::Decoded(v) => v.checked(),
         }
     }
@@ -81,7 +80,6 @@ impl ModeDecodeAudit {
         match self {
             Self::Unchecked => 0,
             Self::Decoded(v) => v.matches(),
-            Self::LegacyUndenominated { matches } => matches.get(),
         }
     }
 
@@ -206,10 +204,12 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
                     && r.min_positive_chordal_cosine > 0.5
             }
         };
-    let leak_ok =
-        r.max_negative_swiglu_leak_l2.is_finite() && r.max_negative_swiglu_leak_l2 < 0.25;
+    let leak_ok = r.leak_ceiling.is_finite()
+        && r.leak_ceiling > 0.0
+        && r.max_negative_swiglu_leak_l2.is_finite()
+        && r.max_negative_swiglu_leak_l2 < r.leak_ceiling;
     let mode_decode_ok = match r.mode_decode {
-        ModeDecodeAudit::Unchecked | ModeDecodeAudit::LegacyUndenominated { .. } => true,
+        ModeDecodeAudit::Unchecked => true,
         ModeDecodeAudit::Decoded(v) => v.matches() == v.checked(),
     };
     ReceiptAcceptanceSummary {
@@ -232,6 +232,10 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
     }
 }
 
+const fn default_leak_ceiling() -> f64 {
+    crate::wire::DEFAULT_SWIGLU_LEAK_CEILING
+}
+
 #[derive(Serialize, Deserialize)]
 struct WireBisimulationReceiptWire {
     total_leaves_verified: usize,
@@ -240,6 +244,8 @@ struct WireBisimulationReceiptWire {
     min_positive_gate_pre_silu: f64,
     max_negative_gate_pre_silu: f64,
     max_negative_swiglu_leak_l2: f64,
+    #[serde(default = "default_leak_ceiling")]
+    leak_ceiling: f64,
     min_positive_chordal_cosine: f64,
     #[serde(flatten)]
     mode_decode: ModeDecodeAudit,
@@ -263,6 +269,7 @@ impl Serialize for WireBisimulationReceipt {
             min_positive_gate_pre_silu: self.min_positive_gate_pre_silu,
             max_negative_gate_pre_silu: self.max_negative_gate_pre_silu,
             max_negative_swiglu_leak_l2: self.max_negative_swiglu_leak_l2,
+            leak_ceiling: self.leak_ceiling,
             min_positive_chordal_cosine: self.min_positive_chordal_cosine,
             mode_decode: self.mode_decode,
             residual_source: self.residual_source,
@@ -285,6 +292,7 @@ impl<'de> Deserialize<'de> for WireBisimulationReceipt {
             min_positive_gate_pre_silu: wire.min_positive_gate_pre_silu,
             max_negative_gate_pre_silu: wire.max_negative_gate_pre_silu,
             max_negative_swiglu_leak_l2: wire.max_negative_swiglu_leak_l2,
+            leak_ceiling: wire.leak_ceiling,
             min_positive_chordal_cosine: wire.min_positive_chordal_cosine,
             mode_decode: wire.mode_decode,
             residual_source: wire.residual_source,

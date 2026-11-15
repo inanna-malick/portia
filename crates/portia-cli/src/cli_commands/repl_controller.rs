@@ -7,7 +7,10 @@ use crate::tui::{
     format_surfaced_error_note, parse_row_display_limit_arg, render_two_pane_tui_frame,
     InteractionItem, TwoPaneTuiState,
 };
-use crate::worker::{run_live_worker_turn_sequence_streaming_into, StdioQwenWorkerClient};
+use crate::worker::{
+    reset_interactive_sql_session, run_live_worker_turn_sequence_streaming_into,
+    StdioQwenWorkerClient,
+};
 use anyhow::Result;
 
 /// Output rendering mode for the unified REPL/TUI command controller.
@@ -116,9 +119,7 @@ pub fn execute_session_command(
             Ok(true)
         }
         ReplCommand::Reset => {
-            worker.reset_session()?;
-            tui_state.reset_conversation_context();
-            *needs_session_reset = true;
+            reset_interactive_sql_session(driver, worker, tui_state, needs_session_reset)?;
             if render_mode != SessionRenderMode::LiveTui {
                 eprintln!("[portia-cli] status=session_reset (model conversation context cleared; database state preserved)");
             }
@@ -267,7 +268,9 @@ fn run_repl_task_prompt(
     }
     *needs_session_reset = false;
     if let Err(ref err) = res {
+        let _ = worker.reset_session();
         *needs_session_reset = true;
+        tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
         tui_state
             .interactions
@@ -277,7 +280,7 @@ fn run_repl_task_prompt(
         let trimmed = log_path.trim();
         if !trimmed.is_empty() {
             let mut snap_copy = tui_state.clone();
-            snap_copy.show_debug_sidebar = true;
+            snap_copy.set_debug_sidebar(true);
             let _ = std::fs::write(
                 trimmed,
                 render_two_pane_tui_frame(&snap_copy, 180, 60, false),

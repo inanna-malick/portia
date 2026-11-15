@@ -265,7 +265,7 @@ fn build_clean_workspace_lines(state: &TwoPaneTuiState, inner_width: usize) -> V
                     let err_msg = observation
                         .error
                         .as_deref()
-                        .unwrap_or("SQLite execution failed");
+                        .unwrap_or("SQL execution failed");
                     out.push(TranscriptLine::wrapped(vec![
                         MixedTextContent::new("  ✗ Error: ")
                             .color(Color::Red)
@@ -564,7 +564,7 @@ fn build_ooda_trace_lines(state: &TwoPaneTuiState, inner_width: usize) -> Vec<Tr
             InteractionItem::Observation { observation, .. } => {
                 if !observation.ok {
                     out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                        "├─ [OODA: OBSERVE <- SQLite Error]:",
+                        "├─ [OODA: OBSERVE <- SQL Error]:",
                     )
                     .color(Color::Red)
                     .weight(Weight::Bold)]));

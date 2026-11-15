@@ -76,6 +76,7 @@ fn compile_multiscale_episode_reverifies_from_the_written_manifest() {
             &prep,
             &mut lowered,
             &compiled.allocated,
+            &compiled.resolved_target_dirs,
             &emitted,
         )
         .expect("obligations");

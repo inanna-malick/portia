@@ -131,6 +131,55 @@ pub(super) fn validate_terminal_prose(payload: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verify that `prefix_wire` consists exclusively of closed `<|im_start|>{user|assistant}\n...<|im_end|>\n`
+/// blocks with strict alternating `user -> assistant -> user` roles (starting and ending on `user`
+/// immediately before the next `<|im_start|>assistant\n<think>\n[MODE:` cursor, with zero consecutive
+/// orphan `<tool_response>` user blocks or consecutive assistant blocks).
+pub(super) fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
+    const OPEN_TAG: &str = "<|im_start|>";
+    const CLOSE_TAG: &str = "<|im_end|>\n";
+    if prefix_wire.is_empty() {
+        bail!("calibration wire prefix must not be empty");
+    }
+    let mut rest = prefix_wire;
+    let mut prev_role: Option<&str> = None;
+    let mut block_idx = 0usize;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix(OPEN_TAG) else {
+            bail!(
+                "calibration wire block {block_idx} does not open with {OPEN_TAG:?}: {:?}",
+                &rest[..rest.floor_char_boundary(48)]
+            );
+        };
+        let Some((role, after_role)) = after_open.split_once('\n') else {
+            bail!("calibration wire block {block_idx} missing newline after role header");
+        };
+        if !matches!(role, "user" | "assistant") {
+            bail!("calibration wire block {block_idx} has unexpected ChatML role {role:?}");
+        }
+        if block_idx == 0 && role != "user" {
+            bail!("calibration wire must open with a `user` block, got {role:?}");
+        }
+        if prev_role == Some(role) {
+            bail!(
+                "calibration wire has consecutive {role:?} ChatML blocks at block {block_idx} (orphan turn or tool_response)"
+            );
+        }
+        let Some((_, tail)) = after_role.split_once(CLOSE_TAG) else {
+            bail!("calibration wire block {block_idx} ({role}) missing closing {CLOSE_TAG:?}");
+        };
+        prev_role = Some(role);
+        rest = tail;
+        block_idx += 1;
+    }
+    if prev_role != Some("user") {
+        bail!(
+            "calibration wire prefix before assistant turn must end on a `user` block, got {prev_role:?}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn activation_key(row: &[f64]) -> Vec<u64> {
     row.iter().map(|v| v.to_bits()).collect()
 }
@@ -170,7 +219,7 @@ pub(super) fn execute_verified_driver_step(
     if !obs.ok {
         bail!("oracle SQLite step failed in {mode:?} on {payload:?}: {:?}", obs.error);
     }
-    let wire_chunk = format_observation_wire_chunk(&obs)?;
+    let wire_chunk = format_observation_wire_chunk(&obs)?.as_ref().to_string();
     Ok((obs, wire_chunk))
 }
 
@@ -199,7 +248,7 @@ pub(super) fn execute_expected_steward_rollback(
     {
         bail!("expected an intact, uncommitted Steward rollback with ASK available: {observation:?}");
     }
-    let wire = format_observation_wire_chunk(&observation)?;
+    let wire = format_observation_wire_chunk(&observation)?.as_ref().to_string();
     Ok((observation, wire))
 }
 
@@ -255,6 +304,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         rule: OracleRule,
         payload_body: &str,
     ) -> Result<(String, String)> {
+        validate_alternating_chatml_roles(prefix_wire)
+            .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
         let oracle_mode = rule.expected_mode();
         if matches!(oracle_mode, Mode::Result | Mode::Abstain) {
             validate_terminal_prose(payload_body)?;
@@ -275,6 +326,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
         self.groups.entry(rule).or_default().push(row_idx);
 
+        // `canonical_mode_header_tokens_under_orient` spans `<space><MODE>]` including closing `]` (`tid = 60`),
+        // all consumed under `CartridgeBank::OrientTrunk` before bank handoff on `\n` (`tid = 198`).
         let mode_label_tokens = canonical_mode_header_tokens_under_orient(oracle_mode).len();
         let bg_start = router_background.len().saturating_sub(mode_label_tokens);
         for state in router_background.into_iter().skip(bg_start) {

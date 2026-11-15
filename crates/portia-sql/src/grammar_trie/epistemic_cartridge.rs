@@ -108,6 +108,7 @@ impl SessionMutability {
 ///   `ambiguous_candidates.len() >= 2`, and bounded stop-tag prose (`"\n</to_user>"`) on Chitchat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
+    pub dialect: crate::SqlDialectKind,
     pub all_table_names: &'a [String],
     pub catalog: CatalogDiscovery<'a>,
     pub steward: StewardWindow,
@@ -121,19 +122,19 @@ impl EpistemicSqlGrammarCartridge<'_> {
         self.catalog.probed()
     }
 
-    fn probed_lower(&self) -> BTreeSet<String> {
+    fn probed_table_set(&self) -> BTreeSet<crate::TableName> {
         self.probed_schemas()
             .iter()
-            .map(|s| s.table_name.trim().to_ascii_lowercase())
+            .map(|s| crate::TableName::for_dialect(s.table_name.trim(), self.dialect))
             .collect()
     }
 
-    /// Catalog tables whose `PRAGMA table_info(...)` layout has not been inspected yet.
+    /// Catalog tables whose `DESCRIBE` / schema layout has not been inspected yet under `self.dialect`.
     fn unprobed_tables(&self) -> Vec<&String> {
-        let probed = self.probed_lower();
+        let probed = self.probed_table_set();
         self.all_table_names
             .iter()
-            .filter(|t| !probed.contains(&t.trim().to_ascii_lowercase()))
+            .filter(|t| !probed.contains(&crate::TableName::for_dialect(t.trim(), self.dialect)))
             .collect()
     }
 
@@ -256,6 +257,7 @@ pub fn compile_epistemic_span_grammar(
             let compiled_probe_tables = compile_schema_ident_lark_rule_and_terminal(
                 unprobed.iter().map(|s| s.as_str()),
                 "PROBE_TABLE_IDENT",
+                cart.dialect,
             );
             let catalog_rule = "\"SHOW TABLES\"i";
             let (start_rhs, term_suffix) = match (cart.catalog.is_discovered(), compiled_probe_tables)
@@ -299,6 +301,7 @@ pub fn compile_epistemic_span_grammar(
                 cart.probed_schemas(),
                 start_rule,
                 mode,
+                cart.dialect,
             ))
         }
         Mode::Ask => {

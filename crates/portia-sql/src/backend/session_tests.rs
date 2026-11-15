@@ -256,7 +256,7 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
     let (qref, op) = parse_single_write_qualified_target_and_op_for_dialect("UPDATE \"Items\" SET v = 20 WHERE id = 1", SqlDialectKind::Sqlite).unwrap();
     let out = db.execute_guarded_write_qualified("UPDATE \"Items\" SET v = 20 WHERE id = 1", &qref, op, 8, &["policy".into()], StewardAuthState::NotRequired, None).unwrap();
     assert_eq!((out.rows_affected, out.target_table.as_str()), (1, "\"Items\""));
-    assert!(out.mutated_tables.contains("\"Items\""));
+    assert!(out.mutated_tables.contains(&QualifiedTableRef { schema: None, table: "Items".to_string() }));
 }
 
 #[test]
@@ -278,11 +278,19 @@ fn pg_xact_user_tables_delta_tracks_cascades_triggers_and_cross_schema_mutations
     assert_eq!(affected, 7, "must sum cascade + trigger row deltas across all mutated tables");
     assert_eq!(
         mutated,
-        BTreeSet::from(["orders".into(), "order_items".into(), "\"AuditLog\"".into(), "security.events".into()]),
+        BTreeSet::from([
+            QualifiedTableRef { schema: None, table: "orders".into() },
+            QualifiedTableRef { schema: None, table: "order_items".into() },
+            QualifiedTableRef { schema: None, table: "AuditLog".into() },
+            QualifiedTableRef { schema: Some("security".into()), table: "events".into() },
+        ]),
     );
 
     let (part_aff, part_mut) = summarize_pg_xact_table_deltas("public", &stmt_ref, &before, &before, 2);
-    assert_eq!((part_aff, part_mut), (2, BTreeSet::from(["orders".to_string()])));
+    assert_eq!(
+        (part_aff, part_mut),
+        (2, BTreeSet::from([QualifiedTableRef { schema: None, table: "orders".to_string() }])),
+    );
     let (zero_aff, zero_mut) = summarize_pg_xact_table_deltas("public", &stmt_ref, &before, &before, 0);
     assert_eq!((zero_aff, zero_mut.is_empty()), (0, true));
 }
@@ -313,4 +321,22 @@ fn append_view_schemas_and_lark_specialize_preserve_mixed_case_tables() {
     };
     assert!(lark.contains("\\\"(?:Items|items)\\\"") && lark.contains("(?i:items)"), "{lark}");
     assert!(!lark.contains("(?i:Items"), "mixed-case `Items` must not be emitted unquoted: {lark}");
+}
+
+#[test]
+fn short_secret_url_scrubber_strips_userinfo_without_mangling_error_prose() {
+    use super::redaction::scrub_db_url_error;
+    use anyhow::anyhow;
+
+    let raw_url = "postgres://postgres:a@127.0.0.1:5432/app";
+    let err = anyhow!("database connection failed on postgres://postgres:a@127.0.0.1:5432/app: invalid catalog");
+    let scrubbed = scrub_db_url_error(err, raw_url).to_string();
+    assert!(
+        scrubbed.contains("postgres://postgres:***@127.0.0.1:5432/app"),
+        "expected credential scrubbed in `{scrubbed}`"
+    );
+    assert!(
+        scrubbed.contains("database connection failed") && scrubbed.contains("invalid catalog"),
+        "1-char password must never replace every `'a'` in English prose: `{scrubbed}`"
+    );
 }

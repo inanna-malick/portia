@@ -1,6 +1,6 @@
-# `portia-sql` — Epistemic SQLite Grammar Cartridges, Provenance Authorizers, & Submerged Pointer Routing
+# `portia-sql` — Epistemic Multi-DB SQL Grammar Cartridges, Provenance Authorizers, & Submerged Pointer Routing
 
-`portia-sql` is the relational substrate behind `Portia`'s multi-turn SQL database agent. Rather than burning neural weight capacity memorizing table schemas or wrapping model outputs in brittle post-hoc regex filters, `portia-sql` pairs **prompt-blind causal SQLite grammars** ([`llguidance`](https://github.com/guidance-ai/llguidance)) and **unified `sqlx` multi-database + SQLite VDBE `EXPLAIN` provenance** ([`SqlxMultiDbBackend`](src/backend/mod.rs)) with **compiled 2-slot `SO(d)` `SwiGLU` mode-routing, `EpistemicBus` provenance stamps, and submerged pointer cartridges** ([`portia-compiler`](../portia-compiler/README.md)).
+`portia-sql` is the relational substrate behind `Portia`'s multi-turn SQL database agent. Rather than burning neural weight capacity memorizing table schemas or wrapping model outputs in brittle post-hoc regex filters, `portia-sql` pairs **prompt-blind causal multi-DB SQL grammars** ([`llguidance`](https://github.com/guidance-ai/llguidance)) and **unified `sqlx` multi-database (`SQLite` / `PostgreSQL` / `MySQL`) + SQLite VDBE `EXPLAIN` provenance** ([`SqlxMultiDbBackend`](src/backend/mod.rs)) with **compiled 2-slot `SO(d)` `SwiGLU` mode-routing, `EpistemicBus` provenance stamps, and submerged pointer cartridges** ([`portia-compiler`](../portia-compiler/README.md)).
 
 ---
 
@@ -26,7 +26,7 @@ Across each OODA turn (`[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<t
 
 **Active deterministic rails (all `∀prompt`-parametric—none inspect `user_prompt` or rewrite model text):**
 - **Causal `[MODE:` gating ([`epistemic_cartridge.rs:32-44`](src/grammar_trie/epistemic_cartridge.rs#L32-L44)):** Masks out `Read`, `Write`, and `Result` before schema discovery (`probed_schemas.is_empty()`), and masks `Write` while a Steward-governed row awaits `ALLOW` (`pending_steward_ask && !steward_grant_approved`).
-- **Progressive `Mode::Probe` narrowing ([`epistemic_cartridge.rs:59-95`](src/grammar_trie/epistemic_cartridge.rs#L59-L95)):** Turn 0 discovers `sqlite_master`; subsequent `Probe` turns restrict `PRAGMA table_info(<table>)` to unprobed tables.
+- **Progressive `Mode::Probe` narrowing ([`epistemic_cartridge.rs:59-95`](src/grammar_trie/epistemic_cartridge.rs#L59-L95)):** Turn 0 discovers the catalog via `SHOW TABLES;`; subsequent `Probe` turns restrict `DESCRIBE <table>;` strictly to unprobed tables across SQLite, PostgreSQL, and MySQL.
 - **Discovered-schema `portable_sql_dml.lark` & Steward JSON Schema ([`epistemic_cartridge.rs:96-130`](src/grammar_trie/epistemic_cartridge.rs#L96-L130)):** Scopes portable ANSI `Read` and `Write` SQL syntax (`TRUE`/`FALSE`, `"..."` double-quoted identifiers, zero SQLite-only pragmas/operators) to discovered tables/columns while leaving table, join, predicate, and literal selection to the model; mounts `{"select": ..., "options": ["ALLOW", "DENY"]}` on `Ask`.
 - **`RepeatedTurn` loop guard:** Terminates an episode if an identical `(Mode, SQL)` repeats at the same database `state_version`.
 
@@ -89,9 +89,9 @@ cp examples/cloud_ops_production.sqlite /tmp/demo_sql.sqlite
 cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite --steward-col policy_decision
 
 # 3. Harvest on-policy rollouts & compile a unified cartridge on CPU (`~50–60s`):
-cargo run --release -p portia-cli -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/on_policy_captures.json
+cargo run --release -p portia-lab -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/on_policy_captures.json
 cargo run --release -p portia-cli -- compile --input-json /tmp/on_policy_captures.json --out-json /tmp/recompiled_cartridge.json
 
 # 4. Run the composable multi-axis SQL evaluation matrix (`portia-lab sql-matrix`):
-portia-lab sql-matrix --self-check
+cargo run --release -p portia-lab -- sql-matrix --self-check
 ```

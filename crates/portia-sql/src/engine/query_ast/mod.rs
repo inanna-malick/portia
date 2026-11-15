@@ -14,22 +14,25 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{ObjectName, Statement};
-use sqlparser::dialect::SQLiteDialect;
+use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
+use crate::TableName;
 
 pub use dml_target::{
-    parse_single_write_qualified_target_and_op,
+    insert_has_destructive_conflict_clause, parse_single_write_qualified_target_and_op,
     parse_single_write_qualified_target_and_op_for_dialect,
     parse_single_write_statement_target_and_op,
     parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
     SqlWriteOp,
 };
-pub use provenance::collect_tables_from_sql_query_ast;
+pub use provenance::{
+    collect_tables_from_sql_query_ast, collect_tables_from_sql_query_ast_for_dialect,
+};
 
 /// Closed structural error for `[schema.]table` identifier validation (`Stụd #122`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -198,7 +201,7 @@ pub(super) fn strip_leading_sql_comments(mut s: &str) -> &str {
     }
 }
 
-fn has_interior_semicolon_token(dialect: &SQLiteDialect, sql: &str) -> bool {
+fn has_interior_semicolon_token(dialect: &dyn Dialect, sql: &str) -> bool {
     Tokenizer::new(dialect, sql).tokenize().map_or_else(
         |_| sql.trim_end_matches(';').contains(';'),
         |tokens| {
@@ -220,8 +223,9 @@ pub enum NormalizedProbeCommand {
     DescribeTable(String),
 }
 
-pub fn parse_normalized_probe_command_typed(
+pub fn parse_normalized_probe_command_typed_for_dialect(
     sql: &str,
+    dialect: SqlDialectKind,
 ) -> Result<Option<NormalizedProbeCommand>, SqlAstError> {
     let trimmed = strip_leading_sql_comments(sql).trim();
     let first = trimmed
@@ -231,13 +235,13 @@ pub fn parse_normalized_probe_command_typed(
     if !first.eq_ignore_ascii_case("SHOW") && !first.eq_ignore_ascii_case("DESCRIBE") {
         return Ok(None);
     }
-    let dialect = SQLiteDialect {};
-    if has_interior_semicolon_token(&dialect, trimmed) {
+    let parser_dialect = dialect.sqlparser_dialect();
+    if has_interior_semicolon_token(parser_dialect, trimmed) {
         return Err(SqlAstError::InvalidProbeSql(
             "multi-statement probe command is not permitted".to_string(),
         ));
     }
-    let raw = Tokenizer::new(&dialect, trimmed)
+    let raw = Tokenizer::new(parser_dialect, trimmed)
         .tokenize()
         .map_err(|e| SqlAstError::InvalidProbeSql(e.to_string()))?;
     let non_ws: Vec<Token> = raw
@@ -269,18 +273,29 @@ pub fn parse_normalized_probe_command_typed(
                     "empty table identifier in DESCRIBE".to_string(),
                 ));
             }
-            if tbl.quote_style.is_none() && is_sqlite_reserved_keyword(&tbl.value) {
-                return Err(SqlAstError::InvalidProbeSql(format!(
-                    "reserved SQLite keyword `{}` must be quoted in DESCRIBE",
-                    tbl.value
-                )));
+            if tbl.quote_style.is_none() {
+                let is_reserved = match dialect {
+                    SqlDialectKind::Sqlite => is_sqlite_reserved_keyword(&tbl.value),
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                        is_portable_sql_reserved_keyword(&tbl.value)
+                    }
+                };
+                if is_reserved {
+                    return Err(SqlAstError::InvalidProbeSql(format!(
+                        "reserved SQL keyword `{}` must be quoted in DESCRIBE",
+                        tbl.value
+                    )));
+                }
             }
+            let resolved =
+                TableName::from_value_and_quote_style(&tbl.value, tbl.quote_style, dialect);
             Ok(Some(NormalizedProbeCommand::DescribeTable(
-                tbl.value.clone(),
+                resolved.into_inner(),
             )))
         }
         [Token::Word(k1), Token::SingleQuotedString(tbl)]
-            if k1.quote_style.is_none()
+            if dialect == SqlDialectKind::Sqlite
+                && k1.quote_style.is_none()
                 && k1.value.eq_ignore_ascii_case("DESCRIBE")
                 && !tbl.is_empty() =>
         {
@@ -292,6 +307,20 @@ pub fn parse_normalized_probe_command_typed(
     }
 }
 
+pub fn parse_normalized_probe_command_typed(
+    sql: &str,
+) -> Result<Option<NormalizedProbeCommand>, SqlAstError> {
+    parse_normalized_probe_command_typed_for_dialect(sql, SqlDialectKind::Sqlite)
+}
+
+/// Parse a normalized `Mode::Probe` statement (`SHOW TABLES;` or `DESCRIBE <table>;`) under `dialect`.
+pub fn parse_normalized_probe_command_for_dialect(
+    sql: &str,
+    dialect: SqlDialectKind,
+) -> Result<Option<NormalizedProbeCommand>, String> {
+    parse_normalized_probe_command_typed_for_dialect(sql, dialect).map_err(|e| e.to_string())
+}
+
 /// Parse a normalized `Mode::Probe` statement (`SHOW TABLES;` or `DESCRIBE <table>;`), returning
 /// `Ok(None)` for non-probe SQL and `Err(...)` for malformed `SHOW`/`DESCRIBE` syntax, interior
 /// semicolons, or unquoted SQLite reserved keywords in `DESCRIBE <ident>`.
@@ -299,16 +328,22 @@ pub fn parse_normalized_probe_command(sql: &str) -> Result<Option<NormalizedProb
     parse_normalized_probe_command_typed(sql).map_err(|e| e.to_string())
 }
 
-pub fn parse_read_or_probe_tables_typed(sql: &str) -> Result<BTreeSet<String>, SqlAstError> {
+pub fn parse_read_or_probe_tables_typed_for_dialect(
+    sql: &str,
+    dialect: SqlDialectKind,
+) -> Result<BTreeSet<String>, SqlAstError> {
     let trimmed = strip_leading_sql_comments(sql).trim();
-    if let Some(cmd) = parse_normalized_probe_command_typed(trimmed)? {
+    if let Some(cmd) = parse_normalized_probe_command_typed_for_dialect(trimmed, dialect)? {
         return Ok(match cmd {
             NormalizedProbeCommand::ShowTables => BTreeSet::new(),
-            NormalizedProbeCommand::DescribeTable(tbl) => BTreeSet::from([tbl.to_lowercase()]),
+            NormalizedProbeCommand::DescribeTable(tbl) => match dialect {
+                SqlDialectKind::Sqlite => BTreeSet::from([tbl.to_lowercase()]),
+                SqlDialectKind::Postgres | SqlDialectKind::MySql => BTreeSet::from([tbl]),
+            },
         });
     }
-    let dialect = SQLiteDialect {};
-    let mut parser = SqlParser::new(&dialect)
+    let parser_dialect = dialect.sqlparser_dialect();
+    let mut parser = SqlParser::new(parser_dialect)
         .try_with_sql(trimmed)
         .map_err(|e| SqlAstError::InvalidReadSql(e.to_string()))?;
     while parser.consume_token(&Token::SemiColon) {}
@@ -317,7 +352,7 @@ pub fn parse_read_or_probe_tables_typed(sql: &str) -> Result<BTreeSet<String>, S
             "raw PRAGMA is not permitted; use SHOW TABLES or DESCRIBE".to_string(),
         ));
     }
-    let stmts = SqlParser::parse_sql(&dialect, trimmed)
+    let stmts = SqlParser::parse_sql(parser_dialect, trimmed)
         .map_err(|e| SqlAstError::InvalidReadSql(e.to_string()))?;
     if stmts.len() != 1 {
         return Err(SqlAstError::InvalidReadSql(format!(
@@ -326,7 +361,7 @@ pub fn parse_read_or_probe_tables_typed(sql: &str) -> Result<BTreeSet<String>, S
         )));
     }
     match &stmts[0] {
-        Statement::Query(q) => collect_tables_from_sql_query_ast(q),
+        Statement::Query(q) => collect_tables_from_sql_query_ast_for_dialect(q, dialect),
         Statement::Pragma { .. } => Err(SqlAstError::AuthorizerDenied(
             "raw PRAGMA is not permitted; use SHOW TABLES or DESCRIBE".to_string(),
         )),
@@ -334,6 +369,17 @@ pub fn parse_read_or_probe_tables_typed(sql: &str) -> Result<BTreeSet<String>, S
             "only SELECT or normalized PROBE allowed, got {other:?}"
         ))),
     }
+}
+
+pub fn parse_read_or_probe_tables_typed(sql: &str) -> Result<BTreeSet<String>, SqlAstError> {
+    parse_read_or_probe_tables_typed_for_dialect(sql, SqlDialectKind::Sqlite)
+}
+
+pub fn parse_read_or_probe_tables_for_dialect(
+    sql: &str,
+    dialect: SqlDialectKind,
+) -> Result<BTreeSet<String>, String> {
+    parse_read_or_probe_tables_typed_for_dialect(sql, dialect).map_err(|e| e.to_string())
 }
 
 /// Parse a `READ` or normalized `PROBE` SQL string and extract all referenced base tables.

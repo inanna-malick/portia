@@ -4,7 +4,7 @@
 use super::LiveSqlSessionDriver;
 use crate::driver::ask_protocol::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind,
-    resolve_clarification_steward_ask_from_rows_with_columns, AskDecision, AskPromptKind,
+    resolve_clarification_steward_ask_from_rows_with_scoped_columns, AskDecision, AskPromptKind,
     AskUserReply,
 };
 use crate::driver::observation::{
@@ -100,21 +100,25 @@ impl LiveSqlSessionDriver {
                 )
             }
             AskUserReply::Clarification { clarification } => {
-                let active_read = self
-                    .task
-                    .last_read
-                    .as_ref()
-                    .filter(|s| !s.rows.is_empty())
-                    .or(self.session_last_read.as_ref());
-                if let Some(snap) = active_read {
-                    if resolve_clarification_steward_ask_from_rows_with_columns(
-                        clarification,
-                        &snap.columns,
-                        &snap.rows,
-                        &self.steward_policy_columns,
-                    ) == Some(true)
-                    {
-                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                if !self.is_read_only() {
+                    let active_read = self
+                        .task
+                        .last_read
+                        .as_ref()
+                        .filter(|s| !s.rows.is_empty())
+                        .or(self.session_last_read.as_ref());
+                    if let Some(snap) = active_read {
+                        if resolve_clarification_steward_ask_from_rows_with_scoped_columns(
+                            clarification,
+                            &snap.columns,
+                            &snap.rows,
+                            &self.steward_policy_columns,
+                            &snap.referenced_tables,
+                            self.backend.dialect(),
+                        ) == Some(true)
+                        {
+                            self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                        }
                     }
                 }
                 (
@@ -151,7 +155,17 @@ impl LiveSqlSessionDriver {
             let dom_err = EngineError::ReadOnlySessionViolation { sql: sql.to_string() };
             return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), best_effort_op);
         }
-        let schemas = self.inspect_schema_metadata().unwrap_or_default();
+        let schemas = match self.inspect_schema_metadata() {
+            Ok(s) => s,
+            Err(e) => {
+                return self.fail_obs(
+                    event_id,
+                    Mode::Write,
+                    format!("SchemaDiscoveryError: {e}"),
+                    best_effort_op,
+                );
+            }
+        };
         if let Err(trie_err) =
             portia_sql::grammar_trie::validate_completed_sql_against_schemas_for_dialect(
                 dialect, sql, &schemas,
@@ -180,13 +194,14 @@ impl LiveSqlSessionDriver {
         }
 
         let pre_epoch = self.sqlite_epoch_fingerprint();
+        let max_write_rows = self.max_write_rows();
         let write_res = {
             let cancel_ref = self.active_cancel_flag();
             self.backend.execute_guarded_write_qualified(
                 sql,
                 &target_ref,
                 sql_write_op,
-                self.max_write_rows,
+                max_write_rows,
                 &self.steward_policy_columns,
                 self.task.steward_auth,
                 Some(cancel_ref),
@@ -200,10 +215,15 @@ impl LiveSqlSessionDriver {
                 if let Some(dv) = self.backend.sqlite_data_version() {
                     self.last_sqlite_data_version = dv;
                 }
-                let target_tbl_name = self.dialect_table_name(target_ref.table);
+                let target_in_active_schema = target_ref.schema.as_deref().is_none_or(|s| {
+                    dialect == portia_sql::SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
+                });
+                let target_tbl_name = self.dialect_table_name(&target_ref.table);
                 if affected > 0 {
                     self.task.writes = self.task.writes.record_committed();
-                    self.task.pending_verification_tables.insert(target_tbl_name.clone());
+                    if target_in_active_schema {
+                        self.task.pending_verification_tables.insert(target_tbl_name.clone());
+                    }
                 } else if pre_epoch.is_none() && !outcome.mutated_tables.is_empty() {
                     self.task.writes = self.task.writes.record_committed();
                 } else {
@@ -227,17 +247,21 @@ impl LiveSqlSessionDriver {
                     }
                 } else if !outcome.mutated_tables.is_empty() {
                     self.db_version += 1;
-                    for raw_tbl in outcome.mutated_tables {
-                        let tbl = self.dialect_table_name(raw_tbl);
-                        let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
-                        self.table_versions.insert(tbl.clone(), next_ver);
-                        self.task.pending_verification_tables.insert(tbl);
+                    for qref in outcome.mutated_tables {
+                        if qref.schema.is_none() {
+                            let tbl = self.dialect_table_name(qref.table);
+                            let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
+                            self.table_versions.insert(tbl.clone(), next_ver);
+                            self.task.pending_verification_tables.insert(tbl);
+                        }
                     }
                 } else if affected > 0 {
                     self.db_version += 1;
-                    let next_ver =
-                        self.table_versions.get(&target_tbl_name).copied().unwrap_or(0) + 1;
-                    self.table_versions.insert(target_tbl_name, next_ver);
+                    if target_in_active_schema {
+                        let next_ver =
+                            self.table_versions.get(&target_tbl_name).copied().unwrap_or(0) + 1;
+                        self.table_versions.insert(target_tbl_name, next_ver);
+                    }
                 }
                 DriverObservation::ok_write(
                     event_id,
@@ -250,6 +274,12 @@ impl LiveSqlSessionDriver {
             }
             Err(e) => {
                 self.task.writes = self.task.writes.record_uncommitted_attempt();
+                let interrupt_code = match dialect {
+                    portia_sql::SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
+                    portia_sql::SqlDialectKind::Postgres | portia_sql::SqlDialectKind::MySql => {
+                        "DB_WRITE_INTERRUPTED"
+                    }
+                };
                 let err_msg = match e {
                     GuardedWriteError::WriteRowCapExceeded { affected, max_write_rows } => {
                         let detail =
@@ -275,7 +305,7 @@ impl LiveSqlSessionDriver {
                         )
                     }
                     GuardedWriteError::QueryCancelled => {
-                        format!("SQL write interrupted (SQLITE_INTERRUPT, rolled back): {e}")
+                        format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
                     GuardedWriteError::Database(ref db_err)
                         if matches!(
@@ -283,7 +313,7 @@ impl LiveSqlSessionDriver {
                             sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
                         ) =>
                     {
-                        format!("SQL write interrupted (SQLITE_INTERRUPT, rolled back): {e}")
+                        format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
                     GuardedWriteError::ReadOnlyBackend => {
                         EngineError::ReadOnlySessionViolation { sql: sql.to_string() }.to_string()

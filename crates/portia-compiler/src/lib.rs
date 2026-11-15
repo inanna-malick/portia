@@ -19,7 +19,11 @@ pub mod phase_mmu;
 pub mod solvers;
 pub mod wire;
 pub mod wire_layer;
+pub mod wire_manifest;
 pub mod wire_receipt;
+
+#[cfg(test)]
+mod wave6_unit_tests;
 
 pub use discovery::epistemic_ops::IntoEpistemicProjection;
 pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights};
@@ -31,8 +35,8 @@ pub use ir::{
     PointerActuation, Sign, TriggerHandle, WireLeaf, WireSymbolTable,
 };
 pub use lowering::{
-    compile_circuit, compile_circuit_staged, AxisCapture, CaptureRegistry, CaptureStageProvenance,
-    CompiledCircuit, KeySpanCapture, LocusCapture,
+    compile_circuit, compile_circuit_staged, compile_scoped_circuit, AxisCapture, CaptureRegistry,
+    CaptureStageProvenance, CompiledCircuit, KeySpanCapture, LocusCapture,
 };
 pub use solvers::clarabel_ternary::{CursorPolarity, TernaryPolarity};
 pub use solvers::deltanet_control::{DeltaNetControlAudit, DeltaNetControlAuditKind};

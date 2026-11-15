@@ -4,9 +4,11 @@
 use std::collections::BTreeSet;
 
 use crate::backend::{SqlDialectKind, SqlxMultiDbBackend};
+use crate::TableName;
 
 use super::query_ast::{
-    parse_normalized_probe_command, parse_read_or_probe_tables, NormalizedProbeCommand,
+    parse_normalized_probe_command_for_dialect, parse_read_or_probe_tables_for_dialect,
+    NormalizedProbeCommand,
 };
 use super::types::EngineError;
 
@@ -35,26 +37,31 @@ pub fn collect_read_tables_via_sqlite_authorizer(
     db: &SqlxMultiDbBackend,
     sql: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let ast_tables = parse_read_or_probe_tables(sql)?;
-    if let Some(cmd) = parse_normalized_probe_command(sql)? {
+    let dialect = db.dialect();
+    let ast_tables = parse_read_or_probe_tables_for_dialect(sql, dialect)?;
+    if let Some(cmd) = parse_normalized_probe_command_for_dialect(sql, dialect)? {
         return match cmd {
             NormalizedProbeCommand::ShowTables => Ok(BTreeSet::new()),
             NormalizedProbeCommand::DescribeTable(tbl) => {
-                let lower = tbl.to_lowercase();
-                let known: BTreeSet<String> = db
+                let target = TableName::for_dialect(&tbl, dialect);
+                let known: BTreeSet<TableName> = db
                     .discover_schemas_metadata()
                     .map_err(|e| format!("{e:#}"))?
                     .into_iter()
-                    .map(|s| s.table_name.to_lowercase())
+                    .map(|s| TableName::for_dialect(s.table_name, dialect))
                     .collect();
-                if !known.contains(&lower) {
+                if !known.contains(&target) {
                     return Err(format!("InvalidProbeSQL: unknown relation `{tbl}`"));
                 }
-                Ok(BTreeSet::from([lower]))
+                let canonical = match dialect {
+                    SqlDialectKind::Sqlite => tbl.to_lowercase(),
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => target.into_inner(),
+                };
+                Ok(BTreeSet::from([canonical]))
             }
         };
     }
-    match db.dialect() {
+    match dialect {
         SqlDialectKind::Sqlite => db.sqlite_vdbe_read_tables(sql).map_err(|e| format!("{e:#}")),
         SqlDialectKind::Postgres | SqlDialectKind::MySql => Ok(ast_tables),
     }

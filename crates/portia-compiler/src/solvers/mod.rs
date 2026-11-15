@@ -1,6 +1,7 @@
 //! Scope-indexed Nullspace Policies (`AlphaEdit` strict `ZeroCone` vs. `AlphaEdit+` ACL 2026
 //! bounded `SecondOrderCone` conflict-slack) and sparse `clarabel::algebra::CscMatrix` helpers.
 
+pub(crate) mod clarabel_separable;
 pub mod clarabel_ternary;
 pub mod conic_active_set;
 pub mod conic_qp;
@@ -10,6 +11,7 @@ pub mod deltanet_layer;
 pub mod deltanet_scrub;
 pub mod mlp_audit;
 pub mod mlp_control;
+pub mod polarity;
 pub mod scale;
 
 use clarabel::algebra::CscMatrix;

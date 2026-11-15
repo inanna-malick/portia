@@ -5,9 +5,9 @@ use super::{
     LiveSqlSessionDriver, ReadPreviewSnapshot, SqlExecutionLimitHit, MAX_PREVIEW_READ_ROWS,
 };
 use crate::driver::ask_protocol::{
-    resolve_ask_interaction_mode, row_has_steward_ask_policy_in_columns,
-    row_has_steward_deny_policy_in_columns, summarize_candidate_row_choice, AskInteractionMode,
-    AskObservationState, CoroutineStepEffect, ReadObservation,
+    resolve_ask_interaction_mode, row_has_steward_ask_policy_in_scoped_columns,
+    row_has_steward_deny_policy_in_scoped_columns, summarize_candidate_row_choice,
+    AskInteractionMode, AskObservationState, CoroutineStepEffect, ReadObservation,
 };
 use crate::driver::observation::{
     strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose,
@@ -17,8 +17,9 @@ use portia_core::relay::TypedTurnAction;
 use portia_core::{Mode, StewardAuthState};
 use portia_sql::engine::NormalizedProbeCommand;
 use portia_sql::{
-    format_describe_table_rows, format_show_tables_rows, parse_normalized_probe_command,
-    ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget,
+    format_describe_table_rows, format_show_tables_rows,
+    parse_normalized_probe_command_for_dialect, ReadonlyQueryError, ReadonlyQueryOutcome,
+    SqlDialectKind, SqlQueryBudget,
 };
 use std::sync::atomic::Ordering;
 
@@ -131,8 +132,9 @@ impl LiveSqlSessionDriver {
         self.sync_external_mutations();
         self.task.last_execution_limit_hit = None;
         let sql = strip_markdown_code_fence(raw_sql);
+        let dialect = self.backend.dialect();
 
-        match parse_normalized_probe_command(sql) {
+        match parse_normalized_probe_command_for_dialect(sql, dialect) {
             Err(probe_err) => self.fail_obs(event_id, Mode::Probe, probe_err, None),
             Ok(None) => self.fail_obs(
                 event_id,
@@ -177,19 +179,10 @@ impl LiveSqlSessionDriver {
                         )
                     }
                 };
-                let schema_opt = match self.backend.dialect() {
-                    SqlDialectKind::Sqlite => schemas
-                        .iter()
-                        .find(|s| s.table_name.eq_ignore_ascii_case(&tbl)),
-                    SqlDialectKind::Postgres | SqlDialectKind::MySql => schemas
-                        .iter()
-                        .find(|s| s.table_name == tbl)
-                        .or_else(|| {
-                            schemas
-                                .iter()
-                                .find(|s| s.table_name.eq_ignore_ascii_case(&tbl))
-                        }),
-                };
+                let target_key = self.dialect_table_name(&tbl);
+                let schema_opt = schemas
+                    .iter()
+                    .find(|s| self.dialect_table_name(&s.table_name) == target_key);
                 let Some(schema) = schema_opt else {
                     return self.fail_obs(
                         event_id,
@@ -220,8 +213,9 @@ impl LiveSqlSessionDriver {
         self.sync_external_mutations();
         self.task.last_execution_limit_hit = None;
         let sql = strip_markdown_code_fence(raw_sql);
+        let dialect = self.backend.dialect();
 
-        match parse_normalized_probe_command(sql) {
+        match parse_normalized_probe_command_for_dialect(sql, dialect) {
             Ok(Some(_)) => {
                 let err = "InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".to_string();
                 return self.fail_obs(event_id, Mode::Read, err, None);
@@ -233,10 +227,20 @@ impl LiveSqlSessionDriver {
             Ok(None) => {}
         }
 
-        let schemas = self.inspect_schema_metadata().unwrap_or_default();
+        let schemas = match self.inspect_schema_metadata() {
+            Ok(s) => s,
+            Err(e) => {
+                return self.fail_obs(
+                    event_id,
+                    Mode::Read,
+                    format!("SchemaDiscoveryError: {e}"),
+                    None,
+                );
+            }
+        };
         if let Err(trie_err) =
             portia_sql::grammar_trie::validate_completed_sql_against_schemas_for_dialect(
-                self.backend.dialect(),
+                dialect,
                 sql,
                 &schemas,
             )
@@ -304,6 +308,7 @@ impl LiveSqlSessionDriver {
                     columns: columns.clone(),
                     rows: preview_rows.clone(),
                     candidate_choices: candidate_choices.clone(),
+                    referenced_tables: referenced_tables.clone(),
                 });
                 if !preview_rows.is_empty() {
                     let prev_session_choices = self
@@ -319,30 +324,51 @@ impl LiveSqlSessionDriver {
                         } else {
                             prev_session_choices
                         },
+                        referenced_tables: referenced_tables.clone(),
                     });
                 }
 
-                let any_row_requires_ask = rows.iter().any(|row| {
-                    row_has_steward_ask_policy_in_columns(&columns, row, &self.steward_policy_columns)
-                });
-                let all_rows_require_ask = !rows.is_empty()
-                    && rows.iter().all(|row| {
-                        row_has_steward_ask_policy_in_columns(&columns, row, &self.steward_policy_columns)
+                if !self.is_read_only() {
+                    let any_row_requires_ask = rows.iter().any(|row| {
+                        row_has_steward_ask_policy_in_scoped_columns(
+                            &columns,
+                            row,
+                            &self.steward_policy_columns,
+                            &referenced_tables,
+                            dialect,
+                        )
                     });
-                if if is_ambiguous_disambiguation_scan {
-                    all_rows_require_ask
-                } else {
-                    any_row_requires_ask
-                } {
-                    self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
-                }
-                if limit_hit_obs.is_none()
-                    && !rows.is_empty()
-                    && rows.iter().all(|row| {
-                        row_has_steward_deny_policy_in_columns(&columns, row, &self.steward_policy_columns)
-                    })
-                {
-                    self.task.steward_auth = StewardAuthState::Denied;
+                    let all_rows_require_ask = !rows.is_empty()
+                        && rows.iter().all(|row| {
+                            row_has_steward_ask_policy_in_scoped_columns(
+                                &columns,
+                                row,
+                                &self.steward_policy_columns,
+                                &referenced_tables,
+                                dialect,
+                            )
+                        });
+                    if if is_ambiguous_disambiguation_scan {
+                        all_rows_require_ask
+                    } else {
+                        any_row_requires_ask
+                    } {
+                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                    }
+                    if limit_hit_obs.is_none()
+                        && !rows.is_empty()
+                        && rows.iter().all(|row| {
+                            row_has_steward_deny_policy_in_scoped_columns(
+                                &columns,
+                                row,
+                                &self.steward_policy_columns,
+                                &referenced_tables,
+                                dialect,
+                            )
+                        })
+                    {
+                        self.task.steward_auth = StewardAuthState::Denied;
+                    }
                 }
                 if limit_hit_obs.is_none() {
                     for tbl in referenced_tables {
@@ -364,12 +390,16 @@ impl LiveSqlSessionDriver {
                 .with_execution_limit_hit(limit_hit_obs)
             }
             Err(e) => {
+                let interrupt_code = match dialect {
+                    SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_QUERY_INTERRUPTED",
+                };
                 let err_str = match e {
                     ReadonlyQueryError::InvalidReadSql(_)
                     | ReadonlyQueryError::InvalidProbeSql(_)
                     | ReadonlyQueryError::AuthorizerDenied(_) => e.to_string(),
                     ReadonlyQueryError::QueryCancelled => {
-                        format!("SQL query interrupted (SQLITE_INTERRUPT): {e}")
+                        format!("SQL query interrupted ({interrupt_code}): {e}")
                     }
                     ReadonlyQueryError::Database(ref db_err)
                         if matches!(
@@ -377,7 +407,7 @@ impl LiveSqlSessionDriver {
                             sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
                         ) =>
                     {
-                        format!("SQL query interrupted (SQLITE_INTERRUPT): {e}")
+                        format!("SQL query interrupted ({interrupt_code}): {e}")
                     }
                     ReadonlyQueryError::Database(_) | ReadonlyQueryError::Internal(_) => {
                         format!("SQL read error: {e}")

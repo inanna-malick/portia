@@ -119,14 +119,51 @@ fn is_mutation_keyword(word: &str) -> bool {
     )
 }
 
-fn tokenize_sql_line(line: &str, gutter_color: Color) -> Vec<MixedTextContent> {
+fn tokenize_sql_line(
+    line: &str,
+    gutter_color: Color,
+    in_block_comment: &mut bool,
+) -> Vec<MixedTextContent> {
     let mut spans = vec![MixedTextContent::new("  │ ").color(gutter_color)];
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
 
     while i < n {
+        if *in_block_comment {
+            let start = i;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            *in_block_comment = !closed;
+            let comment: String = chars[start..i].iter().collect();
+            spans.push(MixedTextContent::new(comment).color(Color::DarkGrey).italic());
+            continue;
+        }
         let ch = chars[i];
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let start = i;
+            i += 2;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            *in_block_comment = !closed;
+            let comment: String = chars[start..i].iter().collect();
+            spans.push(MixedTextContent::new(comment).color(Color::DarkGrey).italic());
+            continue;
+        }
         if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
             let rest: String = chars[i..].iter().collect();
             spans.push(MixedTextContent::new(rest).color(Color::DarkGrey).italic());
@@ -148,6 +185,25 @@ fn tokenize_sql_line(line: &str, gutter_color: Color) -> Vec<MixedTextContent> {
             }
             let lit: String = chars[start..i].iter().collect();
             spans.push(MixedTextContent::new(lit).color(Color::Green));
+            continue;
+        }
+        if ch == '"' || ch == '`' {
+            let delim = ch;
+            let start = i;
+            i += 1;
+            while i < n {
+                if chars[i] == delim {
+                    i += 1;
+                    if i < n && chars[i] == delim {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            spans.push(MixedTextContent::new(ident).color(Color::White));
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -188,7 +244,10 @@ fn tokenize_sql_line(line: &str, gutter_color: Color) -> Vec<MixedTextContent> {
             && !chars[i].is_ascii_digit()
             && chars[i] != '_'
             && chars[i] != '\''
+            && chars[i] != '"'
+            && chars[i] != '`'
             && !(chars[i] == '-' && i + 1 < n && chars[i + 1] == '-')
+            && !(chars[i] == '/' && i + 1 < n && chars[i + 1] == '*')
         {
             i += 1;
         }
@@ -207,9 +266,10 @@ pub fn highlight_sql_mixed_lines(payload: &str, is_write: bool) -> Vec<Vec<Mixed
         return Vec::new();
     }
     let gutter_color = if is_write { Color::Yellow } else { Color::Cyan };
+    let mut in_block_comment = false;
     cleaned
         .lines()
-        .map(|line| tokenize_sql_line(line, gutter_color))
+        .map(|line| tokenize_sql_line(line, gutter_color, &mut in_block_comment))
         .collect()
 }
 

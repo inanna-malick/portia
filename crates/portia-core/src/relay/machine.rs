@@ -411,11 +411,18 @@ impl RelayMachine {
                 .unwrap_or(&split.head_before_delimiter)
                 .to_string();
             self.plan_buf = clean_plan;
-            let wire_piece = if split.healed_double_newline {
-                let first_nl = token_piece.find('\n').unwrap_or(token_piece.len() - 1);
-                &token_piece[..=first_nl]
+            let (wire_piece, recorded_tid) = if split.healed_double_newline {
+                let piece = token_piece
+                    .find('\n')
+                    .map_or(token_piece, |first_nl| &token_piece[..=first_nl]);
+                let tid = if token_id == crate::bpe::TOKEN_DOUBLE_NEWLINE && piece == "\n" {
+                    crate::bpe::TOKEN_NEWLINE
+                } else {
+                    token_id
+                };
+                (piece, tid)
             } else {
-                token_piece
+                (token_piece, token_id)
             };
 
             let record = PenSpanRecord {
@@ -425,7 +432,7 @@ impl RelayMachine {
                 producer_bank: Some(bank),
                 consumer_bank: bank,
                 text: wire_piece.to_string(),
-                token_ids: vec![token_id],
+                token_ids: vec![recorded_tid],
             };
             self.full_wire_text.push_str(wire_piece);
             self.spans.push(record.clone());

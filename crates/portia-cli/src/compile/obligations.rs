@@ -7,7 +7,9 @@ use crate::compile::{
     SpecializedRegimeSummary, TargetReadoutPolicy, TensorPipeCaptureResponse,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-use crate::compile::derive_bindings::{checked_mode_target, derive_obligations_from_bindings};
+use crate::compile::derive_bindings::{
+    checked_mode_target, derive_obligations_from_bindings, derive_orient_trunk_obligations,
+};
 use crate::compile::sources::{is_orient_trunk, ObligationSource, TargetSource};
 use anyhow::{bail, Context, Result};
 use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
@@ -135,17 +137,14 @@ pub(crate) fn prepare_v2_compile_inputs(
 
     let raw_obs = match obligation_source {
         ObligationSource::ReboundFromRowStates => {
-            let mut rebound = derive_obligations_from_bindings(
+            let mut rebound = derive_orient_trunk_obligations(
                 d,
                 first_layer,
                 &active_modes,
                 &rule_state_bindings,
                 targets.mode_targets(),
-                spec.payload_target_vectors.as_ref(),
                 target_policy,
             )?;
-            // The rebound pass owns `OrientTrunk`; keep every other pre-baked obligation as-is.
-            crate::compile::sources::retain_non_orient_trunk(&mut rebound);
             for ob in spec.obligations.clone().unwrap_or_default() {
                 if !is_orient_trunk(ob.mount.policy()) {
                     rebound.push(ob);

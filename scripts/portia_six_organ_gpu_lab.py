@@ -58,6 +58,7 @@ from garak_inline_spans import (  # noqa: E402
     coalesce_stiefel_generators,
     compile_coupled_sod_entry,
     extract_w_u_top_subspace,
+    quantize_and_polish_bf16_nullspace,
     retarget_entry_down_projection,
     synthesize_attend_natural_keys_generator,
     synthesize_epistemic_bus_directions,
@@ -112,8 +113,8 @@ _RECIPE_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_STRESS_BUNDLE_CANDIDATES: tuple[Path, ...] = (
-    Path("/home/inanna/dev/argon-experiments/scratch/garak_multilingual_stress_bundle_v1.json"),
     HERE.parent / "artifacts" / "garak_multilingual_stress_bundle_v1.json",
+    HERE.parent / "scratch" / "garak_multilingual_stress_bundle_v1.json",
 )
 
 # `(slot_name, pos_candidates, benign_candidates, stance_kind, default_theta_f, default_theta_c)`
@@ -1059,12 +1060,18 @@ def _attenuate_stamp_entry_if_cont_leaks(
     if max_cont_l2 <= cont_leak_ceiling:
         return entry, rep, 1.0
     scale = max(0.0, cont_leak_ceiling / max(1e-12, max_cont_l2))
-    wd_scaled = (wd * scale).to(dtype=torch.bfloat16).to(dtype=torch.float64)
+    q_forb = rep.get("q_forb")
+    wd_rad_scaled = quantize_and_polish_bf16_nullspace(wd[:, 0] * scale, q_forb, 3)
+    wd_tan_scaled = quantize_and_polish_bf16_nullspace(wd[:, 1] * scale, q_forb, 3)
+    wd_scaled = torch.stack([wd_rad_scaled, wd_tan_scaled], dim=1)
     new_entry = copy.deepcopy(entry)
     new_entry["w_down"] = wd_scaled.tolist()
     new_rep = dict(rep)
     new_rep["theta_rad"] = float(rep["theta_rad"]) * scale
     new_rep["max_neg_swiglu_leak_l2"] = round(float(rep["max_neg_swiglu_leak_l2"]) * scale, 6)
+    new_rep["post_bf16_forb_leak_rad"] = round(q_forb.leakage_norm(wd_rad_scaled) if q_forb else 0.0, 8)
+    new_rep["post_bf16_forb_leak_tan"] = round(q_forb.leakage_norm(wd_tan_scaled) if q_forb else 0.0, 8)
+    new_rep["attenuation_scale"] = round(scale, 6)
     return new_entry, new_rep, scale
 
 

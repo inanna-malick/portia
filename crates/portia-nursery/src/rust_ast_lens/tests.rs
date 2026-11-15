@@ -479,3 +479,28 @@ proptest! {
         prop_assert!(fin.episode_summary.unwrap().cleared);
     }
 }
+
+#[test]
+fn cst_extract_classifies_test_attributes_via_syn_path_segments() {
+    let src = r#"
+#[doc = "latest specification"]
+#[allow(dead_code, clippy::contest_name)]
+pub fn prod_fn() -> u32 {
+    todo!("implement prod_fn")
+}
+
+#[tokio::test]
+async fn async_suite_fn() {
+    assert_eq!(1, 1);
+}
+
+#[test_case(1 ; "base")]
+fn parameterized_fn(x: u32) {
+    let _ = x;
+}
+"#;
+    let outline = format_rust_ast_outline("attr_mod", src).expect("outline must parse");
+    assert!(outline.contains("[Fn `prod_fn`"), "prod_fn was misclassified as TestFn: {outline}");
+    assert!(outline.contains("[TestFn `async_suite_fn`"), "missing TestFn on #[tokio::test]: {outline}");
+    assert!(outline.contains("[TestFn `parameterized_fn`"), "missing TestFn on #[test_case]: {outline}");
+}

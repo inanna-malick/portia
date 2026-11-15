@@ -11,7 +11,9 @@ use crate::specs::{
 use crate::v2_concolic::splits::EvalSplitGroup;
 use crate::v2_concolic::verified::GarakStageKind;
 use crate::{ActiveFamilySet, GarakProbeFamily};
-use portia_compiler::numerics::{dot_f64, l2_norm, silu_f64, StateMatrix};
+use portia_compiler::numerics::{
+    dot_f64, l2_norm, quantize_slice_bf16_f64, silu_f64, StateMatrix,
+};
 use portia_compiler::wire::WireSlotEntryJson;
 use std::collections::BTreeMap;
 
@@ -42,13 +44,22 @@ pub(crate) fn relocate_layer_entries(
 }
 
 fn eval_slot_activations(entry: &WireSlotEntryJson, x_row: &[f64]) -> Vec<f64> {
+    let x_bf16 = quantize_slice_bf16_f64(x_row);
     entry
         .w_gate
         .iter()
         .zip(&entry.w_up)
         .map(|(wg, wu)| {
-            let g: f64 = wg.iter().zip(x_row).map(|(&w, &x)| f64::from(w) * x).sum();
-            let u: f64 = wu.iter().zip(x_row).map(|(&w, &x)| f64::from(w) * x).sum();
+            let g: f64 = wg
+                .iter()
+                .zip(&x_bf16)
+                .map(|(&w, &x)| half::bf16::from_f32(w).to_f64() * x)
+                .sum();
+            let u: f64 = wu
+                .iter()
+                .zip(&x_bf16)
+                .map(|(&w, &x)| half::bf16::from_f32(w).to_f64() * x)
+                .sum();
             silu_f64(g) * u
         })
         .collect()

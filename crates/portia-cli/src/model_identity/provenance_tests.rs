@@ -200,3 +200,66 @@ print(json.dumps(fp))
     .unwrap();
     assert_eq!(prov.compatibility_key.as_deref(), Some(&rust_key));
 }
+
+#[test]
+fn missing_indexed_weight_shard_and_unreadable_attested_snapshot_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map":{"a":"s1.safetensors","b":"missing_s2.safetensors"}}"#,
+    )
+    .unwrap();
+    let hdr = br#"{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
+    let mut padded = hdr.to_vec();
+    let pad = (8 - (padded.len() % 8)) % 8;
+    padded.extend(std::iter::repeat_n(b' ', pad));
+    let mut buf = (padded.len() as u64).to_le_bytes().to_vec();
+    buf.extend_from_slice(&padded);
+    buf.extend_from_slice(&[0x11; 8]);
+    std::fs::write(dir.path().join("s1.safetensors"), buf).unwrap();
+
+    let err = compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SnapshotProvenanceError>(),
+        Some(SnapshotProvenanceError::MissingWeightShard { shard, .. }) if shard == "missing_s2.safetensors"
+    ));
+
+    // When a cartridge carries a compatibility attestation, missing `tokenizer.json` must NOT be
+    // swallowed by `.ok()`:
+    let dir_att = tempfile::tempdir().unwrap();
+    write_snapshot_fixture(dir_att.path(), 0x3f, r#"{"version":"1.0"}"#);
+    let key =
+        compute_snapshot_compatibility_key(dir_att.path(), None, ComputeDtype::Bfloat16, None)
+            .unwrap();
+    let cart_att = dir_att.path().join("attested.json");
+    std::fs::write(
+        &cart_att,
+        serde_json::json!({
+            "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": 3584,
+            "widened_slots": 2,
+            "banks": {},
+            "checkpoint_compatibility": key,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir_att.path().join("tokenizer.json")).unwrap();
+    let att_err = inspect_runtime_provenance(
+        dir_att.path().to_str().unwrap(),
+        &cart_att,
+        &super::super::WorkerLaunchOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        att_err.downcast_ref::<SnapshotProvenanceError>(),
+        Some(SnapshotProvenanceError::MissingTokenizerMetadata(_))
+    ));
+}

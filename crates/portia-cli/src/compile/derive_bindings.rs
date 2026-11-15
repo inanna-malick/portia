@@ -113,13 +113,12 @@ fn partition_payload_indices_for_mode(
     })
 }
 
-pub(crate) fn derive_obligations_from_bindings(
+pub(crate) fn derive_orient_trunk_obligations(
     d: usize,
     layer: usize,
     active_modes: &[Mode],
     bindings: &[GuardedRuleStateBinding],
     mode_targets: Option<&BTreeMap<Mode, Vec<f64>>>,
-    payload_targets: Option<&BTreeMap<WireBankKey, Vec<f64>>>,
     target_policy: TargetReadoutPolicy,
 ) -> Result<Vec<PipeSlotObligationSpec>> {
     let mut obs = Vec::new();
@@ -174,32 +173,70 @@ pub(crate) fn derive_obligations_from_bindings(
             "No guarded regime rule had non-empty positive and negative/background coverage over the supplied `row_states` (active_modes={active_modes:?})"
         );
     }
-    if let Some(pmap) = payload_targets {
-        for (p_idx, &mode) in active_modes.iter().enumerate() {
-            let bank_key = WireBankKey(CartridgeBank::ModePayload(mode));
-            if let Some(vp) = checked_payload_target(pmap, bank_key, d)? {
-                let (pos, neg, bg) = partition_payload_indices_for_mode(mode, bindings)?;
-                let slot_lo = 32 + 2 * (p_idx % 16);
-                obs.push(PipeSlotObligationSpec {
-                    organ: None,
-                    readout_contrast: None,
-                    obligation_id: format!("payload_{}_col_l{layer}", mode.as_str().to_lowercase()),
-                    mount: MountTarget::resolved(MountPolicy::DynamicBank(
-                        CartridgeBank::ModePayload(mode),
-                    )),
-                    expected_mode: Some(mode),
-                    layer,
-                    slots: SlotRange::pair(slot_lo),
-                    positive_prompt_indices: pos,
-                    negative_prompt_indices: neg,
-                    background_prompt_indices: bg,
-                    v_target: vp.clone(),
-                    theta_rad: 0.72,
-                    gate_target: 3.5,
-                    gate_neg_target: -8.0,
-                });
-            }
+    Ok(obs)
+}
+
+pub(crate) fn derive_payload_obligations(
+    d: usize,
+    layer: usize,
+    active_modes: &[Mode],
+    bindings: &[GuardedRuleStateBinding],
+    payload_targets: &BTreeMap<WireBankKey, Vec<f64>>,
+) -> Result<Vec<PipeSlotObligationSpec>> {
+    let mut obs = Vec::new();
+    for (p_idx, &mode) in active_modes.iter().enumerate() {
+        let bank_key = WireBankKey(CartridgeBank::ModePayload(mode));
+        if let Some(vp) = checked_payload_target(payload_targets, bank_key, d)? {
+            let (pos, neg, bg) = partition_payload_indices_for_mode(mode, bindings)?;
+            let slot_lo = 32 + 2 * (p_idx % 16);
+            obs.push(PipeSlotObligationSpec {
+                organ: None,
+                readout_contrast: None,
+                obligation_id: format!("payload_{}_col_l{layer}", mode.as_str().to_lowercase()),
+                mount: MountTarget::resolved(MountPolicy::DynamicBank(
+                    CartridgeBank::ModePayload(mode),
+                )),
+                expected_mode: Some(mode),
+                layer,
+                slots: SlotRange::pair(slot_lo),
+                positive_prompt_indices: pos,
+                negative_prompt_indices: neg,
+                background_prompt_indices: bg,
+                v_target: vp.clone(),
+                theta_rad: 0.72,
+                gate_target: 3.5,
+                gate_neg_target: -8.0,
+            });
         }
+    }
+    Ok(obs)
+}
+
+pub(crate) fn derive_obligations_from_bindings(
+    d: usize,
+    layer: usize,
+    active_modes: &[Mode],
+    bindings: &[GuardedRuleStateBinding],
+    mode_targets: Option<&BTreeMap<Mode, Vec<f64>>>,
+    payload_targets: Option<&BTreeMap<WireBankKey, Vec<f64>>>,
+    target_policy: TargetReadoutPolicy,
+) -> Result<Vec<PipeSlotObligationSpec>> {
+    let mut obs = derive_orient_trunk_obligations(
+        d,
+        layer,
+        active_modes,
+        bindings,
+        mode_targets,
+        target_policy,
+    )?;
+    if let Some(pmap) = payload_targets {
+        obs.extend(derive_payload_obligations(
+            d,
+            layer,
+            active_modes,
+            bindings,
+            pmap,
+        )?);
     }
     Ok(obs)
 }

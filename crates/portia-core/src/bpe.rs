@@ -16,6 +16,7 @@ pub const TURN_PREFIX_MODE_OPEN_IDS: [u32; 3] = [58, 22098, 25];
 
 pub const TOKEN_SPACE: u32 = 220; // " "
 pub const TOKEN_CLOSE_BRACKET: u32 = 60; // "]"
+pub const TOKEN_NEWLINE: u32 = 198; // "\n"
 pub const TOKEN_DOUBLE_NEWLINE: u32 = 271; // "\n\n"
 
 /// Qwen3.5 ChatML & `<think>` single-token boundary IDs (`tokenizer_config.json`):

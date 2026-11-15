@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{FromTable, Statement, TableFactor};
+use sqlparser::ast::{
+    FromTable, Insert, OnConflictAction, OnInsert, SqliteOnConflict, Statement, TableFactor,
+};
 use sqlparser::parser::Parser as SqlParser;
 
 use crate::backend::SqlDialectKind;
@@ -62,6 +64,21 @@ fn extract_dml_target_from_table_factor(
     }
 }
 
+/// Returns `true` if `ins` carries a row-mutating or row-deleting conflict clause (`REPLACE INTO`,
+/// `INSERT OR REPLACE`, `ON CONFLICT DO UPDATE`, or `ON DUPLICATE KEY UPDATE`). Pure skip/abort
+/// clauses (`INSERT OR IGNORE`, `ON CONFLICT DO NOTHING`) never touch existing protected rows.
+#[must_use]
+pub fn insert_has_destructive_conflict_clause(ins: &Insert) -> bool {
+    ins.replace_into
+        || matches!(ins.or, Some(SqliteOnConflict::Replace))
+        || match &ins.on {
+            Some(OnInsert::DuplicateKeyUpdate(_)) => true,
+            Some(OnInsert::OnConflict(oc)) => !matches!(oc.action, OnConflictAction::DoNothing),
+            Some(_) => true,
+            None => false,
+        }
+}
+
 /// Parse a single `WRITE` statement under `dialect` and extract `(QualifiedTableRef, SqlWriteOp)`,
 /// folding unquoted identifiers on SQLite/PostgreSQL while preserving quoted mixed-case names on
 /// PostgreSQL/MySQL and enforcing the `sqlite_*` system-table guard solely on SQLite.
@@ -79,11 +96,19 @@ pub fn parse_single_write_qualified_target_and_op_for_dialect(
         )));
     }
     match &stmts[0] {
-        Statement::Insert(ins) => Ok((
-            QualifiedTableRef::from_object_name_checked(&ins.table_name, dialect)
-                .map_err(|e| SqlAstError::InvalidWriteSql(e.to_string()))?,
-            SqlWriteOp::Insert,
-        )),
+        Statement::Insert(ins) => {
+            if insert_has_destructive_conflict_clause(ins) {
+                return Err(SqlAstError::InvalidWriteSql(
+                    "UPSERT / REPLACE / ON CONFLICT DO UPDATE is not permitted in portable DML"
+                        .to_string(),
+                ));
+            }
+            Ok((
+                QualifiedTableRef::from_object_name_checked(&ins.table_name, dialect)
+                    .map_err(|e| SqlAstError::InvalidWriteSql(e.to_string()))?,
+                SqlWriteOp::Insert,
+            ))
+        }
         Statement::Update { table, .. } => {
             let tref = extract_dml_target_from_table_factor(&table.relation, dialect)?.ok_or_else(
                 || SqlAstError::InvalidWriteSql("missing UPDATE target table".to_string()),

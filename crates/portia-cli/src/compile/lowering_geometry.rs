@@ -9,7 +9,6 @@ use crate::compile::on_cursor::{
     sibling_strata_by_mount_layer,
 };
 use anyhow::{bail, Context, Result};
-use portia_compiler::discovery::discover_and_project_anti_echo;
 use portia_compiler::ir::{
     Circuit, DeltaNetActuation, DeltaNetWindow, GqaWindow, HeadPartition, HostSpan, Locus, Organ,
     PointerActuation,
@@ -230,19 +229,7 @@ pub(crate) fn build_v2_intent_and_geometry(
                         eff_ob.layer
                     )
                 })?;
-                if let Some(ds_block) = geom.downstream_mlps.get(&(eff_ob.layer + 1)) {
-                    let (u_safe, _, _) = discover_and_project_anti_echo(
-                        &rule_name,
-                        ds_block,
-                        &pos_res_mat,
-                        &unit_v,
-                        0.20,
-                        32,
-                    )?;
-                    eff_ob.v_target = u_safe;
-                } else {
-                    eff_ob.v_target = unit_v.clone();
-                }
+                eff_ob.v_target = unit_v.clone();
                 Organ::ResidualRotation {
                     layer: host_layer,
                     target_dir: unit_v,

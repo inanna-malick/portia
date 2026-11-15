@@ -147,7 +147,7 @@ pub enum Commands {
         input_json: PathBuf,
         /// Optional compile-time database target (`<path.sqlite | sqlite://... | postgres://... | mysql://...>`) for schema specialization.
         #[arg(long, value_name = "DB_TARGET")]
-        db: Option<PathBuf>,
+        db: Option<String>,
         #[arg(long)]
         regime_json: Option<PathBuf>,
         #[arg(long)]

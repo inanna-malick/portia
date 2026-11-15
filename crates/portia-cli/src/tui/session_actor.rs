@@ -6,8 +6,8 @@ use super::export_data::{export_observation_to_path, parse_row_display_limit_arg
 use super::snapshot::format_surfaced_error_note;
 use super::{InteractionItem, SidebarMode, TwoPaneTuiState};
 use crate::worker::{
-    run_live_worker_turn_sequence_streaming_cancellable_into, SessionRunError,
-    StdioQwenWorkerClient,
+    reset_interactive_sql_session, run_live_worker_turn_sequence_streaming_cancellable_into,
+    SessionRunError, StdioQwenWorkerClient,
 };
 use crate::{
     format_human_readable_session_events, parse_ask_user_reply_for_kind, parse_repl_command,
@@ -261,8 +261,17 @@ pub fn spawn_session_actor(
                                 push_snap(&tui_state);
                             }
                             ReplCommand::Reset => {
-                                tui_state.reset_conversation_context();
-                                needs_session_reset = true;
+                                if let Err(err) = reset_interactive_sql_session(
+                                    &mut driver,
+                                    &mut worker,
+                                    &mut tui_state,
+                                    &mut needs_session_reset,
+                                ) {
+                                    let (title, detail) = format_surfaced_error_note(&err);
+                                    tui_state
+                                        .interactions
+                                        .push(InteractionItem::HarnessNote { title, detail });
+                                }
                                 push_snap(&tui_state);
                             }
                             ReplCommand::TaskPrompt(task_prompt) => {
@@ -412,7 +421,7 @@ pub fn spawn_session_actor(
                                     let trimmed = log_path.trim();
                                     if !trimmed.is_empty() {
                                         let mut snap_copy = tui_state.clone();
-                                        snap_copy.show_debug_sidebar = true;
+                                        snap_copy.set_debug_sidebar(true);
                                         let _ = std::fs::write(
                                             trimmed,
                                             super::render_two_pane_tui_frame(

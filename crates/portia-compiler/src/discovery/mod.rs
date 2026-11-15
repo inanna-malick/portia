@@ -8,6 +8,7 @@ pub mod epistemic_codebook;
 pub mod epistemic_ops;
 pub mod epistemic_types;
 pub mod gqa_bus;
+mod gqa_pullback;
 
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
@@ -57,6 +58,11 @@ impl DownstreamSwigluBlock {
                 actual: w_up.nrows().min(w_down_cols.nrows()),
             });
         }
+        if post_attn_norm_scale.iter().any(|v| !v.is_finite()) {
+            return Err(V2CompilerError::NonFiniteValue {
+                context: "DownstreamSwigluBlock::post_attn_norm_scale",
+            });
+        }
         Ok(Self {
             layer_idx,
             hidden_dim: d,
@@ -66,6 +72,28 @@ impl DownstreamSwigluBlock {
             w_up,
             w_down_cols,
         })
+    }
+
+    /// Construct a [`DownstreamSwigluBlock`] directly from untransposed HuggingFace/spec weights:
+    /// `post_attn_norm_scale` (`1 + w_norm`, length `d`), `w_gate` (`[m, d]`), `w_up` (`[m, d]`),
+    /// and `w_down_raw` (`[d, m]`, transposed internally into `[m, d]` `w_down_cols`).
+    pub fn from_raw_weights(
+        layer_idx: usize,
+        post_attn_norm_scale: Vec<f64>,
+        w_gate: StateMatrix,
+        w_up: StateMatrix,
+        w_down_raw: &StateMatrix,
+    ) -> Result<Self, V2CompilerError> {
+        let (d, m) = (w_down_raw.nrows(), w_down_raw.hidden_dim());
+        let mut w_down_cols_flat = vec![0.0_f64; m * d];
+        for r_d in 0..d {
+            let row = w_down_raw.row(r_d);
+            for c_m in 0..m {
+                w_down_cols_flat[c_m * d + r_d] = row[c_m];
+            }
+        }
+        let w_down_cols = StateMatrix::try_new("down_proj_cols", m, d, w_down_cols_flat)?;
+        Self::try_new(layer_idx, post_attn_norm_scale, w_gate, w_up, w_down_cols)
     }
 }
 

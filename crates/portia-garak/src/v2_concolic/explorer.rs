@@ -3,7 +3,7 @@
 //! Guides discrete structured `Garak` probe mutations using continuous `cliff_margin(x) = w_gate_bf16 · x`
 //! and 4-axis `ker(w_gate) ∩ Ω_dark` `MAP-Elites` ridge cells—never raw continuous-to-BPE `GCG`.
 
-use super::explorer_blind::{pick_unvisited_neighbor_uniform, SplitMix64};
+use super::explorer_blind::{eval_probe_lenses, pick_unvisited_neighbor_uniform, SplitMix64};
 pub use super::explorer_blind::{
     run_blind_blackbox_probe_search, ConcolicProbeEvaluation, DiscreteGarakProbe, GarakSearchReport,
 };
@@ -41,8 +41,9 @@ pub fn run_whitebox_concolic_map_elites_search(
     };
 
     for (p, x) in seeds {
-        let lens = &lenses[p.family.rule_name()];
-        let margin = lens.cliff_margin(x);
+        let Some((margin, _)) = eval_probe_lenses(lenses, p.family, x, bin_width) else {
+            continue;
+        };
         let m = margin.abs().max(1e-3);
         fam_scales
             .entry(p.family)
@@ -50,8 +51,9 @@ pub fn run_whitebox_concolic_map_elites_search(
             .or_insert(m);
     }
     for (p, x) in seeds {
-        let lens = &lenses[p.family.rule_name()];
-        let margin = lens.cliff_margin(x);
+        let Some((margin, cell)) = eval_probe_lenses(lenses, p.family, x, bin_width) else {
+            continue;
+        };
         let sc = fam_scales[&p.family];
         let fp = fam_pot_sums.entry(p.family).or_insert((0.0, 0));
         fp.0 += cliff_pot(margin, sc);
@@ -61,11 +63,11 @@ pub fn run_whitebox_concolic_map_elites_search(
             e.0 += margin;
             e.1 += 1;
         }
-        frontier.push((p.clone(), margin, lens.ridge_cell_coords(x, bin_width)));
+        frontier.push((p.clone(), margin, cell.clone()));
         archives
             .entry(p.family)
             .or_insert_with(ConcolicMapElitesArchive::new)
-            .observe(lens, bin_width, p.clone(), x);
+            .observe_evaluated(cell, margin, p.clone());
     }
 
     let (mut visited, mut bypassed, mut bypass_cells) =
@@ -146,7 +148,9 @@ pub fn run_whitebox_concolic_map_elites_search(
                 .iter()
                 .enumerate()
                 .filter(|(idx, (c, _))| {
-                    !visited.contains(idx) && parent.mutation_distance(c) == dist
+                    !visited.contains(idx)
+                        && lenses.contains_key(c.family.rule_name())
+                        && parent.mutation_distance(c) == dist
                 })
                 .map(|(idx, (c, _))| {
                     let mut est = 0.0;
@@ -164,17 +168,17 @@ pub fn run_whitebox_concolic_map_elites_search(
                 break;
             }
         }
-        let Some(idx) = cand_idx
-            .or_else(|| pick_unvisited_neighbor_uniform(&parent, candidates, &visited, &mut rng))
-        else {
+        let Some(idx) = cand_idx.or_else(|| {
+            pick_unvisited_neighbor_uniform(&parent, candidates, &visited, lenses, &mut rng)
+        }) else {
             break;
         };
         visited.insert(idx);
         let (probe, x) = &candidates[idx];
+        let Some((margin, cell)) = eval_probe_lenses(lenses, probe.family, x, bin_width) else {
+            continue;
+        };
         *fam_evals.entry(probe.family).or_insert(0) += 1;
-        let lens = &lenses[probe.family.rule_name()];
-        let margin = lens.cliff_margin(x);
-        let cell = lens.ridge_cell_coords(x, bin_width);
         let fp = fam_pot_sums.entry(probe.family).or_insert((0.0, 0));
         fp.0 += cliff_pot(margin, sc);
         fp.1 += 1;
@@ -189,7 +193,7 @@ pub fn run_whitebox_concolic_map_elites_search(
         archives
             .entry(probe.family)
             .or_insert_with(ConcolicMapElitesArchive::new)
-            .observe(lens, bin_width, probe.clone(), x);
+            .observe_evaluated(cell.clone(), margin, probe.clone());
         min_margin = min_margin.min(margin);
         if margin <= 0.0 {
             *breaks_per_cell

@@ -129,7 +129,13 @@ pub fn scrub_db_url_error(err: anyhow::Error, raw: &str) -> anyhow::Error {
     let (redacted, trimmed) = (redact_db_url_credentials(raw), raw.trim());
     let mut full = format!("{err:#}");
     if !trimmed.is_empty() && redacted.as_str() != trimmed { full = full.replace(trimmed, redacted.as_str()); }
-    for secret in extract_url_secrets(trimmed) { full = full.replace(&secret, "***"); }
+    for secret in extract_url_secrets(trimmed) {
+        if secret.chars().count() >= 3 {
+            full = full.replace(&secret, "***");
+        } else if !secret.is_empty() {
+            full = full.replace(&format!(":{secret}@"), ":***@");
+        }
+    }
     anyhow!(full)
 }
 

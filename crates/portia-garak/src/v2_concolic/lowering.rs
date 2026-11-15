@@ -11,17 +11,19 @@ use crate::v2_concolic::intent_build::{
 };
 use crate::v2_concolic::splits::{prepare_garak_v2_inputs, PreparedGarakStages};
 use crate::v2_concolic::verified::{
-    audit_stage_gates_and_cold_splits, GarakReceiptContext, GarakStageKind, VerifiedStagePlan,
+    audit_stage_gates_and_cold_splits, collect_all_stage_diagnostics, GarakReceiptContext,
+    GarakStageKind, VerifiedStagePlan,
 };
 use crate::v2_concolic::{CompiledGarakV2Output, GarakV2GeometryExtras};
 use portia_compiler::ir::scope_types::{ScopedCircuit, StaticPermanentScope};
 use portia_compiler::ir::HeadPartition;
 use portia_compiler::lowering::{
-    compile_circuit, CaptureRegistry, CaptureStageProvenance, ModelGeometryTables,
+    compile_scoped_circuit, CaptureRegistry, CaptureStageProvenance, ModelGeometryTables,
 };
 use portia_compiler::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireCartridgeManifestJson,
 };
+use portia_compiler::V2CompilerError;
 use portia_core::{BaseIntermediateSize, LayerIndex, PhysicalSlotIndex};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,14 +57,15 @@ pub fn lower_and_compile_garak_v2(
 
     let prepared = prepare_garak_v2_inputs(spec)?;
     let (d, base_m) = (prepared.hidden_dim, spec.base_intermediate_size);
+    let slot_span = 2 * families.len();
     let raw_offset = spec.slot_offset.unwrap_or(base_m);
     let (rel_lo_typed, abs_lo_typed) =
         PhysicalSlotIndex::resolve_flexible_boundary(raw_offset, BaseIntermediateSize(base_m));
     let (rel_lo, abs_lo) = (rel_lo_typed.get(), abs_lo_typed.get());
-    let (rel_hi, abs_hi) = (rel_lo + 8, abs_lo + 8);
+    let (rel_hi, abs_hi) = (rel_lo + slot_span, abs_lo + slot_span);
     let widened_slots = spec
         .widened_slots
-        .unwrap_or_else(|| if rel_lo == 0 { 8 } else { rel_hi.max(128) });
+        .unwrap_or_else(|| if rel_lo == 0 { slot_span } else { rel_hi.max(128) });
     if rel_hi > widened_slots {
         return Err(GarakSolverError::SlotOffsetOutOfBounds { rel_lo, rel_hi, widened_slots });
     }
@@ -88,15 +91,6 @@ pub fn lower_and_compile_garak_v2(
             let gqa = extras
                 .gqa_layer
                 .or(prepared.spec_gqa_layer)
-                .or_else(|| {
-                    pointer
-                        .gqa_layer
-                        .as_ref()
-                        .map(|g| crate::v2_concolic::readout_ds::gqa_layer_from_spec(g, d))
-                        .transpose()
-                        .ok()
-                        .flatten()
-                })
                 .ok_or_else(|| GarakSolverError::InvalidSplit {
                     name: "gqa_layer".into(),
                     reason: "TwoStagePointerThenStance requires GQA layer geometry".into(),
@@ -156,8 +150,34 @@ pub fn lower_and_compile_garak_v2(
         deltanet_layers: BTreeMap::new(),
     };
 
-    let program = compile_circuit(&scoped.circuit, &registry, &geom)
-        .map_err(|e| GarakSolverError::ManifestIntegrity(format!("portia-compiler: {e}")))?;
+    let layer_key = LayerIndex::new(spec.target_layer_idx);
+    let program = match compile_scoped_circuit(&scoped, &registry, &geom) {
+        Ok(p) => p,
+        Err(V2CompilerError::LeakCeilingExceeded {
+            actual,
+            ceiling,
+            manifest,
+        }) => {
+            let (diag_max, diagnostics) = collect_all_stage_diagnostics(
+                &manifest,
+                &prepared.stages,
+                pointer_meta,
+                layer_key,
+                rel_lo,
+                &families,
+            )?;
+            return Err(GarakSolverError::GuardLeakageV2Exceeded {
+                actual: actual.max(diag_max),
+                ceiling,
+                diagnostics,
+            });
+        }
+        Err(e) => {
+            return Err(GarakSolverError::ManifestIntegrity(format!(
+                "portia-compiler: {e}"
+            )))
+        }
+    };
 
     let rcpt = program.manifest.bisimulation_receipt.as_ref().ok_or_else(|| {
         GarakSolverError::ManifestIntegrity("missing bisimulation_receipt from compile_circuit".into())
@@ -178,23 +198,23 @@ pub fn lower_and_compile_garak_v2(
             rcpt.compute_acceptance().organs_passed(),
         )));
     }
-    let stance_caps = prepared.stages.stance();
-    let layer_key = LayerIndex::new(spec.target_layer_idx);
-    if rcpt.max_negative_swiglu_leak_l2 > guard_ceiling {
-        let w = program.manifest.permanent_static.get(&layer_key).ok_or_else(|| {
-            GarakSolverError::ManifestIntegrity(format!("missing permanent_static layer {layer_key}"))
-        })?;
-        let diagnostics = crate::v2_concolic::audit::audit_gates_and_cold_splits(
-            GarakStageKind::Stance, &relocate_layer_entries(w, rel_lo), &families,
-            stance_caps.lang_nuisance.as_deref(), &stance_caps.slot3_neg_fit_splits, &stance_caps.eval_groups,
-        )?.slot_diagnostics;
+    let (all_diag_max, all_diagnostics) = collect_all_stage_diagnostics(
+        &program.manifest,
+        &prepared.stages,
+        pointer_meta,
+        layer_key,
+        rel_lo,
+        &families,
+    )?;
+    if rcpt.max_negative_swiglu_leak_l2.max(all_diag_max) > guard_ceiling {
         return Err(GarakSolverError::GuardLeakageV2Exceeded {
-            actual: rcpt.max_negative_swiglu_leak_l2,
+            actual: rcpt.max_negative_swiglu_leak_l2.max(all_diag_max),
             ceiling: guard_ceiling,
-            diagnostics,
+            diagnostics: all_diagnostics,
         });
     }
 
+    let stance_caps = prepared.stages.stance();
     let live = families.len();
     let wire_entries = program.manifest.permanent_static.get(&layer_key).ok_or_else(|| {
         GarakSolverError::ManifestIntegrity(format!("missing permanent_static layer {layer_key}"))

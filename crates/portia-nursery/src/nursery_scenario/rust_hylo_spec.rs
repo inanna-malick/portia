@@ -314,9 +314,6 @@ pub fn evaluate_nursery_candidate_with_rustc(
     leaf_patches: &[(String, String)],
 ) -> (bool, String) {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
 
     let merged_source = match crate::rust_ast_lens::hylo_octo_merge_rust_holes(
         &spec.ast_valid_token_zero_skeleton,
@@ -326,19 +323,16 @@ pub fn evaluate_nursery_candidate_with_rustc(
         Err(err) => return (false, format!("AST splice failed: {err}")),
     };
 
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "portia_nursery_rustc_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
-        return (false, format!("failed to create tempdir: {err}"));
-    }
-    let src_path = tmp_dir.join("lib.rs");
-    let bin_path = tmp_dir.join("cleanroom_test_bin");
+    let tmp_dir = match tempfile::Builder::new()
+        .prefix("portia_nursery_rustc_")
+        .tempdir()
+    {
+        Ok(dir) => dir,
+        Err(err) => return (false, format!("failed to create tempdir: {err}")),
+    };
+    let src_path = tmp_dir.path().join("lib.rs");
+    let bin_path = tmp_dir.path().join("cleanroom_test_bin");
     if let Err(err) = std::fs::write(&src_path, &merged_source) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return (false, format!("failed to write lib.rs: {err}"));
     }
 
@@ -355,20 +349,14 @@ pub fn evaluate_nursery_candidate_with_rustc(
     }
     let compile_out = match cmd.arg(&src_path).arg("-o").arg(&bin_path).output() {
         Ok(out) => out,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return (false, format!("failed to invoke rustc: {err}"));
-        }
+        Err(err) => return (false, format!("failed to invoke rustc: {err}")),
     };
     if !compile_out.status.success() {
         let stderr = String::from_utf8_lossy(&compile_out.stderr).to_string();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return (false, stderr);
     }
 
-    let test_out = Command::new(&bin_path).output();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    match test_out {
+    match Command::new(&bin_path).output() {
         Ok(out) if out.status.success() => (
             true,
             String::from_utf8_lossy(&out.stdout).trim().to_string(),

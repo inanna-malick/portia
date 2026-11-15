@@ -7,14 +7,13 @@
 use super::gui_form::McpAskGuiForm;
 use crate::driver::{AskInteractionMode, AskPromptKind, SqlExecutionLimitHit, TableSchemaInfo};
 use crate::worker::protocol::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
-pub use crate::worker::{CartridgeSelection, MountedCartridgeState};
-use crate::worker::{SessionEvent, SessionRunError};
+pub use crate::worker::{CartridgeSelection, MountedCartridgeState, TurnCycleDetector};
+use crate::worker::SessionEvent;
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
 use portia_sql::RedactedDbDisplay;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -66,50 +65,6 @@ pub struct McpServerCliArgs {
 
 pub use super::workspace::redact_db_url_credentials;
 
-/// Cycle detector preserved across `[MODE: ASK]` coroutine pause/resume boundaries.
-#[derive(Debug, Default)]
-pub struct McpTurnCycleDetector {
-    epoch: Option<(u64, StewardAuthState)>,
-    seen: BTreeMap<(Mode, String), usize>,
-}
-
-impl McpTurnCycleDetector {
-    pub fn new_input(&mut self) {
-        self.seen.clear();
-    }
-
-    pub fn allow_post_write_verification_reads(&mut self) {
-        self.seen.retain(|(mode, _), _| *mode != Mode::Read);
-    }
-
-    pub fn observe(
-        &mut self,
-        mode: Mode,
-        payload: &str,
-        version: u64,
-        steward_auth: StewardAuthState,
-        turn: usize,
-    ) -> std::result::Result<(), SessionRunError> {
-        let current_epoch = (version, steward_auth);
-        if self.epoch != Some(current_epoch) {
-            self.seen.clear();
-            self.epoch = Some(current_epoch);
-        }
-        let key = (mode, payload.trim().to_string());
-        if let Some(&first_turn) = self.seen.get(&key) {
-            return Err(SessionRunError::RepeatedTurn {
-                first_turn,
-                repeated_turn: turn,
-                mode,
-                payload: key.1,
-                state_version: version,
-            });
-        }
-        self.seen.insert(key, turn);
-        Ok(())
-    }
-}
-
 /// Active multi-turn OODA task state held across turns and `[MODE: ASK]` suspensions.
 #[derive(Debug)]
 pub struct PendingOodaTask {
@@ -118,7 +73,7 @@ pub struct PendingOodaTask {
     pub base_tui_turn_idx: usize,
     pub next_turn_idx: usize,
     pub db_version_before: u64,
-    pub cycles: McpTurnCycleDetector,
+    pub cycles: TurnCycleDetector,
     pub task_events: Vec<SessionEvent>,
     pub task_mounted_banks: Vec<String>,
 }
@@ -328,6 +283,7 @@ impl SubagentTurnTraceEntry {
 pub struct SubagentSpawnReceipt {
     pub agent_id: SubagentId,
     pub label: String,
+    pub dialect: String,
     pub db_path: RedactedDbDisplay,
     pub working_db_path: RedactedDbDisplay,
     pub isolated_db_copy: bool,

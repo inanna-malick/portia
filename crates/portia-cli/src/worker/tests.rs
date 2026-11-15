@@ -964,6 +964,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     //    subsequent tokens within the same phase:
     let all_tables = vec!["oncall_sre_roster".to_string()];
     let epistemic_cart = portia_sql::EpistemicSqlGrammarCartridge {
+        dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &all_tables,
         catalog: portia_sql::CatalogDiscovery::Undiscovered,
         steward: portia_sql::StewardWindow::default(),
@@ -1901,5 +1902,100 @@ fn capture_boundary_round_trips_all_python_wire_tags_and_weight_geometry_seriali
         WorkerResponse::UnknownOp {
             op: "begin_task".to_string()
         }
+    );
+}
+
+#[test]
+fn runtime_metadata_deserializes_available_banks_and_stdio_transport_heals_double_newline_to_198() {
+    let meta_with_banks: WorkerResponse = serde_json::from_str(
+        r#"{
+            "status": "runtime_metadata",
+            "provenance": {
+                "requested_model": "Qwen/Qwen3.5-0.8B-Base"
+            },
+            "available_banks": ["OrientTrunk", "ModePlan:Read", "ModePayload:Read"]
+        }"#,
+    )
+    .unwrap();
+    match meta_with_banks {
+        WorkerResponse::RuntimeMetadata {
+            available_banks, ..
+        } => {
+            assert_eq!(
+                available_banks,
+                std::collections::BTreeSet::from([
+                    CartridgeBank::OrientTrunk,
+                    CartridgeBank::ModePlan(Mode::Read),
+                    CartridgeBank::ModePayload(Mode::Read),
+                ])
+            );
+        }
+        other => panic!("expected RuntimeMetadata, got {other:?}"),
+    }
+
+    // Verify double-newline `tid = 271` (`"\n\n"`) at the end of `PlanBody` consumes healed `198`
+    // (`TOKEN_NEWLINE`) and records `[198]` + `"\n"` in `CompletedRelayTurn.spans`:
+    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+    let captured_reqs = tempfile::NamedTempFile::new().unwrap();
+    let mock_py = r#"import json, sys
+log_path = sys.argv[1]
+steps = iter([
+    (18104, " READ", [18104]),
+    (60, "]", [60]),
+    (501, " Check", [501]),
+    (271, "\n\n", [271]),
+    (4703, "SELECT 1;", [4703]),
+    (198, "\n</sql>", [198]),
+])
+with open(log_path, "w") as lf:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        lf.write(json.dumps(req) + "\n")
+        lf.flush()
+        op = req["op"]
+        if op == "prefill":
+            resp = {"status": "prefilled", "token_ids": [10, 11]}
+        elif op == "sample_token":
+            tid, piece, tids = next(steps)
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+        elif op == "consume_token":
+            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        else:
+            resp = {"status": "prefilled", "token_ids": []}
+        print(json.dumps(resp), flush=True)
+"#;
+    std::fs::write(mock_worker.path(), mock_py).unwrap();
+    let cmd = format!(
+        "python3 {:?} {:?}",
+        mock_worker.path(),
+        captured_reqs.path()
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
+    let completed = worker
+        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .unwrap();
+    let healed_span = completed
+        .spans
+        .iter()
+        .find(|s| s.phase == portia_core::relay::RelayPhase::PlanBody && s.text == "\n")
+        .expect("expected healed single-newline PlanBody closing span");
+    assert_eq!(healed_span.token_ids, vec![198]);
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(captured_reqs.path())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let consumed_tids: Vec<u64> = logged
+        .iter()
+        .filter(|r| r["op"] == "consume_token")
+        .map(|r| r["token_id"].as_u64().unwrap())
+        .collect();
+    assert!(
+        consumed_tids.contains(&198) && !consumed_tids.contains(&271),
+        "worker consume_token must receive healed tid=198 instead of raw 271, got {consumed_tids:?}"
     );
 }

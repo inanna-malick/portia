@@ -170,6 +170,7 @@ impl LiveSqlSessionDriver {
             portia_sql::CatalogDiscovery::Undiscovered
         };
         let cart = portia_sql::EpistemicSqlGrammarCartridge {
+            dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
             steward: portia_sql::StewardWindow {
@@ -221,9 +222,18 @@ impl LiveSqlSessionDriver {
         let mut snapshot = BTreeMap::new();
         for sc in schemas {
             let q = format!("SELECT * FROM {}", dialect.quote_ident(&sc.table_name));
-            let Ok(out) = self.backend.query_readonly(&q, budget, None) else {
-                continue;
-            };
+            let out = self.backend.query_readonly(&q, budget, None).map_err(|e| {
+                anyhow::anyhow!(
+                    "database_snapshot query failed on table `{}`: {e}",
+                    sc.table_name
+                )
+            })?;
+            if let Some(hit) = out.limit_hit {
+                anyhow::bail!(
+                    "database_snapshot truncated on table `{}` ({hit:?}); refusing partial snapshot",
+                    sc.table_name
+                );
+            }
             let mut rows_out: Vec<SqlRow> = out
                 .rows
                 .into_iter()

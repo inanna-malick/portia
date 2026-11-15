@@ -9,7 +9,6 @@ use crate::driver::{
 };
 use anyhow::Result;
 use portia_core::{Mode, StewardAuthState};
-use portia_sql::SqlDialectKind;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -177,9 +176,74 @@ fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_
     }
 }
 
+/// Canonicalized `<tool_response>` observation wire chunk wrapping [`LotlNormalizedWireChunk`].
+///
+/// Constructed exclusively via [`LotlNormalizedWireChunk::normalize`] inside
+/// [`format_observation_wire_chunk`] so PyTorch KV prefill, `TwoPaneTuiState` context spans,
+/// JSONL trace logs, and MCP `dump_context_window` forensics all share one projection-ordered
+/// normalized string (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ObservationWireChunk(portia_core::LotlNormalizedWireChunk);
+
+impl ObservationWireChunk {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub fn as_lotl(&self) -> &portia_core::LotlNormalizedWireChunk {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_lotl(self) -> portia_core::LotlNormalizedWireChunk {
+        self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_inner()
+    }
+}
+
+impl std::ops::Deref for ObservationWireChunk {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for ObservationWireChunk {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Display for ObservationWireChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
+impl From<ObservationWireChunk> for portia_core::LotlNormalizedWireChunk {
+    fn from(chunk: ObservationWireChunk) -> Self {
+        chunk.0
+    }
+}
+
+impl From<ObservationWireChunk> for String {
+    fn from(chunk: ObservationWireChunk) -> Self {
+        chunk.0.into_inner()
+    }
+}
+
 /// Format an environment or inquirer observation into `<|im_start|>user\n<tool_response>...`,
+/// canonicalized once through [`portia_core::LotlNormalizedWireChunk::normalize`] while
 /// preserving exact SQL `SELECT` projection column order via `serde_json::Map`.
-pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> {
+pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<ObservationWireChunk> {
     let mut seen_cols = BTreeSet::new();
     let has_duplicate_columns = obs.columns.iter().any(|c| !seen_cols.insert(c.as_str()));
     let total_rows = obs.rows.len();
@@ -287,16 +351,23 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
     };
 
     let obs_json = serde_json::to_string(&payload)?;
-    Ok(format!("<|im_start|>user\n<tool_response>\n{obs_json}\n</tool_response><|im_end|>\n"))
+    let raw = format!("<|im_start|>user\n<tool_response>\n{obs_json}\n</tool_response><|im_end|>\n");
+    Ok(ObservationWireChunk(
+        portia_core::LotlNormalizedWireChunk::normalize(&raw, Some(obs.mode)),
+    ))
 }
 
 /// Alias for [`format_observation_wire_chunk`].
-pub fn format_driver_observation_for_worker(obs: &DriverObservation) -> Result<String> {
+pub fn format_driver_observation_for_worker(
+    obs: &DriverObservation,
+) -> Result<ObservationWireChunk> {
     format_observation_wire_chunk(obs)
 }
 
-/// Format a compact, rule-free ANSI SQL schema signature of all tables and columns.
+/// Format a compact, rule-free SQL schema signature of all tables and columns using the active
+/// session driver's [`SqlDialectKind`] identifier quoting.
 pub fn format_live_schema_summary(driver: &LiveSqlSessionDriver) -> Result<String> {
+    let dialect = driver.dialect();
     let tables = driver.inspect_schema_metadata()?;
     if tables.is_empty() {
         return Ok("[Tables: (none)]".to_string());
@@ -304,8 +375,12 @@ pub fn format_live_schema_summary(driver: &LiveSqlSessionDriver) -> Result<Strin
     Ok(tables
         .into_iter()
         .map(|tbl| {
-            let cols: Vec<String> = tbl.columns.iter().map(|c| SqlDialectKind::Sqlite.quote_ident(&c.name)).collect();
-            format!("[Table {} ({})]", SqlDialectKind::Sqlite.quote_ident(&tbl.table_name), cols.join(", "))
+            let cols: Vec<String> = tbl
+                .columns
+                .iter()
+                .map(|c| dialect.quote_ident(&c.name))
+                .collect();
+            format!("[Table {} ({})]", dialect.quote_ident(&tbl.table_name), cols.join(", "))
         })
         .collect::<Vec<_>>()
         .join("\n"))

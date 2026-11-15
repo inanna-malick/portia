@@ -69,3 +69,33 @@ fn failed_postgres_or_mysql_urls_never_fall_back_to_local_sqlite_file() {
         assert!(!msg.contains("encoded_key_secret"), "leaked query secret in {msg}");
     }
 }
+
+#[test]
+fn open_mcp_session_driver_rejects_missing_local_sqlite_file_without_creating_empty_db() {
+    let td = tempfile::tempdir().unwrap();
+    let missing = td.path().join("mistyped_nonexistent.sqlite");
+    assert!(!missing.exists());
+
+    for access in [
+        DbAccessMode::ReadOnly,
+        DbAccessMode::ReadWrite { max_write_rows: 10 },
+    ] {
+        let err = match open_mcp_session_driver(&missing.display().to_string(), false, access) {
+            Ok(_) => panic!("expected missing SQLite file to fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("SQLite database file not found"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !missing.exists(),
+            "open_mcp_session_driver must never create an empty SQLite file on disk"
+        );
+    }
+
+    // `:memory:` still opens cleanly without any filesystem path:
+    let mem_drv = open_mcp_session_driver(":memory:", false, DbAccessMode::ReadOnly)
+        .expect(":memory: target must open cleanly");
+    assert_eq!(mem_drv.dialect().as_str(), "sqlite");
+}

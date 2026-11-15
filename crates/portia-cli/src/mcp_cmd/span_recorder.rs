@@ -24,11 +24,6 @@ pub(super) fn record_unique_bank(banks: &mut Vec<String>, bank: CartridgeBank) {
 }
 
 impl ManagedSqlSubagent {
-    #[must_use]
-    pub fn resolve_prefill_bank(&self, seg: PrefillSegmentKind) -> CartridgeBank {
-        self.worker.mounted_cartridge().resolve_prefill_bank(seg)
-    }
-
     pub fn drain_captured_l2_norms(&mut self) -> Vec<f64> {
         self.worker
             .take_captured_pre_mlp_trace()
@@ -108,8 +103,8 @@ impl ManagedSqlSubagent {
         };
         let schema_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
         let user_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-        let schema_mounted = self.resolve_prefill_bank(PrefillSegmentKind::Schema);
-        let user_mounted = self.resolve_prefill_bank(PrefillSegmentKind::User);
+        let schema_mounted = self.worker.resolve_runtime_bank(schema_phase);
+        let user_mounted = self.worker.resolve_runtime_bank(user_phase);
 
         if let (Some(s_open), Some(s_close_rel)) = (
             envelope.find("<schema>"),
@@ -178,15 +173,15 @@ impl ManagedSqlSubagent {
         obs: &DriverObservation,
         mounted_banks: &mut Vec<String>,
     ) -> Result<()> {
-        let raw_chunk = format_observation_wire_chunk(obs)?;
-        let chunk = LotlNormalizedWireChunk::normalize(&raw_chunk, Some(obs.mode));
+        let obs_chunk = format_observation_wire_chunk(obs)?;
+        let raw_chunk = obs_chunk.as_str().to_string();
         let obs_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let obs_mounted = self.resolve_prefill_bank(PrefillSegmentKind::ToolObs);
+        let obs_mounted = self.worker.resolve_runtime_bank(obs_phase);
         let _ = self.worker.take_captured_pre_mlp_trace();
         let tids = self.worker.prefill_chunk_typed(
             obs_mounted,
             PenOwner::HarnessPen,
-            chunk,
+            obs_chunk.into_lotl(),
             KvPrefillDisposition::AppendIntraTurnKv,
         )?;
         let norms = self.drain_captured_l2_norms();

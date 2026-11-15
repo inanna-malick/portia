@@ -198,6 +198,15 @@ pub enum V2CompilerError {
         reason: String,
     },
 
+    #[error(
+        "bisimulation off-cursor SwiGLU leak ({actual:.6}) exceeded ceiling ({ceiling:.6})"
+    )]
+    LeakCeilingExceeded {
+        actual: f64,
+        ceiling: f64,
+        manifest: Box<crate::wire::WireCartridgeManifestJson>,
+    },
+
     #[error("wire serialization / bisimulation error: {0}")]
     WireIntegrity(String),
 }

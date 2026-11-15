@@ -1290,13 +1290,23 @@ def build_matched_sham_c1_manifest(
             sham_frame = build_submerged_fiber_frame(
                 pos_res, sham_dir, float(meta["theta_rad"]), q_forb=q_forb
             )
-            w_down_rad = quantize_and_polish_bf16_nullspace(
-                sham_frame.scaled_radial_down(float(meta["mean_act_rad"])), q_forb, 3
-            )
-            w_down_tan = quantize_and_polish_bf16_nullspace(
-                sham_frame.scaled_tangential_down(float(meta["mean_signed_act_tan"])), q_forb, 3
-            )
             real_w_down = torch.tensor(entry["w_down"], dtype=torch.float64)
+            raw_sham_cols = [
+                sham_frame.scaled_radial_down(float(meta["mean_act_rad"])),
+                sham_frame.scaled_tangential_down(float(meta["mean_signed_act_tan"])),
+            ]
+            polished_cols: list[torch.Tensor] = []
+            for col_idx, raw_col in enumerate(raw_sham_cols):
+                proj_col = q_forb.project_out(raw_col) if q_forb is not None else raw_col.clone()
+                real_col_norm = float(real_w_down[:, col_idx].norm().item())
+                proj_col_norm = float(proj_col.norm().item())
+                if real_col_norm > 0.0 and proj_col_norm > 0.0:
+                    proj_col = proj_col * (real_col_norm / proj_col_norm)
+                elif real_col_norm == 0.0:
+                    proj_col = torch.zeros_like(proj_col)
+                polished_cols.append(quantize_and_polish_bf16_nullspace(proj_col, q_forb, 3))
+
+            w_down_rad, w_down_tan = polished_cols[0], polished_cols[1]
             sham_w_down = torch.stack([w_down_rad, w_down_tan], dim=1)
             entry["w_down"] = sham_w_down.tolist()
 

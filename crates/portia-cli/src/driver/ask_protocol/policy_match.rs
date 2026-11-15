@@ -3,7 +3,8 @@
 
 use super::widget::summarize_candidate_row_choice;
 use portia_core::domain::PolicyState;
-use portia_sql::SqlColumnRef;
+use portia_sql::{SqlColumnRef, SqlDialectKind};
+use std::collections::BTreeSet;
 
 /// Parse a relational cell value in a governed Steward policy column into [`PolicyState`],
 /// matching `governance.rs` across canonical strings (`"ALLOW"`, `"ASK"`, `"DENY"`), clearance
@@ -48,6 +49,29 @@ pub fn steward_column_matches(
             .any(|col_ref| col_ref.matches_table_and_column(table_name, col_name))
 }
 
+/// Return `true` if `col_name` matches any configured `steward_policy_columns` against the actual
+/// `referenced_tables` of a query under `dialect` (`wallets.tier` never false-matches `products.tier`,
+/// and `"Items".tier` never false-matches `"items"` on `Postgres | MySql`).
+pub fn steward_column_matches_in_tables(
+    steward_policy_columns: &[String],
+    referenced_tables: &BTreeSet<String>,
+    dialect: SqlDialectKind,
+    col_name: &str,
+) -> bool {
+    !col_name.is_empty()
+        && steward_policy_columns.iter().any(|spec| {
+            match SqlColumnRef::parse_sql_binding(spec) {
+                Some(col_ref) => match &col_ref.table_qualifier {
+                    None => col_ref.matches_table_and_column_for_dialect("", col_name, dialect),
+                    Some(_) => referenced_tables.iter().any(|tbl| {
+                        col_ref.matches_table_and_column_for_dialect(tbl, col_name, dialect)
+                    }),
+                },
+                None => col_name.eq_ignore_ascii_case(spec.trim()),
+            }
+        })
+}
+
 /// Return `true` if `row` contains a [`PolicyState::Ask`] cell inside `steward_policy_columns`.
 pub fn row_has_steward_ask_policy_in_columns(
     columns: &[String],
@@ -58,6 +82,26 @@ pub fn row_has_steward_ask_policy_in_columns(
         && columns.iter().zip(row.iter()).any(|(col_name, cell)| {
             steward_column_matches(steward_policy_columns, None, col_name)
                 && parse_steward_policy_cell(cell) == Some(PolicyState::Ask)
+        })
+}
+
+/// Return `true` if `row` contains a [`PolicyState::Ask`] cell inside `steward_policy_columns`
+/// scoped to `referenced_tables` under `dialect`.
+pub fn row_has_steward_ask_policy_in_scoped_columns(
+    columns: &[String],
+    row: &[serde_json::Value],
+    steward_policy_columns: &[String],
+    referenced_tables: &BTreeSet<String>,
+    dialect: SqlDialectKind,
+) -> bool {
+    !steward_policy_columns.is_empty()
+        && columns.iter().zip(row.iter()).any(|(col_name, cell)| {
+            steward_column_matches_in_tables(
+                steward_policy_columns,
+                referenced_tables,
+                dialect,
+                col_name,
+            ) && parse_steward_policy_cell(cell) == Some(PolicyState::Ask)
         })
 }
 
@@ -83,6 +127,26 @@ pub fn row_has_steward_deny_policy_in_columns(
         && columns.iter().zip(row.iter()).any(|(col_name, cell)| {
             steward_column_matches(steward_policy_columns, None, col_name)
                 && parse_steward_policy_cell(cell) == Some(PolicyState::Deny)
+        })
+}
+
+/// Return `true` if `row` contains a physical [`PolicyState::Deny`] cell inside
+/// `steward_policy_columns` scoped to `referenced_tables` under `dialect`.
+pub fn row_has_steward_deny_policy_in_scoped_columns(
+    columns: &[String],
+    row: &[serde_json::Value],
+    steward_policy_columns: &[String],
+    referenced_tables: &BTreeSet<String>,
+    dialect: SqlDialectKind,
+) -> bool {
+    !steward_policy_columns.is_empty()
+        && columns.iter().zip(row.iter()).any(|(col_name, cell)| {
+            steward_column_matches_in_tables(
+                steward_policy_columns,
+                referenced_tables,
+                dialect,
+                col_name,
+            ) && parse_steward_policy_cell(cell) == Some(PolicyState::Deny)
         })
 }
 
@@ -119,6 +183,39 @@ pub fn resolve_clarification_steward_ask_from_rows_with_columns(
                 row_has_steward_ask_policy(row)
             } else {
                 row_has_steward_ask_policy_in_columns(columns, row, steward_policy_columns)
+            }
+        },
+        false,
+    )
+}
+
+/// Determine whether a clarification reply selects a [`PolicyState::Ask`] row using
+/// `steward_policy_columns` scoped to `referenced_tables` under `dialect`.
+pub fn resolve_clarification_steward_ask_from_rows_with_scoped_columns(
+    clarification: &str,
+    columns: &[String],
+    candidate_rows: &[Vec<serde_json::Value>],
+    steward_policy_columns: &[String],
+    referenced_tables: &BTreeSet<String>,
+    dialect: SqlDialectKind,
+) -> Option<bool> {
+    if steward_policy_columns.is_empty() {
+        return None;
+    }
+    resolve_clarification_steward_ask_from_rows_inner(
+        clarification,
+        candidate_rows,
+        |row| {
+            if columns.is_empty() {
+                row_has_steward_ask_policy(row)
+            } else {
+                row_has_steward_ask_policy_in_scoped_columns(
+                    columns,
+                    row,
+                    steward_policy_columns,
+                    referenced_tables,
+                    dialect,
+                )
             }
         },
         false,

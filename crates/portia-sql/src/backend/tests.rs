@@ -239,12 +239,21 @@ fn pass4_multiset_upserts_triggers_cascades_schema_qualification_and_pragma_ban(
     ).unwrap();
     let cols = vec!["policy".to_string()];
 
-    // #1a & #1b: DENY upsert fails even with grant; ASK upsert fails without grant and commits with grant.
-    let deny_up = db.execute_guarded_write("INSERT INTO items VALUES(1,'changed','DENY') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap_err();
+    // #1a & #1b: UPSERT (`ON CONFLICT`, `REPLACE INTO`, `INSERT OR REPLACE`) is rejected outright in portable DML;
+    // regular `UPDATE` on DENY fails even with grant, and `UPDATE` on ASK fails without grant and commits with grant.
+    for upsert_sql in [
+        "INSERT INTO items VALUES(1,'changed','DENY') ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+        "INSERT OR REPLACE INTO items VALUES(1,'changed','DENY')",
+        "REPLACE INTO items VALUES(1,'changed','DENY')",
+    ] {
+        let up_err = db.execute_guarded_write(upsert_sql, "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap_err();
+        assert!(matches!(up_err, GuardedWriteError::InvalidWriteSql(_)), "{up_err:?}");
+    }
+    let deny_up = db.execute_guarded_write("UPDATE items SET value='changed' WHERE id=1", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::Granted, None).unwrap_err();
     assert!(matches!(deny_up, GuardedWriteError::StewardRowDenied { ref table } if table == "items"), "{deny_up:?}");
-    let ask_up = db.execute_guarded_write("INSERT INTO items VALUES(2,'changed','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
+    let ask_up = db.execute_guarded_write("UPDATE items SET value='changed' WHERE id=2", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
     assert!(matches!(ask_up, GuardedWriteError::StewardApprovalRequired { ref table, auth: StewardAuthState::NotRequired } if table == "items"), "{ask_up:?}");
-    db.execute_guarded_write("INSERT INTO items VALUES(2,'approved','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap();
+    db.execute_guarded_write("UPDATE items SET value='approved' WHERE id=2", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::Granted, None).unwrap();
 
     // #1c: AFTER UPDATE trigger mutating a DENY row rolls back cleanly.
     db.execute_raw_setup("CREATE TRIGGER touch_protected AFTER UPDATE OF value ON items WHEN NEW.id=3 BEGIN UPDATE items SET value='triggered' WHERE id=1; END;").unwrap();
@@ -273,4 +282,173 @@ fn pass4_multiset_upserts_triggers_cascades_schema_qualification_and_pragma_ban(
         assert!(err.to_string().contains("SQLReadAuthorizerDenied"), "{bad_pragma}: {err:#}");
     }
     assert!(db.execute_guarded_write("INSERT INTO checks VALUES(1,-9)", "checks", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None).is_err());
+}
+
+#[test]
+fn wave6_lossless_governance_digest_deny_precedence_partial_timeout_and_access_hygiene() {
+    use super::row_decode::decode_exact_decimal_str;
+    use super::sandbox::DbAccessMode;
+    use super::SqlStreamLimitHit;
+    use std::time::Duration;
+
+    // 1. Exact decimal string decoding (`> 2^53` integers & high-precision decimals never collapse in f64):
+    assert_eq!(
+        decode_exact_decimal_str("9007199254740993".to_string()).0,
+        serde_json::json!(9007199254740993_i64)
+    );
+    assert_eq!(
+        decode_exact_decimal_str("9007199254740993.25".to_string()).0,
+        serde_json::Value::String("9007199254740993.25".to_string())
+    );
+    assert_eq!(
+        decode_exact_decimal_str("42.75".to_string()).0,
+        serde_json::json!(42.75)
+    );
+
+    // 2. Lossless storage-typed `ProtectedRowMultisetDigest`:
+    //    - `BLOB X''` vs `TEXT '<blob: 0 bytes>'` must NOT collide!
+    //    - `INTEGER 1` vs `TEXT '1'` vs `REAL 1.0` must NOT collide!
+    //    - `> 32`-byte `BLOB` tail mutation at byte 48 must be caught!
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE vault (id INTEGER PRIMARY KEY, cell ANY, policy TEXT NOT NULL) STRICT;
+         INSERT INTO vault VALUES
+            (1, X'', 'DENY'),
+            (2, 1, 'DENY'),
+            (3, zeroblob(64), 'DENY'),
+            (4, 'ok', 'ALLOW');
+         CREATE TRIGGER smuggle_empty_blob_as_text AFTER UPDATE ON vault WHEN NEW.id = 4 AND NEW.cell = 't_blob'
+         BEGIN
+            UPDATE vault SET cell = '<blob: 0 bytes>' WHERE id = 1;
+         END;
+         CREATE TRIGGER smuggle_int_as_text AFTER UPDATE ON vault WHEN NEW.id = 4 AND NEW.cell = 't_int'
+         BEGIN
+            UPDATE vault SET cell = '1' WHERE id = 2;
+         END;
+         CREATE TRIGGER smuggle_long_blob_tail AFTER UPDATE ON vault WHEN NEW.id = 4 AND NEW.cell = 't_tail'
+         BEGIN
+            UPDATE vault SET cell = zeroblob(48) || X'01' || zeroblob(15) WHERE id = 3;
+         END;",
+    )
+    .unwrap();
+    let pcols = vec!["policy".to_string()];
+    for tag in ["t_blob", "t_int", "t_tail"] {
+        let err = db
+            .execute_guarded_write(
+                &format!("UPDATE vault SET cell = '{tag}' WHERE id = 4"),
+                "vault",
+                SqlWriteOp::Update,
+                10,
+                &pcols,
+                StewardAuthState::Granted,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, GuardedWriteError::StewardRowDenied { ref table } if table == "vault"),
+            "storage-typed governance digest failed to catch `{tag}`: {err:?}"
+        );
+    }
+
+    // 3. Bulk write touching a `DENY` or `ASK` row while exceeding `max_write_rows = 1` MUST surface
+    //    `StewardRowDenied` / `StewardApprovalRequired` (NEVER masked behind `WriteRowCapExceeded`!):
+    let bulk_deny = db
+        .execute_guarded_write(
+            "UPDATE vault SET cell = 'bulk'",
+            "vault",
+            SqlWriteOp::Update,
+            1,
+            &pcols,
+            StewardAuthState::NotRequired,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(bulk_deny, GuardedWriteError::StewardRowDenied { .. }),
+        "expected StewardRowDenied before WriteRowCapExceeded, got {bulk_deny:?}"
+    );
+
+    let ask_db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    ask_db
+        .execute_raw_setup(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, v INT, policy TEXT);
+             INSERT INTO ledger VALUES (1, 10, 'ALLOW'), (2, 20, 'ALLOW'), (3, 30, 'ASK');",
+        )
+        .unwrap();
+    let bulk_ask = ask_db
+        .execute_guarded_write(
+            "UPDATE ledger SET v = 99",
+            "ledger",
+            SqlWriteOp::Update,
+            1,
+            &pcols,
+            StewardAuthState::NotRequired,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(bulk_ask, GuardedWriteError::StewardApprovalRequired { .. }),
+        "expected StewardApprovalRequired before WriteRowCapExceeded, got {bulk_ask:?}"
+    );
+
+    // 4. `set_read_only(true) -> set_read_only(false)` preserves original `max_write_rows = 1`
+    //    AND `execute_raw_setup` resets `PRAGMA query_only = OFF` cleanly:
+    let mut cap_db = SqlxMultiDbBackend::open_target_with_access(
+        DbTarget::SqliteMemory,
+        DbAccessMode::ReadWrite { max_write_rows: 1 },
+    )
+    .unwrap();
+    cap_db
+        .execute_raw_setup(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, v INT);
+             INSERT INTO items VALUES (1, 1), (2, 2);",
+        )
+        .unwrap();
+    let _ = cap_db
+        .query_readonly("SELECT * FROM items", SqlQueryBudget::default(), None)
+        .unwrap();
+    cap_db
+        .execute_raw_setup("INSERT INTO items VALUES (3, 3);")
+        .expect("execute_raw_setup must reset query_only = OFF");
+    cap_db.set_read_only(true).unwrap();
+    assert!(cap_db.is_read_only());
+    cap_db.set_read_only(false).unwrap();
+    assert_eq!(cap_db.access_mode().max_write_rows(), 1);
+    let over = cap_db
+        .execute_guarded_write(
+            "UPDATE items SET v = 9",
+            "items",
+            SqlWriteOp::Update,
+            usize::MAX,
+            &[],
+            StewardAuthState::NotRequired,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(over, GuardedWriteError::WriteRowCapExceeded { affected: 3, max_write_rows: 1 }),
+        "expected max_write_rows=1 preserved across RO toggle, got {over:?}"
+    );
+
+    // 5. SQLite `MaxElapsed` progress handler preserves already-streamed partial rows when interrupted mid-scan:
+    let slow_out = cap_db
+        .query_readonly(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5000000) SELECT x FROM cnt",
+            SqlQueryBudget {
+                max_materialized_rows: 500_000,
+                max_materialized_bytes: 64 * 1024 * 1024,
+                max_elapsed: Duration::from_millis(5),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(slow_out.limit_hit, Some(SqlStreamLimitHit::MaxElapsed { .. })),
+        "expected MaxElapsed, got {:?}",
+        slow_out.limit_hit
+    );
+    assert!(
+        !slow_out.rows.is_empty(),
+        "SQLite MaxElapsed must preserve rows already streamed before deadline"
+    );
 }

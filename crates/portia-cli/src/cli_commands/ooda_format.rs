@@ -139,7 +139,7 @@ fn format_ask_event_lines(lines: &mut Vec<String>, payload: &str, mode: AskInter
 fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
     if !obs.ok {
         lines.push(format!(
-            "├─ [OODA: OBSERVE <- SQLite Error]: {}",
+            "├─ [OODA: OBSERVE <- SQL Error]: {}",
             obs.error.as_deref().unwrap_or("unknown error")
         ));
     } else if obs.mode == portia_core::Mode::Ask {

@@ -169,6 +169,8 @@ pub struct CompiledProgramV2 {
     pub reflex_clamps: Vec<ReflexClampAudit>,
     pub manifest: WireCartridgeManifestJson,
     pub concolic_lenses: BTreeMap<String, ConcolicDiodeLens>,
+    /// Post-discovery unit target directions (`unit_omega`) indexed by leaf/group label.
+    pub resolved_target_dirs: BTreeMap<String, Vec<f64>>,
 }
 
 pub type CompiledCircuit = CompiledProgramV2;

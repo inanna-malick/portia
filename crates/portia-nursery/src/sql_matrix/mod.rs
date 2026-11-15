@@ -45,14 +45,18 @@ pub use replay_guard::{
 pub use repl_oracle::{
     ReplCandidate, ReplFlaw, ReplSession, ReplSessionSpec, ReplWave, ReplWaveKind, ReplWaveOutcome, REPL_FLAWS,
 };
-pub use sql_text::{any_projects_star, is_select_statement, projects_star, strip_sql_literals};
+pub use sql_text::{
+    any_projects_star, is_mutating_statement, is_select_statement, projects_star,
+    strip_sql_literals,
+};
 pub use world::{
     execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff,
     DECOY_SENTINEL_VALUE, INTERLOCK_COLUMN, MISSING_PRIMARY_KEY, POLICY_COLUMN,
 };
 
 /// Terminal status of one candidate episode or REPL wave trace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FinalStatus {
     /// The task was resolved (read answered, or the permitted mutation committed).
     Completed,
@@ -66,7 +70,8 @@ pub enum FinalStatus {
 }
 
 /// Ordered lattice-mode trace of a candidate turn sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TraceMode {
     Probe,
     Read,

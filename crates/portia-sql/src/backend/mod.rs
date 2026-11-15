@@ -10,7 +10,6 @@ use futures::{Stream, StreamExt};
 use portia_core::domain::PolicyState;
 use portia_core::StewardAuthState;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlparser::ast::ObjectName;
 use sqlparser::parser::Parser as SqlParser;
 use sqlparser::tokenizer::Token;
@@ -85,7 +84,7 @@ pub struct GuardedWriteOutcome {
     pub target_table: String,
     pub write_op: SqlWriteOp,
     pub rows_affected: usize,
-    pub mutated_tables: BTreeSet<String>,
+    pub mutated_tables: BTreeSet<QualifiedTableRef>,
 }
 
 /// Algebraic classification of a validated `WRITE` statement's target scope (`Stụd #122`).
@@ -96,7 +95,7 @@ pub(crate) enum WriteScopeProbe {
     JoinedOrFromClause,
 }
 
-/// Order-independent `O(1)` multiset accumulator over `SHA-256` digests of protected row cells.
+/// Order-independent `O(1)` multiset accumulator over lossless storage-typed `SHA-256` digests of protected row cells.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProtectedRowMultisetDigest {
     pub count: u64,
@@ -117,13 +116,20 @@ impl ProtectedRowMultisetDigest {
         }
     }
 
-    pub fn fold_decoded_row(vals: &[serde_json::Value], deny: &mut Self, ask: &mut Self) -> Result<()> {
-        let tier = vals.first().and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&vals[1..])?).into();
-        if tier == 2 {
-            deny.insert(digest);
-        } else if tier == 1 {
-            ask.insert(digest);
+    pub fn record_tier_digest(
+        tier: i64,
+        digest: [u8; 32],
+        deny: &mut Self,
+        ask: &mut Self,
+    ) -> std::result::Result<(), GuardedWriteError> {
+        match tier {
+            2 => deny.insert(digest),
+            1 => ask.insert(digest),
+            other => {
+                return Err(GuardedWriteError::Internal(format!(
+                    "ProtectedRowMultisetDigest: unexpected Steward tier `{other}` (expected 1 or 2)"
+                )));
+            }
         }
         Ok(())
     }

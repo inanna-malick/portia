@@ -209,7 +209,7 @@ fn make_obs(
 #[test]
 fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_drawer_clutter() {
     let empty_state = new_test_state("/var/db/empty.sqlite", vec![]);
-    assert!(!empty_state.show_debug_sidebar);
+    assert!(!empty_state.sidebar_mode.is_visible());
     assert_eq!(empty_state.effective_sidebar_mode(), SidebarMode::Hidden);
     let empty_frame = render_two_pane_tui_frame(&empty_state, 120, 28, false);
     assert!(empty_frame.contains("Workspace · empty.sqlite"));
@@ -227,7 +227,7 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
 
     attach_sample_bpe_spans(&mut populated);
 
-    assert!(!populated.show_debug_sidebar);
+    assert!(!populated.sidebar_mode.is_visible());
     assert_eq!(populated.effective_sidebar_mode(), SidebarMode::Hidden);
 
     let frame = render_two_pane_tui_frame(&populated, 148, 36, false);
@@ -457,7 +457,8 @@ fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
         36,
     );
     assert!(
-        state.show_debug_sidebar && state.effective_sidebar_mode() == SidebarMode::RawTokenTrace
+        state.sidebar_mode.is_visible()
+            && state.effective_sidebar_mode() == SidebarMode::RawTokenTrace
     );
     for trace_marker in [
         "PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES",
@@ -476,7 +477,9 @@ fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
         144,
         32,
     );
-    assert!(!state.show_debug_sidebar && state.effective_sidebar_mode() == SidebarMode::Hidden);
+    assert!(
+        !state.sidebar_mode.is_visible() && state.effective_sidebar_mode() == SidebarMode::Hidden
+    );
     assert!(back_to_hidden.contains("[View: Full-Width]") && !back_to_hidden.contains("248045"));
 }
 
@@ -661,4 +664,66 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
         }) => assert_eq!(*single_pen_verified, PenScheduleVerification::Verified),
         other => panic!("expected AssistantTurn, got {other:?}"),
     }
+}
+
+#[test]
+fn reset_clears_preview_rows_and_trace_drawer_records_prefill_and_mode_plan_banks() {
+    use super::sql_highlight::highlight_sql_mixed_lines;
+    use super::state::ContextSpanKind;
+    use super::trace_drawer::{coalesce_cartridge_epochs, summarize_loaded_cartridge_rack};
+    use portia_core::PrefillSegmentKind;
+
+    let mut state = TwoPaneTuiState::new(
+        "/srv/data/treasury.sqlite",
+        "Qwen/Qwen3.5-0.8B-Base",
+        "portia_v3_unified_cartridge_08b_base.json",
+        vec![],
+    )
+    .with_session_preview_rows(vec![vec![json!(1), json!("seed")]]);
+    assert_eq!(state.session_preview_rows.len(), 1);
+    state.reset_conversation_context();
+    assert!(state.session_preview_rows.is_empty());
+
+    state.record_user_prompt_segments(
+        0,
+        "",
+        "Inspect",
+        vec![
+            (
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+                "<|im_start|>user\n".to_string(),
+                vec![248045, 872, 198],
+            ),
+            (
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
+                "<schema>CREATE TABLE t(id INT);</schema>".to_string(),
+                vec![10, 11],
+            ),
+        ],
+    );
+    state.push_context_span(
+        ContextSpanKind::RelayPenSpan {
+            turn_index: 0,
+            span_index: 2,
+            phase: RelayPhase::PostModePrefill,
+        },
+        PenOwner::HarnessPen,
+        None,
+        CartridgeBank::ModePlan(Mode::Read),
+        "\nPlan:".to_string(),
+        vec![198, 2500],
+    );
+    let epochs = coalesce_cartridge_epochs(&state.context_spans);
+    assert_eq!(epochs.len(), 3);
+    assert!(epochs[0].mount_reason.contains("Prefill:User"));
+    assert!(epochs[1].mount_reason.contains("Prefill:Schema"));
+    assert!(epochs[2].mount_reason.contains("ModePlan(READ)"));
+    let cards = summarize_loaded_cartridge_rack(&state);
+    assert!(cards[2].is_currently_mounted);
+
+    let sql_lines = highlight_sql_mixed_lines(
+        "/* multi-line SELECT\n   UPDATE comment */ SELECT \"SELECT\", `FROM` FROM t;",
+        false,
+    );
+    assert_eq!(sql_lines.len(), 2);
 }

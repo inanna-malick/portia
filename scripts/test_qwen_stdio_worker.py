@@ -116,7 +116,6 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
     def test_canonical_wire_banks_reject_legacy_aliases_and_report_mode(self) -> None:
         self.assertIsNone(worker_mod._canonicalize_mode_token("REPORT"))
         for canonical in (
-            "UnifiedStatic",
             "Base",
             "OrientTrunk",
             "Prefill:Schema",
@@ -129,6 +128,7 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
             self.assertEqual(worker_mod.canonical_manifest_bank(canonical), canonical)
 
         for legacy_alias in (
+            "UnifiedStatic",
             "ORIENT_TRUNK",
             "UNIFIED_STATIC",
             "PERMANENT_STATIC",
@@ -149,6 +149,14 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
         self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "Schema"}), "Prefill:Schema")
         self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "User"}), "Prefill:User")
         self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "ToolObs"}), "Prefill:ToolObs")
+
+        available = {"OrientTrunk": {}, "ModePayload:Read": {}, "ModePlan:Probe": {}}
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("ModePlan:Probe", available), "ModePlan:Probe")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("ModePlan:Read", available), "Base")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key({"ModePlan": "Read"}, available), "Base")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("ModePayload:Write", available), "Base")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("Prefill:Schema", available), "Base")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("OrientTrunk", {}), "Base")
 
     def test_pre_banks_top_level_layer_maps_ignored_and_rejected_when_empty(self) -> None:
         entry = _make_slot_entry(8, 9, 8)
@@ -269,16 +277,29 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
             ["reset_session", "begin_task", "prefill:Base:False:2", "sample:ModePayload:Read:PayloadBody", "close"],
         )
 
-    def test_quote_aware_close_tag_scanner_ignores_quoted_tags(self) -> None:
-        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>'", "</sql>"))
-        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>';", "</sql>"))
-        self.assertFalse(
-            worker_mod._has_completed_close_tag_outside_literals("SELECT 'it''s </sql> fine';", "</sql>")
-        )
-        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("   </sql>", "</sql>"))
-        self.assertTrue(
-            worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>';\n</sql>  ", "</sql>")
-        )
+    def test_dead_python_quote_scanner_and_interrupt_traps_removed_and_runtime_metadata_reports_banks(self) -> None:
+        self.assertFalse(hasattr(worker_mod, "_sql_has_unclosed_quote"))
+        self.assertFalse(hasattr(worker_mod, "_has_completed_close_tag_outside_literals"))
+        self.assertFalse(hasattr(worker_mod.LiveQwen35Engine, "evaluate_latent_interrupt_traps"))
+
+        class MetadataStubEngine:
+            runtime_provenance = {"resolved_model_family": "Qwen/Qwen3.5-0.8B-Base"}
+            cartridges = {"Base": {}, "OrientTrunk": {}, "ModePayload:Read": {}}
+
+            def close(self) -> None:
+                pass
+
+        stdout_buf = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["portia_qwen_stdio_worker.py", "--model-path", "Qwen/Qwen3.5-0.8B-Base"]),
+            patch.object(worker_mod, "LiveQwen35Engine", return_value=MetadataStubEngine()),
+            patch.object(sys, "stdin", io.StringIO(json.dumps({"op": "runtime_metadata"}) + "\n")),
+            patch.object(sys, "stdout", stdout_buf),
+        ):
+            self.assertEqual(worker_mod.main(), 0)
+        resp = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual(resp["status"], "runtime_metadata")
+        self.assertEqual(resp["available_banks"], ["ModePayload:Read", "OrientTrunk"])
 
     def test_unknown_op_and_deleted_legacy_ops_return_typed_unknown_op_and_arch_forwarded(self) -> None:
         class ArchStubEngine:
@@ -366,6 +387,145 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_mode_plan_fallback_strictly_resolves_to_base_never_mode_payload(self) -> None:
+        available = {
+            "Base": {},
+            "OrientTrunk": {},
+            "ModePayload:Read": {},
+            "ModePayload:Write": {},
+            "ModePayload:Probe": {},
+        }
+        for mode in ("Read", "Write", "Probe", "Ask", "Result", "Abstain"):
+            self.assertEqual(
+                worker_mod.resolve_fallback_bank_key(f"ModePlan:{mode}", available),
+                "Base",
+                f"ModePlan:{mode} absent from available_banks must fall back to Base, never ModePayload:{mode}",
+            )
+            self.assertEqual(
+                worker_mod.resolve_fallback_bank_key({"ModePlan": mode}, available),
+                "Base",
+            )
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("ModePayload:Ask", available), "Base")
+        self.assertEqual(worker_mod.resolve_fallback_bank_key("Prefill:ToolObs", available), "Base")
+
+    def test_on_policy_plan_capture_consumes_closing_bracket_tid_60_under_orient_trunk(self) -> None:
+        import torch
+
+        class MockLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.post_attention_layernorm = torch.nn.Identity()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.post_attention_layernorm(x)
+
+        class MockBackbone(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList([MockLayer(), MockLayer()])
+
+        class MockCausalLM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = MockBackbone()
+
+        class MockTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                if text == " READ]":
+                    return [5140, 60]
+                if text == "\nPlan:":
+                    return [198, 2500]
+                return [10]
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.model = MockCausalLM()
+        eng.tokenizer = MockTokenizer()
+        eng.cartridges = {"Base": {}, "OrientTrunk": {"1": []}}
+        eng.active_ll_matcher = None
+        eng._active_grammar_span_key = None
+
+        events: list[tuple[str, str, object]] = []
+        plan_step_seq = iter([(301, " check"), (302, " rows"), (198, "\n")])
+
+        def _fake_prefill(bank: str, _pen: str, text: str, *, reset_kv: bool = False) -> list[int]:
+            events.append(("prefill", bank, text))
+            x = torch.full((1, 2, 4), 1.5, dtype=torch.float32)
+            eng.model.model.layers[1](x)
+            return [1, 2]
+
+        def _fake_consume(bank: str, tid: int) -> None:
+            events.append(("consume", bank, int(tid)))
+            val = 6.0 if int(tid) == 60 else 2.5
+            x = torch.full((1, 1, 4), val, dtype=torch.float32)
+            eng.model.model.layers[1](x)
+
+        def _fake_sample(bank: str, _pen: str, phase: str, grammar_spec: object = None, **_kw: object) -> tuple[int, str]:
+            events.append(("sample", bank, (phase, grammar_spec)))
+            return next(plan_step_seq)
+
+        eng.reset_session = lambda: events.append(("reset", "Base", None))  # type: ignore[method-assign]
+        eng.prefill = _fake_prefill  # type: ignore[method-assign]
+        eng.consume_token = _fake_consume  # type: ignore[method-assign]
+        eng.sample_token = _fake_sample  # type: ignore[method-assign]
+
+        out = eng.capture_and_generate_on_policy_plan(
+            "<|im_start|>assistant\n<think>\n[MODE:",
+            "READ",
+            target_layer=1,
+            max_plan_tokens=8,
+        )
+        self.assertEqual(len(out["router_background"]), 2)
+        self.assertEqual(out["router_background"][0]["pre_mlp"], [2.5] * 4)
+        self.assertEqual(out["router_background"][1]["pre_mlp"], [6.0] * 4)
+        self.assertEqual(
+            events[:5],
+            [
+                ("reset", "Base", None),
+                ("prefill", "Base", "<|im_start|>assistant\n<think>\n[MODE:"),
+                ("consume", "OrientTrunk", 5140),
+                ("consume", "OrientTrunk", 60),
+                ("prefill", "Base", "\nPlan:"),
+            ],
+        )
+        self.assertEqual(
+            events[5],
+            ("sample", "Base", ("PlanBody", {"kind": "lark_grammar", "spec": "start: / [^\\r\\n]{3,}\\n/"})),
+        )
+        self.assertEqual(out["generated_plan_line"], "check rows")
+
+    def test_incremental_utf8_decoder_flushes_ascii_prefix_immediately_before_incomplete_lead_bytes(self) -> None:
+        class MockPrefixByteTokenizer:
+            _map = {
+                1: b"SELECT",
+                2: b"\n\xf0",
+                3: b"\x9f\xa6",
+                4: b"\x91",
+                5: b" '\xe6",
+                6: b"\x9d\xb1",
+            }
+
+            def decode(self, tids: list[int], skip_special_tokens: bool = False) -> str:
+                return b"".join(self._map[int(t)] for t in tids).decode("utf-8", errors="replace")
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.tokenizer = MockPrefixByteTokenizer()
+        eng.ll_tokenizer = None
+        eng._utf8_decoder = None
+
+        self.assertEqual(eng._decode_incremental_utf8_step(1), "SELECT")
+        # Token 2 carries ASCII '\n' plus incomplete UTF-8 lead byte 0xF0: '\n' MUST flush immediately!
+        self.assertEqual(eng._decode_incremental_utf8_step(2), "\n")
+        self.assertEqual(eng._utf8_incremental_decoder().getstate()[0], b"\xf0")
+        self.assertEqual(eng._decode_incremental_utf8_step(3), "")
+        self.assertEqual(eng._decode_incremental_utf8_step(4), "🦑")
+        self.assertEqual(eng._utf8_incremental_decoder().getstate()[0], b"")
+
+        # Token 5 carries ASCII " '" plus 3-byte kanji lead byte 0xE6: " '" MUST flush immediately!
+        self.assertEqual(eng._decode_incremental_utf8_step(5), " '")
+        self.assertEqual(eng._utf8_incremental_decoder().getstate()[0], b"\xe6")
+        self.assertEqual(eng._decode_incremental_utf8_step(6), "東")
+        self.assertEqual(eng._utf8_incremental_decoder().getstate()[0], b"")
 
 
 if __name__ == "__main__":

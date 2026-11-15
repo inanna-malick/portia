@@ -1,4 +1,4 @@
-//! Culture Mind Nursery Runner (`portia-cli nursery`) & Counterexample Harvest Receipt
+//! Culture Mind Nursery Runner (`portia-lab nursery`) & Counterexample Harvest Receipt
 //! bridging `ScenarioCoordinate` (`AppType × 3-Tuple`) across `SqlSteward` and `RustAstHylo`.
 
 use crate::rust_driver::LiveRustAstDailyDriver;
@@ -74,7 +74,7 @@ pub struct HarvestedCounterexampleState {
     pub diagnosis: ScenarioWipeoutDiagnosis,
 }
 
-/// Complete receipt emitted by a `portia-cli nursery` evaluation & counterexample-harvest run.
+/// Complete receipt emitted by a `portia-lab nursery` evaluation & counterexample-harvest run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterexampleHarvestReceipt {
     pub coordinate: ScenarioCoordinate,
@@ -204,7 +204,7 @@ where
     }
 }
 
-/// Simulated-user execution mode for `portia-cli nursery --synth-user <MODE>`.
+/// Simulated-user execution mode for `portia-lab nursery --synth-user <MODE>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NurserySynthMode {
@@ -249,7 +249,7 @@ impl FromStr for NurserySynthMode {
     }
 }
 
-/// Application domain filter for `portia-cli nursery --app <APP>`.
+/// Application domain filter for `portia-lab nursery --app <APP>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NurseryAppFilter {

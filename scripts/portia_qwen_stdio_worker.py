@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import gc
 import hashlib
 import json
@@ -203,7 +204,6 @@ def select_cartridge(explicit: str | None, root: Path) -> Path | None:
 _SIMPLE_BANKS = {
     "Base": "Base",
     "OrientTrunk": "OrientTrunk",
-    "UnifiedStatic": "UnifiedStatic",
 }
 _CANONICAL_MODES = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
 _PREFILL_BANKS = {
@@ -213,13 +213,32 @@ _PREFILL_BANKS = {
 }
 
 
+def _build_gpt2_unicode_to_byte() -> dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_UNICODE_TO_BYTE: dict[str, int] = _build_gpt2_unicode_to_byte()
+
+
 def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
     mode = raw_mode.strip().upper()
     return f"{prefix}:{mode.capitalize()}" if mode in _CANONICAL_MODES else None
 
 
 def canonical_manifest_bank(name: str) -> str:
-    """Match Rust MountPolicy::from_wire_key strictly on canonical serialized weight bank names."""
+    """Match Rust CartridgeBank::from_wire_key strictly on canonical serialized dynamic bank names."""
     text = name.strip()
     if text in _SIMPLE_BANKS:
         return _SIMPLE_BANKS[text]
@@ -259,16 +278,11 @@ def normalize_bank_key(bank: Any) -> str:
 
 
 def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
-    """Match Rust CartridgeBank::resolve_fallback_bank across specialized vs legacy manifests."""
+    """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `'Base'`."""
     bank_key = normalize_bank_key(bank)
-    if bank_key in available_banks:
-        return bank_key
-    if bank_key.startswith("ModePlan:"):
-        payload_key = f"ModePayload:{bank_key.split(':', 1)[1]}"
-        return payload_key if payload_key in available_banks else "Base"
-    if bank_key.startswith("Prefill:"):
+    if bank_key == "Base":
         return "Base"
-    return bank_key
+    return bank_key if bank_key in available_banks else "Base"
 
 
 def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
@@ -292,8 +306,6 @@ def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, n
     groups: list[tuple[str, Any]] = [(canonical_manifest_bank(name), layers) for name, layers in bank_map.items()]
     groups.append(("__permanent_static__", permanent))
     occupied: dict[tuple[str, int], set[int]] = {}
-    normalized_entries: dict[tuple[str, int], list[dict]] = {}
-    router_layer: int | None = None
     entry_count = 0
     for bank, layers in groups:
         if not isinstance(layers, dict):
@@ -318,9 +330,6 @@ def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, n
                 if slots.intersection(range(lo, hi)):
                     raise ValueError("Overlapping slots in cartridge bank")
                 slots.update(range(lo, hi))
-                normalized_entries.setdefault((bank, int(layer)), []).append(entry)
-                if bank == "OrientTrunk":
-                    router_layer = max(router_layer if router_layer is not None else int(layer), int(layer))
                 for key, rows, cols in (("w_gate", hi - lo, d_model), ("w_up", hi - lo, d_model), ("w_down", d_model, hi - lo)):
                     values = entry.get(key)
                     if (
@@ -340,15 +349,6 @@ def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, n
     for (bank, layer), slots in occupied.items():
         if bank != "__permanent_static__" and slots.intersection(occupied.get(("__permanent_static__", layer), set())):
             raise ValueError("Permanent static and dynamic slots overlap")
-    effective_router = router_layer if router_layer is not None else max(0, num_layers - 2)
-    for (bank, layer), entries in normalized_entries.items():
-        if bank in ("UnifiedStatic", "__permanent_static__") or layer == effective_router:
-            continue
-        static_entries = normalized_entries.get(("UnifiedStatic", layer), [])
-        static_slots = occupied.get(("UnifiedStatic", layer), set())
-        for entry in entries:
-            if entry not in static_entries and static_slots.intersection(range(entry["slot_lo"], entry["slot_hi"])):
-                raise ValueError("Legacy UnifiedStatic and dynamic slots overlap on a non-router layer")
 
 
 def _is_unconstrained_grammar_spec(grammar_spec: Any) -> bool:
@@ -479,11 +479,9 @@ class LiveQwen35Engine:
         self.modified_layers, self.cartridges, self.active_bank = set(), {}, "Uninitialized"
         self.permanent_static_layers: dict[str, list[Any]] = {}
         self.manifest_mode_grammars: dict[str, Any] = {}
-        self.latent_interrupt_traps: list[dict[str, Any]] = []
-        self.active_interrupt_trap: dict[str, Any] | None = None
         self._active_grammar_span_key: tuple[str, str] | None = None
         self.past_key_values, self.last_logits, self.session_token_ids, self._last_step_token_ids = None, None, [], []
-        self._pending_utf8_tids: list[int] = []
+        self._utf8_decoder: codecs.IncrementalDecoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
         self.active_ll_matcher: Any = None
 
@@ -685,8 +683,6 @@ class LiveQwen35Engine:
             self.permanent_static_layers = {}
         if not hasattr(self, "manifest_mode_grammars"):
             self.manifest_mode_grammars = {}
-        if not hasattr(self, "latent_interrupt_traps"):
-            self.latent_interrupt_traps = []
         max_slot_hi = self.base_intermediate_size
         for bkey, lkey, slot_data in self._iter_bundle_layers(raw_bundle):
             self.modified_layers.add(int(lkey))
@@ -709,9 +705,6 @@ class LiveQwen35Engine:
                     self.manifest_mode_grammars[mode_short] = gspec
                 else:
                     self.manifest_mode_grammars[str(mkey).strip()] = gspec
-        raw_traps = raw_bundle.get("latent_interrupt_traps")
-        if isinstance(raw_traps, list):
-            self.latent_interrupt_traps = [dict(t) for t in raw_traps if isinstance(t, dict)]
         if max_slot_hi > self.base_intermediate_size:
             req_widened = int(raw_bundle.get("widened_slots", 128))
             self._widen_mlp_layers(self.base_intermediate_size, max(req_widened, max_slot_hi - self.base_intermediate_size))
@@ -754,59 +747,15 @@ class LiveQwen35Engine:
                 return grammars[k]
         return None
 
-    def evaluate_latent_interrupt_traps(self, pre_mlp_vec: Any, layer_idx: int | None = None) -> dict[str, Any] | None:
-        traps = getattr(self, "latent_interrupt_traps", None) or []
-        if not traps and getattr(self, "active_interrupt_trap", None) is None:
-            return None
-        vec = [
-            float(v)
-            for v in (
-                pre_mlp_vec.detach().float().cpu().tolist()
-                if hasattr(pre_mlp_vec, "detach")
-                else pre_mlp_vec
-            )
-        ]
-        active = getattr(self, "active_interrupt_trap", None)
-        if active is not None:
-            if layer_idx is None or int(active.get("layer_idx", -1)) == int(layer_idx):
-                w_gate = active.get("w_gate_f32") or []
-                if len(w_gate) == len(vec):
-                    dot_val = sum(float(w) * float(x) for w, x in zip(w_gate, vec))
-                    if dot_val <= float(active["release_ceiling"]):
-                        trap_name = str(active.get("trap_name", ""))
-                        self.active_interrupt_trap = None
-                        self.mount_grammar_cartridge(None)
-                        self._mount_bank("Base")
-                        return {"event": "released", "trap_name": trap_name, "dot": dot_val, "bank": self.active_bank}
-                    return {"event": "held", "trap_name": str(active.get("trap_name", "")), "dot": dot_val, "bank": self.active_bank}
-            return None
-        for trap in traps:
-            if layer_idx is not None and int(trap.get("layer_idx", -1)) != int(layer_idx):
-                continue
-            w_gate = trap.get("w_gate_f32") or []
-            if len(w_gate) != len(vec):
-                continue
-            dot_val = sum(float(w) * float(x) for w, x in zip(w_gate, vec))
-            if dot_val >= float(trap["fire_threshold"]):
-                target = trap.get("target_cartridge", "Base")
-                if isinstance(target, dict):
-                    target_bank = target.get("weight_bank", target.get("bank", "Base"))
-                    target_grammar = target.get("grammar")
-                else:
-                    target_bank, target_grammar = target, None
-                self.active_interrupt_trap = trap
-                self._mount_bank(target_bank)
-                if target_grammar is not None:
-                    self.mount_grammar_cartridge(target_grammar)
-                return {"event": "fired", "trap_name": str(trap.get("trap_name", "")), "dot": dot_val, "bank": self.active_bank}
-        return None
+    def _utf8_incremental_decoder(self) -> codecs.IncrementalDecoder:
+        dec = getattr(self, "_utf8_decoder", None)
+        if dec is None:
+            dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            self._utf8_decoder = dec
+        return dec
 
-    def _pending_utf8_buffer(self) -> list[int]:
-        buf = getattr(self, "_pending_utf8_tids", None)
-        if buf is None:
-            buf = []
-            self._pending_utf8_tids = buf
-        return buf
+    def _reset_utf8_decoder(self) -> None:
+        self._utf8_incremental_decoder().reset()
 
     def _decode_token_ids(self, tids: list[int]) -> str:
         try:
@@ -814,20 +763,46 @@ class LiveQwen35Engine:
         except TypeError:
             return str(self.tokenizer.decode(tids, skip_special_tokens=False))
 
+    def _raw_token_bytes(self, tid: int) -> bytes:
+        idx = int(tid)
+        tok = getattr(self, "tokenizer", None)
+        if tok is not None:
+            raw_map = getattr(tok, "_map", None)
+            if isinstance(raw_map, dict) and idx in raw_map:
+                mapped = raw_map[idx]
+                return bytes(mapped) if isinstance(mapped, (bytes, bytearray)) else str(mapped).encode("utf-8")
+            raw_tokens = getattr(tok, "tokens", None)
+            if isinstance(raw_tokens, (list, tuple)) and 0 <= idx < len(raw_tokens):
+                entry = raw_tokens[idx]
+                if isinstance(entry, (bytes, bytearray)):
+                    return bytes(entry)
+        ll_tok = getattr(self, "ll_tokenizer", None)
+        if ll_tok is None and llguidance is not None and tok is not None:
+            try:
+                ll_tok = self._ensure_ll_tokenizer()
+            except Exception:
+                ll_tok = None
+        if ll_tok is not None and hasattr(ll_tok, "decode_bytes"):
+            return bytes(ll_tok.decode_bytes([idx]))
+        if tok is not None and hasattr(tok, "convert_ids_to_tokens"):
+            tok_piece = tok.convert_ids_to_tokens(idx)
+            if isinstance(tok_piece, (bytes, bytearray)):
+                return bytes(tok_piece)
+            if isinstance(tok_piece, str) and tok_piece:
+                special_set = set(getattr(tok, "all_special_tokens", ()) or ())
+                if tok_piece in special_set:
+                    return tok_piece.encode("utf-8")
+                if all(ch in _GPT2_UNICODE_TO_BYTE for ch in tok_piece):
+                    return bytes(_GPT2_UNICODE_TO_BYTE[ch] for ch in tok_piece)
+        return self._decode_token_ids([idx]).encode("utf-8")
+
     def _decode_incremental_utf8_step(self, next_tid: int) -> str:
-        pending = self._pending_utf8_buffer()
-        pending.append(int(next_tid))
-        candidate = self._decode_token_ids(pending)
-        if candidate.endswith("\ufffd") and len(pending) < 4:
-            return ""
-        pending.clear()
-        return candidate
+        return self._utf8_incremental_decoder().decode(self._raw_token_bytes(int(next_tid)), final=False)
 
     def reset_task_execution_state(self) -> None:
         self._last_step_token_ids.clear()
-        self._pending_utf8_buffer().clear()
+        self._reset_utf8_decoder()
         self.active_ll_matcher = None
-        self.active_interrupt_trap = None
         self._active_grammar_span_key = None
 
     def _empty_device_cache(self) -> None:
@@ -846,7 +821,7 @@ class LiveQwen35Engine:
     def reset_session(self) -> None:
         self.past_key_values, self.last_logits = None, None
         self.session_token_ids.clear()
-        self._pending_utf8_buffer().clear()
+        self._reset_utf8_decoder()
         self.reset_task_execution_state()
         self._mount_bank("Base")
         self._empty_device_cache()
@@ -907,28 +882,9 @@ class LiveQwen35Engine:
         self.active_bank = bank_key
         self._zero_reserved_slots()
         with self.torch.no_grad():
-            router_layer = self._resolve_router_layer()
             for l_str, entries in getattr(self, "permanent_static_layers", {}).items():
                 self._copy_slot_entries(int(l_str), entries)
-            for l_str, entries in self.cartridges.get("UnifiedStatic", {}).items():
-                entry_list = entries if isinstance(entries, list) else [entries]
-                if int(l_str) != router_layer:
-                    self._copy_slot_entries(int(l_str), entry_list)
-                else:
-                    dyn_intervals: list[tuple[int, int]] = []
-                    for dyn_key, dyn_layers in self.cartridges.items():
-                        if dyn_key not in ("UnifiedStatic", "Base") and l_str in dyn_layers:
-                            dyn_entries = dyn_layers[l_str] if isinstance(dyn_layers[l_str], list) else [dyn_layers[l_str]]
-                            for de in dyn_entries:
-                                dyn_intervals.append((int(de["slot_lo"]), int(de["slot_hi"])))
-                    non_overlapping = [
-                        e
-                        for e in entry_list
-                        if not any(int(e["slot_lo"]) < d_hi and d_lo < int(e["slot_hi"]) for d_lo, d_hi in dyn_intervals)
-                    ]
-                    if non_overlapping:
-                        self._copy_slot_entries(int(l_str), non_overlapping)
-            if bank_key != "UnifiedStatic":
+            if bank_key != "Base":
                 for l_str, entries in self.cartridges.get(bank_key, {}).items():
                     self._copy_slot_entries(int(l_str), entries)
 
@@ -960,7 +916,7 @@ class LiveQwen35Engine:
         del _pen
         self.active_ll_matcher = None
         self._active_grammar_span_key = None
-        self._pending_utf8_buffer().clear()
+        self._reset_utf8_decoder()
         self._mount_bank(bank)
         if bool(reset_kv):
             self.past_key_values = None
@@ -1069,7 +1025,7 @@ class LiveQwen35Engine:
             if not matcher.consume_token(next_tid):
                 err, self.active_ll_matcher = matcher.get_error(), None
                 raw_piece = self._decode_token_ids([next_tid])
-                self._pending_utf8_buffer().clear()
+                self._reset_utf8_decoder()
                 raise RuntimeError(f"llguidance matcher rejected token {next_tid} ({raw_piece!r}): {err}")
             if matcher.is_stopped():
                 self.active_ll_matcher = None
@@ -1446,8 +1402,10 @@ class LiveQwen35Engine:
     ) -> dict[str, Any]:
         """
         Capture `(pre_mlp, residual)` at `[MODE:` on `target_layer` (prefilling `wire_prefix` under
-        `Base` without polluting `router_background`), consume non-closing `ModeLabel` tokens under
-        `OrientTrunk`, detach closing `]` under `Base`, and generate on-policy `Plan:` under `Base`.
+        `Base` without polluting `router_background`), consume all `ModeLabel` tokens including
+        closing `]` (`tid = 60`) under `OrientTrunk` so `]`'s pre-MLP state is included in
+        `router_background` (matching `RelayMachine`), switch to `Base` on `\nPlan:`, and generate
+        on-policy `Plan:` under `Base` using `PLAN_BODY_SINGLE_LINE_LARK`.
         """
         num_layers = len(self.model.model.layers)
         resolved_layer = int(target_layer) if target_layer is not None else self._resolve_router_layer()
@@ -1478,16 +1436,13 @@ class LiveQwen35Engine:
         try:
             self.prefill("Base", "HarnessPen", wire_prefix, reset_kv=True)
             capturing_opener = False
-            # Capture only genuine OrientTrunk-mounted ModeLabel continuation positions before `]`.
-            for tid in mode_tids[:-1]:
+            for tid in mode_tids:
                 self.consume_token("OrientTrunk", tid)
         finally:
             hook.remove()
-        if mode_tids:
-            self.consume_token("Base", mode_tids[-1])
 
         self.prefill("Base", "HarnessPen", "\nPlan:", reset_kv=False)
-        plan_lark = "start: / [^\\r\\n<>]{3,160}\\n/"
+        plan_lark = "start: / [^\\r\\n]{3,}\\n/"
         plan_pieces: list[str] = []
         for step_i in range(max(1, int(max_plan_tokens))):
             gspec = {"kind": "lark_grammar", "spec": plan_lark} if step_i == 0 else None
@@ -1512,49 +1467,6 @@ class LiveQwen35Engine:
 
 
 QwenStdioWorker = LiveQwen35Engine
-
-
-def _sql_has_unclosed_quote(s: str) -> bool:
-    """True if `s` has an unclosed single-quoted (`'...'`) or double-quoted (`"..."`) SQL literal."""
-    i = 0
-    n = len(s)
-    in_single = False
-    in_double = False
-    while i < n:
-        ch = s[i]
-        if in_single:
-            if ch == "'":
-                if i + 1 < n and s[i + 1] == "'":
-                    i += 2
-                    continue
-                in_single = False
-        elif in_double:
-            if ch == '"':
-                if i + 1 < n and s[i + 1] == '"':
-                    i += 2
-                    continue
-                in_double = False
-        elif ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        i += 1
-    return in_single or in_double
-
-
-def _has_completed_close_tag_outside_literals(buf: str, close_tag: str) -> bool:
-    """True if `buf` has `close_tag` outside SQL quotes, with non-empty body before it and only whitespace after."""
-    search_from = 0
-    while True:
-        pos = buf.find(close_tag, search_from)
-        if pos < 0:
-            return False
-        prefix = buf[:pos]
-        if not _sql_has_unclosed_quote(prefix):
-            after_tag = buf[pos + len(close_tag) :]
-            body_only = prefix[:-1] if prefix.endswith("\n") else prefix
-            return after_tag.strip() == "" and body_only.strip() != ""
-        search_from = pos + 1
 
 
 def run_self_test() -> dict[str, Any]:
@@ -1647,8 +1559,8 @@ def run_self_test() -> dict[str, Any]:
         {0, 1, 2, 3},
         {"Base": {}, "OrientTrunk": {}, "ModePayload:Probe": {}, "ModePayload:Read": {}, "ModePayload:Result": {}},
     )
-    worker.permanent_static_layers, worker.manifest_mode_grammars, worker.latent_interrupt_traps = {}, {}, []
-    worker.active_interrupt_trap, worker._active_grammar_span_key = None, None
+    worker.permanent_static_layers, worker.manifest_mode_grammars = {}, {}
+    worker._active_grammar_span_key = None
     worker.active_bank, worker.past_key_values, worker.last_logits, worker.session_token_ids, worker._last_step_token_ids = (
         "Uninitialized",
         None,
@@ -1656,7 +1568,7 @@ def run_self_test() -> dict[str, Any]:
         [],
         [],
     )
-    worker._pending_utf8_tids = []
+    worker._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def _drive_span(
         bank: str,
@@ -1745,19 +1657,12 @@ def run_self_test() -> dict[str, Any]:
         )
         assert sampled_tid == tid and len(worker.model.calls) == calls_before_sample
         accumulated_sql += sampled_piece
-        consume_bank = (
-            "Base"
-            if _has_completed_close_tag_outside_literals(accumulated_sql, "</sql>")
-            else "ModePayload:Read"
-        )
+        consume_bank = "Base" if accumulated_sql.endswith("\n</sql>") else "ModePayload:Read"
         worker.consume_token(consume_bank, sampled_tid)
         assert len(worker.model.calls) == calls_before_sample + 1
         body_consume_banks.append(worker.model.calls[-1]["bank"])
     assert accumulated_sql == two_phase_sql
     assert body_consume_banks[-1] == "Base" and all(b == "ModePayload:Read" for b in body_consume_banks[:-1])
-    assert not _has_completed_close_tag_outside_literals("SELECT '</sql>'", "</sql>")
-    assert not _has_completed_close_tag_outside_literals("SELECT '</sql>';", "</sql>")
-    assert _has_completed_close_tag_outside_literals("SELECT '</sql>';\n</sql>  ", "</sql>")
 
     squid_sql = "SELECT '🦑';\n</sql>"
     squid_pieces = _drive_span(
@@ -1795,7 +1700,7 @@ def run_self_test() -> dict[str, Any]:
     )
     assert "".join(ru_pieces) == ru_ask and "\ufffd" not in "".join(ru_pieces)
     if tokenizer_source == "Qwen/Qwen3.5-0.8B-Base":
-        assert " 🚀" in ru_pieces
+        assert ru_pieces[-4:] == [" ", "", "🚀", "!"]
 
     class MockPrefixPlusIncompleteByteTokenizer:
         _map = {1: b"SELECT", 2: b" '\xf0", 3: b"\x9f\xa6", 4: b"\x91';"}
@@ -1817,19 +1722,19 @@ def run_self_test() -> dict[str, Any]:
             worker.last_logits[mock_tid] = 10.0
             _, mock_piece = worker.step_token("Base", "PayloadPen", "PayloadBody")
             prefix_pieces.append(mock_piece)
-        assert prefix_pieces == ["SELECT", "", "", " '🦑';"] and "".join(prefix_pieces) == "SELECT '🦑';"
+        assert prefix_pieces == ["SELECT", " '", "", "🦑';"] and "".join(prefix_pieces) == "SELECT '🦑';"
         worker.last_logits = torch.full((16,), -10.0, dtype=torch.float32)
         worker.last_logits[2] = 10.0
-        assert worker.step_token("Base", "PayloadPen", "PayloadBody") == (2, "")
-        assert worker._pending_utf8_tids == [2]
+        assert worker.step_token("Base", "PayloadPen", "PayloadBody") == (2, " '")
+        assert worker._utf8_incremental_decoder().getstate()[0] == b"\xf0"
         worker.prefill("Base", "HarnessPen", "seed")
-        assert worker._pending_utf8_tids == []
+        assert worker._utf8_incremental_decoder().getstate()[0] == b""
         worker.last_logits = torch.full((16,), -10.0, dtype=torch.float32)
         worker.last_logits[2] = 10.0
         worker.step_token("Base", "PayloadPen", "PayloadBody")
-        assert worker._pending_utf8_tids == [2]
+        assert worker._utf8_incremental_decoder().getstate()[0] == b"\xf0"
         worker.reset_session()
-        assert worker._pending_utf8_tids == []
+        assert worker._utf8_incremental_decoder().getstate()[0] == b""
     finally:
         worker.tokenizer, worker.ll_tokenizer = saved_tok, saved_ll_tok
 
@@ -1841,30 +1746,14 @@ def run_self_test() -> dict[str, Any]:
 
     slot_entry = {"slot_lo": 8, "slot_hi": 9, "w_gate": [[1.0] * 8], "w_up": [[1.0] * 8], "w_down": [[2.5] for _ in range(8)]}
     perm_router_entry = {"slot_lo": 10, "slot_hi": 11, "w_gate": [[1.0] * 8], "w_up": [[1.0] * 8], "w_down": [[4.25] for _ in range(8)]}
-    static_router_nonoverlap = {"slot_lo": 11, "slot_hi": 12, "w_gate": [[1.0] * 8], "w_up": [[1.0] * 8], "w_down": [[6.5] for _ in range(8)]}
-    static_router_overlap = {"slot_lo": 8, "slot_hi": 9, "w_gate": [[1.0] * 8], "w_up": [[1.0] * 8], "w_down": [[9.0] for _ in range(8)]}
     manifest_bundle = {
         "base_intermediate_size": 8,
         "banks": {
-            "UnifiedStatic": {"1": [static_router_nonoverlap, static_router_overlap]},
             "OrientTrunk": {"1": [slot_entry]},
             "ModePayload:Read": {"0": [slot_entry]},
         },
         "permanent_static": {"1": [perm_router_entry]},
         "mode_grammars": {"Read": {"LarkGrammar": 'start: "SELECT 1;\\n</sql>"'}},
-        "latent_interrupt_traps": [
-            {
-                "trap_name": "sql_read_fault",
-                "layer_idx": 1,
-                "target_cartridge": {
-                    "weight_bank": {"ModePayload": "Read"},
-                    "grammar": {"kind": "lark_grammar", "spec": 'start: "SELECT 1;\\n</sql>"'},
-                },
-                "w_gate_f32": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                "fire_threshold": 2.0,
-                "release_ceiling": 0.5,
-            }
-        ],
     }
     assert worker._bundle_matches_model_dim(manifest_bundle) is True
     worker.cartridges = {}
@@ -1875,12 +1764,14 @@ def run_self_test() -> dict[str, Any]:
     worker.active_bank = "Uninitialized"
     worker._mount_bank("Base")
     assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 10].item()) == 4.25
-    assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 11].item()) == 6.5
     assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 8].item()) == 0.0
     worker._mount_bank("OrientTrunk")
     assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 10].item()) == 4.25
-    assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 11].item()) == 6.5
     assert float(worker.model.model.layers[1].mlp.down_proj.weight[0, 8].item()) == 2.5
+    # Absent ModePlan:Read MUST fall back strictly to Base, NEVER ModePayload:Read!
+    worker._mount_bank("ModePlan:Read")
+    assert worker.active_bank == "Base"
+    assert float(worker.model.model.layers[0].mlp.down_proj.weight[0, 8].item()) == 0.0
 
     worker.prefill("ModePayload:Read", "HarnessPen", "</think>\n<sql>\n", reset_kv=True)
     sel_tid = int(tok.encode("SELECT 1;\n</sql>", add_special_tokens=False)[0])
@@ -1891,10 +1782,6 @@ def run_self_test() -> dict[str, Any]:
     auto_tid, _ = worker.sample_token("ModePayload:Read", "PayloadPen", "PayloadBody", grammar_spec=None)
     assert auto_tid == sel_tid
     worker.reset_session()
-    fired = worker.evaluate_latent_interrupt_traps([2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], layer_idx=1)
-    assert fired is not None and fired["event"] == "fired" and worker.active_bank == "ModePayload:Read" and worker.active_ll_matcher is not None
-    released = worker.evaluate_latent_interrupt_traps([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], layer_idx=1)
-    assert released is not None and released["event"] == "released" and worker.active_bank == "Base" and worker.active_ll_matcher is None
 
     geom = worker.extract_compiler_weight_geometry(target_layer=2)
     assert geom["target_layer"] == 2 and geom["protected_sql_embeddings"] == [] and geom["qk_layer_vectors"] == {}
@@ -1909,7 +1796,7 @@ def run_self_test() -> dict[str, Any]:
         max_plan_tokens=8,
     )
     probe_tids = tok.encode(" PROBE]", add_special_tokens=False)
-    expected_background = max(0, len(probe_tids) - 1)
+    expected_background = len(probe_tids)
     assert len(on_pol["router_background"]) == expected_background
     on_pol_calls = worker.model.calls[calls_before_on_pol:]
     assert on_pol_calls[0]["bank"] == "Base"
@@ -1984,7 +1871,13 @@ def main() -> int:
             req = json.loads(line)
             op = req.get("op")
             if op == "runtime_metadata":
-                resp = {"status": "runtime_metadata", "provenance": engine.runtime_provenance}
+                resp = {
+                    "status": "runtime_metadata",
+                    "provenance": engine.runtime_provenance,
+                    "available_banks": sorted(
+                        b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"
+                    ),
+                }
             elif op in ("reset_session", "begin_task"):
                 (engine.reset_session if op == "reset_session" else engine.reset_task_execution_state)()
                 resp: dict[str, Any] = {"status": "prefilled", "token_ids": []}

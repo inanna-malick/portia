@@ -49,12 +49,12 @@ pub struct SqlxMultiDbBackend {
     pub(super) source_display: RedactedDbDisplay,
     pub(super) working_display: RedactedDbDisplay,
     pub(super) access_mode: DbAccessMode,
-    pub(super) opened_read_only: bool,
+    pub(super) initial_access_mode: DbAccessMode,
     pub(super) isolated_sandbox: Option<Arc<tempfile::TempDir>>,
 }
 
 impl SqlxMultiDbBackend {
-    pub(super) fn open_target_with_access(target: DbTarget, access: DbAccessMode) -> Result<Self> {
+    pub fn open_target_with_access(target: DbTarget, access: DbAccessMode) -> Result<Self> {
         let read_only = access.is_read_only();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -88,7 +88,7 @@ impl SqlxMultiDbBackend {
                         .max_connections(4)
                         .acquire_timeout(Duration::from_secs(10))
                         .after_connect(|conn, _meta| Box::pin(async move {
-                            sqlx::Executor::execute(conn, "SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')").await.map(|_| ())
+                            sqlx::Executor::execute(conn, "SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES', 'PIPES_AS_CONCAT', 'NO_BACKSLASH_ESCAPES')").await.map(|_| ())
                         }))
                         .connect(url)
                         .await?,
@@ -104,7 +104,7 @@ impl SqlxMultiDbBackend {
             source_display,
             working_display,
             access_mode: access,
-            opened_read_only: read_only,
+            initial_access_mode: access,
             isolated_sandbox: None,
         })
     }
@@ -129,7 +129,10 @@ impl SqlxMultiDbBackend {
         }
         self.runtime.block_on(async {
             match &self.pool {
-                LiveSqlxPool::Sqlite(p) => { sqlx::raw_sql(sql).execute(p).await?; }
+                LiveSqlxPool::Sqlite(p) => {
+                    sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;").execute(p).await?;
+                    sqlx::raw_sql(sql).execute(p).await?;
+                }
                 LiveSqlxPool::Postgres(p) => { sqlx::raw_sql(sql).execute(p).await?; }
                 LiveSqlxPool::MySql(p) => { sqlx::raw_sql(sql).execute(p).await?; }
             }
@@ -176,15 +179,16 @@ impl SqlxMultiDbBackend {
                         let step = match tx.prepare(sql).await {
                             Ok(stmt) => {
                                 let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-                                match collect_bounded_stream(cols.clone(), stmt.query().fetch(&mut *tx), budget, cancel_flag, Some(&cancel_vm), |_| false, |r| decode_sqlite_row_cells(&r)).await {
+                                let d_vm_timeout = Arc::clone(&deadline_vm);
+                                match collect_bounded_stream(cols, stmt.query().fetch(&mut *tx), budget, cancel_flag, Some(&cancel_vm), move |_| d_vm_timeout.load(Ordering::SeqCst), |r| decode_sqlite_row_cells(&r)).await {
                                     Err(_) if cancel_vm.load(Ordering::Relaxed) || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
-                                    Err(_) if deadline_vm.load(Ordering::SeqCst) => {
-                                        Ok((cols, Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: budget.max_elapsed.as_millis() as u64, elapsed_ms: started.elapsed().as_millis() as u64 })))
-                                    }
                                     other => other,
                                 }
                             }
                             Err(_) if cancel_vm.load(Ordering::Relaxed) || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
+                            Err(_) if deadline_vm.load(Ordering::SeqCst) => {
+                                Ok((Vec::new(), Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64, elapsed_ms: started.elapsed().as_millis() as u64 })))
+                            }
                             Err(e) => Err(ReadonlyQueryError::Database(e)),
                         };
                         let _ = tx.rollback().await;
@@ -293,7 +297,8 @@ impl SqlxMultiDbBackend {
                     let mut tx = p.begin().await?;
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;").execute(&mut *tx).await?;
                     let n = match run_sqlite_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } };
-                    (n, (n > 0).then(|| target_wire.clone()).into_iter().collect())
+                    let qref = QualifiedTableRef { schema: stmt_ref.schema.as_deref().filter(|s| !s.eq_ignore_ascii_case("main")).map(str::to_owned), table: stmt_ref.table.clone() };
+                    (n, (n > 0).then_some(qref).into_iter().collect())
                 }
                 LiveSqlxPool::Postgres(p) => {
                     let mut tx = p.begin().await?;
@@ -301,8 +306,7 @@ impl SqlxMultiDbBackend {
                 }
                 LiveSqlxPool::MySql(p) => {
                     let mut tx = p.begin().await?;
-                    let n = match run_mysql_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } };
-                    (n, (n > 0).then(|| target_wire.clone()).into_iter().collect())
+                    match run_mysql_write(&mut tx, &args).await { Ok(res) => { tx.commit().await?; res } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
             };
             Ok(GuardedWriteOutcome { target_table: target_wire, write_op: parsed_op, rows_affected, mutated_tables })

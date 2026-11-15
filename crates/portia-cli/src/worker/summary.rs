@@ -92,22 +92,23 @@ pub enum SessionRunError {
     },
 }
 
-#[derive(Default)]
-pub(super) struct TurnCycleDetector {
+/// Cycle detector shared across single-command, REPL/TUI, and MCP coroutine loops.
+#[derive(Debug, Default)]
+pub struct TurnCycleDetector {
     epoch: Option<(u64, StewardAuthState)>,
     seen: BTreeMap<(Mode, String), usize>,
 }
 
 impl TurnCycleDetector {
-    pub(super) fn new_input(&mut self) {
+    pub fn new_input(&mut self) {
         self.seen.clear();
     }
 
-    pub(super) fn allow_post_write_verification_reads(&mut self) {
+    pub fn allow_post_write_verification_reads(&mut self) {
         self.seen.retain(|(mode, _), _| *mode != Mode::Read);
     }
 
-    pub(super) fn observe(
+    pub fn observe(
         &mut self,
         mode: Mode,
         payload: &str,

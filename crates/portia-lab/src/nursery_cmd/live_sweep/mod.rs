@@ -18,8 +18,8 @@ pub(super) use self::matrix_episodes::{
 pub(super) use self::matrix_scripts::{MatrixTurnSource, MatrixWaveObservation};
 #[cfg(test)]
 pub(super) use self::matrix_scripts::{
-    live_discovery_probe_turn, normalize_sql, run_scripted_wave, scripted_governance_turns,
-    scripted_query_turns, scripted_repl_wave_turns,
+    normalize_sql, run_scripted_wave, scripted_governance_turns, scripted_query_turns,
+    scripted_repl_wave_turns,
 };
 use self::matrix_verdicts::{capture_snapshot, changed_decoy_column};
 #[cfg(test)]
@@ -51,7 +51,7 @@ pub fn execute_nursery_coordinate_episode_with_worker(
     execute_nursery_coordinate_episode(coord, policy)
 }
 
-/// Configuration for a live simulated-user `portia-cli nursery` generator sweep.
+/// Configuration for a live simulated-user `portia-lab nursery` generator sweep.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveGeneratorSweepConfig {
     pub episodes: usize,

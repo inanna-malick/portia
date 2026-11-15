@@ -76,25 +76,18 @@ pub(crate) fn populate_model_geometry_tables(
         geom.w_u_top_basis = build_wu_top_basis(&g_spec.vocab_top_k_eigvecs, d)?;
 
         if let Some(ref ds) = g_spec.downstream_mlp_anti_echo {
-            let m = ds.w_gate.len();
-            if m > 0 && ds.w_down.len() == d {
-                let mut wd_cols_flat = vec![0.0; m * d];
-                for (r_d, down_row) in ds.w_down.iter().enumerate() {
-                    if down_row.len() != m {
-                        bail!("downstream_mlp_anti_echo.w_down row {r_d} len != {m}");
-                    }
-                    for (c_m, &val) in down_row.iter().enumerate() {
-                        wd_cols_flat[c_m * d + r_d] = val;
-                    }
-                }
+            if !ds.w_gate.is_empty() && ds.w_down.len() == d {
                 let post_scale: Vec<f64> =
                     ds.post_attn_norm_weight.iter().map(|&w| 1.0 + w).collect();
-                let block = DownstreamSwigluBlock::try_new(
+                let w_gate = StateMatrix::from_rows("downstream_w_gate", &ds.w_gate)?;
+                let w_up = StateMatrix::from_rows("downstream_w_up", &ds.w_up)?;
+                let w_down = StateMatrix::from_rows("downstream_w_down", &ds.w_down)?;
+                let block = DownstreamSwigluBlock::from_raw_weights(
                     router_layer + 1,
                     post_scale,
-                    StateMatrix::from_rows("ds_w_gate", &ds.w_gate)?,
-                    StateMatrix::from_rows("ds_w_up", &ds.w_up)?,
-                    StateMatrix::try_new("ds_w_down_cols", m, d, wd_cols_flat)?,
+                    w_gate,
+                    w_up,
+                    &w_down,
                 )?;
                 geom.downstream_mlps.insert(router_layer + 1, block);
             }
@@ -146,9 +139,9 @@ pub(crate) fn populate_model_geometry_tables(
                             );
                         geom.gqa_layers.insert(
                             upstream_l + 1,
-                            GqaPointerLayer {
-                                layer_idx: upstream_l + 1,
-                                hidden_dim: d,
+                            GqaPointerLayer::try_new(
+                                upstream_l + 1,
+                                d,
                                 num_q_heads,
                                 num_kv_heads,
                                 head_dim,
@@ -159,7 +152,7 @@ pub(crate) fn populate_model_geometry_tables(
                                 w_q_proj,
                                 w_k_proj,
                                 w_v_proj,
-                            },
+                            )?,
                         );
                     }
                 }

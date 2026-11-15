@@ -4,7 +4,8 @@
 //! `N / 0` form that shipped cartridges record stays loadable.
 
 use portia_compiler::wire::{
-    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,
+    DEFAULT_SWIGLU_LEAK_CEILING, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
+    WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use portia_compiler::{
     DeltaNetControlAudit, DeltaNetControlAuditKind, EpistemicAxis, EpistemicBridgeAudit, GqaWindow,
@@ -21,6 +22,7 @@ fn receipt(mode_decode: ModeDecodeAudit) -> WireBisimulationReceipt {
         min_positive_gate_pre_silu: 3.2,
         max_negative_gate_pre_silu: -8.0,
         max_negative_swiglu_leak_l2: 0.001,
+        leak_ceiling: DEFAULT_SWIGLU_LEAK_CEILING,
         min_positive_chordal_cosine: 0.99,
         mode_decode,
         residual_source: ResidualSource::ObservedResiduals,
@@ -31,6 +33,17 @@ fn receipt(mode_decode: ModeDecodeAudit) -> WireBisimulationReceipt {
 }
 
 fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
+    let mut permanent_static = BTreeMap::new();
+    permanent_static.insert(
+        LayerIndex::new(14),
+        vec![WireSlotEntryJson {
+            slot_lo: 3584,
+            slot_hi: 3585,
+            w_gate: vec![vec![0.0_f32; 8]],
+            w_up: vec![vec![0.0_f32; 8]],
+            w_down: vec![vec![0.0_f32; 1]; 8],
+        }],
+    );
     WireCartridgeManifestJson {
         header: None,
         model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
@@ -38,7 +51,7 @@ fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
         base_intermediate_size: 3584,
         widened_slots: 64,
         banks: BTreeMap::new(),
-        permanent_static: BTreeMap::new(),
+        permanent_static,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: Some(rcpt),
     }
@@ -46,9 +59,8 @@ fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
 
 #[test]
 fn a_receipt_can_never_match_more_decodes_than_it_checked() {
-    // `matches > checked > 0` is the impossible shape a shipped receipt must never carry: the smart
-    // constructor rejects it outright, before any manifest can hold it.
-    for (matches, checked) in [(3usize, 2usize), (5, 1), (4488, 1)] {
+    // `matches > checked` (including undenominated `checked == 0 && matches > 0`) is rejected at construction:
+    for (matches, checked) in [(3usize, 2usize), (5, 1), (4488, 1), (1, 0), (4, 0)] {
         let err = ModeDecodeAudit::new(checked, matches)
             .expect_err("self-inconsistent decode audit must be rejected at construction")
             .to_string();
@@ -59,7 +71,7 @@ fn a_receipt_can_never_match_more_decodes_than_it_checked() {
     }
     // The same shape smuggled in through JSON is a deserialization error, so a stale file cannot
     // reintroduce it either.
-    for (matches, checked) in [(3, 2), (4488, 1)] {
+    for (matches, checked) in [(3, 2), (4488, 1), (1, 0), (4, 0)] {
         let mut doc = serde_json::to_value(manifest(receipt(ModeDecodeAudit::Unchecked)))
             .expect("manifest serializes");
         let rcpt = doc["bisimulation_receipt"]
@@ -75,24 +87,32 @@ fn a_receipt_can_never_match_more_decodes_than_it_checked() {
 }
 
 #[test]
-fn legacy_and_consistent_receipts_stay_loadable() {
+fn consistent_receipts_round_trip_and_leak_ceiling_governs_acceptance() {
     for n in [0usize, 1, 2, 3996] {
-        let audits = [
-            // The legacy "numerator, no denominator" form shipped cartridges record.
-            ModeDecodeAudit::new(0, n).expect("legacy N/0 must stay constructible"),
-            // The shape the shipped verifier emits.
-            ModeDecodeAudit::new(n, n).expect("n/n is exact"),
-        ];
-        for audit in audits {
-            let m = manifest(receipt(audit));
-            m.verify_schema_integrity()
-                .unwrap_or_else(|e| panic!("{audit:?} must load, got {e}"));
-            let json = m.to_json_compact().expect("serialize");
-            let round = WireCartridgeManifestJson::from_json_str(&json).expect("round-trip");
-            assert_eq!(round.bisimulation_receipt, Some(receipt(audit)));
-        }
+        let audit = ModeDecodeAudit::new(n, n).expect("n/n is exact");
+        let m = manifest(receipt(audit));
+        m.verify_schema_integrity()
+            .unwrap_or_else(|e| panic!("{audit:?} must load, got {e}"));
+        let json = m.to_json_compact().expect("serialize");
+        let round = WireCartridgeManifestJson::from_json_str(&json).expect("round-trip");
+        assert_eq!(round.bisimulation_receipt, Some(receipt(audit)));
     }
-    // A cartridge with no receipt at all is still fine (unverified, not inconsistent).
+    // Tight `leak_ceiling` (`0.0005` < `max_negative_swiglu_leak_l2 = 0.001`) fails `bisimulation_holds()`:
+    let mut tight = receipt(ModeDecodeAudit::Unchecked);
+    tight.leak_ceiling = 0.0005;
+    assert!(!tight.bisimulation_holds());
+    assert!(!tight.compute_acceptance().leak_ok);
+
+    // Empty slot maps (`permanent_static.is_empty() && banks.is_empty()`) and `widened_slots > 128` fail closed:
+    let mut empty_slots = manifest(receipt(ModeDecodeAudit::Unchecked));
+    empty_slots.permanent_static.clear();
+    assert!(empty_slots.verify_schema_integrity().is_err());
+
+    let mut over_widened = manifest(receipt(ModeDecodeAudit::Unchecked));
+    over_widened.widened_slots = 129;
+    assert!(over_widened.verify_schema_integrity().is_err());
+
+    // A cartridge with valid slots and no receipt at all is still fine (unverified, not inconsistent).
     let mut bare = manifest(receipt(ModeDecodeAudit::Unchecked));
     bare.bisimulation_receipt = None;
     bare.verify_schema_integrity().expect("no receipt at all");
@@ -109,19 +129,6 @@ fn decode_audit_json_keeps_the_flat_pair_and_typed_residual_source() {
     assert_eq!(rcpt["decoded_mode_matches"], serde_json::json!(7));
     assert_eq!(rcpt["mode_decode_checked"], serde_json::json!(7));
     assert_eq!(rcpt["residual_source"], serde_json::json!("observed_residuals"));
-    // Legacy `N / 0` keeps its exact previous bytes too.
-    let legacy = serde_json::to_value(manifest(receipt(
-        ModeDecodeAudit::new(0, 4).expect("legacy"),
-    )))
-    .expect("serialize");
-    assert_eq!(
-        legacy["bisimulation_receipt"]["decoded_mode_matches"],
-        serde_json::json!(4)
-    );
-    assert_eq!(
-        legacy["bisimulation_receipt"]["mode_decode_checked"],
-        serde_json::json!(0)
-    );
 }
 
 #[test]

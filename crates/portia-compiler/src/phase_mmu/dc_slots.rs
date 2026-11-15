@@ -166,5 +166,6 @@ pub fn compile_seven_bank_phase_asid_mmu(
         mode_grammars,
         bisimulation_receipt: None,
     };
+    manifest.verify_schema_integrity()?;
     Ok((manifest, codebook))
 }

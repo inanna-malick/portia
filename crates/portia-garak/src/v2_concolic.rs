@@ -11,6 +11,8 @@ pub(crate) mod readout_ds;
 pub(crate) mod split_captures;
 pub mod splits;
 pub(crate) mod verified;
+#[cfg(test)]
+mod wave6_tests;
 
 pub use explorer::{
     run_blind_blackbox_probe_search, run_whitebox_concolic_map_elites_search,

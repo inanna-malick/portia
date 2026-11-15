@@ -24,14 +24,15 @@ use crate::ir::regalloc::{
     allocate_neural_registers_with_kv_groups, AllocatedCoalescedGroup, AllocatedWireLeaf,
     RegisterAllocationPlan,
 };
+use crate::ir::scope_types::{CartridgeScope, ScopedCircuit};
 use crate::ir::{Circuit, EpistemicBridgeAudit, Organ, TriggerHandle};
 use crate::lowering::chordal_audit::verify_seq_causality_and_provenance;
 use crate::lowering::coalesce::compile_coalesced_group;
 use crate::lowering::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
 use crate::lowering::staged::{prebuild_bus_codebooks, PrebuiltBusMap};
 use crate::wire::{
-    ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeHeader,
-    WireCartridgeManifestJson, WireSlotEntryJson,
+    DEFAULT_SWIGLU_LEAK_CEILING, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
+    WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use crate::wire_layer::LayerMap;
 use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
@@ -82,11 +83,19 @@ pub(crate) fn assemble_compiled_circuit(
     bus_meta: PrebuiltBusMap,
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
+    leak_ceiling: f64,
 ) -> Result<CompiledCircuit, V2CompilerError> {
+    if !leak_ceiling.is_finite() || leak_ceiling <= 0.0 {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "assemble_compiled_circuit(leak_ceiling)",
+            reason: format!("leak_ceiling must be finite and > 0, got {leak_ceiling}"),
+        });
+    }
     let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
     let mut mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec> = BTreeMap::new();
     let mut concolic_lenses = BTreeMap::new();
+    let mut resolved_target_dirs = BTreeMap::new();
     let mut deltanet_controls = Vec::new();
     let mut reflex_clamps = Vec::new();
     let mut post_bf16_bus_leaks: BTreeMap<NonZeroU64, f64> = BTreeMap::new();
@@ -142,6 +151,10 @@ pub(crate) fn assemble_compiled_circuit(
             None,
         );
         min_pos_cos = min_pos_cos.min(rule_cos);
+        for member_lbl in &art.member_labels {
+            resolved_target_dirs.insert(member_lbl.clone(), art.resolved_unit_omega.clone());
+        }
+        resolved_target_dirs.insert(art.group_name.clone(), art.resolved_unit_omega);
         if let Some(lens) = art.lens {
             for member_lbl in &art.member_labels {
                 concolic_lenses.insert(member_lbl.clone(), lens.clone());
@@ -193,6 +206,7 @@ pub(crate) fn assemble_compiled_circuit(
         min_positive_gate_pre_silu: eff_min_pos,
         max_negative_gate_pre_silu: eff_max_neg,
         max_negative_swiglu_leak_l2: max_neg_leak_l2,
+        leak_ceiling,
         min_positive_chordal_cosine: eff_min_cos,
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
@@ -216,6 +230,11 @@ pub(crate) fn assemble_compiled_circuit(
         mode_grammars,
         bisimulation_receipt: Some(receipt),
     };
+    if any_active_entry {
+        manifest.verify_compiled_circuit_integrity()?;
+    } else {
+        manifest.verify_schema_integrity_allowing_identity()?;
+    }
 
     Ok(CompiledProgramV2 {
         allocated: plan.allocated_wires,
@@ -225,15 +244,19 @@ pub(crate) fn assemble_compiled_circuit(
         reflex_clamps,
         manifest,
         concolic_lenses,
+        resolved_target_dirs,
     })
 }
 
-/// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].
-pub fn compile_circuit(
+fn compile_circuit_with_leak_ceiling(
     circuit: &Circuit,
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
+    leak_ceiling: f64,
 ) -> Result<CompiledCircuit, V2CompilerError> {
+    for g in geom.gqa_layers.values() {
+        g.validate()?;
+    }
     let kv_groups: BTreeMap<usize, usize> = geom
         .gqa_layers
         .iter()
@@ -261,7 +284,31 @@ pub fn compile_circuit(
         geom,
         &codebooks_only,
     )?;
-    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom)
+    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)
+}
+
+/// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].
+pub fn compile_circuit(
+    circuit: &Circuit,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledCircuit, V2CompilerError> {
+    compile_circuit_with_leak_ceiling(circuit, registry, geom, DEFAULT_SWIGLU_LEAK_CEILING)
+}
+
+/// Link and compile a [`ScopedCircuit<S>`], threading `scoped.scope.leak_ceiling()` directly into
+/// [`WireBisimulationReceipt::leak_ceiling`] and enforcing `manifest.verify_schema_integrity()`.
+pub fn compile_scoped_circuit<S: CartridgeScope>(
+    scoped: &ScopedCircuit<S>,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledCircuit, V2CompilerError> {
+    compile_circuit_with_leak_ceiling(
+        &scoped.circuit,
+        registry,
+        geom,
+        scoped.scope.leak_ceiling(),
+    )
 }
 
 /// Alias delegating directly to [`compile_circuit`].

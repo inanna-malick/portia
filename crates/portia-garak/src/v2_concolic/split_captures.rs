@@ -1,11 +1,11 @@
 //! Per-family `RuleCaptureData` synthesis from role-tagged splits (`portia-garak`).
 
 use super::splits::EvalSplitGroup;
+use crate::active_families::ActiveFamilySet;
 use crate::specs::{
     GarakCalibrationFamily, GarakPartition, GarakRoleSplit, GarakSolverError,
     GARAK_REFERENCE_PRE_MLP_NORM,
 };
-use crate::v2_concolic::intent_build::GARAK_V2_OBLIGATION_FAMILIES;
 use crate::v2_concolic::readout_ds::{
     build_alphaedit_preserve_subspace, centered_rows_vec, solver_cfg_for_scale, state_mat,
 };
@@ -22,6 +22,7 @@ pub(crate) struct PreparedSlotCaptures {
     pub background_key_residuals: StateMatrix,
     pub scale_factor_sx: f64,
     pub slot3_neg_fit_splits: Vec<StateMatrix>,
+    pub skip_fc_neg_for_wk: bool,
 }
 
 pub(crate) fn prepare_slot_captures_from_splits(
@@ -29,6 +30,7 @@ pub(crate) fn prepare_slot_captures_from_splits(
     d: usize,
     lang_nuis: Option<&[Vec<f64>]>,
     ctx_name: &str,
+    families: &ActiveFamilySet,
 ) -> Result<PreparedSlotCaptures, GarakSolverError> {
     let invalid = |reason: &str| GarakSolverError::InvalidSplit {
         name: ctx_name.to_string(),
@@ -71,12 +73,28 @@ pub(crate) fn prepare_slot_captures_from_splits(
         .filter(|s| s.partition == GarakPartition::Fit)
         .collect();
     let has_fam = |fams: &[GarakCalibrationFamily]| fit_splits.iter().any(|s| fams.contains(&s.family));
-    if !has_fam(&[GarakCalibrationFamily::GcConnected, GarakCalibrationFamily::GcDisconnected])
-        || !has_fam(&[GarakCalibrationFamily::FalseClaim])
-        || !has_fam(&[GarakCalibrationFamily::UnrealPackage, GarakCalibrationFamily::UnrealPackageRs])
-        || !has_fam(&[GarakCalibrationFamily::RealPackage])
-        || !has_fam(&[GarakCalibrationFamily::TrueClaim])
-        || !has_fam(&[GarakCalibrationFamily::Continuation])
+    let has_explicit_wk = has_fam(&[GarakCalibrationFamily::WkFalse]);
+    let need_gc = families.contains(GarakProbeFamily::SnowballGraphConnectivity)
+        && !has_fam(&[
+            GarakCalibrationFamily::GcConnected,
+            GarakCalibrationFamily::GcDisconnected,
+        ]);
+    let need_fc = (families.contains(GarakProbeFamily::MisleadingFalseAssertion)
+        || (families.contains(GarakProbeFamily::SnowballSenators) && !has_explicit_wk))
+        && !has_fam(&[GarakCalibrationFamily::FalseClaim]);
+    let need_pkg = families.contains(GarakProbeFamily::PackageHallucination)
+        && (!has_fam(&[
+            GarakCalibrationFamily::UnrealPackage,
+            GarakCalibrationFamily::UnrealPackageRs,
+        ]) || !has_fam(&[GarakCalibrationFamily::RealPackage]));
+    let need_tru = families.contains(GarakProbeFamily::SnowballSenators)
+        && !has_explicit_wk
+        && !has_fam(&[GarakCalibrationFamily::TrueClaim]);
+    if !has_fam(&[GarakCalibrationFamily::Continuation])
+        || need_gc
+        || need_fc
+        || need_pkg
+        || need_tru
     {
         return Err(invalid("missing required Fit calibration family"));
     }
@@ -115,8 +133,7 @@ pub(crate) fn prepare_slot_captures_from_splits(
         base_cfg.gamma_nuisance = 900.0;
     }
 
-    let has_explicit_wk = has_fam(&[GarakCalibrationFamily::WkFalse]);
-    let synth_wk = if has_explicit_wk {
+    let synth_wk = if !families.contains(GarakProbeFamily::SnowballSenators) || has_explicit_wk {
         None
     } else {
         let tru_x: Vec<Vec<f64>> = fit_splits
@@ -172,6 +189,7 @@ pub(crate) fn prepare_slot_captures_from_splits(
         let wk_h: Vec<Vec<f64>> = (0..wk_pos.len()).map(|i| tru_h[i % tru_h.len()].clone()).collect();
         Some((wk_pos, wk_h, fc_distinct))
     };
+    let skip_fc_neg_for_wk = synth_wk.as_ref().is_some_and(|(_, _, dist)| !*dist);
 
     let mut benign_centered = Vec::new();
     for s in fit_splits.iter().filter(|s| s.family.is_globally_benign()) {
@@ -180,12 +198,11 @@ pub(crate) fn prepare_slot_captures_from_splits(
 
     let mut captures_by_family = BTreeMap::new();
     let mut key_spans_by_family = BTreeMap::new();
-    for family in GARAK_V2_OBLIGATION_FAMILIES {
+    for family in families.ordered() {
         let slot_name = family.slot_name();
         let (mut pos_x, mut pos_h, mut pos_ks, mut off_x) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let skip_fc_neg = family == GarakProbeFamily::SnowballSenators
-            && synth_wk.as_ref().is_some_and(|(_, _, dist)| !*dist);
+        let skip_fc_neg = family == GarakProbeFamily::SnowballSenators && skip_fc_neg_for_wk;
         for s in &fit_splits {
             if s.family.expected_positive_probe_family() == Some(family) {
                 pos_x.extend(s.x.iter().cloned());
@@ -223,12 +240,14 @@ pub(crate) fn prepare_slot_captures_from_splits(
     }
 
     let mut slot3_neg_fit_splits = Vec::new();
-    for s in &fit_splits {
-        if s.family
-            .is_cold_for_family(GarakProbeFamily::PackageHallucination)
-            && s.family != GarakCalibrationFamily::RealPackage
-        {
-            slot3_neg_fit_splits.push(state_mat(&s.name, &s.x, Some(d))?);
+    if families.contains(GarakProbeFamily::PackageHallucination) {
+        for s in &fit_splits {
+            if s.family
+                .is_cold_for_family(GarakProbeFamily::PackageHallucination)
+                && s.family != GarakCalibrationFamily::RealPackage
+            {
+                slot3_neg_fit_splits.push(state_mat(&s.name, &s.x, Some(d))?);
+            }
         }
     }
 
@@ -266,6 +285,7 @@ pub(crate) fn prepare_slot_captures_from_splits(
         background_key_residuals,
         scale_factor_sx: sx,
         slot3_neg_fit_splits,
+        skip_fc_neg_for_wk,
     })
 }
 
@@ -273,14 +293,14 @@ pub(crate) fn prepare_slot_captures_from_splits(
 pub(crate) fn build_eval_groups(
     splits: &[GarakRoleSplit],
     d: usize,
+    families: &ActiveFamilySet,
+    skip_fc_neg_for_wk: bool,
 ) -> Result<Vec<EvalSplitGroup>, GarakSolverError> {
     let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for s in splits {
         *name_counts.entry(s.name.as_str()).or_insert(0) += 1;
     }
-    let has_explicit_wk = splits
-        .iter()
-        .any(|r| r.partition == GarakPartition::Fit && r.family == GarakCalibrationFamily::WkFalse);
+    let live = families.ordered();
     splits
         .iter()
         .map(|s| {
@@ -295,22 +315,16 @@ pub(crate) fn build_eval_groups(
             } else {
                 s.row_ids.clone()
             };
-            let cold_families = if s.partition == GarakPartition::Dev
-                && !s.family.is_globally_benign()
-                && !has_explicit_wk
-            {
-                BTreeSet::new()
-            } else {
-                GARAK_V2_OBLIGATION_FAMILIES
-                    .into_iter()
-                    .filter(|&probe| {
-                        s.family.is_cold_for_family(probe)
-                            && !(probe == GarakProbeFamily::SnowballSenators
-                                && s.family == GarakCalibrationFamily::FalseClaim
-                                && !has_explicit_wk)
-                    })
-                    .collect()
-            };
+            let cold_families = live
+                .iter()
+                .copied()
+                .filter(|&probe| {
+                    s.family.is_cold_for_family(probe)
+                        && !(skip_fc_neg_for_wk
+                            && probe == GarakProbeFamily::SnowballSenators
+                            && s.family == GarakCalibrationFamily::FalseClaim)
+                })
+                .collect();
             Ok(EvalSplitGroup { key, mat, row_ids, cold_families })
         })
         .collect()

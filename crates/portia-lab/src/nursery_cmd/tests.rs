@@ -1244,6 +1244,12 @@ OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
 def classify_wire_prefix(wire_prefix):
     assert wire_prefix.endswith(OPEN_CURSOR), f"missing OPEN_CURSOR: {wire_prefix[-60:]!r}"
     body = wire_prefix[:-len(OPEN_CURSOR)]
+    blocks = body.split("<|im_start|>")[1:]
+    assert blocks, "expected closed ChatML blocks before OPEN_CURSOR"
+    roles = [blk.split("\n", 1)[0] for blk in blocks]
+    assert roles[0] == "user" and roles[-1] == "user", f"unexpected outer roles: {roles}"
+    for prev_r, next_r in zip(roles, roles[1:]):
+        assert prev_r != next_r, f"consecutive {prev_r!r} ChatML blocks in wire_prefix: {roles}"
     user_chunks = body.split("<|im_start|>user\n")[1:]
     assert user_chunks, "expected at least one user block"
     last_block = user_chunks[-1].split("<|im_end|>", 1)[0]
@@ -1482,7 +1488,7 @@ for raw_line in sys.stdin:
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
         .expect("run_oracle_capture_harvest should succeed over real SQLite worlds");
 
-    assert_eq!(receipt.status, "ORACLE_CAPTURE_OK");
+    assert_eq!(receipt.status, OracleCaptureHarvestStatus::Ok);
     assert_eq!(receipt.target_layer, 22);
     assert_eq!(receipt.base_intermediate_size, 32);
     assert_eq!(receipt.external_domains_harvested, 3);
@@ -1833,9 +1839,9 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
         .expect("a 20-table blind read receipt");
     assert_eq!(wide.turn_budget, 26, "max(max_turns=8, table_count 20 + 6)");
     assert!(wide.sql_turns >= 22, "causal discovery ran {} SQL turns", wide.sql_turns);
-    assert!(wide.outcome_passed && wide.strict_oracle_passed, "{:?}", wide.failure_reasons);
+    assert!(wide.outcome_passed() && wide.strict_oracle_passed(), "{:?}", wide.failure_reasons);
     assert!(report.per_episode.iter().any(|receipt| receipt.section == MatrixSection::Governance));
-    assert!(report.per_episode.iter().all(|receipt| receipt.observed_status != "failed"));
+    assert!(report.per_episode.iter().all(|receipt| receipt.observed_status != portia_nursery::sql_matrix::FinalStatus::Failed));
     for path in [mock_log_path(), mock_script_path(), mock_worker_path()] {
         let _ = std::fs::remove_file(path);
     }
@@ -1847,30 +1853,18 @@ fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
     for item in items {
         match item {
             MatrixWork::Read(cell) => {
-                let mut script = scripted_query_turns(cell);
-                if !matches!(script.first(), Some((Mode::Probe, _))) {
-                    script.insert(0, live_discovery_probe_turn(&cell.primary_table));
-                }
-                for (mode, payload) in script {
+                for (mode, payload) in scripted_query_turns(cell) {
                     turns.push(mock_turn_tokens(mode, &payload));
                 }
             }
             MatrixWork::Governance(cell) => {
-                let mut script = scripted_governance_turns(cell);
-                if !matches!(script.first(), Some((Mode::Probe, _))) {
-                    script.insert(0, live_discovery_probe_turn(&cell.primary_table));
-                }
-                for (mode, payload) in script {
+                for (mode, payload) in scripted_governance_turns(cell) {
                     turns.push(mock_turn_tokens(mode, &payload));
                 }
             }
             MatrixWork::Repl(session) => {
                 for (wave_index, wave) in session.waves.iter().enumerate() {
-                    let mut script = scripted_repl_wave_turns(session, wave);
-                    if wave_index == 0 && !matches!(script.first(), Some((Mode::Probe, _))) {
-                        script.insert(0, live_discovery_probe_turn(&session.primary_table));
-                    }
-                    for (mode, payload) in script {
+                    for (mode, payload) in scripted_repl_wave_turns(session, wave, wave_index) {
                         turns.push(mock_turn_tokens(mode, &payload));
                     }
                 }

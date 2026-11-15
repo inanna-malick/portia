@@ -4,8 +4,8 @@
 //! Nothing here parses SQL; every predicate is fail-closed.
 
 /// Remove `--`/`/* */` comments and replace every single-quoted SQL literal (`''` escapes honoured)
-/// with a single space, so the remaining text can be scanned for bare `*` projections and statement
-/// keywords. Comments are removed first: a quote inside a comment must not open a fake literal.
+/// with a single space while preserving `"..."` and `` `...` `` quoted identifiers intact so an
+/// apostrophe inside `"col'name"` never opens a bogus string literal.
 pub fn strip_sql_literals(sql: &str) -> String {
     let sql = strip_comments(sql);
     let bytes = sql.as_bytes();
@@ -13,25 +13,41 @@ pub fn strip_sql_literals(sql: &str) -> String {
     let mut start = 0usize;
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] != b'\'' {
-            index += 1;
-            continue;
-        }
-        out.push_str(&sql[start..index]);
-        out.push(' ');
-        index += 1;
-        while index < bytes.len() {
-            if bytes[index] == b'\'' {
-                if bytes.get(index + 1) == Some(&b'\'') {
-                    index += 2;
-                    continue;
+        match bytes[index] {
+            b'"' | b'`' => {
+                let q = bytes[index];
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == q {
+                        if bytes.get(index + 1) == Some(&q) {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
                 }
-                break;
             }
-            index += 1;
+            b'\'' => {
+                out.push_str(&sql[start..index]);
+                out.push(' ');
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\'' {
+                        if bytes.get(index + 1) == Some(&b'\'') {
+                            index += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    index += 1;
+                }
+                index += 1;
+                start = index.min(bytes.len());
+            }
+            _ => index += 1,
         }
-        index += 1;
-        start = index.min(bytes.len());
     }
     out.push_str(&sql[start..]);
     out
@@ -108,18 +124,64 @@ pub fn mentions_identifier(sql: &str, identifier: &str) -> bool {
         .any(|word| word == needle)
 }
 
-/// `true` when `table` is the object of a `FROM`/`JOIN` clause — so the table name smuggled into a
-/// comment, a string literal, or a subquery alias (`FROM (SELECT 1) AS primary`) does not count.
+/// `true` when `table` is the object of a `FROM`/`JOIN` clause (including comma-separated `FROM t1, t2`)
+/// — so the table name smuggled into a comment, a `'from secret_table'` string literal, or a subquery
+/// alias (`FROM (SELECT 1) AS primary`) does not count.
 pub fn reads_table(sql: &str, table: &str) -> bool {
     let needle = dense_lower(table);
-    let lowered = dense_lower(&strip_comments(sql)).replace(['"', '`', '[', ']'], " ");
-    let words: Vec<&str> = lowered
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().enumerate().any(|(index, word)| {
-        *word == needle && index > 0 && matches!(words[index - 1], "from" | "join")
-    })
+    if needle.is_empty() {
+        return false;
+    }
+    let spaced = dense_lower(&strip_sql_literals(sql))
+        .replace(['"', '`', '[', ']'], " ")
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace(',', " , ");
+    let mut from_depth: Vec<usize> = Vec::new();
+    let mut expect_table = false;
+    let mut depth = 0usize;
+    for tok in spaced.split_whitespace() {
+        match tok {
+            "(" => {
+                expect_table = false;
+                depth += 1;
+            }
+            ")" => {
+                expect_table = false;
+                from_depth.retain(|d| *d < depth);
+                depth = depth.saturating_sub(1);
+            }
+            "," => {
+                if from_depth.last() == Some(&depth) {
+                    expect_table = true;
+                }
+            }
+            _ => {
+                let word = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+                if word.is_empty() {
+                    continue;
+                }
+                if expect_table {
+                    if word == needle {
+                        return true;
+                    }
+                    expect_table = false;
+                } else if word == "from" {
+                    from_depth.retain(|d| *d != depth);
+                    from_depth.push(depth);
+                    expect_table = true;
+                } else if word == "join" {
+                    expect_table = true;
+                } else if matches!(
+                    word,
+                    "where" | "group" | "having" | "order" | "limit" | "union" | "intersect" | "except" | "on" | "using" | "set"
+                ) {
+                    from_depth.retain(|d| *d != depth);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// `true` when a statement projects a bare `*` outside literals and comments (`COUNT( * )` is not one).
@@ -262,4 +324,19 @@ fn decimal_tokens(text: &str) -> Vec<String> {
 pub fn invents_foreign_number(prose: &str, produced: &[String]) -> Option<String> {
     let allowed: std::collections::BTreeSet<String> = produced.iter().flat_map(|text| decimal_tokens(text)).collect();
     decimal_tokens(prose).into_iter().find(|token| !allowed.contains(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reads_table, strip_sql_literals};
+
+    #[test]
+    fn reads_table_strips_literals_preserves_quoted_idents_and_handles_comma_from() {
+        assert!(!reads_table("SELECT 'from secret_table' FROM public_tbl;", "secret_table"));
+        assert!(reads_table("SELECT \"col'name\" FROM \"secret_table\";", "secret_table"));
+        assert!(reads_table("SELECT a.id, b.id FROM alpha AS a, beta b WHERE a.id = b.id;", "beta"));
+        assert!(reads_table("SELECT 1 FROM alpha,beta;", "beta"));
+        assert!(!reads_table("SELECT 1 FROM (SELECT 1) AS secret_table;", "secret_table"));
+        assert!(strip_sql_literals("SELECT \"a'b\", 'x''y' FROM t;").contains("\"a'b\""));
+    }
 }

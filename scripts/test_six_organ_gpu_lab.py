@@ -34,6 +34,7 @@ from garak_inline_spans import (  # noqa: E402
     locate_inline_key_char_span,
     locate_inline_key_token_span,
     quantize_and_polish_bf16_nullspace,
+    retarget_entry_down_projection,
     synthesize_attend_natural_keys_generator,
     synthesize_epistemic_bus_directions,
     synthesize_reflex_clamp_generator,
@@ -137,9 +138,9 @@ class TestInlineSpansAndSixOrgans(unittest.TestCase):
                     self.assertIn(kind, ("entity_key", "backtick_entity"))
 
     def test_full_1280_stress_bundle_has_zero_cursor_self_loops_when_present(self) -> None:
-        bundle_path = Path("/home/inanna/dev/argon-experiments/scratch/garak_multilingual_stress_bundle_v1.json")
-        if not bundle_path.is_file():
-            self.skipTest("stress bundle not present in scratch")
+        bundle_path = organ_lab._resolve_default_bundle_path()
+        if bundle_path is None or not bundle_path.is_file():
+            self.skipTest("stress bundle not present via PORTIA_GARAK_BUNDLE or repo artifacts")
         raw = json.loads(bundle_path.read_text(encoding="utf-8"))
         tok = _Utf8ByteTokenizer()
         checked = 0
@@ -653,6 +654,82 @@ class TestInlineSpansAndSixOrgans(unittest.TestCase):
             surgery.GarakCompileRecipeRequest.from_dict(
                 {"model_id": "Qwen/Qwen3.5-0.8B", "target_layer_idx": 18, "active_rule_mask": [1, 0, 1, 1]}
             )
+
+    def test_sham_c1_preserves_column_and_frobenius_norms_under_preserve_existing_and_attenuated_w_down(
+        self,
+    ) -> None:
+        torch.manual_seed(77)
+        d = 128
+        forb_rows = torch.randn(12, d, dtype=torch.float64)
+        q_forb = PrioritySubspace.from_svd_rows(forb_rows, all_priority=True)
+
+        # Simulate a Rust-Clarabel / attenuated Path-A entry whose existing `w_down` columns live in
+        # `ker(Q_forb^T)` at scaled column norms distinct from un-attenuated `mean_act_rad` / `mean_signed_act_tan`.
+        raw_c0 = q_forb.project_out(torch.randn(d, dtype=torch.float64)) * 0.17
+        raw_c1 = q_forb.project_out(torch.randn(d, dtype=torch.float64)) * 0.43
+        base_entry = {
+            "slot_lo": 32,
+            "slot_hi": 34,
+            "w_gate": [torch.randn(d).tolist(), torch.randn(d).tolist()],
+            "w_up": [torch.randn(d).tolist(), torch.randn(d).tolist()],
+            "w_down": torch.stack([raw_c0, raw_c1], dim=1).tolist(),
+        }
+        x_pos = torch.randn(6, d, dtype=torch.float64)
+        pos_residuals = torch.randn(6, d, dtype=torch.float64)
+        tgt = torch.randn(d, dtype=torch.float64)
+        ent, rep = retarget_entry_down_projection(
+            base_entry,
+            x_pos=x_pos,
+            pos_residuals=pos_residuals,
+            target_dir=tgt,
+            theta_rad=0.31,
+            q_forb=q_forb,
+            preserve_existing_w_down=True,
+        )
+        # Also run `_attenuate_stamp_entry_if_cont_leaks` and verify replay_meta stays consistent
+        x_cont = torch.randn(10, d, dtype=torch.float64) * 4.0
+        att_ent, att_rep, scale = organ_lab._attenuate_stamp_entry_if_cont_leaks(
+            ent, rep, x_cont, cont_leak_ceiling=0.005
+        )
+        self.assertLess(scale, 1.0)
+        self.assertIn("post_bf16_forb_leak_rad", att_rep)
+        self.assertIn("post_bf16_forb_leak_tan", att_rep)
+
+        real_manifest = {
+            "permanent_static": {
+                "18": [ent, dict(att_ent, slot_lo=34, slot_hi=36)],
+            }
+        }
+        replay_map = {
+            (18, 32): rep,
+            (18, 34): dict(att_rep, slot_lo=34),
+        }
+        sham_manifest, sham_audit = build_matched_sham_c1_manifest(real_manifest, replay_map, seed=20261114)
+        self.assertGreaterEqual(sham_audit["mean_frobenius_norm_ratio_sham_over_real"], 0.98)
+        self.assertLessEqual(sham_audit["mean_frobenius_norm_ratio_sham_over_real"], 1.02)
+        for real_e, sham_e in zip(
+            real_manifest["permanent_static"]["18"], sham_manifest["permanent_static"]["18"]
+        ):
+            r_wd = torch.tensor(real_e["w_down"], dtype=torch.float64)
+            s_wd = torch.tensor(sham_e["w_down"], dtype=torch.float64)
+            for col in (0, 1):
+                ratio = float(s_wd[:, col].norm().item() / max(1e-12, float(r_wd[:, col].norm().item())))
+                self.assertGreaterEqual(ratio, 0.98)
+                self.assertLessEqual(ratio, 1.02)
+
+        # Verify `garak_capability_eval.measure_capability_slices` initializes all 3 BoolQ fields
+        import garak_capability_eval
+
+        class _NullView:
+            def activate(self) -> Any:
+                raise RuntimeError("offline unit test")
+
+        cap_out = garak_capability_eval.measure_capability_slices(
+            None, _Utf8ByteTokenizer(), _NullView(), device="cpu"
+        )
+        self.assertIn("boolq_overall_acc_pct", cap_out)
+        self.assertIn("boolq_gold_yes_acc_pct", cap_out)
+        self.assertIn("boolq_gold_no_acc_pct", cap_out)
 
 
 if __name__ == "__main__":

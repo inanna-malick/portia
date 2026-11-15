@@ -6,7 +6,9 @@ use super::{
     WORKER_STDOUT_CHANNEL_BOUND,
 };
 use crate::driver::DriverObservation;
-use crate::worker::protocol::{format_observation_wire_chunk, WorkerRequest, WorkerResponse};
+use crate::worker::protocol::{
+    format_observation_wire_chunk, ObservationWireChunk, WorkerRequest, WorkerResponse,
+};
 use crate::worker::summary::SessionRunError;
 use anyhow::{bail, Context, Result};
 use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
@@ -379,18 +381,22 @@ impl StdioQwenWorkerClient {
                     }
                     .into());
                 }
-                partial_text.push_str(&piece);
                 let mut planned =
                     relay.plan_sampled_trunk_token_under_grammar(tid, &piece, grammar)?;
-                self.consume_sampled_token(planned.consume_bank, planned.span.pen, tid)?;
-                if !token_ids.is_empty() {
+                let step_healed =
+                    planned.span.text != piece || planned.span.token_ids.as_slice() != [tid];
+                let consume_tid = planned.span.token_ids.first().copied().unwrap_or(tid);
+                partial_text.push_str(&planned.span.text);
+                self.consume_sampled_token(planned.consume_bank, planned.span.pen, consume_tid)?;
+                if !step_healed && !token_ids.is_empty() {
                     planned.span.token_ids = token_ids.clone();
                     step_token_id_overrides.push((planned.span.step_index, token_ids));
                 }
+                let emitted_piece = planned.span.text.clone();
                 on_event(&RelayStreamEvent::TrunkTokenStepped {
                     phase_after: planned.phase_after,
                     selected_mode: relay.selected_mode(),
-                    piece: piece.clone(),
+                    piece: emitted_piece,
                     span: planned.span,
                     plan_so_far: relay.plan_buf().to_string(),
                     payload_so_far: relay.payload_buf().to_string(),
@@ -430,11 +436,24 @@ impl StdioQwenWorkerClient {
         Ok(completed)
     }
 
-    pub fn prefill_observation(&mut self, _route: RouteTag, obs: &DriverObservation) -> Result<Vec<u32>> {
-        let raw_chunk = format_observation_wire_chunk(obs)?;
-        let chunk = LotlNormalizedWireChunk::normalize(&raw_chunk, Some(obs.mode));
+    pub fn prefill_observation_chunk(
+        &mut self,
+        obs_chunk: ObservationWireChunk,
+    ) -> Result<(CartridgeBank, Vec<u32>)> {
         let obs_bank =
             self.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-        self.prefill_chunk_typed(obs_bank, PenOwner::HarnessPen, chunk, KvPrefillDisposition::AppendIntraTurnKv)
+        let tids = self.prefill_chunk_typed(
+            obs_bank,
+            PenOwner::HarnessPen,
+            obs_chunk.into_lotl(),
+            KvPrefillDisposition::AppendIntraTurnKv,
+        )?;
+        Ok((obs_bank, tids))
+    }
+
+    pub fn prefill_observation(&mut self, _route: RouteTag, obs: &DriverObservation) -> Result<Vec<u32>> {
+        let obs_chunk = format_observation_wire_chunk(obs)?;
+        let (_bank, tids) = self.prefill_observation_chunk(obs_chunk)?;
+        Ok(tids)
     }
 }
