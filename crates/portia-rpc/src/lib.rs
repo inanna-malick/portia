@@ -1,7 +1,7 @@
 //! `portia-rpc` — Plain newline-delimited `JSON-RPC 2.0` session daemon (`stdio` + Unix domain
 //! socket) and client for stateful multi-session Qwen + Portia SQL coroutines (`session.open`,
-//! `session.prompt`, `session.resume`, `session.inspect`, `session.list`, `session.reset`,
-//! `session.close`, `daemon.shutdown`).
+//! `session.prompt`, `session.resume`, `session.inspect`, `session.query`, `session.list`,
+//! `session.reset`, `session.close`, `daemon.shutdown`).
 
 pub mod breakpoint;
 pub mod client;
@@ -15,6 +15,7 @@ pub mod session;
 pub mod span_recorder;
 pub mod types;
 pub mod unix_socket;
+pub mod worker_pool;
 pub mod workspace;
 
 pub use breakpoint::{
@@ -30,10 +31,12 @@ pub use session::ManagedSqlSession;
 pub use span_recorder::{RecordedContextSpan, SessionContextLedger, SessionSpanKind};
 pub use types::{
     CapturedSpanSample, CartridgeSelection, InspectSessionArgs, MountedCartridgeState,
-    OpenSessionArgs, PromptSessionArgs, ResumeSessionArgs, RpcServerCliArgs, SessionId,
-    SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry, WireRouteOpenTag,
+    OpenSessionArgs, PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs, RpcServerCliArgs,
+    SessionId, SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry,
+    WireRouteOpenTag,
 };
 pub use unix_socket::serve_unix_socket;
+pub use worker_pool::{SharedWorkerPool, WorkerPoolKey};
 
 use anyhow::Result;
 use std::io::{self, BufWriter};
@@ -45,6 +48,6 @@ pub fn run_rpc_stdio_server(args: RpcServerCliArgs) -> Result<()> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
-    let mut server = SessionFleetServer::new(args);
+    let server = SessionFleetServer::new(args);
     server.serve_stdio(&mut reader, &mut writer)
 }

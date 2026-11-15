@@ -2,11 +2,20 @@
 //! legacy single-layer capture merging, and Nix/CUDA library path setup for
 //! [`crate::stdio_client::StdioQwenWorkerClient`].
 
-use crate::protocol::CapturedLayerState;
-use anyhow::{Context, Result};
+use crate::mount_state::{MountedCartridgeState, RuntimeProvenance};
+use crate::protocol::{
+    CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome,
+    WorkerRequest, WorkerResponse, WorkerTransport,
+};
+use crate::stdio_client::StdioQwenWorkerClient;
+use anyhow::{bail, Context, Result};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_compiler::wire_layer::LayerMap;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode};
+use portia_core::relay::{BankResolutionPolicy, RelayPhase};
+use portia_core::{
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk,
+    Mode, PenOwner,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -155,4 +164,162 @@ pub(crate) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>>
         }
     });
     buf
+}
+
+/// Multi-session handle multiplexing isolated `kv_slot` caches over one shared [`StdioQwenWorkerClient`].
+pub struct SharedStdioWorkerHandle {
+    inner: Arc<Mutex<StdioQwenWorkerClient>>,
+    kv_slot: String,
+    default_capture: CaptureRequest,
+    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
+    mounted_cartridge: MountedCartridgeState,
+    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    slot_closed: bool,
+    pub provenance: RuntimeProvenance,
+}
+
+impl Drop for SharedStdioWorkerHandle {
+    fn drop(&mut self) { self.close_slot(); }
+}
+
+impl SharedStdioWorkerHandle {
+    pub fn new(inner: Arc<Mutex<StdioQwenWorkerClient>>, kv_slot: impl Into<String>) -> Self {
+        let (mounted_cartridge, manifest_mode_grammars, provenance) = {
+            let g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.mounted_cartridge().clone(), g.manifest_mode_grammars().clone(), g.provenance.clone())
+        };
+        Self {
+            inner, kv_slot: kv_slot.into(), default_capture: CaptureRequest::none(),
+            captured_layer_trace: Vec::new(), mounted_cartridge, manifest_mode_grammars,
+            slot_closed: false, provenance,
+        }
+    }
+
+    #[must_use] pub fn kv_slot(&self) -> &str { &self.kv_slot }
+    #[must_use] pub fn shared_session_count(&self) -> usize { Arc::strong_count(&self.inner) }
+    #[must_use] pub fn downgrade_worker(&self) -> std::sync::Weak<Mutex<StdioQwenWorkerClient>> { Arc::downgrade(&self.inner) }
+    #[must_use] pub const fn mounted_cartridge(&self) -> &MountedCartridgeState { &self.mounted_cartridge }
+    pub fn is_worker_healthy(&self) -> bool { self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_healthy() }
+    pub fn set_default_capture(&mut self, capture: CaptureRequest) { self.default_capture = capture; }
+    pub fn set_capture_layer(&mut self, layer: Option<usize>) {
+        self.default_capture = layer.map_or_else(CaptureRequest::none, |l| CaptureRequest::pre_mlp(vec![l]));
+    }
+    pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> { std::mem::take(&mut self.captured_layer_trace) }
+    pub fn reset_session(&mut self) -> Result<()> { <Self as WorkerTransport>::reset_session(self) }
+    pub fn drop_kv_slot_now(&mut self) -> Result<bool> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_kv_slot(&self.kv_slot)
+    }
+
+    /// Release per-slot KV/DeltaNet memory when sibling handles remain; if this is the last
+    /// session handle, dropping `self.inner` reaps the underlying worker OS process directly.
+    pub fn close_slot(&mut self) {
+        if !self.slot_closed {
+            self.slot_closed = true;
+            if Arc::strong_count(&self.inner) > 1 {
+                let _ = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_kv_slot(&self.kv_slot);
+            }
+        }
+    }
+}
+
+impl WorkerTransport for SharedStdioWorkerHandle {
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy { self.mounted_cartridge.bank_resolution_policy() }
+    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
+        self.manifest_mode_grammars.get(&mode).cloned()
+    }
+    fn provenance(&self) -> RuntimeProvenance { self.provenance.clone() }
+
+    fn reset_session(&mut self) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetSession)?;
+        drop(guard);
+        self.captured_layer_trace.clear();
+        Ok(())
+    }
+
+    fn reset_task_state(&mut self) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
+            WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
+            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
+            other => bail!("unexpected response to reset_task_state: {other:?}"),
+        }
+    }
+
+    fn prefill(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        chunk: LotlNormalizedWireChunk,
+        kv_disposition: KvPrefillDisposition,
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let eff = if capture.is_empty() { &self.default_capture } else { capture };
+        let fb = eff.layers.first().copied();
+        let req = WorkerRequest::Prefill {
+            bank, pen, text: chunk, reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+        };
+        let resp = {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
+                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
+                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
+                Ok(PrefillOutcome { token_ids, captured_layers: merged, top_token_ids })
+            }
+            other => bail!("expected Prefilled response, got {other:?}"),
+        }
+    }
+
+    fn sample_token(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        phase: RelayPhase,
+        allowed_token_ids: Option<Vec<u32>>,
+        grammar_spec: Option<GrammarCartridgeSpec>,
+    ) -> Result<SampledTokenOutcome> {
+        let req = WorkerRequest::SampleToken { bank, pen, phase, allowed_token_ids, grammar_spec };
+        let resp = {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::SampledToken { token_id, token_piece, token_ids, top_token_ids } => {
+                let resolved_ids = if token_ids.is_empty() { vec![token_id] } else { token_ids };
+                Ok(SampledTokenOutcome { token_id, token_piece, token_ids: resolved_ids, top_token_ids })
+            }
+            other => bail!("expected SampledToken response, got {other:?}"),
+        }
+    }
+
+    fn consume_token(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        token_id: u32,
+        capture: &CaptureRequest,
+    ) -> Result<ConsumeTokenOutcome> {
+        let eff = if capture.is_empty() { &self.default_capture } else { capture };
+        let fb = eff.layers.first().copied();
+        let req = WorkerRequest::ConsumeToken {
+            bank, pen, token_id, capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+        };
+        let resp = {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::ConsumedToken { token_ids, captured_layers, captured_pre_mlp, top_token_ids }
+            | WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
+                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
+                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
+                Ok(ConsumeTokenOutcome { token_ids, captured_layers: merged, top_token_ids })
+            }
+            other => bail!("expected ConsumedToken response, got {other:?}"),
+        }
+    }
 }

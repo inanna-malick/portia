@@ -13,7 +13,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const MOCK_MULTI_WORKER_PY: &str = r#"import json, sys
+const MOCK_MULTI_WORKER_PY: &str = r#"import json, os, pathlib, sys
+
+PID_LOG = os.environ.get("MOCK_WORKER_PID_LOG")
+if PID_LOG:
+    with pathlib.Path(PID_LOG).open("a") as f:
+        f.write(f"{os.getpid()}\n")
 
 def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     return [(mode_tid, f" {mode_str}", [mode_tid]), (60, "]", [60]),
@@ -37,34 +42,56 @@ INVENTORY_TASK = [
     turn(27604, "RESULT", 1105, "Report sandbox stock.", 2105, '{"item_id": 1, "qty": 30}', "</to_user>"),
 ]
 
-active_script = WALLETS_TASK
-turn_idx = tok_idx = 0
+slots = {}
+
+def slot_state(slot_id):
+    if slot_id not in slots:
+        slots[slot_id] = {"script": WALLETS_TASK, "turn_idx": 0, "tok_idx": 0, "tids": []}
+    return slots[slot_id]
 
 for line in sys.stdin:
     if not line.strip():
         continue
     req = json.loads(line)
     op, blob = req.get("op"), json.dumps(req)
+    slot_id = req.get("kv_slot") or "default"
+    if op == "drop_kv_slot":
+        existed = slots.pop(slot_id, None) is not None
+        sys.stdout.write(json.dumps({"status": "kv_slot_dropped", "kv_slot": slot_id, "existed": existed}) + "\n")
+        sys.stdout.flush()
+        continue
+    st = slot_state(slot_id)
     if "inventory" in blob:
-        active_script = INVENTORY_TASK
+        st["script"] = INVENTORY_TASK
     elif "wallets" in blob:
-        active_script = WALLETS_TASK
+        st["script"] = WALLETS_TASK
     has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
+    slot_base = 100 if slot_id == "s-1" else 500
     if op in ("reset_session", "begin_task"):
-        turn_idx = tok_idx = 0
+        st["turn_idx"] = st["tok_idx"] = 0
+        if op == "reset_session":
+            st["tids"] = []
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "prefill":
-        resp = {"status": "prefilled", "token_ids": [101, 102, 103]}
+        if req.get("reset_kv"):
+            st["tids"] = []
+        batch = [slot_base + 1, slot_base + 2, slot_base + 3]
+        st["tids"].extend(batch)
+        resp = {"status": "prefilled", "token_ids": batch}
         if has_cap:
             resp["captured_pre_mlp"] = [3.0, 4.0]
     elif op == "sample_token":
-        tid, piece, tids = active_script[turn_idx][tok_idx]
-        tok_idx += 1
-        if tok_idx >= len(active_script[turn_idx]):
-            turn_idx, tok_idx = turn_idx + 1, 0
+        script = st["script"]
+        t_i, k_i = st["turn_idx"], st["tok_idx"]
+        tid, piece, tids = script[t_i][k_i]
+        st["tok_idx"] = k_i + 1
+        if st["tok_idx"] >= len(script[t_i]):
+            st["turn_idx"], st["tok_idx"] = t_i + 1, 0
         resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
     elif op == "consume_token":
-        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        tid = int(req["token_id"])
+        st["tids"].append(tid)
+        resp = {"status": "consumed_token", "token_ids": [tid]}
         if has_cap:
             resp["captured_pre_mlp"] = [3.0, 4.0]
     else:
@@ -81,10 +108,11 @@ struct LiveMultiRpcClient {
 }
 
 impl LiveMultiRpcClient {
-    fn spawn(worker_script: &Path) -> Self {
-        let worker_cmd = format!("python3 {}", worker_script.display());
+    fn spawn(worker_script: &Path, pid_log: &Path) -> Self {
+        let worker_cmd = format!("python3 -u {}", worker_script.display());
         let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
             .args(["rpc", "--stdio", "--default-model", "0.8b-base", "--worker-cmd", &worker_cmd])
+            .env("MOCK_WORKER_PID_LOG", pid_log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -169,7 +197,8 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     let wal_path = temp_dir.path().join("inventory.sqlite-wal");
     assert!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
 
-    let mut client = LiveMultiRpcClient::spawn(&worker_script);
+    let pid_log = temp_dir.path().join("worker_pids.log");
+    let mut client = LiveMultiRpcClient::spawn(&worker_script, &pid_log);
     assert_eq!(client.call_ok("ping", json!({})), json!({ "pong": true }));
     assert_eq!(client.request_jsonl("session.nonexistent", json!({}))["error"]["code"], json!(-32601));
 
@@ -183,6 +212,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         }),
     );
     assert_eq!(s1["session_id"], json!("s-1"));
+    assert_eq!(s1["shared_worker_sessions"], json!(1));
 
     let s2 = client.call_ok(
         "session.open",
@@ -193,6 +223,13 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         }),
     );
     assert_eq!(s2["session_id"], json!("s-2"));
+    assert_eq!(s2["shared_worker_sessions"], json!(2));
+    let spawned_pids: Vec<String> = std::fs::read_to_string(&pid_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(spawned_pids.len(), 1, "s-1 and s-2 must share one Python worker OS process");
     let s2_working_path = PathBuf::from(s2["working_db_path"].as_str().unwrap());
     assert!(s2_working_path.exists() && s2_working_path != inventory_db);
     let cloned_rows: Vec<(i64, String, i64)> = SqlxMultiDbBackend::open_with_mode(
@@ -285,7 +322,19 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         assert!(mounted_banks.contains(bank), "missing CartridgeBank {bank}");
     }
     assert_eq!(dump["spans"][0]["captured_pre_mlp_l2_norms"], json!([5.0]));
-    assert!(dump["spans"][0]["token_ids"].as_array().is_some());
+    assert_eq!(dump["spans"][0]["token_ids"], json!([101, 102, 103]));
+    let dump2 = client.call_ok(
+        "session.inspect",
+        json!({ "session_id": "s-2", "include_token_ids": true, "include_captured_norms": true }),
+    );
+    assert_eq!(dump2["spans"][0]["token_ids"], json!([501, 502, 503]));
+    assert_eq!(dump2["spans"][0]["captured_pre_mlp_l2_norms"], json!([]));
+
+    let s2_ground_truth = client.call_ok(
+        "session.query",
+        json!({ "session_id": "s-2", "sql": "SELECT item_id, qty FROM inventory WHERE item_id = 1" }),
+    );
+    assert_eq!(s2_ground_truth["rows"], json!([[1, 30]]));
 
     let reset2 = client.call_ok("session.reset", json!({ "session_id": "s-2" }));
     assert_eq!(reset2["total_tokens_in_kv"], json!(0));

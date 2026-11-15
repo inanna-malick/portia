@@ -1,31 +1,42 @@
 use super::*;
 use crate::protocol::{JsonRpcOutcome, JSONRPC_DOMAIN_ERROR};
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[test]
-fn session_open_enforces_max_fleet_sessions_and_names_session_close() {
-    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+fn session_open_pools_shared_worker_and_enforces_max_fleet_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_log = dir.path().join("pids.txt");
+    let mock_worker = dir.path().join("mock_worker.py");
     std::fs::write(
-        mock_worker.path(),
-        r#"import json, sys
+        &mock_worker,
+        format!(
+            r#"import json, os, pathlib, sys
+pathlib.Path({:?}).open("a").write(f"{{os.getpid()}}\n")
 for line in sys.stdin:
     if not line.strip():
         continue
     req = json.loads(line)
     op = req.get("op")
-    if op in ("reset_session", "begin_task", "prefill"):
-        resp = {"status": "prefilled", "token_ids": []}
+    if op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req.get("kv_slot", "default"), "existed": True}}
+    elif op in ("reset_session", "begin_task", "prefill"):
+        resp = {{"status": "prefilled", "token_ids": []}}
     else:
-        resp = {"status": "unknown_op", "op": str(op)}
+        resp = {{"status": "unknown_op", "op": str(op)}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#,
+            pid_log.display().to_string()
+        ),
     )
     .unwrap();
 
-    let mut server = SessionFleetServer::new(RpcServerCliArgs {
+    let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
         default_cartridge: None,
-        worker_cmd: Some(format!("python3 {}", mock_worker.path().display())),
+        worker_cmd: Some(format!("python3 -u {}", mock_worker.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
     });
@@ -42,10 +53,18 @@ for line in sys.stdin:
         match resp.outcome {
             JsonRpcOutcome::Result(val) => {
                 assert_eq!(val["session_id"], json!(format!("s-{idx}")));
+                assert_eq!(val["shared_worker_sessions"], json!(idx));
             }
             JsonRpcOutcome::Error(err) => panic!("unexpected RPC error at {idx}: {err:?}"),
         }
     }
+
+    let pids: Vec<String> = std::fs::read_to_string(&pid_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pids.len(), 1, "all 8 sessions on same model/cartridge must share 1 worker process");
 
     let over_cap = server.dispatch_rpc_request(
         json!(99),
@@ -55,11 +74,7 @@ for line in sys.stdin:
     match over_cap.outcome {
         JsonRpcOutcome::Error(err) => {
             assert_eq!(err.code, JSONRPC_DOMAIN_ERROR);
-            assert!(
-                err.message.contains("session.close"),
-                "expected error naming session.close, got: {}",
-                err.message
-            );
+            assert!(err.message.contains("session.close"));
         }
         JsonRpcOutcome::Result(val) => panic!("expected cap error, got result: {val}"),
     }
@@ -69,18 +84,197 @@ for line in sys.stdin:
         "session.close",
         Some(json!({ "session_id": "s-1" })),
     );
-    match close_resp.outcome {
-        JsonRpcOutcome::Result(val) => assert_eq!(val["status"], json!("closed")),
-        JsonRpcOutcome::Error(err) => panic!("session.close failed: {err:?}"),
-    }
+    assert!(matches!(close_resp.outcome, JsonRpcOutcome::Result(_)));
+
+    let listed = server.dispatch_rpc_request(json!(101), "session.list", Some(json!({})));
+    let JsonRpcOutcome::Result(list_val) = listed.outcome else { panic!("expected list result") };
+    assert_eq!(list_val["count"], json!(7));
+    assert_eq!(list_val["sessions"][0]["shared_worker_sessions"], json!(7));
 
     let reopen = server.dispatch_rpc_request(
-        json!(101),
+        json!(102),
         "session.open",
         Some(json!({ "db": ":memory:", "cartridge": "none" })),
     );
     match reopen.outcome {
-        JsonRpcOutcome::Result(val) => assert_eq!(val["session_id"], json!("s-9")),
+        JsonRpcOutcome::Result(val) => {
+            assert_eq!(val["session_id"], json!("s-9"));
+            assert_eq!(val["shared_worker_sessions"], json!(8));
+        }
         JsonRpcOutcome::Error(err) => panic!("session.open after session.close failed: {err:?}"),
     }
+}
+
+#[test]
+fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("items.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);
+             INSERT INTO widgets VALUES (1, 'valve', 12), (2, 'gasket', 30);",
+        )
+        .unwrap();
+    let mock_worker = dir.path().join("noop_worker.py");
+    std::fs::write(
+        &mock_worker,
+        "import json, sys\nfor line in sys.stdin:\n    if line.strip(): print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
+    )
+    .unwrap();
+
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "0.8b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: Some(format!("python3 -u {}", mock_worker.display())),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    });
+    let open = server.dispatch_rpc_request(
+        json!(1),
+        "session.open",
+        Some(json!({ "db": db_path.display().to_string(), "cartridge": "none", "isolate_db_copy": true })),
+    );
+    assert!(matches!(open.outcome, JsonRpcOutcome::Result(_)));
+
+    let q_resp = server.dispatch_rpc_request(
+        json!(2),
+        "session.query",
+        Some(json!({ "session_id": "s-1", "sql": "SELECT name, qty FROM widgets ORDER BY id" })),
+    );
+    let JsonRpcOutcome::Result(q_val) = q_resp.outcome else {
+        panic!("expected session.query result: {q_resp:?}");
+    };
+    assert_eq!(q_val["session_id"], json!("s-1"));
+    assert_eq!(q_val["columns"], json!(["name", "qty"]));
+    assert_eq!(q_val["row_count"], json!(2));
+    assert_eq!(q_val["rows"], json!([["valve", 12], ["gasket", 30]]));
+    assert_eq!(q_val["db_version"], json!(0));
+
+    let bad = server.dispatch_rpc_request(
+        json!(3),
+        "session.query",
+        Some(json!({ "session_id": "s-1", "sql": "DELETE FROM widgets WHERE id = 1" })),
+    );
+    assert!(matches!(bad.outcome, JsonRpcOutcome::Error(ref e) if e.code == JSONRPC_DOMAIN_ERROR));
+
+    let inspect = server.dispatch_rpc_request(
+        json!(4),
+        "session.inspect",
+        Some(json!({ "session_id": "s-1" })),
+    );
+    let JsonRpcOutcome::Result(insp) = inspect.outcome else { panic!("inspect failed") };
+    assert_eq!(insp["total_tokens_in_kv"], json!(0));
+    assert_eq!(insp["task_count"], json!(0));
+}
+
+#[test]
+fn fine_grained_session_locking_and_dead_worker_eviction_keep_fleet_responsive() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate_file = dir.path().join("release_s1.flag");
+    let pid_file = dir.path().join("worker_pids.log");
+    let worker_py = dir.path().join("blocking_and_crash_worker.py");
+    std::fs::write(
+        &worker_py,
+        format!(
+            r#"import json, os, pathlib, sys, time
+pid_p = pathlib.Path({:?})
+gate_p = pathlib.Path({:?})
+with pid_p.open("a") as f:
+    f.write(f"{{os.getpid()}}\n")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    slot = req.get("kv_slot") or "default"
+    if op == "prefill" and slot == "s-1" and "CRASH_NOW" in req.get("text", ""):
+        sys.exit(137)
+    if op == "prefill" and slot == "s-1" and "HOLD_GATE" in req.get("text", ""):
+        deadline = time.time() + 5.0
+        while not gate_p.exists() and time.time() < deadline:
+            time.sleep(0.01)
+        sys.exit(1)
+    if op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}}
+    else:
+        resp = {{"status": "prefilled", "token_ids": [1]}}
+    print(json.dumps(resp), flush=True)
+"#,
+            pid_file.display().to_string(),
+            gate_file.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let db_path = dir.path().join("fleet.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")
+        .unwrap();
+
+    let server = Arc::new(SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "0.8b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    }));
+
+    for label in ["one", "two"] {
+        let r = server.dispatch_rpc_request(
+            json!(label),
+            "session.open",
+            Some(json!({ "db": db_path.display().to_string(), "cartridge": "none", "label": label })),
+        );
+        assert!(matches!(r.outcome, JsonRpcOutcome::Result(_)));
+    }
+
+    // Hold s-1 inside `session.prompt` on background thread while exercising `ping`, `session.list`, & `session.query` on s-2:
+    let srv_bg = Arc::clone(&server);
+    let s1_handle = std::thread::spawn(move || {
+        srv_bg.dispatch_rpc_request(
+            json!("p1"),
+            "session.prompt",
+            Some(json!({ "session_id": "s-1", "prompt": "HOLD_GATE please" })),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(80));
+
+    let t0 = Instant::now();
+    let pong = server.dispatch_rpc_request(json!("ping"), "ping", Some(json!({})));
+    assert_eq!(pong.outcome, JsonRpcOutcome::Result(json!({"pong": true})));
+    let list_during = server.dispatch_rpc_request(json!("list"), "session.list", Some(json!({})));
+    let JsonRpcOutcome::Result(lv) = list_during.outcome else { panic!("list blocked/failed") };
+    assert_eq!(lv["count"], json!(2));
+    let s2_q = server.dispatch_rpc_request(
+        json!("q2"),
+        "session.query",
+        Some(json!({ "session_id": "s-2", "sql": "SELECT x FROM t" })),
+    );
+    let JsonRpcOutcome::Result(qv) = s2_q.outcome else { panic!("s-2 query failed") };
+    assert_eq!(qv["rows"], json!([[42]]));
+    assert!(t0.elapsed() < Duration::from_millis(500), "fleet calls must not block on s-1 prompt");
+
+    // Release gate (which crashes worker PID #1) and verify opening s-3 spawns a fresh healthy worker PID #2!
+    std::fs::write(&gate_file, "go").unwrap();
+    let s1_res = s1_handle.join().unwrap();
+    assert!(matches!(s1_res.outcome, JsonRpcOutcome::Error(_)));
+
+    let open_s3 = server.dispatch_rpc_request(
+        json!("s3"),
+        "session.open",
+        Some(json!({ "db": db_path.display().to_string(), "cartridge": "none", "label": "three" })),
+    );
+    let JsonRpcOutcome::Result(s3_val) = open_s3.outcome else {
+        panic!("expected dead pooled worker to be evicted cleanly on s-3 open: {open_s3:?}");
+    };
+    assert_eq!(s3_val["session_id"], json!("s-3"));
+    let pids: Vec<String> = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pids.len(), 2, "dead worker must be evicted and replaced on next session.open");
+    assert_ne!(pids[0], pids[1]);
 }

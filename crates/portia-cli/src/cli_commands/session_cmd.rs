@@ -5,8 +5,8 @@ use anyhow::{bail, Result};
 use clap::Subcommand;
 use portia_rpc::{
     ensure_daemon_listening_or_spawn, resolve_default_session_socket_path, rpc_call_unix_socket,
-    DaemonSpawnConfig, InspectSessionArgs, OpenSessionArgs, PromptSessionArgs, ResumeSessionArgs,
-    SessionId, SessionIdArgs,
+    DaemonSpawnConfig, InspectSessionArgs, OpenSessionArgs, PromptSessionArgs, QuerySessionArgs,
+    ResumeSessionArgs, SessionId, SessionIdArgs,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -95,6 +95,14 @@ pub enum SessionSubcommand {
         tokens: bool,
         #[arg(long = "norms", visible_alias = "include-captured-norms")]
         norms: bool,
+    },
+    /// Execute a direct read-only ground-truth verification SQL query on a session's live DB / sandbox (`session.query`).
+    #[command(name = "query")]
+    Query {
+        /// Session identifier (`s-1`, `s-2`, ...).
+        session_id: String,
+        /// Read-only verification SQL statement (`SELECT ...`).
+        sql: String,
     },
     /// List all open sessions managed by the local daemon (`session.list`).
     #[command(name = "list")]
@@ -222,6 +230,14 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 include_captured_norms: norms.then_some(true),
             })?;
             let out = rpc_call_unix_socket(&sock_path, "session.inspect", params)?;
+            print_pretty_json(&out)
+        }
+        SessionSubcommand::Query { session_id, sql } => {
+            let params = serde_json::to_value(QuerySessionArgs {
+                session_id: SessionId::new(session_id),
+                sql,
+            })?;
+            let out = rpc_call_unix_socket(&sock_path, "session.query", params)?;
             print_pretty_json(&out)
         }
         SessionSubcommand::List => {

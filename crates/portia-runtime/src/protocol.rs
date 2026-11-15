@@ -125,6 +125,36 @@ pub enum WorkerRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         capture_residual: bool,
     },
+    DropKvSlot {
+        kv_slot: String,
+    },
+}
+
+#[derive(Serialize)]
+struct SlottedWorkerRequestWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_slot: Option<&'a str>,
+    #[serde(flatten)]
+    request: &'a WorkerRequest,
+}
+
+impl WorkerRequest {
+    /// Serialize this request as a single JSON line (without trailing `\n`), optionally binding
+    /// `"kv_slot"` for multi-session KV/DeltaNet multiplexing on a shared trunk worker.
+    pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
+        let bound_slot = match self {
+            Self::RuntimeMetadata | Self::DropKvSlot { .. } => None,
+            Self::ResetSession
+            | Self::ResetTaskState
+            | Self::Prefill { .. }
+            | Self::SampleToken { .. }
+            | Self::ConsumeToken { .. } => kv_slot.map(str::trim).filter(|s| !s.is_empty()),
+        };
+        serde_json::to_string(&SlottedWorkerRequestWire {
+            kv_slot: bound_slot,
+            request: self,
+        })
+    }
 }
 
 mod available_banks_wire_serde {
@@ -196,6 +226,11 @@ pub enum WorkerResponse {
         captured_pre_mlp: Option<Vec<f32>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         top_token_ids: Vec<u32>,
+    },
+    KvSlotDropped {
+        kv_slot: String,
+        #[serde(default)]
+        existed: bool,
     },
     Error {
         message: String,

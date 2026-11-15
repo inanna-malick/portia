@@ -2,14 +2,15 @@
 """Dumb-tensor PyTorch + `llguidance` JSON-over-stdio worker for `portia-runtime` / `portia-cli`."""
 from __future__ import annotations
 
-import argparse, codecs, gc, hashlib, json, math, os, sys, warnings
+import argparse, codecs, dataclasses, gc, hashlib, json, math, os, sys, warnings
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 for _k, _v in (
-    ("PYTORCH_ENABLE_MPS_FALLBACK", "1"), ("HF_HUB_DISABLE_PROGRESS_BARS", "1"), ("TQDM_DISABLE", "1"),
-    ("TRANSFORMERS_VERBOSITY", "error"), ("TOKENIZERS_PARALLELISM", "false"),
+    ("PYTORCH_ENABLE_MPS_FALLBACK", "1"),
+    ("TRANSFORMERS_VERBOSITY", "error"),
+    ("TOKENIZERS_PARALLELISM", "false"),
 ):
     os.environ.setdefault(_k, _v)
 warnings.filterwarnings("ignore")
@@ -258,6 +259,104 @@ def _resolve_capture_layers(req: dict[str, Any]) -> tuple[list[int], int | None,
     return ordered, legacy_single, bool(req.get("capture_residual", False))
 
 
+def _new_utf8_decoder() -> codecs.IncrementalDecoder:
+    return codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+
+@dataclasses.dataclass
+class _KvSlotState:
+    """Isolated per-session KV/DeltaNet cache, logits, llguidance automaton, and UTF-8 stream state."""
+
+    past_key_values: Any = None
+    last_logits: Any = None
+    session_token_ids: list[int] = dataclasses.field(default_factory=list)
+    last_step_token_ids: list[int] = dataclasses.field(default_factory=list)
+    last_captured_layers: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
+    active_ll_matcher: Any = None
+    active_grammar_span_key: tuple[str, str] | None = None
+    utf8_decoder: codecs.IncrementalDecoder = dataclasses.field(default_factory=_new_utf8_decoder)
+
+
+def _normalize_kv_slot_id(raw_slot: Any) -> str:
+    if raw_slot is None:
+        return "default"
+    text = str(raw_slot).strip()
+    return text if text else "default"
+
+
+def _set_hf_download_progress(enabled: bool, transformers_mod: Any) -> None:
+    if enabled:
+        transformers_mod.utils.logging.enable_progress_bar()
+    else:
+        transformers_mod.utils.logging.disable_progress_bar()
+    try:
+        import huggingface_hub.utils as hf_utils
+
+        if enabled and not os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS", "").strip():
+            hf_utils.enable_progress_bars()
+        elif not enabled:
+            hf_utils.disable_progress_bars()
+    except Exception:
+        pass
+
+
+def _resolve_startup_load_dtype(torch_mod: Any, raw_env_dtype: str | None = None) -> Any:
+    dtype_map = {
+        "bf16": torch_mod.bfloat16,
+        "bfloat16": torch_mod.bfloat16,
+        "fp16": torch_mod.float16,
+        "float16": torch_mod.float16,
+        "fp32": torch_mod.float32,
+        "float32": torch_mod.float32,
+    }
+    key = (raw_env_dtype if raw_env_dtype is not None else os.environ.get("PORTIA_DTYPE", "")).strip().lower()
+    return dtype_map.get(key, torch_mod.bfloat16)
+
+
+def _load_checkpoint_local_first(
+    *,
+    requested_model: str,
+    resolved_model: str,
+    load_dtype: Any,
+    transformers_mod: Any,
+    cached_file_fn: Any,
+    auto_config_cls: Any,
+    auto_tokenizer_cls: Any,
+    auto_model_cls: Any,
+) -> tuple[Any, Any, str | None, str]:
+    _set_hf_download_progress(False, transformers_mod)
+    for local_only in (True, False):
+        target_id = resolved_model if local_only else requested_model
+        if not local_only:
+            sys.stderr.write(
+                f"[portia-worker] Downloading {requested_model} to HuggingFace cache (first-time setup)...\n"
+            )
+            sys.stderr.flush()
+            _set_hf_download_progress(True, transformers_mod)
+        try:
+            cfg_dir = Path(cached_file_fn(target_id, "config.json", local_files_only=local_only)).parent
+            cfg = auto_config_cls.from_pretrained(cfg_dir, local_files_only=True)
+            loaded_revision = cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
+            tokenizer = auto_tokenizer_cls.from_pretrained(target_id, revision=loaded_revision, local_files_only=local_only)
+            model = _load_causal_lm_checked(
+                auto_model_cls,
+                target_id,
+                config=cfg,
+                revision=loaded_revision,
+                local_files_only=local_only,
+                dtype=load_dtype,
+                low_cpu_mem_usage=True,
+            )
+            return tokenizer, model, loaded_revision, str(cfg_dir)
+        except Exception:
+            if not local_only:
+                raise
+        finally:
+            if not local_only:
+                _set_hf_download_progress(False, transformers_mod)
+    raise RuntimeError(f"unreachable checkpoint resolution state for {requested_model!r}")
+
+
 class LiveQwen35Engine:
     """Pure PyTorch + `llguidance` dumb-tensor & intra-layer SwiGLU weight-bank engine."""
 
@@ -271,7 +370,6 @@ class LiveQwen35Engine:
         from transformers.utils.hub import cached_file
 
         transformers.utils.logging.set_verbosity_error()
-        transformers.utils.logging.disable_progress_bar()
         self.torch = torch
         requested_model = model_path.strip()
         resolved = self._resolve_model_path(requested_model)
@@ -284,43 +382,28 @@ class LiveQwen35Engine:
         use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available()) and env_dev not in ("cpu", "mps")
         use_mps = (env_dev == "mps" or (not use_cuda and env_dev != "cpu")) and bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
         self.device = torch.device("cuda" if use_cuda else ("mps" if use_mps else "cpu"))
-        dtype_map = {"bf16": torch.bfloat16, "bfloat16": torch.bfloat16, "fp16": torch.float16, "float16": torch.float16, "fp32": torch.float32, "float32": torch.float32}
-        load_dtype = dtype_map.get(os.environ.get("PORTIA_DTYPE", "").strip().lower(), torch.bfloat16 if (use_cuda or use_mps) else torch.float32)
+        load_dtype = _resolve_startup_load_dtype(torch)
 
-        loaded_revision: str | None = None
-        for local_only in (True, False):
-            target_id = resolved if local_only else requested_model
-            try:
-                cfg_dir = Path(cached_file(target_id, "config.json", local_files_only=local_only)).parent
-                cfg = AutoConfig.from_pretrained(cfg_dir, local_files_only=True)
-                loaded_revision = cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
-                self.tokenizer = AutoTokenizer.from_pretrained(target_id, revision=loaded_revision, local_files_only=local_only)
-                self.model = _load_causal_lm_checked(
-                    AutoModelForCausalLM,
-                    target_id,
-                    config=cfg,
-                    revision=loaded_revision,
-                    local_files_only=local_only,
-                    dtype=load_dtype,
-                    low_cpu_mem_usage=True,
-                )
-                resolved = str(cfg_dir)
-                break
-            except Exception:
-                if not local_only:
-                    raise
+        self.tokenizer, self.model, loaded_revision, resolved = _load_checkpoint_local_first(
+            requested_model=requested_model,
+            resolved_model=resolved,
+            load_dtype=load_dtype,
+            transformers_mod=transformers,
+            cached_file_fn=cached_file,
+            auto_config_cls=AutoConfig,
+            auto_tokenizer_cls=AutoTokenizer,
+            auto_model_cls=AutoModelForCausalLM,
+        )
         self.model.to(self.device).eval()
 
         first_mlp = self.model.model.layers[0].mlp
         self.base_intermediate_size, self.d_model = int(first_mlp.gate_proj.weight.shape[0]), int(first_mlp.gate_proj.weight.shape[1])
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
         self.modified_layers, self.cartridges, self.permanent_static_layers, self.manifest_mode_grammars = set(), {}, {}, {}
-        self.active_bank, self._active_grammar_span_key = "Uninitialized", None
-        self.past_key_values, self.last_logits, self.session_token_ids, self._last_step_token_ids = None, None, [], []
-        self._last_captured_layers: dict[str, dict[str, list[float]]] = {}
-        self._utf8_decoder: codecs.IncrementalDecoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.active_bank = "Uninitialized"
+        self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
+        self._active_kv_slot_id: str = "default"
         self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
-        self.active_ll_matcher: Any = None
 
         if raw_bundle is not None:
             validate_bundle_tensors(raw_bundle, d_model=self.d_model, base_m=self.base_intermediate_size, num_layers=len(self.model.model.layers))
@@ -334,6 +417,73 @@ class LiveQwen35Engine:
             "cartridge_mounted": bool(self.cartridges or self.permanent_static_layers), "actual_model_loaded": True,
             "checkpoint_revision": loaded_revision, "resolved_model_path": str(resolved), "device": str(self.device), "dtype": str(load_dtype),
         }
+
+    def _ensure_kv_slot_table(self) -> tuple[dict[str, _KvSlotState], str]:
+        slots = self.__dict__.get("_kv_slots")
+        if slots is None:
+            slots = {"default": _KvSlotState()}
+            self.__dict__["_kv_slots"] = slots
+        active_id = self.__dict__.get("_active_kv_slot_id")
+        if not isinstance(active_id, str) or not active_id:
+            active_id = "default"
+            self.__dict__["_active_kv_slot_id"] = active_id
+        return slots, active_id
+
+    def _current_slot(self) -> _KvSlotState:
+        slots, active_id = self._ensure_kv_slot_table()
+        slot = slots.get(active_id)
+        if slot is None:
+            slot = _KvSlotState()
+            slots[active_id] = slot
+        return slot
+
+    def select_kv_slot(self, raw_slot: Any = None) -> str:
+        slots, _ = self._ensure_kv_slot_table()
+        slot_id = _normalize_kv_slot_id(raw_slot)
+        if slot_id not in slots:
+            slots[slot_id] = _KvSlotState()
+        self.__dict__["_active_kv_slot_id"] = slot_id
+        return slot_id
+
+    def drop_kv_slot(self, raw_slot: Any) -> bool:
+        slots, active_id = self._ensure_kv_slot_table()
+        slot_id = _normalize_kv_slot_id(raw_slot)
+        removed = slots.pop(slot_id, None)
+        if active_id == slot_id:
+            self.__dict__["_active_kv_slot_id"] = "default"
+        if removed is not None:
+            removed.past_key_values, removed.last_logits, removed.active_ll_matcher = None, None, None
+            removed.session_token_ids.clear()
+            removed.last_step_token_ids.clear()
+            removed.last_captured_layers.clear()
+            self._release_accelerator_cache()
+            return True
+        return False
+
+    def _release_accelerator_cache(self) -> None:
+        gc.collect()
+        torch_mod = getattr(self, "torch", None)
+        if torch_mod is None:
+            return
+        if getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+        elif getattr(torch_mod, "mps", None) is not None and hasattr(torch_mod.mps, "empty_cache"):
+            try:
+                torch_mod.mps.empty_cache()
+            except Exception:
+                pass
+
+    past_key_values = property(lambda self: self._current_slot().past_key_values, lambda self, v: setattr(self._current_slot(), "past_key_values", v))
+    last_logits = property(lambda self: self._current_slot().last_logits, lambda self, v: setattr(self._current_slot(), "last_logits", v))
+    session_token_ids = property(lambda self: self._current_slot().session_token_ids, lambda self, v: setattr(self._current_slot(), "session_token_ids", v))
+    _last_step_token_ids = property(lambda self: self._current_slot().last_step_token_ids, lambda self, v: setattr(self._current_slot(), "last_step_token_ids", v))
+    _last_captured_layers = property(lambda self: self._current_slot().last_captured_layers, lambda self, v: setattr(self._current_slot(), "last_captured_layers", v))
+    active_ll_matcher = property(lambda self: self._current_slot().active_ll_matcher, lambda self, v: setattr(self._current_slot(), "active_ll_matcher", v))
+    _active_grammar_span_key = property(lambda self: self._current_slot().active_grammar_span_key, lambda self, v: setattr(self._current_slot(), "active_grammar_span_key", v))
+    _utf8_decoder = property(
+        lambda self: self._current_slot().utf8_decoder,
+        lambda self, v: setattr(self._current_slot(), "utf8_decoder", _new_utf8_decoder() if v is None else v),
+    )
 
     @staticmethod
     def _resolve_model_path(model_path: str) -> str:
@@ -468,11 +618,16 @@ class LiveQwen35Engine:
             last_cap.clear()
         self.reset_task_execution_state()
         self._mount_bank("Base")
-        if getattr(self, "torch", None) is not None and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+        self._release_accelerator_cache()
 
     def close(self) -> None:
-        self.past_key_values, self.last_logits, self.active_ll_matcher = None, None, None
+        slots, _ = self._ensure_kv_slot_table()
+        for slot in slots.values():
+            slot.past_key_values, slot.last_logits, slot.active_ll_matcher = None, None, None
+            slot.session_token_ids.clear()
+            slot.last_step_token_ids.clear()
+            slot.last_captured_layers.clear()
+        slots.clear()
         try: self.model.to("cpu")
         except Exception: pass
         gc.collect()
@@ -556,7 +711,12 @@ class LiveQwen35Engine:
             except (NotImplementedError, RuntimeError):
                 if self.device.type != "mps":
                     raise
-                self.past_key_values, self._cached_ll_bitmasks = None, None
+                slots, _ = self._ensure_kv_slot_table()
+                for st in slots.values():
+                    st.past_key_values = None
+                    if st.last_logits is not None:
+                        st.last_logits = st.last_logits.detach().to("cpu", dtype=self.torch.float32)
+                self._cached_ll_bitmasks = None
                 self.model.to("cpu", dtype=self.torch.float32)
                 self.device, self.active_bank = self.torch.device("cpu"), "Uninitialized"
                 self._mount_bank(bank)
@@ -666,9 +826,18 @@ def _attach_capture_fields(resp: dict[str, Any], captured: dict[str, dict[str, l
 
 def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict[str, Any]:
     op, top_k = req.get("op"), int(req.get("top_k_competitors", 2))
+    slot_id = _normalize_kv_slot_id(req.get("kv_slot"))
     top_fn = getattr(engine, "top_competitor_token_ids", lambda _k: [])
     if op == "runtime_metadata":
         return {"status": "runtime_metadata", "provenance": engine.runtime_provenance, "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base")}
+    if op == "drop_kv_slot":
+        drop_fn = getattr(engine, "drop_kv_slot", None)
+        existed = bool(drop_fn(slot_id)) if callable(drop_fn) else False
+        return {"status": "kv_slot_dropped", "kv_slot": slot_id, "existed": existed}
+    if op in ("reset_session", "reset_task_state", "begin_task", "prefill", "sample_token", "consume_token"):
+        select_fn = getattr(engine, "select_kv_slot", None)
+        if callable(select_fn):
+            select_fn(slot_id)
     if op in ("reset_session", "reset_task_state", "begin_task"):
         (engine.reset_session if op == "reset_session" else engine.reset_task_execution_state)()
         return {"status": "prefilled", "token_ids": []}
@@ -753,12 +922,10 @@ def run_self_test() -> dict[str, Any]:
 
     w = QwenStdioWorker.__new__(QwenStdioWorker)
     w.__dict__.update({
-        "torch": torch, "device": torch.device("cpu"), "tokenizer": tok, "ll_tokenizer": ll_tok, "active_ll_matcher": None,
+        "torch": torch, "device": torch.device("cpu"), "tokenizer": tok, "ll_tokenizer": ll_tok,
         "base_intermediate_size": 8, "d_model": 8, "reserved_slots": 0, "extended_intermediate_size": 8,
         "modified_layers": set(), "cartridges": {}, "permanent_static_layers": {}, "manifest_mode_grammars": {},
-        "active_bank": "Uninitialized", "_active_grammar_span_key": None, "past_key_values": None, "last_logits": None,
-        "session_token_ids": [], "_last_step_token_ids": [], "_last_captured_layers": {},
-        "_utf8_decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+        "active_bank": "Uninitialized", "_kv_slots": {"default": _KvSlotState()}, "_active_kv_slot_id": "default",
         "runtime_provenance": {"requested_model": tokenizer_source, "cartridge_mounted": True},
     })
     w.model = RecordingModel(w)

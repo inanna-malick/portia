@@ -2,16 +2,112 @@
 //! [`StdioQwenWorkerClient`] delegating directly to [`WorkerTransport`].
 
 use crate::env::EpisodeObservation;
+use crate::mount_state::{
+    is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, MountedCartridgeState,
+    RuntimeProvenance,
+};
 use crate::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
+use crate::relay_driver::drive_single_relay_turn;
 use crate::stdio_client::StdioQwenWorkerClient;
-use anyhow::Result;
+use crate::stdio_pipes::load_manifest_mode_grammars_and_banks;
+use crate::wire_chunks::ObservationWireChunk;
+use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk,
-    PayloadGrammarAutomaton, PenOwner, RouteTag,
+    PayloadGrammarAutomaton, PenOwner, PrefillSegmentKind, RouteTag,
 };
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 impl StdioQwenWorkerClient {
+    fn apply_handshake_metadata(
+        &mut self,
+        requested_model: &str,
+        mut provenance: RuntimeProvenance,
+        available_banks: BTreeSet<CartridgeBank>,
+    ) -> Result<()> {
+        if self.provenance.cartridge_sha256.is_some()
+            && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
+        {
+            bail!("cartridge changed between preflight validation and worker mounting");
+        }
+        provenance.requested_model = requested_model.to_string();
+        self.provenance = provenance;
+        if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
+            self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
+        }
+        Ok(())
+    }
+
+    pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
+        match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
+            WorkerResponse::RuntimeMetadata { provenance, available_banks } => {
+                self.apply_handshake_metadata(requested_model, provenance, available_banks)
+            }
+            other => bail!("expected runtime_metadata handshake, got {other:?}"),
+        }
+    }
+
+    /// Best-effort `runtime_metadata` handshake for custom `--worker-cmd` (`spawn_shell`) bridges.
+    pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
+        match self.send_raw_rpc(&WorkerRequest::RuntimeMetadata) {
+            Ok(WorkerResponse::RuntimeMetadata { provenance, available_banks }) => {
+                self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
+                Ok(true)
+            }
+            Ok(
+                WorkerResponse::UnknownOp { .. }
+                | WorkerResponse::Error { .. }
+                | WorkerResponse::Prefilled { .. }
+                | WorkerResponse::SampledToken { .. }
+                | WorkerResponse::ConsumedToken { .. }
+                | WorkerResponse::KvSlotDropped { .. },
+            )
+            | Err(_) => Ok(false),
+        }
+    }
+
+    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
+        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+            self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
+            self.manifest_mode_grammars.clear();
+            return Ok(());
+        }
+        let resolved = crate::worker_launch::resolve_explicit_cartridge_against_roots(cartridge_path);
+        validate_explicit_cartridge_path(&resolved)?;
+        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
+        self.manifest_mode_grammars = grammars;
+        self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks: banks };
+        Ok(())
+    }
+
+    pub fn set_trace_jsonl(&mut self, path: &Path) -> Result<()> {
+        self.trace_file = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("opening session trace {}", path.display()))?,
+        );
+        Ok(())
+    }
+    pub fn clear_trace_jsonl(&mut self) { self.trace_file = None; }
+    pub fn advance_trace_task_id(&mut self) { self.trace_task_id += 1; }
+
+    pub fn trace_record(&mut self, mut record: serde_json::Value) -> Result<()> {
+        if let Some(file) = &mut self.trace_file {
+            record["task_id"] = self.trace_task_id.into();
+            record["provenance"] = serde_json::to_value(&self.provenance)?;
+            serde_json::to_writer(&mut *file, &record)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn send_request(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
         self.query_stdio_worker(req)
     }
@@ -165,6 +261,26 @@ impl StdioQwenWorkerClient {
         self.step_one_token_masked(bank, pen, phase, None)
     }
 
+    pub fn generate_turn_streaming_with_grammar_cancellable<G: PayloadGrammarAutomaton + ?Sized>(
+        &mut self,
+        max_tokens_per_turn: usize,
+        grammar: &G,
+        cancel_requested: Option<&AtomicBool>,
+        on_event: impl FnMut(&RelayStreamEvent),
+    ) -> Result<CompletedRelayTurn> {
+        let capture = self.default_capture.clone();
+        let (completed, _) = drive_single_relay_turn(
+            self,
+            0,
+            max_tokens_per_turn,
+            grammar,
+            &capture,
+            cancel_requested,
+            on_event,
+        )?;
+        Ok(completed)
+    }
+
     pub fn generate_turn_streaming_with_grammar<G: PayloadGrammarAutomaton + ?Sized>(
         &mut self,
         max_tokens_per_turn: usize,
@@ -177,6 +293,24 @@ impl StdioQwenWorkerClient {
             None,
             on_event,
         )
+    }
+
+    pub fn prefill_observation_chunk(
+        &mut self,
+        obs_chunk: ObservationWireChunk,
+    ) -> Result<(CartridgeBank, Vec<u32>)> {
+        let bank =
+            self.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
+        let capture = self.default_capture.clone();
+        let out = <Self as WorkerTransport>::prefill(
+            self,
+            bank,
+            PenOwner::HarnessPen,
+            obs_chunk.into_lotl(),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &capture,
+        )?;
+        Ok((bank, out.token_ids))
     }
 
     pub fn prefill_observation<Obs: EpisodeObservation>(

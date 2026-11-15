@@ -79,14 +79,16 @@ pub fn normalize_model_identifier(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     let short = lower
-        .strip_prefix("qwen3.5-")
+        .strip_prefix("qwen/qwen3.5-")
+        .or_else(|| lower.strip_prefix("qwen3.5-"))
         .or_else(|| lower.strip_prefix("qwen-"))
         .unwrap_or(&lower);
     let (size, base) = short
         .strip_suffix("-base")
+        .or_else(|| short.strip_suffix("_base"))
         .map_or((short, false), |s| (s, true));
     let canonical_size = match size {
-        "0.8b" => Some("0.8B"),
+        "0.8b" | "08b" => Some("0.8B"),
         "2b" => Some("2B"),
         "4b" => Some("4B"),
         "9b" => Some("9B"),
@@ -206,7 +208,8 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
 
 #[must_use]
 pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> {
-    match family {
+    let normalized = family.map(normalize_model_identifier);
+    match normalized.as_deref() {
         Some("Qwen/Qwen3.5-0.8B") => Some("portia_v3_unified_cartridge_08b.json"),
         Some("Qwen/Qwen3.5-2B") => Some("portia_v3_unified_cartridge_2b.json"),
         Some("Qwen/Qwen3.5-4B") => Some("portia_v3_unified_cartridge_4b.json"),
@@ -217,4 +220,106 @@ pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> 
         Some("Qwen/Qwen3.5-9B-Base") => Some("portia_v3_unified_cartridge_9b_base.json"),
         _ => None,
     }
+}
+
+/// Return `true` when `path` is a regular file with execute permission (`+x` on Unix).
+#[must_use]
+pub fn is_executable_python_candidate(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve the Python interpreter for `scripts/portia_qwen_stdio_worker.py` when `PORTIA_PYTHON`
+/// is unset: checks `<repo_root>/.venv/bin/python` (relative to `worker_script`'s parent directory)
+/// and `<cwd>/.venv/bin/python` (if executable) before `$VIRTUAL_ENV/bin/python` and `"python3"`.
+#[must_use]
+pub fn resolve_worker_python_bin(
+    explicit_portia_python: Option<&str>,
+    worker_script: Option<&Path>,
+    current_dir: Option<&Path>,
+    portia_home: Option<&Path>,
+    virtual_env: Option<&str>,
+) -> String {
+    if let Some(py) = explicit_portia_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    let mut venv_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !venv_roots.contains(&p) {
+            venv_roots.push(p);
+        }
+    };
+    if let Some(script) = worker_script {
+        let resolved_script = if script.is_relative() {
+            current_dir.map_or_else(|| script.to_path_buf(), |cwd| cwd.join(script))
+        } else {
+            script.to_path_buf()
+        };
+        for candidate_script in [
+            Some(resolved_script.clone()),
+            std::fs::canonicalize(&resolved_script).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(script_dir) = candidate_script.parent() {
+                if let Some(repo_root) = script_dir.parent() {
+                    push_root(repo_root.to_path_buf());
+                }
+                push_root(script_dir.to_path_buf());
+            }
+        }
+    }
+    if let Some(home) = portia_home {
+        push_root(home.to_path_buf());
+    }
+    if let Some(cwd) = current_dir {
+        push_root(cwd.to_path_buf());
+    }
+    for root in venv_roots {
+        let cand = root.join(".venv/bin/python");
+        if is_executable_python_candidate(&cand) {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(venv) = virtual_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(venv).join("bin/python");
+        if is_executable_python_candidate(&cand) {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    "python3".to_string()
+}
+
+/// Convenience wrapper reading `PORTIA_PYTHON`, `PORTIA_HOME`, `VIRTUAL_ENV`, and `current_dir()`.
+#[must_use]
+pub fn resolve_default_worker_python(worker_script: Option<&Path>) -> String {
+    let explicit = std::env::var("PORTIA_PYTHON").ok();
+    let home = std::env::var("PORTIA_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    resolve_worker_python_bin(
+        explicit.as_deref(),
+        worker_script,
+        cwd.as_deref(),
+        home.as_deref(),
+        venv.as_deref(),
+    )
 }

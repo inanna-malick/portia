@@ -34,7 +34,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy (-D warnings across all workspace crates & targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p portia-cli --no-default-features --all-targets -- -D warnings
+
+      - name: Headless portia-cli unit tests (--no-default-features)
+        run: cargo test -p portia-cli --no-default-features --lib
 
       - name: Workspace unit, proptest & live PostgreSQL integration suites
         run: cargo test --workspace

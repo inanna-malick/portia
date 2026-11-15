@@ -2,7 +2,6 @@
 
 pub mod compile_cmds;
 pub mod line_input;
-#[cfg(not(feature = "tui"))]
 pub mod ooda_format;
 #[cfg(feature = "tui")]
 pub mod repl_controller;
