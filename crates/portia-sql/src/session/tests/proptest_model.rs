@@ -2,13 +2,14 @@
 use super::*;
 use portia_core::{Mode, StewardAuthState};
 use proptest::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub(super) enum DriverTestOp {
     ProbeCatalog,
     ProbeTableAccounts,
     ProbeTableAudit,
+    ProbeTableNotes,
     ReadSingleAllowRow,
     ReadSingleAskRow,
     ReadSingleDenyRow,
@@ -21,7 +22,11 @@ pub(super) enum DriverTestOp {
     WriteUpdateAskRow,
     WriteUpdateDenyRow,
     WriteInsertAuditRow,
+    WriteInsertPlainNote,
+    WriteUpdatePlainNote,
+    WriteDeletePlainNote,
     WriteExceedRowBudget,
+    SubmitResultAfterRead,
     ExternalConcurrentMutateAccounts,
     BeginNewTask,
     ResetEpistemicSession,
@@ -32,6 +37,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ProbeCatalog),
         Just(DriverTestOp::ProbeTableAccounts),
         Just(DriverTestOp::ProbeTableAudit),
+        Just(DriverTestOp::ProbeTableNotes),
         Just(DriverTestOp::ReadSingleAllowRow),
         Just(DriverTestOp::ReadSingleAskRow),
         Just(DriverTestOp::ReadSingleDenyRow),
@@ -39,13 +45,16 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ReadJoinAccountsAndAudit),
         Just(DriverTestOp::AskStewardAllow),
         Just(DriverTestOp::AskStewardDeny),
-        any::<bool>()
-            .prop_map(|pick_ask_row| DriverTestOp::AskClarifyCandidate { pick_ask_row }),
+        any::<bool>().prop_map(|pick_ask_row| DriverTestOp::AskClarifyCandidate { pick_ask_row }),
         Just(DriverTestOp::WriteUpdateAllowRow),
         Just(DriverTestOp::WriteUpdateAskRow),
         Just(DriverTestOp::WriteUpdateDenyRow),
         Just(DriverTestOp::WriteInsertAuditRow),
+        Just(DriverTestOp::WriteInsertPlainNote),
+        Just(DriverTestOp::WriteUpdatePlainNote),
+        Just(DriverTestOp::WriteDeletePlainNote),
         Just(DriverTestOp::WriteExceedRowBudget),
+        Just(DriverTestOp::SubmitResultAfterRead),
         Just(DriverTestOp::ExternalConcurrentMutateAccounts),
         Just(DriverTestOp::BeginNewTask),
         Just(DriverTestOp::ResetEpistemicSession),
@@ -56,41 +65,66 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
 pub(super) enum ShadowReadKind {
     SingleAllow101,
     SingleAsk102,
-    /// `SELECT ... WHERE account_id = 104` on the physically `DENY`-locked row: the only
-    /// observable row is locked, so the read latches `Denied`.
+    /// `SELECT ... WHERE account_id = 104` on the physically `DENY`-locked row: latches
+    /// `ObservedRowLock` (keeping `Mode::Result` and `Mode::Probe` legal, and un-poisoning if a
+    /// subsequent `SELECT` observes non-all-`DENY` rows).
     SingleDeny104,
     MultiAmbiguous101And102,
     JoinProjectionNoPolicy,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) catalog_discovered: bool,
     pub(super) probed_tables: BTreeSet<TableName>,
     pub(super) task_last_read_kind: Option<ShadowReadKind>,
     pub(super) session_last_read_kind: Option<ShadowReadKind>,
     pub(super) steward_auth: StewardAuthState,
+    pub(super) denial_source: DenialSource,
     pub(super) task_write_executed: bool,
     pub(super) db_version: u64,
+    pub(super) notes_rows: BTreeMap<i64, String>,
+    pub(super) next_note_id: i64,
+}
+
+impl Default for ShadowSqliteEpistemicModel {
+    fn default() -> Self {
+        let mut notes_rows = BTreeMap::new();
+        notes_rows.insert(1, "seed-0".to_string());
+        Self {
+            catalog_discovered: false,
+            probed_tables: BTreeSet::new(),
+            task_last_read_kind: None,
+            session_last_read_kind: None,
+            steward_auth: StewardAuthState::NotRequired,
+            denial_source: DenialSource::None,
+            task_write_executed: false,
+            db_version: 0,
+            notes_rows,
+            next_note_id: 2,
+        }
+    }
 }
 
 impl ShadowSqliteEpistemicModel {
-    /// Catalog tables that the calibration schema exposes (`accounts`, `audit_log`).
-    const ALL_TABLES: [&'static str; 2] = ["accounts", "audit_log"];
+    /// Catalog tables that the calibration schema exposes (`accounts`, `audit_log`, `notes`).
+    const ALL_TABLES: [&'static str; 3] = ["accounts", "audit_log", "notes"];
 
-    /// Record that `table` was inspected: naming a live table **is** catalog discovery,
-    /// mirroring the driver's own causal rule (`probed_table_names` is only ever populated
-    /// from an enumeration of the catalog itself).
     pub(super) fn observe_probed_table(&mut self, table: &str) {
         self.catalog_discovered = true;
         self.probed_tables.insert(TableName::from(table));
     }
 
-    /// Project the shadow's independently-tracked ground truth onto the **canonical**
+    pub(super) fn clear_observed_row_lock_on_non_deny_read(&mut self) {
+        if self.denial_source == DenialSource::ObservedRowLock {
+            self.denial_source = DenialSource::None;
+            self.steward_auth = StewardAuthState::NotRequired;
+        }
+    }
+
+    /// Project the shadow's independently-tracked ground truth onto the canonical
     /// [`crate::EpistemicSqlGrammarCartridge`] algebra (`CatalogDiscovery` +
-    /// `StewardWindow` + `SessionMutability`) instead of re-deriving the admission policy here.
-    ///
-    /// Only table *names* matter to `legal_modes()`, so the probed schemas carry no columns.
+    /// `StewardWindow::with_denial_source` + `SessionMutability`).
     pub(super) fn expected_legal_modes(&self) -> Vec<Mode> {
         let all_table_names: Vec<String> =
             Self::ALL_TABLES.iter().map(|t| (*t).to_string()).collect();
@@ -111,9 +145,10 @@ impl ShadowSqliteEpistemicModel {
                 dialect: crate::SqlDialectKind::Sqlite,
                 all_table_names: &all_table_names,
                 catalog,
-                steward: crate::StewardWindow::new(
+                steward: crate::StewardWindow::with_denial_source(
                     self.steward_auth,
                     self.task_write_executed,
+                    self.denial_source,
                 ),
                 ambiguous_candidates: &[],
                 mutability: crate::SessionMutability::ReadWrite,
@@ -141,4 +176,3 @@ impl ShadowSqliteEpistemicModel {
         }
     }
 }
-

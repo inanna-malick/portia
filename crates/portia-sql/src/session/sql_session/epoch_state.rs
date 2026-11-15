@@ -1,6 +1,8 @@
 //! Epoch tracking, schema discovery, and epistemic grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
-use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState, TaskWriteHistory};
+use super::{
+    DatabaseSnapshot, DenialSource, LiveSqlSessionDriver, TaskEpistemicState, TaskWriteHistory,
+};
 use crate::engine::{SqlRow, SqlValue};
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
@@ -96,6 +98,11 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
+    pub const fn denial_source(&self) -> DenialSource {
+        self.task.denial_source
+    }
+
+    #[must_use]
     pub const fn task_steward_grant_approved(&self) -> bool {
         self.task.steward_auth.is_granted()
     }
@@ -187,10 +194,11 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            steward: StewardWindow {
-                auth: self.task.steward_auth,
-                task_write_executed: self.task.writes.has_committed_write(),
-            },
+            steward: StewardWindow::with_denial_source(
+                self.task.steward_auth,
+                self.task.writes.has_committed_write(),
+                self.task.denial_source,
+            ),
             ambiguous_candidates: self.task_candidate_choices(),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly

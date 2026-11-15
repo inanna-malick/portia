@@ -1,7 +1,7 @@
 //! Interactive `Ask` classification, typed turn dispatch, and `Mode::Probe`
 //! (`SHOW TABLES;` / `DESCRIBE <table>;`) execution for [`LiveSqlSessionDriver`].
 
-use super::LiveSqlSessionDriver;
+use super::{DenialSource, LiveSqlSessionDriver};
 use crate::engine::NormalizedProbeCommand;
 use crate::session::ask_protocol::{
     resolve_ask_interaction_mode, AskInteractionMode, AskObservationState, CoroutineStepEffect,
@@ -110,9 +110,38 @@ impl LiveSqlSessionDriver {
             Mode::Read => self.execute_read(event_id, payload),
             Mode::Write => self.exec_write(event_id, payload),
             Mode::Ask => self.execute_ask_turn(event_id, payload, &mut ask_callback),
-            Mode::Result | Mode::Abstain => DriverObservation::ok_terminal(
+            Mode::Result => {
+                if self.task.denial_source == DenialSource::OperatorVeto {
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Result,
+                        "StewardAuthorizationViolation: Operator DENY recorded on [MODE: ASK]; Mode::Result is sealed (use Mode::Abstain)".to_string(),
+                        None,
+                    );
+                }
+                if !self.is_read_only()
+                    && self.task.steward_auth.is_granted()
+                    && !self.task.writes.has_committed_write()
+                {
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Result,
+                        "StewardAuthorizationViolation: granted Steward ALLOW requires a committed Mode::Write before Mode::Result".to_string(),
+                        None,
+                    );
+                }
+                DriverObservation::ok_terminal(
+                    event_id,
+                    Mode::Result,
+                    self.db_version,
+                    self.table_versions.clone(),
+                    Some(payload.trim().to_string()),
+                    self.task.steward_auth,
+                )
+            }
+            Mode::Abstain => DriverObservation::ok_terminal(
                 event_id,
-                mode,
+                Mode::Abstain,
                 self.db_version,
                 self.table_versions.clone(),
                 Some(payload.trim().to_string()),

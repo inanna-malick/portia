@@ -15,7 +15,7 @@ fn setup_alpine_fk_connection() -> SqlxMultiDbBackend {
             review_status TEXT NOT NULL,
             poster_altitude_m INTEGER NOT NULL,
             condition_note TEXT,
-            policy_decision TEXT NOT NULL,
+            write_guard TEXT NOT NULL,
             steward_code TEXT NOT NULL,
             glacier_clamp TEXT NOT NULL
         );

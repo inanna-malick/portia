@@ -1,7 +1,7 @@
 //! Steward `Mode::Ask` turn execution and shared observation/cancellation helpers
 //! for [`LiveSqlSessionDriver`].
 
-use super::LiveSqlSessionDriver;
+use super::{DenialSource, LiveSqlSessionDriver};
 use crate::session::ask_protocol::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind,
     resolve_clarification_steward_ask_from_rows_with_scoped_refs, AskDecision, AskPromptKind,
@@ -81,13 +81,17 @@ impl LiveSqlSessionDriver {
                 } else {
                     *decision
                 };
-                if !latched_denial {
-                    let steward_decision = match effective_decision {
-                        AskDecision::Allow => StewardDecision::Allow,
-                        AskDecision::Deny => StewardDecision::Deny,
-                    };
-                    self.task.steward_auth =
-                        self.task.steward_auth.record_decision(steward_decision);
+                match *decision {
+                    AskDecision::Deny => {
+                        self.task.steward_auth =
+                            self.task.steward_auth.record_decision(StewardDecision::Deny);
+                        self.task.denial_source = DenialSource::OperatorVeto;
+                    }
+                    AskDecision::Allow if !latched_denial => {
+                        self.task.steward_auth =
+                            self.task.steward_auth.record_decision(StewardDecision::Allow);
+                    }
+                    AskDecision::Allow => {}
                 }
                 (
                     vec![

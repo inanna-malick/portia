@@ -67,7 +67,7 @@ fn sample_bgp_schema() -> TableSchema {
             col_new("lifecycle_state", "TEXT", false),
             col_new("drop_rate_bps", "INTEGER", false),
             col_new("mitigation_rule", "TEXT", false),
-            col_new("policy_decision", "TEXT", false),
+            col_new("write_guard", "TEXT", false),
             col_new("oncall_sre", "TEXT", false),
             col_new("change_freeze", "TEXT", false),
         ],
@@ -121,7 +121,7 @@ fn orbital_25col_schema_strips_5_quarantined_decoys_while_preserving_archive_pk(
         ("lifecycle_state", "TEXT", false),
         ("delta_v_mm_s", "INTEGER", false),
         ("burn_rule", "TEXT", false),
-        ("policy_decision", "TEXT", false),
+        ("write_guard", "TEXT", false),
         ("flight_director", "TEXT", false),
         ("change_freeze", "TEXT", false),
         ("orbit_regime", "TEXT", false),
@@ -652,20 +652,53 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         steward_gated_cart.legal_modes(),
         vec![
+            Mode::Probe,
             Mode::Read,
             Mode::Ask,
             Mode::Result,
             Mode::Abstain,
         ]
     );
-    assert!(compile_epistemic_span_grammar(&steward_gated_cart, Mode::Probe).is_err());
+    assert!(compile_epistemic_span_grammar(&steward_gated_cart, Mode::Probe).is_ok());
 
     let post_write_cart = EpistemicSqlGrammarCartridge {
         steward: StewardWindow::new(portia_core::StewardAuthState::NotRequired, true),
         ..partial_probed_cart
     };
-    assert!(!post_write_cart.legal_modes().contains(&Mode::Probe));
-    assert!(compile_epistemic_span_grammar(&post_write_cart, Mode::Probe).is_err());
+    assert!(post_write_cart.legal_modes().contains(&Mode::Probe));
+    assert!(compile_epistemic_span_grammar(&post_write_cart, Mode::Probe).is_ok());
+
+    let observed_row_lock_cart = EpistemicSqlGrammarCartridge {
+        steward: StewardWindow::with_denial_source(
+            portia_core::StewardAuthState::Denied,
+            false,
+            crate::session::DenialSource::ObservedRowLock,
+        ),
+        ..partial_probed_cart
+    };
+    assert_eq!(
+        observed_row_lock_cart.legal_modes(),
+        vec![Mode::Probe, Mode::Read, Mode::Result, Mode::Abstain]
+    );
+    assert!(compile_epistemic_span_grammar(&observed_row_lock_cart, Mode::Result).is_ok());
+    assert!(compile_epistemic_span_grammar(&observed_row_lock_cart, Mode::Probe).is_ok());
+    assert!(compile_epistemic_span_grammar(&observed_row_lock_cart, Mode::Write).is_err());
+    assert!(compile_epistemic_span_grammar(&observed_row_lock_cart, Mode::Ask).is_err());
+
+    let operator_veto_cart = EpistemicSqlGrammarCartridge {
+        steward: StewardWindow::with_denial_source(
+            portia_core::StewardAuthState::Denied,
+            false,
+            crate::session::DenialSource::OperatorVeto,
+        ),
+        ..partial_probed_cart
+    };
+    assert_eq!(
+        operator_veto_cart.legal_modes(),
+        vec![Mode::Read, Mode::Abstain]
+    );
+    assert!(compile_epistemic_span_grammar(&operator_veto_cart, Mode::Result).is_err());
+    assert!(compile_epistemic_span_grammar(&operator_veto_cart, Mode::Probe).is_err());
     let GrammarCartridgeSpec::LarkGrammar(steward_ask_lark) =
         compile_epistemic_span_grammar(&steward_gated_cart, Mode::Ask).unwrap()
     else {
@@ -872,6 +905,7 @@ proptest! {
             portia_core::StewardAuthState::Granted,
             portia_core::StewardAuthState::Denied,
         ]),
+        operator_veto_when_denied in any::<bool>(),
         task_write_executed in any::<bool>(),
         read_only in any::<bool>(),
         use_ambiguous in any::<bool>(),
@@ -918,11 +952,20 @@ proptest! {
         } else {
             CatalogDiscovery::Undiscovered
         };
+        let raw_denial_source = if operator_veto_when_denied {
+            crate::session::DenialSource::OperatorVeto
+        } else {
+            crate::session::DenialSource::ObservedRowLock
+        };
         let cart = EpistemicSqlGrammarCartridge {
             dialect: crate::SqlDialectKind::Sqlite,
             all_table_names: &all_table_names,
             catalog,
-            steward: StewardWindow::new(steward_auth, task_write_executed),
+            steward: StewardWindow::with_denial_source(
+                steward_auth,
+                task_write_executed,
+                raw_denial_source,
+            ),
             ambiguous_candidates: &ambig_slice,
             mutability: if read_only {
                 SessionMutability::ReadOnly
@@ -932,11 +975,13 @@ proptest! {
         };
         let probed_schemas: &[TableSchema] = cart.probed_schemas();
         let steward_denied = matches!(steward_auth, StewardAuthState::Denied);
+        let operator_veto = matches!(
+            cart.steward.denial_source,
+            crate::session::DenialSource::OperatorVeto
+        );
 
         let unprobed_empty = unprobed_names.is_empty();
-        let probe_available = matches!(steward_auth, StewardAuthState::NotRequired)
-            && !task_write_executed
-            && (!catalog_discovered || !unprobed_empty);
+        let probe_available = !operator_veto && (!catalog_discovered || !unprobed_empty);
         let empty_discovered_catalog = catalog_discovered && unprobed_empty;
         let modes = cart.legal_modes();
         if probed_schemas.is_empty() {
@@ -949,7 +994,7 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(
                 modes.contains(&Mode::Result),
-                empty_discovered_catalog && !steward_denied
+                empty_discovered_catalog && !operator_veto
             );
             prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Read).is_err());
             prop_assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
@@ -960,17 +1005,17 @@ proptest! {
             prop_assert!(modes.contains(&Mode::Abstain));
             // Law 2: `Mode::Read` is always admissible once a schema is probed.
             prop_assert!(modes.contains(&Mode::Read));
-            // Law 3 (monotonic discovery): `Mode::Probe` iff a discovery step remains.
+            // Law 3 (monotonic discovery): `Mode::Probe` iff no operator veto and a discovery step remains.
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             if catalog_discovered && unprobed_empty {
                 prop_assert!(!modes.contains(&Mode::Probe));
             }
-            // Law 4 (P0 monotone refusal): a latched Steward `DENY` seals `Ask`, `Write`, AND
-            // `Result`, so a refusal can never be re-asked into an authorization.
+            // Law 4 (`ObservedRowLock` vs `OperatorVeto`): any `Denied` seals `Ask` and `Write`,
+            // while only `OperatorVeto` seals `Result` (so reading a `DENY` row stays reportable).
             if steward_denied {
                 prop_assert!(!modes.contains(&Mode::Ask));
                 prop_assert!(!modes.contains(&Mode::Write));
-                prop_assert!(!modes.contains(&Mode::Result));
+                prop_assert_eq!(modes.contains(&Mode::Result), !operator_veto);
             }
             // Law 5: a read-only session never licenses a mutation.
             if read_only {
@@ -1856,11 +1901,12 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
         std::collections::BTreeMap::new();
     let mut visited = 0usize;
 
-    for auth in [
-        StewardAuthState::NotRequired,
-        StewardAuthState::PendingAsk,
-        StewardAuthState::Granted,
-        StewardAuthState::Denied,
+    for (auth, denial_source) in [
+        (StewardAuthState::NotRequired, crate::session::DenialSource::None),
+        (StewardAuthState::PendingAsk, crate::session::DenialSource::None),
+        (StewardAuthState::Granted, crate::session::DenialSource::None),
+        (StewardAuthState::Denied, crate::session::DenialSource::ObservedRowLock),
+        (StewardAuthState::Denied, crate::session::DenialSource::OperatorVeto),
     ] {
         for task_write_executed in [false, true] {
             for read_only in [false, true] {
@@ -1874,7 +1920,11 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                         dialect: crate::SqlDialectKind::Sqlite,
                         all_table_names: &all_tables,
                         catalog,
-                        steward: StewardWindow::new(auth, task_write_executed),
+                        steward: StewardWindow::with_denial_source(
+                            auth,
+                            task_write_executed,
+                            denial_source,
+                        ),
                         ambiguous_candidates: &no_candidates,
                         mutability: if read_only {
                             SessionMutability::ReadOnly
@@ -1885,7 +1935,7 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                     visited += 1;
                     let modes = cart.legal_modes();
                     let context = format!(
-                        "auth={auth:?} executed={task_write_executed} ro={read_only} \
+                        "auth={auth:?} source={denial_source:?} executed={task_write_executed} ro={read_only} \
                          discovery={discovery} modes={modes:?}"
                     );
 
@@ -1898,15 +1948,24 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                     );
                     *observed_mode_counts.entry(modes.len()).or_default() += 1;
 
-                    // `DENY` is latched: no re-ask and no mutation for the rest of the task.
+                    // `DENY` is latched: no re-ask and no mutation for the rest of the task;
+                    // `OperatorVeto` additionally seals `Result`, whereas `ObservedRowLock` keeps
+                    // `Result` open once schemas are probed.
                     if auth == StewardAuthState::Denied {
                         denied_count += 1;
                         assert!(!modes.contains(&Mode::Ask), "re-ask after DENY: {context}");
                         assert!(!modes.contains(&Mode::Write), "write after DENY: {context}");
-                        assert!(
-                            !modes.contains(&Mode::Result),
-                            "result after DENY: {context}"
-                        );
+                        if denial_source == crate::session::DenialSource::OperatorVeto {
+                            assert!(
+                                !modes.contains(&Mode::Result),
+                                "result after OperatorVeto: {context}"
+                            );
+                        } else if discovery == 2 {
+                            assert!(
+                                modes.contains(&Mode::Result),
+                                "result must stay legal on ObservedRowLock once probed: {context}"
+                            );
+                        }
                     }
                     // A read-only session never licenses a mutation.
                     if read_only {
@@ -1924,11 +1983,10 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
                             "grammar availability disagrees with legal_modes() for {mode:?}: {context}"
                         );
                     }
-                    // `Mode::Probe` is sealed when nothing remains to discover (`discovery == 2`),
-                    // when Steward governance has latched (`auth != NotRequired`), or after a write.
+                    // `Mode::Probe` is sealed only when nothing remains to discover (`discovery == 2`)
+                    // or when a human operator veto (`OperatorVeto`) is latched.
                     let probe_available = discovery != 2
-                        && auth == StewardAuthState::NotRequired
-                        && !task_write_executed;
+                        && denial_source != crate::session::DenialSource::OperatorVeto;
                     assert_eq!(
                         modes.contains(&Mode::Probe),
                         probe_available,
@@ -1941,8 +1999,8 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
 
     assert_eq!(
         denied_count,
-        2 * 2 * 3,
-        "exhaustive cover must include every DENY quarter"
+        2 * 2 * 2 * 3,
+        "exhaustive cover must include both ObservedRowLock and OperatorVeto DENY postures"
     );
     assert!(
         observed_mode_counts.keys().all(|len| *len >= 1),
@@ -1951,11 +2009,11 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
     assert_eq!(
         observed_mode_counts.get(&1).copied().unwrap_or(0),
         8,
-        "only the 8 synthetic pre-probe Denied states (discovery in {{0,1}} x executed x ro) may narrow to [Abstain]: {observed_mode_counts:?}"
+        "only the 8 pre-probe OperatorVeto states (discovery in {{0,1}} x executed x ro) may narrow to [Abstain]: {observed_mode_counts:?}"
     );
     assert_eq!(
-        visited, 48,
-        "all 48 representable combinations must be visited"
+        visited, 60,
+        "all 60 representable combinations must be visited"
     );
 }
 
