@@ -24,9 +24,15 @@ pub struct Qwen35CheckpointConfig {
     pub head_dim: usize,
     pub rope_theta: f64,
     pub partial_rotary_factor: f64,
+    #[serde(default = "default_qwen35_rms_norm_eps")]
+    pub rms_norm_eps: f64,
     pub tie_word_embeddings: bool,
     pub layer_types: Vec<String>,
     pub model_type: Option<String>,
+}
+
+const fn default_qwen35_rms_norm_eps() -> f64 {
+    1e-6
 }
 
 impl Qwen35CheckpointConfig {
@@ -104,6 +110,12 @@ impl Qwen35CheckpointConfig {
                 .map_or(256, |v| v as usize),
             rope_theta,
             partial_rotary_factor,
+            rms_norm_eps: sec
+                .get("rms_norm_eps")
+                .or_else(|| root.get("rms_norm_eps"))
+                .and_then(Value::as_f64)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(1e-6),
             tie_word_embeddings: sec
                 .get("tie_word_embeddings")
                 .or_else(|| root.get("tie_word_embeddings"))

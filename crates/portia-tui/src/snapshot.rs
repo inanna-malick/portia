@@ -11,7 +11,8 @@ pub fn format_surfaced_error_ansi(err: &anyhow::Error) -> String {
     if let Some(eng_err) = err.downcast_ref::<portia_sql::engine::EngineError>() {
         eng_err.render_ansi()
     } else {
-        format!("\x1b[1;31m✗ [SessionError]:\x1b[0m \x1b[31m{err}\x1b[0m")
+        let safe_err = super::result_cards::strip_terminal_control_chars(&err.to_string());
+        format!("\x1b[1;31m✗ [SessionError]:\x1b[0m \x1b[31m{safe_err}\x1b[0m")
     }
 }
 
@@ -19,9 +20,15 @@ pub fn format_surfaced_error_ansi(err: &anyhow::Error) -> String {
 #[must_use]
 pub fn format_surfaced_error_note(err: &anyhow::Error) -> (String, String) {
     if let Some(eng_err) = err.downcast_ref::<portia_sql::engine::EngineError>() {
-        (eng_err.code().to_string(), eng_err.to_string())
+        (
+            eng_err.code().to_string(),
+            super::result_cards::strip_terminal_control_chars(&eng_err.to_string()),
+        )
     } else {
-        ("SessionError".to_string(), err.to_string())
+        (
+            "SessionError".to_string(),
+            super::result_cards::strip_terminal_control_chars(&err.to_string()),
+        )
     }
 }
 
@@ -79,4 +86,21 @@ pub fn detect_terminal_size() -> (usize, usize) {
         }
     }
     (140, 38)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_terminal_control_chars_neutralizes_osc52_and_csi_sequences() {
+        let hostile = anyhow::anyhow!("bad cell \x1b]52;c;cHduZWQ=\x07 and \x1b[2J clear");
+        let ansi = format_surfaced_error_ansi(&hostile);
+        assert!(!ansi.contains("\x1b]52;"));
+        assert!(!ansi.contains("\x07"));
+        assert!(!ansi.contains("\x1b[2J"));
+        let (_title, detail) = format_surfaced_error_note(&hostile);
+        assert!(!detail.contains('\x1b'));
+        assert!(!detail.contains('\x07'));
+    }
 }

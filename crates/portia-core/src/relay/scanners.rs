@@ -244,8 +244,9 @@ pub fn normalize_lotl_wire_chunk(text: &str, _selected_mode: Option<Mode>) -> St
         if let Some((json_body, after_close)) = after_open.rsplit_once("\n</tool_response>") {
             if let Ok(parsed_val) = serde_json::from_str::<serde_json::Value>(json_body.trim()) {
                 if let Ok(norm_json) = serde_json::to_string(&parsed_val) {
+                    let safe_json = norm_json.replace('<', "\\u003c").replace('>', "\\u003e");
                     return format!(
-                        "{before_tr}<tool_response>\n{norm_json}\n</tool_response>{after_close}"
+                        "{before_tr}<tool_response>\n{safe_json}\n</tool_response>{after_close}"
                     );
                 }
             }

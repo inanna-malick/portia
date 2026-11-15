@@ -19,6 +19,19 @@ pub(super) struct FormattedCell {
     pub(super) kind: CellKind,
 }
 
+/// Strip terminal escape / C0 / C1 control characters (preserving `\n` and `\t`) so untrusted
+/// database cells or error strings can never inject CSI / OSC-52 sequences into the terminal.
+#[must_use]
+pub fn strip_terminal_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| {
+            ch == '\n'
+                || ch == '\t'
+                || (!ch.is_ascii_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
+        })
+        .collect()
+}
+
 pub(super) fn sanitize_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_ws = false;
@@ -28,7 +41,7 @@ pub(super) fn sanitize_single_line(raw: &str) -> String {
                 out.push(' ');
                 prev_ws = true;
             }
-        } else {
+        } else if !ch.is_ascii_control() && !('\u{0080}'..='\u{009f}').contains(&ch) {
             prev_ws = false;
             out.push(ch);
         }
@@ -54,7 +67,7 @@ pub(super) fn format_sql_value(val: &serde_json::Value, single_line: bool) -> Fo
             text: if single_line {
                 sanitize_single_line(s)
             } else {
-                s.clone()
+                strip_terminal_control_chars(s)
             },
             kind: CellKind::Text,
         },
@@ -64,7 +77,7 @@ pub(super) fn format_sql_value(val: &serde_json::Value, single_line: bool) -> Fo
                 text: if single_line {
                     sanitize_single_line(&raw)
                 } else {
-                    raw
+                    strip_terminal_control_chars(&raw)
                 },
                 kind: CellKind::Text,
             }

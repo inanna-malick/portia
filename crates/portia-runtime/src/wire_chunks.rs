@@ -1,6 +1,12 @@
 //! Canonical Pretrain-LOTL user prompt envelopes, `<schema>` segment partitioning,
 //! and `ObservationWireChunk` (`#[serde(transparent)]` around `LotlNormalizedWireChunk`).
 
+#[path = "wire_sanitize.rs"]
+mod wire_sanitize;
+pub use self::wire_sanitize::{
+    escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml,
+};
+
 use anyhow::Result;
 use portia_core::relay::{BankResolutionPolicy, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
 use portia_core::{
@@ -17,31 +23,26 @@ pub const MAX_WIRE_PROBE_ROWS: usize = 500;
 /// Maximum Unicode scalar values (`char`s) emitted for any single string cell in `<tool_response>`.
 pub const MAX_WIRE_CELL_CHARS: usize = 512;
 
-/// Canonicalized `<tool_response>` observation wire chunk wrapping [`LotlNormalizedWireChunk`].
-///
-/// Ensures PyTorch KV prefill, TUI context spans, JSONL trace logs, `beam_tree` replay, and MCP
-/// forensics all share one normalized string (`|Type| == |ValidStates|`).
+/// Canonicalized `<tool_response>` observation wire chunk wrapping [`LotlNormalizedWireChunk`]
+/// across PyTorch KV prefill, TUI context spans, JSONL traces, `beam_tree` replay, and RPC logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ObservationWireChunk(LotlNormalizedWireChunk);
 
 impl ObservationWireChunk {
-    /// Wrap an already-normalized [`LotlNormalizedWireChunk`].
     #[must_use]
     pub const fn from_normalized(chunk: LotlNormalizedWireChunk) -> Self {
         Self(chunk)
     }
 
-    /// Wrap a JSON `<tool_response>` body in the canonical `<|im_start|>user\n<tool_response>\n...`
-    /// envelope and normalize under `mode`.
+    /// Wrap a JSON `<tool_response>` body in `<|im_start|>user\n<tool_response>\n...` with `<`/`>` escaped.
     #[must_use]
     pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {
-        let raw =
-            format!("<|im_start|>user\n<tool_response>\n{obs_json}\n</tool_response><|im_end|>\n");
+        let safe_json = escape_json_angle_brackets_for_wire(obs_json);
+        let raw = format!("<|im_start|>user\n<tool_response>\n{safe_json}\n</tool_response><|im_end|>\n");
         Self(LotlNormalizedWireChunk::normalize(&raw, Some(mode)))
     }
 
-    /// Normalize a raw `<tool_response>` wire string under `mode`.
     #[must_use]
     pub fn normalize(raw_wire: &str, mode: Mode) -> Self {
         Self(LotlNormalizedWireChunk::normalize(raw_wire, Some(mode)))
@@ -144,22 +145,19 @@ pub fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Format a user prompt into the canonical Pretrain-LOTL ChatML envelope
-/// (`<|im_start|>user\n{user_prompt}<|im_end|>\n`), with zero `<|im_start|>system` turn,
-/// zero upfront schema/AST dump, and zero English behavioral rules.
+/// Format a user prompt into `<|im_start|>user\n{user_prompt}<|im_end|>\n` (neutralizing ChatML injections).
 #[must_use]
 pub fn format_lotl_user_prompt_envelope(user_prompt: &str) -> String {
-    format!("<|im_start|>user\n{user_prompt}<|im_end|>\n")
+    let safe_prompt = sanitize_user_prompt_for_chatml(user_prompt);
+    format!("<|im_start|>user\n{safe_prompt}<|im_end|>\n")
 }
 
-/// Build the initial Pretrain-LOTL ChatML prompt (`<|im_start|>user\n{user_prompt}<|im_end|>\n`)
-/// for any domain environment.
+/// Build the initial Pretrain-LOTL ChatML prompt for any domain environment.
 pub fn build_lotl_initial_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
     Ok(format_lotl_user_prompt_envelope(user_prompt))
 }
 
-/// Build a follow-up ChatML user prompt (`<|im_start|>user\n{user_prompt}<|im_end|>\n`)
-/// for subsequent turns in a stateful multi-prompt REPL, TUI, or MCP session.
+/// Build a follow-up ChatML user prompt for stateful multi-prompt REPL, TUI, or RPC sessions.
 pub fn build_lotl_followup_prompt<E: ?Sized>(_env: &E, user_prompt: &str) -> Result<String> {
     Ok(format_lotl_user_prompt_envelope(user_prompt))
 }

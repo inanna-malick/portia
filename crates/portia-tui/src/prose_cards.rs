@@ -55,7 +55,7 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
 /// native `iocraft` `MixedText(wrap: TextWrap::Wrap)` rendering.
 #[must_use]
 pub fn format_clean_result_blocks(raw_payload: &str) -> Vec<Vec<MixedTextContent>> {
-    let cleaned = strip_wire_route_tags(raw_payload);
+    let cleaned = super::result_cards::strip_terminal_control_chars(&strip_wire_route_tags(raw_payload));
     if cleaned.is_empty() {
         return Vec::new();
     }
@@ -94,6 +94,7 @@ pub fn format_clean_result_blocks(raw_payload: &str) -> Vec<Vec<MixedTextContent
 /// Format multi-line Markdown-light `<to_user>` prose into styled `MixedTextContent` lines.
 #[must_use]
 pub fn format_user_prose_blocks(cleaned: &str, is_abstain: bool) -> Vec<Vec<MixedTextContent>> {
+    let cleaned_safe = super::result_cards::strip_terminal_control_chars(cleaned);
     let mut out = Vec::new();
     let default_color = if is_abstain {
         Color::Yellow
@@ -101,7 +102,7 @@ pub fn format_user_prose_blocks(cleaned: &str, is_abstain: bool) -> Vec<Vec<Mixe
         Color::White
     };
 
-    for raw_line in cleaned.lines() {
+    for raw_line in cleaned_safe.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             out.push(vec![MixedTextContent::new("")]);
