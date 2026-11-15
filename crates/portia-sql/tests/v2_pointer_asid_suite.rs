@@ -9,7 +9,7 @@ use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, StateMatrix};
 use portia_compiler::solvers::{NullspacePolicy, V2SolverConfig};
 use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::LayerIndex;
+use portia_core::{CartridgeBank, LayerIndex, Mode};
 use portia_sql::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
 use portia_sql::v2_pointer_bridge::{
     build_dual_span_plan_and_sql_pointer_program, build_per_mode_think_and_sql_pointer_programs,
@@ -259,15 +259,17 @@ fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_
     };
 
     let compiled = compile_circuit(&dual_expr, &registry, &geom).unwrap();
+    let orient_key = portia_core::WireBankKey(CartridgeBank::OrientTrunk);
+    let read_key = portia_core::WireBankKey(CartridgeBank::ModePayload(Mode::Read));
     let static_slots: BTreeSet<usize> = compiled.manifest.permanent_static[&LayerIndex::new(14)]
         .iter()
         .flat_map(|e| e.slot_lo..e.slot_hi)
         .collect();
-    let orient_slots: BTreeSet<usize> = compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(14)]
+    let orient_slots: BTreeSet<usize> = compiled.manifest.banks[&orient_key][&LayerIndex::new(14)]
         .iter()
         .flat_map(|e| e.slot_lo..e.slot_hi)
         .collect();
-    let read_slots: BTreeSet<usize> = compiled.manifest.banks["ModePayload:Read"][&LayerIndex::new(14)]
+    let read_slots: BTreeSet<usize> = compiled.manifest.banks[&read_key][&LayerIndex::new(14)]
         .iter()
         .flat_map(|e| e.slot_lo..e.slot_hi)
         .collect();
@@ -279,8 +281,8 @@ fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_
 
     for entry in compiled.manifest.permanent_static[&LayerIndex::new(14)]
         .iter()
-        .chain(compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(14)].iter())
-        .chain(compiled.manifest.banks["ModePayload:Read"][&LayerIndex::new(14)].iter())
+        .chain(compiled.manifest.banks[&orient_key][&LayerIndex::new(14)].iter())
+        .chain(compiled.manifest.banks[&read_key][&LayerIndex::new(14)].iter())
     {
         for col in [0usize, 1usize] {
             let w_down_col: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[col])).collect();

@@ -130,10 +130,13 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
                 result.bytes as i64 - result.input_bytes as i64
             );
         }
+        assert_eq!(receipt.shards[0].disposition, safetensors_surgeon::ShardDisposition::Rewritten);
+        assert!(receipt.shards[0].disposition.is_modified());
+        assert!(!receipt.shards[0].disposition.is_hardlinked());
         let untouched = &receipt.shards[1];
-        assert!(!untouched.modified);
+        assert!(!untouched.disposition.is_modified());
         assert_eq!(
-            untouched.hardlinked,
+            untouched.disposition.is_hardlinked(),
             strategy == OutputStrategy::HardlinkUnmodifiedShards
         );
         assert_eq!(
@@ -147,7 +150,7 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
             let after = fs::metadata(output.join("b.safetensors")).unwrap();
             assert_eq!(
                 (before.dev(), before.ino()) == (after.dev(), after.ino()),
-                untouched.hardlinked
+                untouched.disposition.is_hardlinked()
             );
         }
         let result: Value =
@@ -312,10 +315,10 @@ fn cache_symlink_shards_work_for_copy_and_hardlink() {
         let after = fs::metadata(output.join("cached.safetensors")).unwrap();
         assert_eq!(
             (before.dev(), before.ino()) == (after.dev(), after.ino()),
-            receipt.shards[0].hardlinked
+            receipt.shards[0].disposition.is_hardlinked()
         );
         assert_eq!(
-            receipt.shards[0].hardlinked,
+            receipt.shards[0].disposition.is_hardlinked(),
             strategy == OutputStrategy::HardlinkUnmodifiedShards
         );
     }

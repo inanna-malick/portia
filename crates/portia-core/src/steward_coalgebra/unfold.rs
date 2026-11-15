@@ -80,7 +80,7 @@ pub fn unfold_regime_into_free_agent(
                                 target_id: 101,
                                 current_value: 100,
                                 current_note: "INIT".to_string(),
-                                policy_requires_ask: st.obs.policy_requires_ask,
+                                row_policy: st.obs.row_policy,
                                 steward_code: "STEWARD".to_string(),
                             },
                         )

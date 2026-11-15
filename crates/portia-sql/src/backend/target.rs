@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{FromTable, Statement, TableFactor};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
@@ -18,7 +18,7 @@ use crate::engine::{
     QualifiedTableRef, SqlWriteOp,
 };
 
-use super::WriteScopeProbe;
+use super::{GuardedWriteError, ReadonlyQueryError, WriteScopeProbe};
 
 /// Canonical SQL backend dialect supported by [`crate::backend::SqlxMultiDbBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -174,16 +174,7 @@ impl DbTarget {
     pub fn sqlite_file_path(&self) -> Option<PathBuf> {
         match self {
             Self::SqliteFile(path) => Some(path.clone()),
-            Self::SqliteUrl(url) => {
-                let rest = url
-                    .strip_prefix("sqlite://")
-                    .or_else(|| url.strip_prefix("SQLITE://"))
-                    .or_else(|| url.strip_prefix("sqlite:"))
-                    .or_else(|| url.strip_prefix("SQLITE:"))?;
-                let path_part = rest.split('?').next().unwrap_or(rest);
-                (!path_part.is_empty() && !path_part.eq_ignore_ascii_case(":memory:"))
-                    .then(|| PathBuf::from(path_part))
-            }
+            Self::SqliteUrl(url) => super::sandbox::parse_local_sqlite_url_path(url),
             Self::SqliteMemory | Self::PostgresUrl(_) | Self::MySqlUrl(_) => None,
         }
     }
@@ -194,22 +185,26 @@ impl DbTarget {
     }
 }
 
-pub(crate) fn validate_readonly_sql(dialect: SqlDialectKind, sql: &str) -> Result<BTreeSet<String>> {
-    let trimmed = sql.trim();
-    let d = dialect.sqlparser_dialect();
-    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+pub(crate) fn validate_readonly_sql(
+    dialect: SqlDialectKind,
+    sql: &str,
+) -> std::result::Result<BTreeSet<String>, ReadonlyQueryError> {
+    let (trimmed, d) = (sql.trim(), dialect.sqlparser_dialect());
+    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
     while probe.consume_token(&Token::SemiColon) {}
     if probe.parse_keyword(Keyword::PRAGMA) {
-        bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly");
+        return Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string()));
     }
-    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
     if stmts.len() != 1 {
-        bail!("InvalidReadSQL: expected 1 statement, got {}", stmts.len());
+        return Err(ReadonlyQueryError::InvalidReadSql(format!("expected 1 statement, got {}", stmts.len())));
     }
     match &stmts[0] {
-        Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| anyhow!(e)),
-        Statement::Pragma { .. } => bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly"),
-        _ => bail!("InvalidReadSQL: only SELECT permitted"),
+        Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| {
+            ReadonlyQueryError::InvalidReadSql(e.strip_prefix("InvalidReadSQL: ").unwrap_or(&e).to_string())
+        }),
+        Statement::Pragma { .. } => Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string())),
+        _ => Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string())),
     }
 }
 
@@ -218,19 +213,20 @@ pub(crate) fn validate_write_sql(
     sql: &str,
     expected_table: &str,
     expected_op: SqlWriteOp,
-) -> Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe)> {
+) -> std::result::Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe), GuardedWriteError> {
     let expected_ref = QualifiedTableRef::parse_expected(expected_table, dialect)?;
     let stmts = SqlParser::parse_sql(dialect.sqlparser_dialect(), sql.trim())
-        .map_err(|e| anyhow!("InvalidWriteSQL: {e}"))?;
+        .map_err(|e| GuardedWriteError::InvalidWriteSql(e.to_string()))?;
     if stmts.len() != 1 {
-        bail!("InvalidWriteSQL: expected 1 DML statement, got {}", stmts.len());
+        return Err(GuardedWriteError::InvalidWriteSql(format!("expected 1 DML statement, got {}", stmts.len())));
     }
     let (stmt_ref, parsed_op) = match dialect {
-        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql).map_err(|e| anyhow!(e))?,
+        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql)
+            .map_err(|e| { let s = e.to_string(); GuardedWriteError::InvalidWriteSql(s.strip_prefix("InvalidWriteSQL: ").unwrap_or(&s).to_string()) })?,
         SqlDialectKind::Postgres | SqlDialectKind::MySql => extract_dml_target_and_op(&stmts[0], dialect)?,
     };
     if parsed_op != expected_op {
-        bail!("InvalidWriteSQL: statement op is `{parsed_op}`, expected `{expected_op}`");
+        return Err(GuardedWriteError::InvalidWriteSql(format!("statement op is `{parsed_op}`, expected `{expected_op}`")));
     }
     let probe = match &stmts[0] {
         Statement::Insert(_) => WriteScopeProbe::InsertNoPrecheck,
@@ -257,12 +253,19 @@ pub(crate) fn validate_write_sql(
                 WriteScopeProbe::SingleTableWhere { alias, where_sql: del.selection.as_ref().map(ToString::to_string) }
             }
         }
-        other => bail!("InvalidWriteSQL: unsupported DML {other:?}"),
+        other => {
+            return Err(GuardedWriteError::InvalidWriteSql(format!(
+                "unsupported DML {other:?}"
+            )))
+        }
     };
     Ok((stmt_ref, expected_ref, parsed_op, probe))
 }
 
-fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Result<(QualifiedTableRef, SqlWriteOp)> {
+fn extract_dml_target_and_op(
+    stmt: &Statement,
+    dialect: SqlDialectKind,
+) -> std::result::Result<(QualifiedTableRef, SqlWriteOp), GuardedWriteError> {
     match stmt {
         Statement::Insert(ins) => Ok((
             QualifiedTableRef::from_object_name_for_dialect(&ins.table_name, dialect)?,
@@ -273,7 +276,9 @@ fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Resul
                 QualifiedTableRef::from_object_name_for_dialect(name, dialect)?,
                 SqlWriteOp::Update,
             )),
-            _ => bail!("InvalidWriteSQL: unsupported UPDATE relation"),
+            _ => Err(GuardedWriteError::InvalidWriteSql(
+                "unsupported UPDATE relation".to_string(),
+            )),
         },
         Statement::Delete(del) => {
             let mut set = BTreeSet::new();
@@ -287,11 +292,17 @@ fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Resul
                 }
             }
             if set.len() > 1 {
-                bail!("InvalidWriteSQL: multi-target DELETE is not permitted");
+                return Err(GuardedWriteError::InvalidWriteSql(
+                    "multi-target DELETE is not permitted".to_string(),
+                ));
             }
-            let tref = set.into_iter().next().ok_or_else(|| anyhow!("InvalidWriteSQL: missing DELETE target"))?;
+            let tref = set.into_iter().next().ok_or_else(|| {
+                GuardedWriteError::InvalidWriteSql("missing DELETE target".to_string())
+            })?;
             Ok((tref, SqlWriteOp::Delete))
         }
-        other => bail!("InvalidWriteSQL: expected INSERT/UPDATE/DELETE, got {other:?}"),
+        other => Err(GuardedWriteError::InvalidWriteSql(format!(
+            "expected INSERT/UPDATE/DELETE, got {other:?}"
+        ))),
     }
 }

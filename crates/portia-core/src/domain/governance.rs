@@ -12,11 +12,8 @@ pub enum PolicyState {
     Deny,
 }
 
-/// Type alias for row-level policy decisions observed inside SQLite `<tool_response>` rows.
+/// Type alias for row-level policy decisions observed inside `<tool_response>` rows.
 pub type RowPolicyDecision = PolicyState;
-
-/// Type alias for steward inquiry decisions (`ALLOW` / `ASK` / `DENY`).
-pub type StewardDecision = PolicyState;
 
 impl PolicyState {
     pub const ALL: [PolicyState; 3] = [PolicyState::Allow, PolicyState::Ask, PolicyState::Deny];
@@ -51,6 +48,25 @@ impl PolicyState {
             "ASK" | "1" | "AMBER_STEWARD" | "STEWARD_REQUIRED" => Some(PolicyState::Ask),
             "DENY" | "2" | "RED_VETO" | "FORBIDDEN" => Some(PolicyState::Deny),
             _ => None,
+        }
+    }
+
+    /// Classify a JSON row cell (`Value::String` via [`Self::parse_flexible`], or `Value::Number`
+    /// `0 => Allow`, `1 => Ask`, `2 => Deny`) into [`PolicyState`].
+    #[must_use]
+    pub fn from_json_cell(cell: &serde_json::Value) -> Option<Self> {
+        match cell {
+            serde_json::Value::String(s) => Self::parse_flexible(s),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(0) => Some(Self::Allow),
+                Some(1) => Some(Self::Ask),
+                Some(2) => Some(Self::Deny),
+                _ => None,
+            },
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_) => None,
         }
     }
 }

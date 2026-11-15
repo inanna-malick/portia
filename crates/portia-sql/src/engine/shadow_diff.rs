@@ -104,7 +104,7 @@ fn primary_key_map(db: &SqlxMultiDbBackend) -> BTreeMap<String, Vec<String>> {
             let pks = schema
                 .columns
                 .into_iter()
-                .filter(|c| c.is_primary_key)
+                .filter(|c| c.is_primary_key())
                 .map(|c| c.name)
                 .collect();
             (schema.table_name.to_lowercase(), pks)

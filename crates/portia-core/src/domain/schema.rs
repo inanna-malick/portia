@@ -1,70 +1,233 @@
-//! Canonical relational schema descriptors (`ColumnSchema`, `TableSchema`, `ForeignKeyDeleteRule`, `ForeignKeyEdge`).
+//! Canonical relational schema descriptors (`CanonicalSqlType`, `ColumnConstraint`, `ColumnSchema`,
+//! `TableSchema`, `ForeignKeyDeleteRule`, `ForeignKeyEdge`).
 
 use super::benchmark_decoys::{is_quarantined_decoy_column_name, ColumnAliasClass};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
-/// Canonical physical SQLite column schema descriptor.
+/// Canonical 7-type context-window column vocabulary shared across SQLite, PostgreSQL, and MySQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CanonicalSqlType {
+    Integer,
+    Real,
+    Boolean,
+    Json,
+    Timestamp,
+    Blob,
+    Text,
+}
+
+impl CanonicalSqlType {
+    pub const ALL: [Self; 7] = [
+        Self::Integer,
+        Self::Real,
+        Self::Boolean,
+        Self::Json,
+        Self::Timestamp,
+        Self::Blob,
+        Self::Text,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Integer => "INTEGER",
+            Self::Real => "REAL",
+            Self::Boolean => "BOOLEAN",
+            Self::Json => "JSON",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Blob => "BLOB",
+            Self::Text => "TEXT",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, Self::Integer | Self::Real)
+    }
+}
+
+impl fmt::Display for CanonicalSqlType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for CanonicalSqlType {
+    fn from(raw: &str) -> Self {
+        normalize_sql_type_name(raw)
+    }
+}
+
+impl From<String> for CanonicalSqlType {
+    fn from(raw: String) -> Self {
+        normalize_sql_type_name(&raw)
+    }
+}
+
+impl Serialize for CanonicalSqlType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CanonicalSqlType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(normalize_sql_type_name(&raw))
+    }
+}
+
+/// Normalize any raw SQL column type declaration into [`CanonicalSqlType`].
+#[must_use]
+pub fn normalize_sql_type_name(raw: &str) -> CanonicalSqlType {
+    let base = raw
+        .trim()
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches("[]")
+        .trim()
+        .to_ascii_uppercase();
+    let head = base
+        .strip_suffix(" UNSIGNED")
+        .or_else(|| base.strip_suffix(" ZEROFILL"))
+        .unwrap_or(&base)
+        .trim();
+    match head {
+        "INT" | "INT2" | "INT4" | "INT8" | "INTEGER" | "TINYINT" | "SMALLINT" | "MEDIUMINT"
+        | "BIGINT" | "SERIAL" | "SMALLSERIAL" | "BIGSERIAL" | "SERIAL2" | "SERIAL4"
+        | "SERIAL8" | "OID" | "YEAR" => CanonicalSqlType::Integer,
+        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC"
+        | "DECIMAL" | "DEC" | "FIXED" | "MONEY" => CanonicalSqlType::Real,
+        "BOOL" | "BOOLEAN" => CanonicalSqlType::Boolean,
+        "JSON" | "JSONB" => CanonicalSqlType::Json,
+        "DATE" | "TIME" | "TIMETZ" | "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ"
+        | "TIMESTAMP WITH TIME ZONE" | "TIMESTAMP WITHOUT TIME ZONE" | "TIME WITH TIME ZONE"
+        | "TIME WITHOUT TIME ZONE" | "INTERVAL" => CanonicalSqlType::Timestamp,
+        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BYTEA" | "BINARY" | "VARBINARY"
+        | "BIT VARYING" | "VARBIT" | "BIT" => CanonicalSqlType::Blob,
+        _ if head.contains("INT") => CanonicalSqlType::Integer,
+        _ if head.contains("BOOL") => CanonicalSqlType::Boolean,
+        _ if head.contains("JSON") => CanonicalSqlType::Json,
+        _ if head.contains("BLOB") || head.contains("BYTEA") || head.contains("BINARY") => {
+            CanonicalSqlType::Blob
+        }
+        _ if head.contains("TIME") || head.contains("DATE") => CanonicalSqlType::Timestamp,
+        _ if ["FLOAT", "DOUBLE", "REAL", "NUMERIC", "DECIMAL"]
+            .iter()
+            .any(|k| head.contains(k)) =>
+        {
+            CanonicalSqlType::Real
+        }
+        _ => CanonicalSqlType::Text,
+    }
+}
+
+/// Closed 3-state relational nullability & primary-key constraint (`|Type| == |ValidStates|`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnConstraint {
+    #[default]
+    Nullable,
+    NotNull,
+    PrimaryKey,
+}
+
+impl ColumnConstraint {
+    #[inline]
+    #[must_use]
+    pub const fn is_primary_key(self) -> bool {
+        matches!(self, Self::PrimaryKey)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_not_null(self) -> bool {
+        matches!(self, Self::NotNull | Self::PrimaryKey)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_nullable(self) -> bool {
+        matches!(self, Self::Nullable)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_pk_and_notnull(is_pk: bool, notnull: bool) -> Self {
+        if is_pk {
+            Self::PrimaryKey
+        } else if notnull {
+            Self::NotNull
+        } else {
+            Self::Nullable
+        }
+    }
+}
+
+/// Canonical physical column schema descriptor across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ColumnSchema {
     #[serde(default)]
     pub cid: i64,
     pub name: String,
-    #[serde(alias = "sql_type")]
-    pub col_type: String,
+    pub col_type: CanonicalSqlType,
     #[serde(default)]
-    pub notnull: bool,
-    #[serde(alias = "pk")]
-    pub is_primary_key: bool,
+    pub constraint: ColumnConstraint,
 }
 
 impl ColumnSchema {
     #[must_use]
-    pub fn new(name: impl Into<String>, col_type: impl Into<String>, is_primary_key: bool) -> Self {
-        Self {
-            cid: 0,
-            name: name.into(),
-            col_type: col_type.into(),
-            notnull: false,
-            is_primary_key,
-        }
-    }
-
-    #[must_use]
-    pub fn new_canonical(
+    pub fn new(
         name: impl Into<String>,
-        col_type: impl Into<String>,
-        is_primary_key: bool,
-        nullable: bool,
+        col_type: impl Into<CanonicalSqlType>,
+        constraint: ColumnConstraint,
     ) -> Self {
         Self {
             cid: 0,
             name: name.into(),
             col_type: col_type.into(),
-            notnull: !nullable,
-            is_primary_key,
+            constraint,
         }
     }
 
     #[must_use]
-    pub fn with_sqlite_metadata(
+    pub fn with_cid(
         cid: i64,
         name: impl Into<String>,
-        col_type: impl Into<String>,
-        notnull: bool,
-        is_primary_key: bool,
+        col_type: impl Into<CanonicalSqlType>,
+        constraint: ColumnConstraint,
     ) -> Self {
         Self {
             cid,
             name: name.into(),
             col_type: col_type.into(),
-            notnull,
-            is_primary_key,
+            constraint,
         }
     }
 
+    #[inline]
     #[must_use]
-    pub fn nullable(&self) -> bool {
-        !self.notnull
+    pub const fn is_primary_key(&self) -> bool {
+        self.constraint.is_primary_key()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn notnull(&self) -> bool {
+        self.constraint.is_not_null()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn nullable(&self) -> bool {
+        self.constraint.is_nullable()
     }
 
     /// Synthetic nursery test-oracle decoy classification (`benchmark_decoys::ColumnAliasClass`).
@@ -122,7 +285,7 @@ impl TableSchema {
     pub fn primary_key_column(&self) -> Option<&str> {
         self.columns
             .iter()
-            .find(|c| c.is_primary_key)
+            .find(|c| c.is_primary_key())
             .map(|c| c.name.as_str())
     }
 
@@ -150,7 +313,7 @@ impl TableSchema {
         let columns = self
             .columns
             .iter()
-            .filter(|c| c.is_primary_key || !is_quarantined_decoy_column_name(&c.name))
+            .filter(|c| c.is_primary_key() || !is_quarantined_decoy_column_name(&c.name))
             .cloned()
             .collect();
         Self {

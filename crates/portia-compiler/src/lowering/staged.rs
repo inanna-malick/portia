@@ -14,7 +14,7 @@ use crate::lowering::tables::{CaptureRegistry, CompiledCircuit, ModelGeometryTab
 use crate::lowering::{assemble_compiled_circuit, compile_groups_parallel, verify_group_triggers_linked};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use crate::wire_layer::LayerMap;
-use portia_core::{LayerIndex, MountPolicy};
+use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
@@ -106,22 +106,25 @@ fn build_partial_stage_manifest(
     cached_arts: &BTreeMap<usize, CompiledGroupArtifact>,
     geom: &ModelGeometryTables,
 ) -> WireCartridgeManifestJson {
-    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
     for art in cached_arts.values() {
         let Some(ref entry) = art.entry else {
             continue;
         };
         let lk = LayerIndex::new(art.host_mlp_layer);
-        if matches!(art.mount_policy, MountPolicy::PermanentStatic) {
-            permanent_static.entry(lk).or_default().push(entry.clone());
-        } else {
-            banks
-                .entry(art.wire_bank_key.clone())
-                .or_default()
-                .entry(lk)
-                .or_default()
-                .push(entry.clone());
+        match art.mount_policy {
+            MountPolicy::PermanentStatic => {
+                permanent_static.entry(lk).or_default().push(entry.clone());
+            }
+            MountPolicy::DynamicBank(bank) => {
+                banks
+                    .entry(WireBankKey(bank))
+                    .or_default()
+                    .entry(lk)
+                    .or_default()
+                    .push(entry.clone());
+            }
         }
     }
     WireCartridgeManifestJson {
@@ -131,6 +134,7 @@ fn build_partial_stage_manifest(
             capture_sha256: None,
         }),
         model_id: Some(geom.model_id.clone()),
+        checkpoint_compatibility: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         banks,

@@ -17,7 +17,6 @@ use super::scalar_ops::SqlScalarValue;
 use super::schema_graph::{
     ForeignKeyEdge, RelationalSchemaGraph, SkippedCheckConstraintDiagnostic,
 };
-use super::type_check::is_numeric_sql_type_str;
 
 /// Parse `PRAGMA foreign_key_list` column 6 into the canonical referential action.
 ///
@@ -68,14 +67,13 @@ pub fn validate_check_predicate_against_table_schema(
             if non_binary_collated_cols
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&col_sc.name))
-                || col_sc.col_type.to_ascii_uppercase().contains("COLLATE")
             {
                 return Err(format!(
                     "column `{}` in table `{}` uses a non-BINARY collation (`{}`), which is unsupported for typed CHECK import",
                     col_sc.name, table_schema.table_name, col_sc.col_type
                 ));
             }
-            let is_numeric_col = is_numeric_sql_type_str(&col_sc.col_type);
+            let is_numeric_col = col_sc.col_type.is_numeric();
             match &literal {
                 SqlScalarValue::Int(_) | SqlScalarValue::Float(_) | SqlScalarValue::Bool(_) => {
                     if !is_numeric_col {
@@ -113,14 +111,13 @@ pub fn validate_check_predicate_against_table_schema(
             if non_binary_collated_cols
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&col_sc.name))
-                || col_sc.col_type.to_ascii_uppercase().contains("COLLATE")
             {
                 return Err(format!(
                     "column `{}` in table `{}` uses a non-BINARY collation (`{}`), which is unsupported for typed CHECK import",
                     col_sc.name, table_schema.table_name, col_sc.col_type
                 ));
             }
-            let is_numeric_col = is_numeric_sql_type_str(&col_sc.col_type);
+            let is_numeric_col = col_sc.col_type.is_numeric();
             for lit in &literals {
                 match lit {
                     SqlScalarValue::Int(_) | SqlScalarValue::Float(_) | SqlScalarValue::Bool(_) => {
@@ -194,7 +191,7 @@ impl RelationalSchemaGraph {
                 let null_set: BTreeSet<String> = sc
                     .columns
                     .iter()
-                    .filter(|c| c.nullable() && !c.is_primary_key)
+                    .filter(|c| c.nullable())
                     .map(|c| c.name.clone())
                     .collect();
                 nullable_columns.insert(sc.table_name.clone(), null_set);
@@ -227,7 +224,7 @@ impl RelationalSchemaGraph {
             let null_set: BTreeSet<String> = current_table_schema
                 .columns
                 .iter()
-                .filter(|c| c.nullable() && !c.is_primary_key)
+                .filter(|c| c.nullable())
                 .map(|c| c.name.clone())
                 .collect();
             nullable_columns.insert(tname.clone(), null_set);

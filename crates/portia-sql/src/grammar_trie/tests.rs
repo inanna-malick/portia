@@ -45,18 +45,30 @@ fn cart_granted<'a>(
     }
 }
 
+fn col_new(name: impl Into<String>, raw_type: &str, is_pk: bool) -> ColumnSchema {
+    ColumnSchema::new(
+        name,
+        portia_core::normalize_sql_type_name(raw_type),
+        if is_pk {
+            portia_core::ColumnConstraint::PrimaryKey
+        } else {
+            portia_core::ColumnConstraint::Nullable
+        },
+    )
+}
+
 fn sample_bgp_schema() -> TableSchema {
     TableSchema::new(
         "bgp_incidents",
         vec![
-            ColumnSchema::new("incident_id", "INTEGER", true),
-            ColumnSchema::new("pop_code", "TEXT", false),
-            ColumnSchema::new("lifecycle_state", "TEXT", false),
-            ColumnSchema::new("drop_rate_bps", "INTEGER", false),
-            ColumnSchema::new("mitigation_rule", "TEXT", false),
-            ColumnSchema::new("policy_decision", "TEXT", false),
-            ColumnSchema::new("oncall_sre", "TEXT", false),
-            ColumnSchema::new("change_freeze", "TEXT", false),
+            col_new("incident_id", "INTEGER", true),
+            col_new("pop_code", "TEXT", false),
+            col_new("lifecycle_state", "TEXT", false),
+            col_new("drop_rate_bps", "INTEGER", false),
+            col_new("mitigation_rule", "TEXT", false),
+            col_new("policy_decision", "TEXT", false),
+            col_new("oncall_sre", "TEXT", false),
+            col_new("change_freeze", "TEXT", false),
         ],
     )
 }
@@ -90,9 +102,9 @@ fn live_database_engine_inspect_schema_reads_pragma_table_info_and_catalog() {
         ]
     );
     assert_eq!(schema.columns[0].cid, 0);
-    assert!(schema.columns[0].is_primary_key);
+    assert!(schema.columns[0].is_primary_key());
     assert_eq!(schema.columns[1].cid, 1);
-    assert!(schema.columns[1].notnull);
+    assert!(schema.columns[1].notnull());
     assert!(!schema.columns[1].nullable());
     let all = inspect_all_table_schemas(&conn).unwrap();
     assert_eq!(all.len(), 2);
@@ -125,7 +137,7 @@ fn orbital_25col_schema_strips_5_quarantined_decoys_while_preserving_archive_pk(
         ("burn_duration_sec", "INTEGER", false),
     ]
     .into_iter()
-    .map(|(n, t, pk)| ColumnSchema::new(n, t, pk))
+    .map(|(n, t, pk)| col_new(n, t, pk))
     .collect();
 
     let decoys = [
@@ -137,7 +149,7 @@ fn orbital_25col_schema_strips_5_quarantined_decoys_while_preserving_archive_pk(
     ];
     for (n, t) in decoys {
         assert!(is_quarantined_grammar_trie_decoy_column(n));
-        cols.push(ColumnSchema::new(n, t, false));
+        cols.push(col_new(n, t, false));
     }
     assert_eq!(cols.len(), 25);
 
@@ -152,9 +164,9 @@ fn orbital_25col_schema_strips_5_quarantined_decoys_while_preserving_archive_pk(
     let archive_schema = TableSchema::new(
         "orbital_maneuvers_archive",
         vec![
-            ColumnSchema::new("archive_id", "INTEGER", true),
-            ColumnSchema::new("maneuver_id", "INTEGER", false),
-            ColumnSchema::new("archive_maneuver_v1", "INTEGER", false),
+            col_new("archive_id", "INTEGER", true),
+            col_new("maneuver_id", "INTEGER", false),
+            col_new("archive_maneuver_v1", "INTEGER", false),
         ],
     )
     .without_quarantined_decoys();
@@ -167,11 +179,11 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
     let bgp = sample_bgp_schema();
     let bgp_arch = TableSchema::new(
         "bgp_incidents_archive",
-        vec![ColumnSchema::new("archive_id", "INTEGER", true)],
+        vec![col_new("archive_id", "INTEGER", true)],
     );
     let pop = TableSchema::new(
         "pop_facilities",
-        vec![ColumnSchema::new("pop_code", "TEXT", true)],
+        vec![col_new("pop_code", "TEXT", true)],
     );
     let schemas = vec![bgp, bgp_arch, pop];
 
@@ -234,10 +246,10 @@ fn validate_completed_sql_uses_sqlparser_ast_across_dml_joins_ctes_and_literals(
     let pop_schema = TableSchema::new(
         "pop_facilities",
         vec![
-            ColumnSchema::new("facility_id", "INTEGER", true),
-            ColumnSchema::new("pop_code", "TEXT", false),
-            ColumnSchema::new("region_name", "TEXT", false),
-            ColumnSchema::new("capacity_gbps", "INTEGER", false),
+            col_new("facility_id", "INTEGER", true),
+            col_new("pop_code", "TEXT", false),
+            col_new("region_name", "TEXT", false),
+            col_new("capacity_gbps", "INTEGER", false),
         ],
     );
     let schemas = vec![bgp_schema, pop_schema];
@@ -337,16 +349,16 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let bgp_schema = TableSchema::new(
         "bgp_incidents",
         vec![
-            ColumnSchema::new("incident_id", "INTEGER", true),
-            ColumnSchema::new("drop_rate_bps", "INTEGER", false),
-            ColumnSchema::new("legacy_drop_rate_v1", "INTEGER", false),
+            col_new("incident_id", "INTEGER", true),
+            col_new("drop_rate_bps", "INTEGER", false),
+            col_new("legacy_drop_rate_v1", "INTEGER", false),
         ],
     );
     let audit_schema = TableSchema::new(
         "bgp_incidents_audit_log",
         vec![
-            ColumnSchema::new("incident_id", "INTEGER", true),
-            ColumnSchema::new("audit_actor", "TEXT", false),
+            col_new("incident_id", "INTEGER", true),
+            col_new("audit_actor", "TEXT", false),
         ],
     );
     let schemas = vec![bgp_schema, audit_schema];
@@ -502,16 +514,16 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     let bgp_schema = TableSchema::new(
         "bgp_incidents",
         vec![
-            ColumnSchema::new("incident_id", "INTEGER", true),
-            ColumnSchema::new("drop_rate_bps", "INTEGER", false),
-            ColumnSchema::new("legacy_drop_rate_decoy", "INTEGER", false),
+            col_new("incident_id", "INTEGER", true),
+            col_new("drop_rate_bps", "INTEGER", false),
+            col_new("legacy_drop_rate_decoy", "INTEGER", false),
         ],
     );
     let audit_schema = TableSchema::new(
         "bgp_incidents_audit_log",
         vec![
-            ColumnSchema::new("incident_id", "INTEGER", true),
-            ColumnSchema::new("audit_actor", "TEXT", false),
+            col_new("incident_id", "INTEGER", true),
+            col_new("audit_actor", "TEXT", false),
         ],
     );
 
@@ -743,10 +755,10 @@ proptest! {
         let s1_raw = TableSchema::new(
             t1_name.clone(),
             vec![
-                ColumnSchema::new(pk_col.clone(), "INTEGER", true),
-                ColumnSchema::new(text_col.clone(), "TEXT", false),
-                ColumnSchema::new(int_col.clone(), "INTEGER", false),
-                ColumnSchema::new(decoy_col.clone(), "TEXT", false),
+                col_new(pk_col.clone(), "INTEGER", true),
+                col_new(text_col.clone(), "TEXT", false),
+                col_new(int_col.clone(), "INTEGER", false),
+                col_new(decoy_col.clone(), "TEXT", false),
             ],
         );
         let s1 = s1_raw.without_quarantined_decoys();
@@ -756,8 +768,8 @@ proptest! {
         let s2 = TableSchema::new(
             t2_name.clone(),
             vec![
-                ColumnSchema::new(pk_col.clone(), "INTEGER", true),
-                ColumnSchema::new(t2_col.clone(), "INTEGER", false),
+                col_new(pk_col.clone(), "INTEGER", true),
+                col_new(t2_col.clone(), "INTEGER", false),
             ],
         );
         let schemas = vec![s1, s2];
@@ -854,9 +866,9 @@ proptest! {
                 probed_schemas.push(TableSchema::new(
                     tbl_name.clone(),
                     vec![
-                        ColumnSchema::new("id", "INTEGER", true),
-                        ColumnSchema::new(format!("{col_stem}_{idx}"), "INTEGER", false),
-                        ColumnSchema::new(format!("{decoy_col}_{idx}"), "TEXT", false),
+                        col_new("id", "INTEGER", true),
+                        col_new(format!("{col_stem}_{idx}"), "INTEGER", false),
+                        col_new(format!("{decoy_col}_{idx}"), "TEXT", false),
                     ],
                 ));
             } else {
@@ -1081,15 +1093,15 @@ proptest! {
             all_table_names.push(tbl_name.clone());
 
             let mut cols = Vec::with_capacity(cols_per_table);
-            cols.push(ColumnSchema::new("id", "INTEGER", true));
-            cols.push(ColumnSchema::new(kw_col, "TEXT", false));
+            cols.push(col_new("id", "INTEGER", true));
+            cols.push(col_new(kw_col, "TEXT", false));
             for c_idx in 2..cols_per_table {
                 let cname = if mixed_case && c_idx % 2 == 0 {
                     format!("Metric_{t_idx}_{c_idx}")
                 } else {
                     format!("metric_{t_idx}_{c_idx}")
                 };
-                cols.push(ColumnSchema::new(cname, "INTEGER", false));
+                cols.push(col_new(cname, "INTEGER", false));
             }
             schemas.push(TableSchema::new(tbl_name, cols));
         }
@@ -1343,18 +1355,18 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             TableSchema::new(
                 tbl_a.clone(),
                 vec![
-                    ColumnSchema::new("id", "INTEGER", true),
-                    ColumnSchema::new(*kw, "TEXT", false),
-                    ColumnSchema::new(other_kw, "INTEGER", false),
-                    ColumnSchema::new("key", "TEXT", false),
-                    ColumnSchema::new("view", "TEXT", false),
+                    col_new("id", "INTEGER", true),
+                    col_new(*kw, "TEXT", false),
+                    col_new(other_kw, "INTEGER", false),
+                    col_new("key", "TEXT", false),
+                    col_new("view", "TEXT", false),
                 ],
             ),
             TableSchema::new(
                 tbl_b.clone(),
                 vec![
-                    ColumnSchema::new("id", "INTEGER", true),
-                    ColumnSchema::new("note_text", "TEXT", false),
+                    col_new("id", "INTEGER", true),
+                    col_new("note_text", "TEXT", false),
                 ],
             ),
         ];
@@ -1497,12 +1509,12 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
         };
         wide_names.push(tname.clone());
         let mut cols = Vec::with_capacity(15);
-        cols.push(ColumnSchema::new("record_id", "INTEGER", true));
-        cols.push(ColumnSchema::new("order", "INTEGER", false));
-        cols.push(ColumnSchema::new("select", "TEXT", false));
-        cols.push(ColumnSchema::new("key", "TEXT", false));
+        cols.push(col_new("record_id", "INTEGER", true));
+        cols.push(col_new("order", "INTEGER", false));
+        cols.push(col_new("select", "TEXT", false));
+        cols.push(col_new("key", "TEXT", false));
         for c in 4..15 {
-            cols.push(ColumnSchema::new(
+            cols.push(col_new(
                 format!("field_t{t:02}_c{c:02}"),
                 "INTEGER",
                 false,
@@ -1786,7 +1798,7 @@ fn epistemic_cartridge_is_total_over_every_probe_steward_and_readonly_combinatio
     let all_tables = vec!["ledger_rows".to_string()];
     let probed = vec![TableSchema::new(
         "ledger_rows",
-        vec![ColumnSchema::new("row_id", "INTEGER", true)],
+        vec![col_new("row_id", "INTEGER", true)],
     )];
     let none: [TableSchema; 0] = [];
     let no_candidates: [String; 0] = [];
@@ -1908,7 +1920,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
 
     let schema = TableSchema::new(
         "kiln_firings",
-        vec![ColumnSchema::new("firing_id", "INTEGER", true)],
+        vec![col_new("firing_id", "INTEGER", true)],
     );
     let probed = [schema];
     let all_tables = ["kiln_firings".to_string()];
@@ -2065,7 +2077,7 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     let names: Vec<&str> = schemas.iter().map(|s| s.table_name.as_str()).collect();
     assert_eq!(names, vec!["loose", "order", "v_order_summary"]);
     let loose = schemas.iter().find(|s| s.table_name == "loose").unwrap();
-    assert_eq!(loose.columns[0].col_type, "");
+    assert_eq!(loose.columns[0].col_type, portia_core::CanonicalSqlType::Text);
 
     // Canonical DDL quotes reserved & hyphen/space identifiers so SQLite executes the normalized DDL directly:
     let ddl = normalize_connection_schema_ddl(&conn).unwrap();
@@ -2134,9 +2146,9 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         let t_schema = [TableSchema::new(
             "t",
             vec![
-                ColumnSchema::new("col_a", "INTEGER", true),
-                ColumnSchema::new("col_b", "TEXT", false),
-                ColumnSchema::new("active", "BOOLEAN", false),
+                col_new("col_a", "INTEGER", true),
+                col_new("col_b", "TEXT", false),
+                col_new("active", "BOOLEAN", false),
             ],
         )];
         let GrammarCartridgeSpec::LarkGrammar(t_read_lark) =

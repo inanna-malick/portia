@@ -2,6 +2,7 @@
 //! episode residual specialization on [`RegimeExpr`].
 
 use super::{EpistemicAtom, PocketObsState, RegimeExpr, RegimeExprFrame};
+use crate::domain::PolicyState;
 use crate::hylo::{CollapsibleExt, Expandable};
 use crate::Mode;
 
@@ -117,19 +118,18 @@ impl RegimeExpr {
             RegimeExprFrame::Atom(EpistemicAtom::PolicyRequiresAsk)
                 if state.candidate_count.is_some() =>
             {
-                RegimeExpr::ConstBool(state.policy_requires_ask)
+                RegimeExpr::ConstBool(state.row_policy == PolicyState::Ask)
             }
             RegimeExprFrame::Atom(EpistemicAtom::IsLockedOrDenied)
                 if state.candidate_count.is_some() =>
             {
-                RegimeExpr::ConstBool(state.is_locked_or_denied)
+                RegimeExpr::ConstBool(state.row_policy == PolicyState::Deny)
             }
             RegimeExprFrame::Atom(EpistemicAtom::StewardDecisionIs(expected))
                 if state.steward_grant_approved.is_some()
                     || state.applied_write_count > 0
                     || (state.candidate_count.is_some()
-                        && !state.policy_requires_ask
-                        && !state.is_locked_or_denied) =>
+                        && state.row_policy == PolicyState::Allow) =>
             {
                 RegimeExpr::ConstBool(state.steward_grant_approved == expected)
             }

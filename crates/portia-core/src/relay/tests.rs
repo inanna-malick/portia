@@ -956,17 +956,19 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
         policy.resolve(CartridgeBank::ModePlan(Mode::Read)),
         CartridgeBank::Base
     );
-    let legacy_keys: BTreeSet<String> = ["OrientTrunk", "ModePayload:Read"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let mounted_set: BTreeSet<CartridgeBank> = [
+        CartridgeBank::OrientTrunk,
+        CartridgeBank::ModePayload(Mode::Read),
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(
-        CartridgeBank::ModePlan(Mode::Write).resolve_fallback_bank(&legacy_keys),
+        CartridgeBank::ModePlan(Mode::Write).resolve_runtime_bank(&mounted_set),
         CartridgeBank::Base
     );
     assert_eq!(
-        CartridgeBank::ModePlan(Mode::Read).resolve_runtime_wire_key(&legacy_keys),
-        "Base"
+        CartridgeBank::ModePlan(Mode::Read).resolve_runtime_bank(&mounted_set),
+        CartridgeBank::Base
     );
 
     // 3. `UnpatchedBaseTrunk`: all phases resolve to `Base` while preserving requested bank metadata & schedule validity:

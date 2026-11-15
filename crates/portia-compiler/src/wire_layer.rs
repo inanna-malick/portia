@@ -6,7 +6,7 @@
 //! key (`{"permanent_static": {"18": [...]}}`, `{"banks": {"OrientTrunk": {"22": [...]}}}`) so every
 //! existing artifact and every Python consumer reads the manifest unchanged.
 
-use portia_core::LayerIndex;
+use portia_core::{LayerIndex, WireBankKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
@@ -31,12 +31,14 @@ pub mod keyed_by_layer {
     }
 }
 
-/// Adapter for `BTreeMap<bank, LayerMap<V>>` (`banks`), where only the inner keys are layers.
+/// Adapter for `BTreeMap<WireBankKey, LayerMap<V>>` (`banks`), where only the inner keys are layers.
 pub mod banks_keyed_by_layer {
-    use super::{BTreeMap, Deserialize, Deserializer, LayerMap, Serialize, Serializer};
+    use super::{
+        BTreeMap, Deserialize, Deserializer, LayerMap, Serialize, Serializer, WireBankKey,
+    };
 
     pub fn serialize<V: Serialize, S: Serializer>(
-        banks: &BTreeMap<String, LayerMap<V>>,
+        banks: &BTreeMap<WireBankKey, LayerMap<V>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_map(banks.iter().map(|(bank, layers)| {
@@ -48,8 +50,8 @@ pub mod banks_keyed_by_layer {
 
     pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<String, LayerMap<V>>, D::Error> {
-        BTreeMap::<String, BTreeMap<String, V>>::deserialize(deserializer)?
+    ) -> Result<BTreeMap<WireBankKey, LayerMap<V>>, D::Error> {
+        BTreeMap::<WireBankKey, BTreeMap<String, V>>::deserialize(deserializer)?
             .into_iter()
             .map(|(bank, layers)| Ok((bank, crate::wire_layer::parse_layer_map(layers)?)))
             .collect()

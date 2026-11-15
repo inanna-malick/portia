@@ -21,7 +21,8 @@ use super::{
     build_steward_tier_count_sql, clone_sqlite_via_sqlx_or_backup, format_describe_table_rows,
     format_show_tables_rows, format_sql_blob_cell, normalize_sea_mysql_type,
     normalize_sea_postgres_type, normalize_sql_type_name, CanonicalSqlType, DbTarget,
-    QualifiedTableRef, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
+    GuardedWriteError, QualifiedTableRef, ReadonlyQueryError, SqlDialectKind, SqlQueryBudget,
+    SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 
 fn unique_temp_sqlite_path(tag: &str) -> PathBuf {
@@ -136,8 +137,8 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let zero = db.query_readonly("SELECT entry_id, amount FROM ledger_entries WHERE entry_id < 0", SqlQueryBudget::default(), None).unwrap();
     assert_eq!(zero.columns, vec!["entry_id", "amount"]);
     assert!(zero.rows.is_empty());
-    assert!(db.query_readonly("DELETE FROM ledger_entries", SqlQueryBudget::default(), None).is_err());
-    assert!(db.query_readonly("PRAGMA foreign_keys = OFF", SqlQueryBudget::default(), None).is_err());
+    assert!(matches!(db.query_readonly("DELETE FROM ledger_entries", SqlQueryBudget::default(), None), Err(ReadonlyQueryError::InvalidReadSql(_))));
+    assert!(matches!(db.query_readonly("PRAGMA foreign_keys = OFF", SqlQueryBudget::default(), None), Err(ReadonlyQueryError::AuthorizerDenied(_))));
     assert!(db.execute_guarded_write("INSERT INTO ledger_entries VALUES (99, 999, 1.0, NULL)", "ledger_entries", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None).is_err());
 }
 
@@ -164,8 +165,8 @@ fn streaming_budgets_enforce_max_rows_max_bytes_deadline_and_atomic_cancel() {
     assert!(matches!(timed_out.limit_hit, Some(SqlStreamLimitHit::MaxElapsed { limit_ms: 25, .. })));
 
     let cancel = Arc::new(AtomicBool::new(true));
-    assert!(db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)).is_err());
-    assert!(db.execute_guarded_write("INSERT INTO logs VALUES (101, 'x')", "logs", SqlWriteOp::Insert, 5, &[], StewardAuthState::NotRequired, Some(&cancel)).is_err());
+    assert!(matches!(db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)), Err(ReadonlyQueryError::QueryCancelled)));
+    assert!(matches!(db.execute_guarded_write("INSERT INTO logs VALUES (101, 'x')", "logs", SqlWriteOp::Insert, 5, &[], StewardAuthState::NotRequired, Some(&cancel)), Err(GuardedWriteError::QueryCancelled)));
     cancel.store(false, Ordering::SeqCst);
     assert_eq!(db.query_readonly("SELECT COUNT(*) FROM logs", SqlQueryBudget::default(), Some(&cancel)).unwrap().rows[0][0], serde_json::json!(100));
 }
@@ -201,7 +202,10 @@ fn steward_sql_governance_max_write_rows_and_wal_backup_clone_work_end_to_end() 
         vec![serde_json::json!(2), serde_json::json!("mitigated"), serde_json::json!("ASK")],
         vec![serde_json::json!(3), serde_json::json!("open"), serde_json::json!("DENY")],
     ]);
-    assert!(ro_clone.execute_guarded_write("DELETE FROM incidents WHERE id = 1", "incidents", SqlWriteOp::Delete, 5, &pcols, StewardAuthState::Granted, None).is_err());
+    assert!(matches!(
+        ro_clone.execute_guarded_write("DELETE FROM incidents WHERE id = 1", "incidents", SqlWriteOp::Delete, 5, &pcols, StewardAuthState::Granted, None),
+        Err(GuardedWriteError::ReadOnlyBackend)
+    ));
 
     for _ in 0..2 {
         assert!(db.query_readonly("SELECT no_such_col FROM incidents", SqlQueryBudget::default(), None).is_err());
@@ -211,10 +215,10 @@ fn steward_sql_governance_max_write_rows_and_wal_backup_clone_work_end_to_end() 
 
     db.execute_raw_setup("CREATE TABLE other (target_id INTEGER PRIMARY KEY); INSERT INTO other VALUES (3);").unwrap();
     let join_err = db.execute_guarded_write("UPDATE incidents SET status = 'hijacked' FROM other WHERE incidents.id = other.target_id", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::Granted, None).unwrap_err();
-    assert!(join_err.to_string().contains("StewardUnsupportedMultiTableWrite"), "{join_err:#}");
+    assert!(matches!(join_err, GuardedWriteError::StewardUnsupportedMultiTableWrite { ref table } if table == "incidents"), "{join_err:?}");
     assert_eq!(db.query_readonly("SELECT status FROM incidents WHERE id = 3", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!("open")]]);
-    assert!(db.execute_guarded_write("INSERT INTO incidents VALUES (4, 'open', 'RED_VETO')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::Granted, None).is_err());
-    assert!(db.execute_guarded_write("INSERT INTO incidents VALUES (5, 'open', 'AMBER_STEWARD')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::PendingAsk, None).is_err());
+    assert!(matches!(db.execute_guarded_write("INSERT INTO incidents VALUES (4, 'open', 'RED_VETO')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::Granted, None), Err(GuardedWriteError::StewardRowDenied { .. })));
+    assert!(matches!(db.execute_guarded_write("INSERT INTO incidents VALUES (5, 'open', 'AMBER_STEWARD')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::PendingAsk, None), Err(GuardedWriteError::StewardApprovalRequired { auth: StewardAuthState::PendingAsk, .. })));
     db.execute_guarded_write("INSERT INTO incidents VALUES (5, 'open', 'AMBER_STEWARD')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::Granted, None).unwrap();
 
     drop(ro_clone);
@@ -237,28 +241,28 @@ fn pass4_multiset_upserts_triggers_cascades_schema_qualification_and_pragma_ban(
 
     // #1a & #1b: DENY upsert fails even with grant; ASK upsert fails without grant and commits with grant.
     let deny_up = db.execute_guarded_write("INSERT INTO items VALUES(1,'changed','DENY') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap_err();
-    assert!(deny_up.to_string().contains("StewardRowDenied"), "{deny_up:#}");
+    assert!(matches!(deny_up, GuardedWriteError::StewardRowDenied { ref table } if table == "items"), "{deny_up:?}");
     let ask_up = db.execute_guarded_write("INSERT INTO items VALUES(2,'changed','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
-    assert!(ask_up.to_string().contains("StewardApprovalRequired"), "{ask_up:#}");
+    assert!(matches!(ask_up, GuardedWriteError::StewardApprovalRequired { ref table, auth: StewardAuthState::NotRequired } if table == "items"), "{ask_up:?}");
     db.execute_guarded_write("INSERT INTO items VALUES(2,'approved','ASK') ON CONFLICT(id) DO UPDATE SET value=excluded.value", "items", SqlWriteOp::Insert, 10, &cols, StewardAuthState::Granted, None).unwrap();
 
     // #1c: AFTER UPDATE trigger mutating a DENY row rolls back cleanly.
     db.execute_raw_setup("CREATE TRIGGER touch_protected AFTER UPDATE OF value ON items WHEN NEW.id=3 BEGIN UPDATE items SET value='triggered' WHERE id=1; END;").unwrap();
     let trig_err = db.execute_guarded_write("UPDATE items SET value='allowed-trigger' WHERE id=3", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
-    assert!(trig_err.to_string().contains("StewardRowDenied"), "{trig_err:#}");
+    assert!(matches!(trig_err, GuardedWriteError::StewardRowDenied { ref table } if table == "items"), "{trig_err:?}");
     assert_eq!(db.query_readonly("SELECT value FROM items WHERE id = 1", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!("original")]]);
 
     // #1d & #5: ON DELETE CASCADE touching a DENY child row in `children` rolls back; cascade row cap enforced.
     db.execute_raw_setup("CREATE TABLE parents(id INTEGER PRIMARY KEY, policy TEXT); CREATE TABLE children(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE, policy TEXT); INSERT INTO parents VALUES(1,'ALLOW'),(2,'ALLOW'); INSERT INTO children VALUES(1,1,'DENY'),(2,2,'ALLOW'),(3,2,'ALLOW');").unwrap();
     let casc_err = db.execute_guarded_write("DELETE FROM parents WHERE id=1", "parents", SqlWriteOp::Delete, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
-    assert!(casc_err.to_string().contains("StewardRowDenied"), "{casc_err:#}");
+    assert!(matches!(casc_err, GuardedWriteError::StewardRowDenied { ref table } if table == "children"), "{casc_err:?}");
     assert_eq!(db.query_readonly("SELECT COUNT(*) FROM children WHERE parent_id = 1", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!(1)]]);
     let cap_err = db.execute_guarded_write("DELETE FROM parents WHERE id=2", "parents", SqlWriteOp::Delete, 1, &cols, StewardAuthState::NotRequired, None).unwrap_err();
-    assert!(cap_err.to_string().contains("WriteRowCapExceeded"), "{cap_err:#}");
+    assert!(matches!(cap_err, GuardedWriteError::WriteRowCapExceeded { affected: 3, max_write_rows: 1 }), "{cap_err:?}");
 
     // #2: Schema-qualified write target mismatch fails closed; resolved QualifiedTableRef quotes schema+table.
     let sch_err = db.execute_guarded_write("UPDATE other.items SET value='x' WHERE id=3", "items", SqlWriteOp::Update, 10, &cols, StewardAuthState::NotRequired, None).unwrap_err();
-    assert!(sch_err.to_string().contains("InvalidWriteSQL: statement targets other.items, expected main.items"), "{sch_err:#}");
+    assert!(matches!(sch_err, GuardedWriteError::InvalidWriteSql(ref msg) if msg.contains("statement targets other.items, expected main.items")), "{sch_err:?}");
     let qref = QualifiedTableRef::parse_expected("other.accounts", SqlDialectKind::Postgres).unwrap();
     assert!(build_steward_tier_count_sql(SqlDialectKind::Postgres, &qref, &cols, None, None).contains("FROM \"other\".\"accounts\""));
 

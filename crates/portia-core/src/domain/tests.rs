@@ -14,6 +14,29 @@ fn domain_primitives_roundtrip_and_classify_decoy_columns() {
         PolicyState::parse_flexible("RED_VETO"),
         Some(PolicyState::Deny)
     );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!("AMBER_STEWARD")),
+        Some(PolicyState::Ask)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!("RED_VETO")),
+        Some(PolicyState::Deny)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(0)),
+        Some(PolicyState::Allow)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(1)),
+        Some(PolicyState::Ask)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(2)),
+        Some(PolicyState::Deny)
+    );
+    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(3)), None);
+    assert_eq!(PolicyState::from_json_cell(&serde_json::Value::Null), None);
+    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(true)), None);
 
     for l in LockState::ALL {
         assert_eq!(LockState::parse_flexible(l.as_canonical_str()), Some(l));
@@ -35,15 +58,29 @@ fn domain_primitives_roundtrip_and_classify_decoy_columns() {
         assert_eq!(WriteOp::parse_flexible(op.sql_verb()), Some(op));
     }
 
-    let live_col = ColumnSchema::new_canonical("poster_altitude_m", "INTEGER", false, false);
-    let decoy_col = ColumnSchema::new_canonical(
+    let live_col = ColumnSchema::new(
+        "poster_altitude_m",
+        CanonicalSqlType::Integer,
+        ColumnConstraint::NotNull,
+    );
+    let decoy_col = ColumnSchema::new(
         "legacy_poster_altitude_m_deprecated",
-        "INTEGER",
-        false,
-        true,
+        CanonicalSqlType::Integer,
+        ColumnConstraint::Nullable,
     );
     assert!(!live_col.nullable());
+    assert!(live_col.notnull());
+    assert!(!live_col.is_primary_key());
     assert!(decoy_col.nullable());
+    assert!(!decoy_col.notnull());
+    assert_eq!(
+        serde_json::from_str::<CanonicalSqlType>("\"VARCHAR(64)\"").unwrap(),
+        CanonicalSqlType::Text
+    );
+    assert_eq!(
+        serde_json::to_string(&CanonicalSqlType::Integer).unwrap(),
+        "\"INTEGER\""
+    );
     assert_eq!(live_col.alias_class(), ColumnAliasClass::CanonicalLive);
     assert_eq!(
         decoy_col.alias_class(),

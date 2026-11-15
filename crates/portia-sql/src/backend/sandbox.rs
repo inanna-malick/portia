@@ -56,39 +56,44 @@ pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> 
     src_db.clone_sqlite_to_path(dst)
 }
 
+pub(super) fn parse_local_sqlite_url_path(raw_url: &str) -> Option<PathBuf> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("sqlite")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    match parsed.host_str() {
+        None | Some("") | Some("localhost") => {}
+        Some(_) => return None,
+    }
+    let raw_path = parsed.path();
+    let stripped = if !trimmed.contains("://") {
+        raw_path
+            .strip_prefix("file:")
+            .or_else(|| raw_path.strip_prefix("FILE:"))
+            .unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
+    if stripped.is_empty() || stripped.contains('@') || stripped.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(stripped).decode_utf8_lossy();
+    (!decoded.is_empty() && !decoded.eq_ignore_ascii_case(":memory:"))
+        .then(|| PathBuf::from(decoded.as_ref()))
+}
+
 fn local_sqlite_url_file_path(target: &DbTarget) -> Option<PathBuf> {
-    let raw_url = match target {
-        DbTarget::SqliteUrl(url) => url.trim(),
+    match target {
+        DbTarget::SqliteUrl(url) => parse_local_sqlite_url_path(url),
         DbTarget::SqliteFile(_)
         | DbTarget::SqliteMemory
         | DbTarget::PostgresUrl(_)
-        | DbTarget::MySqlUrl(_) => return None,
-    };
-    let path_str = if let Some((_, after_scheme)) = raw_url.split_once("://") {
-        let without_query = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
-        if without_query.starts_with('/') {
-            without_query
-        } else if let Some(rest) = without_query.strip_prefix("localhost/") {
-            return (!rest.is_empty()).then(|| PathBuf::from(format!("/{rest}")));
-        } else {
-            return None;
-        }
-    } else {
-        let after_colon = raw_url
-            .strip_prefix("sqlite:")
-            .or_else(|| raw_url.strip_prefix("SQLITE:"))?;
-        let without_file = after_colon
-            .strip_prefix("file:")
-            .or_else(|| after_colon.strip_prefix("FILE:"))
-            .unwrap_or(after_colon);
-        let without_query = without_file.split(['?', '#']).next().unwrap_or(without_file);
-        if without_query.contains('@') {
-            return None;
-        }
-        without_query
-    };
-    (!path_str.is_empty() && !path_str.eq_ignore_ascii_case(":memory:"))
-        .then(|| PathBuf::from(path_str))
+        | DbTarget::MySqlUrl(_) => None,
+    }
 }
 
 fn clone_file_into_sandbox_dir(source_db: &Path) -> Result<(tempfile::TempDir, PathBuf)> {

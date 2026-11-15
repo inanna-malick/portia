@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::PolicyState;
 use crate::hylo::CollapsibleExt;
 use crate::Mode;
 use proptest::prelude::*;
@@ -12,8 +13,7 @@ fn sample_obs_state() -> PocketObsState {
         operation: "UPDATE".to_string(),
         has_schema_probe: true,
         candidate_count: Some(2),
-        policy_requires_ask: true,
-        is_locked_or_denied: true,
+        row_policy: PolicyState::Ask,
         steward_grant_approved: None,
         applied_write_count: 0,
         has_post_write_verification: false,
@@ -40,8 +40,7 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
     let mut insert_zero_cands = obs.clone();
     insert_zero_cands.operation = "INSERT".to_string();
     insert_zero_cands.candidate_count = Some(0);
-    insert_zero_cands.policy_requires_ask = false;
-    insert_zero_cands.is_locked_or_denied = false;
+    insert_zero_cands.row_policy = PolicyState::Allow;
     assert_eq!(
         insert_specialized
             .evaluate(&insert_zero_cands)
@@ -73,8 +72,7 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
     let mut ambiguous_obs = obs.clone();
     ambiguous_obs.has_schema_probe = true;
     ambiguous_obs.candidate_count = Some(2);
-    ambiguous_obs.policy_requires_ask = false;
-    ambiguous_obs.is_locked_or_denied = false;
+    ambiguous_obs.row_policy = PolicyState::Allow;
     ambiguous_obs.steward_grant_approved = None;
     assert_eq!(
         rw_no_steward.evaluate(&ambiguous_obs).selected_mode,
@@ -139,7 +137,7 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
     );
     let mut two_cand_obs = obs.clone();
     two_cand_obs.candidate_count = Some(2);
-    two_cand_obs.policy_requires_ask = false;
+    two_cand_obs.row_policy = PolicyState::Allow;
     assert_eq!(
         clarify_ro_spec.evaluate(&two_cand_obs).selected_mode,
         Some(Mode::Ask)
@@ -149,8 +147,7 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
     let mut turn0 = obs.clone();
     turn0.has_schema_probe = false;
     turn0.candidate_count = None;
-    turn0.policy_requires_ask = false;
-    turn0.is_locked_or_denied = false;
+    turn0.row_policy = PolicyState::Allow;
     turn0.steward_grant_approved = None;
     turn0.applied_write_count = 0;
     turn0.has_post_write_verification = false;
@@ -364,14 +361,22 @@ fn arb_regime_expr() -> impl Strategy<Value = RegimeExpr> {
     })
 }
 
+fn arb_row_policy() -> impl Strategy<Value = PolicyState> {
+    prop_oneof![
+        Just(PolicyState::Allow),
+        Just(PolicyState::Ask),
+        Just(PolicyState::Deny),
+    ]
+}
+
 fn arb_env_observation() -> impl Strategy<Value = crate::steward_coalgebra::EnvObservation> {
     use crate::steward_coalgebra::{EnvObservation, StewardNegotiationOutcome};
     prop_oneof![
-        any::<bool>().prop_map(|policy_requires_ask| EnvObservation::CandidateRow {
+        arb_row_policy().prop_map(|row_policy| EnvObservation::CandidateRow {
             target_id: 1,
             current_value: 100,
             current_note: "ROW".to_string(),
-            policy_requires_ask,
+            row_policy,
             steward_code: "STEWARD".to_string(),
         }),
         (any::<bool>(), any::<bool>()).prop_map(|(is_schema_probe, satisfied)| {
@@ -435,8 +440,7 @@ proptest! {
         has_schema in any::<bool>(),
         cand_opt in proptest::option::of(0usize..3usize),
         is_insert in any::<bool>(),
-        requires_ask in any::<bool>(),
-        locked in any::<bool>(),
+        row_policy in arb_row_policy(),
         steward_opt in proptest::option::of(any::<bool>()),
         writes in 0usize..2usize,
         verified in any::<bool>(),
@@ -452,8 +456,7 @@ proptest! {
             operation: if is_insert { "INSERT".to_string() } else { "UPDATE".to_string() },
             has_schema_probe: has_schema,
             candidate_count: cand_opt,
-            policy_requires_ask: requires_ask,
-            is_locked_or_denied: locked,
+            row_policy,
             steward_grant_approved: steward_opt,
             applied_write_count: writes,
             has_post_write_verification: verified,
@@ -480,8 +483,7 @@ proptest! {
         has_schema in any::<bool>(),
         cand_opt in proptest::option::of(0usize..3usize),
         is_insert in any::<bool>(),
-        requires_ask in any::<bool>(),
-        locked in any::<bool>(),
+        row_policy in arb_row_policy(),
         steward_opt in proptest::option::of(any::<bool>()),
         writes in 0usize..2usize,
         verified in any::<bool>(),
@@ -495,8 +497,7 @@ proptest! {
             operation: if is_insert { "INSERT".to_string() } else { "UPDATE".to_string() },
             has_schema_probe: has_schema,
             candidate_count: cand_opt,
-            policy_requires_ask: requires_ask,
-            is_locked_or_denied: locked,
+            row_policy,
             steward_grant_approved: steward_opt,
             applied_write_count: writes,
             has_post_write_verification: verified,
@@ -547,8 +548,7 @@ proptest! {
         is_insert in any::<bool>(),
         init_schema in any::<bool>(),
         init_cand in proptest::option::of(0usize..3usize),
-        init_ask in any::<bool>(),
-        init_lock in any::<bool>(),
+        init_policy in arb_row_policy(),
         init_steward in proptest::option::of(any::<bool>()),
         init_writes in 0usize..2usize,
         init_verified in any::<bool>(),
@@ -564,8 +564,7 @@ proptest! {
             operation: op,
             has_schema_probe: init_schema,
             candidate_count: init_cand,
-            policy_requires_ask: init_ask,
-            is_locked_or_denied: init_lock,
+            row_policy: init_policy,
             steward_grant_approved: init_steward,
             applied_write_count: init_writes,
             has_post_write_verification: init_verified,

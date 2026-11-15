@@ -255,7 +255,7 @@ fn linker_enforces_unlinked_and_wrong_layer_guards_and_bipolar_axis_drives_contr
 
     let out = compile_circuit(&circuit, &reg, &geom).unwrap();
     assert!(out.manifest.bisimulation_receipt.as_ref().unwrap().bisimulation_holds);
-    assert!(out.manifest.mode_grammars.contains_key("Write"));
+    assert!(out.manifest.mode_grammars.contains_key(&Mode::Write));
     assert_eq!(out.deltanet_controls.len(), 2);
     assert_eq!(out.reflex_clamps.len(), 1);
 

@@ -10,7 +10,7 @@ use portia_compiler::phase_mmu::{
 };
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_core::{CartridgeBank, Mode, MountPolicy, PrefillSegmentKind};
+use portia_core::{CartridgeBank, Mode, MountPolicy, PrefillSegmentKind, WireBankKey};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
@@ -103,18 +103,19 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
     // 1. All 7 phase banks share ONLY 2 physical SwiGLU slots (`3584..3586`)!
     assert_eq!(manifest.widened_slots, 2);
     assert_eq!(manifest.banks.len(), 7);
-    for expected_key in [
-        "Prefill:Schema",
-        "Prefill:User",
-        "Prefill:ToolObs",
-        "ModePlan:Read",
-        "ModePlan:Result",
-        "ModePayload:Read",
-        "ModePayload:Result",
+    for expected_bank in [
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+        CartridgeBank::ModePlan(Mode::Read),
+        CartridgeBank::ModePlan(Mode::Result),
+        CartridgeBank::ModePayload(Mode::Read),
+        CartridgeBank::ModePayload(Mode::Result),
     ] {
         assert!(
-            manifest.banks.contains_key(expected_key),
-            "missing bank {expected_key}"
+            manifest.banks.contains_key(&WireBankKey(expected_bank)),
+            "missing bank {}",
+            expected_bank.wire_key()
         );
     }
 
@@ -187,28 +188,31 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
     assert!(dot_f64(&q0, &ko0) > dot_f64(&q0, &kt0) + 0.4);
 
     // 5. Verify seamless fallback on legacy `v1` bank sets vs `v2` phase-specialized bank sets:
-    let legacy_banks: BTreeSet<String> = ["Base", "OrientTrunk", "ModePayload:Read"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let legacy_banks: BTreeSet<CartridgeBank> = [
+        CartridgeBank::Base,
+        CartridgeBank::OrientTrunk,
+        CartridgeBank::ModePayload(Mode::Read),
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(
-        MountPolicy::mode_plan(Mode::Read).resolve_fallback_wire_key(&legacy_banks),
-        "ModePayload:Read"
+        CartridgeBank::ModePlan(Mode::Read).resolve_runtime_bank(&legacy_banks),
+        CartridgeBank::ModePayload(Mode::Read)
     );
     assert_eq!(
-        MountPolicy::prefill_segment(PrefillSegmentKind::Schema)
-            .resolve_fallback_wire_key(&legacy_banks),
-        "Base"
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)
+            .resolve_runtime_bank(&legacy_banks),
+        CartridgeBank::Base
     );
-    let v2_banks: BTreeSet<String> = verified.banks.keys().cloned().collect();
+    let v2_banks: BTreeSet<CartridgeBank> = verified.banks.keys().map(|k| k.0).collect();
     assert_eq!(
-        MountPolicy::mode_plan(Mode::Read).resolve_fallback_wire_key(&v2_banks),
-        "ModePlan:Read"
+        CartridgeBank::ModePlan(Mode::Read).resolve_runtime_bank(&v2_banks),
+        CartridgeBank::ModePlan(Mode::Read)
     );
     assert_eq!(
-        MountPolicy::prefill_segment(PrefillSegmentKind::ToolObs)
-            .resolve_fallback_wire_key(&v2_banks),
-        "Prefill:ToolObs"
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)
+            .resolve_runtime_bank(&v2_banks),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)
     );
     assert!(
         !MountPolicy::mode_plan(Mode::Read).co_mounted_with(MountPolicy::DynamicBank(

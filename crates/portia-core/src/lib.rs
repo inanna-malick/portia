@@ -21,7 +21,9 @@ pub mod relay;
 mod slot_types;
 pub mod steward_coalgebra;
 
-pub use domain::{ColumnSchema, TableSchema};
+pub use domain::{
+    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema,
+};
 pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
 pub use provenance::{
     ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CheckpointCompatibilityKey,
@@ -37,16 +39,20 @@ pub use slot_types::{
     SlotPairOffset, TokenId,
 };
 
-/// The canonical 6-mode epistemic action vocabulary.
-/// Normalizes mode labels to `Mode::Result` while accepting `"REPORT"` as a
-/// backwards-compatible parse alias at the boundary.
+/// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Mode {
+    #[serde(alias = "PROBE")]
     Probe,
+    #[serde(alias = "READ")]
     Read,
+    #[serde(alias = "ASK")]
     Ask,
+    #[serde(alias = "WRITE")]
     Write,
+    #[serde(alias = "RESULT")]
     Result,
+    #[serde(alias = "ABSTAIN")]
     Abstain,
 }
 
@@ -79,14 +85,14 @@ impl Mode {
         }
     }
 
-    /// Parse a mode label (with optional leading/trailing whitespace and `"REPORT"` alias).
+    /// Parse a canonical 6-mode label (with optional leading/trailing whitespace).
     pub fn parse_flexible(raw: &str) -> Option<Self> {
         match raw.trim() {
             "PROBE" => Some(Mode::Probe),
             "READ" => Some(Mode::Read),
             "ASK" => Some(Mode::Ask),
             "WRITE" => Some(Mode::Write),
-            "RESULT" | "REPORT" => Some(Mode::Result),
+            "RESULT" => Some(Mode::Result),
             "ABSTAIN" => Some(Mode::Abstain),
             _ => None,
         }
@@ -202,6 +208,13 @@ impl RouteTag {
     }
 }
 
+/// Explicit Steward governance decision (`Allow` vs `Deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StewardDecision {
+    Allow,
+    Deny,
+}
+
 /// Monotonic per-task Steward governance state machine (`NotRequired -> PendingAsk -> {Granted | Denied}`).
 ///
 /// Eliminates illegal `(observed=false, approved=true)` boolean combinations and prevents subsequent
@@ -260,14 +273,13 @@ impl StewardAuthState {
         }
     }
 
-    /// Record an explicit Steward decision (`ALLOW` -> `Granted`, `DENY` -> `Denied`).
+    /// Record an explicit Steward decision (`Allow` -> `Granted`, `Deny` -> `Denied`).
     #[inline]
     #[must_use]
-    pub const fn record_decision(self, granted: bool) -> Self {
-        if granted {
-            Self::Granted
-        } else {
-            Self::Denied
+    pub const fn record_decision(self, decision: StewardDecision) -> Self {
+        match decision {
+            StewardDecision::Allow => Self::Granted,
+            StewardDecision::Deny => Self::Denied,
         }
     }
 }

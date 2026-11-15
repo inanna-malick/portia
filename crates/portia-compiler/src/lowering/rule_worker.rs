@@ -17,7 +17,7 @@ use crate::solvers::deltanet_control::{
 use crate::solvers::deltanet_scrub::synthesize_decay_scrub_generator;
 use crate::solvers::mlp_control::{synthesize_reflex_gate_clamp_generator, ReflexClampAudit};
 use crate::wire::WireSlotEntryJson;
-use portia_core::{GrammarCartridgeSpec, LayerIndex, MountPolicy};
+use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -30,7 +30,7 @@ pub(crate) struct PrebuiltBusCodebook {
 
 pub(crate) struct ExtractedLeafGenerator {
     pub leaf_label: String,
-    pub mode_grammar_entry: Option<(String, GrammarCartridgeSpec)>,
+    pub mode_grammar_entry: Option<(Mode, GrammarCartridgeSpec)>,
     pub additive_vec: Option<(Vec<f64>, f64)>,
     pub shared_gates: Vec<SharedGateRequest>,
     pub q_forb: Option<OrthonormalSubspace>,
@@ -42,9 +42,8 @@ pub(crate) struct CompiledGroupArtifact {
     pub member_labels: Vec<String>,
     pub trigger: TriggerHandle,
     pub mount_policy: MountPolicy,
-    pub wire_bank_key: String,
     pub host_mlp_layer: usize,
-    pub mode_grammar_entries: Vec<(String, GrammarCartridgeSpec)>,
+    pub mode_grammar_entries: Vec<(Mode, GrammarCartridgeSpec)>,
     pub lens: Option<ConcolicDiodeLens>,
     pub entry: Option<WireSlotEntryJson>,
     pub pos_checked: usize,
@@ -58,11 +57,11 @@ pub(crate) struct CompiledGroupArtifact {
     pub bus_post_bf16_wv_leaks: Vec<(NonZeroU64, f64)>,
 }
 
-pub(crate) fn extract_mode_grammar_entry(span: &HostSpan) -> Option<(String, GrammarCartridgeSpec)> {
+pub(crate) fn extract_mode_grammar_entry(span: &HostSpan) -> Option<(Mode, GrammarCartridgeSpec)> {
     span.mode_grammar
         .as_ref()
         .filter(|mg| mg.grammar.is_constrained())
-        .map(|mg| (format!("{:?}", mg.mode), mg.grammar.clone()))
+        .map(|mg| (mg.mode, mg.grammar.clone()))
 }
 
 pub(crate) fn extract_leaf_generator(
