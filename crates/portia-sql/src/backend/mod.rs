@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use futures::{Stream, StreamExt};
 use portia_core::StewardAuthState;
 use serde::{Deserialize, Serialize};
@@ -242,7 +242,7 @@ pub(crate) async fn collect_bounded_stream<S, R, F, T>(
     cancel_vm: Option<&AtomicBool>,
     is_server_timeout: T,
     decode_row: F,
-) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, Option<SqlStreamLimitHit>)>
+) -> std::result::Result<(Vec<String>, Vec<Vec<serde_json::Value>>, Option<SqlStreamLimitHit>), ReadonlyQueryError>
 where
     S: Stream<Item = std::result::Result<R, sqlx::Error>> + Unpin,
     F: Fn(R) -> Result<(Vec<serde_json::Value>, usize)>,
@@ -254,7 +254,7 @@ where
     loop {
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             if let Some(vm) = cancel_vm { vm.store(true, Ordering::SeqCst); }
-            bail!("SQLQueryCancelled: interrupted by cancel_flag");
+            return Err(ReadonlyQueryError::QueryCancelled);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -266,10 +266,11 @@ where
         let Some(row_res) = next_item else { break };
         let row = match row_res {
             Ok(r) => r,
-            Err(e) if !cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) && is_server_timeout(&e) => {
+            Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => return Err(ReadonlyQueryError::QueryCancelled),
+            Err(e) if is_server_timeout(&e) => {
                 return Ok((columns, rows_out, Some(SqlStreamLimitHit::MaxElapsed { limit_ms, elapsed_ms: started.elapsed().as_millis() as u64 })));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(ReadonlyQueryError::Database(e)),
         };
         if started.elapsed() > budget.max_elapsed {
             return Ok((columns, rows_out, Some(SqlStreamLimitHit::MaxElapsed { limit_ms, elapsed_ms: started.elapsed().as_millis() as u64 })));
@@ -277,7 +278,7 @@ where
         if rows_out.len() >= budget.max_materialized_rows {
             return Ok((columns, rows_out, Some(SqlStreamLimitHit::MaxRows { limit: budget.max_materialized_rows })));
         }
-        let (vals, row_bytes) = decode_row(row)?;
+        let (vals, row_bytes) = decode_row(row).map_err(|e| ReadonlyQueryError::Internal(format!("{e:#}")))?;
         let next_bytes = materialized_bytes.saturating_add(row_bytes);
         if next_bytes > budget.max_materialized_bytes {
             return Ok((columns, rows_out, Some(SqlStreamLimitHit::MaxBytes { limit_bytes: budget.max_materialized_bytes, materialized_bytes: next_bytes })));
@@ -302,4 +303,4 @@ pub use row_decode::{
 };
 pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
 pub use target::{DbTarget, SqlDialectKind};
-pub use write_error::GuardedWriteError;
+pub use write_error::{GuardedWriteError, ReadonlyQueryError};

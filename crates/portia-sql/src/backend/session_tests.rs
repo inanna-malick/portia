@@ -18,6 +18,14 @@ fn redacted_db_display_and_error_scrubber_strip_raw_and_percent_encoded_secrets(
         "postgres://user:***@localhost:5432/db?sslmode=disable"
     );
     assert_eq!(
+        redact_db_url_credentials("postgres://user:secret@[::1]:5432/db?token=tok").as_str(),
+        "postgres://user:***@[::1]:5432/db?token=***"
+    );
+    assert_eq!(
+        redact_db_url_credentials("sqlite:local.db?password=s3cret&mode=ro#frag").as_str(),
+        "sqlite:local.db?password=***&mode=ro#frag"
+    );
+    assert_eq!(
         redact_db_url_credentials("mysql://admin:p@ss:w0rd@10.0.0.5:3306/shop?password=topsecret&timeout=5").as_str(),
         "mysql://admin:***@10.0.0.5:3306/shop?password=***&timeout=5"
     );

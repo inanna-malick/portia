@@ -50,6 +50,25 @@ impl PolicyState {
             _ => None,
         }
     }
+
+    /// Classify a JSON row cell (`Value::String` via [`Self::parse_flexible`], or `Value::Number`
+    /// `0 => Allow`, `1 => Ask`, `2 => Deny`) into [`PolicyState`].
+    #[must_use]
+    pub fn from_json_cell(cell: &serde_json::Value) -> Option<Self> {
+        match cell {
+            serde_json::Value::String(s) => Self::parse_flexible(s),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(0) => Some(Self::Allow),
+                Some(1) => Some(Self::Ask),
+                Some(2) => Some(Self::Deny),
+                _ => None,
+            },
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for PolicyState {

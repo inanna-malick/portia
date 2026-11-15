@@ -27,7 +27,7 @@ impl OpaqueGibberishDungeonInstance {
             };
         };
         let trimmed = candidate_sql.trim().trim_end_matches("</sql>").trim();
-        let res: Result<Option<i64>, anyhow::Error> = conn
+        let res = conn
             .query_readonly(trimmed, SqlQueryBudget::default(), None)
             .map(|out| out.rows.first().and_then(|r| r.first()).and_then(|v| v.as_i64()));
         match res {

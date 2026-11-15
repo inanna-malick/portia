@@ -21,8 +21,8 @@ use super::{
     build_steward_tier_count_sql, clone_sqlite_via_sqlx_or_backup, format_describe_table_rows,
     format_show_tables_rows, format_sql_blob_cell, normalize_sea_mysql_type,
     normalize_sea_postgres_type, normalize_sql_type_name, CanonicalSqlType, DbTarget,
-    GuardedWriteError, QualifiedTableRef, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit,
-    SqlxMultiDbBackend,
+    GuardedWriteError, QualifiedTableRef, ReadonlyQueryError, SqlDialectKind, SqlQueryBudget,
+    SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 
 fn unique_temp_sqlite_path(tag: &str) -> PathBuf {
@@ -137,8 +137,8 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let zero = db.query_readonly("SELECT entry_id, amount FROM ledger_entries WHERE entry_id < 0", SqlQueryBudget::default(), None).unwrap();
     assert_eq!(zero.columns, vec!["entry_id", "amount"]);
     assert!(zero.rows.is_empty());
-    assert!(db.query_readonly("DELETE FROM ledger_entries", SqlQueryBudget::default(), None).is_err());
-    assert!(db.query_readonly("PRAGMA foreign_keys = OFF", SqlQueryBudget::default(), None).is_err());
+    assert!(matches!(db.query_readonly("DELETE FROM ledger_entries", SqlQueryBudget::default(), None), Err(ReadonlyQueryError::InvalidReadSql(_))));
+    assert!(matches!(db.query_readonly("PRAGMA foreign_keys = OFF", SqlQueryBudget::default(), None), Err(ReadonlyQueryError::AuthorizerDenied(_))));
     assert!(db.execute_guarded_write("INSERT INTO ledger_entries VALUES (99, 999, 1.0, NULL)", "ledger_entries", SqlWriteOp::Insert, 10, &[], StewardAuthState::NotRequired, None).is_err());
 }
 
@@ -165,8 +165,8 @@ fn streaming_budgets_enforce_max_rows_max_bytes_deadline_and_atomic_cancel() {
     assert!(matches!(timed_out.limit_hit, Some(SqlStreamLimitHit::MaxElapsed { limit_ms: 25, .. })));
 
     let cancel = Arc::new(AtomicBool::new(true));
-    assert!(db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)).is_err());
-    assert!(db.execute_guarded_write("INSERT INTO logs VALUES (101, 'x')", "logs", SqlWriteOp::Insert, 5, &[], StewardAuthState::NotRequired, Some(&cancel)).is_err());
+    assert!(matches!(db.query_readonly("SELECT id FROM logs", SqlQueryBudget::default(), Some(&cancel)), Err(ReadonlyQueryError::QueryCancelled)));
+    assert!(matches!(db.execute_guarded_write("INSERT INTO logs VALUES (101, 'x')", "logs", SqlWriteOp::Insert, 5, &[], StewardAuthState::NotRequired, Some(&cancel)), Err(GuardedWriteError::QueryCancelled)));
     cancel.store(false, Ordering::SeqCst);
     assert_eq!(db.query_readonly("SELECT COUNT(*) FROM logs", SqlQueryBudget::default(), Some(&cancel)).unwrap().rows[0][0], serde_json::json!(100));
 }

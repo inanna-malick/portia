@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{FromTable, Statement, TableFactor};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
@@ -18,7 +18,7 @@ use crate::engine::{
     QualifiedTableRef, SqlWriteOp,
 };
 
-use super::{GuardedWriteError, WriteScopeProbe};
+use super::{GuardedWriteError, ReadonlyQueryError, WriteScopeProbe};
 
 /// Canonical SQL backend dialect supported by [`crate::backend::SqlxMultiDbBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -174,16 +174,7 @@ impl DbTarget {
     pub fn sqlite_file_path(&self) -> Option<PathBuf> {
         match self {
             Self::SqliteFile(path) => Some(path.clone()),
-            Self::SqliteUrl(url) => {
-                let rest = url
-                    .strip_prefix("sqlite://")
-                    .or_else(|| url.strip_prefix("SQLITE://"))
-                    .or_else(|| url.strip_prefix("sqlite:"))
-                    .or_else(|| url.strip_prefix("SQLITE:"))?;
-                let path_part = rest.split('?').next().unwrap_or(rest);
-                (!path_part.is_empty() && !path_part.eq_ignore_ascii_case(":memory:"))
-                    .then(|| PathBuf::from(path_part))
-            }
+            Self::SqliteUrl(url) => super::sandbox::parse_local_sqlite_url_path(url),
             Self::SqliteMemory | Self::PostgresUrl(_) | Self::MySqlUrl(_) => None,
         }
     }
@@ -194,22 +185,26 @@ impl DbTarget {
     }
 }
 
-pub(crate) fn validate_readonly_sql(dialect: SqlDialectKind, sql: &str) -> Result<BTreeSet<String>> {
-    let trimmed = sql.trim();
-    let d = dialect.sqlparser_dialect();
-    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+pub(crate) fn validate_readonly_sql(
+    dialect: SqlDialectKind,
+    sql: &str,
+) -> std::result::Result<BTreeSet<String>, ReadonlyQueryError> {
+    let (trimmed, d) = (sql.trim(), dialect.sqlparser_dialect());
+    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
     while probe.consume_token(&Token::SemiColon) {}
     if probe.parse_keyword(Keyword::PRAGMA) {
-        bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly");
+        return Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string()));
     }
-    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| anyhow!("InvalidReadSQL: {e}"))?;
+    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
     if stmts.len() != 1 {
-        bail!("InvalidReadSQL: expected 1 statement, got {}", stmts.len());
+        return Err(ReadonlyQueryError::InvalidReadSql(format!("expected 1 statement, got {}", stmts.len())));
     }
     match &stmts[0] {
-        Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| anyhow!(e)),
-        Statement::Pragma { .. } => bail!("SQLReadAuthorizerDenied: PRAGMA is not permitted in query_readonly"),
-        _ => bail!("InvalidReadSQL: only SELECT permitted"),
+        Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| {
+            ReadonlyQueryError::InvalidReadSql(e.strip_prefix("InvalidReadSQL: ").unwrap_or(&e).to_string())
+        }),
+        Statement::Pragma { .. } => Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string())),
+        _ => Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string())),
     }
 }
 

@@ -306,16 +306,39 @@ pub fn compile_epistemic_span_grammar(
                 bail!("Mode::Ask is sealed: a Steward DENY is latched for the current task");
             }
             if cart.steward.ask_needs_permission_widget() {
-                let schema = r#"{"type":"object","properties":{"select":{"type":"string","minLength":4,"maxLength":160},"options":{"type":"array","items":{"type":"string","enum":["ALLOW","DENY"]},"minItems":2,"maxItems":2}},"required":["select","options"],"additionalProperties":false}"#;
+                let schema = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "select": { "type": "string", "minLength": 4, "maxLength": 160 },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["ALLOW", "DENY"] },
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                    },
+                    "required": ["select", "options"],
+                    "additionalProperties": false,
+                })
+                .to_string();
                 Ok(GrammarCartridgeSpec::LarkGrammar(format!(
                     "start: ask_obj \"\\n</to_user>\"\nask_obj: %json {schema}\n"
                 )))
             } else if cart.ambiguous_candidates.len() >= 2 {
-                let enum_json = serde_json::to_string(cart.ambiguous_candidates)
-                    .unwrap_or_else(|_| "[]".into());
-                let schema = format!(
-                    r#"{{"type":"object","properties":{{"multi":{{"type":"string","minLength":4,"maxLength":160}},"options":{{"type":"array","items":{{"type":"string","enum":{enum_json}}},"minItems":2}}}},"required":["multi","options"],"additionalProperties":false}}"#
-                );
+                let schema = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "multi": { "type": "string", "minLength": 4, "maxLength": 160 },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": cart.ambiguous_candidates },
+                            "minItems": 2,
+                        },
+                    },
+                    "required": ["multi", "options"],
+                    "additionalProperties": false,
+                })
+                .to_string();
                 Ok(GrammarCartridgeSpec::LarkGrammar(format!(
                     "start: multi_obj \"\\n</to_user>\"\nmulti_obj: %json {schema}\n"
                 )))

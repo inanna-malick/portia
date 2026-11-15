@@ -24,8 +24,8 @@ use super::row_decode::{
 use super::sandbox::DbAccessMode;
 use super::target::{validate_readonly_sql, validate_write_sql, DbTarget, SqlDialectKind};
 use super::{
-    collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryOutcome,
-    SqlQueryBudget, SqlStreamLimitHit,
+    collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryError,
+    ReadonlyQueryOutcome, SqlQueryBudget, SqlStreamLimitHit,
 };
 
 fn is_pg_statement_timeout(err: &sqlx::Error) -> bool {
@@ -148,7 +148,10 @@ impl SqlxMultiDbBackend {
         sql: &str,
         budget: SqlQueryBudget,
         cancel_flag: Option<&AtomicBool>,
-    ) -> Result<ReadonlyQueryOutcome> {
+    ) -> std::result::Result<ReadonlyQueryOutcome, ReadonlyQueryError> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ReadonlyQueryError::QueryCancelled);
+        }
         let referenced_tables = validate_readonly_sql(self.dialect(), sql)?;
         self.runtime.block_on(async {
             let (columns, rows, limit_hit) = match &self.pool {
@@ -166,20 +169,21 @@ impl SqlxMultiDbBackend {
                             true
                         });
                     }
-                    let res = async {
+                    let res: std::result::Result<_, ReadonlyQueryError> = async {
                         let mut tx = conn.begin().await?;
                         let step = match tx.prepare(sql).await {
                             Ok(stmt) => {
                                 let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
                                 match collect_bounded_stream(cols.clone(), stmt.query().fetch(&mut *tx), budget, cancel_flag, Some(&cancel_vm), |_| false, |r| decode_sqlite_row_cells(&r)).await {
-                                    Err(e) if deadline_vm.load(Ordering::SeqCst) && !cancel_vm.load(Ordering::SeqCst) => {
-                                        let _ = e;
+                                    Err(_) if cancel_vm.load(Ordering::Relaxed) || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
+                                    Err(_) if deadline_vm.load(Ordering::SeqCst) => {
                                         Ok((cols, Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: budget.max_elapsed.as_millis() as u64, elapsed_ms: started.elapsed().as_millis() as u64 })))
                                     }
                                     other => other,
                                 }
                             }
-                            Err(e) => Err(e.into()),
+                            Err(_) if cancel_vm.load(Ordering::Relaxed) || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
+                            Err(e) => Err(ReadonlyQueryError::Database(e)),
                         };
                         let _ = tx.rollback().await;
                         step
@@ -196,18 +200,17 @@ impl SqlxMultiDbBackend {
                     let timeout_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
                     sqlx::raw_sql(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'")).execute(&mut *tx).await?;
                     let started = Instant::now();
-                    let step = {
-                        match tx.prepare(sql).await {
-                            Ok(stmt) => {
-                                let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-                                drop(stmt);
-                                collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *tx), budget, cancel_flag, None, is_pg_statement_timeout, |r| decode_postgres_row_cells(&r)).await
-                            }
-                            Err(e) if !cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) && is_pg_statement_timeout(&e) => {
-                                Ok((Vec::new(), Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: timeout_ms, elapsed_ms: started.elapsed().as_millis() as u64 })))
-                            }
-                            Err(e) => Err(e.into()),
+                    let step = match tx.prepare(sql).await {
+                        Ok(stmt) => {
+                            let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+                            drop(stmt);
+                            collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *tx), budget, cancel_flag, None, is_pg_statement_timeout, |r| decode_postgres_row_cells(&r)).await
                         }
+                        Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
+                        Err(e) if is_pg_statement_timeout(&e) => {
+                            Ok((Vec::new(), Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: timeout_ms, elapsed_ms: started.elapsed().as_millis() as u64 })))
+                        }
+                        Err(e) => Err(ReadonlyQueryError::Database(e)),
                     };
                     if !matches!(&step, Ok((_, _, None))) {
                         let _ = tokio::time::timeout(Duration::from_millis(25), sqlx::query("SELECT pg_cancel_backend($1)").bind(backend_pid).execute(pool)).await;
@@ -223,18 +226,17 @@ impl SqlxMultiDbBackend {
                     let timeout_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
                     let _ = sqlx::raw_sql(&format!("SET SESSION max_execution_time = {timeout_ms}")).execute(&mut *tx).await;
                     let started = Instant::now();
-                    let step = {
-                        match tx.prepare(sql).await {
-                            Ok(stmt) => {
-                                let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-                                drop(stmt);
-                                collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *tx), budget, cancel_flag, None, is_mysql_statement_timeout, |r| decode_mysql_row_cells(&r)).await
-                            }
-                            Err(e) if !cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) && is_mysql_statement_timeout(&e) => {
-                                Ok((Vec::new(), Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: timeout_ms, elapsed_ms: started.elapsed().as_millis() as u64 })))
-                            }
-                            Err(e) => Err(e.into()),
+                    let step = match tx.prepare(sql).await {
+                        Ok(stmt) => {
+                            let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+                            drop(stmt);
+                            collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *tx), budget, cancel_flag, None, is_mysql_statement_timeout, |r| decode_mysql_row_cells(&r)).await
                         }
+                        Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
+                        Err(e) if is_mysql_statement_timeout(&e) => {
+                            Ok((Vec::new(), Vec::new(), Some(SqlStreamLimitHit::MaxElapsed { limit_ms: timeout_ms, elapsed_ms: started.elapsed().as_millis() as u64 })))
+                        }
+                        Err(e) => Err(ReadonlyQueryError::Database(e)),
                     };
                     if !matches!(&step, Ok((_, _, None))) {
                         if conn_id > 0 {

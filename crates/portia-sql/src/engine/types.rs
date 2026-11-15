@@ -154,6 +154,25 @@ pub enum EngineError {
     SchemaIntrospection { detail: String },
 }
 
+impl From<crate::backend::ReadonlyQueryError> for EngineError {
+    fn from(err: crate::backend::ReadonlyQueryError) -> Self {
+        match err {
+            crate::backend::ReadonlyQueryError::Database(sx) => Self::Sqlx(sx),
+            crate::backend::ReadonlyQueryError::AuthorizerDenied(reason) => {
+                Self::AuthorizerDenied {
+                    mode: Mode::Read,
+                    sql: "<query_readonly>".to_string(),
+                    reason,
+                }
+            }
+            crate::backend::ReadonlyQueryError::InvalidReadSql(_)
+            | crate::backend::ReadonlyQueryError::InvalidProbeSql(_)
+            | crate::backend::ReadonlyQueryError::QueryCancelled
+            | crate::backend::ReadonlyQueryError::Internal(_) => Self::Backend(err.to_string()),
+        }
+    }
+}
+
 impl From<crate::backend::GuardedWriteError> for EngineError {
     fn from(err: crate::backend::GuardedWriteError) -> Self {
         match err {

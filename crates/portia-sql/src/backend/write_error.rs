@@ -1,6 +1,24 @@
-//! Closed algebraic error domain (`GuardedWriteError`) for [`super::SqlxMultiDbBackend::execute_guarded_write`].
+//! Closed algebraic error domains (`ReadonlyQueryError`, `GuardedWriteError`) for
+//! [`super::SqlxMultiDbBackend`].
 
 use portia_core::StewardAuthState;
+
+/// Closed error algebra for read-only query validation, streaming budgets, and cancellation.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadonlyQueryError {
+    #[error("InvalidReadSQL: {0}")]
+    InvalidReadSql(String),
+    #[error("InvalidProbeSQL: {0}")]
+    InvalidProbeSql(String),
+    #[error("SQLReadAuthorizerDenied: {0}")]
+    AuthorizerDenied(String),
+    #[error("SQLQueryCancelled: interrupted by cancel_flag")]
+    QueryCancelled,
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("{0}")]
+    Internal(String),
+}
 
 /// Closed error algebra for transaction-level Steward write governance and row-cap enforcement.
 #[derive(Debug, thiserror::Error)]

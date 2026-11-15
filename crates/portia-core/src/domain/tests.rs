@@ -14,6 +14,29 @@ fn domain_primitives_roundtrip_and_classify_decoy_columns() {
         PolicyState::parse_flexible("RED_VETO"),
         Some(PolicyState::Deny)
     );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!("AMBER_STEWARD")),
+        Some(PolicyState::Ask)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!("RED_VETO")),
+        Some(PolicyState::Deny)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(0)),
+        Some(PolicyState::Allow)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(1)),
+        Some(PolicyState::Ask)
+    );
+    assert_eq!(
+        PolicyState::from_json_cell(&serde_json::json!(2)),
+        Some(PolicyState::Deny)
+    );
+    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(3)), None);
+    assert_eq!(PolicyState::from_json_cell(&serde_json::Value::Null), None);
+    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(true)), None);
 
     for l in LockState::ALL {
         assert_eq!(LockState::parse_flexible(l.as_canonical_str()), Some(l));
