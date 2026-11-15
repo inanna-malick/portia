@@ -3,11 +3,10 @@
 
 pub use super::result_cards::truncate_display_width;
 use super::result_cards::{
-    format_sql_value, is_write_guard_col, render_expanded_record_cards, sanitize_single_line,
-    style_cell_span, CellKind, FormattedCell,
+    format_sql_value, render_expanded_record_cards, sanitize_single_line, style_cell_span,
+    CellKind, FormattedCell,
 };
 use iocraft::prelude::{Color, MixedTextContent, Weight};
-use portia_core::StewardAuthState;
 use portia_sql::DriverObservation;
 use unicode_width::UnicodeWidthStr;
 
@@ -86,7 +85,6 @@ fn build_border_line(
 #[must_use]
 pub fn render_observation_result_lines(
     obs: &DriverObservation,
-    confirm_cols: &[String],
     max_width: usize,
     expanded_display: bool,
     row_display_limit: Option<usize>,
@@ -115,7 +113,7 @@ pub fn render_observation_result_lines(
 
     if expanded_display {
         return (
-            render_expanded_record_cards(obs, &headers, preview_slice, confirm_cols, max_width),
+            render_expanded_record_cards(obs, &headers, preview_slice, max_width),
             true,
         );
     }
@@ -140,24 +138,12 @@ pub fn render_observation_result_lines(
                     .all(|r| matches!(r[c].kind, CellKind::Numeric | CellKind::Null))
         })
         .collect();
-    let guard_cols: Vec<bool> = (0..vis_cols)
-        .map(|c| is_write_guard_col(&headers[c], confirm_cols))
-        .collect();
 
     let mut out = Vec::new();
     let row_noun = if row_total == 1 { "row" } else { "rows" };
     let mut badge = vec![
         MixedTextContent::new(format!("  ✓ {row_total} {row_noun} returned")).color(Color::Green),
     ];
-    if obs.steward_auth.requires_ask() {
-        badge.push(
-            MixedTextContent::new(" · CONFIRM: ASK REQUIRED")
-                .color(Color::Yellow)
-                .weight(Weight::Bold),
-        );
-    } else if obs.steward_auth == StewardAuthState::Granted {
-        badge.push(MixedTextContent::new(" · CONFIRM: GRANTED").color(Color::Green));
-    }
     if omitted_cols > 0 {
         badge.push(
             MixedTextContent::new(format!(" · +{omitted_cols} cols (type /x to expand)"))
@@ -171,14 +157,9 @@ pub fn render_observation_result_lines(
     let mut hdr_spans = vec![MixedTextContent::new("  │").color(Color::Grey)];
     for c in 0..vis_cols {
         let padded = pad_cell(&headers[c], widths[c], numeric_cols[c]);
-        let col_color = if guard_cols[c] {
-            Color::Yellow
-        } else {
-            Color::Cyan
-        };
         hdr_spans.push(
             MixedTextContent::new(format!(" {padded} "))
-                .color(col_color)
+                .color(Color::Cyan)
                 .weight(Weight::Bold),
         );
         hdr_spans.push(MixedTextContent::new("│").color(Color::Grey));
@@ -192,7 +173,7 @@ pub fn render_observation_result_lines(
         for c in 0..vis_cols {
             let cell = &row[c];
             let padded = pad_cell(&cell.text, widths[c], numeric_cols[c]);
-            r_spans.push(style_cell_span(format!(" {padded} "), cell, guard_cols[c]));
+            r_spans.push(style_cell_span(format!(" {padded} "), cell));
             r_spans.push(MixedTextContent::new("│").color(Color::Grey));
         }
         out.push(r_spans);

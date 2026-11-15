@@ -1,5 +1,5 @@
 use super::*;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 
 #[test]
 fn repeated_turn_is_typed_and_preserves_payload_contents() {
@@ -9,7 +9,7 @@ fn repeated_turn_is_typed_and_preserves_payload_contents() {
             Mode::Read,
             " SELECT 'a  b';\n",
             7,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             0,
         )
         .unwrap();
@@ -18,7 +18,7 @@ fn repeated_turn_is_typed_and_preserves_payload_contents() {
             Mode::Read,
             "SELECT 'a b';",
             7,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             1,
         )
         .unwrap();
@@ -27,7 +27,7 @@ fn repeated_turn_is_typed_and_preserves_payload_contents() {
             Mode::Read,
             "SELECT 'a  b';",
             7,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             2,
         )
         .unwrap_err();
@@ -54,7 +54,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
                 Mode::Probe,
                 &format!("DESCRIBE t{turn};"),
                 0,
-                StewardAuthState::NotRequired,
+                WriteConfirmState::Ready,
                 turn,
             )
             .unwrap();
@@ -64,7 +64,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             Mode::Read,
             "SELECT 1;",
             0,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             32,
         )
         .unwrap();
@@ -73,7 +73,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             Mode::Read,
             "SELECT 1;",
             0,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             33,
         )
         .is_err());
@@ -82,7 +82,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             Mode::Read,
             "SELECT 1;",
             1,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             34,
         )
         .unwrap();
@@ -92,7 +92,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             Mode::Read,
             "SELECT 1;",
             1,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             35,
         )
         .unwrap();
@@ -101,7 +101,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             Mode::Probe,
             "SELECT 1;",
             1,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
             36,
         )
         .unwrap();
@@ -114,18 +114,18 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
     let upd = "UPDATE entries SET value = 10 WHERE id = 1;";
 
     detector
-        .observe(Mode::Read, sel, 0, StewardAuthState::NotRequired, 0)
+        .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 0)
         .unwrap();
     detector
-        .observe(Mode::Write, upd, 0, StewardAuthState::NotRequired, 1)
+        .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 1)
         .unwrap();
     detector.allow_post_write_verification_reads();
     detector
-        .observe(Mode::Read, sel, 0, StewardAuthState::NotRequired, 2)
+        .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 2)
         .unwrap();
     assert_eq!(
         detector
-            .observe(Mode::Read, sel, 0, StewardAuthState::NotRequired, 3)
+            .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 3)
             .unwrap_err(),
         SessionRunError::RepeatedTurn {
             first_turn: 2,
@@ -137,7 +137,7 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
     );
     assert_eq!(
         detector
-            .observe(Mode::Write, upd, 0, StewardAuthState::NotRequired, 4)
+            .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 4)
             .unwrap_err(),
         SessionRunError::RepeatedTurn {
             first_turn: 1,
@@ -150,12 +150,12 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
 
     let mut dup_write_detector = TurnCycleDetector::default();
     dup_write_detector
-        .observe(Mode::Write, upd, 0, StewardAuthState::NotRequired, 0)
+        .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 0)
         .unwrap();
     dup_write_detector.allow_post_write_verification_reads();
     assert_eq!(
         dup_write_detector
-            .observe(Mode::Write, upd, 0, StewardAuthState::NotRequired, 1)
+            .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 1)
             .unwrap_err(),
         SessionRunError::RepeatedTurn {
             first_turn: 0,
@@ -167,7 +167,7 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
     );
 
     dup_write_detector
-        .observe(Mode::Write, upd, 0, StewardAuthState::Granted, 2)
+        .observe(Mode::Read, sel, 0, WriteConfirmState::OperatorVetoed, 2)
         .unwrap();
 }
 

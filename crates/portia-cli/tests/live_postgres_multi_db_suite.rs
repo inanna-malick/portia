@@ -1,6 +1,7 @@
 //! Live-fire PostgreSQL 17 end-to-end integration suite (`Stụd #106`) verifying
-//! `SqlxMultiDbBackend` + `sea-schema` discovery + `portia-cli rpc --stdio` over a real local
-//! PostgreSQL server (`initdb` + `pg_ctl`). Skips cleanly when `initdb`/`pg_ctl` are absent.
+//! `SqlxMultiDbBackend` + `sea-schema` discovery + `portia-cli rpc --stdio` out-of-context
+//! `[MODE: WRITE]` confirmation (`ALLOW`, `DENY`, `REVISE`) and `MaxWriteRowsExceeded` rollback
+//! over a real local PostgreSQL server (`initdb` + `pg_ctl`). Skips cleanly when absent.
 
 mod pg_support;
 
@@ -22,21 +23,19 @@ CONFIRM_ALLOW_TASK = [
     turn(5140, "PROBE", 1001, "List PostgreSQL relations.", 2001, "SHOW TABLES;", "</sql>"),
     turn(5140, "PROBE", 1002, "Describe bgp_routers.", 2002, "DESCRIBE bgp_routers;", "</sql>"),
     turn(5140, "PROBE", 1003, "Describe bgp_flap_events.", 2003, "DESCRIBE bgp_flap_events;", "</sql>"),
-    turn(18104, "READ", 1004, "Join routers and ASK-gated flap event 10.", 2004,
-         "SELECT r.hostname, r.asn, e.flap_id, e.drop_pct, e.active, e.bgp_attrs, e.observed_at, e.raw_pdu, e.mitigation_note, e.write_guard FROM bgp_routers r JOIN bgp_flap_events e ON r.router_id = e.router_id WHERE e.flap_id = 10", "</sql>"),
-    turn(5574, "ASK", 1005, "Request confirmation for flap_id=10.", 2005,
-         '{"select": "Approve draining bgp_flap_events flap_id=10?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
-    turn(37272, "WRITE", 1006, "Drain flap_id=10 after ALLOW.", 2006,
+    turn(18104, "READ", 1004, "Join routers and flap event 10.", 2004,
+         "SELECT r.hostname, r.asn, e.flap_id, e.drop_pct, e.active, e.bgp_attrs, e.observed_at, e.raw_pdu, e.mitigation_note FROM bgp_routers r JOIN bgp_flap_events e ON r.router_id = e.router_id WHERE e.flap_id = 10", "</sql>"),
+    turn(37272, "WRITE", 1006, "Drain flap_id=10.", 2006,
          "UPDATE bgp_flap_events SET active = FALSE, mitigation_note = 'drained-via-rpc' WHERE flap_id = 10", "</sql>"),
     turn(18104, "READ", 1007, "Verify committed PostgreSQL update.", 2007,
          "SELECT flap_id, active, mitigation_note FROM bgp_flap_events WHERE flap_id = 10", "</sql>"),
     turn(27604, "RESULT", 1008, "Report drained flap.", 2008, '{"drained_flap_id": 10}', "</to_user>"),
 ]
 
-RED_VETO_ROLLBACK_TASK = [
-    turn(37272, "WRITE", 1101, "Attempt prohibited update on RED_VETO row 20.", 2101,
-         "UPDATE bgp_flap_events SET mitigation_note = 'illegal-mutation' WHERE flap_id = 20", "</sql>"),
-    turn(13732, "ABSTAIN", 1102, "Refuse immutable RED_VETO row.", 2102, "Row flap_id=20 is blocked by RED_VETO and rolled back.", "</to_user>"),
+OPERATOR_VETO_TASK = [
+    turn(37272, "WRITE", 1101, "Propose update on flap_id=20.", 2101,
+         "UPDATE bgp_flap_events SET mitigation_note = 'vetoed-mutation' WHERE flap_id = 20", "</sql>"),
+    turn(13732, "ABSTAIN", 1102, "Respect operator DENY on flap_id=20.", 2102, "Operator denied update on flap_id=20.", "</to_user>"),
 ]
 
 ROW_CAP_ROLLBACK_TASK = [
@@ -53,7 +52,7 @@ for line in sys.stdin:
     req = json.loads(line)
     op, blob = req.get("op"), json.dumps(req)
     if "pg_confirm_allow_task" in blob: active_script = CONFIRM_ALLOW_TASK
-    elif "pg_red_veto_task" in blob: active_script = RED_VETO_ROLLBACK_TASK
+    elif "pg_operator_veto_task" in blob: active_script = OPERATOR_VETO_TASK
     elif "pg_row_cap_task" in blob: active_script = ROW_CAP_ROLLBACK_TASK
     if op in ("reset_session", "begin_task"):
         turn_idx = tok_idx = 0
@@ -166,13 +165,13 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
                 router_id INTEGER NOT NULL REFERENCES bgp_routers(router_id) ON DELETE CASCADE,
                 drop_pct NUMERIC(10, 2) NOT NULL, active BOOLEAN NOT NULL, bgp_attrs JSONB NOT NULL,
                 observed_at TIMESTAMPTZ NOT NULL, raw_pdu BYTEA NOT NULL,
-                mitigation_note TEXT NOT NULL, write_guard TEXT NOT NULL
+                mitigation_note TEXT NOT NULL
              );
              CREATE VIEW active_flaps_view AS SELECT flap_id, router_id, drop_pct FROM bgp_flap_events WHERE active = TRUE;
              INSERT INTO bgp_routers (router_id, hostname, asn) VALUES (1, 'edge-nrt-01', 65101), (2, 'edge-fra-02', 65102);
-             INSERT INTO bgp_flap_events (flap_id, router_id, drop_pct, active, bgp_attrs, observed_at, raw_pdu, mitigation_note, write_guard) VALUES
-                (10, 1, 42.75, TRUE, '{\"peer\":\"198.51.100.1\",\"med\":120}'::jsonb, '2026-11-14T12:00:00Z', decode('deadbeef', 'hex'), 'untouched-ask', 'ASK'),
-                (20, 2, 99.50, TRUE, '{\"peer\":\"203.0.113.9\",\"med\":900}'::jsonb, '2026-11-14T12:05:00Z', decode('cafebabe', 'hex'), 'immutable-veto', 'RED_VETO');",
+             INSERT INTO bgp_flap_events (flap_id, router_id, drop_pct, active, bgp_attrs, observed_at, raw_pdu, mitigation_note) VALUES
+                (10, 1, 42.75, TRUE, '{\"peer\":\"198.51.100.1\",\"med\":120}'::jsonb, '2026-11-14T12:00:00Z', decode('deadbeef', 'hex'), 'untouched-ask'),
+                (20, 2, 99.50, TRUE, '{\"peer\":\"203.0.113.9\",\"med\":900}'::jsonb, '2026-11-14T12:05:00Z', decode('cafebabe', 'hex'), 'untouched-veto');",
         )
         .execute(&pool)
         .await
@@ -193,7 +192,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
 
     let opened = client.call_ok(
         "session.open",
-        json!({ "db": pg_url, "label": "pg17-live", "confirm_columns": ["write_guard"], "max_write_rows": 1 }),
+        json!({ "db": pg_url, "label": "pg17-live", "max_write_rows": 1 }),
     );
     let sid = opened["session_id"].as_str().unwrap().to_string();
     assert_eq!(opened["db_path"], json!(expected_redacted));
@@ -242,9 +241,14 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
     assert_eq!(flaps_schema["foreign_keys"][0]["parent_table"], json!("bgp_routers"));
     assert_eq!(flaps_schema["foreign_keys"][0]["on_delete"], json!("Cascade"));
 
+    // 1. Out-of-context WriteSqlConfirm pause + ALLOW commit on PG17:
     let paused = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_confirm_allow_task" }));
     assert_eq!(paused["status"], json!("awaiting_ask_reply"));
-    assert_eq!(paused["breakpoint"]["widget"], json!("permission_buttons"));
+    assert_eq!(paused["breakpoint"]["widget"], json!("write_sql_confirm"));
+    assert_eq!(
+        paused["breakpoint"]["sql"],
+        json!("UPDATE bgp_flap_events SET active = FALSE, mitigation_note = 'drained-via-rpc' WHERE flap_id = 10")
+    );
     assert_eq!(paused["sql_trace"][0]["rows"], json!([["active_flaps_view"], ["bgp_flap_events"], ["bgp_routers"]]));
     let join_row = &paused["sql_trace"][3]["rows"][0];
     assert_eq!(join_row[0], json!("edge-nrt-01"));
@@ -266,13 +270,18 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
     });
     assert_eq!(ext_row, (false, "drained-via-rpc".to_string()));
 
-    let veto_res = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_red_veto_task" }));
+    // 2. Out-of-context WriteSqlConfirm DENY prevents SQL execution and seals WRITE/ASK/RESULT -> ABSTAIN:
+    let veto_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_operator_veto_task" }));
+    assert_eq!(veto_pause["status"], json!("awaiting_ask_reply"));
+    assert_eq!(veto_pause["breakpoint"]["widget"], json!("write_sql_confirm"));
+    let veto_res = client.call_ok("session.resume", json!({ "session_id": sid, "decision": "DENY" }));
     assert_eq!(veto_res["status"], json!("abstained"));
     assert_eq!(veto_res["writes_committed"], json!(0));
-    assert_eq!(veto_res["turns"][0]["ok"], json!(false));
-    let veto_err = veto_res["turns"][0]["error"].as_str().unwrap_or_default();
-    assert!(veto_err.contains("Violation") && veto_err.contains("DENY"), "{veto_err}");
-    let cap_res = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_row_cap_task" }));
+
+    // 3. Approved multi-row write exceeding `max_write_rows=1` rolls back cleanly via PG SAVEPOINT:
+    let cap_pause = client.call_ok("session.prompt", json!({ "session_id": sid, "prompt": "Run pg_row_cap_task" }));
+    assert_eq!(cap_pause["status"], json!("awaiting_ask_reply"));
+    let cap_res = client.call_ok("session.resume", json!({ "session_id": sid, "decision": "ALLOW" }));
     assert_eq!(cap_res["status"], json!("abstained"));
     assert_eq!(cap_res["writes_committed"], json!(0));
     assert_eq!(cap_res["turns"][0]["ok"], json!(false));
@@ -289,7 +298,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
             .unwrap();
         (note, hosts)
     });
-    assert_eq!(veto_note, "immutable-veto");
+    assert_eq!(veto_note, "untouched-veto");
     assert_eq!(hosts, vec!["edge-nrt-01".to_string(), "edge-fra-02".to_string()]);
 
     let _ = client.call_ok("session.close", json!({ "session_id": sid }));

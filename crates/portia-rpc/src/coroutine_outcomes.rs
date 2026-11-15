@@ -1,112 +1,29 @@
-//! Coroutine suspension (`[MODE: ASK]` `breakpoint` JSON), `Esc` turn-cancellation,
-//! failure cleanup, and completion receipts for `ManagedSqlSession`.
+//! Coroutine suspension (`WriteSqlConfirm` / `ConversationalClarify` `breakpoint` JSON),
+//! `Esc` turn-cancellation, failure cleanup, and completion receipts for `ManagedSqlSession`.
 
-use super::breakpoint::{build_ask_context_hint, AskBreakpointView};
+use super::breakpoint::AskBreakpointView;
 use super::session::ManagedSqlSession;
 use super::types::{
     PendingOodaTask, SessionRunState, SessionRunStatus, SessionTurnTraceEntry, SuspendedAskState,
 };
 use anyhow::Result;
 use portia_core::relay::CompletedRelayTurn;
-use portia_core::Mode;
 use portia_runtime::{
-    attach_session_error, summarize_session_outcome, RunCompletionState, SessionEvent,
+    attach_session_error, summarize_session_outcome, RunCompletionState,
 };
-use portia_sql::{
-    classify_ask_prompt_kind, resolve_ask_interaction_mode, summarize_candidate_row_choice,
-    AskInteractionMode, AskObservationState, AskPromptKind, DriverObservation, ReadObservation,
-};
+use portia_sql::AskInteractionMode;
 use serde_json::{json, Value};
 
 impl ManagedSqlSession {
-    fn classify_ask_interaction_mode(
-        &self,
-        events: &[SessionEvent<DriverObservation>],
-        payload: &str,
-    ) -> AskInteractionMode {
-        let mut latest_confirm_auth = self.driver.steward_auth();
-        let mut latest_multirow_choices: Option<Vec<String>> = None;
-        let mut latest_read_rows: Vec<Vec<Value>> = Vec::new();
-        let mut has_task_db_read = false;
-
-        for ev in events {
-            latest_confirm_auth = ev.observation.steward_auth;
-            if ev.observation.ok && matches!(ev.mode, Mode::Probe | Mode::Read) {
-                has_task_db_read = true;
-                if ev.mode == Mode::Read {
-                    latest_read_rows.clone_from(&ev.observation.rows);
-                    if self.ledger.candidate_disambiguation_enabled
-                        && ev.observation.rows.len() >= 2
-                    {
-                        let choices: Vec<String> = ev
-                            .observation
-                            .rows
-                            .iter()
-                            .take(6)
-                            .filter_map(|row| summarize_candidate_row_choice(row))
-                            .collect();
-                        latest_multirow_choices = (choices.len() >= 2).then_some(choices);
-                    } else {
-                        latest_multirow_choices = None;
-                    }
-                }
-            } else if ev.observation.ok && ev.mode == Mode::Ask {
-                latest_multirow_choices = None;
-            }
-        }
-
-        if latest_read_rows.is_empty() && !self.driver.session_last_read_rows().is_empty() {
-            latest_read_rows = self.driver.session_last_read_rows().to_vec();
-        }
-
-        let (choices, read): (&[String], ReadObservation<'_>) =
-            if self.ledger.candidate_disambiguation_enabled {
-                let read = if has_task_db_read {
-                    ReadObservation::ReadRowsObserved {
-                        rows: latest_read_rows.as_slice(),
-                    }
-                } else {
-                    ReadObservation::NoReadYet
-                };
-                (latest_multirow_choices.as_deref().unwrap_or(&[]), read)
-            } else {
-                (&[], ReadObservation::NoReadYet)
-            };
-
-        resolve_ask_interaction_mode(
-            &AskObservationState {
-                steward_ask_row_seen: latest_confirm_auth.requires_ask(),
-                candidate_choices: choices,
-                read,
-            },
-            payload,
-        )
-    }
-
     pub(super) fn suspend_on_ask_turn(
         &mut self,
         task: PendingOodaTask,
+        interaction_mode: AskInteractionMode,
         completed: CompletedRelayTurn,
         tui_turn_idx: usize,
     ) -> Value {
         let events = task.machine.events();
-        let interaction_mode = self.classify_ask_interaction_mode(events, &completed.payload);
-        let prompt_kind = if self.driver.steward_auth().requires_ask()
-            || matches!(
-                interaction_mode,
-                AskInteractionMode::StewardPermissionChoice { .. }
-            ) {
-            AskPromptKind::Permission
-        } else {
-            classify_ask_prompt_kind(&completed.payload)
-        };
-        let context_hint = build_ask_context_hint(&self.driver, &self.ledger.confirm_columns);
-        let breakpoint = AskBreakpointView::build(
-            prompt_kind,
-            &interaction_mode,
-            &completed.payload,
-            context_hint,
-        );
+        let breakpoint = AskBreakpointView::build(&interaction_mode, &completed.payload);
         let sql_trace: Vec<SessionTurnTraceEntry> = events
             .iter()
             .enumerate()
@@ -115,23 +32,37 @@ impl ManagedSqlSession {
         let turns_so_far = events.len() + 1;
 
         let out_breakpoint = breakpoint.clone();
+        let mut resp = serde_json::Map::new();
+        resp.insert("session_id".into(), json!(self.session_id));
+        resp.insert("status".into(), json!(SessionRunStatus::AwaitingAskReply));
+        if let Some(ref sql) = out_breakpoint.sql {
+            resp.insert("sql".into(), json!(sql));
+            resp.insert("options".into(), json!(out_breakpoint.options));
+            resp.insert(
+                "accepts_revision_note".into(),
+                json!(out_breakpoint.accepts_revision_note),
+            );
+        }
+        resp.insert(
+            "breakpoint".into(),
+            serde_json::to_value(&out_breakpoint).expect("serializable AskBreakpointView"),
+        );
+        resp.insert("turns_executed_so_far".into(), json!(turns_so_far));
+        resp.insert("db_version".into(), json!(self.driver.db_version()));
+        resp.insert(
+            "sql_trace".into(),
+            serde_json::to_value(sql_trace).expect("serializable sql_trace"),
+        );
+
         self.state = SessionRunState::AwaitingAskReply(Box::new(SuspendedAskState {
             task,
             pending_ask_turn: completed,
             tui_turn_idx,
-            prompt_kind,
             interaction_mode,
             breakpoint,
         }));
 
-        json!({
-            "session_id": self.session_id,
-            "status": SessionRunStatus::AwaitingAskReply,
-            "breakpoint": out_breakpoint,
-            "turns_executed_so_far": turns_so_far,
-            "db_version": self.driver.db_version(),
-            "sql_trace": sql_trace,
-        })
+        Value::Object(resp)
     }
 
     /// `Esc` parity: abort the paused `AwaitingAskReply` turn and reset partial epistemic/worker
@@ -200,6 +131,7 @@ impl ManagedSqlSession {
             "writes_attempted": receipt.writes_attempted,
             "writes_committed": receipt.writes_committed,
             "db_version": self.driver.db_version(),
+            "write_confirm_state": self.driver.write_confirm_state().as_wire_str(),
             "turns": turns,
             "cartridge_banks_mounted": task.task_mounted_banks,
         }))

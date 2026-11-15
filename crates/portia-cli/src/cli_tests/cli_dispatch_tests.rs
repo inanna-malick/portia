@@ -138,10 +138,8 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
         "open",
         "--db",
         "examples/alpine_levain.sqlite",
-        "--read-only",
+        "--yolo",
         "--isolate-copy",
-        "--confirm-col",
-        "write_guard",
         "--socket",
         "/tmp/portia-test.sock",
     ])
@@ -153,18 +151,93 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
                 SessionSubcommand::Open {
                     db,
                     read_only,
+                    yolo,
                     isolate_copy,
-                    confirm_columns,
                     ..
                 },
         } => {
             assert_eq!(socket, Some(PathBuf::from("/tmp/portia-test.sock")));
             assert_eq!(db, "examples/alpine_levain.sqlite");
-            assert!(read_only);
+            assert!(!read_only);
+            assert!(yolo);
             assert!(isolate_copy);
-            assert_eq!(confirm_columns, vec!["write_guard".to_string()]);
         }
         other => panic!("expected Session Open, got {other:?}"),
+    }
+
+    // `--yolo` and `--read-only` are mutually exclusive across `run`, `tui`, and `session open`:
+    assert!(Cli::try_parse_from([
+        "portia-cli",
+        "run",
+        "--db",
+        ":memory:",
+        "--read-only",
+        "--yolo",
+        "--prompt",
+        "SELECT 1;"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "portia-cli",
+        "session",
+        "open",
+        "--db",
+        ":memory:",
+        "--read-only",
+        "--yolo"
+    ])
+    .is_err());
+
+    // `session resume` supports `--approve | --deny | --revise <NOTE>` and rejects conflicts:
+    let c_resume_rev = Cli::try_parse_from([
+        "portia-cli",
+        "session",
+        "resume",
+        "s-1",
+        "--revise",
+        "Scope UPDATE to id = 7",
+    ])
+    .unwrap();
+    match c_resume_rev.command {
+        Commands::Session {
+            action:
+                SessionSubcommand::Resume {
+                    session_id, revise, ..
+                },
+            ..
+        } => {
+            assert_eq!(session_id, "s-1");
+            assert_eq!(revise.as_deref(), Some("Scope UPDATE to id = 7"));
+        }
+        other => panic!("expected Session Resume, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from([
+        "portia-cli",
+        "session",
+        "resume",
+        "s-1",
+        "--approve",
+        "--revise",
+        "nope"
+    ])
+    .is_err());
+
+    // Stripped legacy flags and redundant `visible_alias` barnacles (`Stụd #128`) are rejected:
+    for removed in [
+        vec!["portia-cli", "run", "--db", ":memory:", "--confirm-col", "g", "--prompt", "x"],
+        vec!["portia-cli", "run", "--db", ":memory:", "--disambiguate-candidates", "--prompt", "x"],
+        vec!["portia-cli", "session", "open", "--db", ":memory:", "--isolate-db-copy"],
+        vec!["portia-cli", "session", "resume", "s-1", "--select", "0"],
+        vec!["portia-cli", "session", "resume", "s-1", "--choice", "ALLOW"],
+        vec!["portia-cli", "session", "resume", "s-1", "--message", "hi"],
+        vec!["portia-cli", "session", "inspect", "s-1", "--include-token-ids"],
+        vec!["portia-cli", "session", "inspect", "s-1", "--include-captured-norms"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&removed).is_err(),
+            "expected removed flag {:?} to fail CLI parse",
+            removed
+        );
     }
 
     let c_sess_query = Cli::try_parse_from([
@@ -217,15 +290,15 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
 fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
     let runtime = WorkerRuntimeArgs {
         model: "0.8b-base".to_string(),
+        isolate_copy: false,
+        read_only: true,
+        yolo: false,
         model_family: None,
         allow_cartridge_model_mismatch: false,
-        read_only: true,
         max_turns: 4,
         trace_jsonl: None,
         max_write_rows: 10,
         ask_reply: None,
-        confirm_columns: Vec::new(),
-        disambiguate_candidates: false,
         cartridge: None,
         worker_cmd: None,
     };

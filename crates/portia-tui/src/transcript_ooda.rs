@@ -9,65 +9,8 @@ use super::transcript_view::{normalize_plan_text, TranscriptLine};
 use super::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
-use portia_rpc::{is_escape_choice, sanitize_terminal_single_line, sanitize_terminal_text};
-use portia_sql::{
-    extract_ask_interaction_mode, format_ask_payload_for_display, AskInteractionMode,
-    CoroutineStepEffect,
-};
-
-fn push_trace_gui_card(
-    lead_in_prose: &str,
-    question: &str,
-    choices: &[String],
-    direct_header: &str,
-    inner_banner: &str,
-    out: &mut Vec<TranscriptLine>,
-) {
-    let clean_lead = sanitize_terminal_text(lead_in_prose);
-    let clean_q = sanitize_terminal_text(question);
-    let has_prose_lead = !clean_lead.trim().is_empty()
-        && !clean_lead.trim().ends_with('?')
-        && extract_ask_interaction_mode(&clean_lead).is_none();
-    if has_prose_lead {
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            "├─ [OODA: CHAT -> STRUCTURED-GUI] Assistant:",
-        )
-        .color(Color::Green)
-        .weight(Weight::Bold)]));
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│    {clean_lead}"),
-        )
-        .color(Color::White)]));
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            inner_banner,
-        )
-        .color(Color::Yellow)
-        .weight(Weight::Bold)]));
-    } else {
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            direct_header,
-        )
-        .color(Color::Yellow)
-        .weight(Weight::Bold)]));
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│    {clean_q}"),
-        )
-        .color(Color::White)
-        .weight(Weight::Bold)]));
-    }
-    for opt in choices {
-        let clean_opt = sanitize_terminal_single_line(opt);
-        let color = if is_escape_choice(&clean_opt) {
-            Color::Grey
-        } else {
-            Color::Cyan
-        };
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│      • {clean_opt}"),
-        )
-        .color(color)]));
-    }
-}
+use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
+use portia_sql::{format_ask_payload_for_display, CoroutineStepEffect};
 
 pub(super) fn build_ooda_trace_lines(
     state: &TwoPaneTuiState,
@@ -141,18 +84,17 @@ pub(super) fn build_ooda_trace_lines(
                     .trim_matches(|c| c == '<' || c == '>');
                 let step_effect = state.classify_coroutine_step_effect(*turn_index, *mode, payload);
                 let (orient_txt, orient_col) = match (*mode, &step_effect) {
-                    (Mode::Ask, CoroutineStepEffect::SuspendForGuiChoice { .. }) => (
+                    (Mode::Write, CoroutineStepEffect::SuspendForGuiChoice { .. }) => (
                         format!(
-                            "├─ [OODA: ORIENT] Mode: ASK · Structured-GUI (route: <{route_name}>)"
+                            "├─ [OODA: ORIENT] Mode: WRITE · Confirm Breakpoint (route: <{route_name}>)"
                         ),
-                        Color::Magenta,
+                        Color::Yellow,
                     ),
-                    (Mode::Ask, CoroutineStepEffect::YieldToPrompt) => (
-                        format!("├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <{route_name}>)"),
+                    (Mode::Ask, _) => (
+                        format!("├─ [OODA: ORIENT] Mode: ASK (route: <{route_name}>)"),
                         Color::Cyan,
                     ),
-                    (Mode::Ask, CoroutineStepEffect::AutoContinueDb)
-                    | (
+                    (
                         Mode::Probe | Mode::Read | Mode::Write | Mode::Result | Mode::Abstain,
                         CoroutineStepEffect::AutoContinueDb
                         | CoroutineStepEffect::YieldToPrompt
@@ -182,7 +124,7 @@ pub(super) fn build_ooda_trace_lines(
                 ]));
 
                 if !payload.is_empty() {
-                    render_trace_payload(*mode, payload, step_effect, &mut out);
+                    render_trace_payload(*mode, payload, &step_effect, &mut out);
                 }
                 out.push(TranscriptLine::blank());
             }
@@ -204,7 +146,7 @@ pub(super) fn build_ooda_trace_lines(
                     if let Some(msg) = &observation.message {
                         let safe_msg = sanitize_terminal_text(msg);
                         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                            "├─ [OODA: CONFIRM REPLY] You:",
+                            "├─ [OODA: CLARIFICATION REPLY] You:",
                         )
                         .color(Color::Cyan)
                         .weight(Weight::Bold)]));
@@ -216,7 +158,6 @@ pub(super) fn build_ooda_trace_lines(
                 } else if !observation.rows.is_empty() {
                     let (tbl_lines, wrap_tbl) = render_observation_result_lines(
                         observation,
-                        &state.confirm_guard_columns,
                         inner_width,
                         state.expanded_display,
                         state.row_display_limit,
@@ -253,7 +194,7 @@ pub(super) fn build_ooda_trace_lines(
 fn render_trace_payload(
     mode: Mode,
     payload: &str,
-    step_effect: CoroutineStepEffect,
+    step_effect: &CoroutineStepEffect,
     out: &mut Vec<TranscriptLine>,
 ) {
     match mode {
@@ -270,46 +211,24 @@ fn render_trace_payload(
                 )
                 .color(Color::Yellow)]));
             }
-        }
-        Mode::Ask => match step_effect {
-            CoroutineStepEffect::SuspendForGuiChoice {
-                lead_in_prose,
-                gui_mode,
-            } => match gui_mode {
-                AskInteractionMode::StewardPermissionChoice { question, choices } => {
-                    push_trace_gui_card(
-                        &lead_in_prose,
-                        &question,
-                        &choices,
-                        "├─ [OODA: STRUCTURED-GUI -> to_user] Write Confirmation (Select 1):",
-                        "│    Write Confirmation (Select 1):",
-                        out,
-                    );
-                }
-                AskInteractionMode::MultiSelect { question, choices } => {
-                    push_trace_gui_card(
-                        &lead_in_prose,
-                        &question,
-                        &choices,
-                        "├─ [OODA: STRUCTURED-GUI -> to_user] Candidate Disambiguation (Multi-Select):",
-                        "│    Select Candidate Row(s) (<Space> toggle, <Enter> submit):",
-                        out,
-                    );
-                }
-                AskInteractionMode::ConversationalClarify => {}
-            },
-            CoroutineStepEffect::AutoContinueDb | CoroutineStepEffect::YieldToPrompt => {
-                out.push(TranscriptLine::wrapped(vec![
-                    MixedTextContent::new("╰─ [OODA: CHITCHAT -> to_user] Assistant:")
-                        .color(Color::Green)
-                        .weight(Weight::Bold),
-                ]));
-                let formatted_ask = strip_wire_route_tags(&format_ask_payload_for_display(payload));
-                for block in format_user_prose_blocks(&formatted_ask, false) {
-                    out.push(TranscriptLine::wrapped(block));
-                }
+            if matches!(step_effect, CoroutineStepEffect::SuspendForGuiChoice { .. }) {
+                out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                    "│    ⛨ Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)",
+                )
+                .color(Color::Cyan)]));
             }
-        },
+        }
+        Mode::Ask => {
+            out.push(TranscriptLine::wrapped(vec![
+                MixedTextContent::new("╰─ [OODA: ASK -> to_user] Assistant:")
+                    .color(Color::Green)
+                    .weight(Weight::Bold),
+            ]));
+            let formatted_ask = strip_wire_route_tags(&format_ask_payload_for_display(payload));
+            for block in format_user_prose_blocks(&formatted_ask, false) {
+                out.push(TranscriptLine::wrapped(block));
+            }
+        }
         Mode::Result => {
             out.push(TranscriptLine::wrapped(vec![
                 MixedTextContent::new("╰─ [OODA: RESULT -> to_user] Assistant:")

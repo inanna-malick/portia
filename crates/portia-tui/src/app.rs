@@ -4,7 +4,7 @@
 use super::history::{ComposerBuffer, PromptHistory};
 use super::key_dispatch::handle_terminal_event;
 use super::session_actor::{SessionActorHandle, UiToWorkerMsg, WorkerToUiEvent};
-use super::confirm_dock::{is_escape_choice, ActiveAskKind, ActiveAskSession, ConfirmDock};
+use super::confirm_dock::{ActiveAskKind, ActiveAskSession, ConfirmDock};
 use super::theme_chrome::{build_prompt_bar_title, HeaderStatusBar};
 use super::workspace_view::build_composer_spans;
 pub use super::workspace_view::{
@@ -81,13 +81,11 @@ pub fn PortiaTuiApp(
                 WorkerToUiEvent::AskRequested {
                     question,
                     ask_mode,
-                    context_hint,
                     reply_tx,
                 } => {
                     ask_bg.set(Some(ActiveAskSession::from_request(
                         question,
                         ask_mode,
-                        context_hint,
                         reply_tx,
                     )));
                 }
@@ -104,49 +102,13 @@ pub fn PortiaTuiApp(
         }
     });
 
-    let on_select_permission: Handler<usize> = Handler::from(move |idx: usize| {
+    let on_select_write_option: Handler<usize> = Handler::from(move |idx: usize| {
         let mut ask_state = active_ask;
         let mut guard = ask_state.write();
         if let Some(session) = guard.as_mut() {
-            if let ActiveAskKind::Permission { cursor, .. } = &mut session.kind {
+            if let ActiveAskKind::WriteConfirm { cursor, .. } = &mut session.kind {
                 *cursor = idx;
             }
-            if let Some(ans) = session.resolve_enter_choice() {
-                if !matches!(
-                    session.reply_tx.try_send(Some(ans)),
-                    Err(smol::channel::TrySendError::Full(_))
-                ) {
-                    *guard = None;
-                }
-            }
-        }
-    });
-
-    let on_toggle_multi: Handler<usize> = Handler::from(move |idx: usize| {
-        let mut ask_state = active_ask;
-        let mut guard = ask_state.write();
-        if let Some(session) = guard.as_mut() {
-            if let ActiveAskKind::MultiSelect {
-                choices,
-                checked,
-                cursor,
-                custom_text_mode,
-            } = &mut session.kind
-            {
-                *cursor = idx;
-                if choices.get(idx).is_some_and(|c| is_escape_choice(c)) {
-                    *custom_text_mode = true;
-                } else if let Some(slot) = checked.get_mut(idx) {
-                    *slot = !*slot;
-                }
-            }
-        }
-    });
-
-    let on_submit_multi: Handler<()> = Handler::from(move |()| {
-        let mut ask_state = active_ask;
-        let mut guard = ask_state.write();
-        if let Some(session) = guard.as_mut() {
             if let Some(ans) = session.resolve_enter_choice() {
                 if !matches!(
                     session.reply_tx.try_send(Some(ans)),
@@ -198,9 +160,7 @@ pub fn PortiaTuiApp(
                 HeaderStatusBar(state: cur_state)
                 ConfirmDock(
                     ask: cur_ask,
-                    on_select_permission: on_select_permission,
-                    on_toggle_multi: on_toggle_multi,
-                    on_submit_multi: on_submit_multi,
+                    on_select_write_option: on_select_write_option,
                 )
                 View(
                     width: 100pct,
@@ -233,9 +193,7 @@ pub fn PortiaTuiApp(
             left_scroll_handle: Some(left_scroll),
             right_scroll_handle: Some(right_scroll),
             active_ask: cur_ask,
-            on_select_permission: on_select_permission,
-            on_toggle_multi: on_toggle_multi,
-            on_submit_multi: on_submit_multi,
+            on_select_write_option: on_select_write_option,
             status_hint: cur_hint,
         )
     }

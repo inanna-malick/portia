@@ -7,9 +7,9 @@ use anyhow::Result;
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_core::Mode;
 use portia_runtime::{
-    attach_session_error, emit_session_outcome_stderr, AskChitchatPolicy, CaptureRequest,
-    EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeYield,
-    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
+    attach_session_error, emit_session_outcome_stderr, AskChitchatPolicy, AskWidgetKind,
+    CaptureRequest, EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
+    EpisodeYield, SessionOutcomeStatus, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
 };
 use portia_sql::DriverObservation;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,7 +96,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
     mut on_tui_frame: impl FnMut(&TwoPaneTuiState),
     mut on_turn_tui_sync: impl FnMut(&E, Mode, &DriverObservation, &mut TwoPaneTuiState),
 ) -> Result<()>
@@ -252,8 +252,12 @@ where
             };
 
             match yielded {
-                EpisodeYield::AwaitingAsk { ask_payload, .. } => {
-                    let reply = match ask_callback(&ask_payload) {
+                EpisodeYield::AwaitingAsk {
+                    ask_payload,
+                    widget,
+                    ..
+                } => {
+                    let reply = match ask_callback(widget, &ask_payload) {
                         Ok(r) => r,
                         Err(ask_err) => {
                             let surfaced = machine.abort_suspended_ask_with(env, ask_err, |ev| {

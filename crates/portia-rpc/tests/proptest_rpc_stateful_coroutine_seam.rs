@@ -1,11 +1,11 @@
 //! Adversarial `256`-case stateful coroutine shadow-model `proptest` suite for `portia-rpc`:
-//! - Drives randomized `Open | Prompt | ResumeApprove | ResumeInvalidIndex | ResumeCancel |
-//!   QueryRead | QueryWriteAttempt | Inspect | Reset | Close | List` sequences against an
-//!   independent shadow state machine (`G_Model`).
+//! - Drives randomized `Open | Prompt | ResumeApprove | ResumeVeto | ResumeRevise |
+//!   ResumeInvalid | ResumeCancel | QueryRead | QueryWriteAttempt | Inspect | Reset | Close | List`
+//!   sequences against an independent shadow state machine (`G_Model`).
 //! - Verifies typestate commutation (`Prompt` only in `Idle`, `Resume` only in `AwaitingAskReply`),
-//!   conversational chitchat `[MODE: ASK]` completion (`status == "idle"`), `MAX_FLEET_SESSIONS`
-//!   slot conservation even after failed `Open`s, `Esc`-cancel cleanup (`total_tokens_in_kv == 0`),
-//!   and `isolate_db_copy` sandbox unlinking + byte-exact source SQLite preservation.
+//!   out-of-context `[MODE: WRITE]` confirmation (`WriteSqlConfirm` with `sql`, `options: ["ALLOW","DENY"]`,
+//!   `accepts_revision_note: true`), `Approve` / `Veto` / `Revise(note)` / `--yolo` / `read_only`
+//!   semantics, `Esc`-cancel cleanup (`total_tokens_in_kv == 0`), and `isolate_db_copy` sandbox safety.
 
 use portia_rpc::protocol::JsonRpcOutcome;
 use portia_rpc::{RpcServerCliArgs, SessionFleetServer, MAX_FLEET_SESSIONS};
@@ -20,29 +20,38 @@ const STATEFUL_MOCK_WORKER_PY: &str = r#"import json, sys
 def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
     return [(m_tid, f" {m_str}", [m_tid]), (60, "]", [60]), (p_tid, f"{plan}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{tag}", [198, 523])]
 CHITCHAT_SCRIPT = [turn(5574, "ASK", 101, "Greet operator.", 201, "Hello! How can I inspect widgets?", "</to_user>")]
-SELECT_ASK_SCRIPT = [
+WRITE_COLD_SCRIPT = [
     turn(5140, "PROBE", 100, "Inspect widgets.", 200, "DESCRIBE widgets;", "</sql>"),
     turn(18104, "READ", 102, "Read widgets.", 202, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(5574, "ASK", 103, "Confirm bump.", 203, '{"select": "Approve qty bump?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
-    turn(37272, "WRITE", 104, "Bump qty.", 204, "UPDATE widgets SET qty = qty + 1 WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 105, "Done.", 205, '{"updated": 1}', "</to_user>"),
+    turn(37272, "WRITE", 104, "Bump qty on id 1.", 204, "UPDATE widgets SET qty = qty + 1 WHERE id = 1", "</sql>"),
+    turn(18104, "READ", 105, "Verify widgets.", 205, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
+    turn(27604, "RESULT", 106, "Done.", 206, '{"updated": 1}', "</to_user>"),
 ]
-MULTI_ASK_SCRIPT = [
-    turn(5140, "PROBE", 110, "Inspect widgets.", 210, "DESCRIBE widgets;", "</sql>"),
-    turn(18104, "READ", 112, "Read candidates.", 212, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(5574, "ASK", 113, "Pick rows.", 213, '{"multiselect": "Select rows:", "options": ["id=1", "id=2", "None of the above — custom"]}', "</to_user>"),
-    turn(27604, "RESULT", 114, "Reported.", 214, '{"selected": true}', "</to_user>"),
+VETO_FOLLOWUP = [
+    turn(13732, "ABSTAIN", 107, "Respect operator veto.", 207, "Operator vetoed SQL write.", "</to_user>"),
+]
+REVISE_FOLLOWUP = [
+    turn(37272, "WRITE", 108, "Apply revised target id 2.", 208, "UPDATE widgets SET qty = qty + 1 WHERE id = 2", "</sql>"),
+    turn(18104, "READ", 109, "Verify widgets.", 209, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
+    turn(27604, "RESULT", 110, "Done.", 210, '{"updated": 2}', "</to_user>"),
 ]
 sessions = {}
 for line in sys.stdin:
     if not line.strip(): continue
     req = json.loads(line); op = req.get("op"); slot = req.get("kv_slot", "default")
     st = sessions.setdefault(slot, {"script": CHITCHAT_SCRIPT, "t": 0, "k": 0})
-    blob = json.dumps(req)
-    for k, scr in (("trigger_select_warm", SELECT_ASK_SCRIPT[1:]), ("trigger_select_ask", SELECT_ASK_SCRIPT),
-                   ("trigger_multi_warm", MULTI_ASK_SCRIPT[1:]), ("trigger_multi_ask", MULTI_ASK_SCRIPT),
-                   ("trigger_chitchat", CHITCHAT_SCRIPT)):
-        if k in blob: st["script"] = scr; break
+    text = req.get("text", "")
+    if op == "prefill":
+        if "trigger_write_warm" in text:
+            st["script"] = WRITE_COLD_SCRIPT[1:]; st["t"] = 0; st["k"] = 0
+        elif "trigger_write_cold" in text:
+            st["script"] = WRITE_COLD_SCRIPT; st["t"] = 0; st["k"] = 0
+        elif "trigger_chitchat" in text:
+            st["script"] = CHITCHAT_SCRIPT; st["t"] = 0; st["k"] = 0
+        elif '"OperatorVetoed"' in text or "WriteVetoed" in text or "vetoed" in text.lower():
+            st["script"] = VETO_FOLLOWUP; st["t"] = 0; st["k"] = 0
+        elif "only update id = 2" in text:
+            st["script"] = REVISE_FOLLOWUP; st["t"] = 0; st["k"] = 0
     if op == "drop_kv_slot":
         sessions.pop(slot, None); resp = {"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}
     elif op in ("reset_session", "begin_task"):
@@ -69,7 +78,7 @@ struct SharedStatefulFixture {
 fn stateful_fixture() -> &'static SharedStatefulFixture {
     static FIXTURE: OnceLock<SharedStatefulFixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let dir = tempfile::Builder::new().prefix("p13c1-s-").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new().prefix("p13c2-s-").tempdir_in("/tmp").unwrap();
         let source_db = dir.path().join("seed.sqlite");
         SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(source_db.clone()), false)
             .unwrap()
@@ -102,14 +111,14 @@ fn stateful_fixture() -> &'static SharedStatefulFixture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShadowMode {
     Idle,
-    AwaitingSelect,
-    AwaitingMulti,
+    AwaitingWriteConfirm,
 }
 
 #[derive(Debug, Clone)]
 struct ShadowSlot {
     mode: ShadowMode,
     read_only: bool,
+    yolo: bool,
     empty_mem: bool,
     isolated: bool,
     probed: bool,
@@ -118,10 +127,12 @@ struct ShadowSlot {
 
 #[derive(Debug, Clone)]
 enum RpcOp {
-    Open { read_only: bool, isolate_copy: bool, bad_sqlite_emoji: bool },
-    Prompt { slot_pick: usize, script: u8 },
-    ResumeApprove { slot_pick: usize },
-    ResumeInvalidIndex { slot_pick: usize },
+    Open { read_only: bool, yolo: bool, isolate_copy: bool, bad_sqlite_emoji: bool },
+    Prompt { slot_pick: usize, chitchat: bool },
+    ResumeApprove { slot_pick: usize, wire_style: u8 },
+    ResumeVeto { slot_pick: usize, wire_style: u8 },
+    ResumeRevise { slot_pick: usize, explicit_field: bool },
+    ResumeInvalid { slot_pick: usize, bad_style: u8 },
     ResumeCancel { slot_pick: usize },
     QueryRead { slot_pick: usize },
     QueryWriteAttempt { slot_pick: usize },
@@ -133,11 +144,13 @@ enum RpcOp {
 
 fn arb_rpc_op() -> impl Strategy<Value = RpcOp> {
     prop_oneof![
-        (any::<bool>(), any::<bool>(), prop::bool::weighted(0.2))
-            .prop_map(|(read_only, isolate_copy, bad_sqlite_emoji)| RpcOp::Open { read_only, isolate_copy, bad_sqlite_emoji }),
-        (0usize..4, 0u8..3).prop_map(|(slot_pick, script)| RpcOp::Prompt { slot_pick, script }),
-        (0usize..4).prop_map(|slot_pick| RpcOp::ResumeApprove { slot_pick }),
-        (0usize..4).prop_map(|slot_pick| RpcOp::ResumeInvalidIndex { slot_pick }),
+        (any::<bool>(), any::<bool>(), any::<bool>(), prop::bool::weighted(0.15))
+            .prop_map(|(read_only, yolo, isolate_copy, bad_sqlite_emoji)| RpcOp::Open { read_only, yolo, isolate_copy, bad_sqlite_emoji }),
+        (0usize..4, prop::bool::weighted(0.3)).prop_map(|(slot_pick, chitchat)| RpcOp::Prompt { slot_pick, chitchat }),
+        (0usize..4, 0u8..4).prop_map(|(slot_pick, wire_style)| RpcOp::ResumeApprove { slot_pick, wire_style }),
+        (0usize..4, 0u8..3).prop_map(|(slot_pick, wire_style)| RpcOp::ResumeVeto { slot_pick, wire_style }),
+        (0usize..4, any::<bool>()).prop_map(|(slot_pick, explicit_field)| RpcOp::ResumeRevise { slot_pick, explicit_field }),
+        (0usize..4, 0u8..3).prop_map(|(slot_pick, bad_style)| RpcOp::ResumeInvalid { slot_pick, bad_style }),
         (0usize..4).prop_map(|slot_pick| RpcOp::ResumeCancel { slot_pick }),
         (0usize..4).prop_map(|slot_pick| RpcOp::QueryRead { slot_pick }),
         (0usize..4).prop_map(|slot_pick| RpcOp::QueryWriteAttempt { slot_pick }),
@@ -178,16 +191,17 @@ proptest! {
             };
             let req_id = json!(step as u64 + 1);
             match op {
-                RpcOp::Open { read_only, isolate_copy, bad_sqlite_emoji } => {
+                RpcOp::Open { read_only, yolo, isolate_copy, bad_sqlite_emoji } => {
+                    let effective_iso = isolate_copy && !read_only;
                     let db_arg = if bad_sqlite_emoji {
                         "sqlite:🦀_missing_file.sqlite".to_string()
-                    } else if isolate_copy || read_only {
+                    } else if effective_iso || read_only {
                         fx.source_db.display().to_string()
                     } else {
                         ":memory:".to_string()
                     };
                     let resp = server.dispatch_rpc_request(req_id, "session.open", Some(json!({
-                        "db": db_arg, "cartridge": "none", "read_only": read_only, "isolate_db_copy": isolate_copy,
+                        "db": db_arg, "cartridge": "none", "read_only": read_only, "yolo": yolo, "isolate_db_copy": effective_iso,
                     })));
                     if bad_sqlite_emoji || shadow.len() >= dynamic_cap {
                         prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
@@ -196,25 +210,32 @@ proptest! {
                             prop_assert!(false, "expected session.open ok, got {:?}", resp.outcome);
                             unreachable!();
                         };
+                        prop_assert_eq!(&val["yolo"], &json!(yolo));
                         let sid = val["session_id"].as_str().unwrap().to_string();
-                        shadow.insert(sid, ShadowSlot { mode: ShadowMode::Idle, read_only, empty_mem: !isolate_copy && !read_only, isolated: isolate_copy, probed: false, needs_reset: true });
+                        shadow.insert(sid, ShadowSlot {
+                            mode: ShadowMode::Idle,
+                            read_only,
+                            yolo,
+                            empty_mem: !effective_iso && !read_only,
+                            isolated: effective_iso,
+                            probed: false,
+                            needs_reset: true,
+                        });
                     }
                 }
-                RpcOp::Prompt { slot_pick, script } => {
+                RpcOp::Prompt { slot_pick, chitchat } => {
                     let sid = pick_id(&shadow, slot_pick);
                     let warm = shadow.get(&sid).is_some_and(|s| !s.needs_reset && s.probed);
-                    let marker = match (script, warm) {
-                        (0, _) => "trigger_chitchat",
-                        (1, true) => "trigger_select_warm",
-                        (1, false) => "trigger_select_ask",
-                        (_, true) => "trigger_multi_warm",
-                        (_, false) => "trigger_multi_ask",
+                    let marker = match (chitchat, warm) {
+                        (true, _) => "trigger_chitchat",
+                        (false, true) => "trigger_write_warm",
+                        (false, false) => "trigger_write_cold",
                     };
                     let resp = server.dispatch_rpc_request(req_id, "session.prompt", Some(json!({"session_id": sid, "prompt": marker})));
                     match shadow.get_mut(&sid) {
                         Some(st) if st.mode == ShadowMode::Idle => {
                             if st.needs_reset { st.probed = false; st.needs_reset = false; }
-                            if st.empty_mem && script != 0 {
+                            if !chitchat && (st.empty_mem || st.read_only) {
                                 prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
                                 st.needs_reset = true;
                             } else {
@@ -222,46 +243,106 @@ proptest! {
                                     prop_assert!(false, "Idle prompt must succeed: {:?}", resp.outcome);
                                     unreachable!();
                                 };
-                                match script {
-                                    0 => prop_assert_eq!(val["status"].as_str(), Some("completed")),
-                                    1 => { prop_assert_eq!(val["status"].as_str(), Some("awaiting_ask_reply")); st.probed = true; st.mode = ShadowMode::AwaitingSelect; }
-                                    _ => { prop_assert_eq!(val["status"].as_str(), Some("awaiting_ask_reply")); st.probed = true; st.mode = ShadowMode::AwaitingMulti; }
+                                if chitchat {
+                                    prop_assert_eq!(val["status"].as_str(), Some("completed"));
+                                } else if st.yolo {
+                                    prop_assert_eq!(val["status"].as_str(), Some("completed"));
+                                    prop_assert_eq!(&val["writes_committed"], &json!(1));
+                                    st.probed = true;
+                                } else {
+                                    prop_assert_eq!(val["status"].as_str(), Some("awaiting_ask_reply"));
+                                    prop_assert_eq!(val["sql"].as_str(), Some("UPDATE widgets SET qty = qty + 1 WHERE id = 1"));
+                                    prop_assert_eq!(&val["options"], &json!(["ALLOW", "DENY"]));
+                                    prop_assert_eq!(&val["accepts_revision_note"], &json!(true));
+                                    prop_assert_eq!(&val["breakpoint"]["widget"], &json!("write_sql_confirm"));
+                                    st.probed = true;
+                                    st.mode = ShadowMode::AwaitingWriteConfirm;
                                 }
                             }
                         }
                         _ => prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_))),
                     }
                 }
-                RpcOp::ResumeApprove { slot_pick } => {
+                RpcOp::ResumeApprove { slot_pick, wire_style } => {
                     let sid = pick_id(&shadow, slot_pick);
-                    let params = match shadow.get(&sid).map(|s| &s.mode) {
-                        Some(ShadowMode::AwaitingMulti) => json!({"session_id": sid, "selected_indices": [0]}),
+                    let params = match wire_style % 4 {
+                        0 => json!({"session_id": sid, "choice": "ALLOW"}),
+                        1 => json!({"session_id": sid, "index": 0}),
+                        2 => json!({"session_id": sid, "reply": "ALLOW"}),
                         _ => json!({"session_id": sid, "decision": "ALLOW"}),
                     };
                     let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
                     match shadow.get_mut(&sid) {
-                        Some(st) if st.mode != ShadowMode::Idle => {
-                            if st.mode == ShadowMode::AwaitingSelect && st.read_only {
-                                prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
-                                st.needs_reset = true;
-                            } else {
-                                prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Result(_)), "resume failed: {:?}", resp.outcome);
-                            }
+                        Some(st) if st.mode == ShadowMode::AwaitingWriteConfirm => {
+                            let JsonRpcOutcome::Result(val) = resp.outcome else {
+                                prop_assert!(false, "approve failed: {:?}", resp.outcome);
+                                unreachable!();
+                            };
+                            prop_assert_eq!(val["status"].as_str(), Some("completed"));
+                            prop_assert_eq!(&val["writes_committed"], &json!(1));
                             st.mode = ShadowMode::Idle;
                         }
                         _ => prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_))),
                     }
                 }
-                RpcOp::ResumeInvalidIndex { slot_pick } => {
+                RpcOp::ResumeVeto { slot_pick, wire_style } => {
                     let sid = pick_id(&shadow, slot_pick);
-                    let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(json!({"session_id": sid, "selected_indices": [99]})));
+                    let params = match wire_style % 3 {
+                        0 => json!({"session_id": sid, "choice": "DENY"}),
+                        1 => json!({"session_id": sid, "index": 1}),
+                        _ => json!({"session_id": sid, "reply": "DENY"}),
+                    };
+                    let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
+                    match shadow.get_mut(&sid) {
+                        Some(st) if st.mode == ShadowMode::AwaitingWriteConfirm => {
+                            let JsonRpcOutcome::Result(val) = resp.outcome else {
+                                prop_assert!(false, "veto failed: {:?}", resp.outcome);
+                                unreachable!();
+                            };
+                            prop_assert_eq!(val["status"].as_str(), Some("abstained"));
+                            prop_assert_eq!(&val["writes_committed"], &json!(0));
+                            prop_assert_eq!(&val["write_confirm_state"], &json!("operator_vetoed"));
+                            st.mode = ShadowMode::Idle;
+                        }
+                        _ => prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_))),
+                    }
+                }
+                RpcOp::ResumeRevise { slot_pick, explicit_field } => {
+                    let sid = pick_id(&shadow, slot_pick);
+                    let params = if explicit_field {
+                        json!({"session_id": sid, "revise": "only update id = 2"})
+                    } else {
+                        json!({"session_id": sid, "reply": "REVISE: only update id = 2"})
+                    };
+                    let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
+                    match shadow.get_mut(&sid) {
+                        Some(st) if st.mode == ShadowMode::AwaitingWriteConfirm => {
+                            let JsonRpcOutcome::Result(val) = resp.outcome else {
+                                prop_assert!(false, "revise failed: {:?}", resp.outcome);
+                                unreachable!();
+                            };
+                            prop_assert_eq!(val["status"].as_str(), Some("awaiting_ask_reply"));
+                            prop_assert_eq!(val["sql"].as_str(), Some("UPDATE widgets SET qty = qty + 1 WHERE id = 2"));
+                            st.mode = ShadowMode::AwaitingWriteConfirm;
+                        }
+                        _ => prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_))),
+                    }
+                }
+                RpcOp::ResumeInvalid { slot_pick, bad_style } => {
+                    let sid = pick_id(&shadow, slot_pick);
+                    let params = match bad_style % 3 {
+                        0 => json!({"session_id": sid, "index": 99}),
+                        1 => json!({"session_id": sid, "choice": "BOGUS"}),
+                        _ => json!({"session_id": sid, "reply": "REVISE:   "}),
+                    };
+                    let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
                     prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
                 }
                 RpcOp::ResumeCancel { slot_pick } => {
                     let sid = pick_id(&shadow, slot_pick);
                     let resp = server.dispatch_rpc_request(req_id.clone(), "session.resume", Some(json!({"session_id": sid, "cancel": true})));
                     match shadow.get_mut(&sid) {
-                        Some(st) if st.mode != ShadowMode::Idle => {
+                        Some(st) if st.mode == ShadowMode::AwaitingWriteConfirm => {
                             let JsonRpcOutcome::Result(val) = resp.outcome else {
                                 prop_assert!(false, "cancel failed: {:?}", resp.outcome);
                                 unreachable!();

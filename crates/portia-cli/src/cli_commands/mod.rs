@@ -10,7 +10,6 @@ pub mod run_repl;
 pub mod session_cmd;
 pub mod session_init;
 
-use crate::driver::AskDecision;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -20,7 +19,7 @@ pub use compile_cmds::{
 };
 pub use line_input::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
-    read_interactive_ask_reply_from_reader_with_kind, LineInputFrontend, ReplCommand,
+    read_interactive_ask_reply_from_reader_with_mode, LineInputFrontend, ReplCommand,
 };
 pub use ooda_format::format_human_readable_session_events;
 #[cfg(feature = "tui")]
@@ -35,7 +34,7 @@ pub use session_init::spawn_configured_worker;
     name = "portia-cli",
     version,
     about = "Run Qwen3.5 database tasks with compiled weight cartridges against SQLite, PostgreSQL, and MySQL databases",
-    after_help = "Application Commands (run, inspect, repl, tui, session, rpc):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db postgres://user:pass@localhost:5432/ops --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db mysql://user:pass@localhost:3306/levain\n  portia-cli session open --db examples/bgp_incidents.sqlite --read-only\n  portia-cli rpc --stdio\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
+    after_help = "Application Commands (run, inspect, repl, tui, session, rpc):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db postgres://user:pass@localhost:5432/ops --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db mysql://user:pass@localhost:3306/levain\n  portia-cli session open --db examples/bgp_incidents.sqlite --isolate-copy\n  portia-cli rpc --stdio\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -49,33 +48,33 @@ pub struct WorkerRuntimeArgs {
     /// local snapshot path (`Qwen/Qwen3.5-0.8B-Base`, `Qwen/Qwen3.5-2B-Base`, `Qwen/Qwen3.5-4B-Base`, `Qwen/Qwen3.5-9B-Base`).
     #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
     pub model: String,
-    /// Canonical checkpoint identity for local directories without provenance metadata.
+    /// Clone a local SQLite database into a disposable `VACUUM INTO` sandbox before running.
     #[arg(long)]
-    pub model_family: Option<String>,
-    /// Permit deliberate cross-family transfer; tensor and schema validation remain mandatory.
-    #[arg(long)]
-    pub allow_cartridge_model_mismatch: bool,
+    pub isolate_copy: bool,
     /// Open the database in strict read-only mode and block all `WRITE` mutations.
     #[arg(long)]
     pub read_only: bool,
+    /// Execute `[MODE: WRITE]` statements directly without out-of-context operator confirmation.
+    #[arg(long, conflicts_with = "read_only")]
+    pub yolo: bool,
+    /// Canonical checkpoint identity for local directories without provenance metadata.
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
+    pub model_family: Option<String>,
+    /// Permit deliberate cross-family transfer; tensor and schema validation remain mandatory.
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
+    pub allow_cartridge_model_mismatch: bool,
     /// Maximum turns per task before stopping with a turn-limit error.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 64, help_heading = "Builder & Runtime Overrides")]
     pub max_turns: usize,
     /// Append complete task/turn/diagnostic receipts as JSON Lines.
-    #[arg(long)]
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub trace_jsonl: Option<PathBuf>,
     /// Maximum rows a single `WRITE` statement may modify before automatic `SAVEPOINT` rollback.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 100, help_heading = "Builder & Runtime Overrides")]
     pub max_write_rows: usize,
-    /// Canned confirmation reply (`ALLOW` or `DENY`) for `[MODE: ASK]` prompts in non-interactive runs.
-    #[arg(long, value_enum, ignore_case = true)]
-    pub ask_reply: Option<AskDecision>,
-    /// Explicit write-confirmation guard column binding (`col_name` or `table.col_name`; repeatable).
-    #[arg(long = "confirm-col")]
-    pub confirm_columns: Vec<String>,
-    /// Enable multi-row candidate disambiguation prompts on `[MODE: ASK]` when a read matches multiple rows.
-    #[arg(long)]
-    pub disambiguate_candidates: bool,
+    /// Canned reply (`ALLOW`, `DENY`, `REVISE: <note>`, or clarification text) for non-interactive runs.
+    #[arg(long, help_heading = "Builder & Runtime Overrides")]
+    pub ask_reply: Option<String>,
     /// Optional path to a compiled cartridge JSON bundle or `none` for unpatched `W_0`.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub cartridge: Option<PathBuf>,
@@ -153,10 +152,6 @@ pub enum Commands {
         regime_json: Option<PathBuf>,
         #[arg(long)]
         read_only: bool,
-        #[arg(long = "confirm-col")]
-        confirm_columns: Vec<String>,
-        #[arg(long = "lock-col")]
-        lock_columns: Vec<String>,
         #[arg(long, default_value_t = false)]
         schema_disclosed: bool,
         #[arg(long, default_value_t = false)]

@@ -1,38 +1,23 @@
-//! Structured `[MODE: ASK]` breakpoint form (`AskBreakpointView`), `context_hint` synthesis,
-//! and algebraic reply/cancel resolution (`SuspendedAskResolution`) for `portia-rpc`.
+//! Out-of-context `[MODE: WRITE]` confirmation (`WriteSqlConfirm`) and `[MODE: ASK]`
+//! clarification (`ConversationalClarify`) breakpoint views (`AskBreakpointView`) and
+//! algebraic `session.resume` reply resolution (`SuspendedAskResolution`) for `portia-rpc`.
 
-use super::types::{
-    ask_interaction_mode_slug, ask_prompt_kind_wire_str, ResumeSessionArgs, SuspendedAskState,
-};
+use super::types::{ask_interaction_mode_slug, ResumeSessionArgs, SuspendedAskState};
 use anyhow::{bail, Result};
+use portia_core::WriteConfirmReply;
 use portia_sql::{
-    format_ask_context_hint, format_ask_payload_for_display, AskInteractionMode, AskPromptKind,
-    LiveSqlSessionDriver,
+    format_ask_payload_for_display, parse_clarification_reply, AskInteractionMode,
 };
 use serde::Serialize;
 
-/// Return `true` when `opt` represents the `"None of the above / Other"` custom-text escape choice.
-#[must_use]
-pub fn is_escape_choice(opt: &str) -> bool {
-    let lower = opt.trim().to_ascii_lowercase();
-    lower.starts_with("none of the above") || lower.starts_with("other")
-}
+pub const WRITE_CONFIRM_OPTIONS: [&str; 2] = ["ALLOW", "DENY"];
 
 /// Interactive widget classification emitted inside [`AskBreakpointView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AskBreakpointWidgetKind {
-    PermissionButtons,
-    MultiSelectCheckboxes,
+    WriteSqlConfirm,
     FreeTextInput,
-}
-
-/// One selectable button or checkbox entry inside [`AskBreakpointView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AskBreakpointOption {
-    pub index: usize,
-    pub label: String,
-    pub is_custom_escape: bool,
 }
 
 /// Complete JSON breakpoint representation emitted on `"status": "awaiting_ask_reply"`.
@@ -40,80 +25,52 @@ pub struct AskBreakpointOption {
 pub struct AskBreakpointView {
     pub prompt_kind: &'static str,
     pub interaction_mode: &'static str,
-    pub question: String,
-    pub choices: Vec<String>,
-    pub raw_payload: String,
-    pub context_hint: Option<String>,
     pub widget: AskBreakpointWidgetKind,
-    pub allow_multiple: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    pub question: String,
+    pub options: Vec<String>,
+    pub accepts_revision_note: bool,
     pub allow_custom_text: bool,
-    pub options: Vec<AskBreakpointOption>,
+    pub raw_payload: String,
     pub reply_instructions: String,
 }
 
 impl AskBreakpointView {
     #[must_use]
-    pub fn build(
-        prompt_kind: AskPromptKind,
-        mode: &AskInteractionMode,
-        raw_payload: &str,
-        context_hint: Option<String>,
-    ) -> Self {
-        let (question, choices, widget, allow_multiple, reply_instructions) = match mode {
-            AskInteractionMode::StewardPermissionChoice { question, choices } => (
-                question.clone(),
-                choices.clone(),
-                AskBreakpointWidgetKind::PermissionButtons,
-                false,
-                "Call session.resume with decision ('ALLOW' | 'DENY'), selected_indices ([idx]), selected_choices ([label]), message (custom text), or cancel: true.".to_string(),
-            ),
-            AskInteractionMode::MultiSelect { question, choices } => (
-                question.clone(),
-                choices.clone(),
-                AskBreakpointWidgetKind::MultiSelectCheckboxes,
-                true,
-                "Call session.resume with selected_indices ([i, j, ...]), selected_choices ([label, ...]), message (custom text when picking escape option), or cancel: true.".to_string(),
-            ),
-            AskInteractionMode::ConversationalClarify => (
-                format_ask_payload_for_display(raw_payload),
-                Vec::new(),
-                AskBreakpointWidgetKind::FreeTextInput,
-                false,
-                "Call session.resume with message (clarification text) or cancel: true to abort the turn.".to_string(),
-            ),
-        };
-        let options = choices
-            .iter()
-            .enumerate()
-            .map(|(index, label)| AskBreakpointOption {
-                index,
-                label: label.clone(),
-                is_custom_escape: is_escape_choice(label),
-            })
-            .collect();
-        Self {
-            prompt_kind: ask_prompt_kind_wire_str(prompt_kind),
-            interaction_mode: ask_interaction_mode_slug(mode),
-            question,
-            choices,
-            raw_payload: raw_payload.trim().to_string(),
-            context_hint,
-            widget,
-            allow_multiple,
-            allow_custom_text: true,
-            options,
-            reply_instructions,
+    pub fn build(mode: &AskInteractionMode, raw_payload: &str) -> Self {
+        match mode {
+            AskInteractionMode::WriteSqlConfirm { sql } => Self {
+                prompt_kind: "write_confirm",
+                interaction_mode: ask_interaction_mode_slug(mode),
+                widget: AskBreakpointWidgetKind::WriteSqlConfirm,
+                sql: Some(sql.clone()),
+                question: format!("Confirm SQL write execution:\n{sql}"),
+                options: WRITE_CONFIRM_OPTIONS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                accepts_revision_note: true,
+                allow_custom_text: true,
+                raw_payload: raw_payload.trim().to_string(),
+                reply_instructions: "Call session.resume with choice/decision ('ALLOW' | 'DENY'), index (0 | 1), revise/reply/message ('REVISE: <note>' or free-text revision note), or cancel: true.".to_string(),
+            },
+            AskInteractionMode::ConversationalClarify => Self {
+                prompt_kind: "clarification",
+                interaction_mode: ask_interaction_mode_slug(mode),
+                widget: AskBreakpointWidgetKind::FreeTextInput,
+                sql: None,
+                question: format_ask_payload_for_display(raw_payload),
+                options: Vec::new(),
+                accepts_revision_note: false,
+                allow_custom_text: true,
+                raw_payload: raw_payload.trim().to_string(),
+                reply_instructions:
+                    "Call session.resume with reply/message (clarification text) or cancel: true to abort the turn."
+                        .to_string(),
+            },
         }
     }
-}
-
-/// Compute `context_hint` via [`portia_sql::format_ask_context_hint`].
-#[must_use]
-pub fn build_ask_context_hint(
-    driver: &LiveSqlSessionDriver,
-    confirm_columns: &[String],
-) -> Option<String> {
-    format_ask_context_hint(confirm_columns, driver.session_last_read_rows())
 }
 
 /// Validated action when `session.resume` is called in `SessionRunState::AwaitingAskReply`.
@@ -133,138 +90,179 @@ pub fn resolve_suspended_ask_input(
         return Ok(SuspendedAskResolution::CancelTurn);
     }
 
-    if let Some(ref raw_dec) = args.decision {
-        let upper = raw_dec.trim().to_ascii_uppercase();
-        if upper == "ALLOW" {
-            return Ok(SuspendedAskResolution::SubmitWireReply("ALLOW".to_string()));
-        } else if upper == "DENY" {
-            return Ok(SuspendedAskResolution::SubmitWireReply("DENY".to_string()));
-        }
-        bail!("invalid decision {raw_dec:?}: expected 'ALLOW' or 'DENY'");
+    match &suspended.interaction_mode {
+        AskInteractionMode::WriteSqlConfirm { .. } => resolve_write_sql_confirm_input(args),
+        AskInteractionMode::ConversationalClarify => resolve_conversational_clarify_input(args),
     }
-
-    let custom_msg = args
-        .message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if args.selected_indices.is_some() || args.selected_choices.is_some() {
-        return resolve_structured_selection(&suspended.breakpoint, args, custom_msg);
-    }
-
-    let Some(msg) = custom_msg else {
-        bail!(
-            "empty [MODE: ASK] reply; provide decision, selected_indices, selected_choices, message, or cancel: true"
-        );
-    };
-    Ok(SuspendedAskResolution::SubmitWireReply(msg.to_string()))
 }
 
-fn resolve_structured_selection(
-    bp: &AskBreakpointView,
-    args: &ResumeSessionArgs,
-    custom_msg: Option<&str>,
-) -> Result<SuspendedAskResolution> {
-    let available = &bp.choices;
-    if available.is_empty() {
-        bail!(
-            "current [MODE: ASK] prompt uses widget 'free_text_input' with 0 selectable options; pass 'message' instead"
-        );
+fn format_revision_wire_reply(raw_note: &str) -> Result<String> {
+    let trimmed = raw_note.trim();
+    if trimmed.is_empty() {
+        bail!("empty revision note in session.resume");
+    }
+    let body = match trimmed.split_once(':') {
+        Some((prefix, rest)) if prefix.trim().eq_ignore_ascii_case("REVISE") => rest.trim(),
+        _ => trimmed,
+    };
+    if body.is_empty() {
+        bail!("empty revision note after 'REVISE:' prefix");
+    }
+    Ok(format!("REVISE: {body}"))
+}
+
+fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<SuspendedAskResolution> {
+    if let (Some(d), Some(c)) = (&args.decision, &args.choice) {
+        if !d.trim().eq_ignore_ascii_case(c.trim()) {
+            bail!("conflicting 'decision' ({d:?}) and 'choice' ({c:?}) in session.resume");
+        }
+    }
+    if let (Some(r), Some(m)) = (&args.reply, &args.message) {
+        if r.trim() != m.trim() {
+            bail!("conflicting 'reply' ({r:?}) and 'message' ({m:?}) in session.resume");
+        }
     }
 
-    let mut picked_indices: Vec<usize> = Vec::new();
+    if let Some(ref raw_revise) = args.revise {
+        if args.decision.is_some()
+            || args.choice.is_some()
+            || args.index.is_some()
+            || args.selected_indices.is_some()
+            || args.selected_choices.is_some()
+        {
+            bail!("'revise' cannot be combined with 'decision', 'choice', or option index selection");
+        }
+        return Ok(SuspendedAskResolution::SubmitWireReply(
+            format_revision_wire_reply(raw_revise)?,
+        ));
+    }
+
+    if let Some(raw_dec) = args.decision.as_deref().or(args.choice.as_deref()) {
+        if args.index.is_some()
+            || args.selected_indices.is_some()
+            || args.selected_choices.is_some()
+        {
+            bail!("'decision'/'choice' cannot be combined with 'index'/'selected_indices'/'selected_choices'");
+        }
+        let trimmed = raw_dec.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if matches!(upper.as_str(), "ALLOW" | "APPROVE") {
+            return Ok(SuspendedAskResolution::SubmitWireReply("ALLOW".to_string()));
+        }
+        if matches!(upper.as_str(), "DENY" | "VETO" | "REJECT") {
+            return Ok(SuspendedAskResolution::SubmitWireReply("DENY".to_string()));
+        }
+        if trimmed
+            .split_once(':')
+            .is_some_and(|(p, _)| p.trim().eq_ignore_ascii_case("REVISE"))
+        {
+            return Ok(SuspendedAskResolution::SubmitWireReply(
+                format_revision_wire_reply(trimmed)?,
+            ));
+        }
+        bail!("invalid choice/decision {raw_dec:?}: expected 'ALLOW' or 'DENY'");
+    }
+
+    if args.index.is_some()
+        || args.selected_indices.is_some()
+        || args.selected_choices.is_some()
+    {
+        return resolve_write_confirm_option_index(args);
+    }
+
+    if let Some(raw_reply) = args.reply.as_deref().or(args.message.as_deref()) {
+        let wire = match WriteConfirmReply::parse(raw_reply)? {
+            WriteConfirmReply::Approve => "ALLOW".to_string(),
+            WriteConfirmReply::Veto => "DENY".to_string(),
+            WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
+        };
+        return Ok(SuspendedAskResolution::SubmitWireReply(wire));
+    }
+
+    bail!(
+        "empty WriteSqlConfirm reply; provide choice/decision ('ALLOW'|'DENY'), index (0|1), reply/message/revise, or cancel: true"
+    )
+}
+
+fn resolve_write_confirm_option_index(args: &ResumeSessionArgs) -> Result<SuspendedAskResolution> {
+    let mut picked: Vec<usize> = Vec::new();
+    if let Some(idx) = args.index {
+        if idx >= WRITE_CONFIRM_OPTIONS.len() {
+            bail!(
+                "index {idx} is out of range (valid options: 0='ALLOW', 1='DENY')"
+            );
+        }
+        picked.push(idx);
+    }
     if let Some(ref indices) = args.selected_indices {
+        if indices.is_empty() {
+            bail!("selected_indices must select exactly one option (0='ALLOW' or 1='DENY')");
+        }
         for &idx in indices {
-            if idx >= available.len() {
+            if idx >= WRITE_CONFIRM_OPTIONS.len() {
                 bail!(
-                    "selected_indices entry {idx} is out of range (valid option indices: 0..{})",
-                    available.len()
+                    "selected_indices entry {idx} is out of range (valid options: 0..{})",
+                    WRITE_CONFIRM_OPTIONS.len()
                 );
             }
-            if !picked_indices.contains(&idx) {
-                picked_indices.push(idx);
+            if !picked.contains(&idx) {
+                picked.push(idx);
             }
         }
     }
     if let Some(ref labels) = args.selected_choices {
+        if labels.is_empty() {
+            bail!("selected_choices must select exactly one option ('ALLOW' or 'DENY')");
+        }
         for raw_label in labels {
             let needle = raw_label.trim();
-            let matched_idx = available
+            let matched = WRITE_CONFIRM_OPTIONS
                 .iter()
-                .position(|c| c.trim() == needle)
-                .or_else(|| {
-                    available
-                        .iter()
-                        .position(|c| c.trim().eq_ignore_ascii_case(needle))
-                })
+                .position(|opt| opt.eq_ignore_ascii_case(needle))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "selected_choices entry {raw_label:?} does not match any option in {available:?}"
+                        "selected_choices entry {raw_label:?} does not match {:?}",
+                        WRITE_CONFIRM_OPTIONS
                     )
                 })?;
-            if !picked_indices.contains(&matched_idx) {
-                picked_indices.push(matched_idx);
+            if !picked.contains(&matched) {
+                picked.push(matched);
             }
         }
     }
-
-    if picked_indices.is_empty() {
-        if let Some(msg) = custom_msg {
-            return Ok(SuspendedAskResolution::SubmitWireReply(msg.to_string()));
-        }
-        bail!("selected_indices / selected_choices must select at least one option");
-    }
-
-    if !bp.allow_multiple && picked_indices.len() > 1 {
+    if picked.len() != 1 {
         bail!(
-            "widget {:?} accepts at most 1 option, but {} options were selected",
-            bp.widget,
-            picked_indices.len()
+            "WriteSqlConfirm accepts exactly 1 option, got {} selections",
+            picked.len()
         );
-    }
-
-    let mut non_escape_labels: Vec<String> = Vec::new();
-    let mut picked_escape = false;
-    for idx in picked_indices {
-        let opt = &available[idx];
-        if is_escape_choice(opt) {
-            picked_escape = true;
-        } else {
-            non_escape_labels.push(normalize_option_wire_label(bp.widget, opt));
-        }
-    }
-
-    if picked_escape && non_escape_labels.is_empty() && custom_msg.is_none() {
-        bail!(
-            "custom escape option ('None of the above' / 'Other') selected without custom text; also pass non-empty 'message'"
-        );
-    }
-
-    if let Some(msg) = custom_msg {
-        if non_escape_labels.is_empty() {
-            return Ok(SuspendedAskResolution::SubmitWireReply(msg.to_string()));
-        }
-        non_escape_labels.push(msg.to_string());
     }
     Ok(SuspendedAskResolution::SubmitWireReply(
-        non_escape_labels.join("; "),
+        WRITE_CONFIRM_OPTIONS[picked[0]].to_string(),
     ))
 }
 
-fn normalize_option_wire_label(widget: AskBreakpointWidgetKind, opt: &str) -> String {
-    match widget {
-        AskBreakpointWidgetKind::PermissionButtons => {
-            let upper = opt.trim().to_ascii_uppercase();
-            if upper.starts_with("ALLOW") {
-                "ALLOW".to_string()
-            } else if upper.starts_with("DENY") {
-                "DENY".to_string()
-            } else {
-                opt.trim().to_string()
-            }
-        }
-        AskBreakpointWidgetKind::MultiSelectCheckboxes
-        | AskBreakpointWidgetKind::FreeTextInput => opt.trim().to_string(),
+fn resolve_conversational_clarify_input(
+    args: &ResumeSessionArgs,
+) -> Result<SuspendedAskResolution> {
+    if args.decision.is_some()
+        || args.choice.is_some()
+        || args.revise.is_some()
+        || args.index.is_some()
+        || args.selected_indices.is_some()
+        || args.selected_choices.is_some()
+    {
+        bail!(
+            "current [MODE: ASK] prompt uses widget 'free_text_input' with 0 selectable options; pass 'reply'/'message' instead"
+        );
     }
+    if let (Some(r), Some(m)) = (&args.reply, &args.message) {
+        if r.trim() != m.trim() {
+            bail!("conflicting 'reply' ({r:?}) and 'message' ({m:?}) in session.resume");
+        }
+    }
+    let Some(raw_msg) = args.reply.as_deref().or(args.message.as_deref()) else {
+        bail!("empty [MODE: ASK] reply; provide 'reply'/'message' or 'cancel: true'");
+    };
+    let clarification = parse_clarification_reply(raw_msg)?;
+    Ok(SuspendedAskResolution::SubmitWireReply(clarification))
 }

@@ -5,13 +5,13 @@ use crate::model_identity::ModelIdentityError;
 #[cfg(feature = "tui")]
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, WriteConfirmState};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 #[test]
-fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisions() {
+fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_confirm_decisions() {
     let insert_obs = DriverObservation::ok_write(
         "obs-0001",
         1,
@@ -20,7 +20,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         Some(ObservationOperation::SqlWrite(
             portia_sql::SqlWriteOp::Insert,
         )),
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     );
     let insert_wire = format_driver_observation_for_worker(&insert_obs).unwrap();
     assert!(insert_wire.contains("\"operation\":\"INSERT\""));
@@ -39,46 +39,40 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         vec!["fn_name".to_string()],
         vec![vec![serde_json::json!("step_01")]],
         Some(ObservationOperation::Ast(AstOperation::ReadFn)),
-        StewardAuthState::PendingAsk,
+        WriteConfirmState::Ready,
     );
     let ast_read_wire = format_driver_observation_for_worker(&ast_read_obs).unwrap();
     assert!(ast_read_wire.contains("\"purpose\":\"AST_READ_FN\""));
-    assert!(ast_read_wire.contains("\"steward_auth\":\"pending_ask\""));
 
-    // Verify "no" and "not approved" in Mode::Ask are encoded as "decision":"DENY","status":"DENIED":
-    let deny_no_obs = DriverObservation::ok_ask(
+    let veto_obs = DriverObservation::ok_write_vetoed(
         "obs-0002",
         0,
         BTreeMap::new(),
-        vec![],
-        vec![],
-        0,
-        Some("no".to_string()),
-        Some(parse_ask_user_reply("no").unwrap()),
-        StewardAuthState::Denied,
+        Some(ObservationOperation::SqlWrite(
+            portia_sql::SqlWriteOp::Update,
+        )),
     );
-    let deny_no_wire = format_driver_observation_for_worker(&deny_no_obs).unwrap();
-    assert!(deny_no_wire.contains("\"decision\":\"DENY\""));
-    assert!(deny_no_wire.contains("\"status\":\"DENIED\""));
-    assert!(deny_no_wire.contains("\"steward_auth\":\"denied\""));
+    assert_eq!(veto_obs.write_confirm, WriteConfirmState::OperatorVetoed);
+    let veto_wire = format_driver_observation_for_worker(&veto_obs).unwrap();
+    assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));
+    assert!(veto_wire.contains("\"rows_affected\":0"));
 
-    let deny_not_approved_obs = DriverObservation::ok_ask(
-        "obs-0002",
+    let revise_obs = DriverObservation::ok_write_revised(
+        "obs-0003",
         0,
         BTreeMap::new(),
-        vec![],
-        vec![],
-        0,
-        Some("DENY: not approved".to_string()),
-        None, // also test fallback through parse_ask_user_reply
-        StewardAuthState::Denied,
+        Some(ObservationOperation::SqlWrite(
+            portia_sql::SqlWriteOp::Update,
+        )),
+        "Scope UPDATE to wallet_id = 102".to_string(),
     );
-    let deny_na_wire = format_driver_observation_for_worker(&deny_not_approved_obs).unwrap();
-    assert!(deny_na_wire.contains("\"decision\":\"DENY\""));
-    assert!(deny_na_wire.contains("\"status\":\"DENIED\""));
+    assert_eq!(revise_obs.write_confirm, WriteConfirmState::Ready);
+    let revise_wire = format_driver_observation_for_worker(&revise_obs).unwrap();
+    assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
+    assert!(revise_wire.contains("\"operator_note\":\"Scope UPDATE to wallet_id = 102\""));
 
     let clarify_obs = DriverObservation::ok_ask(
-        "obs-0002",
+        "obs-0004",
         0,
         BTreeMap::new(),
         vec![],
@@ -88,16 +82,15 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         Some(AskUserReply::Clarification {
             clarification: "wallet 102".to_string(),
         }),
-        StewardAuthState::PendingAsk,
+        WriteConfirmState::Ready,
     );
     let clarify_wire = format_driver_observation_for_worker(&clarify_obs).unwrap();
     assert!(clarify_wire.contains("\"clarification\":\"wallet 102\""));
     assert!(clarify_wire.contains("\"status\":\"CLARIFIED\""));
-    assert!(clarify_wire.contains("\"steward_auth\":\"pending_ask\""));
 
     // Verify comma-joined multi-select replies and JSON `{"clarification": ...}` / `{"selected": [...]}`:
     let multi_clar_obs = DriverObservation::ok_ask(
-        "obs-0002",
+        "obs-0005",
         0,
         BTreeMap::new(),
         vec![],
@@ -105,7 +98,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         0,
         Some("101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)".to_string()),
         None,
-        StewardAuthState::PendingAsk,
+        WriteConfirmState::Ready,
     );
     let multi_wire = format_driver_observation_for_worker(&multi_clar_obs).unwrap();
     assert!(multi_wire.contains(
@@ -114,7 +107,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
     assert!(multi_wire.contains("\"status\":\"CLARIFIED\""));
 
     let json_multi_obs = DriverObservation::ok_ask(
-        "obs-0002",
+        "obs-0006",
         0,
         BTreeMap::new(),
         vec![],
@@ -122,7 +115,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_ask_decisi
         0,
         Some(r#"{"selected": ["101", "102"]}"#.to_string()),
         None,
-        StewardAuthState::PendingAsk,
+        WriteConfirmState::Ready,
     );
     let json_multi_wire = format_driver_observation_for_worker(&json_multi_obs).unwrap();
     assert!(json_multi_wire.contains("\"clarification\":\"101, 102\""));
@@ -139,7 +132,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         vec!["x".to_string(), "x".to_string()],
         vec![vec![serde_json::json!(1), serde_json::json!(2)]],
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     );
     let dup_wire = format_observation_wire_chunk(&dup_obs).unwrap();
     assert!(
@@ -172,7 +165,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
             serde_json::json!(30),
         ]],
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     );
     let ordered_wire = format_observation_wire_chunk(&ordered_obs).unwrap();
     assert!(

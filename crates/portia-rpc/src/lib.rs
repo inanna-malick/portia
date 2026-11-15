@@ -21,10 +21,7 @@ pub mod unix_socket;
 pub mod worker_pool;
 pub mod workspace;
 
-pub use breakpoint::{
-    build_ask_context_hint, is_escape_choice, AskBreakpointOption, AskBreakpointView,
-    AskBreakpointWidgetKind, SuspendedAskResolution,
-};
+pub use breakpoint::{AskBreakpointView, AskBreakpointWidgetKind, SuspendedAskResolution};
 pub use client::{
     current_effective_uid, ensure_daemon_listening_or_spawn, resolve_default_session_socket_path,
     rpc_call_unix_socket, DaemonSpawnConfig,

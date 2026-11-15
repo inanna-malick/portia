@@ -8,56 +8,47 @@ pub use super::session_commands::{
     SessionActorHandle, UiLocalMutation, UiToWorkerMsg, WorkerToUiEvent,
 };
 use super::session_runner::{
-    reset_interactive_sql_session, run_live_worker_turn_sequence_streaming_cancellable_into,
+    reset_interactive_sql_session, run_live_worker_turn_sequence_with_widget_cancellable_into,
 };
 use super::snapshot::{format_surfaced_error_note, render_two_pane_tui_frame};
 use super::{InteractionItem, TwoPaneTuiState};
 use anyhow::bail;
+use portia_core::WriteConfirmReply;
 use portia_runtime::{SessionRunError, StdioQwenWorkerClient};
-use portia_sql::{
-    format_ask_context_hint, parse_ask_user_reply_for_kind, AskInteractionMode, AskPromptKind,
-    LiveSqlSessionDriver,
-};
+use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDriver};
 use smol::channel::{self, Sender as SmolSender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn build_ask_context_hint(
-    driver: &LiveSqlSessionDriver,
-    state: &TwoPaneTuiState,
-) -> Option<String> {
-    format_ask_context_hint(
-        &state.confirm_guard_columns,
-        driver.session_last_read_rows(),
-    )
+fn validate_ask_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Empty reply to interactive prompt");
+    }
+    match mode {
+        AskInteractionMode::WriteSqlConfirm { .. } => {
+            let _ = WriteConfirmReply::parse(trimmed)?;
+            Ok(trimmed.to_string())
+        }
+        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn await_ui_ask_reply(
     question: &str,
     ask_mode: AskInteractionMode,
     canned_ask_reply: Option<&str>,
-    context_hint: Option<String>,
     event_tx: &SmolSender<WorkerToUiEvent>,
     cancel_worker: &AtomicBool,
 ) -> anyhow::Result<String> {
-    let kind = match ask_mode {
-        AskInteractionMode::StewardPermissionChoice { .. } => AskPromptKind::Permission,
-        AskInteractionMode::MultiSelect { .. } | AskInteractionMode::ConversationalClarify => {
-            AskPromptKind::Clarification
-        }
-    };
     if let Some(ans) = canned_ask_reply {
-        let _ = parse_ask_user_reply_for_kind(kind, ans)
-            .or_else(|_| parse_ask_user_reply_for_kind(AskPromptKind::Clarification, ans))?;
-        return Ok(ans.trim().to_string());
+        return validate_ask_reply_for_mode(&ask_mode, ans);
     }
     let (reply_tx, reply_rx) = channel::bounded::<Option<String>>(1);
     let _ = event_tx.send_blocking(WorkerToUiEvent::AskRequested {
         question: question.to_string(),
-        ask_mode,
-        context_hint,
+        ask_mode: ask_mode.clone(),
         reply_tx,
     });
     loop {
@@ -69,16 +60,7 @@ fn await_ui_ask_reply(
             .into());
         }
         match reply_rx.try_recv() {
-            Ok(Some(ans)) => {
-                let trimmed = ans.trim();
-                if trimmed.is_empty() {
-                    bail!("Empty reply to [MODE: ASK]");
-                }
-                let _ = parse_ask_user_reply_for_kind(kind, trimmed).or_else(|_| {
-                    parse_ask_user_reply_for_kind(AskPromptKind::Clarification, trimmed)
-                })?;
-                return Ok(trimmed.to_string());
-            }
+            Ok(Some(ans)) => return validate_ask_reply_for_mode(&ask_mode, &ans),
             Ok(None) | Err(TryRecvError::Closed) => {
                 cancel_worker.store(true, Ordering::SeqCst);
                 return Err(SessionRunError::Cancelled {
@@ -103,6 +85,8 @@ pub fn spawn_session_actor(
     canned_ask_reply: Option<String>,
 ) -> SessionActorHandle {
     tui_state.is_streaming = false;
+    tui_state.read_only = driver.is_read_only();
+    tui_state.yolo = driver.is_yolo();
     let initial_state = tui_state.clone();
 
     let (cmd_tx, cmd_rx) = channel::unbounded::<UiToWorkerMsg>();
@@ -212,11 +196,9 @@ fn run_actor_task_turn(
     push_snap(tui_state);
 
     let db_ver_before = driver.db_version();
-    let latest_snap = std::cell::RefCell::new(tui_state.clone());
-    let ctx_hint = build_ask_context_hint(driver, tui_state);
     let mut events = Vec::new();
 
-    let res = run_live_worker_turn_sequence_streaming_cancellable_into(
+    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
         driver,
         worker,
         task_prompt,
@@ -225,13 +207,11 @@ fn run_actor_task_turn(
         Some(cancel_worker),
         Some(tui_state),
         &mut events,
-        |q| {
-            let ask_mode = latest_snap.borrow().ask_interaction_mode(q);
+        |ask_mode, q| {
             await_ui_ask_reply(
                 q,
                 ask_mode,
                 canned_ask_reply,
-                ctx_hint.clone(),
                 event_tx,
                 cancel_worker,
             )
@@ -239,7 +219,6 @@ fn run_actor_task_turn(
         |state| {
             let mut streaming_clone = state.clone();
             streaming_clone.is_streaming = true;
-            *latest_snap.borrow_mut() = streaming_clone.clone();
             push_snap(&streaming_clone);
         },
     );

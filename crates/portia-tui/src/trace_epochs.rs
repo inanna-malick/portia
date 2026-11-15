@@ -318,14 +318,14 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                 scale.hidden_dim
             ),
             mechanism:
-                "Mounted at '[MODE:' -> routes PROBE/READ/ASK(Structured-GUI vs Chitchat)/WRITE/RESULT/ABSTAIN"
+                "Mounted at '[MODE:' -> routes PROBE/READ/ASK/WRITE/RESULT/ABSTAIN"
                     .to_string(),
             is_currently_mounted: last == Some(CartridgeBank::OrientTrunk),
             mount_count: o_m,
             tokens_processed: o_t,
         },
         LoadedCartridgeBankCard {
-            bank_name: "BANK 2 · ModePayload (SQL / ModePayload(Ask · Structured-GUI) / ModePayload(Ask · Chitchat -> Base W_0))"
+            bank_name: "BANK 2 · ModePayload (SQL / ModePayload(Ask -> Base W_0))"
                 .to_string(),
             physical_slots: format!(
                 "{} (M: {} -> {}, Pointer-ISA Payload & Anti-Echo)",

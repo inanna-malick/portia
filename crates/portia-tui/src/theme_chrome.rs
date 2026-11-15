@@ -50,22 +50,17 @@ pub fn active_turn_mode_status(state: &TwoPaneTuiState) -> (usize, Option<Mode>)
     (turn_count, latest_mode)
 }
 
-/// Resolve the write-guard / read-only confirmation status label and badge color.
+/// Resolve the session write-confirmation / `--yolo` / read-only status label and badge color.
 #[must_use]
 pub fn confirm_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
     if state.read_only {
         ("READ-ONLY".to_string(), Color::Cyan)
-    } else if state.has_pending_confirm_ask_row() {
-        ("CONFIRM: ASK PENDING".to_string(), Color::Yellow)
-    } else if !state.confirm_guard_columns.is_empty() {
-        let cols: Vec<String> = state
-            .confirm_guard_columns
-            .iter()
-            .map(|c| portia_rpc::sanitize_terminal_single_line(c))
-            .collect();
-        (format!("WRITE-GUARD: {}", cols.join(",")), Color::Yellow)
+    } else if state.latest_write_confirm_state().is_vetoed() {
+        ("WRITE: VETOED".to_string(), Color::Red)
+    } else if state.yolo {
+        ("WRITE: YOLO".to_string(), Color::Yellow)
     } else {
-        ("READ/WRITE".to_string(), Color::Green)
+        ("WRITE: CONFIRM".to_string(), Color::Green)
     }
 }
 
@@ -124,7 +119,7 @@ pub struct HeaderStatusBarProps {
     pub state: TwoPaneTuiState,
 }
 
-/// Top status bar rendering active DB, multi-scale `Qwen3.5` badge, write-guard status, and `/x`.
+/// Top status bar rendering active DB, multi-scale `Qwen3.5` badge, write-confirmation status, and `/x`.
 #[component]
 pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'static>> {
     let state = &props.state;

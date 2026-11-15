@@ -336,10 +336,11 @@ impl ManagedSqlSession {
                 "working_db_path": self.driver.backend().working_db_display(),
                 "isolated_db_copy": self.driver.backend().is_isolated_copy(),
                 "read_only": self.driver.is_read_only(),
+                "yolo": self.driver.is_yolo(),
                 "schema_summary": schema_summary,
                 "tables": fresh_tables,
                 "db_version": self.driver.db_version(),
-                "confirm_auth_state": self.driver.steward_auth().as_wire_str(),
+                "write_confirm_state": self.driver.write_confirm_state().as_wire_str(),
             },
         }))
     }

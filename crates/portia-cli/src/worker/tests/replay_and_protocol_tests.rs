@@ -3,7 +3,7 @@ use super::*;
 use crate::driver::{DriverObservation, LiveSqlSessionDriver};
 use crate::model_identity::ModelIdentityError;
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, WriteConfirmState};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;

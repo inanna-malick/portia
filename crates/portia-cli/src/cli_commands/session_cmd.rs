@@ -21,30 +21,29 @@ pub enum SessionSubcommand {
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
         model: Option<String>,
-        #[arg(long)]
-        cartridge: Option<PathBuf>,
+        #[arg(long = "isolate-copy")]
+        isolate_copy: bool,
         #[arg(long)]
         read_only: bool,
-        #[arg(long = "isolate-copy", visible_alias = "isolate-db-copy")]
-        isolate_copy: bool,
-        #[arg(long = "confirm-col")]
-        confirm_columns: Vec<String>,
-        #[arg(long)]
-        disambiguate_candidates: bool,
-        #[arg(long)]
+        /// Execute `[MODE: WRITE]` statements directly without out-of-context operator confirmation.
+        #[arg(long, conflicts_with = "read_only")]
+        yolo: bool,
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
+        label: Option<String>,
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
+        cartridge: Option<PathBuf>,
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         max_turns: Option<usize>,
-        #[arg(long)]
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         max_write_rows: Option<usize>,
-        #[arg(long)]
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         capture_layer: Option<usize>,
-        #[arg(long)]
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         worker_cmd: Option<String>,
-        #[arg(long)]
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         model_family: Option<String>,
-        #[arg(long)]
+        #[arg(long, help_heading = "Builder & Runtime Overrides")]
         allow_cartridge_model_mismatch: bool,
     },
     /// Send a prompt on an idle warm session (`session.prompt`).
@@ -57,30 +56,27 @@ pub enum SessionSubcommand {
         #[arg(long)]
         max_turns: Option<usize>,
     },
-    /// Resume or `Esc`-cancel a session paused at `[MODE: ASK]` (`session.resume`).
+    /// Resume or `Esc`-cancel a session paused at a `[MODE: WRITE]` confirmation or `[MODE: ASK]` prompt (`session.resume`).
     #[command(name = "resume")]
     Resume {
         /// Suspended session identifier (`s-1`, `s-2`, ...).
         session_id: String,
-        /// Approve `[MODE: ASK]` permission prompt (`ALLOW`).
-        #[arg(long, conflicts_with = "deny")]
+        /// Approve `[MODE: WRITE]` SQL execution (`ALLOW`).
+        #[arg(long, conflicts_with_all = ["deny", "revise", "decision"])]
         approve: bool,
-        /// Deny `[MODE: ASK]` permission prompt (`DENY`).
-        #[arg(long, conflicts_with = "approve")]
+        /// Veto `[MODE: WRITE]` SQL execution (`DENY`).
+        #[arg(long, conflicts_with_all = ["approve", "revise", "decision"])]
         deny: bool,
+        /// Request a revised `[MODE: WRITE]` statement with an operator note (`REVISE: <NOTE>`).
+        #[arg(long, value_name = "NOTE", conflicts_with_all = ["approve", "deny", "decision"])]
+        revise: Option<String>,
         /// Explicit decision string (`ALLOW` or `DENY`).
         #[arg(long)]
         decision: Option<String>,
-        /// Zero-based candidate option index(es) to select.
-        #[arg(long = "select", value_delimiter = ',')]
-        selected_indices: Vec<usize>,
-        /// Exact candidate option label(s) to select.
-        #[arg(long = "choice")]
-        selected_choices: Vec<String>,
-        /// Free-form clarification reply text.
-        #[arg(long = "text", visible_alias = "message")]
+        /// Free-form clarification or revision reply text.
+        #[arg(long = "text")]
         text: Option<String>,
-        /// Cancel the suspended `[MODE: ASK]` prompt without mutating database state (`Esc` parity).
+        /// Cancel the suspended breakpoint without mutating database state (`Esc` parity).
         #[arg(long)]
         cancel: bool,
         #[arg(long)]
@@ -91,9 +87,9 @@ pub enum SessionSubcommand {
     Inspect {
         /// Session identifier (`s-1`, `s-2`, ...).
         session_id: String,
-        #[arg(long = "tokens", visible_alias = "include-token-ids")]
+        #[arg(long = "tokens")]
         tokens: bool,
-        #[arg(long = "norms", visible_alias = "include-captured-norms")]
+        #[arg(long = "norms")]
         norms: bool,
     },
     /// Execute a direct read-only ground-truth verification SQL query on a session's live DB / sandbox (`session.query`).
@@ -135,13 +131,12 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
     match action {
         SessionSubcommand::Open {
             db,
-            label,
             model,
-            cartridge,
-            read_only,
             isolate_copy,
-            confirm_columns,
-            disambiguate_candidates,
+            read_only,
+            yolo,
+            label,
+            cartridge,
             max_turns,
             max_write_rows,
             capture_layer,
@@ -163,9 +158,8 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 model,
                 cartridge: cartridge.map(|p| p.to_string_lossy().into_owned()),
                 read_only: read_only.then_some(true),
+                yolo: yolo.then_some(true),
                 isolate_db_copy: isolate_copy.then_some(true),
-                confirm_columns: (!confirm_columns.is_empty()).then_some(confirm_columns),
-                disambiguate_candidates: disambiguate_candidates.then_some(true),
                 max_turns,
                 max_write_rows,
                 capture_layer,
@@ -193,15 +187,14 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             session_id,
             approve,
             deny,
+            revise,
             decision,
-            selected_indices,
-            selected_choices,
             text,
             cancel,
             max_turns,
         } => {
-            if decision.is_some() && (approve || deny) {
-                bail!("--decision cannot be combined with --approve or --deny");
+            if decision.is_some() && (approve || deny || revise.is_some()) {
+                bail!("--decision cannot be combined with --approve, --deny, or --revise");
             }
             let resolved_decision = if approve {
                 Some("ALLOW".to_string())
@@ -213,11 +206,11 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             let params = serde_json::to_value(ResumeSessionArgs {
                 session_id: SessionId::new(session_id),
                 decision: resolved_decision,
-                selected_indices: (!selected_indices.is_empty()).then_some(selected_indices),
-                selected_choices: (!selected_choices.is_empty()).then_some(selected_choices),
+                revise,
                 message: text,
                 cancel: cancel.then_some(true),
                 max_turns,
+                ..ResumeSessionArgs::default()
             })?;
             let out = rpc_call_unix_socket(&sock_path, "session.resume", params)?;
             print_pretty_json(&out)

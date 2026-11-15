@@ -1,7 +1,7 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 use crate::compile::{
-    compile_cartridge_for_target_with_guards, SchemaGovernanceColumns, TargetReadoutPolicy,
+    compile_cartridge_for_target_with_bindings, SchemaColumnBindings, TargetReadoutPolicy,
 };
 use crate::model_identity::compute_snapshot_compatibility_key;
 use crate::{compile_garak, export_safetensors};
@@ -30,8 +30,6 @@ pub fn compile_subcommand(
     db: Option<&str>,
     regime_json: Option<&Path>,
     read_only: bool,
-    confirm_columns: Vec<String>,
-    lock_columns: Vec<String>,
     schema_disclosed: bool,
     allow_synthetic_fixture_targets: bool,
     compiler_engine: &str,
@@ -39,8 +37,7 @@ pub fn compile_subcommand(
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
     compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
-    let schema_guards = SchemaGovernanceColumns::new(confirm_columns, lock_columns)
-        .with_schema_disclosed(schema_disclosed);
+    let schema_bindings = SchemaColumnBindings::default().with_schema_disclosed(schema_disclosed);
     let mutability = if read_only {
         SessionMutability::ReadOnly
     } else {
@@ -48,12 +45,12 @@ pub fn compile_subcommand(
     };
     let readout_mode =
         TargetReadoutPolicy::from_allow_synthetic(allow_synthetic_fixture_targets);
-    let (cartridge, provenance) = compile_cartridge_for_target_with_guards(
+    let (cartridge, provenance) = compile_cartridge_for_target_with_bindings(
         input_json,
         db.map(Path::new),
         regime_json,
         mutability,
-        &schema_guards,
+        &schema_bindings,
         readout_mode,
         out_json,
     )?;
@@ -75,7 +72,7 @@ pub fn compile_subcommand(
             "capture_source": provenance.capture_source,
             "obligation_source": provenance.obligation_source,
             "hidden_dim": provenance.hidden_dim,
-            "matched_confirm_columns": provenance.matched_steward_columns,
+            "matched_confirm_columns": provenance.matched_confirm_columns,
             "matched_lock_columns": provenance.matched_lock_columns,
             "read_only": provenance.read_only,
             "active_modes": provenance.active_modes,

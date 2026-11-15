@@ -23,13 +23,13 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
             "SELECT wallet_id, holder, credits, locked FROM wallets WHERE holder = 'Inanna'",
         ),
         (
-            Mode::Ask,
-            "Request operator confirmation to update locked wallet 101.",
-            r#"{"select": "May we add 50 credits to locked wallet 101 for Inanna?", "options": ["ALLOW", "DENY"]}"#,
+            Mode::Write,
+            "Draft +25 credit update on wallet 101.",
+            "UPDATE wallets SET credits = credits + 25 WHERE wallet_id = 101",
         ),
         (
             Mode::Write,
-            "Apply approved +50 credit update on wallet 101.",
+            "Apply revised +50 credit update on wallet 101.",
             "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101",
         ),
         (
@@ -53,14 +53,20 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
         "<|im_start|>user\nAdd 50 credits to Inanna's wallet.<|im_end|>\n"
     );
 
+    let mut confirm_calls = 0usize;
     let events = run_live_worker_session(
         &mut driver,
         &mut worker,
         "Add 50 credits to Inanna's wallet.",
         10,
-        |q| {
-            assert!(q.contains("101"));
-            Ok("GRANTED UPDATE wallet_id 101 +50".to_string())
+        |sql| {
+            confirm_calls += 1;
+            assert!(sql.contains("101"));
+            if confirm_calls == 1 {
+                Ok("REVISE: add 50 credits instead of 25".to_string())
+            } else {
+                Ok("ALLOW".to_string())
+            }
         },
     )
     .unwrap();
@@ -68,10 +74,13 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
     assert_eq!(events.len(), 6);
     assert_eq!(events[0].mode, Mode::Probe);
     assert_eq!(events[1].mode, Mode::Read);
-    assert_eq!(events[2].mode, Mode::Ask);
+    assert_eq!(events[2].mode, Mode::Write);
+    assert_eq!(events[2].observation.rows_affected, 0);
     assert_eq!(
-        events[2].observation.message.as_deref(),
-        Some("GRANTED UPDATE wallet_id 101 +50")
+        events[2].observation.ask_reply,
+        Some(AskUserReply::WriteRevised {
+            operator_note: "add 50 credits instead of 25".to_string()
+        })
     );
     assert_eq!(events[3].mode, Mode::Write);
     assert!(events[3].observation.ok);
@@ -159,8 +168,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &["bgp_incidents".to_string()],
         catalog: discovery,
-        steward: portia_sql::StewardWindow::default(),
-        ambiguous_candidates: &[],
+        write_confirm: portia_core::WriteConfirmState::Ready,
         mutability: portia_sql::SessionMutability::ReadWrite,
     };
     let completed = worker

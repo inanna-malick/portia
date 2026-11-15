@@ -8,11 +8,9 @@ pub mod protocol;
 mod tests;
 
 pub use crate::driver::{
-    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
-    extract_ask_select_choices, format_ask_payload_for_display, parse_ask_user_reply,
-    parse_ask_user_reply_for_kind, AskDecision, AskInteractionMode, AskPromptKind, AskUserReply,
-    AstOperation, CoroutineStepEffect, ObservationOperation, ReadPurpose,
-    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+    extract_ask_interaction_mode, format_ask_payload_for_display, parse_ask_user_reply,
+    parse_clarification_reply, AskInteractionMode, AskUserReply, AskWidgetKind, AstOperation,
+    CoroutineStepEffect, ObservationOperation, ReadPurpose,
 };
 pub use crate::model_identity::normalize_model_identifier;
 
@@ -74,6 +72,7 @@ pub fn resolve_default_worker_command(
     }
     Ok(parts.join(" "))
 }
+
 pub use protocol::{
     format_driver_observation_for_worker, format_live_schema_summary,
     format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,
@@ -83,9 +82,10 @@ pub use protocol::{
 };
 
 pub use headless_loop::{
-    run_headless_epistemic_turn_sequence_into, run_headless_worker_session,
-    run_headless_worker_session_into, summarize_cli_session_outcome as summarize_session_outcome,
-    SessionEvent,
+    run_headless_epistemic_turn_sequence_into,
+    run_headless_epistemic_turn_sequence_with_widget_into, run_headless_worker_session,
+    run_headless_worker_session_into, run_headless_worker_session_with_widget_into,
+    summarize_cli_session_outcome as summarize_session_outcome, SessionEvent,
 };
 
 #[cfg(feature = "tui")]
@@ -95,6 +95,7 @@ pub use portia_tui::{
     run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
     run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
     run_live_worker_turn_sequence_streaming_into,
+    run_live_worker_turn_sequence_with_widget_cancellable_into,
 };
 
 #[cfg(not(feature = "tui"))]

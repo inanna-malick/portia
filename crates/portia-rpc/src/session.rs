@@ -48,11 +48,10 @@ impl ManagedSqlSession {
         worker_pool: &SharedWorkerPool,
     ) -> Result<(Self, SessionOpenReceipt)> {
         let read_only = args.read_only.unwrap_or(false);
+        let yolo = args.yolo.unwrap_or(false);
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
         let max_turns = args.max_turns.unwrap_or(64).max(1);
         let max_write_rows = args.max_write_rows.unwrap_or(100);
-        let disambiguate = args.disambiguate_candidates.unwrap_or(false);
-        let confirm_cols = args.confirm_columns.unwrap_or_default();
         let access = if read_only {
             DbAccessMode::ReadOnly
         } else {
@@ -60,12 +59,7 @@ impl ManagedSqlSession {
         };
 
         let mut driver = open_rpc_session_driver(&args.db, isolate_copy, access)?;
-        if !confirm_cols.is_empty() {
-            driver.set_steward_policy_columns(&confirm_cols);
-        }
-        if disambiguate {
-            driver.set_candidate_disambiguation(true);
-        }
+        driver.set_yolo(yolo);
 
         let raw_model = args.model.as_deref().unwrap_or(&defaults.default_model);
         let normalized_model = normalize_model_identifier(raw_model);
@@ -86,13 +80,7 @@ impl ManagedSqlSession {
         let source_db_display = driver.backend().source_db_display().clone();
         let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
-        let ledger = SessionContextLedger::new(
-            &normalized_model,
-            cart_label.clone(),
-            tables.clone(),
-            confirm_cols,
-            disambiguate,
-        );
+        let ledger = SessionContextLedger::new(&normalized_model, cart_label.clone(), tables.clone());
 
         let effective_defaults = RpcServerCliArgs {
             default_model: defaults.default_model.clone(),
@@ -140,6 +128,7 @@ impl ManagedSqlSession {
             model: normalized_model,
             cartridge: cart_label,
             read_only,
+            yolo,
             shared_worker_sessions,
             tables,
             state: SessionRunStatus::Idle,
@@ -172,6 +161,7 @@ impl ManagedSqlSession {
             "working_db_path": self.driver.backend().working_db_display(),
             "isolated_db_copy": self.driver.backend().is_isolated_copy(),
             "read_only": self.driver.is_read_only(),
+            "yolo": self.driver.is_yolo(),
             "shared_worker_sessions": self.worker.shared_session_count(),
             "state": self.state.status(),
             "total_tokens_in_kv": self.ledger.total_context_tokens,

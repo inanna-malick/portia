@@ -1,6 +1,6 @@
 //! Clean-Sheet `iocraft 0.9.5` Multi-Scale Agent Harness Terminal UI (`TUI`) for `Portia`:
 //! - **Declarative Flexbox + Unicode Layout ([`app`])**: Native `iocraft` `View` + `ScrollView` +
-//!   `MixedText` + `Button` + `Checkbox` component tree supporting both `.fullscreen()`
+//!   `MixedText` + `Button` component tree supporting both `.fullscreen()`
 //!   split-drawer mode and `--inline` native terminal scrollback mode.
 //! - **Decoupled Background Worker & SQLite Actor ([`session_actor`])**: Runs stdio Qwen inference
 //!   and `sqlx` autocommitted writes on a dedicated OS thread with atomic token-boundary
@@ -82,8 +82,9 @@ pub use session_runner::{
     run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session,
     run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
     run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
-    run_live_worker_turn_sequence_streaming_into, summarize_cli_session_outcome, CachedTurnGrammar,
-    SessionEvent,
+    run_live_worker_turn_sequence_streaming_into,
+    run_live_worker_turn_sequence_with_widget_cancellable_into, summarize_cli_session_outcome,
+    CachedTurnGrammar, SessionEvent,
 };
 pub use snapshot::{
     detect_terminal_size, format_surfaced_error_ansi, format_surfaced_error_note,

@@ -16,7 +16,7 @@ pub use portia_tui as tui;
 
 pub use cli_commands::{
     format_human_readable_session_events, parse_fingerprint_dtype, parse_repl_command,
-    read_interactive_ask_reply_from_reader, read_interactive_ask_reply_from_reader_with_kind,
+    read_interactive_ask_reply_from_reader, read_interactive_ask_reply_from_reader_with_mode,
     session_subcommand, spawn_configured_worker, Cli, Commands, LineInputFrontend, ReplCommand,
     SessionSubcommand, WorkerRuntimeArgs,
 };
@@ -24,22 +24,23 @@ pub use cli_commands::{
 pub use cli_commands::{execute_session_command, SessionRenderMode};
 pub use compile::{
     compile_cartridge_command, compile_cartridge_for_target,
-    compile_cartridge_for_target_with_guards, specialize_regime_and_columns_for_compile_target,
-    specialize_regime_and_columns_with_guards, specialize_regime_for_compile_target,
+    compile_cartridge_for_target_with_bindings, specialize_regime_and_columns_for_compile_target,
+    specialize_regime_and_columns_with_bindings, specialize_regime_for_compile_target,
     verify_wire_cartridge_bisimulation, CaptureSource, CompileProvenanceReceipt, ObligationSource,
-    RegimeSource, SchemaGovernanceColumns, TargetReadoutPolicy,
+    RegimeSource, SchemaColumnBindings, TargetReadoutPolicy,
 };
 pub use driver::{
-    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
-    extract_ask_select_choices, parse_ask_user_reply, parse_ask_user_reply_for_kind,
-    parse_read_or_probe_tables, parse_single_write_target_table, resolve_ask_interaction_mode,
-    strip_markdown_code_fence, AskDecision, AskInteractionMode, AskObservationState, AskPromptKind,
-    AskUserReply, ColumnSchemaInfo, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
-    IdentifierCaseSemantics, LiveSqlSessionDriver, ReadObservation, ReadPreviewSnapshot, TableName,
-    TableSchemaInfo, TaskEpistemicState, TaskWriteHistory, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+    extract_ask_interaction_mode, parse_ask_user_reply, parse_clarification_reply,
+    strip_markdown_code_fence, AskInteractionMode, AskUserReply, AskWidgetKind, ColumnSchemaInfo,
+    CoroutineStepEffect, DriverObservation, EpistemicDomainEnv, LiveSqlSessionDriver,
+    ReadPreviewSnapshot, TableSchemaInfo, TaskEpistemicState, TaskWriteHistory,
 };
+pub use portia_core::{WriteConfirmReply, WriteConfirmState};
 pub use portia_rpc::{CapturedSpanSample, SessionId};
-pub use portia_sql::{redact_db_url_credentials, RedactedDbDisplay};
+pub use portia_sql::{
+    parse_read_or_probe_tables, parse_single_write_target_table, redact_db_url_credentials,
+    IdentifierCaseSemantics, RedactedDbDisplay, TableName,
+};
 #[cfg(feature = "tui")]
 pub use portia_tui::{
     coalesce_cartridge_epochs, detect_terminal_size, export_observation_to_path,
@@ -54,16 +55,19 @@ pub use worker::{
     format_live_schema_summary, format_lotl_user_prompt_envelope, format_observation_wire_chunk,
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,
-    run_headless_epistemic_turn_sequence_into, run_headless_worker_session,
-    run_headless_worker_session_into, run_live_worker_session, summarize_session_outcome,
-    CartridgeSelection, MountedCartridgeState, SessionEvent, SessionOutcomeStatus,
-    SessionSummaryReceipt, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+    run_headless_epistemic_turn_sequence_into,
+    run_headless_epistemic_turn_sequence_with_widget_into, run_headless_worker_session,
+    run_headless_worker_session_into, run_headless_worker_session_with_widget_into,
+    run_live_worker_session, summarize_session_outcome, CartridgeSelection, MountedCartridgeState,
+    SessionEvent, SessionOutcomeStatus, SessionSummaryReceipt, StdioQwenWorkerClient,
+    WorkerRequest, WorkerResponse,
 };
 #[cfg(feature = "tui")]
 pub use worker::{
     run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session_into,
     run_live_worker_session_with_tui, run_live_worker_turn_sequence_into,
     run_live_worker_turn_sequence_streaming_into,
+    run_live_worker_turn_sequence_with_widget_cancellable_into,
 };
 
 #[cfg(test)]

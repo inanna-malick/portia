@@ -143,7 +143,7 @@ fn run_checkpoint_benchmark(
         )
         .unwrap();
     let w_schema = codebook.write_key_tag(EpistemicAxis::Provenance);
-    let w_think = codebook.write_key_tag(EpistemicAxis::Verification);
+    let w_think = codebook.write_key_tag(EpistemicAxis::Boundary);
     let dir_v2_full = normalize_unit_vec(
         &q_submerged.project_out(&lin_comb(&[(0.55, &dir_v2_ptr), (0.45, &r_schema)], d)),
     )

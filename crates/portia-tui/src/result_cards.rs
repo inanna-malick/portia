@@ -1,4 +1,4 @@
-//! Cell formatting, display-width truncation, write-guard column styling, and `psql`-style `/x`
+//! Cell formatting, display-width truncation, and `psql`-style `/x`
 //! expanded vertical record cards (`─[ RECORD k ]─`) for SQL observations.
 
 use iocraft::prelude::{Color, MixedTextContent, Weight};
@@ -98,40 +98,7 @@ pub fn truncate_display_width(text: &str, max_width: usize) -> (String, usize) {
     (out, used + ell_w)
 }
 
-pub(super) fn is_write_guard_col(col_name: &str, confirm_cols: &[String]) -> bool {
-    let lower = col_name.to_ascii_lowercase();
-    matches!(lower.as_str(), "write_guard" | "lock_state" | "change_freeze")
-        || confirm_cols.iter().any(|spec| {
-            spec.rsplit('.')
-                .next()
-                .unwrap_or(spec)
-                .eq_ignore_ascii_case(col_name)
-        })
-}
-
-pub(super) fn style_cell_span(
-    content: String,
-    cell: &FormattedCell,
-    is_guard: bool,
-) -> MixedTextContent {
-    if is_guard {
-        match cell.text.trim().to_ascii_uppercase().as_str() {
-            "ASK" | "PENDING" => {
-                return MixedTextContent::new(content)
-                    .color(Color::Yellow)
-                    .weight(Weight::Bold)
-            }
-            "DENY" | "LOCKED" | "FROZEN" | "BLOCKED" => {
-                return MixedTextContent::new(content)
-                    .color(Color::Red)
-                    .weight(Weight::Bold)
-            }
-            "ALLOW" | "CLEAR" | "OPEN" => {
-                return MixedTextContent::new(content).color(Color::Green)
-            }
-            _ => {}
-        }
-    }
+pub(super) fn style_cell_span(content: String, cell: &FormattedCell) -> MixedTextContent {
     match cell.kind {
         CellKind::Null => MixedTextContent::new(content)
             .color(Color::DarkGrey)
@@ -146,25 +113,16 @@ pub(super) fn render_expanded_record_cards(
     obs: &DriverObservation,
     headers: &[String],
     preview_slice: &[Vec<serde_json::Value>],
-    confirm_cols: &[String],
     max_width: usize,
 ) -> Vec<Vec<MixedTextContent>> {
     let mut out = Vec::new();
     let row_total = obs.rows.len();
     let row_noun = if row_total == 1 { "row" } else { "rows" };
-    let mut badge = vec![MixedTextContent::new(format!(
+    out.push(vec![MixedTextContent::new(format!(
         "  ✓ {row_total} {row_noun} returned (expanded /x · {} cols)",
         headers.len()
     ))
-    .color(Color::Green)];
-    if obs.steward_auth.requires_ask() {
-        badge.push(
-            MixedTextContent::new(" · CONFIRM: ASK REQUIRED")
-                .color(Color::Yellow)
-                .weight(Weight::Bold),
-        );
-    }
-    out.push(badge);
+    .color(Color::Green)]);
 
     let max_hdr_w = headers
         .iter()
@@ -187,14 +145,13 @@ pub(super) fn render_expanded_record_cards(
                 raw_row.get(c_idx).unwrap_or(&serde_json::Value::Null),
                 false,
             );
-            let is_guard = is_write_guard_col(hdr, confirm_cols);
             let hdr_pad = max_hdr_w.saturating_sub(UnicodeWidthStr::width(hdr.as_str()));
             let prefix = format!("  {hdr}{} │ ", " ".repeat(hdr_pad));
             out.push(vec![
                 MixedTextContent::new(prefix)
-                    .color(if is_guard { Color::Yellow } else { Color::Grey })
+                    .color(Color::Grey)
                     .weight(Weight::Bold),
-                style_cell_span(cell.text.clone(), &cell, is_guard),
+                style_cell_span(cell.text.clone(), &cell),
             ]);
         }
     }

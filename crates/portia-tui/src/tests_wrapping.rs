@@ -2,7 +2,7 @@ use super::{
     build_left_interaction_lines, render_two_pane_tui_frame, InteractionItem,
     PenScheduleVerification, TwoPaneTuiState,
 };
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 use portia_sql::{DriverObservation, ObservationOperation};
 use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
@@ -18,7 +18,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
 
     let multi_sentence_plan = concat!(
         "First inspect `ledger_entries` joined against `campaigns` to verify foreign-key lineage before touching settlement balances. ",
-        "Second check whether any matching row carries `write_guard = 'ASK'` or `lock_state = 'LOCKED'` on write-protected rows. ",
+        "Second check whether any matching row carries `status = 'PENDING'` or `tier = 'LOCKED'` on protected rows. ",
         "Third compute exact cent totals grouped by settlement region so reconciliation matches the audit trail. ",
         "Fourth emit the verified summary table with SENTENCE_FOUR_VERIFIED_TAIL."
     );
@@ -70,7 +70,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
             BTreeMap::new(),
             "SQLITE_CONSTRAINT_TRIGGER: locked ledger entry 7 rejected write until confirmation override token OBS_ERROR_TAIL",
             ObservationOperation::from_wire_str("UPDATE"),
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
     });
     state.interactions.push(InteractionItem::HarnessNote {

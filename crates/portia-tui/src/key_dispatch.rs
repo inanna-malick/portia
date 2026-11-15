@@ -196,7 +196,6 @@ fn dispatch_structured_ask_key(
     match code {
         KeyCode::Up => session.move_up(),
         KeyCode::Down => session.move_down(),
-        KeyCode::Char(' ') => session.toggle_current_checkbox(),
         KeyCode::Enter => {
             if let Some(ans) = session.resolve_enter_choice() {
                 match session.reply_tx.try_send(Some(ans)) {
@@ -236,7 +235,8 @@ fn submit_composer_enter(
     {
         let mut ask_guard = active_ask.write();
         if let Some(ask) = ask_guard.as_ref() {
-            match ask.reply_tx.try_send(Some(trimmed)) {
+            let formatted_reply = ask.format_composer_submission(&trimmed);
+            match ask.reply_tx.try_send(Some(formatted_reply)) {
                 Ok(()) => {
                     *ask_guard = None;
                     drop(ask_guard);
@@ -304,16 +304,13 @@ fn handle_escape_key(
 ) {
     let mut ask_guard = active_ask.write();
     if let Some(session) = ask_guard.as_mut() {
-    match &mut session.kind {
-        ActiveAskKind::Permission { custom_text_mode, .. }
-        | ActiveAskKind::MultiSelect { custom_text_mode, .. }
-            if *custom_text_mode =>
-        {
-            *custom_text_mode = false;
-            return;
+        match &mut session.kind {
+            ActiveAskKind::WriteConfirm { revise_mode, .. } if *revise_mode => {
+                *revise_mode = false;
+                return;
+            }
+            ActiveAskKind::WriteConfirm { .. } | ActiveAskKind::Clarify => {}
         }
-        ActiveAskKind::Permission { .. } | ActiveAskKind::MultiSelect { .. } | ActiveAskKind::Clarify => {}
-    }
         if let Some(taken) = ask_guard.take() {
             let _ = taken.reply_tx.try_send(None);
         }

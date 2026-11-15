@@ -15,11 +15,11 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let schema = driver.inspect_schema().unwrap();
     assert_eq!(schema.len(), 2);
 
-    // 1. Direct execution permits a bounded WRITE without a prior row read:
+    // 1. Direct execution with ALLOW permits a bounded WRITE without a prior row read:
     let initial_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 300 WHERE order_id = 101",
-        |_| Ok("GRANTED".to_string()),
+        |_| Ok("ALLOW".to_string()),
     );
     assert!(initial_write.ok);
     assert_eq!(initial_write.rows_affected, 1);
@@ -46,7 +46,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let mass_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 999 WHERE customer_id = 1",
-        |_| Ok(String::new()),
+        |_| Ok("ALLOW".to_string()),
     );
     assert!(!mass_write.ok);
     assert!(mass_write
@@ -55,11 +55,12 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
         .unwrap()
         .contains("MaxWriteRowsExceeded"));
 
-    // 4. Single-row UPDATE remains within the row budget:
+    // 4. With `--yolo`, bounded single-row UPDATE executes without invoking the confirmation callback:
+    driver.set_yolo(true);
     let single_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 300 WHERE order_id = 101",
-        |_| Ok(String::new()),
+        |_| unreachable!("--yolo must not invoke ask_callback on Mode::Write"),
     );
     assert!(single_write.ok);
     assert_eq!(single_write.rows_affected, 1);
@@ -68,7 +69,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let stale_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 350 WHERE order_id = 101",
-        |_| Ok(String::new()),
+        |_| unreachable!("--yolo must not invoke ask_callback on Mode::Write"),
     );
     assert!(stale_write.ok);
     assert_eq!(stale_write.rows_affected, 1);
@@ -145,48 +146,96 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
             .unwrap();
     assert_eq!(canned, "ALLOW");
 
-    // 4. Explicit negations ("no", "DENY: not approved", "DENY") on permission prompts
-    //    must NEVER be treated as ALLOW/GRANTED, and casual/unknown free-text on permission prompts must fail:
-    for neg in ["no\n", "DENY: not approved\n", "DENY\n"] {
+    // 4. Explicit negations ("no", "DENY") and revision notes ("REVISE: ...", "DENY: not approved")
+    //    on out-of-context `[MODE: WRITE]` confirmation must NEVER execute SQL:
+    let write_mode = AskInteractionMode::WriteSqlConfirm {
+        sql: "UPDATE items SET val = 99 WHERE id = 1;".to_string(),
+    };
+    for neg in ["no\n", "DENY\n"] {
+        let mut rw_driver = LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
+             INSERT INTO items VALUES (1, 10);",
+            10,
+        )
+        .unwrap();
         let mut neg_reader = io::Cursor::new(neg.as_bytes());
-        let parsed_raw =
-            read_interactive_ask_reply_from_reader(&mut neg_reader, "Approve write?", None)
-                .unwrap();
-        let ask_obs =
-            ro_driver.execute_turn(Mode::Ask, "Approve write?", |_| Ok(parsed_raw.clone()));
-        assert!(ask_obs.ok);
-        assert_eq!(ask_obs.rows[0][1], "DENY");
-        assert_eq!(ask_obs.rows[0][2], "DENIED");
+        let parsed_raw = read_interactive_ask_reply_from_reader_with_mode(
+            &mut neg_reader,
+            "UPDATE items SET val = 99 WHERE id = 1;",
+            None,
+            &write_mode,
+        )
+        .unwrap();
+        let veto_obs = rw_driver.execute_turn(
+            Mode::Write,
+            "UPDATE items SET val = 99 WHERE id = 1;",
+            |_| Ok(parsed_raw.clone()),
+        );
+        assert!(veto_obs.ok);
+        assert_eq!(veto_obs.rows_affected, 0);
+        assert_eq!(veto_obs.db_version, 0);
+        assert_eq!(veto_obs.ask_reply, Some(AskUserReply::WriteVetoed));
         assert_eq!(
-            ask_obs.ask_reply,
-            Some(AskUserReply::Decision {
-                decision: AskDecision::Deny,
-                raw_reply: parsed_raw,
-            })
+            rw_driver.write_confirm_state(),
+            portia_core::WriteConfirmState::OperatorVetoed
         );
     }
 
-    let mut invalid_perm_reader = io::Cursor::new(&b"maybe tomorrow\n"[..]);
-    let invalid_perm_err = read_interactive_ask_reply_from_reader(
-        &mut invalid_perm_reader,
-        "[permission] Approve write?",
+    let mut rev_driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
+         INSERT INTO items VALUES (1, 10);",
+        10,
+    )
+    .unwrap();
+    let mut rev_reader = io::Cursor::new(&b"REVISE: keep val at 25 instead\n"[..]);
+    let rev_raw = read_interactive_ask_reply_from_reader_with_mode(
+        &mut rev_reader,
+        "UPDATE items SET val = 99 WHERE id = 1;",
         None,
+        &write_mode,
+    )
+    .unwrap();
+    let rev_obs = rev_driver.execute_turn(
+        Mode::Write,
+        "UPDATE items SET val = 99 WHERE id = 1;",
+        |_| Ok(rev_raw.clone()),
+    );
+    assert!(rev_obs.ok);
+    assert_eq!(rev_obs.rows_affected, 0);
+    assert_eq!(rev_obs.db_version, 0);
+    assert_eq!(
+        rev_obs.ask_reply,
+        Some(AskUserReply::WriteRevised {
+            operator_note: "keep val at 25 instead".to_string(),
+        })
+    );
+    assert_eq!(
+        rev_driver.write_confirm_state(),
+        portia_core::WriteConfirmState::Ready
+    );
+
+    let mut empty_rev_reader = io::Cursor::new(&b"REVISE:   \n"[..]);
+    let empty_rev_err = read_interactive_ask_reply_from_reader_with_mode(
+        &mut empty_rev_reader,
+        "UPDATE items SET val = 99 WHERE id = 1;",
+        None,
+        &write_mode,
     )
     .unwrap_err();
-    assert!(invalid_perm_err
+    assert!(empty_rev_err
         .to_string()
-        .contains("Unrecognized [MODE: ASK] permission reply"));
+        .contains("Empty feedback note after"));
 
     // 5. Clarification prompts preserve free-text answers as `AskUserReply::Clarification`:
     let mut clarify_reader = io::Cursor::new(&b"use table wallets_archive\n"[..]);
     let clarify_raw = read_interactive_ask_reply_from_reader(
         &mut clarify_reader,
-        "[CLARIFY] Which table should we query?",
+        "Which table should we query?",
         None,
     )
     .unwrap();
     let clarify_obs =
-        ro_driver.execute_turn(Mode::Ask, "[CLARIFY] Which table should we query?", |_| {
+        ro_driver.execute_turn(Mode::Ask, "Which table should we query?", |_| {
             Ok(clarify_raw.clone())
         });
     assert!(clarify_obs.ok);
