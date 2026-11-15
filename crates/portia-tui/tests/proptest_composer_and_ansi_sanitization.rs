@@ -8,7 +8,7 @@
 use iocraft::prelude::MixedTextContent;
 use portia_core::bpe::TOKEN_IM_START;
 use portia_core::relay::{RelayPhase, TypedTurnAction};
-use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, WriteConfirmState};
 use portia_sql::{DriverObservation, ObservationOperation, TableName};
 use portia_tui::history::{is_grapheme_boundary, ComposerBuffer, PromptHistory};
 use portia_tui::sql_highlight::highlight_sql_mixed_lines;
@@ -231,7 +231,7 @@ proptest! {
             vec![hostile_col],
             vec![vec![json!(hostile_cell)]],
             ObservationOperation::from_wire_str("select"),
-            StewardAuthState::Granted,
+            WriteConfirmState::Ready,
         )
         .with_rows_affected(1);
         let obs_err = DriverObservation::domain_err(
@@ -241,7 +241,7 @@ proptest! {
             tv,
             hostile_err,
             ObservationOperation::from_wire_str("delete"),
-            StewardAuthState::default(),
+            WriteConfirmState::default(),
         );
 
         let events = vec![

@@ -2,21 +2,52 @@
 
 use super::sql_highlight::strip_wire_route_tags;
 use iocraft::prelude::{Color, MixedTextContent, Weight};
-use portia_core::StewardAuthState;
-use portia_sql::DriverObservation;
+use portia_sql::{AskUserReply, DriverObservation};
 
-/// Build write-confirmation & SQLite mutation diff lines for `Mode::Write` observations.
+/// Build write-confirmation & SQL mutation diff lines for `Mode::Write` observations.
 #[must_use]
 pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedTextContent>> {
     let mut out = Vec::new();
     let op_label = obs.operation.map_or("WRITE", |op| op.as_str());
+
+    match &obs.ask_reply {
+        Some(AskUserReply::WriteVetoed) => {
+            out.push(vec![
+                MixedTextContent::new(format!("  ✗ {op_label} vetoed by operator"))
+                    .color(Color::Red)
+                    .weight(Weight::Bold),
+                MixedTextContent::new(format!(
+                    " · 0 rows modified · db v{} · WRITE/ASK/RESULT sealed",
+                    obs.db_version
+                ))
+                .color(Color::Yellow),
+            ]);
+            return out;
+        }
+        Some(AskUserReply::WriteRevised { operator_note }) => {
+            let safe_note = portia_rpc::sanitize_terminal_single_line(operator_note);
+            out.push(vec![
+                MixedTextContent::new(format!("  ↻ {op_label} revision requested"))
+                    .color(Color::Yellow)
+                    .weight(Weight::Bold),
+                MixedTextContent::new(format!(
+                    " · 0 rows modified · db v{} · note: {safe_note}",
+                    obs.db_version
+                ))
+                .color(Color::White),
+            ]);
+            return out;
+        }
+        Some(AskUserReply::Clarification { .. }) | None => {}
+    }
+
     let row_noun = if obs.rows_affected == 1 {
         "row"
     } else {
         "rows"
     };
 
-    let mut header = vec![
+    out.push(vec![
         MixedTextContent::new(format!("  ✓ {op_label} applied"))
             .color(Color::Green)
             .weight(Weight::Bold),
@@ -25,21 +56,18 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
             obs.rows_affected, obs.db_version
         ))
         .color(Color::White),
-    ];
-    if obs.steward_auth == StewardAuthState::Granted {
-        header.push(
-            MixedTextContent::new(" · CONFIRM: GRANTED")
-                .color(Color::Yellow)
-                .weight(Weight::Bold),
-        );
-    }
-    out.push(header);
+    ]);
 
     if !obs.table_versions.is_empty() {
         let bumps: Vec<String> = obs
             .table_versions
             .iter()
-            .map(|(tbl, ver)| format!("{}@v{ver}", portia_rpc::sanitize_terminal_single_line(tbl.as_str())))
+            .map(|(tbl, ver)| {
+                format!(
+                    "{}@v{ver}",
+                    portia_rpc::sanitize_terminal_single_line(tbl.as_str())
+                )
+            })
             .collect();
         out.push(vec![MixedTextContent::new(format!(
             "    versions: {}",
@@ -55,7 +83,8 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
 /// native `iocraft` `MixedText(wrap: TextWrap::Wrap)` rendering.
 #[must_use]
 pub fn format_clean_result_blocks(raw_payload: &str) -> Vec<Vec<MixedTextContent>> {
-    let cleaned = super::result_cards::strip_terminal_control_chars(&strip_wire_route_tags(raw_payload));
+    let cleaned =
+        super::result_cards::strip_terminal_control_chars(&strip_wire_route_tags(raw_payload));
     if cleaned.is_empty() {
         return Vec::new();
     }

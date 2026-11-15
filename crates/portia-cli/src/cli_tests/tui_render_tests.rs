@@ -9,16 +9,14 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
     )
-    .unwrap()
-    .with_steward_policy_columns(["write_guard"]);
+    .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_debug_sidebar(true)
-    .with_confirm_guard_columns(["write_guard"]);
+    .with_debug_sidebar(true);
 
     let mut worker = spawn_test_stdio_worker_for_turns(&[
         (Mode::Probe, "Probe wallets schema.", "DESCRIBE wallets;"),
@@ -114,16 +112,14 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
              INSERT INTO bgp_incidents VALUES ('inc-01', 'NRT-TOKYO-04', 'ACTIVE', 450);",
         5,
     )
-    .unwrap()
-    .with_steward_policy_columns(["write_guard"]);
+    .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_debug_sidebar(true)
-    .with_confirm_guard_columns(["write_guard"]);
+    .with_debug_sidebar(true);
 
     let cjk_prompt =
         "ちょっと二日酔いだから、説明はシンプルにしてくれる？ NRT-TOKYO-04 の ACTIVE 行を確認して ⚡";

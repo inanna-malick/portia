@@ -10,11 +10,8 @@ use super::transcript_view::{normalize_plan_text, TranscriptLine};
 use super::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
-use portia_rpc::{is_escape_choice, sanitize_terminal_single_line, sanitize_terminal_text};
-use portia_sql::{
-    extract_ask_interaction_mode, format_ask_payload_for_display, AskInteractionMode,
-    CoroutineStepEffect,
-};
+use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
+use portia_sql::format_ask_payload_for_display;
 
 fn mode_pill(mode: Mode) -> (&'static str, Color) {
     match mode {
@@ -24,48 +21,6 @@ fn mode_pill(mode: Mode) -> (&'static str, Color) {
         Mode::Write => ("[WRITE]", Color::Yellow),
         Mode::Result => ("[RESULT]", Color::Green),
         Mode::Abstain => ("[ABSTAIN]", Color::Red),
-    }
-}
-
-fn push_workspace_gui_card(
-    lead_in: &str,
-    question: &str,
-    banner: &str,
-    choices: &[String],
-    out: &mut Vec<TranscriptLine>,
-) {
-    let clean_lead = sanitize_terminal_text(lead_in);
-    let has_lead = !clean_lead.trim().is_empty()
-        && !clean_lead.trim().ends_with('?')
-        && extract_ask_interaction_mode(&clean_lead).is_none();
-    if has_lead {
-        for block in format_user_prose_blocks(&clean_lead, false) {
-            out.push(TranscriptLine::wrapped(block));
-        }
-    } else {
-        let clean_q = sanitize_terminal_text(&strip_wire_route_tags(question));
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("  {clean_q}"),
-        )
-        .color(Color::White)
-        .weight(Weight::Bold)]));
-    }
-    out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-        banner.to_string(),
-    )
-    .color(Color::Yellow)
-    .weight(Weight::Bold)]));
-    for opt in choices {
-        let clean_opt = sanitize_terminal_single_line(opt);
-        let color = if is_escape_choice(&clean_opt) {
-            Color::Grey
-        } else {
-            Color::Cyan
-        };
-        out.push(TranscriptLine::wrapped(vec![
-            MixedTextContent::new("    • ").color(color),
-            MixedTextContent::new(clean_opt).color(color),
-        ]));
     }
 }
 
@@ -143,7 +98,6 @@ pub(super) fn build_clean_workspace_lines(
                 out.push(TranscriptLine::blank());
             }
             InteractionItem::AssistantTurn {
-                turn_index,
                 mode,
                 plan,
                 payload,
@@ -161,7 +115,7 @@ pub(super) fn build_clean_workspace_lines(
                         .italic(),
                 ]));
                 if !payload.trim().is_empty() {
-                    render_workspace_payload(state, *turn_index, *mode, payload, &mut out);
+                    render_workspace_payload(*mode, payload, &mut out);
                 }
                 out.push(TranscriptLine::blank());
             }
@@ -221,7 +175,6 @@ fn render_workspace_observation(
     } else if !observation.rows.is_empty() {
         let (tbl_lines, wrap_tbl) = render_observation_result_lines(
             observation,
-            &state.confirm_guard_columns,
             inner_width,
             state.expanded_display,
             state.row_display_limit,
@@ -245,13 +198,7 @@ fn render_workspace_observation(
     out.push(TranscriptLine::blank());
 }
 
-fn render_workspace_payload(
-    state: &TwoPaneTuiState,
-    turn_index: usize,
-    mode: Mode,
-    payload: &str,
-    out: &mut Vec<TranscriptLine>,
-) {
+fn render_workspace_payload(mode: Mode, payload: &str, out: &mut Vec<TranscriptLine>) {
     match mode {
         Mode::Probe | Mode::Read | Mode::Write => {
             for sql_line in highlight_sql_mixed_lines(payload, mode == Mode::Write) {
@@ -260,41 +207,9 @@ fn render_workspace_payload(
         }
         Mode::Ask => {
             let clean_payload = strip_wire_route_tags(payload);
-            match state.classify_coroutine_step_effect(turn_index, Mode::Ask, &clean_payload) {
-                CoroutineStepEffect::SuspendForGuiChoice {
-                    lead_in_prose,
-                    gui_mode,
-                } => {
-                    let clean_lead = strip_wire_route_tags(&lead_in_prose);
-                    match gui_mode {
-                        AskInteractionMode::StewardPermissionChoice { question, choices } => {
-                            push_workspace_gui_card(
-                                &clean_lead,
-                                &question,
-                                "  ⛨ Write Confirmation (Select 1):",
-                                &choices,
-                                out,
-                            );
-                        }
-                        AskInteractionMode::MultiSelect { question, choices } => {
-                            push_workspace_gui_card(
-                                &clean_lead,
-                                &question,
-                                "  ▸ Select Candidate Row(s) (<Space> toggle, <Enter> submit):",
-                                &choices,
-                                out,
-                            );
-                        }
-                        AskInteractionMode::ConversationalClarify => {}
-                    }
-                }
-                CoroutineStepEffect::AutoContinueDb | CoroutineStepEffect::YieldToPrompt => {
-                    let formatted =
-                        strip_wire_route_tags(&format_ask_payload_for_display(&clean_payload));
-                    for block in format_user_prose_blocks(&formatted, false) {
-                        out.push(TranscriptLine::wrapped(block));
-                    }
-                }
+            let formatted = strip_wire_route_tags(&format_ask_payload_for_display(&clean_payload));
+            for block in format_user_prose_blocks(&formatted, false) {
+                out.push(TranscriptLine::wrapped(block));
             }
         }
         Mode::Result => {

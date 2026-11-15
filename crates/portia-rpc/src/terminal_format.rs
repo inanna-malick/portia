@@ -9,8 +9,7 @@
 use portia_core::Mode;
 use portia_runtime::SessionEvent;
 use portia_sql::{
-    extract_ask_interaction_mode, format_ask_payload_for_display, resolve_ask_interaction_mode,
-    AskInteractionMode, AskObservationState, DriverObservation, ReadObservation,
+    format_ask_payload_for_display, AskInteractionMode, AskUserReply, DriverObservation,
 };
 use std::path::PathBuf;
 
@@ -173,32 +172,27 @@ pub fn format_human_readable_session_events(
             .open_tag()
             .trim_matches(|c| c == '<' || c == '>');
         let clean_payload = sanitize_terminal_text(&ev.payload);
-        let ask_mode_opt = (ev.mode == Mode::Ask).then(|| {
-            ev.ask_widget.clone().unwrap_or_else(|| {
-                resolve_ask_interaction_mode(
-                    &AskObservationState {
-                        steward_ask_row_seen: false,
-                        candidate_choices: &[],
-                        read: ReadObservation::NoReadYet,
-                    },
-                    &clean_payload,
-                )
-            })
+        let ask_mode_opt = ev.ask_widget.clone().or_else(|| {
+            (ev.mode == Mode::Ask).then_some(AskInteractionMode::ConversationalClarify)
         });
         match &ask_mode_opt {
-            Some(AskInteractionMode::ConversationalClarify) => lines.push(format!(
-                "├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <{route_name}>)"
-            )),
-            Some(
-                AskInteractionMode::StewardPermissionChoice { .. }
-                | AskInteractionMode::MultiSelect { .. },
-            ) => lines.push(format!(
-                "├─ [OODA: ORIENT] Mode: ASK · Structured-GUI (route: <{route_name}>)"
-            )),
-            None => lines.push(format!(
-                "├─ [OODA: ORIENT] Mode: {} (route: <{route_name}>)",
-                ev.mode.as_str()
-            )),
+            Some(AskInteractionMode::ConversationalClarify) if ev.mode == Mode::Ask => {
+                lines.push(format!(
+                    "├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <{route_name}>)"
+                ));
+            }
+            Some(AskInteractionMode::WriteSqlConfirm { .. }) => {
+                lines.push(format!(
+                    "├─ [OODA: ORIENT] Mode: {} · Confirmed (route: <{route_name}>)",
+                    ev.mode.as_str()
+                ));
+            }
+            Some(AskInteractionMode::ConversationalClarify) | None => {
+                lines.push(format!(
+                    "├─ [OODA: ORIENT] Mode: {} (route: <{route_name}>)",
+                    ev.mode.as_str()
+                ));
+            }
         }
         let clean_plan = sanitize_terminal_text(ev.plan.trim());
         lines.push(format!(
@@ -250,52 +244,12 @@ fn format_ask_event_lines(lines: &mut Vec<String>, payload: &str, mode: AskInter
                 lines.push(format!("     {pl_line}"));
             }
         }
-        AskInteractionMode::StewardPermissionChoice { question, choices } => {
-            push_structured_ask_lines(
-                lines,
-                &question,
-                &choices,
-                "├─ [OODA: STRUCTURED-GUI -> to_user] Write Confirmation (Select 1):",
-                "│    Write Confirmation (Select 1):",
-            );
+        AskInteractionMode::WriteSqlConfirm { sql } => {
+            lines.push("├─ [OODA: WRITE CONFIRM] SQL:".to_string());
+            for s_line in sanitize_terminal_text(&sql).lines() {
+                lines.push(format!("│    sql> {s_line}"));
+            }
         }
-        AskInteractionMode::MultiSelect { question, choices } => {
-            push_structured_ask_lines(
-                lines,
-                &question,
-                &choices,
-                "├─ [OODA: STRUCTURED-GUI -> to_user] Candidate Disambiguation (Multi-Select):",
-                "│    Select Candidate Row(s) (<Space> toggle, <Enter> submit):",
-            );
-        }
-    }
-}
-
-fn push_structured_ask_lines(
-    lines: &mut Vec<String>,
-    question: &str,
-    choices: &[String],
-    direct_banner: &str,
-    lead_banner: &str,
-) {
-    let clean_q = sanitize_terminal_text(question);
-    let has_lead = !clean_q.trim().is_empty()
-        && !clean_q.trim().ends_with('?')
-        && extract_ask_interaction_mode(&clean_q).is_none();
-    if has_lead {
-        lines.push("├─ [OODA: CHAT -> STRUCTURED-GUI] Assistant:".to_string());
-        for q_line in clean_q.lines() {
-            lines.push(format!("│    {q_line}"));
-        }
-        lines.push(lead_banner.to_string());
-    } else {
-        lines.push(direct_banner.to_string());
-        for q_line in clean_q.lines() {
-            lines.push(format!("│    {q_line}"));
-        }
-    }
-    for opt in choices {
-        lines.push(format!("│      • {}", sanitize_terminal_text(opt)));
     }
 }
 
@@ -335,10 +289,26 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
             lines.push(format!("│    ... (+{} more rows)", obs.rows.len() - 6));
         }
     } else if obs.mode == Mode::Write {
-        lines.push(format!(
-            "├─ [OODA: OBSERVE <- DB] Applied ({} row(s) updated)",
-            obs.rows_affected
-        ));
+        match &obs.ask_reply {
+            Some(AskUserReply::WriteVetoed) => {
+                lines.push(
+                    "├─ [OODA: CONFIRM REPLY] Operator vetoed SQL write (0 row(s) updated)"
+                        .to_string(),
+                );
+            }
+            Some(AskUserReply::WriteRevised { operator_note }) => {
+                lines.push(format!(
+                    "├─ [OODA: CONFIRM REPLY] Revise note: {}",
+                    sanitize_terminal_text(operator_note)
+                ));
+            }
+            Some(AskUserReply::Clarification { .. }) | None => {
+                lines.push(format!(
+                    "├─ [OODA: OBSERVE <- DB] Applied ({} row(s) updated)",
+                    obs.rows_affected
+                ));
+            }
+        }
     } else if matches!(obs.mode, Mode::Probe | Mode::Read) {
         lines.push("├─ [OODA: OBSERVE <- DB] 0 rows".to_string());
     }

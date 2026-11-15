@@ -6,7 +6,7 @@ use portia_sql::SessionMutability;
 
 #[test]
 fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_before_write() {
-    // 1. Interactive ASK failure (e.g. stdin EOF) must halt immediately and NEVER execute a subsequent WRITE:
+    // 1. Out-of-context `[MODE: WRITE]` confirmation failure (e.g. stdin EOF) must halt immediately and NEVER commit SQL:
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
@@ -20,13 +20,8 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
             "DESCRIBE wallets;",
         ),
         (
-            Mode::Ask,
-            "Ask operator before updating.",
-            r#"{"select": "May we update wallet 101?", "options": ["ALLOW", "DENY"]}"#,
-        ),
-        (
             Mode::Write,
-            "Update wallet 101 after ask.",
+            "Propose wallet 101 update requiring operator confirmation.",
             "UPDATE wallets SET credits = 999 WHERE wallet_id = 101;",
         ),
     ]);
@@ -37,13 +32,16 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
         "Update wallet 101.",
         6,
         &mut ask_events,
-        |_| anyhow::bail!("stdin EOF on interactive ASK"),
+        |_| anyhow::bail!("stdin EOF on interactive WRITE confirmation"),
     )
     .unwrap_err();
-    assert!(ask_err.to_string().contains("stdin EOF on interactive ASK"));
+    assert!(ask_err
+        .to_string()
+        .contains("stdin EOF on interactive WRITE confirmation"));
     assert_eq!(ask_events.len(), 2);
     assert_eq!(ask_events[0].mode, Mode::Probe);
-    assert_eq!(ask_events[1].mode, Mode::Ask);
+    assert_eq!(ask_events[1].mode, Mode::Write);
+    assert!(!ask_events[1].observation.ok);
     assert_eq!(driver.db_version(), 0);
 
     // 2. Live worker session where WRITE commits in SQLite and then worker.prefill_observation fails:

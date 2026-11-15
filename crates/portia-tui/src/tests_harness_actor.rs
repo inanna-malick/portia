@@ -118,7 +118,9 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 100).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path, 100)
+        .unwrap()
+        .with_yolo(true);
     let initial_schema = driver.inspect_schema().unwrap();
     assert_eq!(initial_schema[0].row_count, 1);
 
@@ -234,7 +236,9 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 100).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path, 100)
+        .unwrap()
+        .with_yolo(true);
     let schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),

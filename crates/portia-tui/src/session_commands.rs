@@ -30,7 +30,6 @@ pub enum WorkerToUiEvent {
     AskRequested {
         question: String,
         ask_mode: AskInteractionMode,
-        context_hint: Option<String>,
         reply_tx: SmolSender<Option<String>>,
     },
     InlineTurnCompleted(String),
@@ -75,7 +74,7 @@ pub(super) fn format_status_detail(state: &TwoPaneTuiState) -> String {
         None => "all".to_string(),
     };
     format!(
-        "Model: {} ({} · {}) | Cartridge: {} | DB: {} ({} tables, read_only={}) | Display: expanded={}, rows={} | Context: {} tok, {} swaps",
+        "Model: {} ({} · {}) | Cartridge: {} | DB: {} ({} tables, read_only={}, yolo={}) | Display: expanded={}, rows={} | Context: {} tok, {} swaps",
         spec.canonical_family,
         spec.scale_badge,
         spec.format_architecture_summary(),
@@ -83,6 +82,7 @@ pub(super) fn format_status_detail(state: &TwoPaneTuiState) -> String {
         state.db_path,
         state.tables.len(),
         state.read_only,
+        state.yolo,
         state.expanded_display,
         row_cap,
         state.total_context_tokens,

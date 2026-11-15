@@ -230,8 +230,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &all_tables,
         catalog: portia_sql::CatalogDiscovery::Undiscovered,
-        steward: portia_sql::StewardWindow::default(),
-        ambiguous_candidates: &[],
+        write_confirm: portia_core::WriteConfirmState::Ready,
         mutability: portia_sql::SessionMutability::ReadWrite,
     };
     let completed = worker

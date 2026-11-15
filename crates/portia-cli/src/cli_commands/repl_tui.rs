@@ -1,7 +1,6 @@
 //! Handlers for `repl` and `tui` (supporting both `feature = "tui"` and `--no-default-features`).
 
 use super::WorkerRuntimeArgs;
-use crate::driver::AskDecision;
 use anyhow::{bail, Result};
 #[cfg(feature = "tui")]
 use std::io;
@@ -24,16 +23,10 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
         max_turns,
         ask_reply,
     } = init_sql_worker_session(db, runtime)?;
-    let ask_reply_str = ask_reply.as_ref().map(AskDecision::as_str);
+    let ask_reply_str = ask_reply.as_deref();
     if io::stdin().is_terminal() && io::stdout().is_terminal() && !tui {
         tui_state.set_debug_sidebar(false);
-        let actor = spawn_session_actor(
-            driver,
-            worker,
-            tui_state,
-            max_turns,
-            ask_reply_str.map(str::to_string),
-        );
+        let actor = spawn_session_actor(driver, worker, tui_state, max_turns, ask_reply);
         return run_iocraft_tui_session(actor, false, None);
     }
     let (w, h) = detect_terminal_size();
@@ -44,8 +37,8 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
         SessionRenderMode::JsonStdout
     };
     eprintln!(
-        "portia-cli REPL attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-        &tui_state.db_path, tui_state.model_name, read_only, max_turns
+        "portia-cli REPL attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
+        &tui_state.db_path, tui_state.model_name, read_only, tui_state.yolo, max_turns
     );
     drive_stdio_repl_loop(
         &mut driver,
@@ -64,17 +57,16 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
     use super::{
         format_human_readable_session_events, parse_repl_command, LineInputFrontend, ReplCommand,
     };
-    use crate::driver::AskInteractionMode;
-    use crate::worker::run_headless_epistemic_turn_sequence_into;
+    use crate::worker::run_headless_epistemic_turn_sequence_with_widget_into;
 
     if tui {
         bail!("{MISSING_TUI_FEATURE_MSG}");
     }
     let mut session = init_headless_sql_worker_session(db, runtime)?;
-    let ask_reply_str = session.ask_reply.as_ref().map(AskDecision::as_str);
+    let ask_reply_str = session.ask_reply.as_deref();
     eprintln!(
-        "portia-cli headless REPL attached to {:?} (model={}, read_only={}, max_turns={}; type '/status', '/reset', or '/quit')",
-        session.redacted_db, session.normalized_model, session.read_only, session.max_turns
+        "portia-cli headless REPL attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}; type '/status', '/reset', or '/quit')",
+        session.redacted_db, session.normalized_model, session.read_only, session.yolo, session.max_turns
     );
     let mut needs_reset = true;
     let mut frontend = LineInputFrontend::new_repl_stdio();
@@ -89,11 +81,12 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
             }
             ReplCommand::Status => {
                 eprintln!(
-                    "[portia-cli] Model: {} | Cartridge: {} | DB: {} (read_only={})",
+                    "[portia-cli] Model: {} | Cartridge: {} | DB: {} (read_only={}, yolo={})",
                     session.normalized_model,
                     session.cartridge_label,
                     session.redacted_db,
-                    session.read_only
+                    session.read_only,
+                    session.yolo
                 );
             }
             ReplCommand::Reset => {
@@ -117,19 +110,17 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
             ReplCommand::TaskPrompt(task_prompt) => {
                 let mut events = Vec::new();
                 let fe_cell = std::cell::RefCell::new(&mut frontend);
-                let res = run_headless_epistemic_turn_sequence_into(
+                let res = run_headless_epistemic_turn_sequence_with_widget_into(
                     &mut session.driver,
                     &mut session.worker,
                     &task_prompt,
                     session.max_turns,
                     needs_reset,
                     &mut events,
-                    |q| {
-                        fe_cell.borrow_mut().read_ask_reply(
-                            q,
-                            ask_reply_str,
-                            AskInteractionMode::ConversationalClarify,
-                        )
+                    |widget, q| {
+                        fe_cell
+                            .borrow_mut()
+                            .read_ask_reply(q, ask_reply_str, &widget)
                     },
                 );
                 needs_reset = res.is_err();
@@ -158,14 +149,12 @@ pub fn tui_subcommand(
     height: Option<usize>,
 ) -> Result<()> {
     use super::session_init::{init_sql_worker_session, InitializedSqlSession};
-    use super::{read_interactive_ask_reply_from_reader, SessionRenderMode};
+    use super::{read_interactive_ask_reply_from_reader_with_mode, SessionRenderMode};
     use crate::tui::{
         detect_terminal_size, render_two_pane_tui_frame, run_iocraft_tui_session,
-        spawn_session_actor,
+        run_live_worker_turn_sequence_with_widget_cancellable_into, spawn_session_actor,
     };
-    use crate::worker::{
-        run_live_worker_session_into, summarize_session_outcome, SessionOutcomeStatus,
-    };
+    use crate::worker::{summarize_session_outcome, SessionOutcomeStatus};
     use std::io::IsTerminal;
 
     let InitializedSqlSession {
@@ -176,19 +165,13 @@ pub fn tui_subcommand(
         max_turns,
         ask_reply,
     } = init_sql_worker_session(db, runtime)?;
-    let ask_reply_str = ask_reply.as_ref().map(AskDecision::as_str);
+    let ask_reply_str = ask_reply.as_deref();
     let (auto_w, auto_h) = detect_terminal_size();
     let (frame_w, frame_h) = (width.unwrap_or(auto_w), height.unwrap_or(auto_h));
     if io::stdin().is_terminal() && io::stdout().is_terminal() && width.is_none() && height.is_none()
     {
         tui_state.set_debug_sidebar(false);
-        let actor = spawn_session_actor(
-            driver,
-            worker,
-            tui_state,
-            max_turns,
-            ask_reply_str.map(str::to_string),
-        );
+        let actor = spawn_session_actor(driver, worker, tui_state, max_turns, ask_reply);
         return run_iocraft_tui_session(actor, inline, prompt);
     }
     if let Some(initial_p) = prompt {
@@ -196,14 +179,24 @@ pub fn tui_subcommand(
         let mut lock = stdin.lock();
         let db_ver_before = driver.db_version();
         let mut events = Vec::new();
-        let res = run_live_worker_session_into(
+        let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
             &mut driver,
             &mut worker,
             &initial_p,
             max_turns,
+            true,
+            None,
             Some(&mut tui_state),
             &mut events,
-            |q| read_interactive_ask_reply_from_reader(&mut lock, q, ask_reply_str),
+            |widget, q| {
+                read_interactive_ask_reply_from_reader_with_mode(
+                    &mut lock,
+                    q,
+                    ask_reply_str,
+                    &widget,
+                )
+            },
+            |_| {},
         );
         let receipt =
             summarize_session_outcome(&events, res.is_err(), db_ver_before, driver.db_version());
@@ -221,8 +214,8 @@ pub fn tui_subcommand(
         return Ok(());
     }
     eprintln!(
-        "portia-cli TUI attached to {:?} (model={}, read_only={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-        &tui_state.db_path, tui_state.model_name, read_only, max_turns
+        "portia-cli TUI attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
+        &tui_state.db_path, tui_state.model_name, read_only, tui_state.yolo, max_turns
     );
     println!("{}", render_two_pane_tui_frame(&tui_state, frame_w, frame_h, true));
     let render_mode = SessionRenderMode::SnapshotTui {

@@ -1,11 +1,12 @@
 //! Worker startup and SQL session initialization shared across `run`, `repl`, and `tui`.
 
 use super::WorkerRuntimeArgs;
-use crate::driver::{AskDecision, LiveSqlSessionDriver};
+use crate::driver::LiveSqlSessionDriver;
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
-use portia_sql::{redact_db_url_credentials, scrub_db_url_error, RedactedDbDisplay};
+use portia_rpc::workspace::open_rpc_session_driver;
+use portia_sql::{DbAccessMode, RedactedDbDisplay};
 
 pub use portia_runtime::spawn_configured_worker;
 
@@ -15,13 +16,10 @@ pub(super) struct HeadlessSqlSession {
     pub redacted_db: RedactedDbDisplay,
     pub normalized_model: String,
     pub cartridge_label: String,
-    #[cfg(feature = "tui")]
-    pub confirm_columns: Vec<String>,
-    #[cfg(feature = "tui")]
-    pub disambiguate_candidates: bool,
     pub read_only: bool,
+    pub yolo: bool,
     pub max_turns: usize,
-    pub ask_reply: Option<AskDecision>,
+    pub ask_reply: Option<String>,
 }
 
 pub(super) fn init_headless_sql_worker_session(
@@ -30,16 +28,16 @@ pub(super) fn init_headless_sql_worker_session(
 ) -> Result<HeadlessSqlSession> {
     let WorkerRuntimeArgs {
         model,
+        isolate_copy,
+        read_only,
+        yolo,
         model_family,
         allow_cartridge_model_mismatch,
         cartridge,
         worker_cmd,
-        read_only,
         max_turns,
         max_write_rows,
         ask_reply,
-        confirm_columns,
-        disambiguate_candidates,
         trace_jsonl,
     } = runtime;
     let normalized_model = normalize_model_identifier(&model);
@@ -48,16 +46,16 @@ pub(super) fn init_headless_sql_worker_session(
         allow_cartridge_model_mismatch,
         trace_jsonl,
     };
-    let redacted_db = redact_db_url_credentials(db);
-    let target = portia_sql::DbTarget::parse(db).map_err(|e| scrub_db_url_error(e, db))?;
-    let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
-        .map_err(|e| scrub_db_url_error(e, db))?;
-    if !confirm_columns.is_empty() {
-        driver.set_steward_policy_columns(&confirm_columns);
+    let access = if read_only {
+        DbAccessMode::ReadOnly
+    } else {
+        DbAccessMode::ReadWrite { max_write_rows }
+    };
+    let mut driver = open_rpc_session_driver(db, isolate_copy, access)?;
+    if yolo && !read_only {
+        driver.set_yolo(true);
     }
-    if disambiguate_candidates {
-        driver.set_candidate_disambiguation(true);
-    }
+    let redacted_db = driver.backend().working_db_display().clone();
     let cartridge_label =
         resolve_default_cartridge_label_for_model(&normalized_model, cartridge.as_deref());
     let worker = spawn_configured_worker(
@@ -74,11 +72,8 @@ pub(super) fn init_headless_sql_worker_session(
         redacted_db,
         normalized_model,
         cartridge_label,
-        #[cfg(feature = "tui")]
-        confirm_columns,
-        #[cfg(feature = "tui")]
-        disambiguate_candidates,
         read_only,
+        yolo: yolo && !read_only,
         max_turns,
         ask_reply,
     })
@@ -91,7 +86,7 @@ pub(super) struct InitializedSqlSession {
     pub worker: StdioQwenWorkerClient,
     pub read_only: bool,
     pub max_turns: usize,
-    pub ask_reply: Option<AskDecision>,
+    pub ask_reply: Option<String>,
 }
 
 #[cfg(feature = "tui")]
@@ -103,7 +98,7 @@ pub(super) fn init_sql_worker_session(
     let schema = base
         .driver
         .inspect_schema()
-        .map_err(|e| scrub_db_url_error(e, db))?;
+        .map_err(|e| portia_sql::scrub_db_url_error(e, db))?;
     let tui_state = crate::tui::TwoPaneTuiState::new(
         base.redacted_db.as_str(),
         &base.normalized_model,
@@ -111,8 +106,7 @@ pub(super) fn init_sql_worker_session(
         schema,
     )
     .with_read_only(base.read_only)
-    .with_confirm_guard_columns(base.confirm_columns)
-    .with_candidate_disambiguation(base.disambiguate_candidates)
+    .with_yolo(base.yolo)
     .with_session_preview_rows(base.driver.session_last_read_rows().to_vec());
     Ok(InitializedSqlSession {
         driver: base.driver,

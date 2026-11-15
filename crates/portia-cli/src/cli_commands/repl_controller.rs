@@ -5,12 +5,9 @@ use crate::driver::LiveSqlSessionDriver;
 use crate::tui::{
     detect_terminal_size, export_observation_to_path, format_surfaced_error_ansi,
     format_surfaced_error_note, parse_row_display_limit_arg, render_two_pane_tui_frame,
-    InteractionItem, TwoPaneTuiState,
+    run_live_worker_turn_sequence_with_widget_cancellable_into, InteractionItem, TwoPaneTuiState,
 };
-use crate::worker::{
-    reset_interactive_sql_session, run_live_worker_turn_sequence_streaming_into,
-    StdioQwenWorkerClient,
-};
+use crate::worker::{reset_interactive_sql_session, StdioQwenWorkerClient};
 use anyhow::Result;
 
 /// Output rendering mode for the unified REPL/TUI command controller.
@@ -240,26 +237,22 @@ fn run_repl_task_prompt(
 ) -> Result<()> {
     let db_ver_before = driver.db_version();
     let mut events = Vec::new();
-    let latest_tui_state = std::cell::RefCell::new(tui_state.clone());
     let frontend_cell = std::cell::RefCell::new(&mut *input_frontend);
-    let res = run_live_worker_turn_sequence_streaming_into(
+    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
         driver,
         worker,
         task_prompt,
         max_turns,
         *needs_session_reset,
+        None,
         Some(tui_state),
         &mut events,
-        |q| {
-            let snap = latest_tui_state.borrow().clone();
-            let ask_mode = snap.ask_interaction_mode(q);
+        |widget, q| {
             frontend_cell
                 .borrow_mut()
-                .read_ask_reply(q, canned_ask_reply, ask_mode)
+                .read_ask_reply(q, canned_ask_reply, &widget)
         },
-        |state| {
-            *latest_tui_state.borrow_mut() = state.clone();
-        },
+        |_| {},
     );
     if driver.db_version() != db_ver_before {
         if let Ok(fresh_schema) = driver.inspect_schema() {

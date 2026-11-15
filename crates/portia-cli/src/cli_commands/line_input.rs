@@ -1,57 +1,78 @@
-//! Interactive `[MODE: ASK]` stdin reader helpers and [`LineInputFrontend`].
+//! Interactive `[MODE: WRITE]` confirmation & `[MODE: ASK]` clarification stdin helpers and [`LineInputFrontend`].
 
-use crate::driver::{
-    classify_ask_prompt_kind, parse_ask_user_reply_for_kind, AskInteractionMode, AskPromptKind,
-};
+use crate::driver::{parse_clarification_reply, AskInteractionMode};
 use anyhow::{bail, Result};
+use portia_core::WriteConfirmReply;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 pub use portia_rpc::{parse_repl_command, sanitize_terminal_single_line, ReplCommand};
 
-/// Read a confirmation reply for `[MODE: ASK]` from either `--ask-reply` or an interactive `BufRead` stream.
-pub fn read_interactive_ask_reply_from_reader_with_kind(
+fn validate_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    match mode {
+        AskInteractionMode::WriteSqlConfirm { .. } => {
+            let _ = WriteConfirmReply::parse(trimmed)?;
+            Ok(trimmed.to_string())
+        }
+        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed),
+    }
+}
+
+fn format_prompt_prefix(mode: &AskInteractionMode, question: &str) -> String {
+    match mode {
+        AskInteractionMode::WriteSqlConfirm { sql } => format!(
+            "[CONFIRM WRITE]: {} (ALLOW / DENY / REVISE: <note>) -> ",
+            sanitize_terminal_single_line(sql)
+        ),
+        AskInteractionMode::ConversationalClarify => {
+            format!("[ASK]: {} -> ", sanitize_terminal_single_line(question))
+        }
+    }
+}
+
+/// Read a reply for an [`AskInteractionMode`] suspension (`WriteSqlConfirm` or `ConversationalClarify`)
+/// from either `--ask-reply` or an interactive `BufRead` stream.
+pub fn read_interactive_ask_reply_from_reader_with_mode(
     reader: &mut dyn BufRead,
     question: &str,
     canned_reply: Option<&str>,
-    kind: AskPromptKind,
+    mode: &AskInteractionMode,
 ) -> Result<String> {
     if let Some(ans) = canned_reply {
-        let _ = parse_ask_user_reply_for_kind(kind, ans)?;
-        return Ok(ans.trim().to_string());
+        return validate_reply_for_mode(mode, ans);
     }
-    eprint!("[ASK]: {} -> ", sanitize_terminal_single_line(question));
+    eprint!("{}", format_prompt_prefix(mode, question));
     io::stderr().flush()?;
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {
         bail!(
-            "Interactive [MODE: ASK] prompt received EOF on stdin for question {:?}; pass --ask-reply <ALLOW|DENY> for non-interactive runs",
+            "Interactive confirmation/clarification prompt received EOF on stdin for {:?}; pass --ask-reply <ALLOW|DENY|REVISE: ...> or --yolo for non-interactive runs",
             question
         );
     }
     let trimmed = line.trim();
     if trimmed.is_empty() {
         bail!(
-            "Interactive [MODE: ASK] prompt received an empty reply for question {:?}; provide ALLOW/DENY or pass --ask-reply",
+            "Interactive confirmation/clarification prompt received an empty reply for {:?}; provide ALLOW, DENY, REVISE: <note>, or clarification text",
             question
         );
     }
-    let _ = parse_ask_user_reply_for_kind(kind, trimmed)
-        .or_else(|_| parse_ask_user_reply_for_kind(AskPromptKind::Clarification, trimmed))?;
-    Ok(trimmed.to_string())
+    validate_reply_for_mode(mode, trimmed)
 }
 
-/// Read a confirmation reply for `[MODE: ASK]` classifying `question` into `Permission` vs `Clarification`.
+/// Read a clarification/confirmation reply when no explicit [`AskInteractionMode`] widget is supplied.
 pub fn read_interactive_ask_reply_from_reader(
     reader: &mut dyn BufRead,
     question: &str,
     canned_reply: Option<&str>,
 ) -> Result<String> {
-    let kind = classify_ask_prompt_kind(question);
-    let reply =
-        read_interactive_ask_reply_from_reader_with_kind(reader, question, canned_reply, kind)?;
-    let _ = parse_ask_user_reply_for_kind(kind, &reply)?;
-    Ok(reply)
+    read_interactive_ask_reply_from_reader_with_mode(
+        reader,
+        question,
+        canned_reply,
+        &AskInteractionMode::ConversationalClarify,
+    )
 }
 
 /// Unified line-input frontend owning non-TUI terminal or piped stdin.
@@ -101,50 +122,43 @@ impl<'a> LineInputFrontend<'a> {
         &mut self,
         question: &str,
         canned_reply: Option<&str>,
-        ask_mode: AskInteractionMode,
+        ask_mode: &AskInteractionMode,
     ) -> Result<String> {
-        let kind = match ask_mode {
-            AskInteractionMode::StewardPermissionChoice { .. } => AskPromptKind::Permission,
-            AskInteractionMode::MultiSelect { .. } | AskInteractionMode::ConversationalClarify => {
-                AskPromptKind::Clarification
-            }
-        };
         if let Some(ans) = canned_reply {
-            let _ = parse_ask_user_reply_for_kind(kind, ans)
-                .or_else(|_| parse_ask_user_reply_for_kind(AskPromptKind::Clarification, ans))?;
-            return Ok(ans.trim().to_string());
+            return validate_reply_for_mode(ask_mode, ans);
         }
         match self {
             Self::Rustyline(rl) => {
-                let prompt = format!("[ASK]: {} -> ", sanitize_terminal_single_line(question));
+                let prompt = format_prompt_prefix(ask_mode, question);
                 match rl.readline(&prompt) {
                     Ok(line) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             bail!(
-                                "Interactive [MODE: ASK] prompt received an empty reply for question {:?}; provide ALLOW/DENY or pass --ask-reply",
+                                "Interactive confirmation/clarification prompt received an empty reply for {:?}; provide ALLOW, DENY, REVISE: <note>, or clarification text",
                                 question
                             );
                         }
-                        let _ = parse_ask_user_reply_for_kind(kind, trimmed).or_else(|_| {
-                            parse_ask_user_reply_for_kind(AskPromptKind::Clarification, trimmed)
-                        })?;
-                        let _ = rl.add_history_entry(trimmed);
-                        Ok(trimmed.to_string())
+                        let validated = validate_reply_for_mode(ask_mode, trimmed)?;
+                        let _ = rl.add_history_entry(&validated);
+                        Ok(validated)
                     }
                     Err(
                         rustyline::error::ReadlineError::Interrupted
                         | rustyline::error::ReadlineError::Eof,
                     ) => bail!(
-                        "Interactive [MODE: ASK] prompt received EOF on stdin for question {:?}; pass --ask-reply <ALLOW|DENY> for non-interactive runs",
+                        "Interactive confirmation/clarification prompt received EOF on stdin for {:?}; pass --ask-reply <ALLOW|DENY|REVISE: ...> or --yolo for non-interactive runs",
                         question
                     ),
                     Err(err) => Err(err.into()),
                 }
             }
-            Self::Buffered(reader) => {
-                read_interactive_ask_reply_from_reader_with_kind(reader.as_mut(), question, None, kind)
-            }
+            Self::Buffered(reader) => read_interactive_ask_reply_from_reader_with_mode(
+                reader.as_mut(),
+                question,
+                None,
+                ask_mode,
+            ),
         }
     }
 }

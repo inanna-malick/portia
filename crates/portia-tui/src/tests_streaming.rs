@@ -4,7 +4,7 @@ use super::tests_render::{
 };
 use super::{render_two_pane_tui_frame, InteractionItem, PenScheduleVerification, SidebarMode};
 use iocraft::prelude::{KeyCode, KeyModifiers};
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 use std::collections::BTreeMap;
 
 #[test]
@@ -62,7 +62,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
             vec![],
             1,
             "UPDATE",
-            StewardAuthState::Granted,
+            WriteConfirmState::Ready,
         ),
     });
     state.interactions.push(InteractionItem::AssistantTurn {
@@ -84,7 +84,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
         "[RESULT]",
         "Plan: Apply settlement update.",
         "UPDATE ledger_entries SET amount_cents = 0",
-        "CONFIRM: GRANTED",
+        "✓ UPDATE applied",
         "db v5",
         "Entry 7 settled cleanly after write confirmation.",
     ] {
@@ -97,8 +97,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
 
 #[test]
 fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
-    let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_confirm_guard_columns(["write_guard"]);
+    let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
     attach_sample_bpe_spans(&mut state);
 
     let initial = simulate_iocraft_keys_and_render(&mut state, &[], 144, 32);

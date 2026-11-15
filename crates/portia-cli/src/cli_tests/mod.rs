@@ -170,10 +170,10 @@ pub(super) fn make_test_session_event(
         action,
         observation: if ok {
             let tv = std::collections::BTreeMap::new();
-            let auth = portia_core::StewardAuthState::NotRequired;
+            let wc = portia_core::WriteConfirmState::Ready;
             match mode {
                 Mode::Probe => {
-                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), auth)
+                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), wc)
                         .with_rows_affected(rows_affected)
                 }
                 Mode::Read => DriverObservation::ok_read(
@@ -183,12 +183,17 @@ pub(super) fn make_test_session_event(
                     Vec::new(),
                     Vec::new(),
                     None,
-                    auth,
+                    wc,
                 )
                 .with_rows_affected(rows_affected),
-                Mode::Write => {
-                    DriverObservation::ok_write("ev-test", 0, tv, rows_affected, None, auth)
-                }
+                Mode::Write => DriverObservation::ok_write(
+                    "ev-test",
+                    0,
+                    tv,
+                    rows_affected,
+                    None,
+                    wc,
+                ),
                 Mode::Ask => DriverObservation::ok_ask(
                     "ev-test",
                     0,
@@ -198,10 +203,10 @@ pub(super) fn make_test_session_event(
                     rows_affected,
                     None,
                     None,
-                    auth,
+                    wc,
                 ),
                 Mode::Result | Mode::Abstain => {
-                    DriverObservation::ok_terminal("ev-test", mode, 0, tv, None, auth)
+                    DriverObservation::ok_terminal("ev-test", mode, 0, tv, None, wc)
                         .with_rows_affected(rows_affected)
                 }
             }
@@ -213,7 +218,7 @@ pub(super) fn make_test_session_event(
                 std::collections::BTreeMap::new(),
                 "domain_error",
                 None,
-                portia_core::StewardAuthState::NotRequired,
+                portia_core::WriteConfirmState::Ready,
             )
             .with_rows_affected(rows_affected)
         },

@@ -9,7 +9,7 @@ use portia_core::domain::{
     CanonicalSqlType, ColumnConstraint, ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge,
 };
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, WriteConfirmState};
 use portia_sql::{DriverObservation, ObservationOperation, TableName, TableSchemaInfo};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -105,13 +105,13 @@ pub(super) fn sample_schema() -> Vec<TableSchemaInfo> {
             ),
             ColumnSchema::with_cid(
                 3,
-                "write_guard",
+                "status",
                 CanonicalSqlType::Text,
                 ColumnConstraint::NotNull,
             ),
             ColumnSchema::with_cid(
                 4,
-                "lock_state",
+                "tier",
                 CanonicalSqlType::Text,
                 ColumnConstraint::NotNull,
             ),
@@ -169,7 +169,7 @@ pub(super) fn make_obs(
     rows: Vec<Vec<Value>>,
     rows_affected: usize,
     op: &str,
-    steward_auth: StewardAuthState,
+    write_confirm: WriteConfirmState,
 ) -> DriverObservation {
     let tv: BTreeMap<TableName, u64> = table_versions
         .into_iter()
@@ -177,12 +177,12 @@ pub(super) fn make_obs(
         .collect();
     let operation = ObservationOperation::from_wire_str(op);
     match mode {
-        Mode::Probe => DriverObservation::ok_probe("ev-test", db_version, tv, columns, rows, steward_auth)
+        Mode::Probe => DriverObservation::ok_probe("ev-test", db_version, tv, columns, rows, write_confirm)
             .with_operation(operation)
             .with_rows_affected(rows_affected),
-        Mode::Read => DriverObservation::ok_read("ev-test", db_version, tv, columns, rows, operation, steward_auth)
+        Mode::Read => DriverObservation::ok_read("ev-test", db_version, tv, columns, rows, operation, write_confirm)
             .with_rows_affected(rows_affected),
-        Mode::Write => DriverObservation::ok_write("ev-test", db_version, tv, rows_affected, operation, steward_auth)
+        Mode::Write => DriverObservation::ok_write("ev-test", db_version, tv, rows_affected, operation, write_confirm)
             .with_columns_and_rows(columns, rows),
         Mode::Ask => DriverObservation::ok_ask(
             "ev-test",
@@ -193,11 +193,11 @@ pub(super) fn make_obs(
             rows_affected,
             None,
             None,
-            steward_auth,
+            write_confirm,
         )
         .with_operation(operation),
         Mode::Result | Mode::Abstain => {
-            DriverObservation::ok_terminal("ev-test", mode, db_version, tv, None, steward_auth)
+            DriverObservation::ok_terminal("ev-test", mode, db_version, tv, None, write_confirm)
                 .with_columns_and_rows(columns, rows)
                 .with_rows_affected(rows_affected)
                 .with_operation(operation)
@@ -219,7 +219,6 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
     assert!(!empty_frame.contains("PANE 2: CONTEXT WINDOW"));
 
     let mut populated = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_confirm_guard_columns(["write_guard"])
         .with_read_only(true);
     let welcome_frame = render_two_pane_tui_frame(&populated, 148, 36, false);
     assert!(welcome_frame.contains("campaigns (3), ledger_entries (42)"));
@@ -249,8 +248,7 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
 
 #[test]
 fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
-    let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_confirm_guard_columns(["write_guard"]);
+    let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
 
     state.interactions.push(InteractionItem::UserPrompt {
         turn_index: 0,
@@ -261,9 +259,9 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
         turn_index: 0,
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
-        plan: "Query ledger entries with write-guard status.".to_string(),
+        plan: "Query ledger entries with settlement status.".to_string(),
         payload:
-            "SELECT entry_id, region, amount_cents, write_guard, notes FROM ledger_entries;"
+            "SELECT entry_id, region, amount_cents, status, notes FROM ledger_entries;"
                 .to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -277,7 +275,7 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
                 "entry_id",
                 "region",
                 "amount_cents",
-                "write_guard",
+                "status",
                 "notes",
             ]
             .into_iter()
@@ -288,20 +286,20 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
                     json!(7),
                     json!("東京-NRT"),
                     json!(450),
-                    json!("ASK"),
+                    json!("PENDING"),
                     json!("Requires interactive operator confirmation before settlement window closes"),
                 ],
                 vec![
                     json!(108),
                     json!("chamonix"),
                     json!(129900),
-                    json!("ALLOW"),
+                    json!("CLEARED"),
                     json!("Cleared"),
                 ],
             ],
             0,
             "read_only",
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
     });
 

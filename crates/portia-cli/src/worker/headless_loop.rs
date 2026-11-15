@@ -6,9 +6,9 @@ use anyhow::Result;
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome,
-    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
-    EpisodeYield, RunCompletionState, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
-    SessionSummaryReceipt, StdioQwenWorkerClient,
+    AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig, EpisodeMachine,
+    EpisodeStreamEvent, EpisodeYield, RunCompletionState, SessionOutcomeStatus,
+    SessionResetPolicy, SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 
 /// Concrete `SessionEvent` alias over [`DriverObservation`].
@@ -22,11 +22,7 @@ pub fn summarize_cli_session_outcome(
     db_version_before: u64,
     db_version_after: u64,
 ) -> SessionSummaryReceipt {
-    let completion = if had_error {
-        RunCompletionState::Errored
-    } else {
-        RunCompletionState::Clean
-    };
+    let completion = if had_error { RunCompletionState::Errored } else { RunCompletionState::Clean };
     summarize_session_outcome(events, completion, db_version_before, db_version_after)
 }
 
@@ -96,6 +92,30 @@ pub fn run_headless_epistemic_turn_sequence_into<E>(
     reset_model_session: bool,
     transcript_events: &mut Vec<SessionEvent>,
     mut ask_callback: impl FnMut(&str) -> Result<String>,
+) -> Result<()>
+where
+    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
+{
+    run_headless_epistemic_turn_sequence_with_widget_into(
+        env,
+        worker,
+        user_prompt,
+        max_turns,
+        reset_model_session,
+        transcript_events,
+        |_widget, q| ask_callback(q),
+    )
+}
+
+/// Drive a prompt-blind (`∀prompt`) OODA turn sequence passing the exact [`AskWidgetKind`] witness on suspension.
+pub fn run_headless_epistemic_turn_sequence_with_widget_into<E>(
+    env: &mut E,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    reset_model_session: bool,
+    transcript_events: &mut Vec<SessionEvent>,
+    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
 ) -> Result<()>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
@@ -203,8 +223,12 @@ where
             };
 
             match yielded {
-                EpisodeYield::AwaitingAsk { ask_payload, .. } => {
-                    let reply = match ask_callback(&ask_payload) {
+                EpisodeYield::AwaitingAsk {
+                    ask_payload,
+                    widget,
+                    ..
+                } => {
+                    let reply = match ask_callback(widget, &ask_payload) {
                         Ok(r) => r,
                         Err(ask_err) => {
                             let surfaced = machine.abort_suspended_ask_with(env, ask_err, |ev| {
@@ -271,16 +295,16 @@ where
     }
 }
 
-/// Run a headless multi-turn SQL sequence appending each completed turn to `transcript_events`.
-pub fn run_headless_worker_session_into(
+/// Run a headless multi-turn SQL sequence passing the exact [`AskWidgetKind`] witness on suspension.
+pub fn run_headless_worker_session_with_widget_into(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
 ) -> Result<()> {
-    run_headless_epistemic_turn_sequence_into(
+    run_headless_epistemic_turn_sequence_with_widget_into(
         driver,
         worker,
         user_prompt,
@@ -288,6 +312,25 @@ pub fn run_headless_worker_session_into(
         true,
         transcript_events,
         ask_callback,
+    )
+}
+
+/// Run a headless multi-turn SQL sequence appending each completed turn to `transcript_events`.
+pub fn run_headless_worker_session_into(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    transcript_events: &mut Vec<SessionEvent>,
+    mut ask_callback: impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    run_headless_worker_session_with_widget_into(
+        driver,
+        worker,
+        user_prompt,
+        max_turns,
+        transcript_events,
+        |_widget, q| ask_callback(q),
     )
 }
 

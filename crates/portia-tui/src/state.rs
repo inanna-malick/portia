@@ -99,15 +99,12 @@ pub struct TwoPaneTuiState {
     /// Whether the underlying database session is opened in read-only mode.
     #[serde(default)]
     pub read_only: bool,
+    /// Whether `--yolo` auto-approves `Mode::Write` SQL without suspending for confirmation.
+    #[serde(default)]
+    pub yolo: bool,
     /// Optional session-level candidate rows seeded from prior `Mode::Read` turns.
     #[serde(default)]
     pub session_preview_rows: Vec<Vec<serde_json::Value>>,
-    /// Explicitly configured write-guard confirmation column bindings (`"col_name"` or `"table.col_name"`).
-    #[serde(default)]
-    pub confirm_guard_columns: Vec<String>,
-    /// Whether automatic multi-row candidate `MultiSelect` disambiguation synthesis is enabled.
-    #[serde(default)]
-    pub candidate_disambiguation_enabled: bool,
     /// Whether `/x` (`psql`-style expanded vertical record cards) is active for SQL results.
     #[serde(default)]
     pub expanded_display: bool,
@@ -147,9 +144,8 @@ impl TwoPaneTuiState {
             show_inline_token_ids: true,
             sidebar_mode: SidebarMode::Hidden,
             read_only: false,
+            yolo: false,
             session_preview_rows: Vec::new(),
-            confirm_guard_columns: Vec::new(),
-            candidate_disambiguation_enabled: false,
             expanded_display: false,
             row_display_limit: default_row_display_limit(),
             is_streaming: false,
@@ -177,6 +173,12 @@ impl TwoPaneTuiState {
     #[must_use]
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    #[must_use]
+    pub fn with_yolo(mut self, yolo: bool) -> Self {
+        self.yolo = yolo;
         self
     }
 
@@ -209,26 +211,6 @@ impl TwoPaneTuiState {
     #[must_use]
     pub fn with_session_preview_rows(mut self, rows: Vec<Vec<serde_json::Value>>) -> Self {
         self.session_preview_rows = rows;
-        self
-    }
-
-    #[must_use]
-    pub fn with_confirm_guard_columns<I, S>(mut self, columns: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.confirm_guard_columns = columns
-            .into_iter()
-            .map(|s| s.into().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        self
-    }
-
-    #[must_use]
-    pub fn with_candidate_disambiguation(mut self, enabled: bool) -> Self {
-        self.candidate_disambiguation_enabled = enabled;
         self
     }
 

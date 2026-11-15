@@ -50,6 +50,15 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
         portia_sql::DbAccessMode::ReadWrite { max_write_rows: 5 },
     )
     .expect("open direct LiveSqlSessionDriver on PostgreSQL");
+    // Verify out-of-context WriteSqlConfirm revise + yolo toggle on live PostgreSQL 17:
+    let rev_obs = direct_pg.execute_turn(
+        portia_core::Mode::Write,
+        "DELETE FROM bgp_routers WHERE router_id = 1;",
+        |_| Ok("REVISE: verify cascade target before deleting router 1".to_string()),
+    );
+    assert!(rev_obs.ok);
+    assert_eq!(rev_obs.rows_affected, 0);
+    direct_pg.set_yolo(true);
     let routers_key =
         portia_cli::TableName::for_dialect("bgp_routers", portia_sql::SqlDialectKind::Postgres);
     let flaps_key =

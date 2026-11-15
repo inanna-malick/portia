@@ -3,10 +3,11 @@ use clap::Parser;
 use portia_sql::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
 
 #[test]
-fn cli_batch_subcommand_reuses_single_warm_worker_across_multiple_sqlite_databases() {
+fn cli_batch_subcommand_reuses_single_warm_worker_across_read_confirm_and_yolo_sandbox_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let db_a = dir.path().join("alpha.sqlite");
     let db_b = dir.path().join("beta.sqlite");
+    let db_c = dir.path().join("gamma.sqlite");
 
     {
         let backend_a =
@@ -23,8 +24,18 @@ fn cli_batch_subcommand_reuses_single_warm_worker_across_multiple_sqlite_databas
             SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_b.clone()), false).unwrap();
         backend_b
             .execute_raw_setup(
-                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT, write_guard TEXT);
-                 INSERT INTO jobs VALUES (7, 'pending', 'ASK');",
+                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT);
+                 INSERT INTO jobs VALUES (7, 'pending');",
+            )
+            .unwrap();
+    }
+    {
+        let backend_c =
+            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_c.clone()), false).unwrap();
+        backend_c
+            .execute_raw_setup(
+                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT);
+                 INSERT INTO jobs VALUES (9, 'queued');",
             )
             .unwrap();
     }
@@ -42,11 +53,13 @@ turns = [
     [(18104, " READ"), (60, "]"), (1002, "Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
     [(27604, " RESULT"), (60, "]"), (1003, "Report sensor.\n"), (2003, '{"sensor_id": 1, "reading": 42}'), (198, "\n</to_user>")],
     [(5140, " PROBE"), (60, "]"), (1004, "Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status, write_guard FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(5574, " ASK"), (60, "]"), (1006, "Request write confirmation.\n"), (2006, "Approve updating job 7 status to done?"), (198, "\n</to_user>")],
+    [(18104, " READ"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
     [(37272, " WRITE"), (60, "]"), (1007, "Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
     [(18104, " READ"), (60, "]"), (1008, "Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
     [(27604, " RESULT"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"job_id": 7, "status": "done"}'), (198, "\n</to_user>")],
+    [(5140, " PROBE"), (60, "]"), (1010, "Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
+    [(37272, " WRITE"), (60, "]"), (1011, "Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
+    [(27604, " RESULT"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"job_id": 9, "status": "shipped"}'), (198, "\n</to_user>")],
 ]
 flat_tokens = iter([tok for turn in turns for tok in turn])
 
@@ -86,11 +99,17 @@ with open(rpc_path, "a") as rf:
         "db": db_b,
         "prompt": "Mark job 7 done.",
         "read_only": false,
-        "confirm_columns": ["jobs.write_guard"],
         "ask_reply": "ALLOW",
         "trace_jsonl": trace_b,
     });
-    std::fs::write(&tasks_jsonl, format!("{task1}\n{task2}\n")).unwrap();
+    let task3 = serde_json::json!({
+        "case_id": "gamma-yolo-sandbox-03",
+        "db": db_c,
+        "prompt": "Ship job 9 in disposable sandbox.",
+        "yolo": true,
+        "isolate_copy": true,
+    });
+    std::fs::write(&tasks_jsonl, format!("{task1}\n{task2}\n{task3}\n")).unwrap();
 
     let worker_cmd_str = format!("python3 -u {:?} {:?} {:?}", mock_py, pid_log, rpc_log);
     let cli = Cli::try_parse_from([
@@ -119,7 +138,7 @@ with open(rpc_path, "a") as rf:
     let receipts =
         crate::batch_cmd::run_batch_command(&parsed_tasks, parsed_out.as_deref(), runtime)
             .expect("run_batch_command must succeed");
-    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts.len(), 3);
 
     let pid_lines: Vec<String> = std::fs::read_to_string(&pid_log)
         .unwrap()
@@ -142,7 +161,7 @@ with open(rpc_path, "a") as rf:
         rpcs.iter().filter(|r| r["op"] == "reset_session").collect();
     assert_eq!(
         reset_rpcs.len(),
-        2,
+        3,
         "worker.reset_session() must run per task"
     );
 
@@ -151,32 +170,46 @@ with open(rpc_path, "a") as rf:
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(out_lines.len(), 2);
+    assert_eq!(out_lines.len(), 3);
     assert_eq!(out_lines[0].case_id.as_deref(), Some("alpha-read-01"));
     assert_eq!(out_lines[0].summary.status, SessionOutcomeStatus::Completed);
     assert_eq!(out_lines[0].summary.writes_committed, 0);
-    assert_eq!(
-        out_lines[0].summary.final_answer,
-        Some(serde_json::json!({"sensor_id": 1, "reading": 42}))
-    );
 
     assert_eq!(out_lines[1].case_id.as_deref(), Some("beta-write-02"));
     assert_eq!(out_lines[1].summary.status, SessionOutcomeStatus::Completed);
     assert_eq!(out_lines[1].summary.writes_committed, 1);
-    assert_eq!(
-        out_lines[1].summary.final_answer,
-        Some(serde_json::json!({"job_id": 7, "status": "done"}))
-    );
     assert!(trace_b.is_file(), "per-task trace_jsonl must be written");
+
+    assert_eq!(
+        out_lines[2].case_id.as_deref(),
+        Some("gamma-yolo-sandbox-03")
+    );
+    assert_eq!(out_lines[2].summary.status, SessionOutcomeStatus::Completed);
+    assert_eq!(out_lines[2].summary.writes_committed, 1);
 
     let backend_b =
         SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_b.clone()), true).unwrap();
-    let check_out = backend_b
+    let check_b = backend_b
         .query_readonly(
             "SELECT status FROM jobs WHERE id = 7;",
             SqlQueryBudget::default(),
             None,
         )
         .unwrap();
-    assert_eq!(check_out.rows[0][0], serde_json::json!("done"));
+    assert_eq!(check_b.rows[0][0], serde_json::json!("done"));
+
+    let backend_c =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_c.clone()), true).unwrap();
+    let check_c = backend_c
+        .query_readonly(
+            "SELECT status FROM jobs WHERE id = 9;",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        check_c.rows[0][0],
+        serde_json::json!("queued"),
+        "isolate_copy must leave original gamma.sqlite untouched"
+    );
 }

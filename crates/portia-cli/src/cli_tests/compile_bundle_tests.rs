@@ -100,15 +100,15 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         )
         .unwrap();
         db.execute_raw_setup(
-            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, write_guard TEXT NOT NULL, change_freeze TEXT NOT NULL);",
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, confirm_flag TEXT NOT NULL, change_freeze TEXT NOT NULL);",
         )
         .unwrap();
     }
-    let undisposed_guards = crate::SchemaGovernanceColumns::new(
-        vec!["write_guard".to_string()],
+    let undisposed_guards = crate::SchemaColumnBindings::new(
+        vec!["confirm_flag".to_string()],
         vec!["change_freeze".to_string()],
     );
-    let (_, undisposed_prov) = crate::compile_cartridge_for_target_with_guards(
+    let (_, undisposed_prov) = crate::compile_cartridge_for_target_with_bindings(
         in_file.path(),
         Some(tmp_db.path()),
         None,
@@ -124,7 +124,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     );
 
     let explicit_guards = undisposed_guards.with_schema_disclosed(true);
-    let (ro_cartridge, ro_prov) = crate::compile_cartridge_for_target_with_guards(
+    let (ro_cartridge, ro_prov) = crate::compile_cartridge_for_target_with_bindings(
         in_file.path(),
         Some(tmp_db.path()),
         None,
@@ -148,8 +148,8 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         ResidualSource::ObservedResiduals
     );
     assert_eq!(
-        ro_prov.matched_steward_columns,
-        vec!["incidents.write_guard".to_string()]
+        ro_prov.matched_confirm_columns,
+        vec!["incidents.confirm_flag".to_string()]
     );
     assert_eq!(
         ro_prov.matched_lock_columns,
@@ -218,7 +218,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         widened_slots: Some(TOTAL_RESERVED_SLOTS),
         compiler_weight_geometry: None,
         background_activations: None,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         allow_synthetic_fixture_targets: true,

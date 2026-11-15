@@ -25,12 +25,15 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
             (plan_tid, f"{plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
             (198, f"\n{close_tag}", [198, 523])]
 
-WALLETS_TASK = [
+WALLETS_ASK_TASK = [
     turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
-    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits, write_guard FROM wallets WHERE wallet_id = 101", "</sql>"),
-    turn(5574, "ASK", 1003, "Request approval.", 2003, '{"select": "Approve +50 credits on locked wallet 101?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
-    turn(37272, "WRITE", 1004, "Apply approved +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
-    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits, write_guard FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(5574, "ASK", 1003, "Clarify credit increment.", 2003, "Should we add 50 credits to wallet 101?", "</to_user>"),
+]
+
+WALLETS_WRITE_TASK = [
+    turn(37272, "WRITE", 1004, "Apply +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
+    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
     turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"wallet_id": 101, "credits": 550}', "</to_user>"),
 ]
 
@@ -46,7 +49,7 @@ slots = {}
 
 def slot_state(slot_id):
     if slot_id not in slots:
-        slots[slot_id] = {"script": WALLETS_TASK, "turn_idx": 0, "tok_idx": 0, "tids": []}
+        slots[slot_id] = {"script": WALLETS_ASK_TASK, "turn_idx": 0, "tok_idx": 0, "tids": []}
     return slots[slot_id]
 
 for line in sys.stdin:
@@ -61,10 +64,13 @@ for line in sys.stdin:
         sys.stdout.flush()
         continue
     st = slot_state(slot_id)
-    if "inventory" in blob:
-        st["script"] = INVENTORY_TASK
-    elif "wallets" in blob:
-        st["script"] = WALLETS_TASK
+    if op == "prefill":
+        if "inventory" in blob:
+            st["script"] = INVENTORY_TASK
+        elif "wallets_write" in blob:
+            st["script"] = WALLETS_WRITE_TASK
+        elif "wallets" in blob:
+            st["script"] = WALLETS_ASK_TASK
     has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
     slot_base = 100 if slot_id == "s-1" else 500
     if op in ("reset_session", "begin_task"):
@@ -164,8 +170,8 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db.clone()), false)
         .unwrap()
         .execute_raw_setup(
-            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, write_guard TEXT NOT NULL);
-             INSERT INTO wallets VALUES (101, 'Inanna', 500, 'ASK');",
+            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
+             INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         )
         .unwrap();
 
@@ -207,7 +213,6 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         json!({
             "db": wallets_db.display().to_string(),
             "label": "wallets-live",
-            "confirm_columns": ["write_guard"],
             "capture_layer": 22
         }),
     );
@@ -219,7 +224,8 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         json!({
             "db": inventory_db.display().to_string(),
             "label": "sandbox-inventory",
-            "isolate_db_copy": true
+            "isolate_db_copy": true,
+            "yolo": true
         }),
     );
     assert_eq!(s2["session_id"], json!("s-2"));
@@ -256,14 +262,30 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     drop(writer_conn);
     assert_eq!(client.call_ok("session.list", json!({}))["count"], json!(2));
 
-    let ask_pause = client.call_ok(
+    let ask_yield = client.call_ok(
         "session.prompt",
         json!({
             "session_id": "s-1",
-            "prompt": "<schema>CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INT, write_guard TEXT);</schema>\nAdd 50 credits to Inanna's wallet 101."
+            "prompt": "<schema>CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INT);</schema>\nAdd 50 credits to Inanna's wallet 101."
         }),
     );
-    assert_eq!(ask_pause["status"], json!("awaiting_ask_reply"));
+    assert_eq!(ask_yield["status"], json!("completed"));
+    assert_eq!(
+        ask_yield["final_answer"],
+        json!("Should we add 50 credits to wallet 101?")
+    );
+
+    // Follow-up user reply on warm `s-1` pauses on out-of-context `[MODE: WRITE]` confirmation while `s-2` runs concurrently!
+    let s1_write_pause = client.call_ok(
+        "session.prompt",
+        json!({ "session_id": "s-1", "prompt": "wallets_write: Yes, add +50 credits to wallet 101." }),
+    );
+    assert_eq!(s1_write_pause["status"], json!("awaiting_ask_reply"));
+    assert_eq!(s1_write_pause["breakpoint"]["widget"], json!("write_sql_confirm"));
+    assert_eq!(
+        s1_write_pause["breakpoint"]["sql"],
+        json!("UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101")
+    );
 
     let s2_done = client.call_ok(
         "session.prompt",
@@ -293,7 +315,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         .unwrap();
     assert_eq!(live_credits, 550);
     ext_db
-        .execute_raw_setup("INSERT INTO wallets VALUES (102, 'Astra', 900, 'OPEN');")
+        .execute_raw_setup("INSERT INTO wallets VALUES (102, 'Astra', 900);")
         .expect("idle session must hold zero SQLite write locks");
     drop(ext_db);
 

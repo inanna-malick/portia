@@ -7,7 +7,7 @@ use super::{
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
-use portia_core::StewardAuthState;
+use portia_core::WriteConfirmState;
 use portia_sql::{AskInteractionMode, DriverObservation, ObservationOperation, TableSchemaInfo};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -211,7 +211,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
             vec![json!(102), json!("FRA-DECIX-02"), json!("Nominal")],
         ],
         ObservationOperation::from_wire_str("SELECT"),
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     )
     .with_rows_affected(0);
     state.interactions.push(InteractionItem::Observation {
@@ -253,7 +253,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
         Vec::new(),
         vec![vec![serde_json::Value::Null, json!("a\nb")]],
         ObservationOperation::from_wire_str("read_only"),
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     )
     .with_rows_affected(0);
     assert_eq!(
@@ -263,7 +263,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
 }
 
 #[test]
-fn interactive_confirm_dock_keyboard_navigation_resolves_permission_and_multiselect() {
+fn interactive_confirm_dock_keyboard_navigation_resolves_write_confirm_deny_and_revise() {
     let initial = TwoPaneTuiState::new(
         "/srv/data/treasury.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
@@ -271,20 +271,15 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_permission_and_multisel
         vec![],
     );
     let (event_tx, event_rx) = smol::channel::unbounded::<WorkerToUiEvent>();
-    let (perm_reply_tx, perm_reply_rx) = smol::channel::bounded::<Option<String>>(1);
+    let (deny_reply_tx, deny_reply_rx) = smol::channel::bounded::<Option<String>>(1);
 
     event_tx
         .send_blocking(WorkerToUiEvent::AskRequested {
-            question: "Approve settlement on row 7?".to_string(),
-            ask_mode: AskInteractionMode::StewardPermissionChoice {
-                question: "Approve settlement on row 7?".to_string(),
-                choices: vec![
-                    "ALLOW — Authorize database write".to_string(),
-                    "DENY — Block database write".to_string(),
-                ],
+            question: "UPDATE ledger_entries SET amount_cents = 0 WHERE entry_id = 7;".to_string(),
+            ask_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: "UPDATE ledger_entries SET amount_cents = 0 WHERE entry_id = 7;".to_string(),
             },
-            context_hint: Some("confirm_cols=[write_guard]".to_string()),
-            reply_tx: perm_reply_tx,
+            reply_tx: deny_reply_tx,
         })
         .unwrap();
 
@@ -294,15 +289,20 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_permission_and_multisel
         press_key(KeyCode::Char('q'), KeyModifiers::CONTROL),
     ];
 
+    let initial_first = initial.clone();
     let frames: Vec<String> = smol::block_on(async move {
+        let paced = stream::unfold(events.into_iter(), |mut iter| async move {
+            smol::future::yield_now().await;
+            iter.next().map(|ev| (ev, iter))
+        });
         element! {
             PortiaTuiApp(
-                initial_state: initial,
+                initial_state: initial_first,
                 event_rx: Some(event_rx),
                 fixed_size: Some((132, 30)),
             )
         }
-        .mock_terminal_render_loop(MockTerminalConfig::with_events(stream::iter(events)))
+        .mock_terminal_render_loop(MockTerminalConfig::with_events(paced))
         .map(|c| c.to_string())
         .collect()
         .await
@@ -311,5 +311,55 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_permission_and_multisel
     assert!(frames
         .iter()
         .any(|f| f.contains("Confirmation Breakpoint")));
-    assert_eq!(perm_reply_rx.try_recv().unwrap(), Some("DENY".to_string()));
+    assert!(frames
+        .iter()
+        .any(|f| f.contains("UPDATE ledger_entries SET amount_cents = 0")));
+    assert_eq!(deny_reply_rx.try_recv().unwrap(), Some("DENY".to_string()));
+
+    let (rev_event_tx, rev_event_rx) = smol::channel::unbounded::<WorkerToUiEvent>();
+    let (rev_reply_tx, rev_reply_rx) = smol::channel::bounded::<Option<String>>(1);
+    rev_event_tx
+        .send_blocking(WorkerToUiEvent::AskRequested {
+            question: "DELETE FROM ledger_entries;".to_string(),
+            ask_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: "DELETE FROM ledger_entries;".to_string(),
+            },
+            reply_tx: rev_reply_tx,
+        })
+        .unwrap();
+
+    let mut rev_events = vec![
+        press_key(KeyCode::Down, KeyModifiers::NONE),
+        press_key(KeyCode::Down, KeyModifiers::NONE),
+        press_key(KeyCode::Enter, KeyModifiers::NONE),
+    ];
+    rev_events.extend(type_ascii("Scope DELETE to entry_id = 7"));
+    rev_events.push(press_key(KeyCode::Enter, KeyModifiers::NONE));
+    rev_events.push(press_key(KeyCode::Char('q'), KeyModifiers::CONTROL));
+
+    let rev_frames: Vec<String> = smol::block_on(async move {
+        let paced = stream::unfold(rev_events.into_iter(), |mut iter| async move {
+            smol::future::yield_now().await;
+            iter.next().map(|ev| (ev, iter))
+        });
+        element! {
+            PortiaTuiApp(
+                initial_state: initial,
+                event_rx: Some(rev_event_rx),
+                fixed_size: Some((132, 30)),
+            )
+        }
+        .mock_terminal_render_loop(MockTerminalConfig::with_events(paced))
+        .map(|c| c.to_string())
+        .collect()
+        .await
+    });
+
+    assert!(rev_frames
+        .iter()
+        .any(|f| f.contains("SQL Write Revision Note")));
+    assert_eq!(
+        rev_reply_rx.try_recv().unwrap(),
+        Some("REVISE: Scope DELETE to entry_id = 7".to_string())
+    );
 }

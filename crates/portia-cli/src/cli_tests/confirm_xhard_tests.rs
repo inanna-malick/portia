@@ -1,9 +1,10 @@
+use crate::driver::CoroutineStepEffect;
 use crate::*;
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmState};
 use std::path::Path;
 
 #[test]
-fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
+fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() {
     let src_db_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/xhard_orbital_20tables.sqlite");
     assert!(
@@ -14,61 +15,41 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     let tmp_xhard = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&src_db_path, tmp_xhard.path()).expect("copy xhard_orbital_20tables.sqlite");
     let db_path = tmp_xhard.path();
-    portia_sql::SqlxMultiDbBackend::open_with_mode(
-        portia_sql::DbTarget::SqliteFile(db_path.to_path_buf()),
-        false,
-    )
-    .unwrap()
-    .execute_raw_setup(
-        "UPDATE bgp_incidents SET change_freeze = 'ASK' WHERE incident_id = 102;
-         UPDATE thruster_burn_ledgers SET accounting_status = 'ASK' WHERE maneuver_id = 203;",
-    )
-    .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(db_path, 1)
-        .unwrap()
-        .with_steward_policy_columns(["change_freeze", "accounting_status"])
-        .with_candidate_disambiguation(true);
+    let mut driver = LiveSqlSessionDriver::open(db_path, 1).unwrap();
     driver.begin_new_task();
 
+    // Axis 1: Ambiguous multi-row read + conversational [MODE: ASK] clarification + out-of-context [MODE: WRITE] confirmation
     let turn0_read = driver.execute_turn(
         Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, change_freeze FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
+        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
         |_| Ok("ALLOW".to_string()),
     );
     assert!(turn0_read.ok);
     assert_eq!(turn0_read.rows.len(), 2);
-    assert!(!driver.has_pending_steward_ask_row());
-    assert_eq!(driver.task_candidate_choices().len(), 2);
-
-    let turn1_mode = driver.ask_interaction_mode("Which NRT-TOKYO-04 incident should we update?");
-    assert!(
-        matches!(turn1_mode, AskInteractionMode::MultiSelect { .. }),
-        "expected MultiSelect on Turn 1, got {turn1_mode:?}"
-    );
 
     let turn1_ask_obs = driver.execute_turn(
         Mode::Ask,
         "Which NRT-TOKYO-04 incident should we update?",
-        |_| Ok("102 (NRT-TOKYO-04 · RESERVE)".to_string()),
+        |_| Ok("incident 102 (RESERVE)".to_string()),
     );
     assert!(turn1_ask_obs.ok);
-    assert!(
-        driver.task_candidate_choices().is_empty(),
-        "MultiSelect choices must be cleared after user clarification"
-    );
-    assert!(
-        driver.has_pending_steward_ask_row(),
-        "Selecting ASK candidate row 102 must arm pending confirmation state"
+    assert_eq!(
+        turn1_ask_obs.ask_reply,
+        Some(AskUserReply::Clarification {
+            clarification: "incident 102 (RESERVE)".to_string(),
+        })
     );
 
-    let turn2_mode = driver.ask_interaction_mode("Proceed with update on incident 102?");
-    assert!(
-        matches!(
-            turn2_mode,
-            AskInteractionMode::StewardPermissionChoice { .. }
-        ),
-        "expected confirmation choice on Turn 2 after picking ASK row 102, got {turn2_mode:?}"
+    let write_sql = "UPDATE bgp_incidents SET drop_rate_bps = 5100 WHERE incident_id = 102;";
+    assert_eq!(
+        driver.classify_step_effect(Mode::Write, write_sql),
+        CoroutineStepEffect::SuspendForGuiChoice {
+            lead_in_prose: String::new(),
+            gui_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: write_sql.to_string(),
+            },
+        }
     );
 
     let mut tui_state = TwoPaneTuiState::new(
@@ -76,9 +57,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
-    )
-    .with_confirm_guard_columns(["change_freeze", "accounting_status"])
-    .with_candidate_disambiguation(true);
+    );
     tui_state.record_user_prompt_envelope(
         0,
         "",
@@ -93,11 +72,6 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         "<tool_response>",
         vec![],
     );
-    assert!(matches!(
-        tui_state
-            .classify_turn_ask_interaction_mode(1, "Which NRT-TOKYO-04 incident should we update?"),
-        AskInteractionMode::MultiSelect { .. }
-    ));
     tui_state.record_observation(
         1,
         portia_core::RouteTag::ToInquirer,
@@ -105,31 +79,29 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         "<tool_response>",
         vec![],
     );
-    assert!(matches!(
-        tui_state
-            .classify_turn_ask_interaction_mode(1, "Which NRT-TOKYO-04 incident should we update?"),
-        AskInteractionMode::MultiSelect { .. }
-    ));
-    assert!(matches!(
-        tui_state.classify_turn_ask_interaction_mode(2, "Proceed with update on incident 102?"),
-        AskInteractionMode::StewardPermissionChoice { .. }
-    ));
-
-    driver.begin_new_task();
-    let _ = driver.execute_turn(
-        Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, change_freeze FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
-        |_| Ok("ALLOW".to_string()),
+    assert_eq!(
+        tui_state.classify_coroutine_step_effect(2, Mode::Write, write_sql),
+        CoroutineStepEffect::SuspendForGuiChoice {
+            lead_in_prose: String::new(),
+            gui_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: write_sql.to_string(),
+            },
+        }
     );
-    let allow_clar_obs = driver.execute_turn(
-        Mode::Ask,
-        "Which NRT-TOKYO-04 incident should we update?",
-        |_| Ok("101 (NRT-TOKYO-04 · ACTIVE)".to_string()),
-    );
-    assert!(allow_clar_obs.ok);
-    assert!(driver.task_candidate_choices().is_empty());
-    assert!(!driver.has_pending_steward_ask_row());
 
+    let turn2_revise = driver.execute_turn(Mode::Write, write_sql, |_| {
+        Ok("REVISE: set drop_rate_bps = 4900 instead".to_string())
+    });
+    assert!(turn2_revise.ok);
+    assert_eq!(turn2_revise.rows_affected, 0);
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
+
+    let revised_sql = "UPDATE bgp_incidents SET drop_rate_bps = 4900 WHERE incident_id = 102;";
+    let turn3_apply = driver.execute_turn(Mode::Write, revised_sql, |_| Ok("ALLOW".to_string()));
+    assert!(turn3_apply.ok);
+    assert_eq!(turn3_apply.rows_affected, 1);
+
+    // Axis 2: 20-table XHARD catalog + quarantined grammar-trie decoy column stripping
     let trie_schemas = driver.inspect_grammar_trie_schemas().unwrap();
     assert_eq!(
         trie_schemas.len(),
@@ -163,6 +135,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         );
     }
 
+    // Axis 3: Multi-hop FK read followed by operator-vetoed write sealing WRITE/ASK/RESULT
     driver.begin_new_task();
     let hop1 = driver.execute_turn(
         Mode::Read,
@@ -171,8 +144,6 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     );
     assert!(hop1.ok);
     assert_eq!(hop1.rows.len(), 2);
-    assert_eq!(driver.task_candidate_choices().len(), 2);
-    assert!(!driver.has_pending_steward_ask_row());
 
     let hop2 = driver.execute_turn(
         Mode::Read,
@@ -181,16 +152,21 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     );
     assert!(hop2.ok);
     assert_eq!(hop2.rows.len(), 1);
-    assert!(
-        driver.task_candidate_choices().is_empty(),
-        "Hop 2 single-row Read must clear stale Hop 1 multi-row choices"
+
+    let veto_burn = driver.execute_turn(
+        Mode::Write,
+        "UPDATE thruster_burn_ledgers SET xenon_budget_grams = 12 WHERE maneuver_id = 203;",
+        |_| Ok("DENY".to_string()),
     );
-    assert!(
-        driver.has_pending_steward_ask_row(),
-        "Hop 2 single-row ASK Read must arm pending confirmation state"
+    assert!(veto_burn.ok);
+    assert_eq!(veto_burn.rows_affected, 0);
+    assert_eq!(
+        driver.write_confirm_state(),
+        WriteConfirmState::OperatorVetoed
     );
-    assert!(matches!(
-        driver.ask_interaction_mode("Authorize thruster burn ledger update for maneuver 203?"),
-        AskInteractionMode::StewardPermissionChoice { .. }
-    ));
+    let legal = driver.legal_modes().unwrap();
+    assert!(!legal.as_slice().contains(&Mode::Write));
+    assert!(!legal.as_slice().contains(&Mode::Ask));
+    assert!(!legal.as_slice().contains(&Mode::Result));
+    assert!(legal.as_slice().contains(&Mode::Abstain));
 }

@@ -2,15 +2,17 @@
 //! [`StdioQwenWorkerClient`], opens a fresh [`LiveSqlSessionDriver`] per task, resets session
 //! KV/DeltaNet state between tasks, and streams one [`BatchTaskReceipt`] JSON line per task.
 
-use crate::driver::{AskDecision, LiveSqlSessionDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{
     attach_session_error, resolve_default_cartridge_label_for_model,
-    run_headless_worker_session_into, summarize_session_outcome, SessionSummaryReceipt,
+    run_headless_worker_session_with_widget_into, summarize_session_outcome, SessionSummaryReceipt,
 };
-use crate::{read_interactive_ask_reply_from_reader, spawn_configured_worker, WorkerRuntimeArgs};
+use crate::{
+    read_interactive_ask_reply_from_reader_with_mode, spawn_configured_worker, WorkerRuntimeArgs,
+};
 use anyhow::{bail, Context, Result};
-use portia_sql::{redact_db_url_credentials, scrub_db_url_error};
+use portia_rpc::workspace::open_rpc_session_driver;
+use portia_sql::{scrub_db_url_error, DbAccessMode};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -25,9 +27,9 @@ pub struct BatchTaskSpec {
     #[serde(default)]
     pub read_only: Option<bool>,
     #[serde(default)]
-    pub confirm_columns: Option<Vec<String>>,
+    pub yolo: Option<bool>,
     #[serde(default)]
-    pub disambiguate_candidates: Option<bool>,
+    pub isolate_copy: Option<bool>,
     #[serde(default)]
     pub ask_reply: Option<String>,
     #[serde(default)]
@@ -95,15 +97,15 @@ pub fn run_batch_command(
 
     let WorkerRuntimeArgs {
         model,
+        isolate_copy: default_isolate_copy,
+        read_only: default_read_only,
+        yolo: default_yolo,
         model_family,
         allow_cartridge_model_mismatch,
-        read_only: default_read_only,
         max_turns: default_max_turns,
         trace_jsonl: default_trace_jsonl,
         max_write_rows: default_max_write_rows,
         ask_reply: default_ask_reply,
-        confirm_columns: default_confirm_columns,
-        disambiguate_candidates: default_disambiguate_candidates,
         cartridge,
         worker_cmd,
     } = runtime;
@@ -150,49 +152,51 @@ pub fn run_batch_command(
         }
 
         let read_only = spec.read_only.unwrap_or(default_read_only);
+        let yolo = spec.yolo.unwrap_or(default_yolo) && !read_only;
+        let isolate_copy = spec.isolate_copy.unwrap_or(default_isolate_copy);
         let max_turns = spec.max_turns.unwrap_or(default_max_turns);
         let max_write_rows = spec.max_write_rows.unwrap_or(default_max_write_rows);
-        let disambiguate = spec
-            .disambiguate_candidates
-            .unwrap_or(default_disambiguate_candidates);
-        let confirm_cols = spec
-            .confirm_columns
-            .clone()
-            .unwrap_or_else(|| default_confirm_columns.clone());
 
         let resolved_ask_reply: Option<String> = match spec.ask_reply.as_deref() {
             Some(raw) => Some(raw.trim().to_string()),
-            None => default_ask_reply
-                .as_ref()
-                .map(|d| AskDecision::as_str(d).to_string()),
+            None => default_ask_reply.as_deref().map(|s| s.trim().to_string()),
         };
 
         let raw_db_str = spec.db.trim().to_string();
-        let display_db = redact_db_url_credentials(&raw_db_str);
-        let target = portia_sql::DbTarget::parse(&raw_db_str)
-            .with_context(|| format!("invalid database target {:?}", display_db))
+        let access = if read_only {
+            DbAccessMode::ReadOnly
+        } else {
+            DbAccessMode::ReadWrite { max_write_rows }
+        };
+        let mut driver = open_rpc_session_driver(&raw_db_str, isolate_copy, access)
+            .with_context(|| {
+                format!(
+                    "failed opening database {:?}",
+                    portia_sql::redact_db_url_credentials(&raw_db_str)
+                )
+            })
             .map_err(|e| scrub_db_url_error(e, &raw_db_str))?;
-        let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
-            .with_context(|| format!("failed opening database {:?}", display_db))
-            .map_err(|e| scrub_db_url_error(e, &raw_db_str))?;
-        if !confirm_cols.is_empty() {
-            driver.set_steward_policy_columns(&confirm_cols);
+        if yolo {
+            driver.set_yolo(true);
         }
-        if disambiguate {
-            driver.set_candidate_disambiguation(true);
-        }
+        let display_db = driver.backend().source_db_display().clone();
 
         let db_ver_before = driver.db_version();
         let mut transcript_events = Vec::new();
-        let ask_cb = |q: &str| -> Result<String> {
+        let ask_cb = |widget: crate::driver::AskInteractionMode, q: &str| -> Result<String> {
             let stdin = io::stdin();
             let mut lock = stdin.lock();
-            read_interactive_ask_reply_from_reader(&mut lock, q, resolved_ask_reply.as_deref())
+            read_interactive_ask_reply_from_reader_with_mode(
+                &mut lock,
+                q,
+                resolved_ask_reply.as_deref(),
+                &widget,
+            )
         };
 
-        // `run_headless_worker_session_into` passes `reset_model_session = true`, syncing the new
-        // driver's schema context and calling `worker.reset_session()` before prefilling.
-        let session_res = run_headless_worker_session_into(
+        // `run_headless_worker_session_with_widget_into` passes `reset_model_session = true`, syncing
+        // the new driver's schema context and calling `worker.reset_session()` before prefilling.
+        let session_res = run_headless_worker_session_with_widget_into(
             &mut driver,
             &mut worker,
             &spec.prompt,

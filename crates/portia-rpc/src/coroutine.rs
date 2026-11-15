@@ -12,8 +12,9 @@ use super::types::{
 use anyhow::{bail, Result};
 use portia_core::Mode;
 use portia_runtime::{
-    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
-    EpisodeYield, RunCompletionState, SessionResetPolicy, DEFAULT_MAX_TOKENS_PER_TURN,
+    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeObservation,
+    EpisodeStreamEvent, EpisodeYield, RunCompletionState, SessionResetPolicy,
+    DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use serde_json::Value;
 
@@ -32,14 +33,14 @@ impl ManagedSqlSession {
             SessionRunState::AwaitingAskReply(suspended) => {
                 self.state = SessionRunState::AwaitingAskReply(suspended);
                 bail!(
-                    "session {:?} is 'awaiting_ask_reply' (paused at [MODE: ASK]); call 'session.resume' to answer or cancel the active breakpoint",
+                    "session {:?} is 'awaiting_ask_reply'; call 'session.resume' to answer or cancel the active breakpoint",
                     self.session_id.as_str()
                 );
             }
         }
     }
 
-    /// Resolve or `Esc`-cancel a paused `[MODE: ASK]` breakpoint (`session.resume`).
+    /// Resolve or `Esc`-cancel a paused breakpoint (`session.resume`).
     /// Valid ONLY when `self.state` is `AwaitingAskReply`.
     pub fn resume(&mut self, args: ResumeSessionArgs) -> Result<Value> {
         let state = std::mem::take(&mut self.state);
@@ -47,7 +48,7 @@ impl ManagedSqlSession {
             SessionRunState::Idle => {
                 self.state = SessionRunState::Idle;
                 bail!(
-                    "session {:?} is 'idle' (no active [MODE: ASK] breakpoint); call 'session.prompt' to start a SQL task",
+                    "session {:?} is 'idle' (no active breakpoint); call 'session.prompt' to start a SQL task",
                     self.session_id.as_str()
                 );
             }
@@ -84,9 +85,6 @@ impl ManagedSqlSession {
         if let Ok(fresh_tables) = self.driver.inspect_schema() {
             self.ledger.tables = fresh_tables;
         }
-        self.ledger.confirm_columns = self.driver.steward_policy_columns().to_vec();
-        self.ledger.candidate_disambiguation_enabled =
-            self.driver.candidate_disambiguation_enabled();
 
         let config = EpisodeConfig {
             max_turns,
@@ -161,15 +159,15 @@ impl ManagedSqlSession {
         match step_res {
             Ok(EpisodeYield::AwaitingAsk {
                 ui_turn_index,
+                widget,
                 completed_turn,
                 ..
-            }) => Ok(self.suspend_on_ask_turn(task, *completed_turn, ui_turn_index)),
+            }) => Ok(self.suspend_on_ask_turn(task, widget, *completed_turn, ui_turn_index)),
             Ok(EpisodeYield::Finished { .. }) => {
-                let terminated_cleanly = task
-                    .machine
-                    .events()
-                    .last()
-                    .is_some_and(|e| matches!(e.mode, Mode::Result | Mode::Abstain));
+                let terminated_cleanly = task.machine.events().last().is_some_and(|e| {
+                    matches!(e.mode, Mode::Result | Mode::Abstain)
+                        || e.observation.is_chat_continuation()
+                });
                 if !terminated_cleanly || task.machine.events().len() > task.machine.max_turns() {
                     self.needs_session_reset = true;
                 }

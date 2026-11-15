@@ -291,7 +291,7 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     assert!(inspect_empty.status.success());
 
     let mut rpc = RpcHarness::spawn(&worker_py);
-    let g_open = rpc.call_ok("session.open", json!({ "db": gnarly_db.display().to_string() }));
+    let g_open = rpc.call_ok("session.open", json!({ "db": gnarly_db.display().to_string(), "yolo": true }));
     let g_res = rpc.call_ok("session.prompt", json!({ "session_id": g_open["session_id"], "prompt": "RUN_GNARLY_SCHEMA" }));
     assert_eq!(g_res["status"], json!("completed"));
     assert_eq!(g_res["writes_committed"], json!(1));
@@ -332,7 +332,7 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         });
     });
     barrier.wait();
-    let w_open = rpc.call_ok("session.open", json!({ "db": wal_db.display().to_string() }));
+    let w_open = rpc.call_ok("session.open", json!({ "db": wal_db.display().to_string(), "yolo": true }));
     let w_res = rpc.call_ok("session.prompt", json!({ "session_id": w_open["session_id"], "prompt": "RUN_WAL_LOCK" }));
     writer.join().unwrap();
     assert_eq!(w_res["status"], json!("completed"));

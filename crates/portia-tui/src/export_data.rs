@@ -171,7 +171,7 @@ pub fn export_observation_to_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_core::StewardAuthState;
+    use portia_core::WriteConfirmState;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -184,7 +184,7 @@ mod tests {
             vec!["x".to_string(), "x".to_string(), "x".to_string()],
             vec![vec![json!(1), json!(2), json!(3)]],
             None,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         )
         .with_rows_affected(0);
         let rendered = format_observation_json(&obs).unwrap();

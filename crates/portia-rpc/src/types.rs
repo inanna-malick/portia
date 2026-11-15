@@ -12,7 +12,7 @@ pub use portia_runtime::{
 };
 use portia_runtime::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
 use portia_sql::{
-    AskInteractionMode, AskPromptKind, DriverObservation, RedactedDbDisplay, SqlExecutionLimitHit,
+    AskInteractionMode, AskUserReply, DriverObservation, RedactedDbDisplay, SqlExecutionLimitHit,
     TableSchemaInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -76,13 +76,13 @@ pub struct PendingOodaTask {
     pub task_mounted_banks: Vec<String>,
 }
 
-/// Exact warm-KV continuation frame when a session pauses at `[MODE: ASK]`.
+/// Exact warm-KV continuation frame when a session pauses at out-of-context `[MODE: WRITE]`
+/// confirmation (`WriteSqlConfirm`) or `[MODE: ASK]` clarification (`ConversationalClarify`).
 #[derive(Debug)]
 pub struct SuspendedAskState {
     pub task: PendingOodaTask,
     pub pending_ask_turn: CompletedRelayTurn,
     pub tui_turn_idx: usize,
-    pub prompt_kind: AskPromptKind,
     pub interaction_mode: AskInteractionMode,
     pub breakpoint: AskBreakpointView,
 }
@@ -138,20 +138,8 @@ pub const fn pen_owner_wire_str(pen: PenOwner) -> &'static str {
 }
 
 #[must_use]
-pub const fn ask_prompt_kind_wire_str(kind: AskPromptKind) -> &'static str {
-    match kind {
-        AskPromptKind::Permission => "permission",
-        AskPromptKind::Clarification => "clarification",
-    }
-}
-
-#[must_use]
 pub const fn ask_interaction_mode_slug(mode: &AskInteractionMode) -> &'static str {
-    match mode {
-        AskInteractionMode::ConversationalClarify => "conversational_clarify",
-        AskInteractionMode::StewardPermissionChoice { .. } => "confirm_permission_choice",
-        AskInteractionMode::MultiSelect { .. } => "multi_select",
-    }
+    mode.slug()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -167,11 +155,9 @@ pub struct OpenSessionArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate_db_copy: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirm_columns: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disambiguate_candidates: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,9 +188,17 @@ pub struct ResumeSessionArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_indices: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_choices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +254,8 @@ pub struct SessionTurnTraceEntry {
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_reply: Option<AskUserReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -289,6 +285,7 @@ impl SessionTurnTraceEntry {
             columns: ev.observation.columns.clone(),
             rows,
             truncated,
+            ask_reply: ev.observation.ask_reply.clone(),
             execution_limit_hit: ev.observation.execution_limit_hit.clone(),
             error: ev.observation.error.clone(),
         }
@@ -306,6 +303,7 @@ pub struct SessionOpenReceipt {
     pub model: String,
     pub cartridge: String,
     pub read_only: bool,
+    pub yolo: bool,
     pub shared_worker_sessions: usize,
     pub tables: Vec<TableSchemaInfo>,
     pub state: SessionRunStatus,

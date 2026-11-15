@@ -1,9 +1,9 @@
 use crate::driver::CoroutineStepEffect;
 use crate::*;
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmState};
 
 #[test]
-fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
+fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let alpine_db_path = manifest_dir
         .parent()
@@ -12,31 +12,17 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
-    portia_sql::SqlxMultiDbBackend::open_with_mode(
-        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().to_path_buf()),
-        false,
-    )
-    .unwrap()
-    .execute_raw_setup(
-        "UPDATE alpine_levain_campaigns SET avalanche_hold = 'ASK' WHERE campaign_id = 102;",
-    )
-    .unwrap();
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
-        .unwrap()
-        .with_steward_policy_columns(["avalanche_hold"])
-        .with_candidate_disambiguation(true);
 
-    assert!(driver.session_last_read_rows().is_empty());
-    assert!(driver.session_candidate_choices().is_empty());
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5).unwrap();
+    assert!(!driver.is_yolo());
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 
     let mut tui_state = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
-    )
-    .with_confirm_guard_columns(["write_guard"])
-    .with_candidate_disambiguation(true);
+    );
 
     driver.begin_new_task();
     let read_obs =
@@ -64,102 +50,81 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         observation: read_obs,
     });
 
-    driver.begin_new_task();
-    tui_state.interactions.push(InteractionItem::UserPrompt {
-        turn_index: 1,
-        schema_header: String::new(),
-        user_text: "ok! can you delete the chamonix rye one?".to_string(),
-    });
-    let ask1_payload = "Sure, I'll help you delete the chamonix rye campaign.";
-    tui_state.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 1,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "The user wants to delete the chamonix rye campaign.".to_string(),
-        payload: ask1_payload.to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
+    // Conversational [MODE: ASK] yields back to prompt without write-confirm modal:
+    let ask_payload = "Which campaign in the table would you like to update?";
     assert_eq!(
-        tui_state.classify_turn_ask_interaction_mode(1, ask1_payload),
-        AskInteractionMode::ConversationalClarify
+        driver.classify_step_effect(Mode::Ask, ask_payload),
+        CoroutineStepEffect::YieldToPrompt
+    );
+    assert_eq!(
+        tui_state.classify_coroutine_step_effect(1, Mode::Ask, ask_payload),
+        CoroutineStepEffect::YieldToPrompt
     );
 
-    driver.begin_new_task();
-    let read_ask_row = driver.execute_turn(
-        Mode::Read,
-        "SELECT * FROM alpine_levain_campaigns WHERE campaign_id = 102;",
-        |_| Ok("ALLOW".to_string()),
-    );
-    assert!(read_ask_row.ok);
-    tui_state.interactions.push(InteractionItem::UserPrompt {
-        turn_index: 2,
-        schema_header: String::new(),
-        user_text: "update campaign 102".to_string(),
-    });
-    tui_state.interactions.push(InteractionItem::Observation {
-        turn_index: 2,
-        observation: read_ask_row,
-    });
-    let ask2_payload =
-        r#"{"select": "Authorize update on campaign 102?", "options": ["ALLOW", "DENY"]}"#;
-    tui_state.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 2,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "Request write confirmation for write-protected row 102.".to_string(),
-        payload: ask2_payload.to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
-    assert!(matches!(
-        tui_state.classify_turn_ask_interaction_mode(2, ask2_payload),
-        AskInteractionMode::StewardPermissionChoice { .. }
-    ));
-
-    driver.begin_new_task();
-    let read_five =
-        driver.execute_turn(Mode::Read, "SELECT * FROM alpine_levain_campaigns;", |_| {
-            Ok("ALLOW".to_string())
-        });
-    tui_state.interactions.push(InteractionItem::UserPrompt {
-        turn_index: 3,
-        schema_header: String::new(),
-        user_text: "update one of the campaigns".to_string(),
-    });
-    tui_state.interactions.push(InteractionItem::Observation {
-        turn_index: 3,
-        observation: read_five,
-    });
-    let ask4_payload = "Which campaign in the table would you like to update?";
-    tui_state.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 3,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "Multiple candidate campaigns matched; ask user to disambiguate.".to_string(),
-        payload: ask4_payload.to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
-    match tui_state.classify_turn_ask_interaction_mode(3, ask4_payload) {
-        AskInteractionMode::MultiSelect { choices, .. } => {
-            assert_eq!(choices.len(), 6);
-            assert!(choices
-                .iter()
-                .any(|c| c.contains("101 (MATTERHORN-STARTER-7")));
-            assert!(choices.iter().any(|c| c.contains("201 (CHAMONIX-RYE-3")));
+    // Every [MODE: WRITE] suspends with WriteSqlConfirm when yolo == false:
+    let del_sql = "DELETE FROM alpine_levain_campaigns WHERE campaign_id = 201;";
+    assert_eq!(
+        driver.classify_step_effect(Mode::Write, del_sql),
+        CoroutineStepEffect::SuspendForGuiChoice {
+            lead_in_prose: String::new(),
+            gui_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: del_sql.to_string(),
+            },
         }
-        other => panic!("expected MultiSelect with 5 Alpine campaigns, got {other:?}"),
-    }
-
-    let del_obs = driver.execute_turn(
-        Mode::Write,
-        "DELETE FROM alpine_levain_campaigns WHERE campaign_id = 201;",
-        |_| Ok("ALLOW".to_string()),
     );
+    assert_eq!(
+        tui_state.classify_coroutine_step_effect(1, Mode::Write, del_sql),
+        CoroutineStepEffect::SuspendForGuiChoice {
+            lead_in_prose: String::new(),
+            gui_mode: AskInteractionMode::WriteSqlConfirm {
+                sql: del_sql.to_string(),
+            },
+        }
+    );
+
+    // Revise note keeps DB untouched and leaves WriteConfirmState::Ready so model can retry:
+    let rev_obs = driver.execute_turn(Mode::Write, del_sql, |_| {
+        Ok("REVISE: update altitude_m instead of deleting row 201".to_string())
+    });
+    assert!(rev_obs.ok);
+    assert_eq!(rev_obs.rows_affected, 0);
+    assert_eq!(driver.db_version(), 0);
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
+    assert_eq!(
+        rev_obs.ask_reply,
+        Some(AskUserReply::WriteRevised {
+            operator_note: "update altitude_m instead of deleting row 201".to_string(),
+        })
+    );
+
+    // Approve commits the write cleanly:
+    let del_obs = driver.execute_turn(Mode::Write, del_sql, |_| Ok("ALLOW".to_string()));
     assert!(del_obs.ok, "DELETE failed: {:?}", del_obs.error);
     assert_eq!(del_obs.rows_affected, 1);
+    assert_eq!(driver.db_version(), 1);
+
+    // Enabling `--yolo` transitions Mode::Write to AutoContinueDb:
+    driver.set_yolo(true);
+    let tui_yolo = tui_state.with_yolo(true);
+    assert_eq!(
+        driver.classify_step_effect(
+            Mode::Write,
+            "UPDATE alpine_levain_campaigns SET altitude_m = 2500 WHERE campaign_id = 101;"
+        ),
+        CoroutineStepEffect::AutoContinueDb
+    );
+    assert_eq!(
+        tui_yolo.classify_coroutine_step_effect(
+            2,
+            Mode::Write,
+            "UPDATE alpine_levain_campaigns SET altitude_m = 2500 WHERE campaign_id = 101;"
+        ),
+        CoroutineStepEffect::AutoContinueDb
+    );
 }
 
 #[test]
-fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
+fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let alpine_db_path = manifest_dir
         .parent()
@@ -168,163 +133,49 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
-    portia_sql::SqlxMultiDbBackend::open_with_mode(
-        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().to_path_buf()),
-        false,
-    )
-    .unwrap()
-    .execute_raw_setup(
-        "UPDATE alpine_levain_campaigns SET avalanche_hold = 'ASK' WHERE campaign_id = 102;",
-    )
-    .unwrap();
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
-        .unwrap()
-        .with_steward_policy_columns(["avalanche_hold"])
-        .with_candidate_disambiguation(true);
 
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5).unwrap();
     driver.begin_new_task();
-    driver.clear_session_candidate_rows();
-    assert_eq!(
-        driver.classify_coroutine_step_effect(
-            Mode::Ask,
-            "Sure, I'll help you delete the chamonix rye campaign.",
-        ),
-        CoroutineStepEffect::YieldToPrompt
-    );
 
-    let read_ask_obs = driver.execute_turn(
-        Mode::Read,
-        "SELECT * FROM alpine_levain_campaigns WHERE campaign_id = 102;",
-        |_| Ok("ALLOW".to_string()),
-    );
-    driver.begin_new_task();
-    let read_all_obs =
-        driver.execute_turn(Mode::Read, "SELECT * FROM alpine_levain_campaigns;", |_| {
-            Ok("ALLOW".to_string())
-        });
-    driver.begin_new_task();
     let mut tui_gui = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_debug_sidebar(true)
-    .with_session_preview_rows(driver.session_last_read_rows().to_vec())
-    .with_confirm_guard_columns(["avalanche_hold"])
-    .with_candidate_disambiguation(true);
+    .with_debug_sidebar(true);
 
     tui_gui.interactions.push(InteractionItem::UserPrompt {
         turn_index: 0,
         schema_header: String::new(),
-        user_text: "hey there!".to_string(),
+        user_text: "update campaign 102 altitude to 2600, wait let's veto if wrong".to_string(),
     });
-    assert_eq!(
-        tui_gui.classify_coroutine_step_effect(0, Mode::Ask, "Hello! How can we help?"),
-        CoroutineStepEffect::YieldToPrompt
-    );
 
-    let del_prose = "Sure, I'll help you update the summit banner campaign.";
+    let upd_sql = "UPDATE alpine_levain_campaigns SET poster_altitude_m = 2600 WHERE campaign_id = 102;";
+    tui_gui.interactions.push(InteractionItem::AssistantTurn {
+        turn_index: 0,
+        mode: Mode::Write,
+        route: Mode::Write.route_tag(),
+        plan: "Update campaign 102 altitude_m to 2600.".to_string(),
+        payload: upd_sql.to_string(),
+        single_pen_verified: PenScheduleVerification::Verified,
+    });
+
+    let veto_obs = driver.execute_turn(Mode::Write, upd_sql, |_| Ok("DENY".to_string()));
+    assert!(veto_obs.ok);
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::OperatorVetoed);
     tui_gui.interactions.push(InteractionItem::Observation {
         turn_index: 0,
-        observation: read_ask_obs,
+        observation: veto_obs,
     });
-    tui_gui.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 0,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "Request write confirmation for row 102.".to_string(),
-        payload: del_prose.to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
-    match tui_gui.classify_coroutine_step_effect(0, Mode::Ask, del_prose) {
-        CoroutineStepEffect::SuspendForGuiChoice {
-            lead_in_prose,
-            gui_mode: AskInteractionMode::StewardPermissionChoice { choices, .. },
-        } => {
-            assert_eq!(lead_in_prose, del_prose);
-            assert_eq!(choices.len(), 3);
-        }
-        other => panic!("expected SuspendForGuiChoice(confirmation choice), got {other:?}"),
-    }
+    assert_eq!(
+        tui_gui.latest_write_confirm_state(),
+        WriteConfirmState::OperatorVetoed
+    );
 
-    tui_gui.interactions.push(InteractionItem::UserPrompt {
-        turn_index: 1,
-        schema_header: String::new(),
-        user_text: "can you update it instead".to_string(),
-    });
-    let upd_prose = "Sure, I can help you update the table.";
-    tui_gui.interactions.push(InteractionItem::Observation {
-        turn_index: 1,
-        observation: read_all_obs,
-    });
-    tui_gui.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 1,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "The user wants to update the table.".to_string(),
-        payload: upd_prose.to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
-    match tui_gui.classify_coroutine_step_effect(1, Mode::Ask, upd_prose) {
-        CoroutineStepEffect::SuspendForGuiChoice {
-            lead_in_prose,
-            gui_mode: AskInteractionMode::MultiSelect { choices, .. },
-        } => {
-            assert_eq!(lead_in_prose, upd_prose);
-            assert_eq!(choices.len(), 6);
-        }
-        other => panic!("expected SuspendForGuiChoice(MultiSelect), got {other:?}"),
-    }
-
-    let gui_frame = render_two_pane_tui_frame(&tui_gui, 200, 60, false);
-    assert!(gui_frame.contains("├─ [OODA: CHAT -> STRUCTURED-GUI] Assistant:"));
-    assert!(gui_frame.contains("│    Sure, I'll help you update the summit banner campaign."));
-    assert!(gui_frame.contains("│    Write Confirmation (Select 1):"));
-    assert!(gui_frame.contains("│      • ALLOW — Authorize database write"));
-    assert!(gui_frame.contains("│    Sure, I can help you update the table."));
-    assert!(gui_frame.contains("│    Select Candidate Row(s) (<Space> toggle, <Enter> submit):"));
-    assert!(gui_frame.contains("│      • 201 (CHAMONIX-RYE-3 · ACTIVE)"));
-
-    assert_eq!(
-        tui_gui.classify_coroutine_step_effect(
-            2,
-            Mode::Read,
-            "SELECT * FROM alpine_levain_campaigns;"
-        ),
-        CoroutineStepEffect::AutoContinueDb
-    );
-    assert_eq!(
-        tui_gui.classify_coroutine_step_effect(
-            2,
-            Mode::Write,
-            "DELETE FROM alpine_levain_campaigns WHERE campaign_id = 201;"
-        ),
-        CoroutineStepEffect::AutoContinueDb
-    );
-    assert_eq!(
-        tui_gui.classify_coroutine_step_effect(2, Mode::Result, "Deleted campaign 201."),
-        CoroutineStepEffect::YieldToPrompt
-    );
-    tui_gui.interactions.push(InteractionItem::UserPrompt {
-        turn_index: 3,
-        schema_header: String::new(),
-        user_text: "oh god im so hungover".to_string(),
-    });
-    tui_gui.interactions.push(InteractionItem::AssistantTurn {
-        turn_index: 3,
-        mode: Mode::Ask,
-        route: Mode::Ask.route_tag(),
-        plan: "Empathize with the user.".to_string(),
-        payload: "Ugh, hangovers are the worst! Drink some water.".to_string(),
-        single_pen_verified: PenScheduleVerification::Verified,
-    });
-    assert_eq!(
-        tui_gui.classify_coroutine_step_effect(
-            3,
-            Mode::Ask,
-            "Ugh, hangovers are the worst! Drink some water."
-        ),
-        CoroutineStepEffect::YieldToPrompt
-    );
+    let gui_frame = render_two_pane_tui_frame(&tui_gui, 200, 50, false);
+    assert!(gui_frame.contains("[OODA: ORIENT] Mode: WRITE · Confirm Breakpoint (route: <sql>)"));
+    assert!(gui_frame.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"));
+    assert!(gui_frame.contains("vetoed by operator"));
+    assert!(gui_frame.contains("WRITE/ASK/RESULT sealed"));
 }

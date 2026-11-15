@@ -81,9 +81,7 @@ pub struct PortiaWorkspaceSnapshotProps {
     pub left_scroll_handle: Option<Ref<ScrollViewHandle>>,
     pub right_scroll_handle: Option<Ref<ScrollViewHandle>>,
     pub active_ask: Option<ActiveAskSession>,
-    pub on_select_permission: Handler<usize>,
-    pub on_toggle_multi: Handler<usize>,
-    pub on_submit_multi: Handler<()>,
+    pub on_select_write_option: Handler<usize>,
     pub status_hint: Option<String>,
 }
 
@@ -146,9 +144,7 @@ pub fn PortiaWorkspaceSnapshot(
 
             ConfirmDock(
                 ask: props.active_ask.clone(),
-                on_select_permission: props.on_select_permission.clone(),
-                on_toggle_multi: props.on_toggle_multi.clone(),
-                on_submit_multi: props.on_submit_multi.clone(),
+                on_select_write_option: props.on_select_write_option.clone(),
             )
 
             View(

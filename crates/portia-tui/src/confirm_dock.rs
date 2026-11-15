@@ -1,7 +1,8 @@
-//! Interactive `iocraft` write-confirmation (`Button`) & multi-row candidate disambiguation
-//! (`Checkbox`) dock for `[MODE: ASK]`.
+//! Interactive `iocraft` out-of-context `[MODE: WRITE]` SQL confirmation (`Button` + revision note)
+//! and `[MODE: ASK]` clarification dock.
 
-pub use super::ask_session::{is_escape_choice, ActiveAskKind, ActiveAskSession};
+pub use super::ask_session::{ActiveAskKind, ActiveAskSession, WRITE_CONFIRM_OPTIONS};
+use super::sql_highlight::highlight_sql_mixed_lines;
 use iocraft::prelude::*;
 use portia_rpc::sanitize_terminal_single_line;
 
@@ -9,12 +10,10 @@ use portia_rpc::sanitize_terminal_single_line;
 #[derive(Default, Props)]
 pub struct ConfirmDockProps {
     pub ask: Option<ActiveAskSession>,
-    pub on_select_permission: Handler<usize>,
-    pub on_toggle_multi: Handler<usize>,
-    pub on_submit_multi: Handler<()>,
+    pub on_select_write_option: Handler<usize>,
 }
 
-/// Interactive `iocraft` Confirmation Breakpoint / Candidate Disambiguation dock (`Button` & `Checkbox`).
+/// Interactive `iocraft` `[MODE: WRITE]` SQL Confirmation & `[MODE: ASK]` Clarification dock.
 #[component]
 pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     let Some(ask) = props.ask.clone() else {
@@ -22,11 +21,11 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     };
 
     let banner = match &ask.kind {
-        ActiveAskKind::Permission { .. } => {
-            "⛨ Confirmation Breakpoint (Up/Down + Enter, click Button, or Esc to cancel)"
+        ActiveAskKind::WriteConfirm { revise_mode: true, .. } => {
+            "⛨ SQL Write Revision Note (type operator feedback below and press Enter, or Esc to go back)"
         }
-        ActiveAskKind::MultiSelect { .. } => {
-            "▸ Candidate Row Disambiguation (Up/Down + Space to toggle, Enter to submit, Esc to cancel)"
+        ActiveAskKind::WriteConfirm { revise_mode: false, .. } => {
+            "⛨ Confirmation Breakpoint · [MODE: WRITE] (Up/Down + Enter, click Button, or Esc to cancel)"
         }
         ActiveAskKind::Clarify => {
             "▸ Assistant Question (type reply below and press Enter, or Esc to cancel)"
@@ -34,27 +33,29 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     };
 
     let body = match &ask.kind {
-        ActiveAskKind::Permission {
-            choices,
+        ActiveAskKind::WriteConfirm {
+            sql,
             cursor,
-            custom_text_mode,
+            revise_mode,
         } => {
-            if *custom_text_mode {
-                custom_text_hint_element()
+            let sql_lines = highlight_sql_mixed_lines(sql, true);
+            let controls = if *revise_mode {
+                custom_text_hint_element(
+                    "  Type your SQL revision note in the input box below and press Enter (Esc returns to ALLOW/DENY).",
+                )
             } else {
                 let cur = *cursor;
-                let items: Vec<_> = choices.iter().cloned().enumerate().collect();
-                let base_cb = props.on_select_permission.clone();
+                let base_cb = props.on_select_write_option.clone();
+                let items: Vec<_> = WRITE_CONFIRM_OPTIONS.iter().copied().enumerate().collect();
                 element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1) {
                         #(items.into_iter().map(|(idx, choice)| {
-                            let safe_choice = sanitize_terminal_single_line(&choice);
                             let is_sel = idx == cur;
                             let cb = base_cb.clone();
                             let prefix = if is_sel { "❯ " } else { "  " };
                             let fg = if is_sel {
                                 Color::Yellow
-                            } else if is_escape_choice(&safe_choice) {
+                            } else if idx == 2 {
                                 Color::Grey
                             } else {
                                 Color::Cyan
@@ -66,7 +67,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                                 ) {
                                     View(width: 100pct) {
                                         Text(
-                                            content: format!("{prefix}{safe_choice}"),
+                                            content: format!("{prefix}{choice}"),
                                             color: fg,
                                             weight: if is_sel { Weight::Bold } else { Weight::Normal },
                                         )
@@ -77,69 +78,23 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                     }
                 }
                 .into_any()
-            }
-        }
-        ActiveAskKind::MultiSelect {
-            choices,
-            checked,
-            cursor,
-            custom_text_mode,
-        } => {
-            if *custom_text_mode {
-                custom_text_hint_element()
-            } else {
-                let cur = *cursor;
-                let rows: Vec<_> = choices
-                    .iter()
-                    .cloned()
-                    .zip(checked.iter().copied())
-                    .enumerate()
-                    .collect();
-                let toggle_base = props.on_toggle_multi.clone();
-                let submit_cb = props.on_submit_multi.clone();
-                element! {
-                    View(flex_direction: FlexDirection::Column, margin_top: 1) {
-                        #(rows.into_iter().map(|(idx, (choice, is_on))| {
-                            let safe_choice = sanitize_terminal_single_line(&choice);
-                            let is_sel = idx == cur;
-                            let toggle_cb = toggle_base.clone();
-                            let fg = if is_sel { Color::Yellow } else { Color::Cyan };
-                            element! {
-                                View(flex_direction: FlexDirection::Row) {
-                                    Text(
-                                        content: if is_sel { "❯ " } else { "  " },
-                                        color: Color::Yellow,
-                                        weight: Weight::Bold,
-                                    )
-                                    Checkbox(
-                                        checked: is_on,
-                                        has_focus: false,
-                                        on_change: move |_| toggle_cb(idx),
-                                    ) {
-                                        Text(
-                                            content: safe_choice,
-                                            color: fg,
-                                            weight: if is_sel { Weight::Bold } else { Weight::Normal },
-                                        )
-                                    }
-                                }
-                            }
-                        }))
-                        Button(has_focus: false, handler: move |_| submit_cb(())) {
-                            View(margin_top: 1) {
-                                Text(
-                                    content: "  [Submit Selected Row(s) ↵]",
-                                    color: Color::Green,
-                                    weight: Weight::Bold,
-                                )
-                            }
+            };
+
+            element! {
+                View(flex_direction: FlexDirection::Column) {
+                    #(sql_lines.into_iter().map(|line| {
+                        element! {
+                            MixedText(wrap: TextWrap::Wrap, contents: line)
                         }
-                    }
+                    }))
+                    #(controls)
                 }
-                .into_any()
             }
+            .into_any()
         }
-        ActiveAskKind::Clarify => custom_text_hint_element(),
+        ActiveAskKind::Clarify => custom_text_hint_element(
+            "  Type your answer in the input box below and press Enter.",
+        ),
     };
 
     element! {
@@ -152,12 +107,6 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
             padding_right: 1,
         ) {
             Text(content: banner, color: Color::Yellow, weight: Weight::Bold)
-            #(ask.context_hint.map(|ctx| element! {
-                Text(
-                    content: format!("  Context: {}", sanitize_terminal_single_line(&ctx)),
-                    color: Color::Grey,
-                )
-            }))
             Text(
                 content: format!("  {}", sanitize_terminal_single_line(&ask.question)),
                 color: Color::White,
@@ -169,10 +118,10 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     .into_any()
 }
 
-fn custom_text_hint_element() -> AnyElement<'static> {
+fn custom_text_hint_element(hint: &'static str) -> AnyElement<'static> {
     element! {
         Text(
-            content: "  Type your custom answer in the input box below and press Enter.",
+            content: hint,
             color: Color::Grey,
             italic: true,
         )

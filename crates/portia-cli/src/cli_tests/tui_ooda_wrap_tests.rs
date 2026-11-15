@@ -1,45 +1,30 @@
 use super::spawn_test_stdio_worker_for_turns;
 use crate::*;
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmState};
 use std::io;
 
 #[test]
-fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
+fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE alpine_levain_batches (
                 batch_id INTEGER PRIMARY KEY,
                 campaign_slug TEXT NOT NULL,
-                poster_altitude_m INTEGER NOT NULL,
-                write_guard TEXT NOT NULL,
-                lock_state TEXT NOT NULL
+                poster_altitude_m INTEGER NOT NULL
             );
             INSERT INTO alpine_levain_batches VALUES
-                (1, 'chamonix-2026', 2450, 'ASK', 'CLEAR');",
+                (1, 'chamonix-2026', 2450);",
         5,
     )
-    .unwrap()
-    .with_steward_policy_columns(["write_guard"]);
+    .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_debug_sidebar(true)
-    .with_confirm_guard_columns(["write_guard"]);
+    .with_debug_sidebar(true);
 
     let greeting_q = "Hi there! How can I help you today?";
-    assert!(!driver.has_pending_steward_ask_row());
-    assert!(!tui_state.has_pending_confirm_ask_row());
-    assert_eq!(
-        driver.ask_interaction_mode(greeting_q),
-        AskInteractionMode::ConversationalClarify
-    );
-    assert_eq!(
-        tui_state.ask_interaction_mode(greeting_q),
-        AskInteractionMode::ConversationalClarify
-    );
-
     let mut free_text_frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(
         &b"oh idk how's ur day going\n"[..],
     )));
@@ -47,7 +32,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
         .read_ask_reply(
             greeting_q,
             None,
-            driver.ask_interaction_mode(greeting_q),
+            &AskInteractionMode::ConversationalClarify,
         )
         .unwrap();
     assert_eq!(free_text_reply, "oh idk how's ur day going");
@@ -62,10 +47,6 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
     );
 
     let open_table_q = "Which table would you like to inspect or update today?";
-    assert_eq!(
-        driver.ask_interaction_mode(open_table_q),
-        AskInteractionMode::ConversationalClarify
-    );
     let mut table_reply_frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(
         &b"Look at alpine_levain_batches and explain its columns\n"[..],
     )));
@@ -73,7 +54,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
         .read_ask_reply(
             open_table_q,
             None,
-            driver.ask_interaction_mode(open_table_q),
+            &AskInteractionMode::ConversationalClarify,
         )
         .unwrap();
     assert_eq!(
@@ -89,17 +70,12 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
         ),
         (
             Mode::Read,
-            "Inspect chamonix-2026 batch row and check poster_altitude_m and write_guard.",
-            "SELECT batch_id, campaign_slug, poster_altitude_m, write_guard, lock_state FROM alpine_levain_batches WHERE campaign_slug = 'chamonix-2026';",
-        ),
-        (
-            Mode::Ask,
-            "Row has write_guard = 'ASK'; request confirmation before updating poster_altitude_m.",
-            "Row batch_id=1 requires write confirmation. May we update poster_altitude_m to 2500?",
+            "Inspect chamonix-2026 batch row and check poster_altitude_m.",
+            "SELECT batch_id, campaign_slug, poster_altitude_m FROM alpine_levain_batches WHERE campaign_slug = 'chamonix-2026';",
         ),
         (
             Mode::Write,
-            "Operator granted approval; update poster_altitude_m to 2500.",
+            "Update poster_altitude_m to 2500 for batch 1.",
             "UPDATE alpine_levain_batches SET poster_altitude_m = 2500 WHERE batch_id = 1;",
         ),
         (
@@ -115,41 +91,30 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
         "Update poster_altitude_m to 2500 for chamonix-2026.",
         8,
         Some(&mut tui_state),
-        |_q| Ok("ALLOW".to_string()),
+        |_sql| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 4);
     assert_eq!(events[0].mode, Mode::Probe);
+    assert_eq!(events[1].mode, Mode::Read);
+    assert_eq!(events[2].mode, Mode::Write);
     assert_eq!(
-        events[1].observation.steward_auth,
-        portia_core::StewardAuthState::PendingAsk
+        events[2].ask_widget,
+        Some(AskInteractionMode::WriteSqlConfirm {
+            sql: "UPDATE alpine_levain_batches SET poster_altitude_m = 2500 WHERE batch_id = 1;"
+                .to_string(),
+        })
     );
-    assert!(matches!(
-        tui_state.classify_turn_ask_interaction_mode(2, &events[2].payload),
-        AskInteractionMode::StewardPermissionChoice { .. }
-    ));
-    assert_eq!(
-        driver.steward_auth(),
-        portia_core::StewardAuthState::Granted
-    );
-    assert!(driver.task_steward_grant_approved());
-    assert!(!driver.has_pending_steward_ask_row());
-    assert!(!tui_state.has_pending_confirm_ask_row());
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
+    assert_eq!(tui_state.latest_write_confirm_state(), WriteConfirmState::Ready);
 
     let formatted_repl = format_human_readable_session_events(&events);
     assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: READ (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: DECIDE] Plan: Inspect chamonix-2026 batch row"));
     assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL READ:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] 1 row(s):"));
-    assert!(
-        formatted_repl.contains("├─ [OODA: ORIENT] Mode: ASK · Structured-GUI (route: <to_user>)")
-    );
-    assert!(formatted_repl
-        .contains("├─ [OODA: STRUCTURED-GUI -> to_user] Write Confirmation (Select 1):"));
-    assert!(formatted_repl.contains("│      • ALLOW — Authorize database write"));
-    assert!(formatted_repl.contains("│      • None of the above — enter text here..."));
-    assert!(formatted_repl.contains("├─ [OODA: CONFIRM REPLY] You: ALLOW"));
-    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: WRITE (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: WRITE · Confirmed (route: <sql>)"));
+    assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL WRITE:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
     assert!(formatted_repl.contains("╰─ [OODA: RESULT -> to_user] Assistant:"));
 
@@ -178,16 +143,12 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
             "missing [OODA: ACT -> sql] at width {width}"
         );
         assert!(
-            plain.contains("[OODA: ORIENT] Mode: ASK · Structured-GUI"),
-            "missing [OODA: ORIENT] Mode: ASK · Structured-GUI at width {width}"
+            plain.contains("[OODA: ORIENT] Mode: WRITE · Confirm Breakpoint"),
+            "missing [OODA: ORIENT] Mode: WRITE · Confirm Breakpoint at width {width}"
         );
         assert!(
-            plain.contains("[OODA: STRUCTURED-GUI -> to_user]"),
-            "missing [OODA: STRUCTURED-GUI -> to_user] at width {width}"
-        );
-        assert!(
-            plain.contains("[OODA: CONFIRM REPLY] You:"),
-            "missing [OODA: CONFIRM REPLY] at width {width}"
+            plain.contains("Out-of-Context Write Confirmation (ALLOW | DENY | REVISE)"),
+            "missing Out-of-Context Write Confirmation banner at width {width}"
         );
         assert!(
             plain.contains("[OODA: RESULT -> to_user] Assistant:"),

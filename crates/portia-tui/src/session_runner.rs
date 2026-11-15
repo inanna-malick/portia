@@ -6,8 +6,8 @@ use super::TwoPaneTuiState;
 use anyhow::Result;
 use portia_core::Mode;
 use portia_runtime::{
-    summarize_session_outcome, EpistemicDomainEnv, RunCompletionState, SessionSummaryReceipt,
-    StdioQwenWorkerClient,
+    summarize_session_outcome, AskWidgetKind, EpistemicDomainEnv, RunCompletionState,
+    SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_sql::{DriverObservation, LiveSqlSessionDriver};
 use std::sync::atomic::AtomicBool;
@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicBool;
 pub use portia_runtime::CachedTurnGrammar;
 
 fn sync_sql_driver_to_tui_open(driver: &LiveSqlSessionDriver, tui: &mut TwoPaneTuiState) {
-    tui.confirm_guard_columns = driver.steward_policy_columns().to_vec();
-    tui.candidate_disambiguation_enabled = driver.candidate_disambiguation_enabled();
+    tui.read_only = driver.is_read_only();
+    tui.yolo = driver.is_yolo();
     if tui.session_preview_rows.is_empty() && !driver.session_last_read_rows().is_empty() {
         tui.session_preview_rows = driver.session_last_read_rows().to_vec();
     }
@@ -217,9 +217,37 @@ pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
     max_turns: usize,
     reset_model_session: bool,
     cancel_requested: Option<&AtomicBool>,
+    tui_state: Option<&mut TwoPaneTuiState>,
+    transcript_events: &mut Vec<SessionEvent>,
+    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    on_tui_frame: impl FnMut(&TwoPaneTuiState),
+) -> Result<()> {
+    run_live_worker_turn_sequence_with_widget_cancellable_into(
+        driver,
+        worker,
+        user_prompt,
+        max_turns,
+        reset_model_session,
+        cancel_requested,
+        tui_state,
+        transcript_events,
+        |_widget, q| ask_callback(q),
+        on_tui_frame,
+    )
+}
+
+/// Cancel-aware SQL turn sequence runner passing the exact [`AskWidgetKind`] witness on suspension.
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut StdioQwenWorkerClient,
+    user_prompt: &str,
+    max_turns: usize,
+    reset_model_session: bool,
+    cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()> {
     if let Some(tui) = tui_state.as_deref_mut() {
@@ -282,7 +310,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<E>(
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(&str) -> Result<String>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()>
 where
@@ -297,7 +325,7 @@ where
         cancel_requested,
         tui_state,
         transcript_events,
-        ask_callback,
+        |_widget, q| ask_callback(q),
         on_tui_frame,
         |_, _, _, _| {},
     )
