@@ -203,6 +203,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let falsify_out_file = tempfile::NamedTempFile::new().unwrap();
     let falsify_spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        activations_safetensors: None,
         activations: test_activations,
         residuals: Some(test_residuals),
         row_states: None,
