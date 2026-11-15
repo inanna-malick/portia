@@ -83,6 +83,29 @@ fn check_dml_column_ident(
     Ok(())
 }
 
+fn validate_set_target_qualifier(
+    obj_name: &sqlparser::ast::ObjectName,
+    target_tbl: &TableName,
+    target_alias: Option<&TableName>,
+    dialect: SqlDialectKind,
+) -> Result<(), SqlBindError> {
+    if obj_name.0.len() <= 1 {
+        return Ok(());
+    }
+    if dialect == SqlDialectKind::Sqlite || obj_name.0.len() > 2 {
+        return Err(SqlBindError::Schema(format!(
+            "Invalid qualified SET target `{obj_name}` on `{target_tbl}` for {dialect}"
+        )));
+    }
+    let qual = TableName::from_ast_ident(&obj_name.0[0], dialect);
+    if &qual != target_tbl && target_alias != Some(&qual) {
+        return Err(SqlBindError::Schema(format!(
+            "SET target qualifier `{qual}` does not match UPDATE target `{target_tbl}`"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn bind_insert_ast(
     ins: &Insert,
     dialect: SqlDialectKind,
@@ -94,6 +117,7 @@ pub(super) fn bind_insert_ast(
     let target = QualifiedTableRef::from_object_name_checked(&ins.table_name, dialect)?;
     let target_tbl = TableName::from_object_name_leaf(&ins.table_name, dialect);
 
+    let mut expected_arity = (!ins.columns.is_empty()).then_some(ins.columns.len());
     if let Some(sc_list) = schemas {
         let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) else {
             return Err(SqlBindError::Schema(format!(
@@ -111,19 +135,29 @@ pub(super) fn bind_insert_ast(
                 "INSERT INTO column list",
             )?;
         }
+        if ins.columns.is_empty() && !target_sc.columns.is_empty() {
+            expected_arity = Some(target_sc.columns.len());
+        }
     }
 
-    let mut referenced_tables = BTreeSet::from([target_tbl]);
+    let mut referenced_tables = BTreeSet::from([target_tbl.clone()]);
     if let Some(source) = &ins.source {
         let mut binder = QueryBinder::new(dialect, schemas);
         let empty_ctes = BTreeMap::new();
-        let src_acc = binder.bind_query_scoped(
+        let (src_acc, (_, src_arity)) = binder.bind_query_scoped_with_proj(
             source,
             ScopeEnv {
                 ctes: &empty_ctes,
                 outer_scope: &[],
             },
         )?;
+        if let (Some(exp), Some(actual)) = (expected_arity, src_arity) {
+            if exp != actual {
+                return Err(SqlBindError::Schema(format!(
+                    "INSERT INTO `{target_tbl}` expects {exp} columns, source provides {actual}"
+                )));
+            }
+        }
         referenced_tables.extend(binder.finish_transitive(src_acc).referenced_tables);
     }
 
@@ -181,6 +215,8 @@ pub(super) fn bind_update_ast(
         ctes: &empty_ctes,
         outer_scope: &in_scope,
     };
+    let target_tbl = TableName::for_dialect(&target.table, dialect);
+    let target_alias = in_scope.first().map(|(k, _)| k.clone());
     if let Some(sc) = target_sc {
         if assignments.is_empty() {
             return Err(SqlBindError::Schema(format!(
@@ -194,6 +230,7 @@ pub(super) fn bind_update_ast(
             match &assign.target {
                 AssignmentTarget::ColumnName(obj_name) => {
                     ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
+                    validate_set_target_qualifier(obj_name, &target_tbl, target_alias.as_ref(), dialect)?;
                     if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
                         check_dml_column_ident(leaf, sc, dialect, &mut seen_set_cols, "SET clause")?;
                     }
@@ -201,14 +238,9 @@ pub(super) fn bind_update_ast(
                 AssignmentTarget::Tuple(objs) => {
                     for o in objs {
                         ensure_object_name_not_unquoted_reserved(o, dialect, "SET")?;
+                        validate_set_target_qualifier(o, &target_tbl, target_alias.as_ref(), dialect)?;
                         if let Some(leaf) = ast_object_name_leaf_ident(o) {
-                            check_dml_column_ident(
-                                leaf,
-                                sc,
-                                dialect,
-                                &mut seen_set_cols,
-                                "SET clause",
-                            )?;
+                            check_dml_column_ident(leaf, sc, dialect, &mut seen_set_cols, "SET clause")?;
                         }
                     }
                 }
@@ -220,6 +252,9 @@ pub(super) fn bind_update_ast(
         }
     } else {
         for assign in assignments {
+            if let AssignmentTarget::ColumnName(obj_name) = &assign.target {
+                validate_set_target_qualifier(obj_name, &target_tbl, target_alias.as_ref(), dialect)?;
+            }
             binder.bind_expr(&assign.value, "SET", None, empty_env, &mut acc)?;
         }
         if let Some(sel) = selection {

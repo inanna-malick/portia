@@ -17,7 +17,13 @@ common_table_expression : cte_name ( "(" column_name ( "," column_name )* ")" )?
 
 cte_body_stmt	: with_clause? select_core_cte ( compound_operator select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
 
-ordering_term	: expr ( K_ASC | K_DESC )?
+insert_select_stmt : with_clause insert_select_core_cte ( compound_operator insert_select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
+                   | insert_select_core ( compound_operator insert_select_core )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
+insert_select_core : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery ( "," table_or_subquery )* | join_clause ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
+insert_select_core_cte : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery_cte ( "," table_or_subquery_cte )* | join_clause_cte ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
+insert_result_col : "*" | qual_name "." "*" | expr ( K_AS? column_alias )?
+
+ordering_term	: ( expr | column_alias ) ( K_ASC | K_DESC )?
 
 result_column	: "*" | qual_name "." "*" | proj_expr ( K_AS? column_alias )?
 proj_expr	: proj_or_expr | proj_lit_lhs ( "*" | "/" | "%" | "+" | "-" | "||" ) proj_expr

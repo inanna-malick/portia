@@ -238,6 +238,12 @@ impl StewardAuthState {
         matches!(self, Self::Granted)
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn is_denied(self) -> bool {
+        matches!(self, Self::Denied)
+    }
+
     /// Monotonically latch a discovered Steward `ASK` requirement (from either a `Mode::Read`
     /// row or a `Mode::Write` `StewardAuthorizationViolation` rollback) without clobbering an
     /// already-resolved `Granted` or `Denied` decision for the current task.

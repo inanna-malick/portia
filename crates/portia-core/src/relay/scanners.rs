@@ -221,6 +221,27 @@ pub fn has_completed_close_tag_outside_literals(buf: &str, mode: Mode) -> bool {
     }
 }
 
+fn is_verbatim_structured_span(text: &str) -> bool {
+    (text.starts_with("<schema>") && text.trim_end_matches('\n').ends_with("</schema>"))
+        || text.starts_with("<|im_start|>assistant\n")
+        || text.starts_with("</think>\n<sql>\n")
+        || text.starts_with("</think>\n<to_user>\n")
+        || (text.starts_with("\nPlan:") && text.ends_with('\n'))
+        || text.ends_with("</sql>")
+        || text.ends_with("</to_user>")
+        || text.ends_with("</sql><|im_end|>\n")
+        || text.ends_with("</to_user><|im_end|>\n")
+}
+
+fn looks_like_json_object_open(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    let Some(after_brace) = trimmed.strip_prefix('{') else {
+        return false;
+    };
+    let next = after_brace.trim_start();
+    next.is_empty() || next.starts_with('"') || next.starts_with('}')
+}
+
 /// Canonicalize an outbound worker wire chunk into the single canonical ChatML dialect:
 /// - `<|im_start|>user\n...<|im_end|>\n` user prompt envelopes pass through **verbatim** (never
 ///   mutating literal user text that mentions tags or framing strings),
@@ -231,7 +252,7 @@ pub fn has_completed_close_tag_outside_literals(buf: &str, mode: Mode) -> bool {
 /// - native [`super::RelayMachine`] chunks (`<|im_start|>assistant`, `<sql>...</sql>`, `<to_user>...</to_user>`,
 ///   `\nPlan:`, `<|im_end|>\n`) pass through untouched.
 pub fn normalize_lotl_wire_chunk(text: &str, _selected_mode: Option<Mode>) -> String {
-    if is_user_prompt_envelope(text) {
+    if is_user_prompt_envelope(text) || is_verbatim_structured_span(text) {
         return text.to_string();
     }
     if text == "\n<|im_end|>\n" {
@@ -263,11 +284,7 @@ fn find_close_tag_outside_literals(buf: &str, mode: Mode, close_tag: &str) -> Op
         let inside_literal = match mode {
             Mode::Probe | Mode::Read | Mode::Write => sql_has_unclosed_quote(prefix),
             Mode::Result | Mode::Abstain | Mode::Ask => {
-                if prefix.trim_start().starts_with('{') {
-                    json_has_unclosed_string(prefix)
-                } else {
-                    false
-                }
+                looks_like_json_object_open(prefix) && json_has_unclosed_string(prefix)
             }
         };
         if !inside_literal {

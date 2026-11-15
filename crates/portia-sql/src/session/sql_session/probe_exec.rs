@@ -120,7 +120,7 @@ impl LiveSqlSessionDriver {
                     );
                 }
                 if !self.is_read_only()
-                    && self.task.steward_auth.is_granted()
+                    && self.task.has_recorded_grant()
                     && !self.task.writes.has_committed_write()
                 {
                     return self.fail_obs(

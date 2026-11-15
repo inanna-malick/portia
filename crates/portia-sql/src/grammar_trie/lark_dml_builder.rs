@@ -213,7 +213,7 @@ fn emit_per_table_write_dml_rules(
             TableInsertSpec::UntypedAnyColumns => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES \"(\" expr ( \",\" expr )* \")\" ( \",\" \"(\" expr ( \",\" expr )* \")\" )* | select_stmt )"
+                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES \"(\" expr ( \",\" expr )* \")\" ( \",\" \"(\" expr ( \",\" expr )* \")\" )* | insert_select_stmt )"
                 );
             }
             TableInsertSpec::TypedColumns { col_term_name, col_term_def, positional_slots } => {
@@ -226,7 +226,7 @@ fn emit_per_table_write_dml_rules(
                     let _ = writeln!(out, "tuple_full_t{i}\t: \"(\" {} \")\"", full_slots.join(" \",\" "));
                     tail_branches.push(format!("K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"));
                 }
-                tail_branches.push("select_stmt".to_string());
+                tail_branches.push("insert_select_stmt".to_string());
                 tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
                 let _ = writeln!(out, "insert_t{i}\t: K_INSERT K_INTO {tbl} insert_tail_t{i}");
                 let _ = writeln!(out, "insert_tail_t{i}\t: {}", tail_branches.join(" | "));
@@ -261,7 +261,7 @@ fn emit_per_table_write_dml_rules(
         let expr_slots = vec!["expr"; n].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )* | select_stmt"
+            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )* | insert_select_stmt"
         );
         let _ = writeln!(out, "insert_tuple_{n}\t: \"(\" {expr_slots} \")\"");
     }
@@ -269,7 +269,7 @@ fn emit_per_table_write_dml_rules(
         let eight_slots = ["expr"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_9plus\t: K_VALUES insert_tuple_9plus ( \",\" insert_tuple_9plus )* | select_stmt"
+            "insert_after_cols_9plus\t: K_VALUES insert_tuple_9plus ( \",\" insert_tuple_9plus )* | insert_select_stmt"
         );
         let _ = writeln!(out, "insert_tuple_9plus\t: \"(\" {eight_slots} ( \",\" expr )+ \")\"");
     }

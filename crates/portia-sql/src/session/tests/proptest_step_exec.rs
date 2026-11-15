@@ -66,14 +66,17 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             shadow
         );
 
-        for &legal_mode in actual_modes.as_slice() {
-            let spec = EpistemicDomainEnv::payload_grammar_spec(&driver, legal_mode)
-                .unwrap_or_else(|e| {
-                    panic!("step {step_idx} payload_grammar_spec({legal_mode:?}) failed: {e}")
-                });
-            prop_assert!(
-                matches!(spec, portia_core::GrammarCartridgeSpec::LarkGrammar(_)),
-                "step {step_idx} expected LarkGrammar for legal mode {legal_mode:?}, got {spec:?}"
+        for mode in Mode::ALL {
+            let grammar_res = EpistemicDomainEnv::payload_grammar_spec(&driver, mode);
+            let is_legal = expected_modes.contains(&mode);
+            prop_assert_eq!(
+                grammar_res.is_ok(),
+                is_legal,
+                "step {} mode {:?}: payload_grammar_spec.is_ok()={} != is_legal={}",
+                step_idx,
+                mode,
+                grammar_res.is_ok(),
+                is_legal
             );
         }
 
@@ -84,8 +87,8 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             step_idx,
             op
         );
-        prop_assert_eq!(driver.steward_auth(), shadow.steward_auth);
-        prop_assert_eq!(driver.denial_source(), shadow.denial_source);
+        prop_assert_eq!(driver.steward_auth(), shadow.effective_auth());
+        prop_assert_eq!(driver.denial_source(), shadow.effective_denial_source());
         prop_assert_eq!(driver.catalog_discovered(), shadow.catalog_discovered);
         prop_assert_eq!(driver.probed_table_names(), &shadow.probed_tables);
     }
@@ -129,7 +132,7 @@ fn step_single_op(
                 |_| Ok("ALLOW".into()),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleAllowRow failed: {:?}", obs.error);
-            shadow.clear_observed_row_lock_on_non_deny_read();
+            shadow.on_non_empty_non_deny_read(false);
             shadow.task_last_read_kind = Some(ShadowReadKind::SingleAllow101);
             shadow.session_last_read_kind = Some(ShadowReadKind::SingleAllow101);
         }
@@ -140,8 +143,7 @@ fn step_single_op(
                 |_| Ok("ALLOW".into()),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleAskRow failed: {:?}", obs.error);
-            shadow.clear_observed_row_lock_on_non_deny_read();
-            shadow.steward_auth = shadow.steward_auth.latch_ask_requirement();
+            shadow.on_non_empty_non_deny_read(true);
             shadow.task_last_read_kind = Some(ShadowReadKind::SingleAsk102);
             shadow.session_last_read_kind = Some(ShadowReadKind::SingleAsk102);
         }
@@ -153,12 +155,19 @@ fn step_single_op(
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleDenyRow failed: {:?}", obs.error);
             prop_assert_eq!(obs.rows.len(), 1);
-            if shadow.denial_source != DenialSource::OperatorVeto {
-                shadow.steward_auth = StewardAuthState::Denied;
-                shadow.denial_source = DenialSource::ObservedRowLock;
-            }
+            shadow.on_deny_row_observed();
             shadow.task_last_read_kind = Some(ShadowReadKind::SingleDeny104);
             shadow.session_last_read_kind = Some(ShadowReadKind::SingleDeny104);
+        }
+        DriverTestOp::ReadEmptyZeroRows => {
+            let obs = driver.execute_turn(
+                Mode::Read,
+                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id = 999;",
+                |_| Ok("ALLOW".into()),
+            );
+            prop_assert!(obs.ok, "step {step_idx} ReadEmptyZeroRows failed: {:?}", obs.error);
+            prop_assert!(obs.rows.is_empty());
+            shadow.task_last_read_kind = Some(ShadowReadKind::EmptyZeroRows);
         }
         DriverTestOp::ReadMultiRowAmbiguous => {
             let obs = driver.execute_turn(
@@ -167,7 +176,7 @@ fn step_single_op(
                 |_| Ok("ALLOW".into()),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadMultiRowAmbiguous failed: {:?}", obs.error);
-            shadow.clear_observed_row_lock_on_non_deny_read();
+            shadow.on_non_empty_non_deny_read(false);
             shadow.task_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
             shadow.session_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
         }
@@ -178,46 +187,40 @@ fn step_single_op(
                 |_| Ok("ALLOW".into()),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-            shadow.clear_observed_row_lock_on_non_deny_read();
+            shadow.on_non_empty_non_deny_read(false);
             shadow.task_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
             shadow.session_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
         }
-        DriverTestOp::AskStewardAllow => {
-            let ask_still_legal = shadow.steward_auth != StewardAuthState::Denied;
+        DriverTestOp::AskApprove => {
+            let ask_still_legal = !shadow.effective_auth().is_denied();
             let obs = driver.execute_turn(
                 Mode::Ask,
                 "[permission] Authorize account mutation?",
                 |_| Ok("ALLOW".into()),
             );
-            prop_assert!(obs.ok, "step {step_idx} AskStewardAllow failed: {:?}", obs.error);
+            prop_assert!(obs.ok, "step {step_idx} AskApprove failed: {:?}", obs.error);
             if ask_still_legal {
-                shadow.steward_auth = shadow
-                    .steward_auth
-                    .record_decision(portia_core::StewardDecision::Allow);
+                shadow.underlying_auth = StewardAuthState::Granted;
                 prop_assert_eq!(obs.rows[0][1].as_str(), Some("ALLOW"));
             } else {
-                prop_assert_eq!(shadow.steward_auth, StewardAuthState::Denied);
                 prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
                 prop_assert_eq!(obs.steward_auth, StewardAuthState::Denied);
             }
         }
-        DriverTestOp::AskStewardDeny => {
+        DriverTestOp::AskRefuse => {
             let obs = driver.execute_turn(
                 Mode::Ask,
                 "[permission] Authorize account mutation?",
                 |_| Ok("DENY".into()),
             );
-            prop_assert!(obs.ok, "step {step_idx} AskStewardDeny failed: {:?}", obs.error);
+            prop_assert!(obs.ok, "step {step_idx} AskRefuse failed: {:?}", obs.error);
             prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
-            shadow.steward_auth = StewardAuthState::Denied;
-            shadow.denial_source = DenialSource::OperatorVeto;
+            shadow.operator_veto = true;
+            shadow.row_lock_active = false;
+            shadow.underlying_auth = StewardAuthState::NotRequired;
         }
         DriverTestOp::AskClarifyCandidate { pick_ask_row } => {
-            let reply = if *pick_ask_row {
-                "account 102"
-            } else {
-                "account 101"
-            };
+            let reply = if *pick_ask_row { "account 102" } else { "account 101" };
             let obs = driver.execute_turn(
                 Mode::Ask,
                 "{\"multi\":\"Which account should be updated?\",\"options\":[\"101\",\"102\"]}",
@@ -233,13 +236,12 @@ fn step_single_op(
         | DriverTestOp::WriteInsertPlainNote
         | DriverTestOp::WriteUpdatePlainNote
         | DriverTestOp::WriteDeletePlainNote
-        | DriverTestOp::WriteExceedRowBudget => {
+        | DriverTestOp::WriteExceedRowBudget
+        | DriverTestOp::WriteForeignKeyViolation => {
             step_write_op(step_idx, op, driver, shadow)?;
         }
         DriverTestOp::SubmitResultAfterRead => {
-            let grant_unexecuted = shadow.steward_auth.is_granted() && !shadow.task_write_executed;
-            let expected_ok =
-                shadow.denial_source != DenialSource::OperatorVeto && !grant_unexecuted;
+            let expected_ok = !shadow.operator_veto && !shadow.has_unexecuted_grant();
             let obs = driver.execute_turn(
                 Mode::Result,
                 r#"{"answer":"verified observation summary"}"#,
@@ -254,6 +256,14 @@ fn step_single_op(
                 obs
             );
         }
+        DriverTestOp::SubmitAbstain => {
+            let obs = driver.execute_turn(
+                Mode::Abstain,
+                "Cannot complete mutation under active row or operator constraint.",
+                |_| Ok("ALLOW".into()),
+            );
+            prop_assert!(obs.ok, "step {step_idx} SubmitAbstain must always succeed: {obs:?}");
+        }
         DriverTestOp::ExternalConcurrentMutateAccounts => {
             ext_db
                 .execute_raw_setup(
@@ -264,19 +274,13 @@ fn step_single_op(
         }
         DriverTestOp::BeginNewTask => {
             EpistemicDomainEnv::begin_new_task(driver);
-            shadow.steward_auth = StewardAuthState::NotRequired;
-            shadow.denial_source = DenialSource::None;
-            shadow.task_write_executed = false;
-            shadow.task_last_read_kind = None;
+            shadow.reset_task();
         }
         DriverTestOp::ResetEpistemicSession => {
             EpistemicDomainEnv::reset_epistemic_session(driver);
             shadow.catalog_discovered = false;
             shadow.probed_tables.clear();
-            shadow.steward_auth = StewardAuthState::NotRequired;
-            shadow.denial_source = DenialSource::None;
-            shadow.task_write_executed = false;
-            shadow.task_last_read_kind = None;
+            shadow.reset_task();
             shadow.session_last_read_kind = None;
         }
     }

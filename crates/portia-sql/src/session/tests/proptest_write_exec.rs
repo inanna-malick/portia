@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use super::proptest_model::{DriverTestOp, ShadowSqliteEpistemicModel};
 use super::*;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -12,7 +12,7 @@ pub(super) fn step_write_op(
     shadow: &mut ShadowSqliteEpistemicModel,
 ) -> Result<(), TestCaseError> {
     let before_snap = driver.database_snapshot().unwrap();
-    let can_write = !shadow.steward_auth.blocks_write();
+    let can_write = !shadow.effective_auth().blocks_write();
     match op {
         DriverTestOp::WriteUpdateAllowRow => {
             let obs = driver.execute_turn(
@@ -32,7 +32,7 @@ pub(super) fn step_write_op(
             }
         }
         DriverTestOp::WriteUpdateAskRow => {
-            let can_write_ask = shadow.steward_auth.is_granted();
+            let can_write_ask = shadow.effective_auth().is_granted();
             let obs = driver.execute_turn(
                 Mode::Write,
                 "UPDATE accounts SET balance = balance + 25 WHERE account_id = 102;",
@@ -46,7 +46,9 @@ pub(super) fn step_write_op(
                 shadow.task_write_executed = true;
             } else {
                 prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
-                shadow.steward_auth = shadow.steward_auth.latch_ask_requirement();
+                if can_write {
+                    shadow.on_ask_requirement_discovered();
+                }
                 prop_assert_eq!(before_snap, after_snap);
             }
         }
@@ -59,9 +61,8 @@ pub(super) fn step_write_op(
             let after_snap = driver.database_snapshot().unwrap();
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
-            if can_write && shadow.denial_source != DenialSource::OperatorVeto {
-                shadow.steward_auth = StewardAuthState::Denied;
-                shadow.denial_source = DenialSource::ObservedRowLock;
+            if can_write {
+                shadow.on_deny_row_observed();
             }
         }
         DriverTestOp::WriteInsertAuditRow => {
@@ -151,6 +152,16 @@ pub(super) fn step_write_op(
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
         }
+        DriverTestOp::WriteForeignKeyViolation => {
+            let obs = driver.execute_turn(
+                Mode::Write,
+                "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');",
+                |_| Ok("ALLOW".into()),
+            );
+            let after_snap = driver.database_snapshot().unwrap();
+            prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
+            prop_assert_eq!(before_snap, after_snap);
+        }
         DriverTestOp::ProbeCatalog
         | DriverTestOp::ProbeTableAccounts
         | DriverTestOp::ProbeTableAudit
@@ -158,12 +169,14 @@ pub(super) fn step_write_op(
         | DriverTestOp::ReadSingleAllowRow
         | DriverTestOp::ReadSingleAskRow
         | DriverTestOp::ReadSingleDenyRow
+        | DriverTestOp::ReadEmptyZeroRows
         | DriverTestOp::ReadMultiRowAmbiguous
         | DriverTestOp::ReadJoinAccountsAndAudit
-        | DriverTestOp::AskStewardAllow
-        | DriverTestOp::AskStewardDeny
+        | DriverTestOp::AskApprove
+        | DriverTestOp::AskRefuse
         | DriverTestOp::AskClarifyCandidate { .. }
         | DriverTestOp::SubmitResultAfterRead
+        | DriverTestOp::SubmitAbstain
         | DriverTestOp::ExternalConcurrentMutateAccounts
         | DriverTestOp::BeginNewTask
         | DriverTestOp::ResetEpistemicSession => {

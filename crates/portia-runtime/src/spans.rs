@@ -64,12 +64,12 @@ impl EpisodeWireSpan {
     #[must_use]
     pub fn to_lotl_chunk(&self) -> LotlNormalizedWireChunk {
         match &self.kind {
-            EpisodeSpanKind::UserPromptSegment { .. } => {
+            EpisodeSpanKind::UserPromptSegment { .. }
+            | EpisodeSpanKind::AssistantRelaySpan { .. }
+            | EpisodeSpanKind::AssistantCollapsedSpan { .. } => {
                 LotlNormalizedWireChunk::from_user_prompt_envelope(&self.text)
             }
-            EpisodeSpanKind::AssistantRelaySpan { .. }
-            | EpisodeSpanKind::AssistantCollapsedSpan { .. }
-            | EpisodeSpanKind::ToolObservation { .. } => {
+            EpisodeSpanKind::ToolObservation { .. } => {
                 LotlNormalizedWireChunk::normalize(&self.text, self.inferred_mode)
             }
         }

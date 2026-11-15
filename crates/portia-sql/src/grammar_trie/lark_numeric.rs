@@ -48,11 +48,8 @@ pub(super) enum SelectExprColumnPartition {
 ///   case-insensitive) guarantees zero token overlap between `SCHEMA_NUM_COLUMN_IDENT` and
 ///   `SCHEMA_NON_NUM_COLUMN_IDENT`.
 #[inline]
-pub(super) fn column_homonym_key(trimmed: &str, dialect: SqlDialectKind) -> String {
-    match dialect {
-        SqlDialectKind::Postgres => trimmed.to_string(),
-        SqlDialectKind::Sqlite | SqlDialectKind::MySql => trimmed.to_ascii_lowercase(),
-    }
+pub(super) fn column_homonym_key(trimmed: &str, _dialect: SqlDialectKind) -> String {
+    trimmed.to_ascii_lowercase()
 }
 
 pub(super) fn partition_cross_table_columns<'a>(
