@@ -5,6 +5,7 @@ pub mod protocol;
 pub mod session_loop;
 pub mod spawn;
 pub mod summary;
+pub mod wire_obs;
 #[cfg(test)]
 mod tests;
 

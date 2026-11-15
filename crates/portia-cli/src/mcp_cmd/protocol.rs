@@ -31,17 +31,22 @@ pub struct JsonRpcIncoming {
     pub params: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonRpcOutcome {
+    Result(Value),
+    Error(JsonRpcErrorObj),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: &'static str,
     pub id: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcErrorObj>,
+    #[serde(flatten)]
+    pub outcome: JsonRpcOutcome,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JsonRpcErrorObj {
     pub code: i64,
     pub message: String,
@@ -53,8 +58,7 @@ impl JsonRpcResponse {
         Self {
             jsonrpc: "2.0",
             id,
-            result: Some(result),
-            error: None,
+            outcome: JsonRpcOutcome::Result(result),
         }
     }
 
@@ -63,8 +67,7 @@ impl JsonRpcResponse {
         Self {
             jsonrpc: "2.0",
             id,
-            result: None,
-            error: Some(JsonRpcErrorObj {
+            outcome: JsonRpcOutcome::Error(JsonRpcErrorObj {
                 code,
                 message: message.into(),
             }),
@@ -270,4 +273,32 @@ pub fn mcp_tools_catalog() -> Value {
             }
         ]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_rpc_outcome_flattens_mutually_exclusive_result_and_error_keys() {
+        let ok_json = serde_json::to_value(JsonRpcResponse::ok(json!(7), json!({"pong": true}))).unwrap();
+        assert_eq!(ok_json, json!({"jsonrpc": "2.0", "id": 7, "result": {"pong": true}}));
+        assert!(ok_json.get("error").is_none());
+
+        let err_json = serde_json::to_value(JsonRpcResponse::err(
+            json!("req-2"),
+            JSONRPC_METHOD_NOT_FOUND,
+            "unknown method",
+        ))
+        .unwrap();
+        assert_eq!(
+            err_json,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "req-2",
+                "error": {"code": -32601, "message": "unknown method"}
+            })
+        );
+        assert!(err_json.get("result").is_none());
+    }
 }

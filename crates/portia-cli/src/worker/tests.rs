@@ -573,6 +573,30 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         dup_wire.contains("\"purpose\":\"candidate\""),
         "expected per-task candidate purpose despite db_version=1: {dup_wire}"
     );
+
+    // 2. Non-alphabetical SQL `SELECT` projection order (`z_col, a_col, m_col`) is preserved verbatim via `serde_json::Map`:
+    let ordered_obs = DriverObservation::ok_read(
+        "obs-order-01",
+        0,
+        BTreeMap::new(),
+        vec![
+            "z_col".to_string(),
+            "a_col".to_string(),
+            "m_col".to_string(),
+        ],
+        vec![vec![
+            serde_json::json!(10),
+            serde_json::json!(20),
+            serde_json::json!(30),
+        ]],
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
+        StewardAuthState::NotRequired,
+    );
+    let ordered_wire = format_observation_wire_chunk(&ordered_obs).unwrap();
+    assert!(
+        ordered_wire.contains("\"rows\":[{\"z_col\":10,\"a_col\":20,\"m_col\":30}]"),
+        "expected SELECT projection column order to be preserved verbatim: {ordered_wire}"
+    );
 }
 
 #[test]
