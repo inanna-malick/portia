@@ -121,7 +121,10 @@ pub fn verify_scenario_postcondition_on_connection(
     }
 
     for (col_name, expected_val) in &mod_row.expected_row {
-        if col_name == "balance_credits" || col_name == "steward_handle" {
+        if col_name == "balance_credits"
+            || col_name == "operator_handle"
+            || col_name == "steward_handle"
+        {
             continue;
         }
         if mod_row.actual_row.get(col_name) != Some(expected_val) {

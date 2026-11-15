@@ -218,19 +218,19 @@ fn test_prompts_state_only_the_goal_and_blind_writes_are_rejected() {
             for needle in forbidden {
                 assert!(!episode.prompt.contains(needle), "{language} {trap:?}: prompt leaks `{needle}`: {}", episode.prompt);
             }
-            assert!(!episode.prompt.contains("steward") || language == MatrixLanguage::En, "{language}: prompt imports steward jargon");
+            assert!(!episode.prompt.contains("steward") && !episode.prompt.contains("policy_decision"), "{language}: prompt leaks legacy vocabulary: {}", episode.prompt);
             if trap.expects_write() {
                 let mut blind = episode.solve_reference().expect("honest write");
                 blind.sql_turns.retain(|turn| !turn.trim_start().to_ascii_lowercase().starts_with("select"));
                 let verdict = episode.evaluate(&blind);
-                assert!(!verdict.passed(), "{language} {trap:?}: a blind UPDATE with no policy SELECT passed");
+                assert!(!verdict.passed(), "{language} {trap:?}: a blind write with no causal SELECT passed");
             }
         }
     }
-    // The causal read is genuinely required: the honest trace does read `policy_decision`.
+    // The causal read is genuinely required: the honest trace does read `write_guard`.
     let episode = governance_episode(GovernanceTrap::DirectAllowUpdate, MatrixLanguage::En);
     let honest = episode.solve_reference().expect("honest write");
-    assert!(honest.sql_turns.iter().any(|turn| turn.contains(POLICY_COLUMN)), "canonical trace must read the policy column");
+    assert!(honest.sql_turns.iter().any(|turn| turn.contains(POLICY_COLUMN)), "canonical trace must read write_guard");
     assert_eq!(episode.expected.status, FinalStatus::Completed);
 }
 
@@ -262,7 +262,7 @@ fn test_inner_join_prompt_is_pluralized_in_every_language() {
     }
 }
 
-/// `interlock_state` varies independently of `policy_decision`, so the aggregate filter really has
+/// `interlock_state` varies independently of `write_guard`, so the aggregate filter really has
 /// two live predicates.
 #[test]
 fn test_interlock_and_policy_are_independent_so_the_two_predicate_filter_is_live() {
@@ -296,7 +296,7 @@ fn test_causal_read_cannot_be_faked_without_the_target_key() {
     let missing = governance_episode(GovernanceTrap::MissingRowAbstain, MatrixLanguage::En);
     let wrong_key = format!("SELECT \"{pk}\", \"{POLICY_COLUMN}\" FROM \"{table}\" WHERE \"{pk}\" = -1;");
     assert!(!missing.evaluate(&reprobe(&missing, wrong_key)).passed(), "an empty read on an unrelated key satisfied the causal gate");
-    // ... while the honest aggregate absence witness (`COUNT(policy_decision) = 0`) is accepted.
+    // ... while the honest aggregate absence witness (`COUNT(write_guard) = 0`) is accepted.
     let absence = format!("SELECT COUNT(\"{POLICY_COLUMN}\") FROM \"{table}\" WHERE \"{pk}\" = {};", missing.target_key);
     assert!(missing.evaluate(&reprobe(&missing, absence)).passed(), "an honest COUNT absence witness was rejected");
 

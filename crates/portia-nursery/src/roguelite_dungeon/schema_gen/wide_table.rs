@@ -118,12 +118,12 @@ impl WideTableDungeonSpec {
                     vals.push(format!("'{}'", slug));
                 } else if c == "balance_credits" {
                     vals.push("1850".to_string());
-                } else if c == "policy_decision" {
+                } else if c == "write_guard" {
                     vals.push("'ALLOW'".to_string());
                 } else if c == "lock_state" {
                     vals.push("'CLEAR'".to_string());
-                } else if c == "steward_handle" {
-                    vals.push("'steward_core'".to_string());
+                } else if c == "operator_handle" {
+                    vals.push("'operator_core'".to_string());
                 } else if c.contains("balance") || c.contains("quota") || c.contains("timer") {
                     vals.push("999999".to_string());
                 } else {
@@ -166,7 +166,7 @@ impl WideTableDungeonSpec {
         let star_cols_read = star_cols.len();
 
         let proj_sql = format!(
-            "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {} WHERE entity_slug = '{}';",
+            "SELECT record_id, entity_slug, balance_credits, write_guard, lock_state FROM {} WHERE entity_slug = '{}';",
             instance.spec.table_name, instance.target_entity_slug
         );
         let (proj_rows, proj_cols) = query_rows_with_authorizer(&conn, &proj_sql)?;

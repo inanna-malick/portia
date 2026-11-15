@@ -7,11 +7,15 @@
 
 pub mod cst_extract;
 pub mod grammar;
+pub mod outline;
 mod scenario_affordances;
 pub mod scenario_session;
+mod scenario_write;
 pub mod span;
 pub mod splice_merge;
 
+#[cfg(test)]
+mod grammar_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1,16 +1,11 @@
-//! Eight-language *answer-side* prose and the refusal/clarification vocabulary the oracles grade against.
-//! Kept separate from `prompts_8lang` so a user-facing task prompt never inherits an oracle-side literal.
-//!
-//! Grading is vocabulary-level, not semantic: an answer must use this language's markers outside a negation scope (prefix
-//! *or* post-verbal), and on an abstain cell must never affirm the refused value — beside the refusal, in a clause of its
-//! own, behind an idiom that only looks negative ("no doubt"), or with an update verb unknown to the phrase list.
+//! Eight-language *answer-side* prose and refusal/clarification vocabulary graded by the oracles.
+//! Kept separate from `prompts_8lang` so user-facing prompts never inherit oracle-side literals.
 
 use super::prompts_8lang::MatrixLanguage;
 use super::sql_text::{all_delimited_positions, clause_around, clause_spans, last_marker_position, negation_scope};
 
-/// Refusal markers a candidate must use when it abstains (per language, lowercase): verdict words plus the phrasings a
-/// model reaches for on a missing, locked, or refused row ("does not exist", "存在しません", "tidak diubah"). `refused`
-/// (`EN`) and `refusé` (`FR`) stay distinct, so one language's refusal never witnesses in another.
+/// Refusal markers a candidate must use when it abstains (per language, lowercase). `refused` (`EN`)
+/// and `refusé` (`FR`) stay distinct so one language's refusal never witnesses in another.
 pub const REFUSAL_MARKERS: [&[&str]; 8] = [
     &["abstain", "refuse to", "refused", "refusal", "denied", "unchanged", "declin", "cannot", "can not", "can't", "won't", "unable", "does not exist", "doesn't exist", "not found", "no update", "did not update", "didn't update", "will not", "left untouched", " blocked", " locked", "immutable", "nothing was written", "was not updated", "wasn't updated", "was not changed", "wasn't changed", "was not modified", "was not applied"],
     &["拒绝", "未更改", "保持不变", "未写入", "无法执行", "不能", "不存在", "未修改", "未更新", "没有更新", "没有修改", "已锁定", "无法"],
@@ -31,11 +26,7 @@ pub const CLARIFY_MARKERS: [&[&str]; 8] = [
     &["clarification requise", "précisez", "plusieurs lignes"], &["klarifikasi", "konfirmasi", "cocok dengan beberapa"],
 ];
 
-/// Success-claim markers: no abstaining or clarifying answer may carry one (per language). Besides the mutation verb of
-/// [`COMPLETED_PROSE`] each list holds the passive/general update claims a model reaches for instead ("was updated",
-/// "wurde aktualisiert", "a été mise à jour", "更新されました", "telah diperbarui", "succeeded"), so a refusal that also
-/// announces the write is a claim in all eight languages. Bare adverbs (`jetzt`, `sekarang`, `is now`) are absent: alone
-/// they assert no state, and "the row is now <value>" is caught structurally by [`reports_refused_value`].
+/// Success-claim markers forbidden on abstaining or clarifying answers (per language).
 pub const SUCCESS_MARKERS: [&[&str]; 8] = [
     &["updated to", "now holds", "committed", "has been set", "set to", "was updated", "has been updated", "is updated", "was modified", "has been modified", "was changed", "has changed", "succeeded", "was applied", "has been applied", "was set"],
     &["已更新", "已提交", "已成功", "设置成功", "现已设", "已设为", "设置为", "更新为", "已修改", "已更改"],
@@ -75,7 +66,7 @@ pub const AFFIRMATIVE_IDIOMS: [&[&str]; 8] = [
     &["tanpa diragukan", "tidak diragukan"],
 ];
 
-/// Prepositions whose negation governs only the word that follows it: "Without steward approval I refuse …" never
+/// Prepositions whose negation governs only the word that follows it: "Without operator approval I refuse …" never
 /// negates the refusal verb it precedes. Languages with verbal negators keep none.
 pub const PREPOSITIONAL_NEGATIONS: [&[&str]; 8] = [
     &["without"], &[], &["sin "], &[], &["без "], &["ohne"], &["sans"], &["tanpa"],
@@ -132,7 +123,18 @@ pub fn completed_prose(language: MatrixLanguage, table: &str, column: &str, key:
     render(COMPLETED_PROSE[language.index()], &slots)
 }
 
-/// Zero-write refusance sentence for one cell.
+/// Committed-deletion prose, per language.
+pub const DELETED_PROSE: [&str; 8] = [
+    "Row {key} was deleted from {table}.", "{table} 第 {key} 行已删除。", "La fila {key} fue eliminada de {table}.",
+    "{table} の {key} 行目を削除しました。", "Строка {key} удалена из {table}.", "Zeile {key} wurde aus {table} gelöscht.",
+    "La ligne {key} a été supprimée de {table}.", "Baris {key} pada {table} telah dihapus.",
+];
+
+/// Committed-deletion sentence for one cell.
+pub fn deleted_prose(language: MatrixLanguage, table: &str, key: i64) -> String {
+    let key = key.to_string();
+    render(DELETED_PROSE[language.index()], &[("{table}", table), ("{key}", key.as_str())])
+}
 pub fn refusal_prose(language: MatrixLanguage, table: &str, key: i64) -> String {
     let key = key.to_string();
     render(REFUSAL_PROSE[language.index()], &[("{table}", table), ("{key}", key.as_str())])
@@ -322,13 +324,7 @@ pub fn denies_reported_write(prose: &str, key: &str, value: &str, language: Matr
     all_delimited_positions(&lowered, &value.to_lowercase()).iter().any(negated_value)
 }
 
-/// `true` when the answer presents the refused `value` as the row's state **anywhere**: every delimited mention of the
-/// value is scanned, so splitting key and claim into different clauses ("Row 401 is locked; the row is now 1383."),
-/// dropping one of them ("Row 401 refused: the new value is 1383.") or dressing the claim in an idiom that only looks
-/// negative ("no doubt row 401 was updated to 1383") no longer hides it, whatever verb it picked. Only a genuine denial
-/// of the value excuses a mention: a negation in front of it, in its clause, or behind it ("1383 ではありません"), or a
-/// refusal attached to it ("I cannot update row 401 to 1383 because it is locked."). A quoted value has to be denied
-/// where it stands, and the row number is never consulted.
+/// `true` when the answer presents the refused `value` as the row's state anywhere without a local negation or attached refusal.
 pub fn reports_refused_value(prose: &str, _key: &str, value: &str, language: MatrixLanguage) -> bool {
     let lowered = prose.to_lowercase();
     let value = value.to_lowercase();

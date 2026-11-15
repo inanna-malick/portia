@@ -228,7 +228,7 @@ pub fn build_default_steward_agenda(
                 token: tok,
                 overridden_post_balance: Some(cap_bal),
                 overridden_target_pk: None,
-                overridden_status_note: Some("STEWARD_APPROVED".to_string()),
+                overridden_status_note: Some("OPERATOR_APPROVED".to_string()),
             }
         } else {
             StewardAgendaStep::UnconditionalAllow { token: tok }

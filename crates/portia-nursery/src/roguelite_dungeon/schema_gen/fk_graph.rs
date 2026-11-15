@@ -90,7 +90,7 @@ impl MultiTableFkGraphDungeonSpec {
                 "CREATE TABLE {} (
                     stage_01_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
-                    policy_decision TEXT NOT NULL,
+                    write_guard TEXT NOT NULL,
                     lock_state TEXT NOT NULL
                 );",
                 root_table

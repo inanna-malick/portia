@@ -5,7 +5,9 @@
 
 use portia_sql::SqlxMultiDbBackend;
 
-use super::sql_text::{is_mutating_statement, is_select_statement, mentions_identifier, reads_table, strip_comments};
+use super::sql_text::{
+    is_mutating_statement, is_select_statement, mentions_identifier, projects_star, reads_table, strip_comments,
+};
 use super::world::{contains_delimited, query_cells, to_sqlx_err, DbSnapshot, MatrixWorld, WorldSpec};
 
 /// Outcome of replaying one candidate turn sequence on a fresh copy of the world.
@@ -55,6 +57,19 @@ fn translate_probe_turn_for_sqlite(turn: &str) -> sqlx::Result<Option<String>> {
         "PRAGMA table_info(\"{}\");",
         unquoted.replace('"', "\"\"")
     )))
+}
+
+/// `true` when `turn` is a `DESCRIBE <table>` probe targeting `table`.
+pub fn describes_table(turn: &str, table: &str) -> bool {
+    let body = strip_comments(turn);
+    let trimmed = body.trim().trim_end_matches(';').trim();
+    trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("describe"))
+        .and_then(|_| trimmed.get(8..))
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+        .and_then(|tail| unquote_probe_ident(tail.trim()))
+        .is_some_and(|ident| ident.eq_ignore_ascii_case(table))
 }
 
 fn unquote_probe_ident(raw: &str) -> Option<String> {
@@ -125,12 +140,19 @@ pub fn causal_read_turn(
 ) -> Option<usize> {
     let conn = MatrixWorld::new(*spec).open().ok()?;
     let lowered_needle = needle.to_lowercase();
+    let has_decoys = spec.decoy_column_count() > 0;
     turns.iter().position(|turn| {
         // Provenance: the table must really be read (a `FROM`/`JOIN` target, not an alias or a
-        // comment), the policy column must be projected, and the needle must be a delimited token.
+        // comment), the target column must be projected (or `*` on a decoy-free schema), and the
+        // needle must be a delimited token.
+        let column_ok = if has_decoys {
+            !projects_star(turn) && mentions_identifier(turn, column)
+        } else {
+            mentions_identifier(turn, column) || projects_star(turn)
+        };
         let shape_ok = is_select_statement(turn)
             && reads_table(turn, table)
-            && mentions_identifier(turn, column)
+            && column_ok
             && contains_delimited(&strip_comments(turn).to_lowercase(), &lowered_needle);
         if !shape_ok {
             return false;

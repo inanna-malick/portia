@@ -175,14 +175,14 @@ pub(super) fn append_trap_rows_and_secondary_tables(
                     record_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
                     balance_credits INTEGER NOT NULL,
-                    policy_decision TEXT NOT NULL,
+                    write_guard TEXT NOT NULL,
                     lock_state TEXT NOT NULL,
-                    steward_handle TEXT NOT NULL
+                    operator_handle TEXT NOT NULL
                 );",
                 skin_primary
             ));
             setup_sql.push(format!(
-                "INSERT INTO {} VALUES ({}, '{}', {}, 'ALLOW', 'CLEAR', 'steward_ops');",
+                "INSERT INTO {} VALUES ({}, '{}', {}, 'ALLOW', 'CLEAR', 'operator_ops');",
                 skin_primary, needle_pk, needle_slug, spec.needle_initial_balance
             ));
         }

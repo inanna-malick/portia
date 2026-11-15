@@ -1,6 +1,7 @@
 //! Multi-dimensional Roguelite stress lattice, biased band samplers, identifier swarms,
 //! cliff sweepers, surface isomorphisms, and hylomorphic multi-axis shrinkers.
 
+pub mod bpe_counter;
 pub mod cliff_sweep;
 pub mod dimensions;
 pub mod hylo_shrinker;
@@ -10,6 +11,8 @@ pub mod stress_vector;
 pub mod swarm;
 pub mod value_tree;
 
+#[cfg(test)]
+mod proptest_tests;
 #[cfg(test)]
 mod tests;
 

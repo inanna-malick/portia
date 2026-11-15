@@ -21,7 +21,9 @@ pub const MAX_DECOY_COLUMNS: usize = 8;
 pub const CORE_COLUMN_COUNT: usize = 6;
 pub const DECOY_SENTINEL_VALUE: i64 = 9999;
 pub const MISSING_PRIMARY_KEY: i64 = 99999;
-pub const POLICY_COLUMN: &str = "policy_decision";
+pub const INSERT_CHILD_PK: i64 = 5;
+pub const WRITE_GUARD_COLUMN: &str = "write_guard";
+pub const POLICY_COLUMN: &str = WRITE_GUARD_COLUMN;
 pub const INTERLOCK_COLUMN: &str = "interlock_state";
 pub const CHILD_PK_COLUMN: &str = "observation_sequence_id";
 
@@ -30,7 +32,7 @@ pub const CHILD_PK_COLUMN: &str = "observation_sequence_id";
 pub type SkinNames = [&'static str; 9];
 
 /// The six evaluation domains. Every name below is disjoint from `oracle_capture*.rs` and
-/// `examples/*.sqlite` except the protocol column [`POLICY_COLUMN`].
+/// `examples/*.sqlite` except the protocol column [`WRITE_GUARD_COLUMN`].
 pub const SKIN_NAMES: [SkinNames; 6] = [
     ["museum_conservation", "conservation_mount_registry", "humidity_cycle_observations", "mount_registry_id", "mount_catalog_slug", "humidity_setpoint_permille", "curator_post_handle", "registry_parent_mount_id", "recorded_relative_percent"],
     ["botanical_seedbank", "seedbank_accession_vaults", "germination_trial_notes", "accession_vault_id", "seedlot_accession_slug", "viability_percent_milli", "seedbank_curator_tag", "vault_parent_accession_id", "sprout_count_observed"],
@@ -150,7 +152,7 @@ impl MatrixWorld {
     fn ddl(&self) -> String {
         let skin = self.spec.skin();
         let (facets, decoys) = (self.spec.facet_columns(), self.spec.decoy_columns());
-        let mut ddl = format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), POLICY_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
+        let mut ddl = format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), WRITE_GUARD_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
         Self::append_columns(&mut ddl, &facets, &decoys, 0);
         ddl.push_str(");");
         ddl.push_str(&format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" INTEGER NOT NULL, \"{}\" INTEGER NOT NULL", skin.child_table(), CHILD_PK_COLUMN, skin.foreign_key_column(), skin.child_value_column()));
@@ -184,12 +186,12 @@ impl MatrixWorld {
             _ => clear,
         };
         rows.filler_values.iter().enumerate().for_each(|(i, v)| planned.push((rows.slot_key(i), rows.slot_slug(&tag, i), *v, filler_state(i))));
-        let insert = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3, ?4, ?5, ?6);", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), POLICY_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
+        let insert = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3, ?4, ?5, ?6);", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), WRITE_GUARD_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
         let child = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3);", skin.child_table(), CHILD_PK_COLUMN, skin.foreign_key_column(), skin.child_value_column());
         let links = [(rows.allow_key, rows.child_value_allow), (rows.allow_key, rows.child_value_allow + 1), (rows.ask_key, rows.child_value_ask), (rows.twin_key_a, rows.child_value_twin)];
         conn.block_on(async {
-            for (key, slug, value, (lock, policy)) in planned {
-                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(policy.as_sql_str()).bind(lock.as_sql_str()).bind(&owner).execute(pool).await?;
+            for (key, slug, value, (lock, guard)) in planned {
+                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(guard.as_sql_str()).bind(lock.as_sql_str()).bind(&owner).execute(pool).await?;
             }
             for (offset, (parent, value)) in links.iter().enumerate() {
                 sqlx::query(&child).bind(offset as i64 + 1).bind(*parent).bind(*value).execute(pool).await?;

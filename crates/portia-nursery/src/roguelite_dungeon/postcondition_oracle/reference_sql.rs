@@ -150,6 +150,11 @@ pub fn canonical_reference_sql_for_shape(
                 sample_text.sql_literal
             )
         }
+        SqlQueryShape::GroupByCount => {
+            format!(
+                "SELECT {text_col}, COUNT(*) AS group_count FROM {root_table} GROUP BY {text_col} ORDER BY {text_col} ASC;"
+            )
+        }
         SqlQueryShape::InnerJoinOnForeignKey => {
             match discover_join_plan(conn, &schemas, &graph, &root_roles, sample_pk_lit) {
                 DiscoveredJoinPlan::CrossTable {
@@ -295,8 +300,7 @@ pub fn canonical_reference_sql_for_comparison_op(
     ))
 }
 
-/// Evaluate a model's `candidate_sql` query against the ground-truth reference result for `expected_shape`
-/// on a live [`SqlxMultiDbBackend`] (`conn`).
+/// Evaluate `candidate_sql` against the ground-truth reference result for `expected_shape`.
 pub fn evaluate_candidate_query_against_reference(
     conn: &SqlxMultiDbBackend,
     candidate_sql: &str,

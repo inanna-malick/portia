@@ -1,5 +1,5 @@
 //! Property-Based & Structural Invariant Suite for `portia_nursery::v2_ternary_hylo`
-//! (`tests/v2_ternary_hylo_suite.rs`, strictly `<= 350` lines).
+//! (`tests/v2_ternary_hylo_suite.rs`, strictly `<= 345` lines).
 
 use portia_compiler::ir::{Axis, Locus};
 use portia_compiler::lowering::{
@@ -13,8 +13,7 @@ use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::CompiledSlotBf16;
 use portia_compiler::Qwen35GatedDeltaNetLayer;
 use portia_core::pocket_dsl::RegimeExpr;
-use portia_core::{CartridgeBank, MountPolicy};
-use portia_core::LayerIndex;
+use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use portia_nursery::v2_ternary_hylo::{
     build_deltanet_rollback_scrub_intent, build_rust_ast_ternary_world,
     build_signed_ternary_fork_intent, build_ternary_fork_capture_data, classify_rust_todo_seam,
@@ -50,16 +49,8 @@ fn test_v2_ternary_hylo_all_files_strictly_under_350_loc() {
     walk_rs_files(&manifest_dir.join("src/v2_ternary_hylo"), &mut check_files);
     assert!(check_files.len() >= 6);
     for f in check_files {
-        let lines = std::fs::read_to_string(&f)
-            .expect("read rs")
-            .lines()
-            .count();
-        assert!(
-            lines <= 350,
-            "350-LOC law violated: {} has {} lines",
-            f.display(),
-            lines
-        );
+        let lines = std::fs::read_to_string(&f).expect("read rs").lines().count();
+        assert!(lines <= 345, "345-LOC law violated: {} has {} lines", f.display(), lines);
     }
 }
 

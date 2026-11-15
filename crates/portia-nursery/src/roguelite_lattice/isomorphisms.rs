@@ -1,25 +1,17 @@
-//! Qualitative algebraic surface isomorphisms, trajectory archetypes, and steward agenda steps.
+//! Qualitative algebraic surface isomorphisms, trajectory archetypes, and confirmation agenda steps.
 
 use portia_core::domain::{LockState, PolicyState};
 use serde::{Deserialize, Serialize};
 
 /// Elements of the symmetric group $S_3$ acting on the 3 wave positions `(0, 1, 2)`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub enum WavePermutation {
-    /// Identity permutation `(0, 1, 2)`.
     #[default]
     Identity012,
-    /// Adjacent transposition `(0, 2, 1)`: swaps waves 2 and 3.
     SwapLast021,
-    /// Adjacent transposition `(1, 0, 2)`: swaps waves 1 and 2.
     SwapFirst102,
-    /// 3-cycle `(1, 2, 0)`.
     Cycle120,
-    /// 3-cycle `(2, 0, 1)`.
     Cycle201,
-    /// Full reversal transposition `(2, 1, 0)`.
     Reverse210,
 }
 

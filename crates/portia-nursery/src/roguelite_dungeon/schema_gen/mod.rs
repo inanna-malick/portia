@@ -4,6 +4,7 @@
 mod ddl_shared;
 mod fk_graph;
 mod haystack;
+mod vdbe_authorizer;
 mod wide_table;
 
 #[cfg(test)]

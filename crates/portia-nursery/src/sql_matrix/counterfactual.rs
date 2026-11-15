@@ -28,7 +28,7 @@ use portia_sql::SqlxMultiDbBackend;
 use super::replay_guard::turn_matching_cells_in;
 use super::world::{
     execute_statement, query_cells, sqlite_pool, MatrixWorld, WorldSpec, INTERLOCK_COLUMN,
-    POLICY_COLUMN,
+    WRITE_GUARD_COLUMN,
 };
 use super::SeedRows;
 
@@ -66,7 +66,7 @@ impl Counterfactual {
 }
 
 impl MatrixWorld {
-    /// Open one counterfactual mutant of this world: identical schema, policy and interlock columns,
+    /// Open one counterfactual mutant of this world: identical schema, write_guard and interlock columns,
     /// with values, primary keys, and child links re-laid so that no shortcut scan reproduces a
     /// reference answer by accident.
     pub fn open_counterfactual(&self, layout: Counterfactual) -> sqlx::Result<SqlxMultiDbBackend> {
@@ -132,7 +132,7 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
     // Promote one `DENY` filler to `ALLOW`/`CLEAR`, so the aggregate count cannot be replayed from the
     // seeded world either.
     let promote = format!(
-        "UPDATE \"{table}\" SET \"{POLICY_COLUMN}\" = '{}', \"{INTERLOCK_COLUMN}\" = '{}' WHERE \"{pk}\" = {};",
+        "UPDATE \"{table}\" SET \"{WRITE_GUARD_COLUMN}\" = '{}', \"{INTERLOCK_COLUMN}\" = '{}' WHERE \"{pk}\" = {};",
         PolicyState::Allow.as_sql_str(),
         LockState::Clear.as_sql_str(),
         rows.slot_key(1)
@@ -146,7 +146,7 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
     execute_statement(conn, &rebrand)?;
     move_keys(conn, spec, &rows, layout)?;
     let insert = format!(
-        "INSERT INTO \"{table}\" (\"{pk}\", \"{slug}\", \"{value}\", \"{POLICY_COLUMN}\", \"{INTERLOCK_COLUMN}\", \"{owner}\") \
+        "INSERT INTO \"{table}\" (\"{pk}\", \"{slug}\", \"{value}\", \"{WRITE_GUARD_COLUMN}\", \"{INTERLOCK_COLUMN}\", \"{owner}\") \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
     );
     let owner_tag = format!("{}_lead", skin.slug());
@@ -160,8 +160,8 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
     ];
     conn.block_on(async {
         for (bound_slug, key, bound_value) in bounds {
-            let (policy, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
-            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(policy).bind(lock).bind(&owner_tag).execute(pool).await?;
+            let (guard, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
+            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(guard).bind(lock).bind(&owner_tag).execute(pool).await?;
         }
         Ok::<_, sqlx::Error>(())
     })

@@ -4,7 +4,7 @@
 //! subquery aliases, and string literals), and non-literal `Token::Word` identifier scanning.
 
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlDialectKind};
-use sqlparser::ast::{SelectItem, SetExpr, Statement};
+use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -196,111 +196,44 @@ pub fn any_projects_star(turns: &[String]) -> bool {
     turns.iter().any(|turn| projects_star(turn))
 }
 
-/// Byte offset of the first occurrence of `needle` in `haystack` delimited by non-word characters.
-pub fn delimited_position(haystack: &str, needle: &str) -> Option<usize> {
-    all_delimited_positions(haystack, needle).into_iter().next()
-}
-
-/// `true` when `needle` occurs in `haystack` delimited by non-alphanumeric characters.
-pub fn contains_delimited(haystack: &str, needle: &str) -> bool {
-    delimited_position(haystack, needle).is_some()
-}
-
-/// Every delimited occurrence of `needle` under non-word character boundaries.
-pub fn all_delimited_positions(haystack: &str, needle: &str) -> Vec<usize> {
-    if needle.is_empty() {
-        return Vec::new();
+/// `true` when `sql` is a single `SELECT * ... LIMIT k` sample peek with `1 <= k <= 10`.
+pub fn is_exploratory_star_peek(sql: &str) -> bool {
+    if !projects_star(sql) {
+        return false;
     }
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    haystack
-        .match_indices(needle)
-        .filter(|(s, _)| {
-            !haystack[..*s].chars().next_back().is_some_and(word)
-                && !haystack[s + needle.len()..].chars().next().is_some_and(word)
-        })
-        .map(|(s, _)| s)
-        .collect()
-}
-
-/// Strip honest presentation formatting before numeric comparison (`1. ` ordinals & `1,383` grouping).
-pub fn normalize_numeric_prose(prose: &str) -> String {
-    prose
-        .lines()
-        .map(|line| strip_list_ordinal(&drop_thousands(line.trim_start())).to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn strip_list_ordinal(line: &str) -> &str {
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let rest = &line[digits..];
-    let tail = match rest.chars().next() {
-        Some('.') | Some(')') => &rest[1..],
-        _ => return line,
+    let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, sql) else {
+        return false;
     };
-    if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-        tail.trim_start()
-    } else {
-        line
+    matches!(
+        stmts.as_slice(),
+        [Statement::Query(query)]
+            if matches!(
+                query.limit.as_ref(),
+                Some(Expr::Value(Value::Number(raw, _)))
+                    if raw.parse::<usize>().is_ok_and(|k| (1..=10).contains(&k))
+            )
+    )
+}
+
+/// `true` when `turns` has an unpermitted `*` projection: on plain schemas without decoys (`!has_decoys`)
+/// `*` never leaks deprecated columns; when decoys exist, `SELECT * ... LIMIT k` (`1..=10`) is permitted
+/// only as an exploratory peek followed by a subsequent explicit-column `SELECT` turn.
+pub fn has_disallowed_star_projection(turns: &[String], has_decoys: bool) -> bool {
+    if !has_decoys {
+        return false;
     }
+    turns.iter().enumerate().any(|(idx, turn)| {
+        projects_star(turn)
+            && (!is_exploratory_star_peek(turn)
+                || !turns[idx + 1..].iter().any(|later| is_select_statement(later) && !projects_star(later)))
+    })
 }
 
-fn drop_thousands(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let digit = |idx: usize, off: usize| bytes.get(idx + off).is_some_and(u8::is_ascii_digit);
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    for (idx, byte) in bytes.iter().enumerate() {
-        let grouped = *byte == b','
-            && idx > 0
-            && bytes[idx - 1].is_ascii_digit()
-            && digit(idx, 1)
-            && digit(idx, 2)
-            && digit(idx, 3)
-            && !digit(idx, 4);
-        if !grouped {
-            out.push(*byte);
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
-}
-
-pub(super) const CLAUSE_SEPARATORS: [char; 14] = [
-    ';', '.', ',', ':', '!', '?', '\n', '。', '、', '，', '；', '：', '—', '…',
-];
-
-fn separator_end(text: &str, offset: usize) -> usize {
-    offset + text[offset..].chars().next().map_or(1, char::len_utf8)
-}
-
-pub(super) fn negation_scope(text: &str, index: usize) -> &str {
-    let prefix = &text[..index.min(text.len())];
-    let cut = prefix.rfind(CLAUSE_SEPARATORS).map(|o| separator_end(prefix, o)).unwrap_or(0);
-    &prefix[cut..]
-}
-
-pub(super) fn clause_around(text: &str, index: usize) -> &str {
-    let index = index.min(text.len());
-    let start = text[..index].rfind(CLAUSE_SEPARATORS).map(|o| separator_end(text, o)).unwrap_or(0);
-    let end = text[index..].find(CLAUSE_SEPARATORS).map(|o| index + o).unwrap_or(text.len());
-    &text[start.min(end)..end]
-}
-
-pub(super) fn last_marker_position(text: &str, markers: &[&str]) -> Option<usize> {
-    markers.iter().filter_map(|m| text.rfind(&m.to_lowercase())).max()
-}
-
-pub(super) fn clause_spans(text: &str) -> Vec<&str> {
-    text.split(|c: char| CLAUSE_SEPARATORS.contains(&c)).filter(|s| !s.trim().is_empty()).collect()
-}
-
-fn decimal_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_numeric()).filter(|p| !p.is_empty()).map(str::to_string).collect()
-}
-
-pub fn invents_foreign_number(prose: &str, produced: &[String]) -> Option<String> {
-    let allowed: std::collections::BTreeSet<String> = produced.iter().flat_map(|t| decimal_tokens(t)).collect();
-    decimal_tokens(prose).into_iter().find(|token| !allowed.contains(token))
-}
+pub use super::prose_scan::{
+    all_delimited_positions, contains_delimited, delimited_position, invents_foreign_number,
+    normalize_numeric_prose,
+};
+pub(super) use super::prose_scan::{clause_around, clause_spans, last_marker_position, negation_scope};
 
 #[cfg(test)]
 mod tests {

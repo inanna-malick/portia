@@ -1,6 +1,7 @@
 //! SQL Query-Shape Reference Oracle & Post-Episode SQLite State Verifier
 //! ([`evaluate_candidate_query_against_reference`] & [`verify_scenario_postcondition_on_connection`]).
 
+mod cell_sampler;
 mod reference_sql;
 mod schema_probe;
 mod shape_syntax;
