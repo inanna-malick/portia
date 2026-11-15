@@ -31,12 +31,11 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
         ),
     ]);
     let mut ask_events = Vec::new();
-    let ask_err = run_live_worker_session_into(
+    let ask_err = run_headless_worker_session_into(
         &mut driver,
         &mut ask_worker,
         "Update wallet 101.",
         6,
-        None,
         &mut ask_events,
         |_| anyhow::bail!("stdin EOF on interactive ASK"),
     )
@@ -104,12 +103,11 @@ for line in sys.stdin:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
     let mut live_events = Vec::new();
     let db_ver_before = driver2.db_version();
-    let live_res = run_live_worker_session_into(
+    let live_res = run_headless_worker_session_into(
         &mut driver2,
         &mut worker,
         "Add 50 credits to wallet 101.",
         5,
-        None,
         &mut live_events,
         |_| Ok("ALLOW".to_string()),
     );

@@ -1,0 +1,302 @@
+//! Algebraic state types, wire DTOs, and cycle detection for `portia-rpc`.
+//!
+//! Models session coroutine suspension (`Idle` vs `AwaitingAskReply`) and disjoint RPC method
+//! payloads (`PromptSessionArgs` vs `ResumeSessionArgs`) as closed sum types (`|Type| == |ValidStates|`).
+
+use super::breakpoint::AskBreakpointView;
+pub use super::workspace::redact_db_url_credentials;
+use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+pub use portia_runtime::{
+    CartridgeSelection, EpisodeMachine, MountedCartridgeState, SessionEvent, TurnCycleDetector,
+};
+use portia_runtime::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
+use portia_sql::{
+    AskInteractionMode, AskPromptKind, DriverObservation, RedactedDbDisplay, SqlExecutionLimitHit,
+    TableSchemaInfo,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use std::path::PathBuf;
+
+/// Typed session identifier key (`"s-1"`, `"s-2"`, ...) indexing [`super::server::SessionFleetServer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(pub String);
+
+impl SessionId {
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SessionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// AoS forensic metadata recorded alongside each [`super::span_recorder::RecordedContextSpan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedSpanSample {
+    pub phase_bank: CartridgeBank,
+    pub captured_norms: Vec<f64>,
+}
+
+/// CLI-level defaults passed to `portia-cli rpc`.
+#[derive(Debug, Clone)]
+pub struct RpcServerCliArgs {
+    pub default_model: String,
+    pub default_cartridge: Option<PathBuf>,
+    pub worker_cmd: Option<String>,
+    pub model_family: Option<String>,
+    pub allow_cartridge_model_mismatch: bool,
+}
+
+/// Active multi-turn OODA task state backed by [`EpisodeMachine<DriverObservation>`].
+#[derive(Debug)]
+pub struct PendingOodaTask {
+    pub machine: EpisodeMachine<DriverObservation>,
+    pub db_version_before: u64,
+    pub recorded_span_cursor: usize,
+    pub synced_event_cursor: usize,
+    pub task_mounted_banks: Vec<String>,
+}
+
+/// Exact warm-KV continuation frame when a session pauses at `[MODE: ASK]`.
+#[derive(Debug)]
+pub struct SuspendedAskState {
+    pub task: PendingOodaTask,
+    pub pending_ask_turn: CompletedRelayTurn,
+    pub tui_turn_idx: usize,
+    pub prompt_kind: AskPromptKind,
+    pub interaction_mode: AskInteractionMode,
+    pub breakpoint: AskBreakpointView,
+}
+
+/// Serializable wire status of a managed SQL session (`"idle"` vs `"awaiting_ask_reply"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRunStatus {
+    #[default]
+    Idle,
+    AwaitingAskReply,
+}
+
+impl SessionRunStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::AwaitingAskReply => "awaiting_ask_reply",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub enum SessionRunState {
+    #[default]
+    Idle,
+    AwaitingAskReply(Box<SuspendedAskState>),
+}
+
+impl SessionRunState {
+    #[must_use]
+    pub const fn status(&self) -> SessionRunStatus {
+        match self {
+            Self::Idle => SessionRunStatus::Idle,
+            Self::AwaitingAskReply(_) => SessionRunStatus::AwaitingAskReply,
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(&self) -> &'static str {
+        self.status().as_str()
+    }
+}
+
+#[must_use]
+pub const fn pen_owner_wire_str(pen: PenOwner) -> &'static str {
+    match pen {
+        PenOwner::HarnessPen => "HarnessPen",
+        PenOwner::RouterPen => "RouterPen",
+        PenOwner::PayloadPen => "PayloadPen",
+    }
+}
+
+#[must_use]
+pub const fn ask_prompt_kind_wire_str(kind: AskPromptKind) -> &'static str {
+    match kind {
+        AskPromptKind::Permission => "permission",
+        AskPromptKind::Clarification => "clarification",
+    }
+}
+
+#[must_use]
+pub const fn ask_interaction_mode_slug(mode: &AskInteractionMode) -> &'static str {
+    match mode {
+        AskInteractionMode::ConversationalClarify => "conversational_clarify",
+        AskInteractionMode::StewardPermissionChoice { .. } => "steward_permission_choice",
+        AskInteractionMode::MultiSelect { .. } => "multi_select",
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenSessionArgs {
+    pub db: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_db_copy: Option<bool>,
+    #[serde(
+        default,
+        alias = "steward_columns",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_columns: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disambiguate_candidates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_write_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_layer: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptSessionArgs {
+    pub session_id: SessionId,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeSessionArgs {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_indices: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_choices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectSessionArgs {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_token_ids: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_captured_norms: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionIdArgs {
+    pub session_id: SessionId,
+}
+
+/// Wire label of a [`RouteTag`] serialized as its canonical open tag (`"<sql>"` vs `"<to_user>"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireRouteOpenTag(pub RouteTag);
+
+impl Serialize for WireRouteOpenTag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.open_tag())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionTurnTraceEntry {
+    pub turn_index: usize,
+    pub mode: WireModeLabel,
+    pub route: WireRouteOpenTag,
+    pub plan: String,
+    pub payload: String,
+    pub ok: bool,
+    pub db_version: u64,
+    pub rows_affected: usize,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_limit_hit: Option<SqlExecutionLimitHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SessionTurnTraceEntry {
+    #[must_use]
+    pub fn from_session_event(turn_index: usize, ev: &SessionEvent<DriverObservation>) -> Self {
+        let total_rows = ev.observation.rows.len();
+        let row_cap = match ev.mode {
+            Mode::Read => MAX_WIRE_OBSERVATION_ROWS,
+            Mode::Probe => MAX_WIRE_PROBE_ROWS,
+            Mode::Ask | Mode::Write | Mode::Result | Mode::Abstain => total_rows,
+        };
+        let keep = total_rows.min(row_cap);
+        let rows = ev.observation.rows[..keep].to_vec();
+        let truncated = (total_rows > keep) || ev.observation.execution_limit_hit.is_some();
+        Self {
+            turn_index,
+            mode: WireModeLabel(ev.mode),
+            route: WireRouteOpenTag(ev.route),
+            plan: ev.plan.trim().to_string(),
+            payload: ev.payload.trim().to_string(),
+            ok: ev.observation.ok,
+            db_version: ev.observation.db_version,
+            rows_affected: ev.observation.rows_affected,
+            columns: ev.observation.columns.clone(),
+            rows,
+            truncated,
+            execution_limit_hit: ev.observation.execution_limit_hit.clone(),
+            error: ev.observation.error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionOpenReceipt {
+    pub session_id: SessionId,
+    pub label: String,
+    pub dialect: String,
+    pub db_path: RedactedDbDisplay,
+    pub working_db_path: RedactedDbDisplay,
+    pub isolated_db_copy: bool,
+    pub model: String,
+    pub cartridge: String,
+    pub read_only: bool,
+    pub tables: Vec<TableSchemaInfo>,
+    pub state: SessionRunStatus,
+}

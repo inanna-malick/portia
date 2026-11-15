@@ -21,7 +21,7 @@ appreciate people checking my work and telling me where the catch is.
 
 ![Portia Two-Pane TUI](docs/assets/portia_tui_screenshot.png)
 
-*([`portia-cli tui`](crates/portia-cli/src/tui.rs): `iocraft` multi-DB SQL workspace across SQLite, PostgreSQL, and MySQL with aligned result tables, Steward diff cards, `/rows` / `/x` / `/export` / `/tokens` / `/status` / `/reset`, and raw span/cartridge trace on `/trace` or `Ctrl+T`.)*
+*([`portia-cli tui`](crates/portia-tui/src/lib.rs): `iocraft` multi-DB SQL workspace across SQLite, PostgreSQL, and MySQL with aligned result tables, Steward diff cards, `/rows` / `/x` / `/export` / `/tokens` / `/status` / `/reset`, and raw span/cartridge trace on `/trace` or `Ctrl+T`.)*
 
 Each **[`SpanCartridge`](crates/portia-core/src/relay/mod.rs)** hot-swaps a compact weight bank
 (`2–32` neuron slots) alongside a prompt-blind [`llguidance`](https://github.com/guidance-ai/llguidance)
@@ -50,7 +50,7 @@ bank-switching ROM cartridges on a Game Boy—detaching cleanly on the closing t
 
 ---
 
-## 2. Try It Live (Interactive TUI & Headless Codex / Claude MCP Subagents)
+## 2. Try It Live (Interactive TUI & Headless JSON-RPC Sessions)
 
 ```bash
 uv sync --locked && cargo build --release -p portia-cli -p portia-lab
@@ -59,19 +59,18 @@ cp examples/cloud_ops_production.sqlite /tmp/demo.sqlite
 # 1. Interactive Two-Pane iocraft TUI (SQLite file, postgres://..., or mysql://...; Ctrl+T raw span trace):
 ./target/release/portia-cli tui --db /tmp/demo.sqlite --steward-col policy_decision
 
-# 2. Pure-Rust compiler dyno & test suite (~60s on any laptop CPU, zero GPU):
+# 2. Headless server build (skips TUI dependencies on GPU pods) & pure-Rust compiler dyno (~60s on CPU):
+cargo build --release -p portia-cli --no-default-features
 cargo run --release -p portia-compiler --example compiler_dyno && cargo test --workspace
 ```
 
-**Drive `Portia` headlessly from Codex CLI or Claude Code (`portia-cli mcp`):** Register `portia-cli`
-once to expose a 6-tool autocommit JSON-GUI MCP server (`spawn_subagent`, `message_subagent`,
-`dump_context_window`, `list_subagents`, `reset_subagent`, `kill_subagent`) across SQLite, PostgreSQL,
-and MySQL—so any skeptical frontier LLM can spawn stateful Base-model SQL subagents, resolve
-`[MODE: ASK]` Steward turns, and inspect every token and cartridge bank switch live:
+**Drive `Portia` headlessly over Unix sockets or newline-delimited `JSON-RPC 2.0` (`portia-cli session` / `portia-cli rpc`):** Open warm multi-DB sessions (`s-1`, `s-2`, ...) across SQLite, PostgreSQL, and MySQL (`session open` auto-spawns a background Unix-socket daemon when needed, or run `portia-cli rpc --stdio` directly over pipes) to inspect every token span, cartridge bank switch, and `[MODE: ASK]` breakpoint live:
 
 ```bash
-codex mcp add portia -- ./target/release/portia-cli mcp --default-model 0.8b-base
-claude mcp add portia -- ./target/release/portia-cli mcp --default-model 0.8b-base
+./target/release/portia-cli session open --db /tmp/demo.sqlite --confirm-col policy_decision
+./target/release/portia-cli session prompt s-1 "Inspect incidents and summarize active outages."
+./target/release/portia-cli session inspect s-1 --tokens
+./target/release/portia-cli session close s-1 && ./target/release/portia-cli session shutdown-daemon
 ```
 
 ---
@@ -122,7 +121,7 @@ pair takes **`< 9 ms` on CPU**, and compiling + `bf16`-verifying a full agent ca
 | **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](docs/ARCHITECTURE_AND_EXPLOITS.md)** | Full linear-algebra derivations: `faer` thin-SVD nullspaces, contextual secant anti-echo projection, 4-color `ASID` MMU, and `GatedDeltaNet` scrubbers. |
 | **[`docs/VISION.md`](docs/VISION.md)** | Speculative essay: discarding global RL as an early booster stage, replacing the RL pit with a `proptest` *Culture* crèche, and self-hosted compilation. |
 | **[`crates/portia-sql/`](crates/portia-sql/README.md)** · **[`portia-garak/`](crates/portia-garak/README.md)** · **[`portia-compiler/`](crates/portia-compiler/README.md)** | Multi-DB `sqlx` + `sea-schema` backend + `164`-line portable ANSI SQL DML grammar ([`grammars/portable_sql_dml.lark`](grammars/portable_sql_dml.lark)), static `Garak` honesty specs + concolic `MAP-Elites`, and `<= 350` LOC/file `faer` + `Clarabel` compiler. |
-| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** · **[`portia-lab/`](crates/portia-lab/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice & Rust-AST lenses, `tui` / `mcp` / `compile` / `fingerprint` / `export-safetensors` CLI + `portia-lab` (`nursery`, `sql-matrix`) + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
+| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-tui/`](crates/portia-tui/src/lib.rs)** · **[`portia-rpc/`](crates/portia-rpc/src/lib.rs)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** · **[`portia-lab/`](crates/portia-lab/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice & Rust-AST lenses, `iocraft` TUI (`portia-tui`, optional via `--no-default-features`), stateful `JSON-RPC 2.0` session fleet (`portia-rpc`), `tui` / `session` / `rpc` / `compile` / `fingerprint` / `export-safetensors` CLI + `portia-lab` (`nursery`, `sql-matrix`) + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
 
 ---
 

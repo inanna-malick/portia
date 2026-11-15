@@ -2,6 +2,7 @@
 use super::*;
 use crate::driver::{DriverObservation, LiveSqlSessionDriver};
 use crate::model_identity::ModelIdentityError;
+#[cfg(feature = "tui")]
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
@@ -200,6 +201,7 @@ fn explicit_cartridge_validation_and_stdio_worker_rpc_timeout_fail_cleanly() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_monotonically() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(

@@ -3,18 +3,25 @@ use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
 use portia_core::Mode;
 use std::path::Path;
 
+#[cfg(feature = "tui")]
 mod ask_pathway_tests;
 mod batch_warm_worker_tests;
 mod cli_dispatch_tests;
 mod compile_bundle_tests;
 mod driver_sql_tests;
 mod error_and_regime_guard_tests;
+#[cfg(feature = "tui")]
 mod repl_slash_tests;
+#[cfg(feature = "tui")]
 mod steward_coroutine_tests;
+#[cfg(feature = "tui")]
 mod steward_xhard_tests;
+#[cfg(feature = "tui")]
 mod tui_ooda_wrap_tests;
+#[cfg(feature = "tui")]
 mod tui_render_tests;
 mod worker_session_tests;
+#[cfg(feature = "tui")]
 mod worker_stateful_tests;
 
 pub(super) fn quantize_f64_to_bf16_f64(x: f64) -> f64 {

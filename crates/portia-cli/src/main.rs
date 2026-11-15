@@ -4,8 +4,8 @@ use anyhow::Result;
 use clap::Parser;
 use portia_cli::cli_commands::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
-    fingerprint_subcommand, inspect_subcommand, mcp_subcommand, repl_subcommand, run_subcommand,
-    tui_subcommand, verify_schedule_subcommand,
+    fingerprint_subcommand, inspect_subcommand, repl_subcommand, rpc_subcommand, run_subcommand,
+    session_subcommand, tui_subcommand, verify_schedule_subcommand,
 };
 use portia_cli::{batch_cmd, Cli, Commands};
 
@@ -102,18 +102,23 @@ fn main() -> Result<()> {
             dtype,
             model_family,
         } => fingerprint_subcommand(&model, &dtype, model_family.as_deref()),
-        Commands::Mcp {
+        Commands::Rpc {
+            stdio,
+            unix_socket,
             default_model,
             default_cartridge,
             worker_cmd,
             model_family,
             allow_cartridge_model_mismatch,
-        } => mcp_subcommand(
+        } => rpc_subcommand(
+            stdio,
+            unix_socket,
             default_model,
             default_cartridge,
             worker_cmd,
             model_family,
             allow_cartridge_model_mismatch,
         ),
+        Commands::Session { socket, action } => session_subcommand(socket, action),
     }
 }

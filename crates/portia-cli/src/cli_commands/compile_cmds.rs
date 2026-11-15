@@ -1,13 +1,14 @@
-//! Builder, provenance fingerprint, and MCP server subcommands.
+//! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 use crate::compile::{
     compile_cartridge_for_target_with_governance, SchemaGovernanceColumns, TargetReadoutPolicy,
 };
 use crate::model_identity::compute_snapshot_compatibility_key;
-use crate::{compile_garak, export_safetensors, mcp_cmd};
+use crate::{compile_garak, export_safetensors};
 use anyhow::{bail, Result};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::ComputeDtype;
+use portia_rpc::{run_rpc_stdio_server, serve_unix_socket, RpcServerCliArgs};
 use portia_sql::SessionMutability;
 use std::path::{Path, PathBuf};
 
@@ -168,18 +169,28 @@ pub fn fingerprint_subcommand(
     Ok(())
 }
 
-pub fn mcp_subcommand(
+pub fn rpc_subcommand(
+    stdio: bool,
+    unix_socket: Option<PathBuf>,
     default_model: String,
     default_cartridge: Option<PathBuf>,
     worker_cmd: Option<String>,
     model_family: Option<String>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
-    mcp_cmd::run_mcp_stdio_server(mcp_cmd::McpServerCliArgs {
+    if stdio && unix_socket.is_some() {
+        bail!("--stdio and --unix-socket are mutually exclusive");
+    }
+    let args = RpcServerCliArgs {
         default_model,
         default_cartridge,
         worker_cmd,
         model_family,
         allow_cartridge_model_mismatch,
-    })
+    };
+    if let Some(sock_path) = unix_socket {
+        serve_unix_socket(&sock_path, args)
+    } else {
+        run_rpc_stdio_server(args)
+    }
 }

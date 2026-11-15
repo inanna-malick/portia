@@ -48,7 +48,6 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
             greeting_q,
             None,
             driver.ask_interaction_mode(greeting_q),
-            &tui_state,
         )
         .unwrap();
     assert_eq!(free_text_reply, "oh idk how's ur day going");
@@ -75,7 +74,6 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
             open_table_q,
             None,
             driver.ask_interaction_mode(open_table_q),
-            &tui_state,
         )
         .unwrap();
     assert_eq!(

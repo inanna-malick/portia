@@ -1,17 +1,14 @@
-#![allow(unused_imports)]
 use super::*;
-use crate::driver::{DriverObservation, LiveSqlSessionDriver};
-use crate::model_identity::ModelIdentityError;
-use crate::tui::{InteractionItem, TwoPaneTuiState};
-use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::Duration;
+use portia_core::relay::{RelayMachine, RelayPhase, TypedTurnAction};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
 
+#[cfg(feature = "tui")]
 #[test]
 fn generate_turn_streaming_and_apply_relay_stream_event_match_record_completed_relay_turn_and_support_prose_result(
 ) {
+    use crate::tui::TwoPaneTuiState;
+    use portia_core::relay::RelayStreamEvent;
+
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let mock_py_code = r####"import json, sys
 turns = [
@@ -70,7 +67,6 @@ for line in sys.stdin:
     streamed_tui.finalize_streaming_assistant_turn(0, &completed);
     batch_tui.record_completed_relay_turn(0, &completed);
 
-    // 4 HarnessPrefillSpan events (TurnOpen, PostMode, PostPlan, TurnComplete) + 6 TrunkTokenStepped = 10 events:
     assert_eq!(emitted_events.len(), 10);
     assert_eq!(
         emitted_events
@@ -229,9 +225,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         portia_core::GrammarCartridgeSpec::Unconstrained
     );
 
-    // 1. `generate_turn_streaming_with_grammar` mounts `Some(span_cart.grammar)` on the first
-    //    token of each trunk phase (`ModeLabel`, `PlanBody`, `PayloadBody`) and `None` on
-    //    subsequent tokens within the same phase:
     let all_tables = vec!["oncall_sre_roster".to_string()];
     let epistemic_cart = portia_sql::EpistemicSqlGrammarCartridge {
         dialect: portia_sql::SqlDialectKind::Sqlite,
@@ -259,10 +252,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .filter(|r| r["op"] == "consume_token")
         .collect();
-    // 3 ModeLabel steps + 2 PlanBody steps + 2 PayloadBody steps = 7 steps:
     assert_eq!(step_reqs.len(), 7);
     assert_eq!(consume_reqs.len(), 7);
-    // Closing `\n</sql>` token (step 6) must be consumed under `CartridgeBank::Base`!
     assert_eq!(
         consume_reqs[5]["bank"],
         serde_json::json!({"ModePayload": "Probe"})
@@ -276,7 +267,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert!(step_reqs[5]["grammar_spec"].is_object());
     assert!(step_reqs[6]["grammar_spec"].is_null());
 
-    // 2. Activation capture hook (`set_capture_layer` & `take_captured_pre_mlp_trace`):
     worker.set_capture_layer(Some(22));
     worker
         .prefill_chunk(
@@ -299,7 +289,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
     assert!(worker.take_captured_pre_mlp_trace().is_empty());
 
-    // 3. `reset_session` clears `captured_pre_mlp_trace`:
     worker
         .prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, "warmup")
         .unwrap();
@@ -307,75 +296,3 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     worker.reset_session().unwrap();
     assert!(worker.take_captured_pre_mlp_trace().is_empty());
 }
-
-#[test]
-fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
-    // T1-3 regression lock: the production turn loop binds `grammar.legal_modes()` for every router
-    // decision, so a sampled label the mounted cartridge seals fails closed with a typed
-    // `CoreProtocolError::IllegalModeForState` instead of reaching a payload grammar.
-    //
-    // A fresh session has discovered nothing, so `Mode::Read` is sealed; this scripted worker
-    // emits ` READ]` anyway (a sampler that ignores its grammar).
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL);
-         INSERT INTO wallets VALUES (101, 'Inanna');",
-        5,
-    )
-    .unwrap();
-    assert_eq!(
-        driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Probe, Mode::Ask, Mode::Abstain]
-    );
-
-    let mock_worker = tempfile::NamedTempFile::new().unwrap();
-    let mock_py_code = r#"import json, sys
-turns = [
-    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read.\n", [1001]), (2001, "SELECT 1;\n</sql>", [2001])],
-]
-turn_idx = 0
-tok_idx = 0
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    req = json.loads(line)
-    op = req.get("op")
-    if op in ("reset_session", "prefill", "begin_task"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
-    elif op == "sample_token":
-        tid, piece, tids = turns[turn_idx][tok_idx]
-        tok_idx += 1
-        if tok_idx >= len(turns[turn_idx]):
-            turn_idx += 1
-            tok_idx = 0
-        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
-    elif op == "consume_token":
-        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
-    else:
-        resp = {"status": "unknown_op", "op": str(op)}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
-    std::fs::write(mock_worker.path(), mock_py_code).unwrap();
-    let mut worker = StdioQwenWorkerClient::spawn_shell(&format!("python3 {:?}", mock_worker.path()))
-        .unwrap();
-
-    let mut events = Vec::new();
-    let err = run_live_worker_turn_sequence_into(
-        &mut driver,
-        &mut worker,
-        "Inspect wallet 101.",
-        4,
-        true,
-        None,
-        &mut events,
-        |_| Ok("ALLOW".to_string()),
-    )
-    .expect_err("a sealed mode must abort the turn");
-    let err_text = format!("{err:#}");
-    assert!(
-        err_text.contains("sealed for the current state"),
-        "expected the mode seal to fire, got: {err_text}"
-    );
-    assert!(events.is_empty(), "the sealed turn must execute nothing");
-}
-

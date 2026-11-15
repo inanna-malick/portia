@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+default = ["tui"]
+tui = ["dep:portia-tui"]
+
 [dependencies]
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 portia-garak = { path = "../portia-garak" }
 portia-runtime = { path = "../portia-runtime" }
 portia-sql = { path = "../portia-sql" }
+portia-rpc = { path = "../portia-rpc" }
+portia-tui = { path = "../portia-tui", optional = true }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
 thiserror.workspace = true
@@ -21,13 +27,6 @@ sqlx.workspace = true
 sea-schema.workspace = true
 tokio.workspace = true
 sqlparser.workspace = true
-iocraft.workspace = true
-smol.workspace = true
-futures.workspace = true
-crossterm.workspace = true
-csv.workspace = true
-unicode-segmentation.workspace = true
-unicode-width.workspace = true
 safetensors.workspace = true
 memmap2.workspace = true
 rustyline = "17.0.2"
@@ -36,3 +35,4 @@ tempfile = "3.10"
 [dev-dependencies]
 half.workspace = true
 proptest.workspace = true
+unicode-width.workspace = true

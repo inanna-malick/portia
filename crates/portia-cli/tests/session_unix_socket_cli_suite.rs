@@ -1,0 +1,198 @@
+//! End-to-end OS-process integration suite for `portia-cli session <SUBCOMMAND>` over a local
+//! Unix domain socket: verifies `session open` auto-spawns a detached background
+//! `portia-cli rpc --unix-socket <sock>` daemon when none is running, drives `list`, `prompt`,
+//! `resume --approve`, `inspect --tokens --norms`, `reset`, `close`, and `shutdown-daemon`
+//! (unlinking `<sock>` cleanly on exit).
+
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+
+const MOCK_UNIX_SESSION_WORKER_PY: &str = r#"import json, sys
+
+def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
+    return [
+        (mode_tid, f" {mode_str}", [mode_tid]),
+        (60, "]", [60]),
+        (plan_tid, f"{plan}\n", [plan_tid, 198]),
+        (pay_tid, payload, [pay_tid]),
+        (198, f"\n{close_tag}", [198, 523]),
+    ]
+
+SCRIPT = [
+    turn(5140, "PROBE", 1001, "Inspect accounts.", 2001, "DESCRIBE accounts;", "</sql>"),
+    turn(18104, "READ", 1002, "Read account 1.", 2002, "SELECT id, owner, balance, policy FROM accounts WHERE id = 1", "</sql>"),
+    turn(5574, "ASK", 1003, "Confirm +25 credit.", 2003, '{"select": "Approve +25 credit on account 1?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
+    turn(37272, "WRITE", 1004, "Apply +25 credit.", 2004, "UPDATE accounts SET balance = balance + 25 WHERE id = 1", "</sql>"),
+    turn(18104, "READ", 1005, "Verify balance.", 2005, "SELECT id, balance FROM accounts WHERE id = 1", "</sql>"),
+    turn(27604, "RESULT", 1006, "Return updated balance.", 2006, '{"id": 1, "balance": 125}', "</to_user>"),
+]
+
+t_idx = k_idx = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
+    if op in ("reset_session", "begin_task"):
+        t_idx = k_idx = 0
+        resp = {"status": "prefilled", "token_ids": []}
+    elif op == "prefill":
+        resp = {"status": "prefilled", "token_ids": [21, 22]}
+        if has_cap:
+            resp["captured_pre_mlp"] = [6.0, 8.0]
+    elif op == "sample_token":
+        tid, piece, tids = SCRIPT[t_idx][k_idx]
+        k_idx += 1
+        if k_idx >= len(SCRIPT[t_idx]):
+            t_idx, k_idx = t_idx + 1, 0
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        if has_cap:
+            resp["captured_pre_mlp"] = [6.0, 8.0]
+    else:
+        resp = {"status": "error", "message": f"unexpected op: {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn run_session_cli(sock: &Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+        .arg("session")
+        .arg("--socket")
+        .arg(sock)
+        .args(args)
+        .output()
+        .expect("invoke portia-cli session");
+    assert!(
+        out.status.success(),
+        "portia-cli session {:?} failed:\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON stdout on {:?}: {:?} ({e})",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+struct DaemonGuard {
+    sock: std::path::PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if self.sock.exists() {
+            let _ = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+                .arg("session")
+                .arg("--socket")
+                .arg(&self.sock)
+                .arg("shutdown-daemon")
+                .output();
+        }
+    }
+}
+
+#[test]
+fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle() {
+    let td = tempfile::tempdir().unwrap();
+    let sock = td.path().join("portia-cli-e2e.sock");
+    let _guard = DaemonGuard { sock: sock.clone() };
+
+    let worker_py = td.path().join("mock_unix_worker.py");
+    std::fs::write(&worker_py, MOCK_UNIX_SESSION_WORKER_PY).unwrap();
+    let worker_cmd = format!("python3 {}", worker_py.display());
+
+    let db_path = td.path().join("accounts.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL, policy TEXT NOT NULL);
+             INSERT INTO accounts VALUES (1, 'Inanna', 100, 'ASK');",
+        )
+        .unwrap();
+
+    assert!(!sock.exists(), "socket must not exist before `session open`");
+
+    // 1. `session open` auto-spawns detached `portia-cli rpc --unix-socket <sock>` and opens `s-1`!
+    let opened = run_session_cli(
+        &sock,
+        &[
+            "open",
+            "--db",
+            &db_path.display().to_string(),
+            "--label",
+            "unix-accounts",
+            "--model",
+            "0.8b-base",
+            "--confirm-col",
+            "policy",
+            "--capture-layer",
+            "22",
+            "--worker-cmd",
+            &worker_cmd,
+        ],
+    );
+    assert!(sock.exists(), "daemon socket must exist after `session open`");
+    assert_eq!(opened["session_id"], json!("s-1"));
+    assert_eq!(opened["label"], json!("unix-accounts"));
+    assert_eq!(opened["state"], json!("idle"));
+
+    // 2. `session list` shows `s-1` on the warm background daemon.
+    let listed = run_session_cli(&sock, &["list"]);
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["sessions"][0]["session_id"], json!("s-1"));
+
+    // 3. `session prompt s-1 ...` pauses at `[MODE: ASK]`, and `session resume s-1 --approve` commits!
+    let paused = run_session_cli(&sock, &["prompt", "s-1", "Credit +25 to account 1."]);
+    assert_eq!(paused["status"], json!("awaiting_ask_reply"));
+    assert_eq!(paused["breakpoint"]["widget"], json!("permission_buttons"));
+
+    let resumed = run_session_cli(&sock, &["resume", "s-1", "--approve"]);
+    assert_eq!(resumed["status"], json!("completed"));
+    assert_eq!(resumed["writes_committed"], json!(1));
+
+    let disk_bal = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path), true)
+        .unwrap()
+        .query_readonly(
+            "SELECT balance FROM accounts WHERE id = 1",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(disk_bal, 125);
+
+    // 4. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
+    let inspected = run_session_cli(&sock, &["inspect", "s-1", "--tokens", "--norms"]);
+    assert_eq!(inspected["session_id"], json!("s-1"));
+    assert_eq!(inspected["spans"][0]["captured_pre_mlp_l2_norms"], json!([10.0]));
+    assert!(inspected["spans"][0]["token_ids"].as_array().is_some());
+
+    let reset = run_session_cli(&sock, &["reset", "s-1"]);
+    assert_eq!(reset["status"], json!("reset"));
+    assert_eq!(reset["total_tokens_in_kv"], json!(0));
+
+    let closed = run_session_cli(&sock, &["close", "s-1"]);
+    assert_eq!(closed["status"], json!("closed"));
+    assert_eq!(closed["remaining_sessions"], json!(0));
+
+    let shut = run_session_cli(&sock, &["shutdown-daemon"]);
+    assert_eq!(shut["status"], json!("shutting_down"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sock.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!sock.exists(), "Unix socket must be unlinked after `shutdown-daemon`");
+}

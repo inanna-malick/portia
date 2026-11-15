@@ -2,9 +2,13 @@
 
 pub mod compile_cmds;
 pub mod line_input;
+#[cfg(not(feature = "tui"))]
 pub mod ooda_format;
+#[cfg(feature = "tui")]
 pub mod repl_controller;
+pub mod repl_tui;
 pub mod run_repl;
+pub mod session_cmd;
 pub mod session_init;
 
 use crate::driver::AskDecision;
@@ -13,15 +17,21 @@ use std::path::PathBuf;
 
 pub use compile_cmds::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
-    fingerprint_subcommand, mcp_subcommand, parse_fingerprint_dtype, verify_schedule_subcommand,
+    fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
 };
 pub use line_input::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
     read_interactive_ask_reply_from_reader_with_kind, LineInputFrontend, ReplCommand,
 };
+#[cfg(not(feature = "tui"))]
 pub use ooda_format::format_human_readable_session_events;
+#[cfg(feature = "tui")]
+pub use portia_tui::format_human_readable_session_events;
+#[cfg(feature = "tui")]
 pub use repl_controller::{execute_session_command, SessionRenderMode};
-pub use run_repl::{inspect_subcommand, repl_subcommand, run_subcommand, tui_subcommand};
+pub use repl_tui::{repl_subcommand, tui_subcommand};
+pub use run_repl::{inspect_subcommand, run_subcommand};
+pub use session_cmd::{session_subcommand, SessionSubcommand};
 pub use session_init::spawn_configured_worker;
 
 #[derive(Debug, Parser)]
@@ -29,7 +39,7 @@ pub use session_init::spawn_configured_worker;
     name = "portia-cli",
     version,
     about = "Run Qwen3.5 database tasks with compiled weight cartridges against SQLite, PostgreSQL, and MySQL databases",
-    after_help = "Application Commands (run, inspect, repl, tui):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db postgres://user:pass@localhost:5432/ops --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db mysql://user:pass@localhost:3306/levain\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
+    after_help = "Application Commands (run, inspect, repl, tui, session, rpc):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db postgres://user:pass@localhost:5432/ops --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db mysql://user:pass@localhost:3306/levain\n  portia-cli session open --db examples/bgp_incidents.sqlite --read-only\n  portia-cli rpc --stdio\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -61,11 +71,11 @@ pub struct WorkerRuntimeArgs {
     /// Maximum rows a single `WRITE` statement may modify before automatic `SAVEPOINT` rollback.
     #[arg(long, default_value_t = 100)]
     pub max_write_rows: usize,
-    /// Canned steward reply (`ALLOW` or `DENY`) for `[MODE: ASK]` prompts in non-interactive runs.
+    /// Canned confirmation reply (`ALLOW` or `DENY`) for `[MODE: ASK]` prompts in non-interactive runs.
     #[arg(long, value_enum, ignore_case = true)]
     pub ask_reply: Option<AskDecision>,
-    /// Explicit Steward governance column binding (`col_name` or `table.col_name`; repeatable).
-    #[arg(long = "steward-col")]
+    /// Explicit governance column binding (`col_name` or `table.col_name`; repeatable).
+    #[arg(long = "steward-col", visible_alias = "confirm-col")]
     pub steward_columns: Vec<String>,
     /// Enable multi-row candidate disambiguation prompts on `[MODE: ASK]` when a read matches multiple rows.
     #[arg(long)]
@@ -83,7 +93,6 @@ pub enum Commands {
     /// Run a single-prompt multi-turn session against a SQLite, PostgreSQL, or MySQL target (`SHOW TABLES;` / `DESCRIBE` discovery) and print JSON to stdout.
     #[command(name = "run")]
     Run {
-        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[arg(long)]
@@ -108,7 +117,6 @@ pub enum Commands {
     /// Start an interactive multi-turn REPL against a SQLite, PostgreSQL, or MySQL database (`SHOW TABLES;` / `DESCRIBE` discovery).
     #[command(name = "repl")]
     Repl {
-        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[command(flatten)]
@@ -119,7 +127,6 @@ pub enum Commands {
     /// Launch the interactive Agent Harness Terminal UI (`iocraft` split-drawer fullscreen or `--inline` scrollback) over SQLite, PostgreSQL, or MySQL.
     #[command(name = "tui")]
     Tui {
-        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[arg(long)]
@@ -136,23 +143,21 @@ pub enum Commands {
     /// Inspect an existing database schema (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`) in read-only mode and print JSON to stdout.
     #[command(name = "inspect")]
     Inspect {
-        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
     },
-    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization (`SQLite`, `PostgreSQL`, or `MySQL` `--db`).
+    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization.
     #[command(name = "compile")]
     Compile {
         #[arg(long)]
         input_json: PathBuf,
-        /// Optional compile-time database target (`<path.sqlite | sqlite://... | postgres://... | mysql://...>`) for schema specialization.
         #[arg(long, value_name = "DB_TARGET")]
         db: Option<String>,
         #[arg(long)]
         regime_json: Option<PathBuf>,
         #[arg(long)]
         read_only: bool,
-        #[arg(long = "steward-col")]
+        #[arg(long = "steward-col", visible_alias = "confirm-col")]
         steward_columns: Vec<String>,
         #[arg(long = "lock-col")]
         lock_columns: Vec<String>,
@@ -219,9 +224,15 @@ pub enum Commands {
         #[arg(long)]
         model_family: Option<String>,
     },
-    /// Run a stateful multi-subagent `JSON-RPC 2.0` MCP server over `stdio`.
-    #[command(name = "mcp")]
-    Mcp {
+    /// Serve stateful multi-session newline-delimited `JSON-RPC 2.0` over `--stdio` or `--unix-socket <PATH>`.
+    #[command(name = "rpc")]
+    Rpc {
+        /// Serve newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (default when `--unix-socket` is omitted).
+        #[arg(long, default_value_t = false)]
+        stdio: bool,
+        /// Bind a local Unix domain socket for concurrent/sequential `JSON-RPC 2.0` client connections.
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
         #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         default_model: String,
         #[arg(long)]
@@ -232,5 +243,14 @@ pub enum Commands {
         model_family: Option<String>,
         #[arg(long, default_value_t = false)]
         allow_cartridge_model_mismatch: bool,
+    },
+    /// Drive warm stateful SQL sessions (`open`, `prompt`, `resume`, `inspect`, `list`, `reset`, `close`, `shutdown-daemon`) over a local Unix socket.
+    #[command(name = "session")]
+    Session {
+        /// Unix socket path (defaults to `$PORTIA_SESSION_SOCKET` or `/tmp/portia-session-$UID.sock`).
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: SessionSubcommand,
     },
 }

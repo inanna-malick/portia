@@ -1,4 +1,4 @@
-//! Shared interactive REPL/TUI session command execution.
+//! Shared interactive REPL/TUI session command execution (`feature = "tui"`).
 
 use super::{format_human_readable_session_events, LineInputFrontend, ReplCommand};
 use crate::driver::LiveSqlSessionDriver;
@@ -255,7 +255,7 @@ fn run_repl_task_prompt(
             let ask_mode = snap.ask_interaction_mode(q);
             frontend_cell
                 .borrow_mut()
-                .read_ask_reply(q, canned_ask_reply, ask_mode, &snap)
+                .read_ask_reply(q, canned_ask_reply, ask_mode)
         },
         |state| {
             *latest_tui_state.borrow_mut() = state.clone();

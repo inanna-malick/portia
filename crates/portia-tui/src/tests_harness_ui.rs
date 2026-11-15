@@ -1,0 +1,315 @@
+use super::{
+    delete_prev_word, delete_to_line_start, export_observation_to_path, format_observation_csv,
+    parse_repl_command, parse_row_display_limit_arg, render_two_pane_tui_frame, ComposerBuffer,
+    ExportFormat, InteractionItem, PortiaTuiApp, PromptHistory, ReplCommand, SidebarMode,
+    TwoPaneTuiState, UiToWorkerMsg, WorkerToUiEvent,
+};
+use futures::stream::{self, StreamExt};
+use iocraft::prelude::*;
+use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
+use portia_core::StewardAuthState;
+use portia_sql::{AskInteractionMode, DriverObservation, ObservationOperation, TableSchemaInfo};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub(super) fn press_key(code: KeyCode, modifiers: KeyModifiers) -> TerminalEvent {
+    let mut ev = KeyEvent::new(KeyEventKind::Press, code);
+    ev.modifiers = modifiers;
+    TerminalEvent::Key(ev)
+}
+
+fn type_ascii(text: &str) -> Vec<TerminalEvent> {
+    text.chars()
+        .map(|ch| press_key(KeyCode::Char(ch), KeyModifiers::NONE))
+        .collect()
+}
+
+pub(super) fn temp_test_path(stem: &str, ext: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "portia_iocraft_{stem}_{}_{nanos}.{ext}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
+    let tables = vec![TableSchemaInfo::new(
+        "campaigns",
+        vec![ColumnSchema::with_cid(
+            0,
+            "id",
+            CanonicalSqlType::Integer,
+            ColumnConstraint::PrimaryKey,
+        )],
+    )
+    .with_row_count(5)];
+    let initial = TwoPaneTuiState::new(
+        "/srv/data/campaigns.sqlite",
+        "Qwen/Qwen3.5-0.8B-Base",
+        "portia_v3_unified_cartridge_08b.json",
+        tables,
+    )
+    .with_sidebar_mode(SidebarMode::RawTokenTrace);
+    assert_eq!(
+        initial.effective_sidebar_mode(),
+        SidebarMode::RawTokenTrace
+    );
+
+    let (cmd_tx, cmd_rx) = smol::channel::unbounded::<UiToWorkerMsg>();
+    let mut events = Vec::new();
+    events.extend(type_ascii("draft question"));
+    events.push(press_key(KeyCode::Esc, KeyModifiers::NONE));
+    events.push(press_key(KeyCode::Esc, KeyModifiers::NONE));
+    events.push(press_key(KeyCode::Esc, KeyModifiers::NONE));
+    events.extend(type_ascii("Count active campaigns"));
+    events.push(press_key(KeyCode::Enter, KeyModifiers::NONE));
+    events.push(press_key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+
+    let frames: Vec<String> = smol::block_on(async move {
+        let paced = stream::unfold(events.into_iter(), |mut iter| async move {
+            smol::future::yield_now().await;
+            iter.next().map(|ev| (ev, iter))
+        });
+        element! {
+            PortiaTuiApp(
+                initial_state: initial,
+                cmd_tx: Some(cmd_tx),
+                fixed_size: Some((136, 30)),
+            )
+        }
+        .mock_terminal_render_loop(MockTerminalConfig::with_events(paced))
+        .map(|c| c.to_string())
+        .collect()
+        .await
+    });
+
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("Esc never exits — use /quit or Ctrl+D on empty input")),
+        "expected non-lethal Esc hint in frames"
+    );
+
+    let mut submitted = Vec::new();
+    let mut saw_shutdown = false;
+    while let Ok(msg) = cmd_rx.try_recv() {
+        match msg {
+            UiToWorkerMsg::SubmitInput(line) => submitted.push(line),
+            UiToWorkerMsg::Shutdown => saw_shutdown = true,
+            UiToWorkerMsg::UiMutation(_) => {}
+        }
+    }
+    assert_eq!(submitted, vec!["Count active campaigns".to_string()]);
+    assert!(saw_shutdown, "Ctrl+D on empty input should emit Shutdown");
+}
+
+#[test]
+fn prompt_history_preserves_in_progress_draft_and_ctrl_u_ctrl_w_edit_cleanly() {
+    let mut hist = PromptHistory::new();
+    hist.push("Show top 5 suppliers");
+    hist.push("/rows 25");
+
+    assert_eq!(
+        hist.prev("half-written query"),
+        Some("/rows 25".to_string())
+    );
+    assert_eq!(
+        hist.prev("/rows 25"),
+        Some("Show top 5 suppliers".to_string())
+    );
+    assert_eq!(hist.prev("Show top 5 suppliers"), None);
+
+    assert_eq!(hist.next_entry(), Some("/rows 25".to_string()));
+    assert_eq!(hist.next_entry(), Some("half-written query".to_string()));
+    assert_eq!(hist.next_entry(), None);
+
+    let sample_w = "Inspect 東京_ledger   now";
+    let cursor_before_now = sample_w.find("now").unwrap();
+    let (after_w, cur_w) = delete_prev_word(sample_w, cursor_before_now);
+    assert_eq!(after_w, "Inspect now");
+    assert_eq!(cur_w, "Inspect ".len());
+
+    let (after_u, cur_u) = delete_to_line_start("prefix keep_tail", 7);
+    assert_eq!(after_u, "keep_tail");
+    assert_eq!(cur_u, 0);
+
+    let zwj_family = "👨‍👩‍👧‍👦";
+    let decomposed_e_acute = "e\u{0301}";
+    let flag_jp = "🇯🇵";
+    let mut buf = ComposerBuffer::new();
+    buf.set_text_at_end(format!("A{zwj_family}{decomposed_e_acute}{flag_jp}Z"));
+    buf.move_left();
+    assert_eq!(&buf.text[buf.cursor..], "Z");
+    buf.move_left();
+    assert_eq!(&buf.text[buf.cursor..], format!("{flag_jp}Z"));
+    buf.move_left();
+    assert_eq!(
+        &buf.text[buf.cursor..],
+        format!("{decomposed_e_acute}{flag_jp}Z")
+    );
+    buf.delete_forward();
+    assert_eq!(buf.text, format!("A{zwj_family}{flag_jp}Z"));
+    buf.backspace();
+    assert_eq!(buf.text, format!("A{flag_jp}Z"));
+    assert_eq!(buf.cursor, 1);
+    buf.move_right();
+    assert_eq!(&buf.text[buf.cursor..], "Z");
+
+    assert_eq!(parse_repl_command("/x"), ReplCommand::ToggleExpandedDisplay);
+    assert_eq!(
+        parse_repl_command("/rows 25"),
+        ReplCommand::SetRowLimit("25".to_string())
+    );
+    assert_eq!(
+        parse_repl_command("/export /tmp/out.csv"),
+        ReplCommand::ExportResults(PathBuf::from("/tmp/out.csv"))
+    );
+    for passthrough in [
+        "/model 2b-base",
+        "/schema",
+        "/undo",
+        "undo",
+        "SELECT * FROM ledger;",
+    ] {
+        assert_eq!(
+            parse_repl_command(passthrough),
+            ReplCommand::TaskPrompt(passthrough.to_string())
+        );
+    }
+}
+
+#[test]
+fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end() {
+    assert_eq!(parse_row_display_limit_arg("all").unwrap(), None);
+    assert_eq!(parse_row_display_limit_arg("5").unwrap(), Some(5));
+    assert!(parse_row_display_limit_arg("0").is_err());
+
+    let mut state = TwoPaneTuiState::new(
+        "/srv/data/incidents.sqlite",
+        "Qwen/Qwen3.5-2B-Base",
+        "portia_v3_unified_cartridge_2b_base.json",
+        vec![],
+    );
+    let long_note =
+        "BGP session flap on peer AS64512 with full untruncated diagnostic payload TAIL_MARKER_991";
+    let obs = DriverObservation::ok_read(
+        "ev-1",
+        1,
+        BTreeMap::new(),
+        vec![
+            "incident_id".to_string(),
+            "pop_code".to_string(),
+            "notes".to_string(),
+        ],
+        vec![
+            vec![json!(101), json!("NRT-TOKYO, \"East\""), json!(long_note)],
+            vec![json!(102), json!("FRA-DECIX-02"), json!("Nominal")],
+        ],
+        ObservationOperation::from_wire_str("SELECT"),
+        StewardAuthState::NotRequired,
+    )
+    .with_rows_affected(0);
+    state.interactions.push(InteractionItem::Observation {
+        turn_index: 0,
+        observation: obs,
+    });
+
+    state.expanded_display = true;
+    state.row_display_limit = Some(1);
+    let frame = render_two_pane_tui_frame(&state, 120, 32, false);
+    assert!(frame.contains("RECORD 1"));
+    assert!(frame.contains("TAIL_MARKER_991"));
+    assert!(frame.contains("1 additional row(s) hidden") && frame.contains("/rows all"));
+
+    let csv_path = temp_test_path("incidents_export", "csv");
+    let json_path = temp_test_path("incidents_export", "json");
+    let latest = state.latest_tabular_observation().expect("latest obs");
+
+    let (fmt_csv, r_csv, c_csv) = export_observation_to_path(latest, &csv_path).unwrap();
+    assert_eq!((fmt_csv, r_csv, c_csv), (ExportFormat::Csv, 2, 3));
+    let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_body.starts_with("incident_id,pop_code,notes\n"));
+    assert!(csv_body.contains("\"NRT-TOKYO, \"\"East\"\"\""));
+
+    let (fmt_json, r_json, c_json) = export_observation_to_path(latest, &json_path).unwrap();
+    assert_eq!((fmt_json, r_json, c_json), (ExportFormat::Json, 2, 3));
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(parsed_json.as_array().unwrap().len(), 2);
+    assert_eq!(parsed_json[0]["incident_id"], json!(101));
+
+    let _ = std::fs::remove_file(csv_path);
+    let _ = std::fs::remove_file(json_path);
+
+    let anon_obs = DriverObservation::ok_read(
+        "ev-anon",
+        1,
+        BTreeMap::new(),
+        Vec::new(),
+        vec![vec![serde_json::Value::Null, json!("a\nb")]],
+        ObservationOperation::from_wire_str("read_only"),
+        StewardAuthState::NotRequired,
+    )
+    .with_rows_affected(0);
+    assert_eq!(
+        format_observation_csv(&anon_obs),
+        "col_1,col_2\n,\"a\nb\"\n"
+    );
+}
+
+#[test]
+fn interactive_steward_dock_keyboard_navigation_resolves_permission_and_multiselect() {
+    let initial = TwoPaneTuiState::new(
+        "/srv/data/treasury.sqlite",
+        "Qwen/Qwen3.5-0.8B-Base",
+        "none",
+        vec![],
+    );
+    let (event_tx, event_rx) = smol::channel::unbounded::<WorkerToUiEvent>();
+    let (perm_reply_tx, perm_reply_rx) = smol::channel::bounded::<Option<String>>(1);
+
+    event_tx
+        .send_blocking(WorkerToUiEvent::AskRequested {
+            question: "Approve settlement on row 7?".to_string(),
+            ask_mode: AskInteractionMode::StewardPermissionChoice {
+                question: "Approve settlement on row 7?".to_string(),
+                choices: vec![
+                    "ALLOW — Authorize database write".to_string(),
+                    "DENY — Block database write".to_string(),
+                ],
+            },
+            context_hint: Some("policy_cols=[policy_decision]".to_string()),
+            reply_tx: perm_reply_tx,
+        })
+        .unwrap();
+
+    let events = vec![
+        press_key(KeyCode::Down, KeyModifiers::NONE),
+        press_key(KeyCode::Enter, KeyModifiers::NONE),
+        press_key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+    ];
+
+    let frames: Vec<String> = smol::block_on(async move {
+        element! {
+            PortiaTuiApp(
+                initial_state: initial,
+                event_rx: Some(event_rx),
+                fixed_size: Some((132, 30)),
+            )
+        }
+        .mock_terminal_render_loop(MockTerminalConfig::with_events(stream::iter(events)))
+        .map(|c| c.to_string())
+        .collect()
+        .await
+    });
+
+    assert!(frames
+        .iter()
+        .any(|f| f.contains("Steward Authorization Required")));
+    assert_eq!(perm_reply_rx.try_recv().unwrap(), Some("DENY".to_string()));
+}

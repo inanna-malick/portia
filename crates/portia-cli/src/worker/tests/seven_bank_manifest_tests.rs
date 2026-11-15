@@ -2,7 +2,6 @@
 use super::*;
 use crate::driver::{DriverObservation, LiveSqlSessionDriver};
 use crate::model_identity::ModelIdentityError;
-use crate::tui::{InteractionItem, TwoPaneTuiState};
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
 use std::collections::BTreeMap;
@@ -96,16 +95,14 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let prompt_with_schema =
         "<schema>CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);</schema>\nList docs.";
     let mut events = Vec::new();
-    run_epistemic_env_turn_sequence_streaming_into(
+    run_headless_epistemic_turn_sequence_into(
         &mut driver,
         &mut worker,
         prompt_with_schema,
         4,
         true,
-        None,
         &mut events,
         |_| Ok("ALLOW".to_string()),
-        |_| {},
     )
     .unwrap();
 

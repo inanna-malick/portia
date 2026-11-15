@@ -55,10 +55,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     let scripted_stdin = b"tokens\nInspect wallets.\nreset\nquit\n";
     let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&scripted_stdin[..])));
     let mut executed = Vec::new();
-    while let Some(line) = frontend
-        .read_command_line("portia> ", &mut tui_state)
-        .unwrap()
-    {
+    while let Some(line) = frontend.read_command_line("portia> ").unwrap() {
         let cmd = parse_repl_command(&line);
         executed.push(cmd.clone());
         if !execute_session_command(

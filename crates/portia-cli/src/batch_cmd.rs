@@ -5,11 +5,12 @@
 use crate::driver::{AskDecision, LiveSqlSessionDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{
-    attach_session_error, resolve_default_cartridge_label_for_model, run_live_worker_session_into,
-    summarize_session_outcome, SessionSummaryReceipt,
+    attach_session_error, resolve_default_cartridge_label_for_model,
+    run_headless_worker_session_into, summarize_session_outcome, SessionSummaryReceipt,
 };
 use crate::{read_interactive_ask_reply_from_reader, spawn_configured_worker, WorkerRuntimeArgs};
 use anyhow::{bail, Context, Result};
+use portia_sql::{redact_db_url_credentials, scrub_db_url_error};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -167,17 +168,13 @@ pub fn run_batch_command(
         };
 
         let raw_db_str = spec.db.trim().to_string();
-        let display_db = if raw_db_str.contains("://") {
-            crate::mcp_cmd::workspace::redact_db_url_credentials(&raw_db_str)
-        } else {
-            spec.db.clone()
-        };
+        let display_db = redact_db_url_credentials(&raw_db_str);
         let target = portia_sql::DbTarget::parse(&raw_db_str)
             .with_context(|| format!("invalid database target {:?}", display_db))
-            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
+            .map_err(|e| scrub_db_url_error(e, &raw_db_str))?;
         let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
             .with_context(|| format!("failed opening database {:?}", display_db))
-            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
+            .map_err(|e| scrub_db_url_error(e, &raw_db_str))?;
         if !steward_cols.is_empty() {
             driver.set_steward_policy_columns(&steward_cols);
         }
@@ -193,14 +190,13 @@ pub fn run_batch_command(
             read_interactive_ask_reply_from_reader(&mut lock, q, resolved_ask_reply.as_deref())
         };
 
-        // `run_live_worker_session_into` passes `reset_model_session = true`, syncing the new
+        // `run_headless_worker_session_into` passes `reset_model_session = true`, syncing the new
         // driver's schema context and calling `worker.reset_session()` before prefilling.
-        let session_res = run_live_worker_session_into(
+        let session_res = run_headless_worker_session_into(
             &mut driver,
             &mut worker,
             &spec.prompt,
             max_turns,
-            None,
             &mut transcript_events,
             ask_cb,
         );
@@ -213,13 +209,13 @@ pub fn run_batch_command(
         );
         let scrubbed_err = session_res
             .err()
-            .map(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str));
+            .map(|e| scrub_db_url_error(e, &raw_db_str));
         attach_session_error(&mut summary, scrubbed_err.as_ref());
         summary.provenance = worker.provenance.clone();
 
         let receipt = BatchTaskReceipt {
             case_id: spec.case_id,
-            db: display_db,
+            db: display_db.to_string(),
             summary,
             error: scrubbed_err.map(|e| format!("{e:#}")),
         };

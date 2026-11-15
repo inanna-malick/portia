@@ -2395,17 +2395,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "crossterm",
- "csv",
- "futures",
  "half",
- "iocraft",
  "memmap2",
  "portia-compiler",
  "portia-core",
  "portia-garak",
+ "portia-rpc",
  "portia-runtime",
  "portia-sql",
+ "portia-tui",
  "proptest",
  "rustyline",
  "safetensors",
@@ -2414,13 +2412,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smol",
  "sqlparser",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 
@@ -2519,6 +2515,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "portia-rpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "portia-compiler",
+ "portia-core",
+ "portia-runtime",
+ "portia-sql",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "portia-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2559,6 +2569,28 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "portia-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "csv",
+ "futures",
+ "iocraft",
+ "portia-compiler",
+ "portia-core",
+ "portia-runtime",
+ "portia-sql",
+ "proptest",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

@@ -1,0 +1,295 @@
+//! End-to-end OS-pipe integration suite for `portia-cli rpc --stdio`: concurrent stateful SQL
+//! sessions (`s-1`, `s-2`), `[MODE: ASK]` coroutine pause/resume, immediate SQLite autocommit
+//! durability while sessions remain alive, WAL-safe `VACUUM INTO` sandbox isolation with
+//! uncheckpointed `-wal` frames, and forensic `CartridgeBank` + L2-norm dumps.
+
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection as _, Executor as _};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+const MOCK_MULTI_WORKER_PY: &str = r#"import json, sys
+
+def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
+    return [(mode_tid, f" {mode_str}", [mode_tid]), (60, "]", [60]),
+            (plan_tid, f"{plan}\n", [plan_tid, 198]), (pay_tid, payload, [pay_tid]),
+            (198, f"\n{close_tag}", [198, 523])]
+
+WALLETS_TASK = [
+    turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
+    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits, policy FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(5574, "ASK", 1003, "Request approval.", 2003, '{"select": "Approve +50 credits on locked wallet 101?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
+    turn(37272, "WRITE", 1004, "Apply approved +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
+    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits, policy FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"wallet_id": 101, "credits": 550}', "</to_user>"),
+]
+
+INVENTORY_TASK = [
+    turn(5140, "PROBE", 1101, "Inspect inventory.", 2101, "DESCRIBE inventory;", "</sql>"),
+    turn(18104, "READ", 1102, "Read all WAL-cloned stock.", 2102, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
+    turn(37272, "WRITE", 1103, "Restock +10 in sandbox.", 2103, "UPDATE inventory SET qty = qty + 10 WHERE item_id = 1", "</sql>"),
+    turn(18104, "READ", 1104, "Verify stock.", 2104, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
+    turn(27604, "RESULT", 1105, "Report sandbox stock.", 2105, '{"item_id": 1, "qty": 30}', "</to_user>"),
+]
+
+active_script = WALLETS_TASK
+turn_idx = tok_idx = 0
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op, blob = req.get("op"), json.dumps(req)
+    if "inventory" in blob:
+        active_script = INVENTORY_TASK
+    elif "wallets" in blob:
+        active_script = WALLETS_TASK
+    has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
+    if op in ("reset_session", "begin_task"):
+        turn_idx = tok_idx = 0
+        resp = {"status": "prefilled", "token_ids": []}
+    elif op == "prefill":
+        resp = {"status": "prefilled", "token_ids": [101, 102, 103]}
+        if has_cap:
+            resp["captured_pre_mlp"] = [3.0, 4.0]
+    elif op == "sample_token":
+        tid, piece, tids = active_script[turn_idx][tok_idx]
+        tok_idx += 1
+        if tok_idx >= len(active_script[turn_idx]):
+            turn_idx, tok_idx = turn_idx + 1, 0
+        resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        if has_cap:
+            resp["captured_pre_mlp"] = [3.0, 4.0]
+    else:
+        resp = {"status": "error", "message": f"unexpected op: {op}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+struct LiveMultiRpcClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl LiveMultiRpcClient {
+    fn spawn(worker_script: &Path) -> Self {
+        let worker_cmd = format!("python3 {}", worker_script.display());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+            .args(["rpc", "--stdio", "--default-model", "0.8b-base", "--worker-cmd", &worker_cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn portia-cli rpc --stdio");
+        Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            next_id: 1,
+        }
+    }
+
+    fn request_jsonl(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["id"], json!(id));
+        parsed
+    }
+
+    fn call_ok(&mut self, method: &str, params: Value) -> Value {
+        let resp = self.request_jsonl(method, params);
+        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
+        resp["result"].clone()
+    }
+}
+
+impl Drop for LiveMultiRpcClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forensics() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let worker_script = temp_dir.path().join("mock_rpc_worker.py");
+    std::fs::write(&worker_script, MOCK_MULTI_WORKER_PY).unwrap();
+
+    let wallets_db = temp_dir.path().join("wallets.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, policy TEXT NOT NULL);
+             INSERT INTO wallets VALUES (101, 'Inanna', 500, 'ASK');",
+        )
+        .unwrap();
+
+    let inventory_db = temp_dir.path().join("inventory.sqlite");
+    let (writer_conn, pinned_reader) = rt.block_on(async {
+        let opts = SqliteConnectOptions::new().filename(&inventory_db).create_if_missing(true);
+        let mut writer = SqliteConnection::connect_with(&opts).await.unwrap();
+        writer
+            .execute(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE inventory (item_id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INT NOT NULL);
+                 INSERT INTO inventory VALUES (1, 'relay-valve', 20); PRAGMA wal_checkpoint(FULL);",
+            )
+            .await
+            .unwrap();
+        let mut reader = SqliteConnection::connect_with(&opts).await.unwrap();
+        reader.execute("BEGIN DEFERRED;").await.unwrap();
+        let pinned_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inventory")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(pinned_count, 1);
+        writer
+            .execute("INSERT INTO inventory VALUES (2, 'deltanet-spool', 75), (3, 'bpe-prism', 42);")
+            .await
+            .unwrap();
+        (writer, reader)
+    });
+    let wal_path = temp_dir.path().join("inventory.sqlite-wal");
+    assert!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0);
+
+    let mut client = LiveMultiRpcClient::spawn(&worker_script);
+    assert_eq!(client.call_ok("ping", json!({})), json!({ "pong": true }));
+    assert_eq!(client.request_jsonl("session.nonexistent", json!({}))["error"]["code"], json!(-32601));
+
+    let s1 = client.call_ok(
+        "session.open",
+        json!({
+            "db": wallets_db.display().to_string(),
+            "label": "wallets-live",
+            "confirm_columns": ["policy"],
+            "capture_layer": 22
+        }),
+    );
+    assert_eq!(s1["session_id"], json!("s-1"));
+
+    let s2 = client.call_ok(
+        "session.open",
+        json!({
+            "db": inventory_db.display().to_string(),
+            "label": "sandbox-inventory",
+            "isolate_db_copy": true
+        }),
+    );
+    assert_eq!(s2["session_id"], json!("s-2"));
+    let s2_working_path = PathBuf::from(s2["working_db_path"].as_str().unwrap());
+    assert!(s2_working_path.exists() && s2_working_path != inventory_db);
+    let cloned_rows: Vec<(i64, String, i64)> = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(s2_working_path.clone()),
+        true,
+    )
+    .unwrap()
+    .query_readonly("SELECT item_id, sku, qty FROM inventory ORDER BY item_id", SqlQueryBudget::default(), None)
+    .unwrap()
+    .rows
+    .into_iter()
+    .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string(), r[2].as_i64().unwrap()))
+    .collect();
+    assert_eq!(
+        cloned_rows,
+        vec![
+            (1, "relay-valve".to_string(), 20),
+            (2, "deltanet-spool".to_string(), 75),
+            (3, "bpe-prism".to_string(), 42),
+        ],
+        "VACUUM INTO clone must capture 100% of uncheckpointed WAL frames"
+    );
+    drop(pinned_reader);
+    drop(writer_conn);
+    assert_eq!(client.call_ok("session.list", json!({}))["count"], json!(2));
+
+    let ask_pause = client.call_ok(
+        "session.prompt",
+        json!({
+            "session_id": "s-1",
+            "prompt": "<schema>CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INT, policy TEXT);</schema>\nAdd 50 credits to Inanna's wallet 101."
+        }),
+    );
+    assert_eq!(ask_pause["status"], json!("awaiting_ask_reply"));
+
+    let s2_done = client.call_ok(
+        "session.prompt",
+        json!({ "session_id": "s-2", "prompt": "Restock 10 relay valves in inventory sandbox." }),
+    );
+    assert_eq!(s2_done["status"], json!("completed"));
+    assert_eq!(s2_done["turns"][1]["rows"].as_array().unwrap().len(), 3);
+    let orig_inv_qty = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(inventory_db), true)
+        .unwrap()
+        .query_readonly("SELECT qty FROM inventory WHERE item_id = 1", SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(orig_inv_qty, 20);
+
+    let s1_done = client.call_ok("session.resume", json!({ "session_id": "s-1", "decision": "ALLOW" }));
+    assert_eq!(s1_done["status"], json!("completed"));
+    assert_eq!(s1_done["writes_committed"], json!(1));
+
+    let ext_db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db), false).unwrap();
+    let live_credits = ext_db
+        .query_readonly("SELECT credits FROM wallets WHERE wallet_id = 101", SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(live_credits, 550);
+    ext_db
+        .execute_raw_setup("INSERT INTO wallets VALUES (102, 'Astra', 900, 'OPEN');")
+        .expect("idle session must hold zero SQLite write locks");
+    drop(ext_db);
+
+    let dump = client.call_ok(
+        "session.inspect",
+        json!({ "session_id": "s-1", "include_token_ids": true, "include_captured_norms": true }),
+    );
+    let mounted_banks: BTreeSet<String> = dump["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["mounted_bank"].as_str().unwrap().to_string())
+        .collect();
+    for bank in [
+        "Prefill:User",
+        "Prefill:Schema",
+        "Prefill:ToolObs",
+        "OrientTrunk",
+        "ModePayload:Probe",
+        "ModePayload:Read",
+        "ModePayload:Ask",
+        "ModePayload:Write",
+        "ModePayload:Result",
+        "Base",
+    ] {
+        assert!(mounted_banks.contains(bank), "missing CartridgeBank {bank}");
+    }
+    assert_eq!(dump["spans"][0]["captured_pre_mlp_l2_norms"], json!([5.0]));
+    assert!(dump["spans"][0]["token_ids"].as_array().is_some());
+
+    let reset2 = client.call_ok("session.reset", json!({ "session_id": "s-2" }));
+    assert_eq!(reset2["total_tokens_in_kv"], json!(0));
+    assert_eq!(client.call_ok("session.close", json!({ "session_id": "s-1" }))["status"], json!("closed"));
+    assert_eq!(client.call_ok("session.close", json!({ "session_id": "s-2" }))["remaining_sessions"], json!(0));
+    assert!(!s2_working_path.exists(), "session.close must remove isolated sandbox copy");
+}

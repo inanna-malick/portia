@@ -1,4 +1,4 @@
-//! Live OS-process integration suite proving `portia-cli` (`run` and `mcp`) launches cleanly
+//! Live OS-process integration suite proving `portia-cli` (`run` and `rpc --stdio`) launches cleanly
 //! from an unrelated out-of-repo working directory (`pwd != portia_repo_root`), provisions
 //! `.venv/bin/python` via `uv sync` **before** resolving `python_bin` on a fresh clone, and
 //! routes all `uv sync` stdout traffic strictly to `stderr` so JSON-RPC 2.0 `stdio` streams
@@ -109,9 +109,17 @@ fn build_synthetic_fresh_clone(clone_root: &Path, sentinel: Option<&Path>) -> Pa
     for sub in ["scripts", "artifacts", "bin"] {
         std::fs::create_dir_all(clone_root.join(sub)).unwrap();
     }
-    std::fs::write(clone_root.join("pyproject.toml"), "[project]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(
+        clone_root.join("pyproject.toml"),
+        "[project]\nname = \"p\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
     std::fs::write(clone_root.join("uv.lock"), "version = 1\n").unwrap();
-    std::fs::write(clone_root.join("scripts/portia_qwen_stdio_worker.py"), STUB_STDIO_WORKER_PY).unwrap();
+    std::fs::write(
+        clone_root.join("scripts/portia_qwen_stdio_worker.py"),
+        STUB_STDIO_WORKER_PY,
+    )
+    .unwrap();
     std::fs::write(
         clone_root.join("artifacts/portia_v3_unified_cartridge_08b_base.json"),
         minimal_valid_cartridge_json("Qwen/Qwen3.5-0.8B-Base"),
@@ -132,7 +140,7 @@ fn build_synthetic_fresh_clone(clone_root: &Path, sentinel: Option<&Path>) -> Pa
 }
 
 #[test]
-fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_mcp_stdout_pure_and_use_newly_synced_venv() {
+fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_synced_venv() {
     let sandbox = tempfile::tempdir().unwrap();
     let unrelated_cwd = sandbox.path().join("completely_unrelated_cwd");
     std::fs::create_dir_all(&unrelated_cwd).unwrap();
@@ -149,14 +157,21 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_mcp_stdout_pure_and_use_newly_sy
     std::fs::copy(env!("CARGO_BIN_EXE_portia-cli"), &installed_exe).unwrap();
 
     let synced_venv_py = clone_root.join(".venv/bin/python");
-    assert!(!synced_venv_py.exists(), "fresh clone must start without .venv/bin/python");
+    assert!(
+        !synced_venv_py.exists(),
+        "fresh clone must start without .venv/bin/python"
+    );
 
-    let path_with_fake_uv = format!("{}:{}", fake_bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let path_with_fake_uv = format!(
+        "{}:{}",
+        fake_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
 
-    // 1. `portia-cli mcp` from `unrelated_cwd` with NO `.venv` yet: `uv sync` stdout MUST NOT leak onto MCP stdout,
-    //    and `spawn_subagent` MUST spawn the newly provisioned `<clone_root>/.venv/bin/python`!
-    let mut mcp_child = Command::new(&installed_exe)
-        .args(["mcp", "--default-model", "0.8b-base"])
+    // 1. `portia-cli rpc --stdio` from `unrelated_cwd` with NO `.venv` yet: `uv sync` stdout MUST NOT
+    //    leak onto JSON-RPC stdout, and `session.open` MUST spawn `<clone_root>/.venv/bin/python`!
+    let mut rpc_child = Command::new(&installed_exe)
+        .args(["rpc", "--stdio", "--default-model", "0.8b-base"])
         .current_dir(&unrelated_cwd)
         .env("PATH", &path_with_fake_uv)
         .env_remove("PORTIA_HOME")
@@ -168,53 +183,68 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_mcp_stdout_pure_and_use_newly_sy
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn installed portia-cli mcp from unrelated CWD");
+        .expect("spawn installed portia-cli rpc --stdio from unrelated CWD");
 
-    let mut mcp_stdin = mcp_child.stdin.take().unwrap();
-    let mut mcp_stdout = BufReader::new(mcp_child.stdout.take().unwrap());
+    let mut rpc_stdin = rpc_child.stdin.take().unwrap();
+    let mut rpc_stdout = BufReader::new(rpc_child.stdout.take().unwrap());
     let mut rpc = |id: u64, method: &str, params: Value| -> Value {
-        let req = serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
-        writeln!(mcp_stdin, "{req}").unwrap();
-        mcp_stdin.flush().unwrap();
+        let req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        writeln!(rpc_stdin, "{req}").unwrap();
+        rpc_stdin.flush().unwrap();
         let mut line = String::new();
-        assert!(mcp_stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
+        assert!(rpc_stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
         serde_json::from_str::<Value>(line.trim())
-            .unwrap_or_else(|e| panic!("MCP stdout corrupted on {method}: {line:?} ({e})"))
+            .unwrap_or_else(|e| panic!("RPC stdout corrupted on {method}: {line:?} ({e})"))
     };
 
-    assert_eq!(rpc(1, "initialize", json!({ "protocolVersion": "2025-03-26" }))["result"]["protocolVersion"], json!("2025-03-26"));
-    let spawn_resp = rpc(
+    assert_eq!(rpc(1, "ping", json!({}))["result"]["pong"], json!(true));
+    let open_resp = rpc(
         2,
-        "tools/call",
+        "session.open",
         json!({
-            "name": "spawn_subagent",
-            "arguments": {
-                "db": "project.sqlite",
-                "cartridge": "artifacts/portia_v3_unified_cartridge_08b_base.json"
-            }
+            "db": "project.sqlite",
+            "cartridge": "artifacts/portia_v3_unified_cartridge_08b_base.json"
         }),
     );
-    assert_eq!(spawn_resp["result"]["isError"], json!(false), "{spawn_resp}");
+    assert!(open_resp.get("error").is_none(), "{open_resp}");
+    assert_eq!(open_resp["result"]["session_id"], json!("s-1"));
     assert!(synced_venv_py.is_file());
-    assert_eq!(std::fs::read_to_string(&sentinel).unwrap().trim(), "FIRST_BOOT_VENV_USED");
-
-    let msg_resp = rpc(
-        3,
-        "tools/call",
-        json!({ "name": "message_subagent", "arguments": { "agent_id": "agent-1", "message": "Inspect items." } }),
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap().trim(),
+        "FIRST_BOOT_VENV_USED"
     );
-    assert_eq!(msg_resp["result"]["structuredContent"]["status"], json!("completed"));
-    let _ = rpc(4, "tools/call", json!({ "name": "kill_subagent", "arguments": { "agent_id": "agent-1" } }));
-    drop(mcp_stdin);
-    let mcp_out = mcp_child.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&mcp_out.stderr).contains("NOISY_UV_STDOUT_BANNER"));
+
+    let prompt_resp = rpc(
+        3,
+        "session.prompt",
+        json!({ "session_id": "s-1", "prompt": "Inspect items." }),
+    );
+    assert_eq!(prompt_resp["result"]["status"], json!("completed"));
+    let _ = rpc(4, "session.close", json!({ "session_id": "s-1" }));
+    drop(rpc_stdin);
+    let rpc_out = rpc_child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&rpc_out.stderr).contains("NOISY_UV_STDOUT_BANNER"));
 
     // 2. Delete `.venv/bin/python` + `sentinel` and verify `portia-cli run` from `unrelated_cwd`
     //    auto-discovers default cartridge + worker script AND runs `uv sync` BEFORE resolving `python_bin`!
     std::fs::remove_file(&synced_venv_py).unwrap();
     std::fs::remove_file(&sentinel).unwrap();
     let run_out = Command::new(&installed_exe)
-        .args(["run", "--db", "project.sqlite", "--model", "0.8b-base", "--prompt", "Count items."])
+        .args([
+            "run",
+            "--db",
+            "project.sqlite",
+            "--model",
+            "0.8b-base",
+            "--prompt",
+            "Count items.",
+        ])
         .current_dir(&unrelated_cwd)
         .env("PATH", &path_with_fake_uv)
         .env_remove("PORTIA_HOME")
@@ -224,8 +254,15 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_mcp_stdout_pure_and_use_newly_sy
         .env_remove("VIRTUAL_ENV")
         .output()
         .unwrap();
-    assert!(run_out.status.success(), "{}", String::from_utf8_lossy(&run_out.stderr));
-    assert_eq!(std::fs::read_to_string(&sentinel).unwrap().trim(), "FIRST_BOOT_VENV_USED");
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap().trim(),
+        "FIRST_BOOT_VENV_USED"
+    );
     assert!(String::from_utf8_lossy(&run_out.stdout).contains("hydrofoil"));
 }
 
@@ -248,9 +285,21 @@ fn symlinked_exe_discovers_repo_assets_and_missing_scale_cartridge_reports_expec
     let symlink_exe = symlink_dir.join("portia-cli");
     std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
 
-    let path_with_fake_uv = format!("{}:{}", fake_bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let path_with_fake_uv = format!(
+        "{}:{}",
+        fake_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let ok_out = Command::new(&symlink_exe)
-        .args(["run", "--db", "items.sqlite", "--model", "0.8b-base", "--prompt", "Count items."])
+        .args([
+            "run",
+            "--db",
+            "items.sqlite",
+            "--model",
+            "0.8b-base",
+            "--prompt",
+            "Count items.",
+        ])
         .current_dir(&empty_cwd)
         .env("PATH", &path_with_fake_uv)
         .env_remove("PORTIA_HOME")
@@ -260,10 +309,22 @@ fn symlinked_exe_discovers_repo_assets_and_missing_scale_cartridge_reports_expec
         .env_remove("VIRTUAL_ENV")
         .output()
         .unwrap();
-    assert!(ok_out.status.success(), "{}", String::from_utf8_lossy(&ok_out.stderr));
+    assert!(
+        ok_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
 
     let missing_9b = Command::new(&symlink_exe)
-        .args(["run", "--db", "items.sqlite", "--model", "9b-base", "--prompt", "Count items."])
+        .args([
+            "run",
+            "--db",
+            "items.sqlite",
+            "--model",
+            "9b-base",
+            "--prompt",
+            "Count items.",
+        ])
         .current_dir(&empty_cwd)
         .env("PORTIA_HOME", &clone_root)
         .env_remove("PORTIA_CARTRIDGE_JSON")
@@ -272,7 +333,8 @@ fn symlinked_exe_discovers_repo_assets_and_missing_scale_cartridge_reports_expec
     assert!(!missing_9b.status.success());
     let stderr_9b = String::from_utf8_lossy(&missing_9b.stderr);
     assert!(
-        stderr_9b.contains("portia_v3_unified_cartridge_9b_base.json") && stderr_9b.contains("--cartridge none"),
+        stderr_9b.contains("portia_v3_unified_cartridge_9b_base.json")
+            && stderr_9b.contains("--cartridge none"),
         "expected helpful MissingCartridge hint for 9b-base, got: {stderr_9b}"
     );
 }

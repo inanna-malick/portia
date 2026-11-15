@@ -3,12 +3,14 @@
 use crate::driver::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind, AskInteractionMode, AskPromptKind,
 };
-use crate::tui::TwoPaneTuiState;
 use anyhow::{bail, Result};
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
 
-/// Shared interactive command grammar for `portia-cli repl` and `portia-cli tui`.
+#[cfg(feature = "tui")]
+pub use portia_tui::{parse_repl_command, ReplCommand};
+
+/// Shared interactive command grammar for headless `portia-cli repl`.
+#[cfg(not(feature = "tui"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplCommand {
     Empty,
@@ -21,11 +23,12 @@ pub enum ReplCommand {
     Status,
     ToggleExpandedDisplay,
     SetRowLimit(String),
-    ExportResults(PathBuf),
+    ExportResults(std::path::PathBuf),
     TaskPrompt(String),
 }
 
 /// Parse a raw interactive input line into a structured [`ReplCommand`].
+#[cfg(not(feature = "tui"))]
 pub fn parse_repl_command(line: &str) -> ReplCommand {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -41,13 +44,13 @@ pub fn parse_repl_command(line: &str) -> ReplCommand {
         return ReplCommand::SetRowLimit(rest.trim().to_string());
     }
     if trimmed.eq_ignore_ascii_case("/export") {
-        return ReplCommand::ExportResults(PathBuf::new());
+        return ReplCommand::ExportResults(std::path::PathBuf::new());
     }
     if let Some(rest) = trimmed
         .strip_prefix("/export ")
         .or_else(|| trimmed.strip_prefix("/export\t"))
     {
-        return ReplCommand::ExportResults(PathBuf::from(rest.trim()));
+        return ReplCommand::ExportResults(std::path::PathBuf::from(rest.trim()));
     }
     match trimmed {
         "quit" | "exit" | "\\q" | "/quit" | "/exit" => ReplCommand::Quit,
@@ -64,7 +67,7 @@ pub fn parse_repl_command(line: &str) -> ReplCommand {
     }
 }
 
-/// Read a steward reply for `[MODE: ASK]` from either `--ask-reply` or an interactive `BufRead` stream.
+/// Read a confirmation reply for `[MODE: ASK]` from either `--ask-reply` or an interactive `BufRead` stream.
 pub fn read_interactive_ask_reply_from_reader_with_kind(
     reader: &mut dyn BufRead,
     question: &str,
@@ -97,7 +100,7 @@ pub fn read_interactive_ask_reply_from_reader_with_kind(
     Ok(trimmed.to_string())
 }
 
-/// Read a steward reply for `[MODE: ASK]` classifying `question` into `Permission` vs `Clarification`.
+/// Read a confirmation reply for `[MODE: ASK]` classifying `question` into `Permission` vs `Clarification`.
 pub fn read_interactive_ask_reply_from_reader(
     reader: &mut dyn BufRead,
     question: &str,
@@ -126,11 +129,7 @@ impl<'a> LineInputFrontend<'a> {
         Self::Buffered(Box::new(io::BufReader::new(io::stdin())))
     }
 
-    pub fn read_command_line(
-        &mut self,
-        prompt: &str,
-        _tui_state: &mut TwoPaneTuiState,
-    ) -> Result<Option<String>> {
+    pub fn read_command_line(&mut self, prompt: &str) -> Result<Option<String>> {
         match self {
             Self::Rustyline(rl) => match rl.readline(prompt) {
                 Ok(line) => {
@@ -162,7 +161,6 @@ impl<'a> LineInputFrontend<'a> {
         question: &str,
         canned_reply: Option<&str>,
         ask_mode: AskInteractionMode,
-        _tui_state: &TwoPaneTuiState,
     ) -> Result<String> {
         let kind = match ask_mode {
             AskInteractionMode::StewardPermissionChoice { .. } => AskPromptKind::Permission,

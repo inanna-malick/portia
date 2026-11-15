@@ -13,15 +13,15 @@ fn discover_target_tables(db: Option<&Path>) -> Result<Option<Vec<TableSchema>>>
     let Some(db_path) = db else { return Ok(None) };
     let raw_db = db_path.to_string_lossy();
     let target = DbTarget::parse(&raw_db)
-        .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))?;
+        .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
     if let DbTarget::SqliteFile(ref p) = target {
         if !p.exists() { bail!("SQLite database file not found: {:?}", p); }
         if !p.is_file() { bail!("SQLite database path is not a regular file: {:?}", p); }
     }
     let backend = SqlxMultiDbBackend::open_with_mode(target, true)
-        .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))?;
+        .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
     backend.discover_schemas_metadata().map(Some)
-        .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))
+        .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))
 }
 
 pub fn specialize_regime_for_compile_target(db: Option<&Path>, mutability: SessionMutability) -> Result<Vec<Mode>> {

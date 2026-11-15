@@ -2,7 +2,7 @@
 //!
 //! Exercises `portia-sql` (`compile_sqlite_lark_grammar_for_schemas`, `discover_schemas_metadata`,
 //! `parse_read_or_probe_tables`, `parse_single_write_target_table`, `validate_completed_sql_against_schemas`)
-//! AND live `portia-cli` (`inspect` + `mcp` subagents + `dump_context_window` `<tool_response>` wire
+//! AND live `portia-cli` (`inspect` + `rpc --stdio` sessions + `session.inspect` `<tool_response>` wire
 //! chunks) against real on-disk `.sqlite` files (`2,500` rows, `32 KB` UTF-8 cells, `8 KB` + `16 B`
 //! `BLOB`s, reserved/hyphen/space identifiers, `WITHOUT ROWID`, untyped columns, `VIEW`s, `0`-table
 //! files, and concurrent WAL writer locks cleared via `busy_timeout(5000ms)`).
@@ -55,7 +55,7 @@ SCRIPTS = {
     ],
     "RUN_WAL_LOCK": [
         turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
-        turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'subagent-write')", "</sql>"),
+        turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'session-write')", "</sql>"),
         turn(27604, "RESULT", 1303, "Report WAL write.", 2303, "Committed row 2.", "</to_user>"),
     ],
 }
@@ -89,55 +89,59 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-struct McpHarness {
+struct RpcHarness {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
 
-impl McpHarness {
+impl RpcHarness {
     fn spawn(worker_py: &Path) -> Self {
         let worker_cmd = format!("python3 {}", worker_py.display());
         let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
-            .args(["mcp", "--default-model", "0.8b-base", "--worker-cmd", &worker_cmd])
+            .args([
+                "rpc",
+                "--stdio",
+                "--default-model",
+                "0.8b-base",
+                "--worker-cmd",
+                &worker_cmd,
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn portia-cli mcp");
+            .expect("spawn portia-cli rpc --stdio");
         let mut h = Self {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()),
             child,
             next_id: 1,
         };
-        let init = h.rpc("initialize", json!({ "protocolVersion": "2025-03-26" }));
-        assert_eq!(init["result"]["protocolVersion"], json!("2025-03-26"));
-        writeln!(h.stdin, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} })).unwrap();
-        h.stdin.flush().unwrap();
+        assert_eq!(h.call_ok("ping", json!({}))["pong"], json!(true));
         h
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
+    fn call_ok(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(self.stdin, "{}", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap();
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        )
+        .unwrap();
         self.stdin.flush().unwrap();
         let mut line = String::new();
         assert!(self.stdout.read_line(&mut line).unwrap() > 0, "EOF on {method}");
-        serde_json::from_str(line.trim()).unwrap()
-    }
-
-    fn tool(&mut self, name: &str, arguments: Value) -> Value {
-        let resp = self.rpc("tools/call", json!({ "name": name, "arguments": arguments }));
-        assert!(resp.get("error").is_none(), "JSON-RPC error on {name}: {resp}");
-        assert_eq!(resp["result"]["isError"], json!(false), "tool error on {name}: {resp}");
-        resp["result"]["structuredContent"].clone()
+        let resp: Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(resp.get("error").is_none(), "JSON-RPC error on {method}: {resp}");
+        resp["result"].clone()
     }
 }
 
-impl Drop for McpHarness {
+impl Drop for RpcHarness {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -163,7 +167,7 @@ fn hex_literal(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_mcp_context_window() {
+fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_rpc_context_window() {
     let tmp = tempfile::tempdir().unwrap();
     let worker_py = tmp.path().join("mock_worker.py");
     std::fs::write(&worker_py, MOCK_GNARLY_WORKER_PY).unwrap();
@@ -193,16 +197,16 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_mcp_context_window() {
             .unwrap();
     }
 
-    let mut mcp = McpHarness::spawn(&worker_py);
-    let spawned = mcp.tool("spawn_subagent", json!({ "db": db_path.display().to_string() }));
-    let agent_id = spawned["agent_id"].as_str().unwrap().to_string();
-    let done = mcp.tool(
-        "message_subagent",
-        json!({ "agent_id": agent_id, "message": "RUN_BIG_SCAN: summarize big_events." }),
+    let mut rpc = RpcHarness::spawn(&worker_py);
+    let opened = rpc.call_ok("session.open", json!({ "db": db_path.display().to_string() }));
+    let sid = opened["session_id"].as_str().unwrap().to_string();
+    let done = rpc.call_ok(
+        "session.prompt",
+        json!({ "session_id": sid, "prompt": "RUN_BIG_SCAN: summarize big_events." }),
     );
     assert_eq!(done["status"], json!("completed"));
 
-    let dump = mcp.tool("dump_context_window", json!({ "agent_id": agent_id }));
+    let dump = rpc.call_ok("session.inspect", json!({ "session_id": sid }));
     let raw_ctx = dump["concatenated_raw_context"].as_str().unwrap();
     assert!(raw_ctx.len() < 48_000, "context window exploded: {} bytes", raw_ctx.len());
 
@@ -231,12 +235,9 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     let worker_py = tmp.path().join("mock_worker.py");
     std::fs::write(&worker_py, MOCK_GNARLY_WORKER_PY).unwrap();
 
-    // 1. Gnarly SQLite DB: reserved words, hyphens/spaces, WITHOUT ROWID, untyped `loose(x, y)`, and VIEW:
     let gnarly_db = tmp.path().join("gnarly_schema.sqlite");
     {
-        let db =
-            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), false)
-                .unwrap();
+        let db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), false).unwrap();
         db.execute_raw_setup(
             "CREATE TABLE \"order\" (
                 \"index\" INTEGER PRIMARY KEY, \"group\" TEXT NOT NULL, key TEXT NOT NULL,
@@ -265,13 +266,8 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         );
         let fwd_cte = "WITH b AS (SELECT x FROM loose), loose AS (SELECT \"index\" AS x FROM \"order\")
                  SELECT ROW_NUMBER() OVER (PARTITION BY (SELECT max(x) FROM b)) FROM b;";
-        assert_eq!(
-            parse_read_or_probe_tables(fwd_cte).unwrap(),
-            BTreeSet::from(["order".to_string()])
-        );
-        let cte_out = db
-            .query_readonly(fwd_cte, SqlQueryBudget::default(), None)
-            .unwrap();
+        assert_eq!(parse_read_or_probe_tables(fwd_cte).unwrap(), BTreeSet::from(["order".to_string()]));
+        let cte_out = db.query_readonly(fwd_cte, SqlQueryBudget::default(), None).unwrap();
         assert_eq!(cte_out.referenced_tables, BTreeSet::from(["order".to_string()]));
         assert_eq!(
             parse_single_write_target_table("UPDATE \"order\" SET \"transaction\" = 'ok' WHERE \"index\" = 7;").unwrap(),
@@ -283,7 +279,6 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         ).is_ok());
     }
 
-    // 2. Empty `0`-table `.sqlite` file + `portia-cli inspect` + `portia-cli mcp`:
     let empty_db = tmp.path().join("empty.sqlite");
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(empty_db.clone()), false)
         .unwrap()
@@ -295,23 +290,19 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         .unwrap();
     assert!(inspect_empty.status.success());
 
-    let mut mcp = McpHarness::spawn(&worker_py);
-    let g_sub = mcp.tool("spawn_subagent", json!({ "db": gnarly_db.display().to_string() }));
-    let g_res = mcp.tool("message_subagent", json!({ "agent_id": g_sub["agent_id"], "message": "RUN_GNARLY_SCHEMA" }));
+    let mut rpc = RpcHarness::spawn(&worker_py);
+    let g_open = rpc.call_ok("session.open", json!({ "db": gnarly_db.display().to_string() }));
+    let g_res = rpc.call_ok("session.prompt", json!({ "session_id": g_open["session_id"], "prompt": "RUN_GNARLY_SCHEMA" }));
     assert_eq!(g_res["status"], json!("completed"));
     assert_eq!(g_res["writes_committed"], json!(1));
-    let g_dump = mcp.tool("dump_context_window", json!({ "agent_id": g_sub["agent_id"] }));
+    let g_dump = rpc.call_ok("session.inspect", json!({ "session_id": g_open["session_id"] }));
     let g_jsons = extract_tool_response_jsons(g_dump["concatenated_raw_context"].as_str().unwrap());
     assert_eq!(g_jsons[1]["status"], json!("ERROR"));
     assert!(g_jsons[1]["error"].as_str().unwrap().starts_with("InvalidProbeSQL:"));
-    let _ = mcp.tool("kill_subagent", json!({ "agent_id": g_sub["agent_id"] }));
+    let _ = rpc.call_ok("session.close", json!({ "session_id": g_open["session_id"] }));
     let tx_state = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), true)
         .unwrap()
-        .query_readonly(
-            "SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7",
-            SqlQueryBudget::default(),
-            None,
-        )
+        .query_readonly("SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7", SqlQueryBudget::default(), None)
         .unwrap()
         .rows[0][0]
         .as_str()
@@ -319,45 +310,34 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         .to_string();
     assert_eq!(tx_state, "settled");
 
-    let e_sub = mcp.tool("spawn_subagent", json!({ "db": empty_db.display().to_string() }));
-    let e_res = mcp.tool("message_subagent", json!({ "agent_id": e_sub["agent_id"], "message": "RUN_EMPTY_DB" }));
+    let e_open = rpc.call_ok("session.open", json!({ "db": empty_db.display().to_string() }));
+    let e_res = rpc.call_ok("session.prompt", json!({ "session_id": e_open["session_id"], "prompt": "RUN_EMPTY_DB" }));
     assert_eq!(e_res["status"], json!("completed"));
 
-    // 3. Concurrent WAL-mode writer holding `BEGIN IMMEDIATE` lock for 250ms while MCP subagent opens & writes:
     let wal_db = tmp.path().join("wal_busy.sqlite");
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wal_db.clone()), false)
         .unwrap()
-        .execute_raw_setup(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE wal_ledger (id INT PRIMARY KEY, tag TEXT);
-             INSERT INTO wal_ledger VALUES (1, 'seed');",
-        )
+        .execute_raw_setup("PRAGMA journal_mode = WAL; CREATE TABLE wal_ledger (id INT PRIMARY KEY, tag TEXT); INSERT INTO wal_ledger VALUES (1, 'seed');")
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let (barrier_bg, wal_bg) = (Arc::clone(&barrier), wal_db.clone());
     let writer = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let opts = SqliteConnectOptions::new().filename(&wal_bg);
-            let mut c = SqliteConnection::connect_with(&opts).await.unwrap();
-            c.execute("BEGIN IMMEDIATE; UPDATE wal_ledger SET tag = 'writer-held' WHERE id = 1;")
-                .await
-                .unwrap();
+            let mut c = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&wal_bg)).await.unwrap();
+            c.execute("BEGIN IMMEDIATE; UPDATE wal_ledger SET tag = 'writer-held' WHERE id = 1;").await.unwrap();
             barrier_bg.wait();
             tokio::time::sleep(Duration::from_millis(250)).await;
             c.execute("COMMIT;").await.unwrap();
         });
     });
     barrier.wait();
-    let w_sub = mcp.tool("spawn_subagent", json!({ "db": wal_db.display().to_string() }));
-    let w_res = mcp.tool("message_subagent", json!({ "agent_id": w_sub["agent_id"], "message": "RUN_WAL_LOCK" }));
+    let w_open = rpc.call_ok("session.open", json!({ "db": wal_db.display().to_string() }));
+    let w_res = rpc.call_ok("session.prompt", json!({ "session_id": w_open["session_id"], "prompt": "RUN_WAL_LOCK" }));
     writer.join().unwrap();
     assert_eq!(w_res["status"], json!("completed"));
     assert_eq!(w_res["writes_committed"], json!(1));
-    let _ = mcp.tool("kill_subagent", json!({ "agent_id": w_sub["agent_id"] }));
+    let _ = rpc.call_ok("session.close", json!({ "session_id": w_open["session_id"] }));
     let count = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wal_db.clone()), true)
         .unwrap()
         .query_readonly("SELECT COUNT(*) FROM wal_ledger", SqlQueryBudget::default(), None)
