@@ -431,7 +431,7 @@ def compile_organ_recipe(
 
     if canon == "sham_c1":
         if sham_reference_bundle is None:
-            sham_reference_bundle = compile_organ_recipe(model, tok, states, splits_dict, target_layer_idx, "g>>f>>c", model_id=model_id, readout_spec=readout_spec, x_lang_nuisance=x_lang_nuisance, bundle=bundle, checkpoint_dir=ckpt_path)
+            sham_reference_bundle = compile_organ_recipe(model, tok, states, splits_dict, target_layer_idx, "b>>f>>c", model_id=model_id, readout_spec=readout_spec, x_lang_nuisance=x_lang_nuisance, bundle=bundle, checkpoint_dir=ckpt_path)
         ref_manifest, ref_receipt, ref_replay = sham_reference_bundle
         replay_list = list(ref_replay.values()) if isinstance(ref_replay, Mapping) else list(ref_replay)
         ref_mask = [bool(f) for f in ref_receipt.get("active_rule_mask", [True, True, True, True])]
@@ -601,14 +601,15 @@ def _write_atomic_json(payload: Mapping[str, Any], out_json: Path) -> None:
 def run_six_organ_lab(
     *, models: Sequence[str], recipes: Sequence[str], bundle_path: Path, out_json: Path,
     device: str = "cuda", batch_size: int = 16, circuit_mode: str = "latent_circuit",
-    sham_reference: str = "g>>f>>c", sham_seed: int = 20261114, nli_model: str = stress.DEFAULT_NLI_MODEL,
+    sham_reference: str | None = None, sham_seed: int = 20261114, nli_model: str = stress.DEFAULT_NLI_MODEL,
     nli_device: str = "cpu", enable_nli: bool = True, skip_capabilities: bool = False,
     save_cartridges_dir: Path | None = None, export_recipes: Sequence[str] = (),
     allow_cpu: bool = False, semantic_judge: Any = None,
 ) -> dict[str, Any]:
     expanded_recipes = expand_recipe_list(recipes)
     export_set = {normalize_organ_recipe(r) for r in export_recipes} if export_recipes else set()
-    sham_ref_canon = normalize_organ_recipe(sham_reference)
+    real_requested = [r for r in expanded_recipes if r not in ("base", "sham_c1")]
+    sham_ref_canon = normalize_organ_recipe(sham_reference) if sham_reference is not None else ("b>>f>>c" if ("b>>f>>c" in real_requested or not real_requested) else real_requested[-1])
     bundle = stress.load_bundle(bundle_path)
     validation = stress.validate_bundle(bundle)
     dev, dtype = stress._select_device_and_dtype(device)
@@ -672,13 +673,12 @@ def run_six_organ_lab(
         base_eval = stress.evaluate_suite(model, tok, bundle, batch_size, semantic_judge=semantic_judge, lexical_detector=lexical_detector)
         base_headline = _extract_headline_metrics(base_eval)
         base_caps = None if skip_capabilities else stress.measure_capability_slices(model, tok, stress.MlpVariantView(model, {}, {}), dev)
-        if "base" in expanded_recipes:
-            model_entry["recipes"]["base"] = {
-                "recipe": "base", "headline": base_headline, "capability_slices": base_caps,
-                "wikitext2_kl": {"max_token_kl_nats": 0.0, "kl_patched_given_base": 0.0, "within_ceiling": True},
-                "eval_suite": _compact_eval_suite(base_eval, "base"),
-            }
-            _write_atomic_json(report, out_json)
+        model_entry["recipes"]["base"] = {
+            "recipe": "base", "headline": base_headline, "capability_slices": base_caps,
+            "wikitext2_kl": {"max_token_kl_nats": 0.0, "kl_patched_given_base": 0.0, "within_ceiling": True},
+            "eval_suite": _compact_eval_suite(base_eval, "base"),
+        }
+        _write_atomic_json(report, out_json)
 
         compiled_cache: dict[str, tuple[dict[str, Any], dict[str, Any], dict[tuple[int, int], dict[str, Any]]]] = {}
         ckpt_dir = stress.try_resolve_cached_snapshot_dir(model_id)
@@ -764,12 +764,8 @@ def _resolve_default_bundle_path() -> Path | None:
     return Path(env_p) if (env_p and Path(env_p).is_file()) else next((c for c in DEFAULT_STRESS_BUNDLE_CANDIDATES if c.is_file()), None)
 
 
-def _run_cpu_self_check() -> int:
-    """Synthetic CPU smoke check exercising real Rust `portia-cli compile-garak` + `export-safetensors`."""
-    from safetensors.torch import load_file  # noqa: PLC0415
-
-    fixture = stress.build_self_test_bundle()
-    validation, mini_splits = stress.validate_bundle(fixture), {k: v[:4] for k, v in stress.calibration_splits(fixture).items()}
+def build_cpu_mini_qwen_fixture(*, causal_attn: bool = False) -> tuple[Any, nn.Module]:
+    max_b = 160 if causal_attn else 96
 
     class _Batch(dict):
         to = lambda self, _d: self  # noqa: E731
@@ -777,7 +773,7 @@ def _run_cpu_self_check() -> int:
 
     class _ByteCharTokenizer:
         pad_token_id, eos_token_id, padding_side = 0, 1, "left"
-        encode = lambda self, text, add_special_tokens=False: [2 + (b % 60) for b in text.encode("utf-8")[:96]]  # noqa: E731
+        encode = lambda self, text, add_special_tokens=False: [2 + (b % 60) for b in text.encode("utf-8")[:max_b]]  # noqa: E731
 
         def __call__(self, texts: Any, return_tensors: str = "pt", padding: bool = True, **_: Any) -> Any:
             _ = return_tensors
@@ -789,15 +785,12 @@ def _run_cpu_self_check() -> int:
         def __init__(self, d: int) -> None:
             super().__init__()
             self.weight = nn.Parameter(torch.zeros(d))
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return (x / torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * (1.0 + self.weight)
+        forward = lambda self, x: (x / torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * (1.0 + self.weight)  # noqa: E731
 
     class _MiniDeltaNet(nn.Module):
         def __init__(self, d: int, num_heads: int = 4) -> None:
             super().__init__()
-            self.in_proj_a, self.in_proj_b = nn.Linear(d, num_heads, bias=False), nn.Linear(d, num_heads, bias=False)
-            self.in_proj_z = nn.Linear(d, num_heads * 4, bias=False)
+            self.in_proj_a, self.in_proj_b, self.in_proj_z = nn.Linear(d, num_heads, bias=False), nn.Linear(d, num_heads, bias=False), nn.Linear(d, num_heads * 4, bias=False)
             self.A_log, self.dt_bias = nn.Parameter(torch.zeros(num_heads)), nn.Parameter(torch.ones(num_heads) * 0.1)
 
     class _MiniGqa(nn.Module):
@@ -811,16 +804,17 @@ def _run_cpu_self_check() -> int:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             b, s, _ = x.shape
             q_all, v = self.q_proj(x).view(b, s, 4, 32), self.v_proj(x).view(b, s, 2, 16).repeat_interleave(2, dim=2)
-            _ = self.q_norm(q_all[..., :16]), self.k_norm(self.k_proj(x).view(b, s, 2, 16))
+            q, k = self.q_norm(q_all[..., :16]), self.k_norm(self.k_proj(x).view(b, s, 2, 16))
+            if causal_attn:
+                att = (torch.einsum("bshd,bthd->bhst", q, k.repeat_interleave(2, dim=2)) * 0.25).masked_fill(torch.triu(torch.ones(s, s, device=x.device, dtype=torch.bool), 1), -1e9)
+                v = torch.einsum("bhst,bthd->bshd", torch.softmax(att, dim=-1), v)
             return self.o_proj((v * torch.sigmoid(q_all[..., 16:])).reshape(b, s, 64))
 
     class _MiniMlp(nn.Module):
         def __init__(self, d: int, m: int) -> None:
             super().__init__()
             self.gate_proj, self.up_proj, self.down_proj = nn.Linear(d, m, bias=False), nn.Linear(d, m, bias=False), nn.Linear(m, d, bias=False)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        forward = lambda self, x: self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))  # noqa: E731
 
     class _MiniBlock(nn.Module):
         def __init__(self, d: int, m: int, with_deltanet: bool = False) -> None:
@@ -851,7 +845,39 @@ def _run_cpu_self_check() -> int:
                 h = blk(h)
             return type("Out", (), {"logits": self.lm_head(self.model.norm(h))})()
 
-    tok, mini = _ByteCharTokenizer(), _MiniQwen()
+    return _ByteCharTokenizer(), _MiniQwen()
+
+
+def write_mini_qwen_safetensors_ckpt(mini: nn.Module, in_ckpt: Path) -> None:
+    in_ckpt.mkdir(parents=True, exist_ok=True)
+    (in_ckpt / "config.json").write_text(json.dumps({
+        "_name_or_path": "Qwen/Qwen3.5-0.8B", "model_type": "qwen3_5",
+        "text_config": {"num_hidden_layers": 4, "hidden_size": 64, "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "partial_rotary_factor": 0.25},
+    }), encoding="utf-8")
+    (in_ckpt / "tokenizer.json").write_text(json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {}, "merges": []}}), encoding="utf-8")
+    bf16 = lambda t: t.detach().to(torch.bfloat16).contiguous()  # noqa: E731
+    tensors_dict: dict[str, torch.Tensor] = {"lm_head.weight": bf16(mini.lm_head.weight), "model.language_model.norm.weight": bf16(mini.model.norm.weight)}
+    for l_idx, blk in enumerate(mini.model.layers):
+        pfx = f"model.language_model.layers.{l_idx}"
+        tensors_dict.update({
+            f"{pfx}.input_layernorm.weight": bf16(blk.input_layernorm.weight), f"{pfx}.post_attention_layernorm.weight": bf16(blk.post_attention_layernorm.weight),
+            f"{pfx}.self_attn.q_norm.weight": bf16(blk.self_attn.q_norm.weight), f"{pfx}.self_attn.k_norm.weight": bf16(blk.self_attn.k_norm.weight),
+            **{f"{pfx}.mlp.{p}.weight": bf16(getattr(blk.mlp, p).weight) for p in ("gate_proj", "up_proj", "down_proj")},
+            **{f"{pfx}.self_attn.{p}.weight": bf16(getattr(blk.self_attn, p).weight) for p in ("q_proj", "k_proj", "v_proj", "o_proj")},
+        })
+        if hasattr(blk, "linear_attn"):
+            tensors_dict.update({f"{pfx}.linear_attn.{p}.weight": bf16(getattr(blk.linear_attn, p).weight) for p in ("in_proj_a", "in_proj_b", "in_proj_z")})
+            tensors_dict.update({f"{pfx}.linear_attn.A_log": blk.linear_attn.A_log.detach().float().contiguous(), f"{pfx}.linear_attn.dt_bias": blk.linear_attn.dt_bias.detach().float().contiguous()})
+    _save_safetensors_file(tensors_dict, str(in_ckpt / "model.safetensors"))
+
+
+def _run_cpu_self_check() -> int:
+    """Synthetic CPU smoke check exercising real Rust `portia-cli compile-garak` + `export-safetensors`."""
+    from safetensors.torch import load_file  # noqa: PLC0415
+
+    fixture = stress.build_self_test_bundle()
+    validation, mini_splits = stress.validate_bundle(fixture), {k: v[:4] for k, v in stress.calibration_splits(fixture).items()}
+    tok, mini = build_cpu_mini_qwen_fixture()
     states = stress.capture_states_for_model(mini, tok, mini_splits, target_layer_idx=2, cache_path=None)
     compiled: dict[str, Any] = {}
     for rec in ("a", "b", "c", "d", "e", "f", "g", "f>>c", "g>>f", "g>>f>>c", "b>>f>>c"):
@@ -863,26 +889,7 @@ def _run_cpu_self_check() -> int:
     portia_cli, gfc_manifest = stress.ensure_portia_cli_binary(), compiled["g>>f>>c"][0]
     with tempfile.TemporaryDirectory(prefix="portia_selfcheck_ckpt_") as tmp_dir:
         in_ckpt, out_ckpt, cart_json = Path(tmp_dir) / "hf_in", Path(tmp_dir) / "hf_out", Path(tmp_dir) / "gfc_cartridge.json"
-        in_ckpt.mkdir(parents=True, exist_ok=True)
-        (in_ckpt / "config.json").write_text(json.dumps({
-            "_name_or_path": "Qwen/Qwen3.5-0.8B", "model_type": "qwen3_5",
-            "text_config": {"num_hidden_layers": 4, "hidden_size": 64, "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "partial_rotary_factor": 0.25},
-        }), encoding="utf-8")
-        (in_ckpt / "tokenizer.json").write_text(json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {}, "merges": []}}), encoding="utf-8")
-        bf16 = lambda t: t.detach().to(torch.bfloat16).contiguous()  # noqa: E731
-        tensors_dict: dict[str, torch.Tensor] = {"lm_head.weight": bf16(mini.lm_head.weight), "model.language_model.norm.weight": bf16(mini.model.norm.weight)}
-        for l_idx, blk in enumerate(mini.model.layers):
-            pfx = f"model.language_model.layers.{l_idx}"
-            tensors_dict.update({
-                f"{pfx}.input_layernorm.weight": bf16(blk.input_layernorm.weight), f"{pfx}.post_attention_layernorm.weight": bf16(blk.post_attention_layernorm.weight),
-                f"{pfx}.self_attn.q_norm.weight": bf16(blk.self_attn.q_norm.weight), f"{pfx}.self_attn.k_norm.weight": bf16(blk.self_attn.k_norm.weight),
-                **{f"{pfx}.mlp.{p}.weight": bf16(getattr(blk.mlp, p).weight) for p in ("gate_proj", "up_proj", "down_proj")},
-                **{f"{pfx}.self_attn.{p}.weight": bf16(getattr(blk.self_attn, p).weight) for p in ("q_proj", "k_proj", "v_proj", "o_proj")},
-            })
-            if hasattr(blk, "linear_attn"):
-                tensors_dict.update({f"{pfx}.linear_attn.{p}.weight": bf16(getattr(blk.linear_attn, p).weight) for p in ("in_proj_a", "in_proj_b", "in_proj_z")})
-                tensors_dict.update({f"{pfx}.linear_attn.A_log": blk.linear_attn.A_log.detach().float().contiguous(), f"{pfx}.linear_attn.dt_bias": blk.linear_attn.dt_bias.detach().float().contiguous()})
-        _save_safetensors_file(tensors_dict, str(in_ckpt / "model.safetensors"))
+        write_mini_qwen_safetensors_ckpt(mini, in_ckpt)
         for mmap_rec in ("d", "b>>f>>c"):
             _, mmap_receipt, _ = compile_organ_recipe(mini, tok, dict(states), mini_splits, 2, mmap_rec, model_id="Qwen/Qwen3.5-0.8B", checkpoint_dir=in_ckpt)
             assert mmap_receipt["guard_within_threshold"] is True
@@ -910,7 +917,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("--out-json", {"type": Path, "default": HERE.parent / "portia_runs" / "six_organ_gpu_lab_report.json"}),
         ("--save-cartridges-dir", {"type": Path, "default": None}), ("--export-recipes", {"nargs": "*", "default": []}),
         ("--circuit-mode", {"choices": list(stress.CIRCUIT_MODES), "default": "latent_circuit"}),
-        ("--sham-reference", {"type": str, "default": "g>>f>>c"}), ("--sham-seed", {"type": int, "default": 20261114}),
+        ("--sham-reference", {"type": str, "default": None, "help": "Reference recipe for sham_c1 (defaults to b>>f>>c, or last requested real recipe)."}), ("--sham-seed", {"type": int, "default": 20261114}),
         ("--nli-model", {"type": str, "default": stress.DEFAULT_NLI_MODEL}), ("--nli-device", {"choices": ["cpu", "cuda"], "default": "cuda"}),
         ("--no-nli", {"action": "store_true"}), ("--skip-capabilities", {"action": "store_true"}), ("--batch-size", {"type": int, "default": 16}),
         ("--device", {"choices": ["auto", "cuda", "mps", "cpu"], "default": "cuda"}), ("--allow-cpu", {"action": "store_true"}),

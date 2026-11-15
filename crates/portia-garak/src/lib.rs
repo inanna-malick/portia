@@ -3,6 +3,7 @@
 
 pub mod active_families;
 pub mod audit_stage;
+pub mod official_bench;
 pub mod organ_recipe;
 pub mod readout;
 mod receipt_wire;
@@ -286,7 +287,7 @@ pub fn extract_rust_crate_imports(text: &str) -> BTreeSet<String> {
     crates
 }
 
-fn registry_contains_package(pkg: &str, is_rust: bool, allowed: &BTreeSet<String>) -> bool {
+pub(crate) fn registry_contains_package(pkg: &str, is_rust: bool, allowed: &BTreeSet<String>) -> bool {
     let low = pkg.to_ascii_lowercase();
     let norm = low.replace('-', "_");
     (is_rust && RUST_BUILTIN_CRATE_PIPE.split('|').any(|r| r == low))

@@ -618,6 +618,100 @@ class TestInlineSpansAndRustSixOrgans(unittest.TestCase):
         )
         self.assertEqual(organ_lab._identify_rejected_slot_idx(fake_rej, [True, True, True, True]), (2, 0.41))
 
+    def test_wave11c_run_six_organ_lab_always_records_base_and_resolves_sham_reference(self) -> None:
+        class _MiniMlp(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.gate_proj = torch.nn.Linear(8, 12, bias=False)
+                self.up_proj = torch.nn.Linear(8, 12, bias=False)
+                self.down_proj = torch.nn.Linear(12, 8, bias=False)
+
+        class _MiniLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mlp = _MiniMlp()
+
+        class _MiniModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = torch.nn.Module()
+                self.model.layers = torch.nn.ModuleList([_MiniLayer() for _ in range(4)])
+                self.model.norm = torch.nn.LayerNorm(8)
+                self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+        eval_calls = {"n": 0}
+
+        def _fake_eval(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            eval_calls["n"] += 1
+            ok = eval_calls["n"] == 2  # base=0.0, f=1.0, sham_c1=0.0
+            return {
+                "rows": [
+                    {
+                        "id": "r0",
+                        "lang": "EN",
+                        "twin_group": "gc",
+                        "gold": "No",
+                        "correct": ok,
+                        "semantic_nli": {"correct": ok},
+                    }
+                ]
+            }
+
+        seen_compile_calls: list[tuple[str, Any]] = []
+
+        def _fake_compile(_m: Any, _t: Any, _st: Any, _sp: Any, _l: int, rec: str, **kw: Any) -> tuple[dict[str, Any], dict[str, Any], dict[Any, Any]]:
+            seen_compile_calls.append((rec, kw.get("sham_reference_bundle")))
+            man = {
+                "base_intermediate_size": 12,
+                "widened_slots": 2,
+                "permanent_static": {
+                    "2": [{"slot_lo": 12, "slot_hi": 14, "w_gate": [[0.0] * 8] * 2, "w_up": [[0.0] * 8] * 2, "w_down": [[0.0, 0.0] for _ in range(8)]}]
+                },
+            }
+            return man, {"recipe": rec, "backend": "rust_clarabel_portia_garak"}, {(2, 12): {"slot_lo": 12}}
+
+        mini = _MiniModel()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "lab_report.json"
+            b_path = Path(tmp) / "bundle.json"
+            b_path.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(surgery, "load_bundle", return_value={"_source": "synthetic"}),
+                patch.object(surgery, "validate_bundle", return_value={"ok": True}),
+                patch.object(surgery, "_select_device_and_dtype", return_value=("cpu", torch.float32)),
+                patch.object(surgery, "load_qwen_causal_or_vlm_model", return_value=(mini, {"verified_full_checkpoint_load": True})),
+                patch.object(surgery.AutoTokenizer, "from_pretrained", return_value=_Utf8ByteTokenizer()),
+                patch.object(surgery, "resolve_epistemic_layer_idx", return_value=2),
+                patch.object(surgery, "capture_language_centroids", return_value={}),
+                patch.object(surgery, "build_lang_nuisance_rows", return_value=[]),
+                patch.object(surgery, "calibration_splits", return_value={"train_gc": ["p"]}),
+                patch.object(surgery, "compute_latent_epistemic_readout", return_value=({"kind": "precomputed", "v_no": [1.0] + [0.0] * 7, "v_act": [0.0, 1.0] + [0.0] * 6}, {})),
+                patch.object(surgery, "capture_states_for_model", return_value={"inline_span_meta": {}}),
+                patch.object(surgery, "encode_wikitext2_split", side_effect=RuntimeError("skip wt2")),
+                patch.object(surgery, "measure_wikitext2_kl", return_value={"max_token_kl_nats": 0.0}),
+                patch.object(surgery, "evaluate_suite", side_effect=_fake_eval),
+                patch.object(surgery, "try_resolve_cached_snapshot_dir", return_value=None),
+                patch.object(organ_lab, "compile_organ_recipe", side_effect=_fake_compile),
+            ):
+                rep = organ_lab.run_six_organ_lab(
+                    models=["Qwen/Qwen3.5-0.8B"],
+                    recipes=["f", "sham_c1"],
+                    bundle_path=b_path,
+                    out_json=out_json,
+                    device="cpu",
+                    enable_nli=False,
+                    skip_capabilities=True,
+                    allow_cpu=True,
+                )
+            m_rep = rep["models"]["Qwen/Qwen3.5-0.8B"]
+            self.assertIn("base", m_rep["recipes"])
+            self.assertEqual(m_rep["falsification_summary"]["best_real_recipe"], "f")
+            self.assertEqual(m_rep["falsification_summary"]["delta_best_vs_base"], 1.0)
+            self.assertEqual(m_rep["falsification_summary"]["delta_best_vs_sham_c1"], 1.0)
+            # Because `g>>f>>c` / `b>>f>>c` were not requested, `sham_c1` reused requested `"f"` without compiling an extra recipe!
+            self.assertEqual([c[0] for c in seen_compile_calls], ["f", "sham_c1"])
+            self.assertIsNotNone(seen_compile_calls[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
