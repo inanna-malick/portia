@@ -2,6 +2,7 @@
 //! and extended-grapheme-cluster line-editing operations (`Ctrl+A`, `Ctrl+E`, `Ctrl+U`, `Ctrl+W`,
 //! `Left`, `Right`, `Backspace`, `Delete`, bracketed paste).
 
+use portia_rpc::sanitize_terminal_single_line;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Single-line UTF-8 text + extended-grapheme-boundary byte cursor for the TUI composer.
@@ -28,45 +29,63 @@ impl ComposerBuffer {
     }
 
     pub fn set_text_at_end(&mut self, next: String) {
-        self.cursor = next.len();
-        self.text = next;
+        let sanitized = sanitize_terminal_single_line(&next);
+        self.cursor = sanitized.len();
+        self.text = sanitized;
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        let pos = clamp_char_boundary(&self.text, self.cursor);
+        if matches!(ch, '\r' | '\n' | '\t') {
+            let pos = clamp_grapheme_boundary(&self.text, self.cursor);
+            self.text.insert(pos, ' ');
+            self.cursor = clamp_grapheme_boundary(&self.text, pos + 1);
+            return;
+        }
+        if (ch as u32) < 0x20 || ch == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&ch) {
+            self.cursor = clamp_grapheme_boundary(&self.text, self.cursor);
+            return;
+        }
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
         self.text.insert(pos, ch);
-        self.cursor = pos + ch.len_utf8();
+        let raw_next = pos + ch.len_utf8();
+        self.cursor = if is_grapheme_boundary(&self.text, raw_next) {
+            raw_next
+        } else {
+            next_grapheme_boundary(&self.text, pos)
+        };
     }
 
     pub fn insert_pasted(&mut self, pasted: &str) {
-        let normalized: String = pasted
-            .chars()
-            .map(|c| {
-                if matches!(c, '\r' | '\n' | '\t') {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let pos = clamp_char_boundary(&self.text, self.cursor);
+        let normalized = sanitize_terminal_single_line(pasted);
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
+        if normalized.is_empty() {
+            self.cursor = pos;
+            return;
+        }
         self.text.insert_str(pos, &normalized);
-        self.cursor = pos + normalized.len();
+        let raw_next = pos + normalized.len();
+        self.cursor = if is_grapheme_boundary(&self.text, raw_next) {
+            raw_next
+        } else {
+            clamp_grapheme_boundary(&self.text, raw_next)
+        };
     }
 
     pub fn backspace(&mut self) {
-        let pos = clamp_char_boundary(&self.text, self.cursor);
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
         if pos == 0 {
+            self.cursor = 0;
             return;
         }
         let prev = prev_grapheme_boundary(&self.text, pos);
         self.text.replace_range(prev..pos, "");
-        self.cursor = prev;
+        self.cursor = clamp_grapheme_boundary(&self.text, prev);
     }
 
     pub fn delete_forward(&mut self) {
-        let pos = clamp_char_boundary(&self.text, self.cursor);
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
         if pos >= self.text.len() {
+            self.cursor = self.text.len();
             return;
         }
         let next = next_grapheme_boundary(&self.text, pos);
@@ -75,17 +94,21 @@ impl ComposerBuffer {
     }
 
     pub fn move_left(&mut self) {
-        let pos = clamp_char_boundary(&self.text, self.cursor);
-        if pos > 0 {
-            self.cursor = prev_grapheme_boundary(&self.text, pos);
-        }
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
+        self.cursor = if pos > 0 {
+            prev_grapheme_boundary(&self.text, pos)
+        } else {
+            0
+        };
     }
 
     pub fn move_right(&mut self) {
-        let pos = clamp_char_boundary(&self.text, self.cursor);
-        if pos < self.text.len() {
-            self.cursor = next_grapheme_boundary(&self.text, pos);
-        }
+        let pos = clamp_grapheme_boundary(&self.text, self.cursor);
+        self.cursor = if pos < self.text.len() {
+            next_grapheme_boundary(&self.text, pos)
+        } else {
+            self.text.len()
+        };
     }
 
     pub fn move_home(&mut self) {
@@ -186,6 +209,18 @@ fn clamp_char_boundary(text: &str, byte_offset: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+/// Return `true` iff `byte_offset` lies on an extended grapheme cluster boundary of `text`.
+#[must_use]
+pub fn is_grapheme_boundary(text: &str, byte_offset: usize) -> bool {
+    if byte_offset == 0 || byte_offset == text.len() {
+        return true;
+    }
+    if byte_offset > text.len() || !text.is_char_boundary(byte_offset) {
+        return false;
+    }
+    text.grapheme_indices(true).any(|(idx, _)| idx == byte_offset)
 }
 
 pub(crate) fn clamp_grapheme_boundary(text: &str, byte_offset: usize) -> usize {

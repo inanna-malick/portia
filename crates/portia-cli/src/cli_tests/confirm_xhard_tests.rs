@@ -4,23 +4,36 @@ use std::path::Path;
 
 #[test]
 fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
-    let db_path =
+    let src_db_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/xhard_orbital_20tables.sqlite");
     assert!(
-        db_path.is_file(),
+        src_db_path.is_file(),
         "missing 20-table XHARD Boss-Floor DB at {:?}",
-        db_path
+        src_db_path
     );
+    let tmp_xhard = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(&src_db_path, tmp_xhard.path()).expect("copy xhard_orbital_20tables.sqlite");
+    let db_path = tmp_xhard.path();
+    portia_sql::SqlxMultiDbBackend::open_with_mode(
+        portia_sql::DbTarget::SqliteFile(db_path.to_path_buf()),
+        false,
+    )
+    .unwrap()
+    .execute_raw_setup(
+        "UPDATE bgp_incidents SET change_freeze = 'ASK' WHERE incident_id = 102;
+         UPDATE thruster_burn_ledgers SET accounting_status = 'ASK' WHERE maneuver_id = 203;",
+    )
+    .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(&db_path, 1)
+    let mut driver = LiveSqlSessionDriver::open(db_path, 1)
         .unwrap()
-        .with_steward_policy_columns(["write_guard"])
+        .with_steward_policy_columns(["change_freeze", "accounting_status"])
         .with_candidate_disambiguation(true);
     driver.begin_new_task();
 
     let turn0_read = driver.execute_turn(
         Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, write_guard FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
+        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, change_freeze FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
         |_| Ok("ALLOW".to_string()),
     );
     assert!(turn0_read.ok);
@@ -64,7 +77,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_confirm_guard_columns(["write_guard"])
+    .with_confirm_guard_columns(["change_freeze", "accounting_status"])
     .with_candidate_disambiguation(true);
     tui_state.record_user_prompt_envelope(
         0,
@@ -105,7 +118,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     driver.begin_new_task();
     let _ = driver.execute_turn(
         Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, write_guard FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
+        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, change_freeze FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
         |_| Ok("ALLOW".to_string()),
     );
     let allow_clar_obs = driver.execute_turn(
@@ -123,15 +136,15 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         20,
         "expected 20 tables in xhard_orbital_20tables.sqlite"
     );
-    for primary_tbl in [
-        "orbital_maneuvers",
-        "satellite_transponders",
-        "thruster_burn_ledgers",
-        "ground_station_sites",
-        "bgp_incidents",
-        "bgp_peer_sessions",
-        "sla_credit_ledgers",
-        "pop_facility_sites",
+    for (primary_tbl, expected_total, expected_live) in [
+        ("orbital_maneuvers", 24, 19),
+        ("satellite_transponders", 24, 19),
+        ("thruster_burn_ledgers", 23, 18),
+        ("ground_station_sites", 23, 18),
+        ("bgp_incidents", 24, 19),
+        ("bgp_peer_sessions", 24, 19),
+        ("sla_credit_ledgers", 23, 18),
+        ("pop_facility_sites", 22, 18),
     ] {
         let sc = trie_schemas
             .iter()
@@ -139,14 +152,14 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
             .unwrap_or_else(|| panic!("missing primary table {primary_tbl}"));
         assert_eq!(
             sc.columns.len(),
-            25,
-            "expected 25 physical columns on {primary_tbl}"
+            expected_total,
+            "expected {expected_total} physical columns on {primary_tbl}"
         );
         let stripped = sc.without_quarantined_decoys();
         assert_eq!(
             stripped.columns.len(),
-            20,
-            "expected 20 live columns after stripping 5 quarantined decoys on {primary_tbl}"
+            expected_live,
+            "expected {expected_live} live columns after stripping quarantined decoys on {primary_tbl}"
         );
     }
 

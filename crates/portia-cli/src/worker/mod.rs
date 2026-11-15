@@ -49,14 +49,28 @@ pub fn resolve_default_worker_argv(
     Ok((resolved_py, args))
 }
 
+/// Quote one argv token for POSIX `sh -c` execution (`'...'` with `'` escaped as `'\''`).
+#[must_use]
+pub fn posix_shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+'))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
 pub fn resolve_default_worker_command(
     model: &str,
     cartridge: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
     let (python_bin, args) = resolve_default_worker_argv(model, cartridge)?;
-    let mut parts = vec![python_bin];
-    for a in args {
-        parts.push(if a.starts_with("--") { a } else { format!("{a:?}") });
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(posix_shell_quote(&python_bin));
+    for a in &args {
+        parts.push(posix_shell_quote(a));
     }
     Ok(parts.join(" "))
 }

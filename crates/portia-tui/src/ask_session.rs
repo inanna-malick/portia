@@ -190,11 +190,7 @@ impl ActiveAskSession {
     }
 }
 
-#[must_use]
-pub fn is_escape_choice(opt: &str) -> bool {
-    let lower = opt.trim().to_ascii_lowercase();
-    lower.starts_with("none of the above") || lower.starts_with("other")
-}
+pub use portia_rpc::is_escape_choice;
 
 fn resolve_permission_option(opt: &str, custom_text_mode: &mut bool) -> Option<String> {
     if is_escape_choice(opt) {

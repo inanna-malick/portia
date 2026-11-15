@@ -1,6 +1,7 @@
 //! `Qwen3.5` BPE control-token badge extraction and inline raw-trace annotations (`Ctrl+T`).
 
 use super::ContextSpanKind;
+use iocraft::prelude::{Color, MixedTextContent};
 use portia_core::bpe::{
     TOKEN_IM_END, TOKEN_IM_START, TOKEN_THINK_CLOSE, TOKEN_THINK_OPEN, TURN_PREFIX_MODE_OPEN_IDS,
 };
@@ -262,4 +263,55 @@ pub fn annotate_raw_text_with_control_tokens(raw: &str, show_ids: bool) -> Strin
         s = s.replace(pat, &rep);
     }
     s.replace('\n', "«198:\\n»\n")
+}
+
+/// Build collision-free styled spans for one raw line in `RawTokenTrace`, keeping literal user
+/// `'«'` / `'»'` characters unstyled while highlighting genuine BPE control-token badges in cyan.
+pub(crate) fn build_inline_control_token_line_spans(
+    indent: &str,
+    raw_line: &str,
+    has_trailing_newline: bool,
+) -> Vec<MixedTextContent> {
+    let mode_word_tid = TURN_PREFIX_MODE_OPEN_IDS[1];
+    let patterns: [(&str, String); 6] = [
+        ("<|im_start|>", format!("«{TOKEN_IM_START}:<|im_start|>»")),
+        ("<|im_end|>", format!("«{TOKEN_IM_END}:<|im_end|>»")),
+        ("<think>", format!("«{TOKEN_THINK_OPEN}:<think>»")),
+        ("</think>", format!("«{TOKEN_THINK_CLOSE}:</think>»")),
+        ("[MODE:", format!("«58:[»«{mode_word_tid}:MODE»«25::»")),
+        ("Plan:", "«19860:Plan»«25::»".to_string()),
+    ];
+    let mut spans = Vec::new();
+    let mut plain_buf = String::from(indent);
+    let mut rest = raw_line;
+    while !rest.is_empty() {
+        let earliest = patterns
+            .iter()
+            .enumerate()
+            .filter_map(|(p_idx, (pat, _))| rest.find(pat).map(|pos| (pos, p_idx)))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((pos, p_idx)) = earliest else {
+            plain_buf.push_str(rest);
+            break;
+        };
+        if pos > 0 {
+            plain_buf.push_str(&rest[..pos]);
+        }
+        if !plain_buf.is_empty() {
+            spans.push(MixedTextContent::new(std::mem::take(&mut plain_buf)));
+        }
+        let (pat, badge) = &patterns[p_idx];
+        spans.push(MixedTextContent::new(badge.clone()).color(Color::Cyan));
+        rest = &rest[pos + pat.len()..];
+    }
+    if !plain_buf.is_empty() {
+        spans.push(MixedTextContent::new(plain_buf));
+    }
+    if has_trailing_newline {
+        spans.push(MixedTextContent::new("«198:\\n»").color(Color::Cyan));
+    }
+    if spans.is_empty() {
+        spans.push(MixedTextContent::new(indent));
+    }
+    spans
 }

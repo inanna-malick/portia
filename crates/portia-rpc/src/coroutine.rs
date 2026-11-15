@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 use portia_core::Mode;
 use portia_runtime::{
     AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
-    EpisodeYield, RunCompletionState, SessionResetPolicy,
+    EpisodeYield, RunCompletionState, SessionResetPolicy, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use serde_json::Value;
 
@@ -90,13 +90,13 @@ impl ManagedSqlSession {
 
         let config = EpisodeConfig {
             max_turns,
-            max_tokens_per_turn: 512,
+            max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
             reset_policy: if reset_kv {
                 SessionResetPolicy::ResetModelAndEnvSession
             } else {
                 SessionResetPolicy::PreserveWarmSessionKv
             },
-            ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+            ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
             capture: CaptureRequest::none(),
             base_ui_turn_index,
         };

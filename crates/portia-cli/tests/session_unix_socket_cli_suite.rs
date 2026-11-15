@@ -98,13 +98,31 @@ impl Drop for DaemonGuard {
                 .arg("shutdown-daemon")
                 .output();
         }
+        let _ = std::fs::remove_file(&self.sock);
+        let mut lock1 = self.sock.as_os_str().to_os_string();
+        lock1.push(".lock");
+        let _ = std::fs::remove_file(std::path::PathBuf::from(lock1));
+        let mut lock2 = self.sock.as_os_str().to_os_string();
+        lock2.push(".spawn.lock");
+        let _ = std::fs::remove_file(std::path::PathBuf::from(lock2));
     }
 }
 
 #[test]
 fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle() {
     let td = tempfile::tempdir().unwrap();
-    let sock = td.path().join("portia-cli-e2e.sock");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let sock = std::path::PathBuf::from(format!(
+        "/tmp/prt-e2e-{}-{nanos}.sock",
+        std::process::id()
+    ));
+    assert!(
+        sock.as_os_str().as_encoded_bytes().len() <= 60,
+        "test socket path must stay well under Darwin 103-byte SUN_LEN ceiling"
+    );
     let _guard = DaemonGuard { sock: sock.clone() };
 
     let worker_py = td.path().join("mock_unix_worker.py");

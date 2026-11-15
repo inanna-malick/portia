@@ -152,8 +152,8 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             let spawn_cfg = DaemonSpawnConfig {
                 default_model: model.clone(),
                 default_cartridge: cartridge.clone(),
-                worker_cmd,
-                model_family,
+                worker_cmd: worker_cmd.clone(),
+                model_family: model_family.clone(),
                 allow_cartridge_model_mismatch,
             };
             ensure_daemon_listening_or_spawn(&sock_path, &spawn_cfg)?;
@@ -169,6 +169,9 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 max_turns,
                 max_write_rows,
                 capture_layer,
+                worker_cmd,
+                model_family,
+                allow_cartridge_model_mismatch: allow_cartridge_model_mismatch.then_some(true),
             })?;
             let out = rpc_call_unix_socket(&sock_path, "session.open", params)?;
             print_pretty_json(&out)

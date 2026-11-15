@@ -112,8 +112,12 @@ pub fn PortiaTuiApp(
                 *cursor = idx;
             }
             if let Some(ans) = session.resolve_enter_choice() {
-                let _ = session.reply_tx.try_send(Some(ans));
-                *guard = None;
+                if !matches!(
+                    session.reply_tx.try_send(Some(ans)),
+                    Err(smol::channel::TrySendError::Full(_))
+                ) {
+                    *guard = None;
+                }
             }
         }
     });
@@ -144,8 +148,12 @@ pub fn PortiaTuiApp(
         let mut guard = ask_state.write();
         if let Some(session) = guard.as_mut() {
             if let Some(ans) = session.resolve_enter_choice() {
-                let _ = session.reply_tx.try_send(Some(ans));
-                *guard = None;
+                if !matches!(
+                    session.reply_tx.try_send(Some(ans)),
+                    Err(smol::channel::TrySendError::Full(_))
+                ) {
+                    *guard = None;
+                }
             }
         }
     });

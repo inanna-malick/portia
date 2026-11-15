@@ -58,10 +58,12 @@ pub fn confirm_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
     } else if state.has_pending_confirm_ask_row() {
         ("CONFIRM: ASK PENDING".to_string(), Color::Yellow)
     } else if !state.confirm_guard_columns.is_empty() {
-        (
-            format!("WRITE-GUARD: {}", state.confirm_guard_columns.join(",")),
-            Color::Yellow,
-        )
+        let cols: Vec<String> = state
+            .confirm_guard_columns
+            .iter()
+            .map(|c| portia_rpc::sanitize_terminal_single_line(c))
+            .collect();
+        (format!("WRITE-GUARD: {}", cols.join(",")), Color::Yellow)
     } else {
         ("READ/WRITE".to_string(), Color::Green)
     }
@@ -73,7 +75,7 @@ pub fn build_left_pane_title(state: &TwoPaneTuiState) -> String {
     match state.effective_sidebar_mode() {
         SidebarMode::RawTokenTrace => "PANE 1: INTERACTION & SQLITE ENGINE".to_string(),
         SidebarMode::Hidden => {
-            let base = db_basename(&state.db_path);
+            let base = portia_rpc::sanitize_terminal_single_line(db_basename(&state.db_path));
             format!("Workspace · {base}")
         }
     }
@@ -94,7 +96,9 @@ pub fn build_right_pane_title(state: &TwoPaneTuiState) -> (String, Color) {
 /// Build the 1-line title / keybinding hint bar on the composer dock.
 #[must_use]
 pub fn build_prompt_bar_title(state: &TwoPaneTuiState, active_label: Option<&str>) -> String {
-    let prefix = active_label
+    let safe_label = active_label.map(portia_rpc::sanitize_terminal_single_line);
+    let prefix = safe_label
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(if state.is_streaming {
@@ -125,7 +129,7 @@ pub struct HeaderStatusBarProps {
 pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'static>> {
     let state = &props.state;
     let mode = state.effective_sidebar_mode();
-    let base = db_basename(&state.db_path);
+    let base = portia_rpc::sanitize_terminal_single_line(db_basename(&state.db_path));
     let scale = state.model_scale_spec();
     let tbl_count = state.tables.len();
     let tbl_noun = if tbl_count == 1 { "table" } else { "tables" };

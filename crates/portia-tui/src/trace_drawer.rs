@@ -1,34 +1,15 @@
 //! Power-user BPE token & `CartridgeBank` boundary inspector (`SidebarMode::RawTokenTrace`, `Ctrl+T` / `/trace`).
 
+use super::tokens::build_inline_control_token_line_spans;
 pub use super::trace_epochs::{
     coalesce_cartridge_epochs, coalesce_cartridge_epochs_for_scale,
     summarize_loaded_cartridge_rack, CartridgeEpoch, LoadedCartridgeBankCard,
 };
-use super::{annotate_raw_text_with_control_tokens, ContextSpanKind, TwoPaneTuiState};
+use super::{ContextSpanKind, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode};
-
-fn style_control_token_spans(text: &str) -> Vec<MixedTextContent> {
-    let (mut spans, mut rest) = (Vec::new(), text);
-    while let Some(open_idx) = rest.find('«') {
-        if open_idx > 0 {
-            spans.push(MixedTextContent::new(&rest[..open_idx]));
-        }
-        let after_open = &rest[open_idx..];
-        let Some(close_rel) = after_open.find('»') else {
-            spans.push(MixedTextContent::new(after_open));
-            return spans;
-        };
-        let badge_end = close_rel + '»'.len_utf8();
-        spans.push(MixedTextContent::new(&after_open[..badge_end]).color(Color::Cyan));
-        rest = &after_open[badge_end..];
-    }
-    if !rest.is_empty() || spans.is_empty() {
-        spans.push(MixedTextContent::new(rest));
-    }
-    spans
-}
+use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
 
 /// Build styled [`MixedTextContent`] lines for `SidebarMode::RawTokenTrace` (`PANE 2: CONTEXT WINDOW`).
 #[must_use]
@@ -38,6 +19,7 @@ pub fn build_right_context_window_lines(
 ) -> Vec<Vec<MixedTextContent>> {
     let scale = state.model_scale_spec();
     let sep_w = inner_width.saturating_sub(2).max(20);
+    let safe_bundle = sanitize_terminal_single_line(&state.cartridge_label);
 
     let mut lines = vec![
         vec![
@@ -53,10 +35,9 @@ pub fn build_right_context_window_lines(
             .color(Color::White),
         ],
         vec![MixedTextContent::new(format!(
-            "Rack: OrientTrunk {} · ModePayload {} · Bundle: {}",
+            "Rack: OrientTrunk {} · ModePayload {} · Bundle: {safe_bundle}",
             scale.format_orient_slots(),
             scale.format_payload_slots(),
-            state.cartridge_label
         ))
         .color(Color::Grey)],
         vec![MixedTextContent::new("─".repeat(sep_w)).color(Color::Grey)],
@@ -71,48 +52,44 @@ pub fn build_right_context_window_lines(
     }
 
     for ep in &coalesce_cartridge_epochs_for_scale(&state.context_spans, &scale) {
+        let safe_reason = sanitize_terminal_single_line(&ep.mount_reason);
         let banner = match (ep.previous_bank, ep.bank) {
             (None, CartridgeBank::Base) => format!(
-                "──[>> LOADED Base W_0 ({} SwiGLU + {} DeltaNet + {} GQA) @ tok {:04}: {}]──",
+                "──[>> LOADED Base W_0 ({} SwiGLU + {} DeltaNet + {} GQA) @ tok {:04}: {safe_reason}]──",
                 scale.base_intermediate_size,
                 scale.deltanet_layers,
                 scale.gqa_layers,
                 ep.token_start,
-                ep.mount_reason
             ),
             (Some(from), CartridgeBank::OrientTrunk) => format!(
-                "──[>> SWAPPED {from:?} ──> OrientTrunk ({}) @ tok {:04}: {}]──",
+                "──[>> SWAPPED {from:?} ──> OrientTrunk ({}) @ tok {:04}: {safe_reason}]──",
                 scale.format_orient_slots(),
                 ep.token_start,
-                ep.mount_reason
             ),
             (Some(from), CartridgeBank::ModePlan(m)) => format!(
-                "──[>> SWAPPED {from:?} ──> ModePlan({}) ({}) @ tok {:04}: {}]──",
+                "──[>> SWAPPED {from:?} ──> ModePlan({}) ({}) @ tok {:04}: {safe_reason}]──",
                 m.as_str(),
                 scale.format_payload_slots(),
                 ep.token_start,
-                ep.mount_reason
             ),
             (Some(from), CartridgeBank::ModePayload(m)) => format!(
-                "──[>> SWAPPED {from:?} ──> ModePayload({}) ({}) @ tok {:04}: {}]──",
+                "──[>> SWAPPED {from:?} ──> ModePayload({}) ({}) @ tok {:04}: {safe_reason}]──",
                 m.as_str(),
                 scale.format_payload_slots(),
                 ep.token_start,
-                ep.mount_reason
             ),
             (Some(from), CartridgeBank::PrefillSegment(seg)) => format!(
-                "──[>> SWAPPED {from:?} ──> {} (ASID Prefill) @ tok {:04}: {}]──",
+                "──[>> SWAPPED {from:?} ──> {} (ASID Prefill) @ tok {:04}: {safe_reason}]──",
                 seg.wire_key(),
                 ep.token_start,
-                ep.mount_reason
             ),
             (Some(from), CartridgeBank::Base) => format!(
-                "──[<< DETACHED {from:?} ──> Base W_0 @ tok {:04}: {}]──",
-                ep.token_start, ep.mount_reason
+                "──[<< DETACHED {from:?} ──> Base W_0 @ tok {:04}: {safe_reason}]──",
+                ep.token_start,
             ),
             (None, other) => format!(
-                "──[>> LOADED {other:?} @ tok {:04}: {}]──",
-                ep.token_start, ep.mount_reason
+                "──[>> LOADED {other:?} @ tok {:04}: {safe_reason}]──",
+                ep.token_start,
             ),
         };
         lines.push(vec![MixedTextContent::new(banner)
@@ -137,16 +114,23 @@ pub fn build_right_context_window_lines(
             }
             epoch_text.push_str(&span.raw_text);
         }
-        let rendered =
-            annotate_raw_text_with_control_tokens(&epoch_text, state.show_inline_token_ids);
-        for (line_idx, raw_line) in rendered.lines().filter(|l| !l.is_empty()).enumerate() {
-            let indented = format!("  {raw_line}");
+        let sanitized_epoch = sanitize_terminal_text(&epoch_text);
+        let mut emitted = 0usize;
+        for chunk in sanitized_epoch.split_inclusive('\n') {
+            let has_nl = chunk.ends_with('\n');
+            let raw_line = chunk.strip_suffix('\n').unwrap_or(chunk);
+            if raw_line.is_empty() && !has_nl {
+                continue;
+            }
+            if raw_line.is_empty() && !state.show_inline_token_ids {
+                continue;
+            }
             let mut spans = if state.show_inline_token_ids {
-                style_control_token_spans(&indented)
+                build_inline_control_token_line_spans("  ", raw_line, has_nl)
             } else {
-                vec![MixedTextContent::new(indented)]
+                vec![MixedTextContent::new(format!("  {raw_line}"))]
             };
-            if line_idx == 0 {
+            if emitted == 0 {
                 if let Some(note) = &router_note {
                     spans.push(
                         MixedTextContent::new(note.clone())
@@ -155,6 +139,7 @@ pub fn build_right_context_window_lines(
                     );
                 }
             }
+            emitted += 1;
             lines.push(spans);
         }
     }

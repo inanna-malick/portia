@@ -2,6 +2,7 @@
 //! expanded vertical record cards (`─[ RECORD k ]─`) for SQL observations.
 
 use iocraft::prelude::{Color, MixedTextContent, Weight};
+use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
 use portia_sql::DriverObservation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -19,34 +20,15 @@ pub(super) struct FormattedCell {
     pub(super) kind: CellKind,
 }
 
-/// Strip terminal escape / C0 / C1 control characters (preserving `\n` and `\t`) so untrusted
-/// database cells or error strings can never inject CSI / OSC-52 sequences into the terminal.
+/// Strip terminal escape sequences (CSI / OSC-52 / Fe) and C0 / DEL / C1 control characters
+/// (preserving `\n` and `\t`) via [`portia_rpc::sanitize_terminal_text`] (`G_Trust`).
 #[must_use]
 pub fn strip_terminal_control_chars(raw: &str) -> String {
-    raw.chars()
-        .filter(|&ch| {
-            ch == '\n'
-                || ch == '\t'
-                || (!ch.is_ascii_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
-        })
-        .collect()
+    sanitize_terminal_text(raw)
 }
 
 pub(super) fn sanitize_single_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = false;
-    for ch in raw.chars() {
-        if matches!(ch, '\n' | '\r' | '\t') {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else if !ch.is_ascii_control() && !('\u{0080}'..='\u{009f}').contains(&ch) {
-            prev_ws = false;
-            out.push(ch);
-        }
-    }
-    out
+    sanitize_terminal_single_line(raw)
 }
 
 pub(super) fn format_sql_value(val: &serde_json::Value, single_line: bool) -> FormattedCell {
@@ -96,7 +78,10 @@ pub fn truncate_display_width(text: &str, max_width: usize) -> (String, usize) {
         return (String::new(), 0);
     }
     let ell_w = UnicodeWidthChar::width('…').unwrap_or(1);
-    if max_width <= ell_w {
+    if max_width < ell_w {
+        return (".".repeat(max_width), max_width);
+    }
+    if max_width == ell_w {
         return ("…".to_string(), ell_w);
     }
     let target = max_width - ell_w;

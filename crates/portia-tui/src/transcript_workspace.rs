@@ -10,6 +10,7 @@ use super::transcript_view::{normalize_plan_text, TranscriptLine};
 use super::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
+use portia_rpc::{is_escape_choice, sanitize_terminal_single_line, sanitize_terminal_text};
 use portia_sql::{
     extract_ask_interaction_mode, format_ask_payload_for_display, AskInteractionMode,
     CoroutineStepEffect,
@@ -33,15 +34,16 @@ fn push_workspace_gui_card(
     choices: &[String],
     out: &mut Vec<TranscriptLine>,
 ) {
-    let has_lead = !lead_in.is_empty()
-        && !lead_in.ends_with('?')
-        && extract_ask_interaction_mode(lead_in).is_none();
+    let clean_lead = sanitize_terminal_text(lead_in);
+    let has_lead = !clean_lead.trim().is_empty()
+        && !clean_lead.trim().ends_with('?')
+        && extract_ask_interaction_mode(&clean_lead).is_none();
     if has_lead {
-        for block in format_user_prose_blocks(lead_in, false) {
+        for block in format_user_prose_blocks(&clean_lead, false) {
             out.push(TranscriptLine::wrapped(block));
         }
     } else {
-        let clean_q = strip_wire_route_tags(question);
+        let clean_q = sanitize_terminal_text(&strip_wire_route_tags(question));
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
             format!("  {clean_q}"),
         )
@@ -54,12 +56,15 @@ fn push_workspace_gui_card(
     .color(Color::Yellow)
     .weight(Weight::Bold)]));
     for opt in choices {
-        let is_escape =
-            opt.to_ascii_lowercase().starts_with("none of the above") || opt.starts_with("Other");
-        let color = if is_escape { Color::Grey } else { Color::Cyan };
+        let clean_opt = sanitize_terminal_single_line(opt);
+        let color = if is_escape_choice(&clean_opt) {
+            Color::Grey
+        } else {
+            Color::Cyan
+        };
         out.push(TranscriptLine::wrapped(vec![
             MixedTextContent::new("    • ").color(color),
-            MixedTextContent::new(opt.clone()).color(color),
+            MixedTextContent::new(clean_opt).color(color),
         ]));
     }
 }
@@ -70,7 +75,8 @@ pub(super) fn build_clean_workspace_lines(
 ) -> Vec<TranscriptLine> {
     let mut out = Vec::new();
     let sep_w = inner_width.saturating_sub(2).max(20);
-    let base = db_basename(&state.db_path);
+    let base = sanitize_terminal_single_line(db_basename(&state.db_path));
+    let safe_cart = sanitize_terminal_single_line(&state.cartridge_label);
     let scale = state.model_scale_spec();
 
     if state.interactions.is_empty() {
@@ -87,10 +93,9 @@ pub(super) fn build_clean_workspace_lines(
                 .color(Color::Magenta)
                 .weight(Weight::Bold),
             MixedTextContent::new(format!(
-                "({} · {}) · Cartridge: {}",
+                "({} · {}) · Cartridge: {safe_cart}",
                 scale.canonical_family,
                 scale.format_architecture_summary(),
-                state.cartridge_label
             ))
             .color(Color::Grey),
         ]));
@@ -99,7 +104,13 @@ pub(super) fn build_clean_workspace_lines(
                 .tables
                 .iter()
                 .take(4)
-                .map(|t| format!("{} ({})", t.table_name, t.row_count))
+                .map(|t| {
+                    format!(
+                        "{} ({})",
+                        sanitize_terminal_single_line(&t.table_name),
+                        t.row_count
+                    )
+                })
                 .collect();
             out.push(TranscriptLine::wrapped(vec![
                 MixedTextContent::new("Tables: ").color(Color::Grey),
@@ -120,7 +131,7 @@ pub(super) fn build_clean_workspace_lines(
     for item in &state.interactions {
         match item {
             InteractionItem::UserPrompt { user_text, .. } => {
-                let cleaned_user = strip_wire_route_tags(user_text);
+                let cleaned_user = sanitize_terminal_text(&strip_wire_route_tags(user_text));
                 out.push(TranscriptLine::wrapped(vec![
                     MixedTextContent::new("❯ ")
                         .color(Color::Cyan)
@@ -158,12 +169,14 @@ pub(super) fn build_clean_workspace_lines(
                 render_workspace_observation(state, observation, inner_width, &mut out);
             }
             InteractionItem::HarnessNote { title, detail } => {
+                let safe_title = sanitize_terminal_single_line(title);
                 out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                    format!("  ℹ {title}"),
+                    format!("  ℹ {safe_title}"),
                 )
                 .color(Color::Yellow)
                 .weight(Weight::Bold)]));
-                for dl in detail.lines().filter(|l| !l.trim().is_empty()) {
+                let safe_detail = sanitize_terminal_text(detail);
+                for dl in safe_detail.lines().filter(|l| !l.trim().is_empty()) {
                     out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
                         format!("    {}", dl.trim()),
                     )
@@ -183,10 +196,12 @@ fn render_workspace_observation(
     out: &mut Vec<TranscriptLine>,
 ) {
     if !observation.ok {
-        let err_msg = observation
-            .error
-            .as_deref()
-            .unwrap_or("SQL execution failed");
+        let err_msg = sanitize_terminal_text(
+            observation
+                .error
+                .as_deref()
+                .unwrap_or("SQL execution failed"),
+        );
         out.push(TranscriptLine::wrapped(vec![
             MixedTextContent::new("  ✗ Error: ")
                 .color(Color::Red)
@@ -195,9 +210,10 @@ fn render_workspace_observation(
         ]));
     } else if observation.mode == Mode::Ask {
         if let Some(msg) = &observation.message {
+            let safe_msg = sanitize_terminal_text(msg);
             out.push(TranscriptLine::wrapped(vec![
                 MixedTextContent::new("  ↳ Reply: ").color(Color::Cyan),
-                MixedTextContent::new(msg)
+                MixedTextContent::new(safe_msg)
                     .color(Color::White)
                     .weight(Weight::Bold),
             ]));

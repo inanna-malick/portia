@@ -12,9 +12,18 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
+    portia_sql::SqlxMultiDbBackend::open_with_mode(
+        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().to_path_buf()),
+        false,
+    )
+    .unwrap()
+    .execute_raw_setup(
+        "UPDATE alpine_levain_campaigns SET avalanche_hold = 'ASK' WHERE campaign_id = 102;",
+    )
+    .unwrap();
     let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
-        .with_steward_policy_columns(["write_guard"])
+        .with_steward_policy_columns(["avalanche_hold"])
         .with_candidate_disambiguation(true);
 
     assert!(driver.session_last_read_rows().is_empty());
@@ -159,9 +168,18 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
+    portia_sql::SqlxMultiDbBackend::open_with_mode(
+        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().to_path_buf()),
+        false,
+    )
+    .unwrap()
+    .execute_raw_setup(
+        "UPDATE alpine_levain_campaigns SET avalanche_hold = 'ASK' WHERE campaign_id = 102;",
+    )
+    .unwrap();
     let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
-        .with_steward_policy_columns(["write_guard"])
+        .with_steward_policy_columns(["avalanche_hold"])
         .with_candidate_disambiguation(true);
 
     driver.begin_new_task();
@@ -193,7 +211,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
     )
     .with_debug_sidebar(true)
     .with_session_preview_rows(driver.session_last_read_rows().to_vec())
-    .with_confirm_guard_columns(["write_guard"])
+    .with_confirm_guard_columns(["avalanche_hold"])
     .with_candidate_disambiguation(true);
 
     tui_gui.interactions.push(InteractionItem::UserPrompt {

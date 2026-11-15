@@ -19,7 +19,6 @@ pub mod export_data;
 pub mod history;
 mod key_dispatch;
 pub mod model_scale;
-mod model_scale_parse;
 mod prose_cards;
 pub mod repl_command;
 mod result_cards;

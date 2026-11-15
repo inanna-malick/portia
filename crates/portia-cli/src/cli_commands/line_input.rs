@@ -6,66 +6,7 @@ use crate::driver::{
 use anyhow::{bail, Result};
 use std::io::{self, BufRead, IsTerminal, Write};
 
-#[cfg(feature = "tui")]
-pub use portia_tui::{parse_repl_command, ReplCommand};
-
-/// Shared interactive command grammar for headless `portia-cli repl`.
-#[cfg(not(feature = "tui"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplCommand {
-    Empty,
-    Quit,
-    Help,
-    Reset,
-    Tokens,
-    DebugSidebar,
-    TuiSnapshot,
-    Status,
-    ToggleExpandedDisplay,
-    SetRowLimit(String),
-    ExportResults(std::path::PathBuf),
-    TaskPrompt(String),
-}
-
-/// Parse a raw interactive input line into a structured [`ReplCommand`].
-#[cfg(not(feature = "tui"))]
-pub fn parse_repl_command(line: &str) -> ReplCommand {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return ReplCommand::Empty;
-    }
-    if trimmed.eq_ignore_ascii_case("/rows") {
-        return ReplCommand::SetRowLimit(String::new());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/rows ")
-        .or_else(|| trimmed.strip_prefix("/rows\t"))
-    {
-        return ReplCommand::SetRowLimit(rest.trim().to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("/export") {
-        return ReplCommand::ExportResults(std::path::PathBuf::new());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("/export ")
-        .or_else(|| trimmed.strip_prefix("/export\t"))
-    {
-        return ReplCommand::ExportResults(std::path::PathBuf::from(rest.trim()));
-    }
-    match trimmed {
-        "quit" | "exit" | "\\q" | "/quit" | "/exit" => ReplCommand::Quit,
-        "help" | "/help" | "?" => ReplCommand::Help,
-        "reset" | "/reset" | "clear" | "/clear" => ReplCommand::Reset,
-        "tokens" | "/tokens" => ReplCommand::Tokens,
-        "trace" | "/trace" | "debug" | "/debug" | "sidebar" | "/sidebar" => {
-            ReplCommand::DebugSidebar
-        }
-        "status" | "/status" => ReplCommand::Status,
-        "/x" | "\\x" => ReplCommand::ToggleExpandedDisplay,
-        "tui" | "/tui" => ReplCommand::TuiSnapshot,
-        _ => ReplCommand::TaskPrompt(trimmed.to_string()),
-    }
-}
+pub use portia_rpc::{parse_repl_command, sanitize_terminal_single_line, ReplCommand};
 
 /// Read a confirmation reply for `[MODE: ASK]` from either `--ask-reply` or an interactive `BufRead` stream.
 pub fn read_interactive_ask_reply_from_reader_with_kind(
@@ -78,7 +19,7 @@ pub fn read_interactive_ask_reply_from_reader_with_kind(
         let _ = parse_ask_user_reply_for_kind(kind, ans)?;
         return Ok(ans.trim().to_string());
     }
-    eprint!("[ASK]: {} -> ", question);
+    eprint!("[ASK]: {} -> ", sanitize_terminal_single_line(question));
     io::stderr().flush()?;
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
@@ -175,7 +116,7 @@ impl<'a> LineInputFrontend<'a> {
         }
         match self {
             Self::Rustyline(rl) => {
-                let prompt = format!("[ASK]: {} -> ", question);
+                let prompt = format!("[ASK]: {} -> ", sanitize_terminal_single_line(question));
                 match rl.readline(&prompt) {
                     Ok(line) => {
                         let trimmed = line.trim();

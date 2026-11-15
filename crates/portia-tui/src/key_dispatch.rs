@@ -1,12 +1,12 @@
 //! Terminal keyboard & bracketed-paste event dispatch for [`super::app::PortiaTuiApp`].
 
+use super::confirm_dock::{ActiveAskKind, ActiveAskSession};
 use super::history::{ComposerBuffer, PromptHistory};
 use super::repl_command::{parse_repl_command, ReplCommand};
 use super::session_actor::{UiLocalMutation, UiToWorkerMsg};
-use super::confirm_dock::{ActiveAskKind, ActiveAskSession};
 use super::{SidebarMode, TwoPaneTuiState};
 use iocraft::prelude::*;
-use smol::channel::Sender as SmolSender;
+use smol::channel::{Sender as SmolSender, TrySendError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -34,27 +34,10 @@ pub(super) fn handle_terminal_event(
                 history.write().reset_navigation();
             }
         }
-        TerminalEvent::Key(KeyEvent {
-            code,
-            modifiers,
-            kind,
-            ..
-        }) => {
-            if kind == KeyEventKind::Release {
-                return;
-            }
+        TerminalEvent::Key(KeyEvent { code, modifiers, kind, .. }) if kind != KeyEventKind::Release => {
             handle_key_press(
-                code,
-                modifiers,
-                &mut state,
-                &mut composer,
-                &mut history,
-                &mut active_ask,
-                &mut status_hint,
-                &mut should_exit,
-                &mut left_scroll,
-                cmd_tx,
-                cancel_flag,
+                code, modifiers, &mut state, &mut composer, &mut history, &mut active_ask,
+                &mut status_hint, &mut should_exit, &mut left_scroll, cmd_tx, cancel_flag,
             );
         }
         _ => {}
@@ -101,7 +84,6 @@ fn handle_key_press(
         should_exit.set(true);
         return;
     }
-
     if ctrl && matches!(code, KeyCode::Char('c' | 'C')) {
         if let Some(ask) = active_ask.write().take() {
             let _ = ask.reply_tx.try_send(None);
@@ -123,68 +105,27 @@ fn handle_key_press(
         }
         return;
     }
-
     if code == KeyCode::Esc {
         handle_escape_key(state, composer, history, active_ask, status_hint, cmd_tx, cancel_flag);
         return;
     }
-
-    let structured_ask_active = active_ask
-        .read()
-        .as_ref()
-        .is_some_and(|a| !a.uses_composer_input());
-    if structured_ask_active {
-        match code {
-            KeyCode::Up => active_ask.write().as_mut().unwrap().move_up(),
-            KeyCode::Down => active_ask.write().as_mut().unwrap().move_down(),
-            KeyCode::Char(' ') => active_ask
-                .write()
-                .as_mut()
-                .unwrap()
-                .toggle_current_checkbox(),
-            KeyCode::Enter => {
-                let mut guard = active_ask.write();
-                if let Some(session) = guard.as_mut() {
-                    if let Some(ans) = session.resolve_enter_choice() {
-                        let _ = session.reply_tx.try_send(Some(ans));
-                        *guard = None;
-                    }
-                }
-            }
-            _ => {}
-        }
+    if dispatch_structured_ask_key(code, active_ask, status_hint) {
         return;
     }
-
     if ctrl && matches!(code, KeyCode::Char('t' | 'T')) {
         state.write().toggle_raw_token_trace();
         if let Some(tx) = cmd_tx {
-            let _ = tx.try_send(UiToWorkerMsg::UiMutation(
-                UiLocalMutation::ToggleRawTokenTrace,
-            ));
+            let _ = tx.try_send(UiToWorkerMsg::UiMutation(UiLocalMutation::ToggleRawTokenTrace));
         }
         return;
     }
     match code {
-        KeyCode::PageUp => {
-            left_scroll.write().scroll_by(-10);
-            return;
-        }
-        KeyCode::PageDown => {
-            left_scroll.write().scroll_by(10);
-            return;
-        }
-        KeyCode::Up if shift => {
-            left_scroll.write().scroll_by(-3);
-            return;
-        }
-        KeyCode::Down if shift => {
-            left_scroll.write().scroll_by(3);
-            return;
-        }
+        KeyCode::PageUp => return left_scroll.write().scroll_by(-10),
+        KeyCode::PageDown => return left_scroll.write().scroll_by(10),
+        KeyCode::Up if shift => return left_scroll.write().scroll_by(-3),
+        KeyCode::Down if shift => return left_scroll.write().scroll_by(3),
         _ => {}
     }
-
     if ctrl {
         match code {
             KeyCode::Char('u' | 'U') => {
@@ -204,7 +145,6 @@ fn handle_key_press(
     if alt {
         return;
     }
-
     match code {
         KeyCode::Char(ch) => {
             composer.write().insert_char(ch);
@@ -234,34 +174,122 @@ fn handle_key_press(
                 composer.write().set_text_at_end(recalled);
             }
         }
+        KeyCode::Enter => submit_composer_enter(
+            state, composer, history, active_ask, status_hint, should_exit, left_scroll, cmd_tx,
+        ),
+        _ => {}
+    }
+}
+
+fn dispatch_structured_ask_key(
+    code: KeyCode,
+    active_ask: &mut State<Option<ActiveAskSession>>,
+    status_hint: &mut State<Option<String>>,
+) -> bool {
+    let mut ask_guard = active_ask.write();
+    let Some(session) = ask_guard.as_mut() else {
+        return false;
+    };
+    if session.uses_composer_input() {
+        return false;
+    }
+    match code {
+        KeyCode::Up => session.move_up(),
+        KeyCode::Down => session.move_down(),
+        KeyCode::Char(' ') => session.toggle_current_checkbox(),
         KeyCode::Enter => {
-            let trimmed = composer.read().text.trim().to_string();
-            if trimmed.is_empty() {
-                return;
-            }
-            if let Some(ask) = active_ask.write().take() {
-                composer.write().clear();
-                let _ = ask.reply_tx.try_send(Some(trimmed));
-                return;
-            }
-            if state.read().is_streaming {
-                status_hint.set(Some(
-                    "Turn in progress — press Esc or Ctrl+C to cancel first".to_string(),
-                ));
-                return;
-            }
-            let is_quit = matches!(parse_repl_command(&trimmed), ReplCommand::Quit);
-            history.write().push(&trimmed);
-            composer.write().clear();
-            status_hint.set(None);
-            left_scroll.write().scroll_to_bottom();
-            if let Some(tx) = cmd_tx {
-                let _ = tx.try_send(UiToWorkerMsg::SubmitInput(trimmed));
-            } else if is_quit {
-                should_exit.set(true);
+            if let Some(ans) = session.resolve_enter_choice() {
+                match session.reply_tx.try_send(Some(ans)) {
+                    Ok(()) => *ask_guard = None,
+                    Err(TrySendError::Closed(_)) => {
+                        *ask_guard = None;
+                        status_hint.set(Some("Session worker disconnected".to_string()));
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        status_hint.set(Some(
+                            "Confirmation channel busy — press Enter again".to_string(),
+                        ));
+                    }
+                }
             }
         }
         _ => {}
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_composer_enter(
+    state: &mut State<TwoPaneTuiState>,
+    composer: &mut State<ComposerBuffer>,
+    history: &mut State<PromptHistory>,
+    active_ask: &mut State<Option<ActiveAskSession>>,
+    status_hint: &mut State<Option<String>>,
+    should_exit: &mut State<bool>,
+    left_scroll: &mut Ref<ScrollViewHandle>,
+    cmd_tx: Option<&SmolSender<UiToWorkerMsg>>,
+) {
+    let trimmed = composer.read().text.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    {
+        let mut ask_guard = active_ask.write();
+        if let Some(ask) = ask_guard.as_ref() {
+            match ask.reply_tx.try_send(Some(trimmed)) {
+                Ok(()) => {
+                    *ask_guard = None;
+                    drop(ask_guard);
+                    composer.write().clear();
+                    status_hint.set(None);
+                }
+                Err(TrySendError::Closed(_)) => {
+                    *ask_guard = None;
+                    status_hint.set(Some("Session worker disconnected".to_string()));
+                }
+                Err(TrySendError::Full(_)) => {
+                    status_hint.set(Some("Reply channel busy — press Enter again".to_string()));
+                }
+            }
+            return;
+        }
+    }
+    if state.read().is_streaming {
+        status_hint.set(Some(
+            "Turn in progress — press Esc or Ctrl+C to cancel first".to_string(),
+        ));
+        return;
+    }
+    let is_quit = matches!(parse_repl_command(&trimmed), ReplCommand::Quit);
+    if let Some(tx) = cmd_tx {
+        match tx.try_send(UiToWorkerMsg::SubmitInput(trimmed.clone())) {
+            Ok(()) => {
+                history.write().push(&trimmed);
+                composer.write().clear();
+                status_hint.set(None);
+                left_scroll.write().scroll_to_bottom();
+            }
+            Err(TrySendError::Full(_)) => {
+                status_hint.set(Some(
+                    "Worker queue busy — press Enter again in a moment".to_string(),
+                ));
+            }
+            Err(TrySendError::Closed(_)) => {
+                if is_quit {
+                    should_exit.set(true);
+                } else {
+                    status_hint.set(Some("Session worker disconnected".to_string()));
+                }
+            }
+        }
+    } else {
+        history.write().push(&trimmed);
+        composer.write().clear();
+        status_hint.set(None);
+        left_scroll.write().scroll_to_bottom();
+        if is_quit {
+            should_exit.set(true);
+        }
     }
 }
 
@@ -276,22 +304,19 @@ fn handle_escape_key(
 ) {
     let mut ask_guard = active_ask.write();
     if let Some(session) = ask_guard.as_mut() {
-        match &mut session.kind {
-            ActiveAskKind::Permission {
-                custom_text_mode, ..
-            }
-            | ActiveAskKind::MultiSelect {
-                custom_text_mode, ..
-            } => {
-                if *custom_text_mode {
-                    *custom_text_mode = false;
-                    return;
-                }
-            }
-            ActiveAskKind::Clarify => {}
+    match &mut session.kind {
+        ActiveAskKind::Permission { custom_text_mode, .. }
+        | ActiveAskKind::MultiSelect { custom_text_mode, .. }
+            if *custom_text_mode =>
+        {
+            *custom_text_mode = false;
+            return;
         }
-        let taken = ask_guard.take().expect("checked Some");
-        let _ = taken.reply_tx.try_send(None);
+        ActiveAskKind::Permission { .. } | ActiveAskKind::MultiSelect { .. } | ActiveAskKind::Clarify => {}
+    }
+        if let Some(taken) = ask_guard.take() {
+            let _ = taken.reply_tx.try_send(None);
+        }
         if let Some(f) = cancel_flag {
             f.store(true, Ordering::SeqCst);
         }

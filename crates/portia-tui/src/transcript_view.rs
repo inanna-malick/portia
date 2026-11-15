@@ -38,8 +38,8 @@ impl TranscriptLine {
 }
 
 pub(super) fn normalize_plan_text(plan: &str) -> String {
-    let cleaned = strip_wire_route_tags(plan);
-    if cleaned.is_empty() {
+    let cleaned = portia_rpc::sanitize_terminal_text(&strip_wire_route_tags(plan));
+    if cleaned.trim().is_empty() {
         return "…".to_string();
     }
     let parts: Vec<&str> = cleaned

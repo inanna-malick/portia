@@ -94,13 +94,30 @@ impl ManagedSqlSession {
             disambiguate,
         );
 
+        let effective_defaults = RpcServerCliArgs {
+            default_model: defaults.default_model.clone(),
+            default_cartridge: defaults.default_cartridge.clone(),
+            worker_cmd: args
+                .worker_cmd
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| defaults.worker_cmd.clone()),
+            model_family: args
+                .model_family
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| defaults.model_family.clone()),
+            allow_cartridge_model_mismatch: args
+                .allow_cartridge_model_mismatch
+                .unwrap_or(defaults.allow_cartridge_model_mismatch),
+        };
         let mut worker = worker_pool.acquire_session_worker(
             &session_id,
             &normalized_model,
             &cartridge_selection,
             &ledger.cartridge_label,
             read_only,
-            defaults,
+            &effective_defaults,
         )?;
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer));

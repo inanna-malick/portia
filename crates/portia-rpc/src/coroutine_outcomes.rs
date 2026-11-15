@@ -142,11 +142,12 @@ impl ManagedSqlSession {
     ) -> Result<Value> {
         self.driver.begin_new_task();
         self.driver.reset_epistemic_session();
-        let _ = self.worker.reset_session();
+        self.driver.clear_session_candidate_rows();
         self.clear_kv_tracking();
         self.needs_session_reset = true;
-        self.ledger.tables = self.driver.inspect_schema()?;
         self.state = SessionRunState::Idle;
+        self.worker.reset_session()?;
+        self.ledger.tables = self.driver.inspect_schema()?;
 
         Ok(json!({
             "session_id": self.session_id,

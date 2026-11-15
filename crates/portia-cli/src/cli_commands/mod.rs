@@ -22,10 +22,7 @@ pub use line_input::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
     read_interactive_ask_reply_from_reader_with_kind, LineInputFrontend, ReplCommand,
 };
-#[cfg(not(feature = "tui"))]
 pub use ooda_format::format_human_readable_session_events;
-#[cfg(feature = "tui")]
-pub use portia_tui::format_human_readable_session_events;
 #[cfg(feature = "tui")]
 pub use repl_controller::{execute_session_command, SessionRenderMode};
 pub use repl_tui::{repl_subcommand, tui_subcommand};

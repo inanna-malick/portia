@@ -1,15 +1,17 @@
 //! Multi-scale `Qwen3.5` architecture & compiled `WireCartridgeManifestJson` slot geometry
 //! resolution (`0.8B`, `2B`, `4B`, `9B`, `27B`) for the SQL-OODA TUI.
+//!
+//! Backed by [`portia_rpc`]'s canonical `QwenScaleBand` and runtime `artifacts/<cartridge>.json`
+//! discovery (`0` compile-time `CARGO_MANIFEST_DIR` paths, `0` shadow twins).
 
-use super::model_scale_parse::{
-    candidate_cartridge_paths, canonical_architecture_tuple, compact_badge_from_family,
-    CartridgeTopologyProbe,
-};
 use portia_compiler::model_identity::normalize_model_identifier;
 use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
 use portia_core::{CartridgeBank, Mode};
+use portia_rpc::{
+    compact_badge_from_family, discover_candidate_cartridge_paths, resolve_qwen_scale_band,
+    CartridgeTopologyProbe,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Resolved physical transformer & widened SwiGLU rack geometry displayed in TUI chrome and
 /// `SidebarMode::RawTokenTrace`.
@@ -49,7 +51,7 @@ impl TuiModelScaleSpec {
         let normalized = normalize_model_identifier(effective);
         let scale_badge = compact_badge_from_family(&normalized);
         let (num_layers, hidden_dim, base_inter, dn_layers, gqa_layers, router_layer) =
-            canonical_architecture_tuple(&normalized);
+            resolve_qwen_scale_band(&normalized).architecture_tuple();
         let orient_slot_range = (base_inter, base_inter + 30);
         let payload_layer_ranges = vec![(router_layer, base_inter + 32, base_inter + 70)];
 
@@ -81,7 +83,7 @@ impl TuiModelScaleSpec {
             return spec;
         }
 
-        for cand in candidate_cartridge_paths(trimmed_cart) {
+        for cand in discover_candidate_cartridge_paths(trimmed_cart) {
             let Ok(bytes) = std::fs::read(&cand) else {
                 continue;
             };
@@ -110,52 +112,13 @@ impl TuiModelScaleSpec {
         if let Some(widened) = probe.widened_slots {
             self.widened_slots = widened;
         }
-
-        if let Some(orient_layers) = probe.banks.get("OrientTrunk") {
-            let mut best: Option<(usize, usize, usize)> = None;
-            for (l_str, entries) in orient_layers {
-                let Ok(layer_idx) = l_str.parse::<usize>() else {
-                    continue;
-                };
-                let min_lo = entries.iter().map(|e| e.slot_lo).min();
-                let max_hi = entries.iter().map(|e| e.slot_hi).max();
-                if let (Some(lo), Some(hi)) = (min_lo, max_hi) {
-                    if best.is_none_or(|(prev_l, _, _)| layer_idx >= prev_l) {
-                        best = Some((layer_idx, lo, hi));
-                    }
-                }
-            }
-            if let Some((layer_idx, lo, hi)) = best {
-                self.router_layer = layer_idx;
-                self.orient_slot_range = (lo, hi);
-            }
+        if let Some((layer_idx, range)) = probe.orient_layer_and_range() {
+            self.router_layer = layer_idx;
+            self.orient_slot_range = range;
         }
-
-        let mut payload_by_layer: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-        for (bank_key, layer_map) in &probe.banks {
-            if !bank_key.starts_with("ModePayload:") && !bank_key.starts_with("ModePlan:") {
-                continue;
-            }
-            for (l_str, entries) in layer_map {
-                let Ok(layer_idx) = l_str.parse::<usize>() else {
-                    continue;
-                };
-                for entry in entries {
-                    payload_by_layer
-                        .entry(layer_idx)
-                        .and_modify(|(lo, hi)| {
-                            *lo = (*lo).min(entry.slot_lo);
-                            *hi = (*hi).max(entry.slot_hi);
-                        })
-                        .or_insert((entry.slot_lo, entry.slot_hi));
-                }
-            }
-        }
-        if !payload_by_layer.is_empty() {
-            self.payload_layer_ranges = payload_by_layer
-                .into_iter()
-                .map(|(l, (lo, hi))| (l, lo, hi))
-                .collect();
+        let payload_ranges = probe.payload_layer_ranges();
+        if !payload_ranges.is_empty() {
+            self.payload_layer_ranges = payload_ranges;
         } else if self.orient_slot_range.0 >= self.base_intermediate_size {
             self.payload_layer_ranges = vec![(
                 self.router_layer,

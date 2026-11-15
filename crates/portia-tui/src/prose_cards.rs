@@ -39,7 +39,7 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
         let bumps: Vec<String> = obs
             .table_versions
             .iter()
-            .map(|(tbl, ver)| format!("{tbl}@v{ver}"))
+            .map(|(tbl, ver)| format!("{}@v{ver}", portia_rpc::sanitize_terminal_single_line(tbl.as_str())))
             .collect();
         out.push(vec![MixedTextContent::new(format!(
             "    versions: {}",

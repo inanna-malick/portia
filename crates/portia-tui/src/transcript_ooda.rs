@@ -9,6 +9,7 @@ use super::transcript_view::{normalize_plan_text, TranscriptLine};
 use super::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
+use portia_rpc::{is_escape_choice, sanitize_terminal_single_line, sanitize_terminal_text};
 use portia_sql::{
     extract_ask_interaction_mode, format_ask_payload_for_display, AskInteractionMode,
     CoroutineStepEffect,
@@ -22,9 +23,11 @@ fn push_trace_gui_card(
     inner_banner: &str,
     out: &mut Vec<TranscriptLine>,
 ) {
-    let has_prose_lead = !lead_in_prose.trim().is_empty()
-        && !lead_in_prose.trim().ends_with('?')
-        && extract_ask_interaction_mode(lead_in_prose).is_none();
+    let clean_lead = sanitize_terminal_text(lead_in_prose);
+    let clean_q = sanitize_terminal_text(question);
+    let has_prose_lead = !clean_lead.trim().is_empty()
+        && !clean_lead.trim().ends_with('?')
+        && extract_ask_interaction_mode(&clean_lead).is_none();
     if has_prose_lead {
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
             "├─ [OODA: CHAT -> STRUCTURED-GUI] Assistant:",
@@ -32,7 +35,7 @@ fn push_trace_gui_card(
         .color(Color::Green)
         .weight(Weight::Bold)]));
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│    {lead_in_prose}"),
+            format!("│    {clean_lead}"),
         )
         .color(Color::White)]));
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
@@ -47,17 +50,20 @@ fn push_trace_gui_card(
         .color(Color::Yellow)
         .weight(Weight::Bold)]));
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│    {question}"),
+            format!("│    {clean_q}"),
         )
         .color(Color::White)
         .weight(Weight::Bold)]));
     }
     for opt in choices {
-        let is_escape =
-            opt.to_ascii_lowercase().starts_with("none of the above") || opt.starts_with("Other");
-        let color = if is_escape { Color::Grey } else { Color::Cyan };
+        let clean_opt = sanitize_terminal_single_line(opt);
+        let color = if is_escape_choice(&clean_opt) {
+            Color::Grey
+        } else {
+            Color::Cyan
+        };
         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            format!("│      • {opt}"),
+            format!("│      • {clean_opt}"),
         )
         .color(color)]));
     }
@@ -69,10 +75,10 @@ pub(super) fn build_ooda_trace_lines(
 ) -> Vec<TranscriptLine> {
     let scale = state.model_scale_spec();
     let sep_w = inner_width.saturating_sub(2).max(20);
+    let safe_db = sanitize_terminal_single_line(&state.db_path);
     let mut out = vec![TranscriptLine::wrapped(vec![MixedTextContent::new(
         format!(
-            "Database: {} | Model: {} ({})",
-            state.db_path,
+            "Database: {safe_db} | Model: {} ({})",
             scale.scale_badge,
             scale.format_architecture_summary()
         ),
@@ -84,7 +90,7 @@ pub(super) fn build_ooda_trace_lines(
             .map(|t| {
                 format!(
                     "{} ({} cols, {} rows)",
-                    t.table_name,
+                    sanitize_terminal_single_line(&t.table_name),
                     t.columns.len(),
                     t.row_count
                 )
@@ -110,13 +116,14 @@ pub(super) fn build_ooda_trace_lines(
     for item in &state.interactions {
         match item {
             InteractionItem::UserPrompt { user_text, .. } => {
+                let safe_user = sanitize_terminal_text(user_text);
                 out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
                     "┌─ [OODA: INQUIRE] You:",
                 )
                 .color(Color::Cyan)
                 .weight(Weight::Bold)]));
                 out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                    format!("│    {user_text}"),
+                    format!("│    {safe_user}"),
                 )
                 .color(Color::White)]));
                 out.push(TranscriptLine::blank());
@@ -144,10 +151,7 @@ pub(super) fn build_ooda_trace_lines(
                         format!("├─ [OODA: ORIENT] Mode: ASK · Chitchat (route: <{route_name}>)"),
                         Color::Cyan,
                     ),
-                    (
-                        Mode::Ask,
-                        CoroutineStepEffect::AutoContinueDb,
-                    )
+                    (Mode::Ask, CoroutineStepEffect::AutoContinueDb)
                     | (
                         Mode::Probe | Mode::Read | Mode::Write | Mode::Result | Mode::Abstain,
                         CoroutineStepEffect::AutoContinueDb
@@ -190,20 +194,22 @@ pub(super) fn build_ooda_trace_lines(
                     .color(Color::Red)
                     .weight(Weight::Bold)]));
                     if let Some(err) = &observation.error {
+                        let safe_err = sanitize_terminal_text(err);
                         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                            format!("│    {err}"),
+                            format!("│    {safe_err}"),
                         )
                         .color(Color::White)]));
                     }
                 } else if observation.mode == Mode::Ask {
                     if let Some(msg) = &observation.message {
+                        let safe_msg = sanitize_terminal_text(msg);
                         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
                             "├─ [OODA: CONFIRM REPLY] You:",
                         )
                         .color(Color::Cyan)
                         .weight(Weight::Bold)]));
                         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                            format!("│    {msg}"),
+                            format!("│    {safe_msg}"),
                         )
                         .color(Color::White)]));
                     }
@@ -229,11 +235,13 @@ pub(super) fn build_ooda_trace_lines(
                 out.push(TranscriptLine::blank());
             }
             InteractionItem::HarnessNote { title, detail } => {
+                let safe_title = sanitize_terminal_single_line(title);
+                let safe_detail = sanitize_terminal_text(detail);
                 out.push(TranscriptLine::wrapped(vec![
-                    MixedTextContent::new(format!("├─ [HARNESS: {title}]"))
+                    MixedTextContent::new(format!("├─ [HARNESS: {safe_title}]"))
                         .color(Color::Yellow)
                         .weight(Weight::Bold),
-                    MixedTextContent::new(format!(" {detail}")).color(Color::Grey),
+                    MixedTextContent::new(format!(" {safe_detail}")).color(Color::Grey),
                 ]));
                 out.push(TranscriptLine::blank());
             }
@@ -255,7 +263,8 @@ fn render_trace_payload(
             )
             .color(Color::Yellow)
             .weight(Weight::Bold)]));
-            for pl_line in strip_wire_route_tags(payload).lines() {
+            let safe_sql = sanitize_terminal_text(&strip_wire_route_tags(payload));
+            for pl_line in safe_sql.lines() {
                 out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
                     format!("│    sql> {pl_line}"),
                 )

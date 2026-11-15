@@ -3,6 +3,7 @@
 
 pub use super::ask_session::{is_escape_choice, ActiveAskKind, ActiveAskSession};
 use iocraft::prelude::*;
+use portia_rpc::sanitize_terminal_single_line;
 
 /// Props for [`ConfirmDock`].
 #[derive(Default, Props)]
@@ -47,12 +48,13 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                 element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1) {
                         #(items.into_iter().map(|(idx, choice)| {
+                            let safe_choice = sanitize_terminal_single_line(&choice);
                             let is_sel = idx == cur;
                             let cb = base_cb.clone();
                             let prefix = if is_sel { "❯ " } else { "  " };
                             let fg = if is_sel {
                                 Color::Yellow
-                            } else if is_escape_choice(&choice) {
+                            } else if is_escape_choice(&safe_choice) {
                                 Color::Grey
                             } else {
                                 Color::Cyan
@@ -64,7 +66,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                                 ) {
                                     View(width: 100pct) {
                                         Text(
-                                            content: format!("{prefix}{choice}"),
+                                            content: format!("{prefix}{safe_choice}"),
                                             color: fg,
                                             weight: if is_sel { Weight::Bold } else { Weight::Normal },
                                         )
@@ -98,6 +100,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                 element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1) {
                         #(rows.into_iter().map(|(idx, (choice, is_on))| {
+                            let safe_choice = sanitize_terminal_single_line(&choice);
                             let is_sel = idx == cur;
                             let toggle_cb = toggle_base.clone();
                             let fg = if is_sel { Color::Yellow } else { Color::Cyan };
@@ -114,7 +117,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                                         on_change: move |_| toggle_cb(idx),
                                     ) {
                                         Text(
-                                            content: choice,
+                                            content: safe_choice,
                                             color: fg,
                                             weight: if is_sel { Weight::Bold } else { Weight::Normal },
                                         )
@@ -150,9 +153,16 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
         ) {
             Text(content: banner, color: Color::Yellow, weight: Weight::Bold)
             #(ask.context_hint.map(|ctx| element! {
-                Text(content: format!("  Context: {ctx}"), color: Color::Grey)
+                Text(
+                    content: format!("  Context: {}", sanitize_terminal_single_line(&ctx)),
+                    color: Color::Grey,
+                )
             }))
-            Text(content: format!("  {}", ask.question), color: Color::White, weight: Weight::Bold)
+            Text(
+                content: format!("  {}", sanitize_terminal_single_line(&ask.question)),
+                color: Color::White,
+                weight: Weight::Bold,
+            )
             #(body)
         }
     }

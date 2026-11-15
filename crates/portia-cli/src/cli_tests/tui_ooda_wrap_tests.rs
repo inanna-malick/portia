@@ -140,7 +140,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
     assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: READ (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: DECIDE] Plan: Inspect chamonix-2026 batch row"));
     assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL READ:"));
-    assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- SQLite] 1 row(s):"));
+    assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] 1 row(s):"));
     assert!(
         formatted_repl.contains("├─ [OODA: ORIENT] Mode: ASK · Structured-GUI (route: <to_user>)")
     );
@@ -150,7 +150,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_confirm_ask() {
     assert!(formatted_repl.contains("│      • None of the above — enter text here..."));
     assert!(formatted_repl.contains("├─ [OODA: CONFIRM REPLY] You: ALLOW"));
     assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: WRITE (route: <sql>)"));
-    assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- SQLite] Applied (1 row(s) updated)"));
+    assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
     assert!(formatted_repl.contains("╰─ [OODA: RESULT -> to_user] Assistant:"));
 
     for width in [120usize, 140usize, 180usize] {

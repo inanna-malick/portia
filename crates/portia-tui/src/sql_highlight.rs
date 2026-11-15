@@ -5,6 +5,7 @@ pub use super::prose_cards::{
     build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
 };
 use iocraft::prelude::{Color, MixedTextContent, Weight};
+use portia_rpc::sanitize_terminal_text;
 
 const WIRE_TAGS: [&str; 6] = [
     "<sql>",
@@ -47,83 +48,66 @@ pub fn strip_wire_route_tags(raw: &str) -> String {
 fn is_sql_keyword(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "JOIN"
-            | "LEFT"
-            | "RIGHT"
-            | "INNER"
-            | "OUTER"
-            | "CROSS"
-            | "ON"
-            | "AS"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "IN"
-            | "IS"
-            | "NULL"
-            | "LIKE"
-            | "GLOB"
-            | "BETWEEN"
-            | "EXISTS"
-            | "ORDER"
-            | "BY"
-            | "GROUP"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "ASC"
-            | "DESC"
-            | "DISTINCT"
-            | "INSERT"
-            | "INTO"
-            | "VALUES"
-            | "UPDATE"
-            | "SET"
-            | "DELETE"
-            | "RETURNING"
-            | "CREATE"
-            | "ALTER"
-            | "DROP"
-            | "TABLE"
-            | "INDEX"
-            | "VIEW"
-            | "PRIMARY"
-            | "KEY"
-            | "FOREIGN"
-            | "REFERENCES"
-            | "PRAGMA"
-            | "WITH"
-            | "UNION"
-            | "ALL"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "COUNT"
-            | "SUM"
-            | "AVG"
-            | "MIN"
-            | "MAX"
-            | "COALESCE"
-            | "CAST"
+        "SELECT" | "FROM" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "CROSS"
+            | "ON" | "AS" | "AND" | "OR" | "NOT" | "IN" | "IS" | "NULL" | "LIKE" | "GLOB"
+            | "BETWEEN" | "EXISTS" | "ORDER" | "BY" | "GROUP" | "HAVING" | "LIMIT" | "OFFSET"
+            | "ASC" | "DESC" | "DISTINCT" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET"
+            | "DELETE" | "RETURNING" | "CREATE" | "ALTER" | "DROP" | "TABLE" | "INDEX" | "VIEW"
+            | "PRIMARY" | "KEY" | "FOREIGN" | "REFERENCES" | "PRAGMA" | "WITH" | "UNION" | "ALL"
+            | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+            | "COALESCE" | "CAST" | "SHOW" | "TABLES" | "DESCRIBE" | "ILIKE"
     )
 }
 
 fn is_mutation_keyword(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
-        "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER"
+        "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "TRUNCATE"
     )
+}
+
+/// Closed multi-line SQL lexical state (`|Type| == |ValidStates|`).
+enum SqlMultilineState {
+    Normal,
+    BlockComment,
+    DollarQuote(Vec<char>),
+}
+
+fn match_dollar_quote_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    if j < chars.len() && chars[j] == '$' {
+        return Some(vec!['$', '$']);
+    }
+    if j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        j += 1;
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '$' {
+            return Some(chars[start..=j].to_vec());
+        }
+    }
+    None
+}
+
+fn consume_until_dollar_close(chars: &[char], mut i: usize, tag: &[char]) -> (usize, bool) {
+    let tlen = tag.len();
+    while i + tlen <= chars.len() {
+        if &chars[i..i + tlen] == tag {
+            return (i + tlen, true);
+        }
+        i += 1;
+    }
+    (chars.len(), false)
 }
 
 fn tokenize_sql_line(
     line: &str,
     gutter_color: Color,
-    in_block_comment: &mut bool,
+    state: &mut SqlMultilineState,
 ) -> Vec<MixedTextContent> {
     let mut spans = vec![MixedTextContent::new("  │ ").color(gutter_color)];
     let chars: Vec<char> = line.chars().collect();
@@ -131,22 +115,39 @@ fn tokenize_sql_line(
     let mut i = 0usize;
 
     while i < n {
-        if *in_block_comment {
-            let start = i;
-            let mut closed = false;
-            while i < n {
-                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    i += 2;
-                    closed = true;
-                    break;
+        match state {
+            SqlMultilineState::BlockComment => {
+                let start = i;
+                let mut closed = false;
+                while i < n {
+                    if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
                 }
-                i += 1;
+                if closed {
+                    *state = SqlMultilineState::Normal;
+                }
+                let comment: String = chars[start..i].iter().collect();
+                spans.push(MixedTextContent::new(comment).color(Color::DarkGrey).italic());
+                continue;
             }
-            *in_block_comment = !closed;
-            let comment: String = chars[start..i].iter().collect();
-            spans.push(MixedTextContent::new(comment).color(Color::DarkGrey).italic());
-            continue;
+            SqlMultilineState::DollarQuote(tag) => {
+                let start = i;
+                let (end_idx, closed) = consume_until_dollar_close(&chars, i, tag);
+                i = end_idx;
+                if closed {
+                    *state = SqlMultilineState::Normal;
+                }
+                let lit: String = chars[start..i].iter().collect();
+                spans.push(MixedTextContent::new(lit).color(Color::Green));
+                continue;
+            }
+            SqlMultilineState::Normal => {}
         }
+
         let ch = chars[i];
         if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
             let start = i;
@@ -160,7 +161,9 @@ fn tokenize_sql_line(
                 }
                 i += 1;
             }
-            *in_block_comment = !closed;
+            if !closed {
+                *state = SqlMultilineState::BlockComment;
+            }
             let comment: String = chars[start..i].iter().collect();
             spans.push(MixedTextContent::new(comment).color(Color::DarkGrey).italic());
             continue;
@@ -169,6 +172,17 @@ fn tokenize_sql_line(
             let rest: String = chars[i..].iter().collect();
             spans.push(MixedTextContent::new(rest).color(Color::DarkGrey).italic());
             break;
+        }
+        if let Some(tag) = match_dollar_quote_tag(&chars, i) {
+            let start = i;
+            let (end_idx, closed) = consume_until_dollar_close(&chars, i + tag.len(), &tag);
+            i = end_idx;
+            if !closed {
+                *state = SqlMultilineState::DollarQuote(tag);
+            }
+            let lit: String = chars[start..i].iter().collect();
+            spans.push(MixedTextContent::new(lit).color(Color::Green));
+            continue;
         }
         if ch == '\'' {
             let start = i;
@@ -188,14 +202,14 @@ fn tokenize_sql_line(
             spans.push(MixedTextContent::new(lit).color(Color::Green));
             continue;
         }
-        if ch == '"' || ch == '`' {
-            let delim = ch;
+        if ch == '"' || ch == '`' || ch == '[' {
+            let close_delim = if ch == '[' { ']' } else { ch };
             let start = i;
             i += 1;
             while i < n {
-                if chars[i] == delim {
+                if chars[i] == close_delim {
                     i += 1;
-                    if i < n && chars[i] == delim {
+                    if i < n && chars[i] == close_delim {
                         i += 1;
                         continue;
                     }
@@ -240,16 +254,7 @@ fn tokenize_sql_line(
         }
         let start = i;
         i += 1;
-        while i < n
-            && !chars[i].is_ascii_alphabetic()
-            && !chars[i].is_ascii_digit()
-            && chars[i] != '_'
-            && chars[i] != '\''
-            && chars[i] != '"'
-            && chars[i] != '`'
-            && !(chars[i] == '-' && i + 1 < n && chars[i + 1] == '-')
-            && !(chars[i] == '/' && i + 1 < n && chars[i + 1] == '*')
-        {
+        while i < n && !is_sql_special_token_start(&chars, i) {
             i += 1;
         }
         let punct: String = chars[start..i].iter().collect();
@@ -259,17 +264,26 @@ fn tokenize_sql_line(
     spans
 }
 
+fn is_sql_special_token_start(chars: &[char], idx: usize) -> bool {
+    let ch = chars[idx];
+    let next = chars.get(idx + 1).copied();
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '_' | '\'' | '"' | '`' | '[' | '$')
+        || (ch == '-' && next == Some('-'))
+        || (ch == '/' && next == Some('*'))
+}
+
 /// Syntax-highlight a multi-line SQL or code block into lines of [`MixedTextContent`].
 #[must_use]
 pub fn highlight_sql_mixed_lines(payload: &str, is_write: bool) -> Vec<Vec<MixedTextContent>> {
-    let cleaned = strip_wire_route_tags(payload);
-    if cleaned.is_empty() {
+    let cleaned = sanitize_terminal_text(&strip_wire_route_tags(payload));
+    if cleaned.trim().is_empty() {
         return Vec::new();
     }
     let gutter_color = if is_write { Color::Yellow } else { Color::Cyan };
-    let mut in_block_comment = false;
+    let mut state = SqlMultilineState::Normal;
     cleaned
         .lines()
-        .map(|line| tokenize_sql_line(line, gutter_color, &mut in_block_comment))
+        .map(|line| tokenize_sql_line(line, gutter_color, &mut state))
         .collect()
 }

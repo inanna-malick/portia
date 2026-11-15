@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_override() {
     let cmd_08b_base = resolve_default_worker_command("0.8b-base", None).unwrap();
     assert!(cmd_08b_base.contains("portia_qwen_stdio_worker.py"));
-    assert!(cmd_08b_base.contains("--model-path \"Qwen/Qwen3.5-0.8B-Base\""));
+    assert!(cmd_08b_base.contains("--model-path Qwen/Qwen3.5-0.8B-Base"));
     assert!(cmd_08b_base.contains("portia_v3_unified_cartridge_08b_base.json"));
     assert!(resolve_default_worker_command("0.8b", None)
         .unwrap_err()
@@ -19,13 +19,18 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
     let cmd_27b =
         resolve_default_worker_command("Qwen/Qwen3.5-27B-Base", Some(Path::new("NONE"))).unwrap();
     assert!(cmd_27b.contains("portia_qwen_stdio_worker.py"));
-    assert!(cmd_27b.contains("--model-path \"Qwen/Qwen3.5-27B-Base\""));
+    assert!(cmd_27b.contains("--model-path Qwen/Qwen3.5-27B-Base"));
     assert!(!cmd_27b.contains("portia_v3_unified_cartridge_08b.json"));
 
-    let custom_cart = tempfile::NamedTempFile::new().unwrap();
+    let tricky_dir = tempfile::Builder::new()
+        .prefix("portia space 'q' $v ")
+        .tempdir()
+        .unwrap();
+    let custom_cart = tricky_dir.path().join("cart file.json");
+    std::fs::write(&custom_cart, "{}").unwrap();
     let cmd_27b_cart =
-        resolve_default_worker_command("Qwen/Qwen3.5-27B-Base", Some(custom_cart.path())).unwrap();
-    assert!(cmd_27b_cart.contains(custom_cart.path().to_str().unwrap()));
+        resolve_default_worker_command("Qwen/Qwen3.5-27B-Base", Some(&custom_cart)).unwrap();
+    assert!(cmd_27b_cart.contains("'\\''q'\\''"));
 }
 
 #[test]

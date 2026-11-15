@@ -4,15 +4,18 @@
 //! `session.reset`, `session.close`, `daemon.shutdown`).
 
 pub mod breakpoint;
+mod cartridge_probe;
 pub mod client;
 mod coroutine;
 mod coroutine_outcomes;
 mod forensics;
 pub mod protocol;
-mod scale_profile;
+pub mod scale_profile;
 pub mod server;
+mod server_dispatch;
 pub mod session;
 pub mod span_recorder;
+pub mod terminal_format;
 pub mod types;
 pub mod unix_socket;
 pub mod worker_pool;
@@ -23,19 +26,29 @@ pub use breakpoint::{
     AskBreakpointWidgetKind, SuspendedAskResolution,
 };
 pub use client::{
-    ensure_daemon_listening_or_spawn, resolve_default_session_socket_path, rpc_call_unix_socket,
-    DaemonSpawnConfig,
+    current_effective_uid, ensure_daemon_listening_or_spawn, resolve_default_session_socket_path,
+    rpc_call_unix_socket, DaemonSpawnConfig,
+};
+pub use scale_profile::{
+    compact_badge_from_family, discover_candidate_cartridge_paths, resolve_qwen_scale_band,
+    CartridgeTopologyProbe, QwenScaleBand, SlotSpanProbe,
 };
 pub use server::{SessionFleetServer, MAX_FLEET_SESSIONS};
 pub use session::ManagedSqlSession;
 pub use span_recorder::{RecordedContextSpan, SessionContextLedger, SessionSpanKind};
+pub use terminal_format::{
+    format_human_readable_session_events, parse_repl_command, sanitize_terminal_single_line,
+    sanitize_terminal_text, ReplCommand,
+};
 pub use types::{
     CapturedSpanSample, CartridgeSelection, InspectSessionArgs, MountedCartridgeState,
     OpenSessionArgs, PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs, RpcServerCliArgs,
     SessionId, SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry,
     WireRouteOpenTag,
 };
-pub use unix_socket::serve_unix_socket;
+pub use unix_socket::{
+    serve_unix_socket, validate_unix_socket_path_len, MAX_UNIX_SOCKET_PATH_BYTES,
+};
 pub use worker_pool::{SharedWorkerPool, WorkerPoolKey};
 
 use anyhow::Result;

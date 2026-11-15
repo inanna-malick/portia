@@ -178,6 +178,12 @@ pub struct OpenSessionArgs {
     pub max_write_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_cartridge_model_mismatch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

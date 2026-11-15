@@ -16,6 +16,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+fn canonicalize_cartridge_key_path(raw: &Path) -> String {
+    let resolved = resolve_explicit_cartridge_against_roots(raw);
+    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    format!("manifest:{}", canon.display())
+}
+
 /// Canonical identity of a warm trunk + cartridge worker process.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkerPoolKey {
@@ -31,7 +37,7 @@ impl WorkerPoolKey {
     pub fn resolve(
         normalized_model: &str,
         selection: &CartridgeSelection,
-        defaults: &RpcServerCliArgs,
+        effective_defaults: &RpcServerCliArgs,
     ) -> Self {
         let cartridge_key = match selection {
             CartridgeSelection::UnpatchedBase => "none".to_string(),
@@ -41,25 +47,22 @@ impl WorkerPoolKey {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 match env_cart {
-                    Some(raw) => format!("env:{raw}"),
+                    Some(raw) if raw.eq_ignore_ascii_case("none") => "none".to_string(),
+                    Some(raw) => canonicalize_cartridge_key_path(Path::new(&raw)),
                     None => "default".to_string(),
                 }
             }
-            CartridgeSelection::ExplicitManifest(path) => {
-                let resolved = resolve_explicit_cartridge_against_roots(path);
-                let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                format!("manifest:{}", canon.display())
-            }
+            CartridgeSelection::ExplicitManifest(path) => canonicalize_cartridge_key_path(path),
         };
         Self {
             normalized_model: normalized_model.to_string(),
             cartridge_key,
-            worker_cmd: defaults.worker_cmd.clone(),
-            model_family: defaults
+            worker_cmd: effective_defaults.worker_cmd.clone(),
+            model_family: effective_defaults
                 .model_family
                 .as_deref()
                 .map(normalize_model_identifier),
-            allow_cartridge_model_mismatch: defaults.allow_cartridge_model_mismatch,
+            allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
         }
     }
 }
@@ -78,7 +81,7 @@ impl SharedWorkerPool {
         Self::default()
     }
 
-    /// Reuse a healthy warm worker matching `key` or spawn a fresh one, binding `session_id` as `kv_slot`.
+    /// Reuse a healthy warm worker matching `key` or spawn a fresh one outside the global map lock.
     pub fn acquire_session_worker(
         &self,
         session_id: &SessionId,
@@ -86,14 +89,19 @@ impl SharedWorkerPool {
         cartridge_selection: &CartridgeSelection,
         cartridge_label: &str,
         read_only: bool,
-        defaults: &RpcServerCliArgs,
+        effective_defaults: &RpcServerCliArgs,
     ) -> Result<SharedStdioWorkerHandle> {
-        let key = WorkerPoolKey::resolve(normalized_model, cartridge_selection, defaults);
+        let key = WorkerPoolKey::resolve(normalized_model, cartridge_selection, effective_defaults);
         let key_slot = {
             let mut map = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, slot| {
+                slot.try_lock()
+                    .map(|g| g.as_ref().is_some_and(|w| w.strong_count() > 0))
+                    .unwrap_or(true)
+            });
             Arc::clone(
                 map.entry(key)
                     .or_insert_with(|| Arc::new(Mutex::new(None))),
@@ -116,24 +124,23 @@ impl SharedWorkerPool {
                     ));
                 }
             }
-            // Evict crashed / broken-pipe / dropped worker entry (`G_Fault`).
             *slot_guard = None;
         }
 
         let launch_opts = WorkerLaunchOptions {
-            model_family: defaults.model_family.clone(),
-            allow_cartridge_model_mismatch: defaults.allow_cartridge_model_mismatch,
+            model_family: effective_defaults.model_family.clone(),
+            allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
             trace_jsonl: None,
         };
         let mut worker = spawn_configured_worker(
             normalized_model,
             cartridge_selection.as_optional_path(),
-            defaults.worker_cmd.as_deref(),
+            effective_defaults.worker_cmd.as_deref(),
             cartridge_label,
             read_only,
             &launch_opts,
         )?;
-        if defaults.worker_cmd.is_some() {
+        if effective_defaults.worker_cmd.is_some() {
             match cartridge_selection {
                 CartridgeSelection::UnpatchedBase => {
                     worker.load_manifest_from_cartridge_path(Path::new("none"))?;

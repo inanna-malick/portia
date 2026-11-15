@@ -126,7 +126,7 @@ impl TwoPaneTuiState {
         cartridge_label: impl Into<String>,
         tables: Vec<TableSchemaInfo>,
     ) -> Self {
-        let raw_db = db_path.into();
+        let raw_db = portia_rpc::sanitize_terminal_single_line(&db_path.into());
         let clean_db = if raw_db.contains("://") {
             redact_db_url_credentials(&raw_db).as_str().to_string()
         } else {
@@ -134,8 +134,8 @@ impl TwoPaneTuiState {
         };
         Self {
             db_path: clean_db,
-            model_name: model_name.into(),
-            cartridge_label: cartridge_label.into(),
+            model_name: portia_rpc::sanitize_terminal_single_line(&model_name.into()),
+            cartridge_label: portia_rpc::sanitize_terminal_single_line(&cartridge_label.into()),
             tables,
             interactions: Vec::new(),
             context_spans: Vec::new(),
