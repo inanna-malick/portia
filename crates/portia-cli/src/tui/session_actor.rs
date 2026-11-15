@@ -261,7 +261,6 @@ pub fn spawn_session_actor(
                                 push_snap(&tui_state);
                             }
                             ReplCommand::Reset => {
-                                let _ = worker.reset_session();
                                 tui_state.reset_conversation_context();
                                 needs_session_reset = true;
                                 push_snap(&tui_state);
@@ -372,7 +371,7 @@ pub fn spawn_session_actor(
                                 if was_cancelled {
                                     let _ = worker.reset_session();
                                     needs_session_reset = true;
-                                    tui_state.prune_cancelled_streaming_turn();
+                                    tui_state.rollback_streaming_turn();
                                     if let Ok(fresh_schema) = driver.inspect_schema() {
                                         tui_state.tables = fresh_schema;
                                     }
@@ -389,7 +388,9 @@ pub fn spawn_session_actor(
                                     }
                                     needs_session_reset = false;
                                     if let Err(ref err) = res {
+                                        let _ = worker.reset_session();
                                         needs_session_reset = true;
+                                        tui_state.rollback_streaming_turn();
                                         let (title, detail) = format_surfaced_error_note(err);
                                         tui_state
                                             .interactions

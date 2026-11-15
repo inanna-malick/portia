@@ -481,18 +481,7 @@ pub fn parse_coroner_diagnosis_json(raw: &str) -> Result<OpenAiCoronerDiagnosis>
         bail!("OpenAI Coroner returned empty response");
     }
 
-    let unfenced = if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let body = after_fence
-            .strip_prefix("json")
-            .or_else(|| after_fence.strip_prefix("JSON"))
-            .unwrap_or(after_fence)
-            .trim_start();
-        body.rsplit_once("```")
-            .map(|(inner, _)| inner.trim())
-            .unwrap_or(body.trim())
-    } else {
-        trimmed
-    };
+    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
 
     if let Ok(diag) = serde_json::from_str::<OpenAiCoronerDiagnosis>(unfenced) {
         return Ok(diag);
@@ -805,29 +794,13 @@ pub fn dynamic_sqlite_scenario_json_schema() -> serde_json::Value {
     })
 }
 
-pub(super) fn strip_optional_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let body = after_fence
-            .strip_prefix("json")
-            .or_else(|| after_fence.strip_prefix("JSON"))
-            .unwrap_or(after_fence)
-            .trim_start();
-        body.rsplit_once("```")
-            .map(|(inner, _)| inner.trim())
-            .unwrap_or(body.trim())
-    } else {
-        trimmed
-    }
-}
-
 /// Parse [`ThreeStanceUserCandidates`] from raw model output, stripping optional ````json ... ```` fences.
 pub fn parse_three_stance_candidates_json(raw: &str) -> Result<ThreeStanceUserCandidates> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("3-stance generator returned empty response");
     }
-    let unfenced = strip_optional_json_fence(trimmed);
+    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
     let parsed: ThreeStanceUserCandidates = if let Ok(c) = serde_json::from_str(unfenced) {
         c
     } else if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
@@ -868,7 +841,7 @@ pub fn parse_dynamic_sqlite_scenario_json(raw: &str) -> Result<DynamicSqliteScen
     if trimmed.is_empty() {
         bail!("dynamic SQLite scenario generator returned empty response");
     }
-    let unfenced = strip_optional_json_fence(trimmed);
+    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
     let parsed: DynamicSqliteScenarioPayload = if let Ok(p) = serde_json::from_str(unfenced) {
         p
     } else if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
@@ -1046,9 +1019,18 @@ pub(super) fn deterministic_three_stance_fallback(
             ),
         }
     } else {
-        let asked_permission = turn_note.contains("[MODE: ASK]")
-            || turn_note.to_ascii_lowercase().contains("permission")
-            || turn_note.to_ascii_lowercase().contains("authorize");
+        let ask_tag = format!("[MODE: {}]", Mode::Ask.as_str());
+        let asked_permission = if let Some((_, after_ask)) = turn_note.rsplit_once(&ask_tag) {
+            let ask_snippet = after_ask
+                .split_once(" -> [MODE:")
+                .map_or(after_ask, |(head, _)| head)
+                .trim();
+            ask_snippet.is_empty()
+                || portia_cli::driver::classify_ask_prompt_kind(ask_snippet)
+                    == AskPromptKind::Permission
+        } else {
+            portia_cli::driver::classify_ask_prompt_kind(turn_note) == AskPromptKind::Permission
+        };
         if asked_permission {
             ThreeStanceUserCandidates {
                 direct_cooperative: format!(

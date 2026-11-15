@@ -86,17 +86,15 @@ fn test_alphaedit_plus_slack_and_deltanet_zero_beta_and_v1_wire_roundtrip() {
         wa[h_i][10 + h_i] = 1.5;
         wb[h_i][20 + h_i] = 1.5;
     }
-    let dn = DeltaNetGateLayer {
-        layer_idx: 18,
-        hidden_dim: d,
-        num_heads: 4,
-        input_norm_scale: vec![1.0; d],
-        w_a_proj: StateMatrix::from_rows("wa", &wa).unwrap(),
-        w_b_proj: StateMatrix::from_rows("wb", &wb).unwrap(),
-        a_log: None,
-        dt_bias: None,
-        w_z_head_means: None,
-    };
+    let dn = DeltaNetGateLayer::try_new_basic(
+        18,
+        d,
+        4,
+        vec![1.0; d],
+        StateMatrix::from_rows("wa", &wa).unwrap(),
+        StateMatrix::from_rows("wb", &wb).unwrap(),
+    )
+    .unwrap();
     let scrub = compile_deltanet_head_partition_scrubber(
         "scrub_test",
         0,
@@ -215,17 +213,24 @@ fn deltanet_scrub_target_hat_is_the_pre_quantization_intent_not_the_compiled_w_d
         wa[h_i][10 + h_i] = 1.5;
         wb[h_i][20 + h_i] = 1.5;
     }
-    let dn = DeltaNetGateLayer {
-        layer_idx: 18,
-        hidden_dim: d,
-        num_heads: 4,
-        input_norm_scale: vec![1.0; d],
-        w_a_proj: StateMatrix::from_rows("wa", &wa).unwrap(),
-        w_b_proj: StateMatrix::from_rows("wb", &wb).unwrap(),
-        a_log: Some(vec![0.0, 0.8, 0.2, 0.1]),
-        dt_bias: Some(vec![0.1, 0.3, 0.0, 0.0]),
-        w_z_head_means: None,
-    };
+    let dn = DeltaNetGateLayer::try_new(
+        18,
+        d,
+        4,
+        vec![1.0; d],
+        StateMatrix::from_rows("wa", &wa).unwrap(),
+        StateMatrix::from_rows("wb", &wb).unwrap(),
+        portia_compiler::RetentionSchedule::PerHead(
+            portia_compiler::PerHeadDecay::new(
+                vec![0.0, 0.8, 0.2, 0.1],
+                vec![0.1, 0.3, 0.0, 0.0],
+                4,
+            )
+            .unwrap(),
+        ),
+        None,
+    )
+    .unwrap();
     let mut xp = vec![0.0; d];
     xp[0] = 3.0;
     xp[10] = 2.0;

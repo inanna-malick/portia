@@ -55,8 +55,8 @@ pub use snapshot::{
     render_two_pane_tui_frame,
 };
 pub use state::{
-    AnnotatedContextSpan, ContextSpanKind, InteractionItem, PaneScrollViewport, SidebarMode,
-    TwoPaneTuiState,
+    AnnotatedContextSpan, ContextSpanKind, InteractionItem, PaneScrollViewport,
+    PenScheduleVerification, SidebarMode, TwoPaneTuiState,
 };
 pub use tokens::{
     annotate_raw_text_with_control_tokens, extract_control_token_badges, ControlTokenBadge,

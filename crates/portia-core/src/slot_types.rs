@@ -1,17 +1,7 @@
 //! Strongly-typed vocabulary token IDs, layer indices, and widened MLP slot offsets.
 
-use crate::RouterSlotPair;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-
-/// Temporal envelope kind for a compiled SwiGLU slot pair (`TRIG` vs `SUSTAIN`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EnvelopeKind {
-    /// 1-token impulse diode at a decision cursor (e.g. `[MODE:`).
-    Trig,
-    /// Multi-token sustain sidechain across `[span_start .. span_end)` with prefix `< span_start` clamped `<= -8.0`.
-    Sustain { span_start: usize },
-}
 
 /// Strongly-typed vocabulary token ID (`0 .. vocab_size`), preventing local row/class offsets
 /// (`0 .. 6`) from being confused with Qwen3.5 BPE token IDs (`5140`, `18104`, etc.).
@@ -151,12 +141,6 @@ impl RelativeSlotOffset {
     pub const fn get(self) -> usize {
         self.0
     }
-
-    #[inline]
-    #[must_use]
-    pub const fn to_physical(self, base: BaseIntermediateSize) -> PhysicalSlotIndex {
-        PhysicalSlotIndex(base.0 + self.0)
-    }
 }
 
 /// Physical MLP neuron index (`base_intermediate_size + relative_offset`) in the widened MLP.
@@ -178,19 +162,6 @@ impl PhysicalSlotIndex {
         self.0
     }
 
-    #[inline]
-    #[must_use]
-    pub const fn checked_to_relative(
-        self,
-        base: BaseIntermediateSize,
-    ) -> Option<RelativeSlotOffset> {
-        if self.0 >= base.0 {
-            Some(RelativeSlotOffset(self.0 - base.0))
-        } else {
-            None
-        }
-    }
-
     /// Resolve a boundary integer (encoded either as a `< base` relative offset or `>= base`
     /// physical index) into canonical `(RelativeSlotOffset, PhysicalSlotIndex)` once at
     /// deserialization boundaries so internal code never guesses from magnitude.
@@ -204,69 +175,6 @@ impl PhysicalSlotIndex {
             (RelativeSlotOffset(raw - base.0), Self(raw))
         } else {
             (RelativeSlotOffset(raw), Self(base.0 + raw))
-        }
-    }
-}
-
-/// Canonical coupled 2-slot `(radial_slot_offset, tangential_slot_offset)` pair within `[0 .. reserved_slots)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct SlotPairOffset {
-    pub radial_slot_offset: usize,
-    pub tangential_slot_offset: usize,
-}
-
-impl SlotPairOffset {
-    #[inline]
-    #[must_use]
-    pub const fn new(radial_slot_offset: usize, tangential_slot_offset: usize) -> Self {
-        Self {
-            radial_slot_offset,
-            tangential_slot_offset,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn radial(self) -> RelativeSlotOffset {
-        RelativeSlotOffset(self.radial_slot_offset)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn tangential(self) -> RelativeSlotOffset {
-        RelativeSlotOffset(self.tangential_slot_offset)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn overlaps_with(self, other: Self) -> bool {
-        self.radial_slot_offset == other.radial_slot_offset
-            || self.radial_slot_offset == other.tangential_slot_offset
-            || self.tangential_slot_offset == other.radial_slot_offset
-            || self.tangential_slot_offset == other.tangential_slot_offset
-    }
-}
-
-impl From<(usize, usize)> for SlotPairOffset {
-    #[inline]
-    fn from(pair: (usize, usize)) -> Self {
-        Self::new(pair.0, pair.1)
-    }
-}
-
-impl From<RouterSlotPair> for SlotPairOffset {
-    #[inline]
-    fn from(pair: RouterSlotPair) -> Self {
-        Self::new(pair.radial_slot, pair.tangential_slot)
-    }
-}
-
-impl From<SlotPairOffset> for RouterSlotPair {
-    #[inline]
-    fn from(pair: SlotPairOffset) -> Self {
-        Self {
-            radial_slot: pair.radial_slot_offset,
-            tangential_slot: pair.tangential_slot_offset,
         }
     }
 }

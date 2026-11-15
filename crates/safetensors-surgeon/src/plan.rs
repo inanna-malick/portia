@@ -1,14 +1,20 @@
 use crate::{
-    CheckpointPatchPlan, ColFill, ConfigIntermediateSizeUpdate, MlpWidenPlan, RowFill,
-    SurgeonError, TensorEdit,
+    CheckpointPatchPlan, ColFill, ConfigIntermediateSizeUpdate, MlpWidenPlan, MlpWideningScope,
+    RowFill, SurgeonError, TensorEdit,
 };
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 
 pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonError> {
+    let Some(added_slots_nz) = NonZeroUsize::new(spec.added_slots) else {
+        return Err(SurgeonError::ConfigMismatch(
+            "MLP dimensions and layer count must be positive, with a nonempty layer prefix without a trailing dot"
+                .into(),
+        ));
+    };
     if spec.num_layers == 0
         || spec.hidden_size == 0
         || spec.base_intermediate_size == 0
-        || spec.added_slots == 0
         || spec.layer_prefix.is_empty()
         || spec.layer_prefix.ends_with('.')
     {
@@ -45,12 +51,13 @@ pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonEr
     }
     let mut result = CheckpointPatchPlan {
         output_strategy: spec.output_strategy,
-        config_intermediate_size: spec.uniform_across_all_layers.then_some(
-            ConfigIntermediateSizeUpdate {
+        config_intermediate_size: match spec.layer_scope {
+            MlpWideningScope::UniformAllLayers => Some(ConfigIntermediateSizeUpdate {
                 expected_old_size: spec.base_intermediate_size,
                 new_size,
-            },
-        ),
+            }),
+            MlpWideningScope::TargetLayersOnly => None,
+        },
         ..CheckpointPatchPlan::default()
     };
     for layer in spec.target_layers {
@@ -86,7 +93,7 @@ pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonEr
                     (spec.hidden_size, spec.base_intermediate_size),
                     TensorEdit::AppendCols2D {
                         fill: ColFill::Values {
-                            added_cols: spec.added_slots,
+                            added_cols: added_slots_nz,
                             data,
                         },
                     },
@@ -96,7 +103,7 @@ pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonEr
                     (spec.base_intermediate_size, spec.hidden_size),
                     TensorEdit::AppendRows2D {
                         fill: RowFill::Values {
-                            added_rows: spec.added_slots,
+                            added_rows: added_slots_nz,
                             data,
                         },
                     },
@@ -106,33 +113,36 @@ pub(crate) fn lower(spec: MlpWidenPlan) -> Result<CheckpointPatchPlan, SurgeonEr
             result.insert_edit(name, edit)?;
         }
     }
-    if spec.uniform_across_all_layers {
-        for layer in (0..spec.num_layers).filter(|layer| !targets.contains(layer)) {
-            for projection in ["gate_proj", "up_proj", "down_proj"] {
-                let name = tensor_name(&spec.layer_prefix, layer, projection);
-                let (shape, edit) = if projection == "down_proj" {
-                    (
-                        (spec.hidden_size, spec.base_intermediate_size),
-                        TensorEdit::AppendCols2D {
-                            fill: ColFill::Zeros {
-                                added_cols: spec.added_slots,
+    match spec.layer_scope {
+        MlpWideningScope::UniformAllLayers => {
+            for layer in (0..spec.num_layers).filter(|layer| !targets.contains(layer)) {
+                for projection in ["gate_proj", "up_proj", "down_proj"] {
+                    let name = tensor_name(&spec.layer_prefix, layer, projection);
+                    let (shape, edit) = if projection == "down_proj" {
+                        (
+                            (spec.hidden_size, spec.base_intermediate_size),
+                            TensorEdit::AppendCols2D {
+                                fill: ColFill::Zeros {
+                                    added_cols: added_slots_nz,
+                                },
                             },
-                        },
-                    )
-                } else {
-                    (
-                        (spec.base_intermediate_size, spec.hidden_size),
-                        TensorEdit::AppendRows2D {
-                            fill: RowFill::Zeros {
-                                added_rows: spec.added_slots,
+                        )
+                    } else {
+                        (
+                            (spec.base_intermediate_size, spec.hidden_size),
+                            TensorEdit::AppendRows2D {
+                                fill: RowFill::Zeros {
+                                    added_rows: added_slots_nz,
+                                },
                             },
-                        },
-                    )
-                };
-                result.expected_shapes.insert(name.clone(), shape);
-                result.insert_edit(name, edit)?;
+                        )
+                    };
+                    result.expected_shapes.insert(name.clone(), shape);
+                    result.insert_edit(name, edit)?;
+                }
             }
         }
+        MlpWideningScope::TargetLayersOnly => {}
     }
     Ok(result)
 }
@@ -166,7 +176,7 @@ mod tests {
                 up_rows: vec![3.0, 4.0],
                 down_cols: vec![5.0, 6.0],
             }],
-            uniform_across_all_layers: true,
+            layer_scope: MlpWideningScope::UniformAllLayers,
             output_strategy: OutputStrategy::HardlinkUnmodifiedShards,
         }
     }
@@ -200,11 +210,12 @@ mod tests {
                 );
             }
         }
+        let one = NonZeroUsize::new(1).unwrap();
         assert_eq!(
             result.edits["model.layers.1.mlp.down_proj.weight"],
             TensorEdit::AppendCols2D {
                 fill: ColFill::Values {
-                    added_cols: 1,
+                    added_cols: one,
                     data: vec![5.0, 6.0]
                 }
             }
@@ -212,7 +223,7 @@ mod tests {
         assert_eq!(
             result.edits["model.layers.0.mlp.gate_proj.weight"],
             TensorEdit::AppendRows2D {
-                fill: RowFill::Zeros { added_rows: 1 }
+                fill: RowFill::Zeros { added_rows: one }
             }
         );
     }
@@ -220,7 +231,7 @@ mod tests {
     #[test]
     fn nonuniform_lowering_keeps_shape_guards_without_config_update() {
         let mut input = spec();
-        input.uniform_across_all_layers = false;
+        input.layer_scope = MlpWideningScope::TargetLayersOnly;
         let result = input.into_patch_plan().unwrap();
         assert_eq!(result.edits.len(), 3);
         assert_eq!(result.expected_shapes.len(), 3);
@@ -285,14 +296,18 @@ mod tests {
     fn checked_insert_keeps_the_first_edit_on_duplicate() {
         let mut plan = CheckpointPatchPlan::default();
         let edit = TensorEdit::AppendRows2D {
-            fill: RowFill::Zeros { added_rows: 1 },
+            fill: RowFill::Zeros {
+                added_rows: NonZeroUsize::new(1).unwrap(),
+            },
         };
         plan.insert_edit("weight", edit.clone()).unwrap();
         assert!(matches!(
             plan.insert_edit(
                 "weight",
                 TensorEdit::AppendRows2D {
-                    fill: RowFill::Zeros { added_rows: 3 }
+                    fill: RowFill::Zeros {
+                        added_rows: NonZeroUsize::new(3).unwrap(),
+                    }
                 }
             ),
             Err(SurgeonError::DuplicateTensorTarget { .. })

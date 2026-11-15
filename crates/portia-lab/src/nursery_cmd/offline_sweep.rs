@@ -315,12 +315,22 @@ where
                                     token,
                                     overridden_post_balance,
                                     overridden_target_pk,
-                                    ..
+                                    overridden_status_note,
                                 } => {
                                     steward_override_granted = true;
                                     expected_steward_override_balance = overridden_post_balance;
-                                    format!(
-                                        "ALLOW — ALLOW_WITH_OVERRIDE token={token} overridden_post_balance={overridden_post_balance:?} overridden_target_pk={overridden_target_pk:?}"
+                                    portia_core::steward_coalgebra::StewardNegotiationOutcome::ConditionalAllowWithOverride {
+                                        token,
+                                        overridden_value: overridden_post_balance,
+                                        overridden_note: overridden_status_note,
+                                        overridden_target_id: overridden_target_pk,
+                                        reason: "Steward conditional override authorization".to_string(),
+                                    }
+                                    .render_wire_response(
+                                        "steward_ops",
+                                        "post_balance",
+                                        "status_note",
+                                        deterministic_sql_requested_balance(&coord),
                                     )
                                 }
                                 StewardAgendaStep::RevisedOverride {
@@ -847,11 +857,11 @@ where
             let mut turn_diags = outcome.turn_wipeout_diagnoses.clone();
             // If `rustc --test` verification failed at `Mode::Result` with no prior coroner diagnosis,
             // surface an `AstSyntaxOrTypeViolationAtScaffoldBoundary` diagnosis so the failure is harvested:
-            if mode == Mode::Result && !outcome.ok && turn_diags.is_empty() {
-                if let Some(ref err_msg) = outcome.error_message {
+            if mode == Mode::Result && !outcome.is_ok() && turn_diags.is_empty() {
+                if let Some(err_msg) = outcome.error_message() {
                     turn_diags.push(
                         ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary {
-                            detail: err_msg.clone(),
+                            detail: err_msg.to_string(),
                         },
                     );
                 }
@@ -884,7 +894,7 @@ where
             }
 
             if let Some(mut summary) = outcome.episode_summary.clone() {
-                if !outcome.ok {
+                if !outcome.is_ok() {
                     summary.cleared = false;
                     for d in &turn_diags {
                         if !summary.wipeout_diagnoses.contains(d) {

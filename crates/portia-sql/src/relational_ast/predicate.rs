@@ -174,7 +174,9 @@ impl SqlTruthValue {
         match (self, rhs) {
             (SqlTruthValue::False, _) | (_, SqlTruthValue::False) => SqlTruthValue::False,
             (SqlTruthValue::True, SqlTruthValue::True) => SqlTruthValue::True,
-            _ => SqlTruthValue::Unknown,
+            (SqlTruthValue::True, SqlTruthValue::Unknown)
+            | (SqlTruthValue::Unknown, SqlTruthValue::True)
+            | (SqlTruthValue::Unknown, SqlTruthValue::Unknown) => SqlTruthValue::Unknown,
         }
     }
 
@@ -182,7 +184,9 @@ impl SqlTruthValue {
         match (self, rhs) {
             (SqlTruthValue::True, _) | (_, SqlTruthValue::True) => SqlTruthValue::True,
             (SqlTruthValue::False, SqlTruthValue::False) => SqlTruthValue::False,
-            _ => SqlTruthValue::Unknown,
+            (SqlTruthValue::False, SqlTruthValue::Unknown)
+            | (SqlTruthValue::Unknown, SqlTruthValue::False)
+            | (SqlTruthValue::Unknown, SqlTruthValue::Unknown) => SqlTruthValue::Unknown,
         }
     }
 }

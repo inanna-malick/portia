@@ -57,7 +57,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
     else:
-        resp = {{"status": "error", "message": "unknown op"}}
+        resp = {{"status": "unknown_op", "op": str(op)}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#
@@ -291,10 +291,14 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
 
 #[test]
 fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_override() {
-    let cmd_08b = resolve_default_worker_command("0.8b", None).unwrap();
-    assert!(cmd_08b.contains("portia_qwen_stdio_worker.py"));
-    assert!(cmd_08b.contains("--model-path \"Qwen/Qwen3.5-0.8B\""));
-    assert!(cmd_08b.contains("portia_v3_unified_cartridge_08b.json"));
+    let cmd_08b_base = resolve_default_worker_command("0.8b-base", None).unwrap();
+    assert!(cmd_08b_base.contains("portia_qwen_stdio_worker.py"));
+    assert!(cmd_08b_base.contains("--model-path \"Qwen/Qwen3.5-0.8B-Base\""));
+    assert!(cmd_08b_base.contains("portia_v3_unified_cartridge_08b_base.json"));
+    assert!(resolve_default_worker_command("0.8b", None)
+        .unwrap_err()
+        .downcast_ref::<model_identity::ModelIdentityError>()
+        .is_some());
     assert!(resolve_default_worker_command("4b", None)
         .unwrap_err()
         .downcast_ref::<model_identity::ModelIdentityError>()
@@ -365,7 +369,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "#;
@@ -412,9 +416,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
     let payload_step_reqs: Vec<&serde_json::Value> = logged_reqs
         .iter()
-        .filter(|r| {
-            (r["op"] == "sample_token" || r["op"] == "step_token") && r["phase"] == "PayloadBody"
-        })
+        .filter(|r| r["op"] == "sample_token" && r["phase"] == "PayloadBody")
         .collect();
     assert_eq!(payload_step_reqs.len(), 7);
     assert_eq!(payload_step_reqs[0]["grammar_spec"]["kind"], "lark_grammar");
@@ -562,7 +564,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     .unwrap();
 
     cartridge.verify_schema_integrity().unwrap();
-    assert!(prov.bisim.bisimulation_holds);
+    assert!(prov.bisim.bisimulation_holds());
     assert!(
         prov.bisim.min_positive_gate_pre_silu > 2.0,
         "expected min_positive_gate_pre_silu > 2.0, got {}",
@@ -660,7 +662,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         ro_prov.active_modes,
         vec![Mode::Read, Mode::Abstain, Mode::Ask, Mode::Result]
     );
-    assert!(ro_prov.bisim.bisimulation_holds);
+    assert!(ro_prov.bisim.bisimulation_holds());
     assert!(ro_prov.bisim.min_positive_gate_pre_silu > 2.0);
     assert!(ro_prov.bisim.max_negative_gate_pre_silu < -5.0);
     assert!(ro_prov.bisim.min_positive_chordal_cosine > 0.5);
@@ -756,7 +758,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         &test_obs,
     )
     .unwrap();
-    assert!(valid_summary.bisimulation_holds);
+    assert!(valid_summary.bisimulation_holds());
     assert!(valid_summary.min_positive_chordal_cosine > 0.8);
     assert!(valid_summary.max_negative_swiglu_leak_l2 < 0.05);
 
@@ -1270,7 +1272,7 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
             route: Mode::Ask.route_tag(),
             plan: "Respond conversationally to greeting.".to_string(),
             payload: "Hi there! How can I help you today?".to_string(),
-            single_pen_verified: true,
+            single_pen_verified: PenScheduleVerification::Verified,
         });
 
     assert_eq!(
@@ -1337,7 +1339,7 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
         route: Mode::Ask.route_tag(),
         plan: "Multiple campaigns matched; ask user to disambiguate.".to_string(),
         payload: r#"{"multi": "Which campaigns?", "options": ["101", "102"]}"#.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
 
     let gui_frame = render_two_pane_tui_frame(&gui_tui, 200, 50, false);
@@ -1411,7 +1413,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     let mut root_cmd = Cli::command();
     let top_help = root_cmd.render_long_help().to_string();
     assert!(top_help.contains("Application Commands (run, inspect, repl, tui):"));
-    assert!(top_help.contains("Builder Commands (compile, verify-schedule):"));
+    assert!(top_help.contains("Builder Commands (compile, fingerprint, verify-schedule):"));
     let run_help = root_cmd
         .find_subcommand_mut("run")
         .unwrap()
@@ -1857,7 +1859,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "#;
@@ -2055,7 +2057,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#;
@@ -2711,7 +2713,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         route: Mode::Read.route_tag(),
         plan: "Read all rows in alpine_levain_campaigns.".to_string(),
         payload: "SELECT * FROM alpine_levain_campaigns;".to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     tui_state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
@@ -2734,7 +2736,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         route: Mode::Ask.route_tag(),
         plan: "The user wants to delete the chamonix rye campaign.".to_string(),
         payload: ask1_payload.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     assert_eq!(
         tui_state.classify_turn_ask_interaction_mode(1, ask1_payload),
@@ -2767,7 +2769,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         route: Mode::Ask.route_tag(),
         plan: "Request steward authorization for ASK-policy row 102.".to_string(),
         payload: ask2_payload.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     assert!(matches!(
         tui_state.classify_turn_ask_interaction_mode(2, ask2_payload),
@@ -2797,7 +2799,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         route: Mode::Ask.route_tag(),
         plan: "Multiple candidate campaigns matched; ask user to disambiguate.".to_string(),
         payload: ask4_payload.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     match tui_state.classify_turn_ask_interaction_mode(3, ask4_payload) {
         AskInteractionMode::MultiSelect { choices, .. } => {
@@ -2902,7 +2904,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         route: Mode::Ask.route_tag(),
         plan: "Request steward authorization for row 102.".to_string(),
         payload: del_prose.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     match tui_gui.classify_coroutine_step_effect(0, Mode::Ask, del_prose) {
         CoroutineStepEffect::SuspendForGuiChoice {
@@ -2932,7 +2934,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         route: Mode::Ask.route_tag(),
         plan: "The user wants to update the table.".to_string(),
         payload: upd_prose.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     match tui_gui.classify_coroutine_step_effect(1, Mode::Ask, upd_prose) {
         CoroutineStepEffect::SuspendForGuiChoice {
@@ -2988,7 +2990,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         route: Mode::Ask.route_tag(),
         plan: "Empathize with the user.".to_string(),
         payload: "Ugh, hangovers are the worst! Drink some water.".to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     assert_eq!(
         tui_gui.classify_coroutine_step_effect(
@@ -3310,8 +3312,6 @@ with open(rpc_path, "a") as rf:
         2,
         "worker.reset_session() must run per task"
     );
-    assert_eq!(reset_rpcs[0]["table_name"], "sensors");
-    assert_eq!(reset_rpcs[1]["table_name"], "jobs");
 
     // Verify JSONL output lines and SQLite mutations:
     let out_lines: Vec<crate::batch_cmd::BatchTaskReceipt> = std::fs::read_to_string(&out_jsonl)
@@ -3389,7 +3389,12 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#).unwrap();
-    std::fs::write(dir.path().join("model.safetensors"), b"FAKE_SAFETENSORS_SHARD").unwrap();
+    let hdr = br#"{"w":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}} "#;
+    let mut shard = Vec::new();
+    shard.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    shard.extend_from_slice(hdr);
+    shard.extend_from_slice(&[0u8, 0u8]);
+    std::fs::write(dir.path().join("model.safetensors"), shard).unwrap();
     let key = compute_snapshot_compatibility_key(
         dir.path(),
         Some("Qwen/Qwen3.5-0.8B-Base"),
@@ -3399,9 +3404,26 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
     .unwrap();
     let json_val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
-    assert_eq!(json_val["canonical_family"], "Qwen/Qwen3.5-0.8B-Base");
-    assert_eq!(json_val["compute_dtype"], "bf16");
+    assert_eq!(json_val["canonical_model_family"], "Qwen/Qwen3.5-0.8B-Base");
+    assert_eq!(json_val["compute_dtype"], "bfloat16");
     assert!(json_val["checkpoint_config_sha256"].as_str().unwrap().len() == 64);
     assert!(json_val["tokenizer_sha256"].as_str().unwrap().len() == 64);
-    assert!(json_val["shard_sample_sha256"].as_str().unwrap().len() == 64);
+
+    // Mutating shard weight bytes must alter `checkpoint_config_sha256`:
+    let mut mutated_shard = Vec::new();
+    mutated_shard.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    mutated_shard.extend_from_slice(hdr);
+    mutated_shard.extend_from_slice(&[1u8, 2u8]);
+    std::fs::write(dir.path().join("model.safetensors"), mutated_shard).unwrap();
+    let mutated_key = compute_snapshot_compatibility_key(
+        dir.path(),
+        Some("Qwen/Qwen3.5-0.8B-Base"),
+        ComputeDtype::Bfloat16,
+        None,
+    )
+    .unwrap();
+    assert_ne!(
+        key.checkpoint_config_sha256(),
+        mutated_key.checkpoint_config_sha256()
+    );
 }

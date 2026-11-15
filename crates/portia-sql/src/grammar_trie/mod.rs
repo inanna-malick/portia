@@ -28,7 +28,10 @@ pub use lark_specialize::{
     PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS, SQLITE_RESERVED_KEYWORDS,
     UPSTREAM_SQLITE_LARK_GRAMMAR,
 };
-pub use tokenizer_scan::{inspect_top_level_sql_clauses, TopLevelSqlClauseSummary};
+pub use tokenizer_scan::{
+    inspect_top_level_sql_clauses, SqlJoinClauseShape, SqlQuoteBalance, SqlSelectProjectionShape,
+    SqlStatementVerb, SqlWhereClauseShape, TopLevelSqlClauseSummary,
+};
 pub use validate::{
     validate_completed_sql_against_schemas, validate_completed_sql_against_schemas_for_dialect,
 };

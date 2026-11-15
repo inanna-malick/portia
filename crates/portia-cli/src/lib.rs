@@ -42,8 +42,8 @@ pub use driver::{
     classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
     extract_ask_select_choices, parse_ask_user_reply, parse_ask_user_reply_for_kind,
     parse_read_or_probe_tables, parse_single_write_target_table, resolve_ask_interaction_mode,
-    AskDecision, AskInteractionMode, AskObservationState, AskPromptKind, AskUserReply,
-    ColumnSchemaInfo, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
+    strip_markdown_code_fence, AskDecision, AskInteractionMode, AskObservationState, AskPromptKind,
+    AskUserReply, ColumnSchemaInfo, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
     LiveSqlSessionDriver, LiveSqliteDailyDriver, ReadObservation, ReadPreviewSnapshot, TableName,
     TableSchemaInfo, TaskEpistemicState, TaskWriteHistory, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
@@ -54,8 +54,8 @@ pub use tui::{
     format_cartridge_bank_badge_for_scale, format_surfaced_error_ansi, format_surfaced_error_note,
     parse_row_display_limit_arg, render_two_pane_tui_frame, run_iocraft_tui_session,
     spawn_session_actor, summarize_loaded_cartridge_rack, AnnotatedContextSpan, CartridgeEpoch,
-    ControlTokenBadge, InteractionItem, LoadedCartridgeBankCard, PortiaTuiApp,
-    PortiaWorkspaceSnapshot, SessionActorHandle, TuiModelScaleSpec, TwoPaneTuiState,
+    ControlTokenBadge, InteractionItem, LoadedCartridgeBankCard, PenScheduleVerification,
+    PortiaTuiApp, PortiaWorkspaceSnapshot, SessionActorHandle, TuiModelScaleSpec, TwoPaneTuiState,
 };
 pub use worker::{
     build_lotl_followup_prompt, build_lotl_initial_prompt, emit_session_outcome_stderr,

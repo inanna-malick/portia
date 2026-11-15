@@ -21,6 +21,7 @@ pub use read::read_checkpoint_tensor_f64;
 use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -87,19 +88,25 @@ pub enum SurgeonError {
 /// Payload source when appending `K` rows (`[R, C] -> [R + K, C]`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowFill {
-    /// Append `added_rows` zero-initialized rows (`added_rows > 0`).
-    Zeros { added_rows: usize },
+    /// Append `added_rows` zero-initialized rows (`added_rows >= 1` by type).
+    Zeros { added_rows: NonZeroUsize },
     /// Append `added_rows` explicit row-major `f32` values (`data.len() == added_rows * cols`).
-    Values { added_rows: usize, data: Vec<f32> },
+    Values {
+        added_rows: NonZeroUsize,
+        data: Vec<f32>,
+    },
 }
 
 /// Payload source when appending `K` columns to every row (`[R, C] -> [R, C + K]`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColFill {
-    /// Append `added_cols` zero-initialized columns to each row (`added_cols > 0`).
-    Zeros { added_cols: usize },
+    /// Append `added_cols` zero-initialized columns to each row (`added_cols >= 1` by type).
+    Zeros { added_cols: NonZeroUsize },
     /// Append `added_cols` explicit row-major `[rows, added_cols]` `f32` values (`data.len() == rows * added_cols`).
-    Values { added_cols: usize, data: Vec<f32> },
+    Values {
+        added_cols: NonZeroUsize,
+        data: Vec<f32>,
+    },
 }
 
 /// A single 2D matrix transformation applied during streaming shard rewrite.
@@ -151,11 +158,12 @@ impl CheckpointPatchPlan {
     /// semantics; use this method when duplicate targets should be rejected.
     ///
     /// ```
+    /// use std::num::NonZeroUsize;
     /// use safetensors_surgeon::{CheckpointPatchPlan, RowFill, TensorEdit};
     ///
     /// let mut plan = CheckpointPatchPlan::default();
     /// plan.insert_edit("weight", TensorEdit::AppendRows2D {
-    ///     fill: RowFill::Zeros { added_rows: 2 },
+    ///     fill: RowFill::Zeros { added_rows: NonZeroUsize::new(2).unwrap() },
     /// })?;
     /// assert_eq!(plan.edits.len(), 1);
     /// # Ok::<(), safetensors_surgeon::SurgeonError>(())
@@ -191,7 +199,26 @@ pub struct LayerMlpAppendSpec {
     pub down_cols: Vec<f32>,
 }
 
-/// High-level builder for uniform `M -> M + K` HuggingFace SwiGLU MLP widening.
+/// Layer-widening regime for [`MlpWidenPlan`] (`|Type| == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlpWideningScope {
+    /// Widen every layer `0..num_layers` uniformly (zero-padding non-target layers) and update
+    /// `config.json` `intermediate_size`.
+    UniformAllLayers,
+    /// Widen only `target_layers` and leave non-target layers and global `config.json` untouched.
+    TargetLayersOnly,
+}
+
+impl MlpWideningScope {
+    #[inline]
+    #[must_use]
+    pub const fn is_uniform_all_layers(self) -> bool {
+        matches!(self, Self::UniformAllLayers)
+    }
+}
+
+/// High-level builder for `M -> M + K` HuggingFace SwiGLU MLP widening.
 #[derive(Debug, Clone)]
 pub struct MlpWidenPlan {
     /// Layer prefix up to `{layer_idx}` (e.g. `"model.layers"` or `"model.language_model.layers"`).
@@ -201,7 +228,7 @@ pub struct MlpWidenPlan {
     pub base_intermediate_size: usize,
     pub added_slots: usize,
     pub target_layers: Vec<LayerMlpAppendSpec>,
-    pub uniform_across_all_layers: bool,
+    pub layer_scope: MlpWideningScope,
     pub output_strategy: OutputStrategy,
 }
 
@@ -249,10 +276,28 @@ pub struct ShardReceipt {
     pub sha256: String,
 }
 
+/// Checkpoint file layout discovered on disk (`|Type| == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointTopology {
+    /// Single `model.safetensors` file without `model.safetensors.index.json`.
+    SingleFile,
+    /// Multi-shard or indexed layout governed by `model.safetensors.index.json`.
+    ShardedIndex,
+}
+
+impl CheckpointTopology {
+    #[inline]
+    #[must_use]
+    pub const fn is_sharded(self) -> bool {
+        matches!(self, Self::ShardedIndex)
+    }
+}
+
 /// Deterministic cryptographic & structural receipt emitted after patching a checkpoint directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchReceipt {
-    pub sharded: bool,
+    pub topology: CheckpointTopology,
     /// Sum of input tensor payload lengths, excluding headers.
     pub total_input_tensor_bytes: u64,
     pub total_tensor_bytes: u64,

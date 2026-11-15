@@ -5,10 +5,24 @@ use crate::{ColFill, RowFill, SurgeonError, TensorEdit};
 use half::{bf16, f16};
 use safetensors::{tensor::TensorInfo, Dtype};
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 pub(crate) const BUFFER_BYTES: usize = 64 * 1024;
 static ZEROES: [u8; BUFFER_BYTES] = [0; BUFFER_BYTES];
+
+/// Map a row-major flat element index into `(row, col)` coordinates for `shape`.
+///
+/// For 2D (or higher-rank) tensors `[.., cols]` with `cols > 0`, returns `(flat_idx / cols, flat_idx % cols)`;
+/// for 1D / 0-column shapes, returns `(flat_idx, 0)`.
+#[inline]
+#[must_use]
+pub(crate) const fn flat_index_to_row_col(shape: &[usize], flat_idx: usize) -> (usize, usize) {
+    match shape {
+        [.., cols] if shape.len() >= 2 && *cols > 0 => (flat_idx / *cols, flat_idx % *cols),
+        _ => (flat_idx, 0),
+    }
+}
 
 fn invalid(path: &Path, name: &str, message: &str) -> SurgeonError {
     SurgeonError::SafetensorsFormat {
@@ -66,12 +80,10 @@ fn validate_append(
     info: &TensorInfo,
     path: &Path,
     axis: usize,
-    added: usize,
+    added: NonZeroUsize,
     values: Option<&[f32]>,
 ) -> Result<(usize, usize), SurgeonError> {
-    if added == 0 {
-        buffer_length(name, 1, 0)?;
-    }
+    let added = added.get();
     let mut shape = [info.shape[0], info.shape[1]];
     let overflow = || invalid(path, name, "dimension or byte-length arithmetic overflow");
     shape[axis] = shape[axis].checked_add(added).ok_or_else(overflow)?;
@@ -84,8 +96,9 @@ fn validate_append(
             (added, 0, info.shape[1])
         };
         for (index, &value) in values.iter().enumerate() {
-            let row = row_offset + index / stride;
-            let col = col_offset + index % stride;
+            let (rel_row, rel_col) = flat_index_to_row_col(&[0, stride], index);
+            let row = row_offset + rel_row;
+            let col = col_offset + rel_col;
             encoded_finite(name, info.dtype, value, row, col)?;
         }
     }
@@ -133,7 +146,8 @@ pub(crate) fn validate(
             )?;
             for (index, value) in delta_row_major.iter().enumerate() {
                 if !value.is_finite() {
-                    return Err(nonfinite(name, index / cols, index % cols));
+                    let (row, col) = flat_index_to_row_col(&[rows, cols], index);
+                    return Err(nonfinite(name, row, col));
                 }
             }
             (rows, cols)
@@ -255,7 +269,9 @@ pub(crate) fn write(
         TensorEdit::AppendRows2D { fill } => {
             reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
             match fill {
-                RowFill::Zeros { added_rows } => zeros(added_rows * cols * size, writer, path)?,
+                RowFill::Zeros { added_rows } => {
+                    zeros(added_rows.get() * cols * size, writer, path)?
+                }
                 RowFill::Values { data, .. } => values(info.dtype, data, buffer, writer, path)?,
             }
         }
@@ -263,9 +279,12 @@ pub(crate) fn write(
             for row in 0..rows {
                 reader.copy_range(start + (row * cols * size) as u64, cols * size, writer)?;
                 match fill {
-                    ColFill::Zeros { added_cols } => zeros(added_cols * size, writer, path)?,
+                    ColFill::Zeros { added_cols } => {
+                        zeros(added_cols.get() * size, writer, path)?
+                    }
                     ColFill::Values { added_cols, data } => {
-                        let appended = &data[row * added_cols..(row + 1) * added_cols];
+                        let added = added_cols.get();
+                        let appended = &data[row * added..(row + 1) * added];
                         values(info.dtype, appended, buffer, writer, path)?;
                     }
                 }
@@ -324,10 +343,11 @@ mod tests {
                 run(&info, &input, &edit).unwrap().1,
                 encoded(dtype, &[2.0, -1.0, 4.5, 5.0])
             );
+            let one = NonZeroUsize::new(1).unwrap();
             let input = encoded(dtype, &[f32::NAN, -0.0, f32::INFINITY, -0.0]);
             let edit = TensorEdit::AppendRows2D {
                 fill: RowFill::Values {
-                    added_rows: 1,
+                    added_rows: one,
                     data: vec![7.0, 8.0],
                 },
             };
@@ -337,7 +357,7 @@ mod tests {
             assert_eq!(&output[input.len()..], encoded(dtype, &[7.0, 8.0]));
             let edit = TensorEdit::AppendCols2D {
                 fill: ColFill::Values {
-                    added_cols: 1,
+                    added_cols: one,
                     data: vec![7.0, 8.0],
                 },
             };
@@ -351,10 +371,11 @@ mod tests {
     }
 
     #[test]
-    fn zero_dimensions_and_zero_growth_are_checked() {
+    fn zero_matrix_dimensions_with_positive_growth_are_checked() {
+        let three = NonZeroUsize::new(3).unwrap();
         let zero_rows = info(Dtype::F32, 0, 2);
         let edit = TensorEdit::AppendCols2D {
-            fill: ColFill::Zeros { added_cols: 3 },
+            fill: ColFill::Zeros { added_cols: three },
         };
         let (updated, output) = run(&zero_rows, &[], &edit).unwrap();
         assert_eq!(updated.shape, [0, 5]);
@@ -363,23 +384,11 @@ mod tests {
         let (updated, output) = run(&zero_cols, &[], &edit).unwrap();
         assert_eq!(updated.shape, [2, 3]);
         assert_eq!(output, vec![0; 24]);
-        for edit in [
-            TensorEdit::AppendRows2D {
-                fill: RowFill::Zeros { added_rows: 0 },
-            },
-            TensorEdit::AppendCols2D {
-                fill: ColFill::Zeros { added_cols: 0 },
-            },
-        ] {
-            assert!(matches!(
-                validate("w", &zero_rows, &edit, Path::new("w")),
-                Err(SurgeonError::BufferLengthMismatch { .. })
-            ));
-        }
     }
 
     #[test]
     fn input_and_result_overflow_report_coordinates() {
+        let one = NonZeroUsize::new(1).unwrap();
         for dtype in [Dtype::BF16, Dtype::F16, Dtype::F32] {
             let info = info(dtype, 1, 1);
             let max = match dtype {
@@ -398,7 +407,7 @@ mod tests {
             ));
             let edit = TensorEdit::AppendCols2D {
                 fill: ColFill::Values {
-                    added_cols: 1,
+                    added_cols: one,
                     data: vec![f32::NAN],
                 },
             };

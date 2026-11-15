@@ -264,7 +264,7 @@ pub fn export_cartridge_to_safetensors_dir(
         base_intermediate_size: hf.intermediate_size,
         added_slots,
         target_layers,
-        uniform_across_all_layers: true,
+        layer_scope: safetensors_surgeon::MlpWideningScope::UniformAllLayers,
         output_strategy: if copy_unmodified_shards {
             OutputStrategy::CopyUnmodifiedShards
         } else {

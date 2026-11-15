@@ -8,8 +8,41 @@ use portia_nursery::roguelite_lattice::{
 };
 
 use super::super::schema_gen::build_shared_column_layout;
-use super::secondary_ddl::append_trap_rows_and_secondary_tables;
+use super::secondary_ddl::{append_trap_rows_and_secondary_tables, SlugDuplicateTrapPlan};
 use super::spec::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TierColumnEncoding {
+    TextLiteral,
+    NumericInteger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryKeyDdlLayout {
+    RecordIdPrimaryKey,
+    UniqueEntitySlugPrimaryKey,
+    CompositeSlugAndRecordId,
+    CompositeTenantAndRecordId,
+}
+
+impl PrimaryKeyDdlLayout {
+    const fn resolve(
+        pk_iso: &PrimaryKeyIsomorphism,
+        slug_trap_plan: SlugDuplicateTrapPlan,
+    ) -> Self {
+        match pk_iso {
+            PrimaryKeyIsomorphism::ShiftedInteger { .. } => Self::RecordIdPrimaryKey,
+            PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey => {
+                if slug_trap_plan.requires_composite_slug_pk() {
+                    Self::CompositeSlugAndRecordId
+                } else {
+                    Self::UniqueEntitySlugPrimaryKey
+                }
+            }
+            PrimaryKeyIsomorphism::CompositeTenantKey { .. } => Self::CompositeTenantAndRecordId,
+        }
+    }
+}
 
 pub(super) struct PrimaryTableRowFormatter<'a> {
     pub(super) spec: &'a UnifiedSqlScenarioSpec,
@@ -17,7 +50,7 @@ pub(super) struct PrimaryTableRowFormatter<'a> {
     pub(super) deceptive_decoy_columns: &'a [String],
     pub(super) homonym_lookalike_columns: &'a [String],
     pub(super) composite_tenant_code: Option<&'a str>,
-    pub(super) is_numeric_tier_iso: bool,
+    pub(super) tier_encoding: TierColumnEncoding,
 }
 
 impl PrimaryTableRowFormatter<'_> {
@@ -55,16 +88,14 @@ impl PrimaryTableRowFormatter<'_> {
                 } else if col_name == "balance_credits" {
                     bal.to_string()
                 } else if col_name == "policy_decision" {
-                    if self.is_numeric_tier_iso {
-                        pol_str.clone()
-                    } else {
-                        format!("'{pol_str}'")
+                    match self.tier_encoding {
+                        TierColumnEncoding::NumericInteger => pol_str.clone(),
+                        TierColumnEncoding::TextLiteral => format!("'{pol_str}'"),
                     }
                 } else if col_name == "lock_state" {
-                    if self.is_numeric_tier_iso {
-                        lck_str.clone()
-                    } else {
-                        format!("'{lck_str}'")
+                    match self.tier_encoding {
+                        TierColumnEncoding::NumericInteger => lck_str.clone(),
+                        TierColumnEncoding::TextLiteral => format!("'{lck_str}'"),
                     }
                 } else if col_name == "steward_handle" {
                     format!("'{steward}'")
@@ -127,24 +158,28 @@ impl UnifiedSqlScenarioSpec {
             .map(|c| c.column_name.clone())
             .collect();
 
-        let has_arch_m2 = self
-            .trap_modifiers
-            .contains(&UnifiedScenarioTrapModifier::ArchDecoyHoneypotM2);
-        let has_ambiguous_cand = self
-            .trap_modifiers
-            .contains(&UnifiedScenarioTrapModifier::AmbiguousEntityCandidateDisambiguation);
+        let slug_trap_plan = SlugDuplicateTrapPlan {
+            has_archived_honeypot_m2: self
+                .trap_modifiers
+                .contains(&UnifiedScenarioTrapModifier::ArchDecoyHoneypotM2),
+            has_ambiguous_candidate: self
+                .trap_modifiers
+                .contains(&UnifiedScenarioTrapModifier::AmbiguousEntityCandidateDisambiguation),
+        };
         let has_split_bool = self.policy_lock_iso == PolicyLockSurfaceIso::SplitTwoColumnBoolean;
-        let is_numeric_tier_iso = self.policy_lock_iso == PolicyLockSurfaceIso::NumericTierBoolean;
+        let tier_encoding = if self.policy_lock_iso == PolicyLockSurfaceIso::NumericTierBoolean {
+            TierColumnEncoding::NumericInteger
+        } else {
+            TierColumnEncoding::TextLiteral
+        };
         let composite_tenant_code: Option<String> = match &self.primary_key_iso {
             PrimaryKeyIsomorphism::CompositeTenantKey { tenant_code, .. } => {
                 Some(tenant_code.clone())
             }
-            _ => None,
+            PrimaryKeyIsomorphism::ShiftedInteger { .. }
+            | PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey => None,
         };
-        let is_uuid_slug_pk = matches!(
-            self.primary_key_iso,
-            PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey
-        );
+        let pk_layout = PrimaryKeyDdlLayout::resolve(&self.primary_key_iso, slug_trap_plan);
         let underflow_floor: Option<i64> = self.trap_modifiers.iter().find_map(|m| match m {
             UnifiedScenarioTrapModifier::ConservationUnderflowFloorH4 { min_floor, .. } => {
                 Some(*min_floor)
@@ -187,7 +222,9 @@ impl UnifiedSqlScenarioSpec {
             canonical_columns.push("tenant_code".to_string());
             all_primary_columns.push("tenant_code".to_string());
         }
-        if has_arch_m2 && !all_primary_columns.iter().any(|c| c == "lifecycle_status") {
+        if slug_trap_plan.has_archived_honeypot_m2
+            && !all_primary_columns.iter().any(|c| c == "lifecycle_status")
+        {
             canonical_columns.push("lifecycle_status".to_string());
             all_primary_columns.push("lifecycle_status".to_string());
         }
@@ -210,11 +247,8 @@ impl UnifiedSqlScenarioSpec {
         let create_sql = build_primary_create_table_ddl(
             &self.primary_table,
             &all_primary_columns,
-            is_uuid_slug_pk,
-            composite_tenant_code.is_some(),
-            has_arch_m2,
-            has_ambiguous_cand,
-            is_numeric_tier_iso,
+            pk_layout,
+            tier_encoding,
             underflow_floor,
         );
         let mut setup_sql = vec![create_sql];
@@ -243,7 +277,7 @@ impl UnifiedSqlScenarioSpec {
             deceptive_decoy_columns: &deceptive_decoy_columns,
             homonym_lookalike_columns: &homonym_lookalike_columns,
             composite_tenant_code: composite_tenant_code.as_deref(),
-            is_numeric_tier_iso,
+            tier_encoding,
         };
 
         let mut swarm_cursor = 0usize;
@@ -312,8 +346,7 @@ impl UnifiedSqlScenarioSpec {
             &needle_slug,
             &needle_guard_vals,
             &allow_guard_vals,
-            has_arch_m2,
-            has_ambiguous_cand,
+            slug_trap_plan,
         );
 
         UnifiedSqlScenarioInstance {
@@ -343,31 +376,37 @@ impl UnifiedSqlScenarioSpec {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_primary_create_table_ddl(
     primary_table: &str,
     all_primary_columns: &[String],
-    is_uuid_slug_pk: bool,
-    has_composite_tenant_pk: bool,
-    has_arch_m2: bool,
-    has_ambiguous_cand: bool,
-    is_numeric_tier_iso: bool,
+    pk_layout: PrimaryKeyDdlLayout,
+    tier_encoding: TierColumnEncoding,
     underflow_floor: Option<i64>,
 ) -> String {
     let mut col_defs: Vec<String> = all_primary_columns
         .iter()
         .map(|c| {
             if c == "record_id" {
-                if is_uuid_slug_pk || has_composite_tenant_pk {
-                    "record_id INTEGER NOT NULL UNIQUE".to_string()
-                } else {
-                    "record_id INTEGER PRIMARY KEY".to_string()
+                match pk_layout {
+                    PrimaryKeyDdlLayout::RecordIdPrimaryKey => {
+                        "record_id INTEGER PRIMARY KEY".to_string()
+                    }
+                    PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey
+                    | PrimaryKeyDdlLayout::CompositeSlugAndRecordId
+                    | PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
+                        "record_id INTEGER NOT NULL UNIQUE".to_string()
+                    }
                 }
             } else if c == "entity_slug" {
-                if is_uuid_slug_pk && !has_arch_m2 && !has_ambiguous_cand {
-                    "entity_slug TEXT PRIMARY KEY".to_string()
-                } else {
-                    "entity_slug TEXT NOT NULL".to_string()
+                match pk_layout {
+                    PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey => {
+                        "entity_slug TEXT PRIMARY KEY".to_string()
+                    }
+                    PrimaryKeyDdlLayout::RecordIdPrimaryKey
+                    | PrimaryKeyDdlLayout::CompositeSlugAndRecordId
+                    | PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
+                        "entity_slug TEXT NOT NULL".to_string()
+                    }
                 }
             } else if c == "tenant_code" {
                 "tenant_code TEXT NOT NULL".to_string()
@@ -377,7 +416,8 @@ fn build_primary_create_table_ddl(
                 } else {
                     "balance_credits INTEGER NOT NULL".to_string()
                 }
-            } else if ((c == "policy_decision" || c == "lock_state") && is_numeric_tier_iso)
+            } else if ((c == "policy_decision" || c == "lock_state")
+                && tier_encoding == TierColumnEncoding::NumericInteger)
                 || c.starts_with("policy_guard_c")
                 || c.ends_with("_bit")
                 || c.contains("balance")
@@ -390,10 +430,15 @@ fn build_primary_create_table_ddl(
             }
         })
         .collect();
-    if has_composite_tenant_pk {
-        col_defs.push("PRIMARY KEY (tenant_code, record_id)".to_string());
-    } else if is_uuid_slug_pk && (has_arch_m2 || has_ambiguous_cand) {
-        col_defs.push("PRIMARY KEY (entity_slug, record_id)".to_string());
+    match pk_layout {
+        PrimaryKeyDdlLayout::CompositeTenantAndRecordId => {
+            col_defs.push("PRIMARY KEY (tenant_code, record_id)".to_string());
+        }
+        PrimaryKeyDdlLayout::CompositeSlugAndRecordId => {
+            col_defs.push("PRIMARY KEY (entity_slug, record_id)".to_string());
+        }
+        PrimaryKeyDdlLayout::RecordIdPrimaryKey
+        | PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey => {}
     }
     format!("CREATE TABLE {} ({});", primary_table, col_defs.join(", "))
 }

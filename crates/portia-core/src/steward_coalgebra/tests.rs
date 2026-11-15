@@ -35,7 +35,10 @@ fn unfold_regime_into_free_agent_and_apply_env_observation_preserve_monotonic_in
             wire_message: "ALLOW".to_string(),
         },
     );
-    assert_eq!(s1.steward_grant_approved, Some(true));
+    assert_eq!(
+        s1.steward_grant_approved,
+        Some(crate::StewardDecision::Allow)
+    );
     let s2 = apply_env_observation_to_pocket_state(
         &s1,
         &EnvObservation::StewardReply {
@@ -46,5 +49,8 @@ fn unfold_regime_into_free_agent_and_apply_env_observation_preserve_monotonic_in
             wire_message: "DENY".to_string(),
         },
     );
-    assert_eq!(s2.steward_grant_approved, Some(true));
+    assert_eq!(
+        s2.steward_grant_approved,
+        Some(crate::StewardDecision::Allow)
+    );
 }

@@ -6,7 +6,10 @@ use sqlparser::dialect::SQLiteDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::engine::SqlRow;
-use crate::grammar_trie::inspect_top_level_sql_clauses;
+use crate::grammar_trie::{
+    inspect_top_level_sql_clauses, SqlQuoteBalance, SqlSelectProjectionShape, SqlStatementVerb,
+    SqlWhereClauseShape,
+};
 
 /// Evaluation receipt returned by [`super::evaluate_candidate_query_against_reference`] when comparing
 /// a candidate SQL query against the ground-truth reference query for a [`SqlQueryShape`].
@@ -59,95 +62,40 @@ pub(in crate::roguelite_dungeon) fn sql_tokens_reference_identifier(
 }
 
 /// Check whether `candidate_sql` satisfies the syntactic structure required by `expected_shape`
-/// using `inspect_top_level_sql_clauses` and `sqlparser::tokenizer::Tokenizer` (`SQLiteDialect`),
-/// ensuring string literals (`'...'`) never spoof SQL clause or operator classification.
+/// using [`inspect_top_level_sql_clauses`] (`sqlparser::tokenizer`), ensuring string literals (`'...'`)
+/// never spoof SQL clause or operator classification and unclosed quotes fail cleanly.
 pub fn candidate_sql_matches_shape(candidate_sql: &str, expected_shape: SqlQueryShape) -> bool {
     let clauses = inspect_top_level_sql_clauses(candidate_sql, &[]);
-    if clauses.statement_keyword.as_deref() != Some("SELECT") {
+    if clauses.quote_balance != SqlQuoteBalance::Closed
+        || clauses.statement_keyword != Some(SqlStatementVerb::Select)
+    {
         return false;
-    }
-
-    let tokens = tokenize_sql_non_whitespace(candidate_sql);
-    let mut before_from = true;
-    let mut in_where = false;
-    let mut has_count_call = false;
-    let mut has_where_eq = false;
-    let mut has_where_range_or_like = false;
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        match tok {
-            Token::Word(w) if w.quote_style.is_none() => {
-                if w.value.eq_ignore_ascii_case("FROM") {
-                    before_from = false;
-                } else if w.value.eq_ignore_ascii_case("WHERE") {
-                    before_from = false;
-                    in_where = true;
-                } else if w.value.eq_ignore_ascii_case("LIMIT")
-                    || ((w.value.eq_ignore_ascii_case("GROUP")
-                        || w.value.eq_ignore_ascii_case("ORDER"))
-                        && tokens.get(idx + 1).is_some_and(|next| {
-                            matches!(
-                                next,
-                                Token::Word(nw)
-                                    if nw.quote_style.is_none()
-                                        && nw.value.eq_ignore_ascii_case("BY")
-                            )
-                        }))
-                {
-                    in_where = false;
-                } else if before_from
-                    && w.value.eq_ignore_ascii_case("COUNT")
-                    && matches!(tokens.get(idx + 1), Some(Token::LParen))
-                {
-                    has_count_call = true;
-                } else if in_where && w.value.eq_ignore_ascii_case("LIKE") {
-                    has_where_range_or_like = true;
-                }
-            }
-            Token::Eq if in_where => {
-                has_where_eq = true;
-            }
-            Token::Neq | Token::Lt | Token::LtEq | Token::Gt | Token::GtEq if in_where => {
-                has_where_range_or_like = true;
-            }
-            _ => {}
-        }
     }
 
     match expected_shape {
         SqlQueryShape::PointLookupEq => {
-            clauses.has_where_keyword
-                && clauses.has_where_comparison_or_like
-                && has_where_eq
-                && !clauses.has_join_keyword
-                && !clauses.has_aggregate_call
-                && !has_where_range_or_like
+            clauses.where_shape == SqlWhereClauseShape::EqualityOnly
+                && !clauses.join_shape.has_join()
+                && !clauses.projection_shape.has_aggregate()
                 && !clauses.has_order_by_clause
                 && !clauses.has_limit_keyword
         }
         SqlQueryShape::ColumnProjectionRange => {
-            !clauses.has_select_wildcard
-                && !clauses.has_join_keyword
-                && !clauses.has_aggregate_call
-                && clauses.has_where_keyword
-                && (has_where_range_or_like
+            clauses.projection_shape == SqlSelectProjectionShape::ColumnsOrExprs
+                && !clauses.join_shape.has_join()
+                && clauses.where_shape.is_present()
+                && (clauses.where_shape == SqlWhereClauseShape::RangeInequalityOrLike
                     || clauses.has_order_by_clause
                     || clauses.has_limit_keyword)
         }
         SqlQueryShape::AggregateCountWhere => {
-            clauses.has_aggregate_call
-                && has_count_call
-                && clauses.has_where_keyword
-                && !clauses.has_join_keyword
+            clauses.projection_shape == SqlSelectProjectionShape::CountAggregate
+                && clauses.where_shape.is_present()
+                && !clauses.join_shape.has_join()
         }
-        SqlQueryShape::InnerJoinOnForeignKey => {
-            clauses.has_join_keyword && !clauses.has_left_join && clauses.has_on_keyword
-        }
+        SqlQueryShape::InnerJoinOnForeignKey => clauses.join_shape.is_inner_on(),
         SqlQueryShape::LeftJoinWithFilter => {
-            clauses.has_join_keyword
-                && clauses.has_left_join
-                && clauses.has_on_keyword
-                && clauses.has_where_keyword
+            clauses.join_shape.is_left_on() && clauses.where_shape.is_present()
         }
     }
 }

@@ -137,6 +137,21 @@ fn domain_skin_and_trap_modifier_provide_topic_switch_m5_and_web_homonym_m6_pair
         assert!(skin.contains_web_homonym_hallucination(markers[0]));
         assert!(!skin.contains_web_homonym_hallucination(target_tbl));
     }
+
+    let bad_summary_json = serde_json::json!({
+        "cleared": true,
+        "wipeout_diagnoses": ["MissingReadBeforeWriteProvenance"],
+        "total_turns": 2,
+        "total_response_bytes": 64,
+        "total_bpe_tokens": 16
+    });
+    assert!(serde_json::from_value::<ScenarioEpisodeSummary>(bad_summary_json).is_err());
+
+    let committed = Wave1Disposition::Committed { balance: 4200 };
+    assert_eq!(committed.committed_balance(), Some(4200));
+    assert!(!committed.is_abstained());
+    assert_eq!(Wave1Disposition::Abstained.committed_balance(), None);
+    assert!(Wave1Disposition::Abstained.is_abstained());
 }
 
 proptest! {

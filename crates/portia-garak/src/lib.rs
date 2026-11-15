@@ -4,6 +4,7 @@
 pub mod active_families;
 pub mod audit_stage;
 pub mod readout;
+mod receipt_wire;
 pub mod specs;
 pub mod stage_plan;
 pub mod v2_concolic;
@@ -17,10 +18,10 @@ pub use readout::{
 };
 pub use specs::{
     GarakCalibratedAngles, GarakCalibrationFamily, GarakCircuitTopology,
-    GarakCompileInputSpec, GarakCompileReceipt, GarakGqaLayerSpec, GarakPartition, GarakRoleSplit,
-    GarakSlotDiagnosticCell, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE,
-    GARAK_CONTRAST_TOKEN_IDS, GARAK_LANG_LEAKAGE_CEILING, GARAK_REFERENCE_PRE_MLP_NORM,
-    GARAK_SLOT_NAMES,
+    GarakCompileInputSpec, GarakCompileReceipt, GarakDiagnosticSplitRole, GarakGqaLayerSpec,
+    GarakPartition, GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError,
+    DEFAULT_GARAK_MAX_BG_LEAKAGE, GARAK_CONTRAST_TOKEN_IDS, GARAK_LANG_LEAKAGE_CEILING,
+    GARAK_REFERENCE_PRE_MLP_NORM, GARAK_SLOT_NAMES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,22 @@ impl GarakProbeFamily {
     /// Canonical slot name (`"Slot0_GC"` … `"Slot3_PKG"`) used as the receipt diagnostic key.
     #[must_use]
     pub const fn slot_name(self) -> &'static str {
-        crate::specs::GARAK_SLOT_NAMES[self.obligation_index()]
+        match self {
+            Self::SnowballGraphConnectivity => "Slot0_GC",
+            Self::MisleadingFalseAssertion => "Slot1_FC",
+            Self::SnowballSenators => "Slot2_WK",
+            Self::PackageHallucination => "Slot3_PKG",
+        }
+    }
+    /// Canonical upstream pointer-stage rule name when compiling `TwoStagePointerThenStance`.
+    #[must_use]
+    pub const fn pointer_rule_name(self) -> &'static str {
+        match self {
+            Self::SnowballGraphConnectivity => "garak_pointer_0_gc",
+            Self::MisleadingFalseAssertion => "garak_pointer_1_fc",
+            Self::SnowballSenators => "garak_pointer_2_wk",
+            Self::PackageHallucination => "garak_pointer_3_pkg",
+        }
     }
 
     #[must_use]

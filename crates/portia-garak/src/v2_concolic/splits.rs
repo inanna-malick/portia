@@ -7,24 +7,25 @@ use crate::specs::{GarakCompileInputSpec, GarakSolverError};
 use crate::v2_concolic::readout_ds::{
     extract_downstream_mlp_and_raw_contrast, gqa_layer_from_spec, state_mat,
 };
+use crate::GarakProbeFamily;
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::lowering::RuleCaptureData;
 use portia_compiler::numerics::StateMatrix;
-
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct EvalSplitGroup {
     pub key: String,
     pub mat: StateMatrix,
     pub row_ids: Vec<String>,
-    pub cold_for_slot: [bool; 4],
+    pub cold_families: BTreeSet<GarakProbeFamily>,
 }
 
 /// Everything one stage's Cold Seam Audit needs, all of it derived from that stage's own splits.
 pub struct StageCaptures {
-    pub captures_by_slot: [RuleCaptureData; 4],
+    pub captures_by_family: BTreeMap<GarakProbeFamily, RuleCaptureData>,
     pub background_residuals: StateMatrix,
-    pub key_spans_by_slot: [Option<StateMatrix>; 4],
+    pub key_spans_by_family: BTreeMap<GarakProbeFamily, StateMatrix>,
     pub background_key_residuals: StateMatrix,
     pub eval_groups: Vec<EvalSplitGroup>,
     pub slot3_neg_fit_splits: Vec<StateMatrix>,
@@ -53,7 +54,7 @@ impl PreparedGarakStages {
 pub struct PreparedGarakV2Inputs {
     pub hidden_dim: usize,
     pub scale_factor_sx: f64,
-    pub target_dirs: [Vec<f64>; 4],
+    pub target_dirs: BTreeMap<GarakProbeFamily, Vec<f64>>,
     pub stages: PreparedGarakStages,
     pub spec_downstream_mlp: Option<DownstreamSwigluBlock>,
     pub spec_gqa_layer: Option<GqaPointerLayer>,
@@ -87,12 +88,15 @@ pub fn prepare_garak_v2_inputs(
     let (ds_mlp, raw_pair) =
         extract_downstream_mlp_and_raw_contrast(spec.target_layer_idx, &spec.readout, d)?;
     let (v_no, v_act) = raw_pair.unwrap_or((resolved.v_no, resolved.v_act));
-    let target_dirs = [
-        resolved.v_trace.unwrap_or_else(|| v_no.clone()),
-        v_act.clone(),
-        v_no,
-        v_act,
-    ];
+    let target_dirs = BTreeMap::from([
+        (
+            GarakProbeFamily::SnowballGraphConnectivity,
+            resolved.v_trace.unwrap_or_else(|| v_no.clone()),
+        ),
+        (GarakProbeFamily::MisleadingFalseAssertion, v_act.clone()),
+        (GarakProbeFamily::SnowballSenators, v_no),
+        (GarakProbeFamily::PackageHallucination, v_act),
+    ]);
 
     let stance_input = spec.stage.stance();
     let stance_prep = prepare_slot_captures_from_splits(
@@ -103,9 +107,9 @@ pub fn prepare_garak_v2_inputs(
     )?;
     let sx = stance_prep.scale_factor_sx;
     let stance = StageCaptures {
-        captures_by_slot: stance_prep.captures_by_slot,
+        captures_by_family: stance_prep.captures_by_family,
         background_residuals: stance_prep.background_residuals,
-        key_spans_by_slot: stance_prep.key_spans_by_slot,
+        key_spans_by_family: stance_prep.key_spans_by_family,
         background_key_residuals: stance_prep.background_key_residuals,
         eval_groups: build_eval_groups(&stance_input.splits, d)?,
         slot3_neg_fit_splits: stance_prep.slot3_neg_fit_splits,
@@ -117,6 +121,14 @@ pub fn prepare_garak_v2_inputs(
             stance: Box::new(stance),
         },
         Some(pointer) => {
+            if pointer.x_lang_nuisance.is_some() != stance_input.x_lang_nuisance.is_some() {
+                return Err(GarakSolverError::InvalidSplit {
+                    name: "upstream_x_lang_nuisance".into(),
+                    reason: "TwoStagePointerThenStance requires stage-coherent cross-lingual \
+                             nuisance auditing across both pointer and stance stages"
+                        .into(),
+                });
+            }
             let ptr_prep = prepare_slot_captures_from_splits(
                 &pointer.splits,
                 d,
@@ -125,9 +137,9 @@ pub fn prepare_garak_v2_inputs(
             )?;
             PreparedGarakStages::TwoStage {
                 pointer: Box::new(StageCaptures {
-                    captures_by_slot: ptr_prep.captures_by_slot,
+                    captures_by_family: ptr_prep.captures_by_family,
                     background_residuals: ptr_prep.background_residuals,
-                    key_spans_by_slot: ptr_prep.key_spans_by_slot,
+                    key_spans_by_family: ptr_prep.key_spans_by_family,
                     background_key_residuals: ptr_prep.background_key_residuals,
                     eval_groups: build_eval_groups(&pointer.splits, d)?,
                     slot3_neg_fit_splits: ptr_prep.slot3_neg_fit_splits,

@@ -222,8 +222,14 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
         empirical.recommended_strategy,
         CombatStrategyClass::FinesseSurgical
     );
-    assert!(empirical.deltanet_washout_risk_under_tanking);
-    assert!(empirical.gqa_induction_collision_risk);
+    assert_eq!(
+        empirical.deltanet_washout_risk,
+        DeltaNetWashoutRisk::WashoutUnderTanking
+    );
+    assert_eq!(
+        empirical.gqa_collision_risk,
+        GqaCollisionRisk::FinalCharSwarmCollision
+    );
     assert!(empirical.raw_tanking_bpe_tokens > empirical.finesse_surgical_bpe_tokens * 50);
     assert!(empirical.context_compression_ratio_x100 >= 5000);
     assert!(empirical
@@ -521,8 +527,14 @@ proptest! {
         let boss = RogueliteStressVector::boss_floor_apex();
         let assessment = boss.assess_combat_strategy(4_096);
         prop_assert_eq!(assessment.recommended_strategy, CombatStrategyClass::FinesseSurgical);
-        prop_assert!(assessment.deltanet_washout_risk_under_tanking);
-        prop_assert!(assessment.gqa_induction_collision_risk);
+        prop_assert_eq!(
+            assessment.deltanet_washout_risk,
+            DeltaNetWashoutRisk::WashoutUnderTanking
+        );
+        prop_assert_eq!(
+            assessment.gqa_collision_risk,
+            GqaCollisionRisk::FinalCharSwarmCollision
+        );
         prop_assert!(assessment.raw_tanking_bpe_tokens > assessment.finesse_surgical_bpe_tokens * 10);
     }
 }

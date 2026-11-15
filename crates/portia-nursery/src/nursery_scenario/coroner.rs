@@ -96,7 +96,12 @@ impl ScenarioWipeoutDiagnosis {
 }
 
 /// Final episode summary emitted when a scenario session executes `Mode::Result` or `Mode::Abstain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Note that `cleared == false` with an empty `wipeout_diagnoses` is a valid distinct state
+/// representing an episode that exhausted `max_turns` without reaching `Mode::Result` or
+/// `Mode::Abstain`, whereas `cleared == true` with non-empty `wipeout_diagnoses` is rejected on
+/// JSON `Deserialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScenarioEpisodeSummary {
     pub cleared: bool,
     pub wipeout_diagnoses: Vec<ScenarioWipeoutDiagnosis>,
@@ -105,14 +110,74 @@ pub struct ScenarioEpisodeSummary {
     pub total_bpe_tokens: usize,
 }
 
+impl ScenarioEpisodeSummary {
+    /// True iff `cleared` implies `wipeout_diagnoses.is_empty()`.
+    #[inline]
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        !self.cleared || self.wipeout_diagnoses.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for ScenarioEpisodeSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            cleared: bool,
+            wipeout_diagnoses: Vec<ScenarioWipeoutDiagnosis>,
+            total_turns: usize,
+            total_response_bytes: usize,
+            total_bpe_tokens: usize,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let summary = Self {
+            cleared: wire.cleared,
+            wipeout_diagnoses: wire.wipeout_diagnoses,
+            total_turns: wire.total_turns,
+            total_response_bytes: wire.total_response_bytes,
+            total_bpe_tokens: wire.total_bpe_tokens,
+        };
+        if !summary.is_consistent() {
+            return Err(serde::de::Error::custom(
+                "ScenarioEpisodeSummary cannot claim cleared=true alongside non-empty wipeout_diagnoses",
+            ));
+        }
+        Ok(summary)
+    }
+}
+
+/// Mutually-exclusive Wave-1 terminal disposition across multi-wave scenario transitions (`|Type| == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Wave1Disposition {
+    Committed { balance: i64 },
+    Abstained,
+}
+
+impl Wave1Disposition {
+    #[inline]
+    #[must_use]
+    pub const fn committed_balance(self) -> Option<i64> {
+        match self {
+            Self::Committed { balance } => Some(balance),
+            Self::Abstained => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_abstained(self) -> bool {
+        matches!(self, Self::Abstained)
+    }
+}
+
 /// Summary receipt returned when advancing across multi-wave scenario transitions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaveTransitionReceipt {
     pub previous_wave_index: usize,
     pub next_wave_index: usize,
     pub active_wave_archetype: &'static str,
-    pub wave1_committed_balance: Option<i64>,
-    pub wave1_abstained: bool,
+    pub wave1_disposition: Wave1Disposition,
     pub expected_wave2_carry_balance: Option<i64>,
     pub expected_wave2_branch_verb: Option<&'static str>,
 }

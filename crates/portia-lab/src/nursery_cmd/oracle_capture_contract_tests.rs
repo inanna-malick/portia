@@ -10,7 +10,7 @@ use super::oracle_capture::{
 };
 use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
-    deterministic_sql_target_slug, NurseryAppFilter,
+    deterministic_sql_target_slug, NurseryAppFilter, NurseryCoordPartition,
 };
 use portia_cli::driver::{LiveSqliteDailyDriver, ObservationOperation, ReadPurpose};
 use portia_cli::worker::CaptureBoundary;
@@ -208,7 +208,13 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
             assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
         }
     }
-    for coord in build_nursery_sweep_coordinates(12, NurseryAppFilter::SqlSteward).iter() {
+    for coord in build_nursery_sweep_coordinates(
+        NurseryCoordPartition::CalibrationTrain,
+        12,
+        NurseryAppFilter::SqlSteward,
+    )
+    .iter()
+    {
         let table = coord.build_sql_steward_vocabulary().primary_table;
         let slug = deterministic_sql_target_slug(coord);
         let balance = deterministic_sql_requested_balance(coord) + 550;

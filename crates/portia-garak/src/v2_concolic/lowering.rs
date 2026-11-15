@@ -181,12 +181,13 @@ pub fn lower_and_compile_garak_v2(
     let stance_caps = prepared.stages.stance();
     let layer_key = LayerIndex::new(spec.target_layer_idx);
     if rcpt.max_negative_swiglu_leak_l2 > guard_ceiling {
-        let diagnostics = program.manifest.permanent_static.get(&layer_key).and_then(|w| {
-            crate::v2_concolic::audit::audit_gates_and_cold_splits(
-                GarakStageKind::Stance, &relocate_layer_entries(w, rel_lo), &families,
-                stance_caps.lang_nuisance.as_deref(), &stance_caps.slot3_neg_fit_splits, &stance_caps.eval_groups,
-            ).ok().map(|m| m.slot_diagnostics)
-        }).unwrap_or_default();
+        let w = program.manifest.permanent_static.get(&layer_key).ok_or_else(|| {
+            GarakSolverError::ManifestIntegrity(format!("missing permanent_static layer {layer_key}"))
+        })?;
+        let diagnostics = crate::v2_concolic::audit::audit_gates_and_cold_splits(
+            GarakStageKind::Stance, &relocate_layer_entries(w, rel_lo), &families,
+            stance_caps.lang_nuisance.as_deref(), &stance_caps.slot3_neg_fit_splits, &stance_caps.eval_groups,
+        )?.slot_diagnostics;
         return Err(GarakSolverError::GuardLeakageV2Exceeded {
             actual: rcpt.max_negative_swiglu_leak_l2,
             ceiling: guard_ceiling,
@@ -241,10 +242,7 @@ pub fn lower_and_compile_garak_v2(
                 guard_ceiling,
             )?;
             permanent_static.insert(up_key, pointer_entry);
-            VerifiedStagePlan::TwoStage {
-                pointer: verified_pointer,
-                stance: verified_stance,
-            }
+            VerifiedStagePlan::try_two_stage(verified_pointer, verified_stance)?
         }
         (PreparedGarakStages::Single { .. }, None) => VerifiedStagePlan::Single(verified_stance),
         (PreparedGarakStages::Single { .. }, Some(_))
@@ -292,7 +290,7 @@ pub fn lower_and_compile_garak_v2(
             max_bg_rss_leakage: guard_ceiling,
         },
         verified_plan,
-    );
+    )?;
 
     Ok(CompiledGarakV2Output {
         manifest,

@@ -368,25 +368,13 @@ fn collect_non_binary_collated_columns(
 ) -> BTreeSet<String> {
     let mut non_binary_collated_cols = BTreeSet::new();
     for col_def in &create_tbl.columns {
-        let col_type_upper = col_def.data_type.to_string().to_ascii_uppercase();
-        if col_type_upper.contains("COLLATE ") && !col_type_upper.contains("COLLATE BINARY") {
-            non_binary_collated_cols.insert(col_def.name.value.clone());
-        }
-        for opt_def in &col_def.options {
-            let opt_upper = opt_def.option.to_string().to_ascii_uppercase();
-            if opt_upper.starts_with("COLLATE ")
-                && opt_upper != "COLLATE BINARY"
-                && opt_upper != "COLLATE \"BINARY\""
-            {
-                non_binary_collated_cols.insert(col_def.name.value.clone());
-            }
-        }
-        if let Some(coll_obj) = &col_def.collation {
-            if !coll_obj
-                .to_string()
-                .trim_matches('"')
-                .eq_ignore_ascii_case("BINARY")
-            {
+        if let Some(coll) = col_def
+            .collation
+            .as_ref()
+            .and_then(|o| o.0.last())
+            .map(|i| i.value.as_str())
+        {
+            if !coll.eq_ignore_ascii_case("BINARY") {
                 non_binary_collated_cols.insert(col_def.name.value.clone());
             }
         }

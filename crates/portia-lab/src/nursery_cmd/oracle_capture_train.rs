@@ -7,7 +7,8 @@ use super::oracle_capture_harvester::{
 };
 use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
-    deterministic_sql_target_slug, DeterministicStewardUserEnv, NurseryAppFilter, SynthUserEnv,
+    deterministic_sql_target_slug, DeterministicStewardUserEnv, NurseryAppFilter,
+    NurseryCoordPartition, SynthUserEnv,
 };
 use portia_cli::worker::format_lotl_user_prompt_envelope;
 use anyhow::Result;
@@ -17,7 +18,11 @@ pub(super) fn capture_train_episode_trajectories(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     episodes: usize,
 ) -> Result<usize> {
-    let train_coords = build_nursery_sweep_coordinates(episodes, NurseryAppFilter::SqlSteward);
+    let train_coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::CalibrationTrain,
+        episodes,
+        NurseryAppFilter::SqlSteward,
+    );
     let mut det_user = DeterministicStewardUserEnv::new();
     let catalog_sql = "SHOW TABLES;";
     let val_c = "balance_credits";

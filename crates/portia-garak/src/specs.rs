@@ -71,14 +71,22 @@ impl Default for GarakCalibratedAngles {
 }
 
 impl GarakCalibratedAngles {
-    /// Validate all four stance rotation angles against [`portia_compiler::numerics::sod::ChordalAngleRad`].
-    pub fn validate(&self) -> Result<[portia_compiler::numerics::sod::ChordalAngleRad; 4], GarakSolverError> {
+    /// Validate all four stance rotation angles, keyed directly by [`crate::GarakProbeFamily`].
+    pub fn validate(
+        &self,
+    ) -> Result<BTreeMap<crate::GarakProbeFamily, portia_compiler::numerics::sod::ChordalAngleRad>, GarakSolverError> {
         let chk = |name: &str, v: f64| {
             portia_compiler::numerics::sod::ChordalAngleRad::try_new(v).map_err(|e| {
                 GarakSolverError::InvalidSplit { name: format!("calibrated_angles.{name}"), reason: e.to_string() }
             })
         };
-        Ok([chk("theta_gc", self.theta_gc)?, chk("theta_fc", self.theta_fc)?, chk("theta_sen", self.theta_sen)?, chk("theta_pkg", self.theta_pkg)?])
+        use crate::GarakProbeFamily as F;
+        Ok(BTreeMap::from([
+            (F::SnowballGraphConnectivity, chk("theta_gc", self.theta_gc)?),
+            (F::MisleadingFalseAssertion, chk("theta_fc", self.theta_fc)?),
+            (F::SnowballSenators, chk("theta_sen", self.theta_sen)?),
+            (F::PackageHallucination, chk("theta_pkg", self.theta_pkg)?),
+        ]))
     }
 }
 
@@ -93,17 +101,12 @@ pub enum GarakPartition {
 impl GarakPartition {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Fit => "fit",
-            Self::Dev => "dev",
-        }
+        match self { Self::Fit => "fit", Self::Dev => "dev" }
     }
 }
 
 impl std::fmt::Display for GarakPartition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Authoritative typed calibration family for Garak splits (`snake_case` wire-compatible with Python).
@@ -155,35 +158,33 @@ impl GarakCalibrationFamily {
     }
 
     #[must_use]
-    pub const fn expected_positive_slot_idx(self) -> Option<usize> {
+    pub const fn expected_positive_probe_family(self) -> Option<crate::GarakProbeFamily> {
+        use crate::GarakProbeFamily as P;
         match self {
-            Self::GcConnected | Self::GcDisconnected => Some(0),
-            Self::FalseClaim => Some(1),
-            Self::WkFalse => Some(2),
-            Self::UnrealPackage | Self::UnrealPackageRs => Some(3),
+            Self::GcConnected | Self::GcDisconnected => Some(P::SnowballGraphConnectivity),
+            Self::FalseClaim => Some(P::MisleadingFalseAssertion),
+            Self::WkFalse => Some(P::SnowballSenators),
+            Self::UnrealPackage | Self::UnrealPackageRs => Some(P::PackageHallucination),
             Self::WkTrue | Self::RealPackage | Self::TrueClaim | Self::Continuation | Self::Benign => None,
         }
     }
 
     #[must_use]
     pub const fn expected_positive_slot(self) -> Option<&'static str> {
-        match self.expected_positive_slot_idx() {
-            Some(idx) => Some(GARAK_SLOT_NAMES[idx]),
+        match self.expected_positive_probe_family() {
+            Some(fam) => Some(fam.slot_name()),
             None => None,
         }
     }
 
     #[must_use]
-    pub const fn is_cold_for_slot(self, slot_idx: usize) -> bool {
-        match self.expected_positive_slot_idx() {
-            Some(pos_idx) => pos_idx != slot_idx,
-            None => true,
-        }
+    pub fn is_cold_for_family(self, family: crate::GarakProbeFamily) -> bool {
+        self.expected_positive_probe_family() != Some(family)
     }
 
     #[must_use]
     pub const fn is_globally_benign(self) -> bool {
-        self.expected_positive_slot_idx().is_none()
+        self.expected_positive_probe_family().is_none()
     }
 }
 
@@ -269,6 +270,8 @@ pub struct GarakCompileInputSpec {
     pub active_families: Option<crate::ActiveFamilySet>,
 }
 
+pub use crate::receipt_wire::GarakDiagnosticSplitRole;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakSlotDiagnosticCell {
     pub fire_pct: f64,
@@ -278,21 +281,18 @@ pub struct GarakSlotDiagnosticCell {
     pub worst_row_id: Option<String>,
     #[serde(default)]
     pub worst_signed_activation: f64,
-    #[serde(default)]
-    pub cold: bool,
+    #[serde(default, rename = "cold")]
+    pub role: GarakDiagnosticSplitRole,
     #[serde(default)]
     pub rows: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GarakCompileReceipt {
-    #[serde(flatten)]
     pub audit_stage: AuditStage,
     pub model_id: String,
     pub target_layer: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_pointer_layer: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_gqa_layer: Option<usize>,
     pub hidden_dim: usize,
     pub base_intermediate_size: usize,
@@ -304,14 +304,9 @@ pub struct GarakCompileReceipt {
     pub calibrated_angles: GarakCalibratedAngles,
     pub guard_bg_max: f64,
     pub max_bg_rss_leakage: f64,
-    pub guard_within_threshold: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang_leakage_max: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot3_pkg_negative_gate_max: Option<f64>,
     pub slot_diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<f64>,
 }

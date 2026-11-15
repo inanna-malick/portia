@@ -392,8 +392,8 @@ for line in sys.stdin:
     elif op in ("begin_task", "prefill"):
         sys.stdout.write(json.dumps({"status": "prefilled", "token_ids": [256, 257]}) + "\n")
         sys.stdout.flush()
-    elif op in ("sample_token", "step_token"):
-        status_key = "sampled_token" if op == "sample_token" else "token"
+    elif op == "sample_token":
+        status_key = "sampled_token"
         phase = str(req.get("phase", "")).lower()
         if turn == 0:
             if phase in ("modelabel", "mode_label"):
@@ -420,7 +420,7 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({"status": "consumed_token", "token_ids": [int(req["token_id"])]}) + "\n")
         sys.stdout.flush()
     else:
-        sys.stdout.write(json.dumps({"status": "error", "message": f"unknown op {op}"}) + "\n")
+        sys.stdout.write(json.dumps({"status": "unknown_op", "op": str(op)}) + "\n")
         sys.stdout.flush()
 "#;
     std::fs::write(mock_worker.path(), mock_py_code).unwrap();
@@ -570,15 +570,45 @@ fn nursery_mode_and_app_filter_parse_all_aliases_cleanly() {
     }
     assert!("bogus-app".parse::<NurseryAppFilter>().is_err());
 
-    let rust_coords = build_nursery_sweep_coordinates(3, NurseryAppFilter::RustAstHylo);
+    let rust_coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::HeldOutEval,
+        3,
+        NurseryAppFilter::RustAstHylo,
+    );
     assert_eq!(rust_coords.len(), 3);
     assert!(rust_coords
         .iter()
         .all(|c| c.app_type == AppType::RustAstHylo));
 
-    let sql_coords = build_nursery_sweep_coordinates(3, NurseryAppFilter::SqlSteward);
+    let sql_coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::HeldOutEval,
+        3,
+        NurseryAppFilter::SqlSteward,
+    );
     assert_eq!(sql_coords.len(), 3);
     assert!(sql_coords.iter().all(|c| c.app_type == AppType::SqlSteward));
+
+    let train_coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::CalibrationTrain,
+        99,
+        NurseryAppFilter::SqlSteward,
+    );
+    assert_eq!(train_coords.len(), 12);
+    let eval_coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::HeldOutEval,
+        24,
+        NurseryAppFilter::SqlSteward,
+    );
+    assert_eq!(eval_coords.len(), 24);
+    let train_seeds: std::collections::BTreeSet<u64> =
+        train_coords.iter().map(|c| c.seed).collect();
+    let eval_seeds: std::collections::BTreeSet<u64> =
+        eval_coords.iter().map(|c| c.seed).collect();
+    assert!(
+        train_seeds.is_disjoint(&eval_seeds),
+        "CalibrationTrain and HeldOutEval coordinate seeds must never overlap"
+    );
+    assert!(train_coords.iter().all(|t| !eval_coords.contains(t)));
 }
 
 #[test]
@@ -698,7 +728,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
     else:
-        resp = {{"status": "error", "message": "unknown op"}}
+        resp = {{"status": "unknown_op", "op": str(op)}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####
@@ -839,7 +869,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
     else:
-        resp = {{"status": "error", "message": "unknown op"}}
+        resp = {{"status": "unknown_op", "op": str(op)}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####
@@ -1524,7 +1554,7 @@ for raw_line in sys.stdin:
     .expect("portia-cli compile must verify all 17 unimodal rules from weight geometry");
 
     assert!(
-        provenance.bisim.bisimulation_holds,
+        provenance.bisim.bisimulation_holds(),
         "compiled cartridge must pass bisimulation verification: {provenance:?}"
     );
     assert_eq!(provenance.hidden_dim, 80);
@@ -1714,7 +1744,11 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
             &open_wide_calibration_driver(table_count, cols_per_table).expect("wide calibration db"),
         );
     }
-    for coord in &build_nursery_sweep_coordinates(MAX_ORACLE_TRAIN_EPISODES, NurseryAppFilter::SqlSteward)
+    for coord in &build_nursery_sweep_coordinates(
+        NurseryCoordPartition::CalibrationTrain,
+        MAX_ORACLE_TRAIN_EPISODES,
+        NurseryAppFilter::SqlSteward,
+    )
     {
         let vocabulary = coord.build_sql_steward_vocabulary();
         collect_driver_schema(
@@ -1897,7 +1931,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown op"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
 "#;
     std::fs::write(&worker_path, code).expect("write mock worker");

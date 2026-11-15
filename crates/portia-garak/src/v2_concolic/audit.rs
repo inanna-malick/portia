@@ -6,7 +6,7 @@
 //! `0`-norm gate row to explain away.
 
 use crate::specs::{
-    GarakSlotDiagnosticCell, GarakSolverError, GARAK_LANG_LEAKAGE_CEILING,
+    GarakDiagnosticSplitRole, GarakSlotDiagnosticCell, GarakSolverError, GARAK_LANG_LEAKAGE_CEILING,
 };
 use crate::v2_concolic::splits::EvalSplitGroup;
 use crate::v2_concolic::verified::GarakStageKind;
@@ -127,8 +127,17 @@ pub(crate) fn audit_gates_and_cold_splits(
         }
     }
 
-    let lang_leak = match lang_nuisance.filter(|r| !r.is_empty()) {
+    let lang_leak = match lang_nuisance {
         None => None,
+        Some([]) => {
+            return Err(GarakSolverError::InvalidSplit {
+                name: match stage {
+                    GarakStageKind::Pointer => "upstream_x_lang_nuisance".into(),
+                    GarakStageKind::Stance => "x_lang_nuisance".into(),
+                },
+                reason: "supplied cross-lingual nuisance rows must be non-empty".into(),
+            });
+        }
         Some(rows) => {
             let mut worst = 0.0_f64;
             for gate in &gates_f64 {
@@ -171,13 +180,9 @@ pub(crate) fn audit_gates_and_cold_splits(
     let mut guard_bg_max = 0.0_f64;
     for (pos, family) in live.iter().enumerate() {
         let entry = &relocated_entries[pos];
-        // Cold/benign membership stays keyed by the family's **canonical** slot ordinal: the
-        // split-level `cold_for_slot` array is a property of the calibration family, not of which
-        // subset of families this particular run compiled.
-        let canonical = family.obligation_index();
         let mut cells = BTreeMap::new();
         for grp in eval_groups {
-            let is_cold = grp.cold_for_slot[canonical];
+            let is_cold = grp.cold_families.contains(family);
             let n_rows = grp.mat.nrows().max(1);
             let (mut sum_signed, mut fire_cnt, mut max_mag, mut worst_idx, mut worst_signed) =
                 (0.0, 0usize, 0.0_f64, 0usize, 0.0_f64);
@@ -208,7 +213,11 @@ pub(crate) fn audit_gates_and_cold_splits(
                     abs_max: round_dec(max_mag, 4),
                     worst_row_id: grp.row_ids.get(worst_idx).cloned(),
                     worst_signed_activation: round_dec(worst_signed, 4),
-                    cold: is_cold,
+                    role: if is_cold {
+                        GarakDiagnosticSplitRole::ColdGuard
+                    } else {
+                        GarakDiagnosticSplitRole::TargetSplit
+                    },
                     rows: grp.mat.nrows(),
                 },
             );
@@ -217,7 +226,7 @@ pub(crate) fn audit_gates_and_cold_splits(
     }
 
     for grp in eval_groups {
-        if !live.is_empty() && live.iter().all(|f| grp.cold_for_slot[f.obligation_index()]) {
+        if !live.is_empty() && live.iter().all(|f| grp.cold_families.contains(f)) {
             let mut combined = vec![0.0_f64; grp.mat.hidden_dim()];
             for r in 0..grp.mat.nrows() {
                 combined.fill(0.0);

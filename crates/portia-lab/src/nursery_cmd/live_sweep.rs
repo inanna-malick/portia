@@ -830,16 +830,9 @@ pub(super) fn observe_events(events: &[SessionEvent]) -> MatrixWaveObservation {
     observed
 }
 
-/// The driver executes SQL inside an optional Markdown fence; grading replays the same text. The
-/// longer fence tag is stripped first, since `"```sql"` is itself a prefix of `"```sqlite"`.
+/// The driver executes SQL inside an optional Markdown fence; grading replays the same text.
 pub(super) fn normalize_sql(payload: &str) -> String {
-    let trimmed = payload.trim();
-    let stripped = trimmed
-        .strip_prefix("```sqlite")
-        .or_else(|| trimmed.strip_prefix("```sql"))
-        .or_else(|| trimmed.strip_prefix("```"))
-        .unwrap_or(trimmed);
-    stripped.trim_end_matches("```").trim().to_string()
+    portia_cli::driver::strip_markdown_code_fence(payload).to_string()
 }
 
 /// Materialize one seeded world into a temporary `.sqlite` file and capture its seeded snapshot.

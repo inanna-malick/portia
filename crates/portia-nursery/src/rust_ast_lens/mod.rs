@@ -20,6 +20,8 @@ pub use cst_extract::{
     slice_rust_fn_window, verify_balanced_rust_delimiters,
 };
 pub use grammar::RustAstHoleGrammarCartridge;
-pub use scenario_session::{RustAstHyloSession, RustAstTurnOutcome, UnifiedRustAstScenarioSession};
+pub use scenario_session::{
+    RustAstHyloSession, RustAstTurnOutcome, RustAstTurnStatus, UnifiedRustAstScenarioSession,
+};
 pub use span::{ByteSpan, ExtractedRustTodoHole};
 pub use splice_merge::{hylo_octo_merge_rust_holes, splice_rust_todo_hole_body};

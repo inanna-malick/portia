@@ -184,8 +184,8 @@ pub(crate) fn build_v2_intent_and_geometry(
                 if flush_heads.is_empty() && lock_heads.is_empty() {
                     bail!("DeltaNetControl obligation {} must specify non-empty flush_heads or lock_heads", eff_ob.obligation_id);
                 }
-                if flush_heads.iter().chain(&lock_heads).any(|&h| h >= dn.num_heads) {
-                    bail!("DeltaNetControl obligation {} head index out of range for {} heads", eff_ob.obligation_id, dn.num_heads);
+                if flush_heads.iter().chain(&lock_heads).any(|&h| h >= dn.num_heads()) {
+                    bail!("DeltaNetControl obligation {} head index out of range for {} heads", eff_ob.obligation_id, dn.num_heads());
                 }
                 if flush_heads.iter().any(|h| lock_heads.contains(h)) {
                     bail!("DeltaNetControl obligation {} has overlapping flush_heads and lock_heads", eff_ob.obligation_id);

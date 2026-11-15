@@ -14,9 +14,13 @@ pub use authorizer::{
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 pub use query_ast::{
-    collect_tables_from_sql_query_ast, parse_normalized_probe_command, parse_read_or_probe_tables,
-    parse_single_write_qualified_target_and_op, parse_single_write_statement_target_and_op,
-    parse_single_write_target_table, NormalizedProbeCommand, QualifiedTableRef, SqlWriteOp,
+    collect_tables_from_sql_query_ast, parse_normalized_probe_command,
+    parse_normalized_probe_command_typed, parse_read_or_probe_tables,
+    parse_read_or_probe_tables_typed, parse_single_write_qualified_target_and_op,
+    parse_single_write_qualified_target_and_op_for_dialect,
+    parse_single_write_statement_target_and_op,
+    parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
+    NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlWriteOp,
 };
 pub use shadow_diff::{
     clone_backend_to_temp, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,

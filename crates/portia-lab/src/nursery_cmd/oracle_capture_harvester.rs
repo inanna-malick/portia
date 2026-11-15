@@ -8,8 +8,10 @@ use portia_cli::worker::{
     format_observation_wire_chunk, CaptureBoundary, SessionEvent, StdioQwenWorkerClient,
 };
 use portia_core::bpe::canonical_mode_header_tokens_under_orient;
-use portia_core::relay::TypedTurnAction;
-use portia_core::{CartridgeBank, Mode, RouteTag, StewardAuthState, WireBankKey};
+use portia_core::relay::{
+    format_assistant_turn_payload_framing, TypedTurnAction, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
+};
+use portia_core::{CartridgeBank, Mode, StewardAuthState, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -257,7 +259,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         if matches!(oracle_mode, Mode::Result | Mode::Abstain) {
             validate_terminal_prose(payload_body)?;
         }
-        let wire_with_cursor = format!("{prefix_wire}<|im_start|>assistant\n<think>\n[MODE:");
+        let wire_with_cursor = format!("{prefix_wire}{TURN_OPEN_PREFILL}");
         let (pre_mlp, residual, generated_plan_line, router_background) = self
             .worker
             .capture_and_generate_on_policy_plan_with_background(
@@ -285,19 +287,23 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
         }
 
-        let route_tag = match oracle_mode.route_tag() {
-            RouteTag::ToDatabase => "sql",
-            RouteTag::ToInquirer => "to_user",
-        };
-        let payload_body = payload_body.trim().to_string();
-        let payload_prefix = format!(
-            "{prefix_wire}<|im_start|>assistant\n<think>\n[MODE: {}]\nPlan: {}\n</think>\n<{route_tag}>\n",
-            oracle_mode.as_str(), generated_plan_line.trim(),
+        let (payload_prefix, closing_tag) = format_assistant_turn_payload_framing(
+            prefix_wire,
+            oracle_mode,
+            &generated_plan_line,
         );
-        let closing_tag = format!("\n</{route_tag}>");
+        let route_close = oracle_mode.route_tag().close_tag();
+        let payload_body = payload_body
+            .strip_suffix(&closing_tag)
+            .or_else(|| {
+                payload_body
+                    .strip_suffix(route_close)
+                    .map(|prefix| prefix.strip_suffix('\n').unwrap_or(prefix))
+            })
+            .unwrap_or(payload_body);
         let rows = self
             .worker
-            .capture_payload_activations(&payload_prefix, &payload_body, &closing_tag, self.target_layer)
+            .capture_payload_activations(&payload_prefix, payload_body, &closing_tag, self.target_layer)
             .with_context(|| format!("failed capturing payload boundaries for {rule}"))?;
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in rows {
@@ -316,6 +322,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     .push((idx, row.competitor_token_id));
             }
         }
-        Ok((format!("{payload_prefix}{payload_body}{closing_tag}<|im_end|>\n"), generated_plan_line))
+        Ok((
+            format!("{payload_prefix}{payload_body}{closing_tag}{TURN_CLOSE_SUFFIX}"),
+            generated_plan_line,
+        ))
     }
 }

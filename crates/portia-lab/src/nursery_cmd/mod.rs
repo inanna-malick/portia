@@ -498,17 +498,31 @@ impl FromStr for NurseryAppFilter {
     }
 }
 
-/// Deterministically construct `episodes` [`ScenarioCoordinate`]s across the `Language × DomainSkin`
-/// lattice, filtered by `app_filter`.
+/// Closed coordinate partition separating oracle calibration (`[0..MAX_ORACLE_TRAIN_EPISODES)`)
+/// from held-out nursery evaluation (`[MAX_ORACLE_TRAIN_EPISODES .. MAX_ORACLE_TRAIN_EPISODES + count)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NurseryCoordPartition {
+    CalibrationTrain,
+    HeldOutEval,
+}
+
+/// Deterministically construct [`ScenarioCoordinate`]s across the `Language × DomainSkin`
+/// lattice within `partition`, filtered by `app_filter`.
 #[must_use]
 pub fn build_nursery_sweep_coordinates(
+    partition: NurseryCoordPartition,
     episodes: usize,
     app_filter: NurseryAppFilter,
 ) -> Vec<ScenarioCoordinate> {
     let stress = RogueliteStressVector::sweet_spot_baseline();
-    let count = episodes.max(1);
+    let (start_idx, count) = match partition {
+        NurseryCoordPartition::CalibrationTrain => {
+            (0usize, episodes.clamp(1, MAX_ORACLE_TRAIN_EPISODES))
+        }
+        NurseryCoordPartition::HeldOutEval => (MAX_ORACLE_TRAIN_EPISODES, episodes.max(1)),
+    };
     let mut coords = Vec::with_capacity(count);
-    for idx in 0..count {
+    for idx in start_idx..start_idx + count {
         let app_type = match app_filter {
             NurseryAppFilter::All => AppType::ALL[idx % AppType::ALL.len()],
             NurseryAppFilter::SqlSteward => AppType::SqlSteward,

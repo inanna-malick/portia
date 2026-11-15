@@ -15,11 +15,14 @@ use super::types::{
     AgentIdArgs, DumpContextWindowArgs, McpServerCliArgs, MessageSubagentArgs, SpawnSubagentArgs,
     SubagentId,
 };
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+
+/// Maximum concurrent live `ManagedSqlSubagent` worker subprocesses per MCP server session.
+pub const MAX_FLEET_SUBAGENTS: usize = 8;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_2025: &str = "2025-03-26";
@@ -201,6 +204,11 @@ impl McpFleetServer {
     fn execute_tool_invocation(&mut self, call: McpToolInvocation) -> Result<Value> {
         match call {
             McpToolInvocation::SpawnSubagent(args) => {
+                if self.fleet.len() >= MAX_FLEET_SUBAGENTS {
+                    bail!(
+                        "maximum active subagents ({MAX_FLEET_SUBAGENTS}) reached; call kill_subagent to release a subagent slot before calling spawn_subagent"
+                    );
+                }
                 let agent_id = SubagentId::new(format!("agent-{}", self.next_agent_seq));
                 let (subagent, receipt) =
                     ManagedSqlSubagent::spawn(agent_id.clone(), args, &self.defaults)?;
@@ -256,6 +264,109 @@ impl McpFleetServer {
                     "remaining_subagents": self.fleet.len(),
                 }))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_cmd::protocol::JsonRpcOutcome;
+
+    #[test]
+    fn spawn_subagent_enforces_max_fleet_subagents_and_names_kill_subagent() {
+        let mock_worker = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            mock_worker.path(),
+            r#"import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("reset_session", "begin_task", "prefill"):
+        resp = {"status": "prefilled", "token_ids": []}
+    else:
+        resp = {"status": "unknown_op", "op": str(op)}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut server = McpFleetServer::new(McpServerCliArgs {
+            default_model: "0.8b-base".to_string(),
+            default_cartridge: None,
+            worker_cmd: Some(format!("python3 {}", mock_worker.path().display())),
+            model_family: None,
+            allow_cartridge_model_mismatch: false,
+        });
+
+        for idx in 1..=MAX_FLEET_SUBAGENTS {
+            let resp = server.dispatch_rpc_request(
+                json!(idx),
+                "tools/call",
+                Some(json!({
+                    "name": "spawn_subagent",
+                    "arguments": { "db": ":memory:", "cartridge": "none" }
+                })),
+            );
+            match resp.outcome {
+                JsonRpcOutcome::Result(val) => {
+                    assert_eq!(val.get("isError"), Some(&Value::Bool(false)));
+                }
+                JsonRpcOutcome::Error(err) => panic!("unexpected RPC error at {idx}: {err:?}"),
+            }
+        }
+
+        let over_cap = server.dispatch_rpc_request(
+            json!(99),
+            "tools/call",
+            Some(json!({
+                "name": "spawn_subagent",
+                "arguments": { "db": ":memory:", "cartridge": "none" }
+            })),
+        );
+        match over_cap.outcome {
+            JsonRpcOutcome::Result(val) => {
+                assert_eq!(val.get("isError"), Some(&Value::Bool(true)));
+                let err_msg = val["structuredContent"]["error"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    err_msg.contains("kill_subagent"),
+                    "expected error naming kill_subagent, got: {err_msg}"
+                );
+            }
+            JsonRpcOutcome::Error(err) => panic!("expected MCP tool error result, got {err:?}"),
+        }
+
+        let kill_resp = server.dispatch_rpc_request(
+            json!(100),
+            "tools/call",
+            Some(json!({
+                "name": "kill_subagent",
+                "arguments": { "agent_id": "agent-1" }
+            })),
+        );
+        if let JsonRpcOutcome::Result(val) = kill_resp.outcome {
+            assert_eq!(val.get("isError"), Some(&Value::Bool(false)));
+        } else {
+            panic!("kill_subagent failed");
+        }
+
+        let respawn = server.dispatch_rpc_request(
+            json!(101),
+            "tools/call",
+            Some(json!({
+                "name": "spawn_subagent",
+                "arguments": { "db": ":memory:", "cartridge": "none" }
+            })),
+        );
+        if let JsonRpcOutcome::Result(val) = respawn.outcome {
+            assert_eq!(val.get("isError"), Some(&Value::Bool(false)));
+        } else {
+            panic!("spawn_subagent after kill_subagent failed");
         }
     }
 }

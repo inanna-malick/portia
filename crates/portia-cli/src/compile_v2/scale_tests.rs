@@ -319,7 +319,7 @@ fn compile_v2_end_to_end_imbalanced_episode_holds_diode_bisimulation() {
     )
     .expect("imbalanced wide-schema episode must compile");
 
-    assert!(prov.bisim.bisimulation_holds);
+    assert!(prov.bisim.bisimulation_holds());
     assert!(prov.hidden_dim == d);
     assert!(
         prov.bisim.min_positive_gate_pre_silu >= 3.0,

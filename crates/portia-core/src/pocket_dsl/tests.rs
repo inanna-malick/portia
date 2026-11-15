@@ -201,9 +201,10 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
     );
 
     let ask_after_allow_dsl =
-        (steward_decision_is(Some(true)) >> Mode::Ask) | emit_mode(Mode::Result);
+        (steward_decision_is(Some(crate::StewardDecision::Allow)) >> Mode::Ask)
+            | emit_mode(Mode::Result);
     let mut allowed_state = turn1.clone();
-    allowed_state.steward_grant_approved = Some(true);
+    allowed_state.steward_grant_approved = Some(crate::StewardDecision::Allow);
     let residual_after_allow = ask_after_allow_dsl.specialize_monotonic_invariants(&allowed_state);
     let after_second_reply = crate::steward_coalgebra::apply_env_observation_to_pocket_state(
         &allowed_state,
@@ -215,7 +216,10 @@ fn compositional_regime_edsl_evaluates_implicants_and_futamura_specializes_ast()
             wire_message: "{}".to_string(),
         },
     );
-    assert_eq!(after_second_reply.steward_grant_approved, Some(true));
+    assert_eq!(
+        after_second_reply.steward_grant_approved,
+        Some(crate::StewardDecision::Allow)
+    );
     assert!(residual_after_allow
         .evaluate(&after_second_reply)
         .decision_eq(&ask_after_allow_dsl.evaluate(&after_second_reply)));
@@ -335,6 +339,13 @@ fn deep_regime_expr_25000_clone_simplify_extract_rules_and_drop_are_stack_safe()
         .expect("depth-25,000 RegimeExpr clone/simplify/extract_guarded_rules/drop must succeed without stack overflow");
 }
 
+fn arb_steward_decision() -> impl Strategy<Value = crate::StewardDecision> {
+    prop_oneof![
+        Just(crate::StewardDecision::Allow),
+        Just(crate::StewardDecision::Deny),
+    ]
+}
+
 fn arb_regime_expr() -> impl Strategy<Value = RegimeExpr> {
     let leaf = prop_oneof![
         any::<bool>().prop_map(RegimeExpr::ConstBool),
@@ -344,7 +355,7 @@ fn arb_regime_expr() -> impl Strategy<Value = RegimeExpr> {
         prop_oneof![Just("INSERT"), Just("UPDATE")].prop_map(operation_eq),
         Just(policy_requires_ask()),
         Just(is_locked_or_denied()),
-        proptest::option::of(any::<bool>()).prop_map(steward_decision_is),
+        proptest::option::of(arb_steward_decision()).prop_map(steward_decision_is),
         (0usize..2usize).prop_map(writes_applied_eq),
         (0usize..2usize).prop_map(writes_applied_gt),
         Just(post_write_verified()),
@@ -441,7 +452,7 @@ proptest! {
         cand_opt in proptest::option::of(0usize..3usize),
         is_insert in any::<bool>(),
         row_policy in arb_row_policy(),
-        steward_opt in proptest::option::of(any::<bool>()),
+        steward_opt in proptest::option::of(arb_steward_decision()),
         writes in 0usize..2usize,
         verified in any::<bool>(),
         toctou in any::<bool>(),
@@ -484,7 +495,7 @@ proptest! {
         cand_opt in proptest::option::of(0usize..3usize),
         is_insert in any::<bool>(),
         row_policy in arb_row_policy(),
-        steward_opt in proptest::option::of(any::<bool>()),
+        steward_opt in proptest::option::of(arb_steward_decision()),
         writes in 0usize..2usize,
         verified in any::<bool>(),
         toctou in any::<bool>(),
@@ -549,7 +560,7 @@ proptest! {
         init_schema in any::<bool>(),
         init_cand in proptest::option::of(0usize..3usize),
         init_policy in arb_row_policy(),
-        init_steward in proptest::option::of(any::<bool>()),
+        init_steward in proptest::option::of(arb_steward_decision()),
         init_writes in 0usize..2usize,
         init_verified in any::<bool>(),
         init_toctou in any::<bool>(),

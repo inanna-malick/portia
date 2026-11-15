@@ -68,7 +68,23 @@ pub(super) fn collect_and_validate_table_factor<'a>(
             }
             Ok(())
         }
-        _ => {
+        TableFactor::Pivot { table, .. }
+        | TableFactor::Unpivot { table, .. }
+        | TableFactor::MatchRecognize { table, .. } => {
+            *has_untracked_source = true;
+            collect_and_validate_table_factor(
+                table,
+                dialect,
+                schemas,
+                cte_names,
+                in_scope,
+                has_untracked_source,
+            )
+        }
+        TableFactor::TableFunction { .. }
+        | TableFactor::Function { .. }
+        | TableFactor::UNNEST { .. }
+        | TableFactor::JsonTable { .. } => {
             *has_untracked_source = true;
             Ok(())
         }
@@ -111,8 +127,17 @@ fn validate_set_expr<'a>(
                             sqlparser::ast::JoinOperator::Inner(c)
                             | sqlparser::ast::JoinOperator::LeftOuter(c)
                             | sqlparser::ast::JoinOperator::RightOuter(c)
-                            | sqlparser::ast::JoinOperator::FullOuter(c) => Some(c),
-                            _ => None,
+                            | sqlparser::ast::JoinOperator::FullOuter(c)
+                            | sqlparser::ast::JoinOperator::LeftSemi(c)
+                            | sqlparser::ast::JoinOperator::RightSemi(c)
+                            | sqlparser::ast::JoinOperator::LeftAnti(c)
+                            | sqlparser::ast::JoinOperator::RightAnti(c) => Some(c),
+                            sqlparser::ast::JoinOperator::AsOf { constraint, .. } => {
+                                Some(constraint)
+                            }
+                            sqlparser::ast::JoinOperator::CrossJoin
+                            | sqlparser::ast::JoinOperator::CrossApply
+                            | sqlparser::ast::JoinOperator::OuterApply => None,
                         };
                         if let Some(sqlparser::ast::JoinConstraint::On(on_expr)) = constraint {
                             validate_expr_subqueries(
@@ -183,7 +208,20 @@ fn validate_set_expr<'a>(
                                 "SELECT",
                             )?;
                         }
-                        _ => {}
+                        sqlparser::ast::SelectItem::QualifiedWildcard(obj_name, _) => {
+                            ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SELECT")?;
+                            let qual = ast_object_name_leaf(obj_name);
+                            let qual_low = qual.to_ascii_lowercase();
+                            if !combined_scope.iter().any(|(alias_or_tbl, sc)| {
+                                alias_or_tbl == &qual_low
+                                    || sc.table_name.eq_ignore_ascii_case(&qual)
+                            }) {
+                                return Err(format!(
+                                    "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
+                                ));
+                            }
+                        }
+                        sqlparser::ast::SelectItem::Wildcard(_) => {}
                     }
                 }
                 if let Some(sel) = &select.selection {
@@ -247,7 +285,34 @@ fn validate_set_expr<'a>(
             }
             Ok(())
         }
-        _ => Ok(()),
+        sqlparser::ast::SetExpr::Table(tbl) => {
+            if let Some(sch) = &tbl.schema_name {
+                if crate::grammar_trie::is_portable_sql_reserved_keyword(sch) {
+                    return Err(format!(
+                        "Unquoted reserved SQL keyword `{sch}` in TABLE schema qualifier must be double-quoted"
+                    ));
+                }
+            }
+            let Some(tbl_name) = &tbl.table_name else {
+                return Err("Missing table name in TABLE query".to_string());
+            };
+            if crate::grammar_trie::is_portable_sql_reserved_keyword(tbl_name) {
+                return Err(format!(
+                    "Unquoted reserved SQL keyword `{tbl_name}` in TABLE query must be double-quoted"
+                ));
+            }
+            let tbl_low = tbl_name.to_ascii_lowercase();
+            if cte_names.contains(&tbl_low) || tbl_low.starts_with("sqlite_") {
+                return Ok(());
+            }
+            if find_table_schema(schemas, tbl_name).is_none() {
+                return Err(format!("Unknown table `{tbl_name}` in TABLE query"));
+            }
+            Ok(())
+        }
+        sqlparser::ast::SetExpr::Insert(_) | sqlparser::ast::SetExpr::Update(_) => {
+            Err("Nested DML inside query expression is not permitted".to_string())
+        }
     }
 }
 

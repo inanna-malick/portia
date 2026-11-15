@@ -428,7 +428,7 @@ impl LiveRustAstDailyDriver {
                 let outcome = self.session.step_turn(Mode::Probe, payload);
                 let op = Some(ObservationOperation::Ast(AstOperation::Probe));
                 let cols = vec!["module".to_string(), "ast_outline".to_string()];
-                if outcome.ok {
+                if outcome.is_ok() {
                     let outline = outcome.tool_response.clone().unwrap_or_default();
                     let rows = vec![vec![
                         serde_json::Value::String(self.session.spec.module_name.clone()),
@@ -447,9 +447,9 @@ impl LiveRustAstDailyDriver {
                     .with_operation(op)
                 } else {
                     let err = outcome
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "AST probe failed".to_string());
+                        .error_message()
+                        .unwrap_or("AST probe failed")
+                        .to_string();
                     self.last_turn_outcome = Some(outcome);
                     DriverObservation::domain_err(
                         event_id,
@@ -468,7 +468,7 @@ impl LiveRustAstDailyDriver {
                 let outcome = self.session.step_turn(Mode::Read, payload);
                 let op = Some(ObservationOperation::Ast(AstOperation::ReadFn));
                 let cols = vec!["fn_name".to_string(), "fn_window".to_string()];
-                if outcome.ok {
+                if outcome.is_ok() {
                     let window = outcome.tool_response.clone().unwrap_or_default();
                     let rows = vec![vec![
                         serde_json::Value::String(payload.trim().to_string()),
@@ -487,9 +487,9 @@ impl LiveRustAstDailyDriver {
                     .with_message(Some(window))
                 } else {
                     let err = outcome
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "AST function read failed".to_string());
+                        .error_message()
+                        .unwrap_or("AST function read failed")
+                        .to_string();
                     self.last_turn_outcome = Some(outcome);
                     DriverObservation::domain_err(
                         event_id,
@@ -600,9 +600,9 @@ impl LiveRustAstDailyDriver {
             Mode::Write => {
                 let prev_source = self.session.current_source.clone();
                 let outcome = self.session.step_turn(Mode::Write, payload);
-                let ok = outcome.ok;
+                let ok = outcome.is_ok();
                 let msg = outcome.tool_response.clone();
-                let err = outcome.error_message.clone();
+                let err = outcome.error_message().map(str::to_owned);
                 let remaining = outcome.remaining_todo_holes;
                 let op = Some(ObservationOperation::Ast(AstOperation::SpliceHole));
                 self.last_turn_outcome = Some(outcome);
@@ -670,15 +670,14 @@ impl LiveRustAstDailyDriver {
             }
             Mode::Result | Mode::Abstain => {
                 let mut outcome = self.session.step_turn(mode, payload);
-                if mode == Mode::Result && outcome.ok && self.verify_rustc_on_result {
+                if mode == Mode::Result && outcome.is_ok() && self.verify_rustc_on_result {
                     if let Err(rustc_err) = self.verify_with_rustc() {
-                        outcome.ok = false;
-                        outcome.error_message = Some(rustc_err.to_string());
+                        outcome.fail_with(rustc_err.to_string());
                     }
                 }
-                let ok = outcome.ok;
+                let ok = outcome.is_ok();
                 let msg = outcome.tool_response.clone();
-                let err = outcome.error_message.clone();
+                let err = outcome.error_message().map(str::to_owned);
                 self.last_turn_outcome = Some(outcome);
                 let ast_op = if mode == Mode::Result {
                     AstOperation::Result

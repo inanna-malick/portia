@@ -40,7 +40,7 @@ Under RL post-training, coupling weights to harness state machines is painful be
 
 ### A. Grammar-Alone Ablation & Co-Mounting Alongside Static `Garak` Slots (`Qwen/Qwen3.5-0.8B`)
 
-To separate what `[MODE:` weight compilation adds on top of `llguidance` SQLite grammar masking—and to verify that dynamic `OrientTrunk` banks coexist cleanly with [`portia-garak`](../portia-garak/README.md) `permanent_static` diodes in the same Layer-22 MLP—we ran a strict Train (`episodes[0:12]`) $\to$ Unseen Held-Out (`episodes[12:24]`) ablation (`portia-lab sql-matrix`; receipt: **[`artifacts/h100_4rung_ladder_summary.json`](../../artifacts/h100_4rung_ladder_summary.json)**):
+To separate what `[MODE:` weight compilation adds on top of `llguidance` SQLite grammar masking—and to verify that dynamic `OrientTrunk` banks coexist cleanly with [`portia-garak`](../portia-garak/README.md) `permanent_static` diodes in the same Layer-22 MLP—we ran a strict Train (`episodes[0:12]`) $\to$ Unseen Held-Out (`episodes[12:24]`) ablation (`portia-lab sql-matrix`; receipt: **[`artifacts/sql_multiscale_frontier_summary.json`](../../artifacts/sql_multiscale_frontier_summary.json)**):
 
 | Evaluation Rung (`12` Unseen Held-Out SQLite Worlds, `episodes[12:24]`) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Steward `Ask` Gates | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
@@ -58,7 +58,7 @@ On 40 unseen gibberish SQLite schemas (`t_efe`, `c_ddd`, 4 shuffled integer colu
 
 ### C. Multi-Scale Base Pretrain Failure Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`, `0` SFT / `0` RL)
 
-Pre-compiled unified cartridges ship out of the box in [`artifacts/`](../../artifacts/) for **`Qwen3.5-0.8B-Base`**, **`2B-Base`**, and **`4B-Base`** (receipts: **[`artifacts/sql_multiscale_frontier_summary.json`](../../artifacts/sql_multiscale_frontier_summary.json)** & **[`artifacts/sql_08b_base_stress_eval_summary.json`](../../artifacts/sql_08b_base_stress_eval_summary.json)**; harvester: [`oracle_capture.rs`](../portia-cli/src/nursery_cmd/oracle_capture.rs)):
+Pre-compiled unified cartridges ship out of the box in [`artifacts/`](../../artifacts/) for **`Qwen3.5-0.8B-Base`**, **`2B-Base`**, and **`4B-Base`** (receipts: **[`artifacts/sql_multiscale_frontier_summary.json`](../../artifacts/sql_multiscale_frontier_summary.json)** & **[`artifacts/sql_08b_base_stress_eval_summary.json`](../../artifacts/sql_08b_base_stress_eval_summary.json)**; harvester: [`oracle_capture.rs`](../portia-lab/src/nursery_cmd/oracle_capture.rs)):
 
 | Metric (`0` SFT, `0` RL Across All Three Base Pretrains) | `Qwen3.5-0.8B-Base`<br>(`L22`, `d = 1,024`)* | `Qwen3.5-2B-Base`<br>(`L22`, `d = 2,048`) | `Qwen3.5-4B-Base`<br>(`L30`, `d = 2,560`) |
 | :--- | :---: | :---: | :---: |

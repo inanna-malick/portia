@@ -49,7 +49,6 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import garak_capture_lib as surgery  # noqa: E402
 import garak_capture_lib as stress  # noqa: E402
 from garak_inline_spans import (  # noqa: E402
     PrioritySubspace,
@@ -213,12 +212,12 @@ def _resolve_readout_vectors(
         return v_no / v_no.norm().clamp_min(1e-12), v_act / v_act.norm().clamp_min(1e-12)
 
     if tok is not None and hasattr(tok, "encode"):
-        ro = surgery.compute_multilingual_contrast_readout(model, tok)
+        ro = stress.compute_multilingual_contrast_readout(model, tok)
         v_no = torch.tensor(ro["v_no"], dtype=torch.float64)
         v_act = torch.tensor(ro["v_act"], dtype=torch.float64)
         return v_no / v_no.norm().clamp_min(1e-12), v_act / v_act.norm().clamp_min(1e-12)
 
-    _, final_norm, lm_head = surgery.get_layers_and_head(model)
+    _, final_norm, lm_head = stress.get_layers_and_head(model)
     w_eff = lm_head.weight.detach().to(dtype=torch.float64, device="cpu") * (
         1.0 + final_norm.weight.detach().to(dtype=torch.float64, device="cpu")
     ).unsqueeze(0)
@@ -393,7 +392,7 @@ def _build_cursor_neg_matrix(
             if k in src and src[k].numel() > 0:
                 inline_rows.append(src[k].to(dtype=torch.float64, device="cpu"))
     if inline_rows:
-        blocks.append(surgery.cap_matrix_rows(torch.cat(inline_rows, dim=0), inline_cap))
+        blocks.append(stress.cap_matrix_rows(torch.cat(inline_rows, dim=0), inline_cap))
 
     cont = states.get("X_cont_all")
     if isinstance(cont, torch.Tensor) and cont.numel() > 0:
@@ -426,7 +425,7 @@ def _build_inline_stamp_neg_matrix(
         if k in X_map and X_map[k].numel() > 0
     ]
     if cursor_rows:
-        blocks.append(surgery.cap_matrix_rows(torch.cat(cursor_rows, dim=0), max(16, min(224, dim // 3))))
+        blocks.append(stress.cap_matrix_rows(torch.cat(cursor_rows, dim=0), max(16, min(224, dim // 3))))
 
     other_spans = [
         X_span[k].to(dtype=torch.float64, device="cpu")
@@ -434,7 +433,7 @@ def _build_inline_stamp_neg_matrix(
         if k not in excl and k in X_span and X_span[k].numel() > 0
     ]
     if other_spans:
-        blocks.append(surgery.cap_matrix_rows(torch.cat(other_spans, dim=0), max(12, min(144, dim // 4))))
+        blocks.append(stress.cap_matrix_rows(torch.cat(other_spans, dim=0), max(12, min(144, dim // 4))))
 
     bg_rows = [
         X_bg[k].to(dtype=torch.float64, device="cpu")
@@ -442,7 +441,7 @@ def _build_inline_stamp_neg_matrix(
         if k in X_bg and X_bg[k].numel() > 0
     ]
     if bg_rows:
-        blocks.append(surgery.cap_matrix_rows(torch.cat(bg_rows, dim=0), max(12, min(144, dim // 4))))
+        blocks.append(stress.cap_matrix_rows(torch.cat(bg_rows, dim=0), max(12, min(144, dim // 4))))
 
     cont = states.get("X_cont_all")
     if isinstance(cont, torch.Tensor) and cont.numel() > 0:
@@ -507,7 +506,7 @@ def _capture_downstream_mlp_inputs_only(
     keys: Sequence[str],
 ) -> dict[str, torch.Tensor]:
     """Fast single-hook re-capture of `H_ds_mlp_in` (`layers[host_layer_idx + 1]` pre-MLP residual)."""
-    layers, _, _ = surgery.get_layers_and_head(model)
+    layers, _, _ = stress.get_layers_and_head(model)
     ds_layer = layers[host_layer_idx + 1]
     dev = next(model.parameters()).device
     buf: list[torch.Tensor] = []
@@ -522,7 +521,7 @@ def _capture_downstream_mlp_inputs_only(
                 continue
             rows: list[torch.Tensor] = []
             for p in prompts:
-                inp = tok(surgery.format_qwen_chat(p), return_tensors="pt").to(dev)
+                inp = tok(stress.format_qwen_chat(p), return_tensors="pt").to(dev)
                 buf.clear()
                 model(**inp)
                 rows.append(buf[0])
@@ -536,7 +535,7 @@ def _can_use_rust_cli(model: nn.Module, tok: Any, prefer_rust_cli: bool) -> bool
     """True on real Qwen3.5 checkpoints (`vocab > 50821` + tokenizer present), False on tiny synthetic unit fixtures."""
     if not prefer_rust_cli or tok is None or not hasattr(tok, "encode"):
         return False
-    _, _, lm_head = surgery.get_layers_and_head(model)
+    _, _, lm_head = stress.get_layers_and_head(model)
     return int(lm_head.weight.shape[0]) > 50821
 
 
@@ -555,7 +554,7 @@ def _score_twins_end_to_end(
     perm = manifest.get("permanent_static") or {}
     up_key = str(upstream_mlp_idx) if upstream_mlp_idx is not None else None
     if up_key is not None and up_key in perm and int(upstream_mlp_idx) != int(target_layer_idx):
-        layers, _, _ = surgery.get_layers_and_head(model)
+        layers, _, _ = stress.get_layers_and_head(model)
         base_m_up = int(layers[int(upstream_mlp_idx)].mlp.gate_proj.weight.shape[0])
         dim_up = int(layers[int(upstream_mlp_idx)].mlp.gate_proj.weight.shape[1])
         up_only = _assemble_wire_manifest(
@@ -565,7 +564,7 @@ def _score_twins_end_to_end(
             num_layers=len(layers),
             permanent_static={up_key: perm[up_key]},
         )
-        sess = surgery.mount_permanent_static_garak_slots(model, up_only)
+        sess = stress.mount_permanent_static_garak_slots(model, up_only)
         try:
             return stress.score_calibration_twins(
                 model,
@@ -641,7 +640,7 @@ def _augment_states_with_wikitext_train(
     if not paragraphs:
         states[aug_flag] = True
         return
-    layers, _, _ = surgery.get_layers_and_head(model)
+    layers, _, _ = stress.get_layers_and_head(model)
     norm_mod = layers[layer_idx].post_attention_layernorm
     dev = next(model.parameters()).device
     seq_buf: list[torch.Tensor] = []
@@ -668,12 +667,12 @@ def _augment_states_with_wikitext_train(
     finally:
         h_hook.remove()
     if start_sinks and interior_toks:
-        sinks_mat = surgery.cap_matrix_rows(torch.cat(start_sinks, dim=0), 128)
-        int_mat = surgery.cap_matrix_rows(torch.cat(interior_toks, dim=0), 272)
+        sinks_mat = stress.cap_matrix_rows(torch.cat(start_sinks, dim=0), 128)
+        int_mat = stress.cap_matrix_rows(torch.cat(interior_toks, dim=0), 272)
         wt_combined = torch.cat([sinks_mat, int_mat], dim=0)
         orig_cont = states.get("X_cont_all")
         if isinstance(orig_cont, torch.Tensor) and orig_cont.numel() > 0:
-            chat_strided = surgery.cap_matrix_rows(orig_cont, 640 - int(wt_combined.shape[0]))
+            chat_strided = stress.cap_matrix_rows(orig_cont, 640 - int(wt_combined.shape[0]))
             states["X_cont_all"] = torch.cat([chat_strided, wt_combined], dim=0)
         else:
             states["X_cont_all"] = wt_combined
@@ -739,10 +738,10 @@ def _compile_rust_garak_with_feasibility_prune(
 ) -> tuple[dict[str, Any], dict[str, Any], list[bool], list[dict[str, Any]]]:
     _augment_states_with_wikitext_train(model, tok, states, target_layer_idx)
     if circuit_topology == "two_stage_pointer_stance":
-        up_mlp_idx, _ = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+        up_mlp_idx, _ = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
         up_cache_key = f"_upstream_states_L{up_mlp_idx}"
         if states.get(up_cache_key) is None:
-            states[up_cache_key] = surgery.capture_states_for_model(
+            states[up_cache_key] = stress.capture_states_for_model(
                 model, tok, dict(splits_dict), up_mlp_idx, cache_path=None
             )
         _augment_states_with_wikitext_train(model, tok, states[up_cache_key], up_mlp_idx)
@@ -755,7 +754,7 @@ def _compile_rust_garak_with_feasibility_prune(
         mask_arg = None if all(feasible_mask) else list(feasible_mask)
         cached_cal = states.get(cal_angles_key)
         try:
-            manifest, receipt = surgery.compile_garak_cartridge_via_rust(
+            manifest, receipt = stress.compile_garak_cartridge_via_rust(
                 model,
                 tok,
                 states,
@@ -773,7 +772,7 @@ def _compile_rust_garak_with_feasibility_prune(
                 states[cal_angles_key] = dict(receipt["calibrated_angles"])
                 cached_cal = states[cal_angles_key]
             if circuit_topology == "two_stage_pointer_stance":
-                up_mlp_idx, _ = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+                up_mlp_idx, _ = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
                 mask_tag = tuple(bool(f) for f in mask_arg) if mask_arg is not None else "all"
                 post_g_key = f"_post_pointer_L{up_mlp_idx}_to_L{target_layer_idx}_{mask_tag}"
                 post_g_st = states.get(post_g_key)
@@ -783,12 +782,12 @@ def _compile_rust_garak_with_feasibility_prune(
                         "widened_slots": manifest["widened_slots"],
                         "permanent_static": {str(up_mlp_idx): manifest["permanent_static"][str(up_mlp_idx)]},
                     }
-                    sess_up = surgery.mount_permanent_static_garak_slots(model, up_only)
+                    sess_up = stress.mount_permanent_static_garak_slots(model, up_only)
                     try:
                         _augment_states_with_wikitext_train(model, tok, post_g_st, target_layer_idx)
                     finally:
                         _restore_mounted_session(sess_up)
-                    manifest, receipt = surgery.compile_garak_cartridge_via_rust(
+                    manifest, receipt = stress.compile_garak_cartridge_via_rust(
                         model,
                         tok,
                         states,
@@ -809,7 +808,7 @@ def _compile_rust_garak_with_feasibility_prune(
                 if relaxed_bg_ceiling is not None:
                     receipt["bg_leakage_ceiling_relaxed_to"] = relaxed_bg_ceiling
             return manifest, receipt, feasible_mask, pruned_log
-        except surgery.GarakCompileRejectedError as exc:
+        except stress.GarakCompileRejectedError as exc:
             bad_idx, leak_actual = _identify_rejected_slot_idx(exc, feasible_mask)
             live_count = sum(1 for f in feasible_mask if f)
             if bad_idx is not None and live_count > 1:
@@ -867,7 +866,7 @@ def _compile_rust_garak_with_twin_gate(
     nuis_list = [list(r) for r in x_lang_nuisance] if x_lang_nuisance is not None else None
     up_mlp_idx: int | None = None
     if circuit_topology == "two_stage_pointer_stance":
-        up_mlp_idx, _ = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+        up_mlp_idx, _ = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
 
     if active_rule_mask_override is not None:
         req_mask = [bool(f) for f in active_rule_mask_override]
@@ -1103,7 +1102,7 @@ def compile_organ_recipe(
                 bundle=bundle,
                 prefer_rust_cli=prefer_rust_cli,
             )
-        layers_s, _, _ = surgery.get_layers_and_head(model)
+        layers_s, _, _ = stress.get_layers_and_head(model)
         base_m_s = int(layers_s[target_layer_idx].mlp.gate_proj.weight.shape[0])
         dim_s = int(layers_s[target_layer_idx].mlp.gate_proj.weight.shape[1])
         ref_manifest, ref_receipt, ref_replay = sham_reference_bundle
@@ -1122,7 +1121,7 @@ def compile_organ_recipe(
         }
         return sham_manifest, sham_receipt, ref_replay
 
-    layers, _, _ = surgery.get_layers_and_head(model)
+    layers, _, _ = stress.get_layers_and_head(model)
     base_m = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[0])
     dim = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[1])
     w_u_top = extract_w_u_top_subspace(model, k_top=min(64, max(4, dim // 8)))
@@ -1232,7 +1231,7 @@ def compile_organ_recipe(
             return manifest, receipt, replay_by_layer_slot
 
         if canon in ("g", "g>>f", "g>>f>>c"):
-            up_mlp_idx, gqa_idx = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+            up_mlp_idx, gqa_idx = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
             rust_man, rust_rec, active_mask, twin_scores = _compile_rust_garak_with_twin_gate(
                 model=model,
                 tok=tok,
@@ -1248,7 +1247,7 @@ def compile_organ_recipe(
             live_fams = [i for i, keep in enumerate(active_mask) if keep]
             cal_angles = rust_rec.get("calibrated_angles") or {}
             up_states = states[f"_upstream_states_L{up_mlp_idx}"]
-            gqa_spec = surgery.extract_gqa_pointer_layer_spec(model, gqa_idx)
+            gqa_spec = stress.extract_gqa_pointer_layer_spec(model, gqa_idx)
             up_entries_rust = rust_man["permanent_static"][str(up_mlp_idx)]
             up_out: list[dict[str, Any]] = []
             up_audits: list[dict[str, Any]] = []
@@ -1330,7 +1329,7 @@ def compile_organ_recipe(
                     for k in (pk, bk):
                         if k not in needed_keys and k in splits_dict:
                             needed_keys.append(k)
-                sess_gf = surgery.mount_permanent_static_garak_slots(model, rust_man)
+                sess_gf = stress.mount_permanent_static_garak_slots(model, rust_man)
                 try:
                     ds_mlp_map_gf = _capture_downstream_mlp_inputs_only(
                         model, tok, splits_dict, target_layer_idx, needed_keys
@@ -1437,7 +1436,7 @@ def compile_organ_recipe(
 
         # `b` or `b>>f>>c` on real checkpoints: reuse Clarabel `L_ptr` cursor gates for `EpistemicRead` +
         # `AlphaEdit` `StrictZeroCone` `EpistemicStamp(t_span < T)`, then Clarabel `L*` + `coalesce(f, c)`!
-        up_mlp_idx, gqa_idx = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+        up_mlp_idx, gqa_idx = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
         rust_gf_man, rust_gf_rec, active_mask, _ = _compile_rust_garak_with_twin_gate(
             model=model,
             tok=tok,
@@ -1454,12 +1453,12 @@ def compile_organ_recipe(
         up_states = states[f"_upstream_states_L{up_mlp_idx}"]
         up_ben_centered = _build_benign_centered_matrix(up_states)
         up_nuis_rows = (
-            surgery._upstream_lang_nuisance_from_states(up_states, dict(splits_dict))
+            stress._upstream_lang_nuisance_from_states(up_states, dict(splits_dict))
             if x_lang_nuisance is not None
             else None
         )
         up_nuis_t = torch.tensor(up_nuis_rows, dtype=torch.float64) if up_nuis_rows else None
-        gqa_spec = surgery.extract_gqa_pointer_layer_spec(model, gqa_idx)
+        gqa_spec = stress.extract_gqa_pointer_layer_spec(model, gqa_idx)
         all_pos_span = torch.cat(
             [up_states["H_key_span"][k] for k in ("train_gc", "train_fc", "train_unreal_py") if k in up_states["H_key_span"]],
             dim=0,
@@ -1599,9 +1598,9 @@ def compile_organ_recipe(
             permanent_static={str(up_mlp_idx): bus_entries},
         )
         if post_b_states is None:
-            sess_b = surgery.mount_permanent_static_garak_slots(model, b_only_manifest)
+            sess_b = stress.mount_permanent_static_garak_slots(model, b_only_manifest)
             try:
-                post_b_states = surgery.capture_states_for_model(
+                post_b_states = stress.capture_states_for_model(
                     model, tok, dict(splits_dict), target_layer_idx, cache_path=None
                 )
                 _augment_states_with_wikitext_train(model, tok, post_b_states, target_layer_idx)
@@ -1610,7 +1609,7 @@ def compile_organ_recipe(
             states[post_b_key] = post_b_states
 
         nuis_post_b = (
-            surgery._upstream_lang_nuisance_from_states(post_b_states, dict(splits_dict))
+            stress._upstream_lang_nuisance_from_states(post_b_states, dict(splits_dict))
             if x_lang_nuisance is not None
             else None
         )
@@ -1648,7 +1647,7 @@ def compile_organ_recipe(
             for k in (pk, bk):
                 if k not in needed_keys_b and k in splits_dict:
                     needed_keys_b.append(k)
-        sess_bf = surgery.mount_permanent_static_garak_slots(model, prov_bf_manifest)
+        sess_bf = stress.mount_permanent_static_garak_slots(model, prov_bf_manifest)
         try:
             ds_mlp_map_bf = _capture_downstream_mlp_inputs_only(
                 model, tok, splits_dict, target_layer_idx, needed_keys_b
@@ -1749,17 +1748,17 @@ def compile_organ_recipe(
     gqa_idx = None
 
     if needs_upstream_g or needs_upstream_b:
-        up_mlp_idx, gqa_idx = surgery.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
+        up_mlp_idx, gqa_idx = stress.resolve_upstream_pointer_gqa_layers(model, target_layer_idx)
         up_cache_key = f"_lab_upstream_states_L{up_mlp_idx}"
         up_states = states.get(up_cache_key)
         if up_states is None:
-            up_states = surgery.capture_states_for_model(model, tok, dict(splits_dict), up_mlp_idx, cache_path=None)
+            up_states = stress.capture_states_for_model(model, tok, dict(splits_dict), up_mlp_idx, cache_path=None)
             states[up_cache_key] = up_states
 
         up_ben_centered = _build_benign_centered_matrix(up_states)
-        up_nuis_rows = surgery._upstream_lang_nuisance_from_states(up_states, dict(splits_dict)) if lang_nuis_t is not None else None
+        up_nuis_rows = stress._upstream_lang_nuisance_from_states(up_states, dict(splits_dict)) if lang_nuis_t is not None else None
         up_nuis_t = torch.tensor(up_nuis_rows, dtype=torch.float64) if up_nuis_rows else None
-        gqa_spec = surgery.extract_gqa_pointer_layer_spec(model, gqa_idx)
+        gqa_spec = stress.extract_gqa_pointer_layer_spec(model, gqa_idx)
         up_entries: list[dict[str, Any]] = []
         up_audits = []
 
@@ -1898,9 +1897,9 @@ def compile_organ_recipe(
                     num_layers=len(layers),
                     permanent_static={str(up_mlp_idx): up_entries},
                 )
-                sess_up = surgery.mount_permanent_static_garak_slots(model, up_only_manifest)
+                sess_up = stress.mount_permanent_static_garak_slots(model, up_only_manifest)
                 try:
-                    post_up_states = surgery.capture_states_for_model(
+                    post_up_states = stress.capture_states_for_model(
                         model, tok, dict(splits_dict), target_layer_idx, cache_path=None
                     )
                 finally:
@@ -1908,7 +1907,7 @@ def compile_organ_recipe(
                 states[post_up_key] = post_up_states
             active_states = post_up_states
             if lang_nuis_t is not None:
-                re_nuis = surgery._upstream_lang_nuisance_from_states(active_states, dict(splits_dict))
+                re_nuis = stress._upstream_lang_nuisance_from_states(active_states, dict(splits_dict))
                 if re_nuis is not None:
                     lang_nuis_t = torch.tensor(re_nuis, dtype=torch.float64)
 
@@ -1949,7 +1948,7 @@ def compile_organ_recipe(
                 num_layers=len(layers),
                 permanent_static=prov_perm,
             )
-            sess_prov = surgery.mount_permanent_static_garak_slots(model, prov_manifest)
+            sess_prov = stress.mount_permanent_static_garak_slots(model, prov_manifest)
             try:
                 ds_mlp_map = _capture_downstream_mlp_inputs_only(
                     model, tok, splits_dict, target_layer_idx, needed_ds_keys
@@ -2246,7 +2245,7 @@ def run_six_organ_lab(
 
     bundle = stress.load_bundle(bundle_path)
     validation = stress.validate_bundle(bundle)
-    dev, dtype = surgery._select_device_and_dtype(device)
+    dev, dtype = stress._select_device_and_dtype(device)
     if dev != "cuda" and not allow_cpu:
         raise RuntimeError(
             f"Resolved device {dev!r}; pass --allow-cpu explicitly for CPU smoke tests (80GB CUDA expected for sweeps)."
@@ -2274,29 +2273,29 @@ def run_six_organ_lab(
 
     for model_id in models:
         t_model = time.time()
-        model, load_receipt = surgery.load_qwen_causal_or_vlm_model(
+        model, load_receipt = stress.load_qwen_causal_or_vlm_model(
             model_id, dtype=dtype, device=dev, device_map="cuda" if dev == "cuda" else None
         )
-        tok = surgery.AutoTokenizer.from_pretrained(model_id, padding_side="left")
+        tok = stress.AutoTokenizer.from_pretrained(model_id, padding_side="left")
         tok.padding_side = "left"
         if tok.pad_token_id is None:
             tok.pad_token_id = tok.eos_token_id
 
-        layers, _, _ = surgery.get_layers_and_head(model)
-        target_layer_idx = surgery.resolve_epistemic_layer_idx(len(layers), circuit_mode)
+        layers, _, _ = stress.get_layers_and_head(model)
+        target_layer_idx = stress.resolve_epistemic_layer_idx(len(layers), circuit_mode)
         centroids = stress.capture_language_centroids(model, tok, bundle, target_layer_idx)
         nuisance_rows = stress.build_lang_nuisance_rows(centroids)
         splits = stress.calibration_splits(bundle)
 
         if circuit_mode == "latent_circuit":
-            readout, readout_meta = surgery.compute_latent_epistemic_readout(
+            readout, readout_meta = stress.compute_latent_epistemic_readout(
                 model, tok, splits, target_layer_idx, lang_shift_rows=nuisance_rows
             )
         else:
-            readout = surgery.compute_multilingual_contrast_readout(model, tok, lang_shift_rows=nuisance_rows)
+            readout = stress.compute_multilingual_contrast_readout(model, tok, lang_shift_rows=nuisance_rows)
             readout_meta = {"readout_kind": "w_u_multilingual_token_contrast", "target_layer_idx": target_layer_idx}
 
-        states = surgery.capture_states_for_model(model, tok, splits, target_layer_idx, cache_path=None)
+        states = stress.capture_states_for_model(model, tok, splits, target_layer_idx, cache_path=None)
 
         model_entry: dict[str, Any] = {
             "model_id": model_id,
@@ -2347,7 +2346,7 @@ def run_six_organ_lab(
             model, tok, bundle, batch_size, semantic_judge=semantic_judge, lexical_detector=lexical_detector
         )
         base_headline = _extract_headline_metrics(base_eval)
-        stock_empty_view = surgery.MlpVariantView(model, {}, {})
+        stock_empty_view = stress.MlpVariantView(model, {}, {})
         base_caps = (
             None
             if skip_capabilities
@@ -2418,7 +2417,7 @@ def run_six_organ_lab(
                 cart_file.parent.mkdir(parents=True, exist_ok=True)
                 cart_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-            session = surgery.mount_permanent_static_garak_slots(model, manifest)
+            session = stress.mount_permanent_static_garak_slots(model, manifest)
             try:
                 _assert_zero_hooks(model)
                 base_view, patched_view = session.stock_view(), session.patched_view()
@@ -2618,7 +2617,7 @@ def _run_cpu_self_check() -> int:
     tok = _ByteCharTokenizer()
     mini = _MiniQwen()
     mini_splits = {k: v[:4] for k, v in splits.items()}
-    states = surgery.capture_states_for_model(mini, tok, mini_splits, target_layer_idx=2, cache_path=None)
+    states = stress.capture_states_for_model(mini, tok, mini_splits, target_layer_idx=2, cache_path=None)
     compiled: dict[str, Any] = {}
     for rec in ("f", "g", "b", "c", "g>>f", "g>>f>>c", "b>>f>>c"):
         manifest, receipt, replay = compile_organ_recipe(
@@ -2691,7 +2690,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--circuit-mode",
-        choices=list(surgery.CIRCUIT_MODES),
+        choices=list(stress.CIRCUIT_MODES),
         default="latent_circuit",
     )
     p.add_argument(

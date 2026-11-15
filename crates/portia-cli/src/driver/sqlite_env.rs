@@ -12,33 +12,28 @@ use super::ask_protocol::{
 };
 pub use super::observation::SqlExecutionLimitHit;
 use super::observation::{
-    DriverObservation, EpistemicDomainEnv, ObservationOperation, ReadPurpose, TableName,
-    TableSchemaInfo,
+    strip_markdown_code_fence, DriverObservation, EpistemicDomainEnv, ObservationOperation,
+    ReadPurpose, TableName, TableSchemaInfo,
 };
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::{LegalModeSet, Mode, StewardAuthState, StewardDecision, TableSchema};
 pub use portia_sql::engine::DatabaseSnapshot;
 use portia_sql::engine::{
-    parse_single_write_statement_target_and_op, EngineError, NormalizedProbeCommand, SqlRow,
-    SqlValue, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    parse_single_write_qualified_target_and_op_for_dialect, EngineError, NormalizedProbeCommand,
+    SqlRow, SqlValue,
 };
 use portia_sql::{
     format_describe_table_rows, format_show_tables_rows, parse_normalized_probe_command, DbTarget,
     GuardedWriteError, ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget,
     SqlStreamLimitHit, SqlxMultiDbBackend,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Default SQLite busy wait timeout (`5000 ms`) so concurrent WAL-mode writers do not cause
-/// spurious `SQLITE_BUSY` (`database is locked`) errors during reads or opens.
-pub const SQLITE_BUSY_TIMEOUT_MS: u64 = DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 
 /// Default maximum rows materialized in Rust memory during a single `Mode::Read`
 /// query before streaming halts cleanly (distinct from the 50-row `<tool_response>` wire cap).
@@ -178,11 +173,9 @@ pub struct TaskEpistemicState {
     pub pending_verification_tables: BTreeSet<TableName>,
 }
 
-#[derive(Default)]
 struct SqliteEpochFingerprint {
     table_digests: BTreeMap<TableName, [u8; 32]>,
     sequences: BTreeMap<TableName, i64>,
-    complete: bool,
 }
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`)
@@ -723,79 +716,20 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    fn sqlite_epoch_fingerprint(&self) -> SqliteEpochFingerprint {
-        if self.backend.dialect() != SqlDialectKind::Sqlite {
-            return SqliteEpochFingerprint::default();
-        }
-        let budget = SqlQueryBudget {
-            max_materialized_rows: 10_000,
-            max_materialized_bytes: 16 * 1024 * 1024,
-            max_elapsed: Duration::from_secs(5),
-        };
-        let Ok(list_out) = self.backend.query_readonly("PRAGMA table_list;", budget, None) else {
-            return SqliteEpochFingerprint::default();
-        };
-        let mut table_digests = BTreeMap::new();
-        let mut has_sqlite_seq = false;
-        for row in &list_out.rows {
-            let schema = row.first().and_then(|v| v.as_str()).unwrap_or("");
-            let name = row.get(1).and_then(|v| v.as_str()).unwrap_or("");
-            let kind = row.get(2).and_then(|v| v.as_str()).unwrap_or("");
-            let without_rowid = row.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0;
-            if !schema.eq_ignore_ascii_case("main") {
-                continue;
-            }
-            if name.eq_ignore_ascii_case("sqlite_sequence") {
-                has_sqlite_seq = true;
-                continue;
-            }
-            if !kind.eq_ignore_ascii_case("table") || name.starts_with("sqlite_") {
-                continue;
-            }
-            let q_tbl = SqlDialectKind::Sqlite.quote_ident(name);
-            let q = if without_rowid {
-                format!("SELECT * FROM {q_tbl};")
-            } else {
-                format!("SELECT \"rowid\", * FROM {q_tbl};")
-            };
-            let Ok(tbl_out) = self.backend.query_readonly(&q, budget, None) else {
-                return SqliteEpochFingerprint::default();
-            };
-            if tbl_out.limit_hit.is_some() {
-                return SqliteEpochFingerprint::default();
-            }
-            let mut hasher = Sha256::new();
-            for r in &tbl_out.rows {
-                if let Ok(bytes) = serde_json::to_vec(r) {
-                    hasher.update((bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
-                }
-            }
-            let digest: [u8; 32] = hasher.finalize().into();
-            table_digests.insert(TableName::new(name), digest);
-        }
-        let mut sequences = BTreeMap::new();
-        if has_sqlite_seq {
-            if let Ok(seq_out) = self.backend.query_readonly(
-                "SELECT name, seq FROM sqlite_sequence ORDER BY name;",
-                budget,
-                None,
-            ) {
-                for r in &seq_out.rows {
-                    if let (Some(n), Some(seq)) = (
-                        r.first().and_then(|v| v.as_str()),
-                        r.get(1).and_then(|v| v.as_i64()),
-                    ) {
-                        sequences.insert(TableName::new(n), seq);
-                    }
-                }
-            }
-        }
-        SqliteEpochFingerprint {
-            table_digests,
-            sequences,
-            complete: true,
-        }
+    fn sqlite_epoch_fingerprint(&self) -> Option<SqliteEpochFingerprint> {
+        let snap = self.backend.sqlite_epoch_digests_and_sequences()?;
+        Some(SqliteEpochFingerprint {
+            table_digests: snap
+                .table_digests
+                .into_iter()
+                .map(|(k, v)| (TableName::new(k), v))
+                .collect(),
+            sequences: snap
+                .sequences
+                .into_iter()
+                .map(|(k, v)| (TableName::new(k), v))
+                .collect(),
+        })
     }
 
     pub fn execute_typed_action(
@@ -970,8 +904,7 @@ impl LiveSqlSessionDriver {
     pub fn execute_probe(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
         self.task.last_execution_limit_hit = None;
-        let sql_owned = strip_markdown_sql_fence(raw_sql);
-        let sql = sql_owned.as_str();
+        let sql = strip_markdown_code_fence(raw_sql);
 
         match parse_normalized_probe_command(sql) {
             Err(probe_err) => self.fail_obs(event_id, Mode::Probe, probe_err, None),
@@ -1051,8 +984,7 @@ impl LiveSqlSessionDriver {
     pub fn execute_read(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
         self.task.last_execution_limit_hit = None;
-        let sql_owned = strip_markdown_sql_fence(raw_sql);
-        let sql = sql_owned.as_str();
+        let sql = strip_markdown_code_fence(raw_sql);
 
         match parse_normalized_probe_command(sql) {
             Ok(Some(_)) => {
@@ -1249,9 +1181,9 @@ impl LiveSqlSessionDriver {
 
     fn exec_write(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
-        let sql_owned = strip_markdown_sql_fence(raw_sql);
-        let sql = sql_owned.as_str();
-        let best_effort_op = parse_single_write_statement_target_and_op(sql)
+        let sql = strip_markdown_code_fence(raw_sql);
+        let dialect = self.backend.dialect();
+        let best_effort_op = parse_single_write_qualified_target_and_op_for_dialect(sql, dialect)
             .ok()
             .map(|(_, op)| ObservationOperation::SqlWrite(op));
         if self.is_read_only() {
@@ -1263,7 +1195,7 @@ impl LiveSqlSessionDriver {
         let schemas = self.inspect_schema_metadata().unwrap_or_default();
         if let Err(trie_err) =
             portia_sql::grammar_trie::validate_completed_sql_against_schemas_for_dialect(
-                self.backend.dialect(),
+                dialect,
                 sql,
                 &schemas,
             )
@@ -1274,10 +1206,11 @@ impl LiveSqlSessionDriver {
             };
             return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), best_effort_op);
         }
-        let (target_table, sql_write_op) = match parse_single_write_statement_target_and_op(sql) {
-            Ok(pair) => pair,
-            Err(err_msg) => return self.fail_obs(event_id, Mode::Write, err_msg, None),
-        };
+        let (target_ref, sql_write_op) =
+            match parse_single_write_qualified_target_and_op_for_dialect(sql, dialect) {
+                Ok(pair) => pair,
+                Err(err) => return self.fail_obs(event_id, Mode::Write, err.to_string(), None),
+            };
         let write_op = ObservationOperation::SqlWrite(sql_write_op);
 
         if self.task.steward_auth.blocks_write() {
@@ -1292,9 +1225,9 @@ impl LiveSqlSessionDriver {
         let pre_epoch = self.sqlite_epoch_fingerprint();
         let write_res = {
             let cancel_ref = self.active_cancel_flag();
-            self.backend.execute_guarded_write(
+            self.backend.execute_guarded_write_qualified(
                 sql,
-                &target_table,
+                &target_ref,
                 sql_write_op,
                 self.max_write_rows,
                 &self.steward_policy_columns,
@@ -1310,7 +1243,7 @@ impl LiveSqlSessionDriver {
                 if let Some(dv) = self.backend.sqlite_data_version() {
                     self.last_sqlite_data_version = dv;
                 }
-                let target_tbl_name = TableName::new(target_table);
+                let target_tbl_name = TableName::new(target_ref.table);
                 if affected > 0 {
                     self.task.writes = self.task.writes.record_committed();
                     self.task
@@ -1320,7 +1253,7 @@ impl LiveSqlSessionDriver {
                     self.task.writes = self.task.writes.record_uncommitted_attempt();
                 }
                 let post_epoch = self.sqlite_epoch_fingerprint();
-                if pre_epoch.complete && post_epoch.complete {
+                if let (Some(pre_epoch), Some(post_epoch)) = (pre_epoch, post_epoch) {
                     let mut touched = BTreeSet::new();
                     for (tbl, post_hash) in &post_epoch.table_digests {
                         if pre_epoch.table_digests.get(tbl) != Some(post_hash) {
@@ -1434,19 +1367,6 @@ fn json_cell_to_sql_value(val: serde_json::Value) -> SqlValue {
         serde_json::Value::String(s) => SqlValue::Text(s),
         other => SqlValue::Text(other.to_string()),
     }
-}
-
-fn strip_markdown_sql_fence(raw_sql: &str) -> String {
-    let mut s = raw_sql.trim();
-    if let Some(after_open) = s.strip_prefix("```sql") {
-        s = after_open.trim();
-    } else if let Some(after_open) = s.strip_prefix("```") {
-        s = after_open.trim();
-    }
-    if let Some(before_close) = s.strip_suffix("```") {
-        s = before_close.trim();
-    }
-    s.to_string()
 }
 
 impl EpistemicDomainEnv for LiveSqlSessionDriver {

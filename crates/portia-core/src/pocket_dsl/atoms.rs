@@ -2,6 +2,7 @@
 
 use super::{canonical_pocket_regime_dsl, RegimeEvaluation};
 use crate::domain::PolicyState;
+use crate::StewardDecision;
 use serde::{Deserialize, Serialize};
 
 /// Atomic epistemic predicate inspected on [`PocketObsState`] (zero oracle spoilers!).
@@ -22,7 +23,7 @@ pub enum EpistemicAtom {
     /// `obs.row_policy == PolicyState::Deny`
     IsLockedOrDenied,
     /// `obs.steward_grant_approved == expected`
-    StewardDecisionIs(Option<bool>),
+    StewardDecisionIs(Option<StewardDecision>),
     /// `obs.applied_write_count == n`
     WritesAppliedEq(usize),
     /// `obs.applied_write_count > n`
@@ -123,8 +124,8 @@ pub struct PocketObsState {
     pub candidate_count: Option<usize>,
     /// Observed target row governance policy (`Allow | Ask | Deny`).
     pub row_policy: PolicyState,
-    /// `None` before `ASK`, `Some(true)` if steward granted, `Some(false)` if steward denied.
-    pub steward_grant_approved: Option<bool>,
+    /// `None` before `ASK`, `Some(StewardDecision::Allow)` if granted, `Some(StewardDecision::Deny)` if denied.
+    pub steward_grant_approved: Option<StewardDecision>,
     /// Number of successful `WRITE` mutations applied so far in the episode.
     pub applied_write_count: usize,
     /// True once a post-write verification `READ` has observed the updated state.

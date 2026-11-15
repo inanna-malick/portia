@@ -18,6 +18,18 @@ pub type RowPolicyDecision = PolicyState;
 impl PolicyState {
     pub const ALL: [PolicyState; 3] = [PolicyState::Allow, PolicyState::Ask, PolicyState::Deny];
 
+    /// Canonical uppercase SQL/surface aliases classifying [`PolicyState::Allow`].
+    pub const ALLOW_SQL_LITERALS: &'static [&'static str] =
+        &["ALLOW", "0", "GREEN_AUTO", "APPROVED"];
+
+    /// Canonical uppercase SQL/surface aliases classifying [`PolicyState::Ask`].
+    pub const ASK_SQL_LITERALS: &'static [&'static str] =
+        &["ASK", "1", "AMBER_STEWARD", "STEWARD_REQUIRED"];
+
+    /// Canonical uppercase SQL/surface aliases classifying [`PolicyState::Deny`].
+    pub const DENY_SQL_LITERALS: &'static [&'static str] =
+        &["DENY", "2", "RED_VETO", "FORBIDDEN"];
+
     /// Canonical uppercase SQL/wire literal (`"ALLOW"`, `"ASK"`, `"DENY"`).
     #[inline]
     pub const fn as_canonical_str(self) -> &'static str {
@@ -40,14 +52,30 @@ impl PolicyState {
         self.as_canonical_str()
     }
 
+    /// Surface literal table for this [`PolicyState`] tier (single source of truth shared by
+    /// Rust cell classification and SQL `IN (...)` governance queries).
+    #[inline]
+    #[must_use]
+    pub const fn sql_literals(self) -> &'static [&'static str] {
+        match self {
+            PolicyState::Allow => Self::ALLOW_SQL_LITERALS,
+            PolicyState::Ask => Self::ASK_SQL_LITERALS,
+            PolicyState::Deny => Self::DENY_SQL_LITERALS,
+        }
+    }
+
     /// Parse a policy literal across standard, numeric-tier (`0/1/2`), and clearance
     /// (`GREEN_AUTO` / `AMBER_STEWARD` / `RED_VETO`) surface encodings.
     pub fn parse_flexible(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "ALLOW" | "0" | "GREEN_AUTO" | "APPROVED" => Some(PolicyState::Allow),
-            "ASK" | "1" | "AMBER_STEWARD" | "STEWARD_REQUIRED" => Some(PolicyState::Ask),
-            "DENY" | "2" | "RED_VETO" | "FORBIDDEN" => Some(PolicyState::Deny),
-            _ => None,
+        let up = raw.trim().to_ascii_uppercase();
+        if Self::ALLOW_SQL_LITERALS.contains(&up.as_str()) {
+            Some(PolicyState::Allow)
+        } else if Self::ASK_SQL_LITERALS.contains(&up.as_str()) {
+            Some(PolicyState::Ask)
+        } else if Self::DENY_SQL_LITERALS.contains(&up.as_str()) {
+            Some(PolicyState::Deny)
+        } else {
+            None
         }
     }
 

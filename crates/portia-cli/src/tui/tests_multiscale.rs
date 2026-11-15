@@ -6,7 +6,7 @@ use super::{
     build_left_interaction_lines, build_right_context_window_lines,
     coalesce_cartridge_epochs_for_scale, format_cartridge_bank_badge_for_scale,
     render_two_pane_tui_frame, summarize_loaded_cartridge_rack, ContextSpanKind, InteractionItem,
-    SidebarMode, TuiModelScaleSpec, TwoPaneTuiState,
+    PenScheduleVerification, SidebarMode, TuiModelScaleSpec, TwoPaneTuiState,
 };
 use crate::driver::ObservationOperation;
 use crate::{DriverObservation, TableSchemaInfo};
@@ -360,7 +360,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
         route: Mode::Result.route_tag(),
         plan: multi_sentence_plan.to_string(),
         payload: multi_para_result.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::AssistantTurn {
         turn_index: 1,
@@ -368,7 +368,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
         route: Mode::Abstain.route_tag(),
         plan: "Decline schema-destroying DDL and state safe alternative.".to_string(),
         payload: multi_para_abstain.to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::Observation {
         turn_index: 1,

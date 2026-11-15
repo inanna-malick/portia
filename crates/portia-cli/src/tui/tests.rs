@@ -1,6 +1,6 @@
 use super::{
-    render_two_pane_tui_frame, ContextSpanKind, InteractionItem, PortiaTuiApp, SidebarMode,
-    TwoPaneTuiState, UiLocalMutation, UiToWorkerMsg,
+    render_two_pane_tui_frame, ContextSpanKind, InteractionItem, PenScheduleVerification,
+    PortiaTuiApp, SidebarMode, TwoPaneTuiState, UiLocalMutation, UiToWorkerMsg,
 };
 use crate::driver::ObservationOperation;
 use crate::{DriverObservation, TableSchemaInfo};
@@ -267,7 +267,7 @@ fn aligned_box_drawing_sql_result_table_and_steward_badges() {
         payload:
             "SELECT entry_id, region, amount_cents, policy_decision, notes FROM ledger_entries;"
                 .to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
@@ -378,7 +378,7 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
             route: mode.route_tag(),
             plan: plan.to_string(),
             payload: payload.to_string(),
-            single_pen_verified: true,
+            single_pen_verified: PenScheduleVerification::Verified,
         });
     }
     let mut tv = BTreeMap::new();
@@ -403,7 +403,7 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
         plan: "Summarize completed settlement.".to_string(),
         payload: "<to_user>Entry 7 settled cleanly after Steward authorization.</to_user>"
             .to_string(),
-        single_pen_verified: true,
+        single_pen_verified: PenScheduleVerification::Verified,
     });
 
     let frame = render_two_pane_tui_frame(&state, 132, 44, false);
@@ -478,4 +478,187 @@ fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
     );
     assert!(!state.show_debug_sidebar && state.effective_sidebar_mode() == SidebarMode::Hidden);
     assert!(back_to_hidden.contains("[View: Full-Width]") && !back_to_hidden.contains("248045"));
+}
+
+#[test]
+fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_spans() {
+    use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayStreamEvent, TypedTurnAction};
+
+    let mut state = TwoPaneTuiState::new(
+        "/srv/data/treasury.sqlite",
+        "Qwen/Qwen3.5-0.8B-Base",
+        "none",
+        vec![],
+    );
+    state.record_user_prompt_envelope(
+        0,
+        "",
+        "Inspect ledger",
+        "<|im_start|>user\nInspect ledger<|im_end|>\n",
+        vec![TOKEN_IM_START, 872],
+    );
+
+    // 1. Streaming turn begins in `PenScheduleVerification::Pending` (never prematurely `Verified`):
+    state.begin_streaming_assistant_turn(0);
+    match state.interactions.last() {
+        Some(InteractionItem::AssistantTurn {
+            single_pen_verified,
+            ..
+        }) => assert_eq!(*single_pen_verified, PenScheduleVerification::Pending),
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
+
+    let partial_span = PenSpanRecord {
+        step_index: 0,
+        phase: RelayPhase::ModeLabel,
+        pen: PenOwner::RouterPen,
+        producer_bank: Some(CartridgeBank::OrientTrunk),
+        consumer_bank: CartridgeBank::OrientTrunk,
+        text: " READ]".to_string(),
+        token_ids: vec![18104, 60],
+    };
+    state.apply_relay_stream_event(
+        0,
+        &RelayStreamEvent::TrunkTokenStepped {
+            phase_after: RelayPhase::PostModePrefill,
+            selected_mode: Some(Mode::Read),
+            piece: " READ]".to_string(),
+            span: partial_span.clone(),
+            plan_so_far: "Partial plan".to_string(),
+            payload_so_far: "SELECT 1".to_string(),
+        },
+    );
+    assert!(state.context_spans.iter().any(|s| matches!(
+        s.kind,
+        ContextSpanKind::RelayPenSpan { turn_index: 0, .. }
+    )));
+
+    // 2. `rollback_streaming_turn` pops the incomplete `Pending` turn (even with non-empty partial
+    //    plan/payload) AND clears `context_spans` so UI KV state matches a reset worker:
+    state.rollback_streaming_turn();
+    assert!(!state.is_streaming);
+    assert!(state.context_spans.is_empty());
+    assert_eq!(state.total_context_tokens, 0);
+    assert!(!state
+        .interactions
+        .iter()
+        .any(|it| matches!(it, InteractionItem::AssistantTurn { .. })));
+
+    // 3. Finalizing with an invalid span schedule sets `PenScheduleVerification::Failed`, whereas
+    //    a valid 7-phase Single-Pen schedule sets `PenScheduleVerification::Verified`:
+    state.begin_streaming_assistant_turn(1);
+    let invalid_completed = CompletedRelayTurn {
+        mode: Mode::Read,
+        route: Mode::Read.route_tag(),
+        plan: "Plan".to_string(),
+        payload: "SELECT 1;".to_string(),
+        action: TypedTurnAction::ReadQuery {
+            sql: "SELECT 1;".to_string(),
+        },
+        full_wire_text: String::new(),
+        spans: vec![partial_span],
+    };
+    state.finalize_streaming_assistant_turn(1, &invalid_completed);
+    match state.interactions.last() {
+        Some(InteractionItem::AssistantTurn {
+            single_pen_verified,
+            ..
+        }) => assert_eq!(*single_pen_verified, PenScheduleVerification::Failed),
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
+
+    let valid_spans = vec![
+        PenSpanRecord {
+            step_index: 0,
+            phase: RelayPhase::TurnOpenPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: "<|im_start|>assistant\n<think>\n[MODE:".to_string(),
+            token_ids: vec![1],
+        },
+        PenSpanRecord {
+            step_index: 1,
+            phase: RelayPhase::ModeLabel,
+            pen: PenOwner::RouterPen,
+            producer_bank: Some(CartridgeBank::OrientTrunk),
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: " READ]".to_string(),
+            token_ids: vec![2],
+        },
+        PenSpanRecord {
+            step_index: 2,
+            phase: RelayPhase::PostModePrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::Base,
+            text: "\nPlan:".to_string(),
+            token_ids: vec![3],
+        },
+        PenSpanRecord {
+            step_index: 3,
+            phase: RelayPhase::PlanBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::Base),
+            consumer_bank: CartridgeBank::Base,
+            text: " Read.\n".to_string(),
+            token_ids: vec![4],
+        },
+        PenSpanRecord {
+            step_index: 4,
+            phase: RelayPhase::PostPlanPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::ModePayload(Mode::Read),
+            text: "</think>\n<sql>\n".to_string(),
+            token_ids: vec![5],
+        },
+        PenSpanRecord {
+            step_index: 5,
+            phase: RelayPhase::PayloadBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ModePayload(Mode::Read)),
+            consumer_bank: CartridgeBank::ModePayload(Mode::Read),
+            text: "SELECT 1;".to_string(),
+            token_ids: vec![6],
+        },
+        PenSpanRecord {
+            step_index: 6,
+            phase: RelayPhase::PayloadBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ModePayload(Mode::Read)),
+            consumer_bank: CartridgeBank::Base,
+            text: "\n</sql>".to_string(),
+            token_ids: vec![7],
+        },
+        PenSpanRecord {
+            step_index: 7,
+            phase: RelayPhase::TurnComplete,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::Base,
+            text: "<|im_end|>\n".to_string(),
+            token_ids: vec![8],
+        },
+    ];
+    state.begin_streaming_assistant_turn(2);
+    let valid_completed = CompletedRelayTurn {
+        mode: Mode::Read,
+        route: Mode::Read.route_tag(),
+        plan: "Read.".to_string(),
+        payload: "SELECT 1;".to_string(),
+        action: TypedTurnAction::ReadQuery {
+            sql: "SELECT 1;".to_string(),
+        },
+        full_wire_text: String::new(),
+        spans: valid_spans,
+    };
+    state.finalize_streaming_assistant_turn(2, &valid_completed);
+    match state.interactions.last() {
+        Some(InteractionItem::AssistantTurn {
+            single_pen_verified,
+            ..
+        }) => assert_eq!(*single_pen_verified, PenScheduleVerification::Verified),
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
 }

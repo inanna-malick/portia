@@ -678,7 +678,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#;
@@ -774,7 +774,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####;
@@ -869,7 +869,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####;
@@ -939,7 +939,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
             if cap_layer is not None:
                 resp["captured_pre_mlp"] = [float(cap_layer), 0.75, 1.25]
         else:
-            resp = {"status": "error", "message": "unknown"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "####;
@@ -980,7 +980,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .filter(|r| r["op"] == "sample_token" || r["op"] == "step_token")
+        .filter(|r| r["op"] == "sample_token")
         .collect();
     let consume_reqs: Vec<serde_json::Value> = raw_log
         .lines()
@@ -1080,7 +1080,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": "unknown"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#;
@@ -1191,7 +1191,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "#;
@@ -1384,7 +1384,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown op"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "####;
@@ -1539,7 +1539,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown op"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "####;
@@ -1724,7 +1724,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown op"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "####;
@@ -1843,4 +1843,63 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         }
     }
     assert_eq!(req_cursor, logged.len(), "every wire request must be accounted for by spans");
+}
+
+#[test]
+fn capture_boundary_round_trips_all_python_wire_tags_and_weight_geometry_serializes_arch_fields() {
+    use super::protocol::CaptureBoundary;
+
+    let cases = [
+        ("router_decision", CaptureBoundary::RouterDecision),
+        ("router_background", CaptureBoundary::RouterBackground),
+        ("opener", CaptureBoundary::Opener),
+        ("field", CaptureBoundary::Field),
+        ("value", CaptureBoundary::Value),
+        ("background", CaptureBoundary::Background),
+        ("close_0", CaptureBoundary::CloseTag { subtoken_index: 0 }),
+        ("close_1", CaptureBoundary::CloseTag { subtoken_index: 1 }),
+    ];
+    for (wire_tag, expected) in cases {
+        let json_str = format!("{wire_tag:?}");
+        let parsed: CaptureBoundary =
+            serde_json::from_str(&json_str).expect("deserialize Python CaptureBoundary tag");
+        assert_eq!(parsed, expected);
+        let reserialized = serde_json::to_string(&parsed).expect("serialize CaptureBoundary");
+        assert_eq!(reserialized, json_str);
+    }
+    assert!(serde_json::from_str::<CaptureBoundary>("\"bogus_boundary\"").is_err());
+
+    let mut qk_head_partitions = serde_json::Map::new();
+    qk_head_partitions.insert(
+        "default".to_string(),
+        serde_json::json!({
+            "pos_heads": [0],
+            "neg_heads": [1],
+            "set_heads": [0],
+            "where_heads": [1],
+        }),
+    );
+    let full_req = WorkerRequest::ExtractCompilerWeightGeometry {
+        target_layer: Some(22),
+        token_ids: vec![5140, 18104],
+        qk_attn_layers: vec![15, 19],
+        deltanet_layers: vec![21],
+        protected_token_ids: vec![4703],
+        qk_head_partitions,
+    };
+    let req_val = serde_json::to_value(&full_req).unwrap();
+    assert_eq!(req_val["op"], "extract_compiler_weight_geometry");
+    assert_eq!(req_val["qk_attn_layers"], serde_json::json!([15, 19]));
+    assert_eq!(req_val["deltanet_layers"], serde_json::json!([21]));
+    assert_eq!(req_val["protected_token_ids"], serde_json::json!([4703]));
+    assert!(req_val["qk_head_partitions"]["default"].is_object());
+
+    let unknown_resp: WorkerResponse =
+        serde_json::from_str(r#"{"status":"unknown_op","op":"begin_task"}"#).unwrap();
+    assert_eq!(
+        unknown_resp,
+        WorkerResponse::UnknownOp {
+            op: "begin_task".to_string()
+        }
+    );
 }

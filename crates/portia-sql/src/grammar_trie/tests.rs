@@ -189,8 +189,9 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
 
     // Ambiguous partial prefix without delimiter withholds primary_table until delimited:
     let undelimited = inspect_top_level_sql_clauses("SELECT * FROM bgp_incidents", &schemas);
-    assert_eq!(undelimited.statement_keyword.as_deref(), Some("SELECT"));
-    assert!(undelimited.has_select_wildcard);
+    assert_eq!(undelimited.statement_keyword, Some(SqlStatementVerb::Select));
+    assert_eq!(undelimited.quote_balance, SqlQuoteBalance::Closed);
+    assert_eq!(undelimited.projection_shape, SqlSelectProjectionShape::LeadingWildcard);
     assert_eq!(undelimited.primary_table, None);
 
     let delimited = inspect_top_level_sql_clauses("SELECT * FROM bgp_incidents;", &schemas);
@@ -202,11 +203,11 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
         &schemas,
     );
     assert_eq!(spoofed.primary_table.as_deref(), Some("bgp_incidents"));
-    assert!(spoofed.has_where_keyword);
-    assert!(spoofed.has_where_comparison_or_like);
-    assert!(!spoofed.has_join_keyword);
-    assert!(!spoofed.has_left_join);
-    assert!(!spoofed.has_on_keyword);
+    assert_eq!(spoofed.quote_balance, SqlQuoteBalance::UnclosedQuoteRecovered);
+    assert_eq!(spoofed.projection_shape, SqlSelectProjectionShape::ColumnsOrExprs);
+    assert_eq!(spoofed.where_shape, SqlWhereClauseShape::EqualityOnly);
+    assert!(spoofed.where_shape.has_comparison_or_like());
+    assert_eq!(spoofed.join_shape, SqlJoinClauseShape::None);
     assert!(!spoofed.has_group_by_clause);
     assert!(!spoofed.has_order_by_clause);
     assert!(!spoofed.has_limit_keyword);
@@ -218,24 +219,25 @@ fn inspect_top_level_sql_clauses_summarizes_structure_and_ignores_string_literal
     );
     assert_eq!(rich.primary_table.as_deref(), Some("bgp_incidents"));
     assert_eq!(rich.joined_tables, vec!["pop_facilities".to_string()]);
-    assert!(rich.has_left_join && rich.has_join_keyword && rich.has_on_keyword);
-    assert!(rich.has_aggregate_call && rich.has_where_keyword && rich.has_where_comparison_or_like);
+    assert_eq!(rich.join_shape, SqlJoinClauseShape::LeftOn);
+    assert_eq!(rich.projection_shape, SqlSelectProjectionShape::OtherAggregate);
+    assert_eq!(rich.where_shape, SqlWhereClauseShape::RangeInequalityOrLike);
     assert!(rich.has_group_by_clause && rich.has_order_by_clause && rich.has_limit_keyword);
 
     let pragma = inspect_top_level_sql_clauses("PRAGMA table_info(pop_facilities);", &schemas);
-    assert_eq!(pragma.statement_keyword.as_deref(), Some("PRAGMA"));
+    assert_eq!(pragma.statement_keyword, Some(SqlStatementVerb::Pragma));
     assert_eq!(pragma.primary_table, None);
 
     let describe = inspect_top_level_sql_clauses("DESCRIBE pop_facilities;", &schemas);
-    assert_eq!(describe.statement_keyword.as_deref(), Some("DESCRIBE"));
+    assert_eq!(describe.statement_keyword, Some(SqlStatementVerb::Describe));
     assert_eq!(describe.primary_table.as_deref(), Some("pop_facilities"));
 
     let describe_dq = inspect_top_level_sql_clauses("DESCRIBE \"pop_facilities\";", &schemas);
-    assert_eq!(describe_dq.statement_keyword.as_deref(), Some("DESCRIBE"));
+    assert_eq!(describe_dq.statement_keyword, Some(SqlStatementVerb::Describe));
     assert_eq!(describe_dq.primary_table.as_deref(), Some("pop_facilities"));
 
     let show_tables = inspect_top_level_sql_clauses("SHOW TABLES;", &schemas);
-    assert_eq!(show_tables.statement_keyword.as_deref(), Some("SHOW"));
+    assert_eq!(show_tables.statement_keyword, Some(SqlStatementVerb::Show));
     assert_eq!(show_tables.primary_table, None);
 }
 
@@ -549,7 +551,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"))/"
+            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"))/"
                 .to_string()
         )
     );
@@ -570,7 +572,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_steward_and_readonly_laws(
     assert_eq!(
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?i-u:(?:(?:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
+            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
                 .to_string()
         )
     );
@@ -814,8 +816,9 @@ proptest! {
             &schemas,
         );
         prop_assert_eq!(summary.primary_table.as_deref(), Some(t1_name.as_str()));
-        prop_assert!(summary.has_select_wildcard && summary.has_where_keyword);
-        prop_assert!(!summary.has_join_keyword && !summary.has_group_by_clause && !summary.has_order_by_clause && !summary.has_limit_keyword);
+        prop_assert_eq!(summary.projection_shape, SqlSelectProjectionShape::LeadingWildcard);
+        prop_assert_eq!(summary.where_shape, SqlWhereClauseShape::EqualityOnly);
+        prop_assert!(!summary.join_shape.has_join() && !summary.has_group_by_clause && !summary.has_order_by_clause && !summary.has_limit_keyword);
 
         let cartridge = cart_probed(&[], &schemas);
         let read_spec = portia_core::relay::PayloadGrammarAutomaton::grammar_cartridge_spec(
@@ -1185,8 +1188,8 @@ proptest! {
         }
         let clause = inspect_top_level_sql_clauses(&adv_select, &schemas);
         prop_assert_eq!(clause.primary_table.as_deref(), Some(first_tbl.as_str()));
-        prop_assert!(clause.has_where_keyword && clause.has_order_by_clause && clause.has_limit_keyword);
-        prop_assert!(!clause.has_join_keyword && !clause.has_group_by_clause);
+        prop_assert!(clause.where_shape.is_present() && clause.has_order_by_clause && clause.has_limit_keyword);
+        prop_assert!(!clause.join_shape.has_join() && !clause.has_group_by_clause);
     }
 }
 
@@ -1237,7 +1240,7 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
     }
     for valid_sql in [
         "SELECT \"select\", \"where\", \"key\", \"a\"\"b\" FROM \"order\" JOIN \"group\" ON \"order\".\"index\" = \"group\".\"index\" WHERE \"limit\" >= 1 ORDER BY \"group\".\"order\" DESC LIMIT 5;",
-        "SELECT row, plan FROM view WHERE row = 1;",
+        "SELECT \"row\", \"plan\" FROM \"view\" WHERE \"row\" = 1;",
         "UPDATE \"order\" SET \"values\" = 'v2', \"key\" = 'k2' WHERE \"index\" = 1;",
     ] {
         for dialect in crate::backend::SqlDialectKind::ALL {
@@ -1348,6 +1351,11 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
     // 1..=9: Nine SQL-keyword schemas across Probe, Read, and Write (9 * 2 = 18 diverse schemas + modes)
     for (idx, kw) in keyword_names.iter().enumerate() {
         let other_kw = keyword_names[(idx + 3) % keyword_names.len()];
+        let extra_kw = if *kw != "key" && other_kw != "key" {
+            "key"
+        } else {
+            "user"
+        };
         let tbl_a = (*kw).to_string();
         let tbl_b = format!("ledger_{idx}");
         let all_tables = vec![tbl_a.clone(), tbl_b.clone()];
@@ -1358,7 +1366,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
                     col_new("id", "INTEGER", true),
                     col_new(*kw, "TEXT", false),
                     col_new(other_kw, "INTEGER", false),
-                    col_new("key", "TEXT", false),
+                    col_new(extra_kw, "TEXT", false),
                     col_new("view", "TEXT", false),
                 ],
             ),
@@ -1429,13 +1437,14 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
                 "SELECT id FROM bogus_table;\n</sql>".to_string(),
                 format!("SELECT id FROM `{tbl_a}`;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id == 1;\n</sql>"),
-                format!("SELECT IFNULL(view, 'x') FROM \"{tbl_a}\";\n</sql>"),
+                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id = ?1;\n</sql>"),
                 "VALUES (1);\n</sql>".to_string(),
                 format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" LIMIT 5, 10;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\"; SELECT id FROM {tbl_b};\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\"; DELETE FROM {tbl_b};\n</sql>"),
+                format!("SELECT view FROM \"{tbl_a}\";\n</sql>"),
             ];
             if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!("SELECT {kw} FROM \"{tbl_a}\";\n</sql>"));
@@ -1444,7 +1453,7 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             (
                 vec![
                     format!(
-                        "SELECT id, \"{kw}\", \"{other_kw}\", \"key\", view FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND view IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
+                        "SELECT id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\" FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND \"view\" IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
                     ),
                     format!(
                         "SELECT \"{tbl_a}\".id, {tbl_b}.note_text FROM \"{tbl_a}\" JOIN {tbl_b} ON \"{tbl_a}\".id = {tbl_b}.id WHERE TRUE;\n</sql>"
@@ -1456,25 +1465,26 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             let mut inv = vec![
                 format!("UPDATE \"{tbl_a}\" SET bogus_col = 1 WHERE id = 1;\n</sql>"),
                 "DELETE FROM bogus_table WHERE id = 1;\n</sql>".to_string(),
-                format!("UPDATE `{tbl_a}` SET \"key\" = 'x' WHERE id = 1;\n</sql>"),
+                format!("UPDATE `{tbl_a}` SET \"{extra_kw}\" = 'x' WHERE id = 1;\n</sql>"),
                 format!("INSERT OR REPLACE INTO \"{tbl_a}\" (id) VALUES (1);\n</sql>"),
-                format!("UPDATE \"{tbl_a}\" SET \"key\" = X'ABCD' WHERE id = 1;\n</sql>"),
+                format!("UPDATE \"{tbl_a}\" SET \"{extra_kw}\" = X'ABCD' WHERE id = 1;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; SELECT id FROM {tbl_b};\n</sql>"),
+                format!("WITH c AS (SELECT id FROM {tbl_b}) DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
             ];
             if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!(
-                    "UPDATE {tbl_a} SET \"key\" = 'x' WHERE id = 1;\n</sql>"
+                    "UPDATE {tbl_a} SET \"{extra_kw}\" = 'x' WHERE id = 1;\n</sql>"
                 ));
             }
             (
                 vec![
                     format!(
-                        "UPDATE \"{tbl_a}\" SET \"{kw}\" = 'updated', \"key\" = 'ok' WHERE id = 1;\n</sql>"
+                        "UPDATE \"{tbl_a}\" SET \"{kw}\" = 'updated', \"{extra_kw}\" = 'ok' WHERE id = 1;\n</sql>"
                     ),
-                    format!("UPDATE \"{tbl_a}\" SET \"key\" = 'literal; SELECT is data' WHERE id = 1;\n</sql>"),
+                    format!("UPDATE \"{tbl_a}\" SET \"{extra_kw}\" = 'literal; SELECT is data' WHERE id = 1;\n</sql>"),
                     format!(
-                        "INSERT INTO \"{tbl_a}\" (id, \"{kw}\", \"{other_kw}\", \"key\", view) VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
+                        "INSERT INTO \"{tbl_a}\" (id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\") VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
                     ),
                     format!("DELETE FROM {tbl_b} WHERE id = 2 AND FALSE = FALSE;\n</sql>"),
                 ],
@@ -1551,13 +1561,14 @@ fn llguidance_batch_fuzzer_validates_26_diverse_keyword_and_50_table_grammars() 
             lark,
             valid_inputs: vec![
                 "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
-                "SELECT Accounts_Ledger_2.record_id, \"group\".field_t01_c05 FROM accounts_ledger_2 JOIN \"group\" ON accounts_ledger_2.record_id = \"group\".record_id;\n</sql>".into(),
+                "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
             ],
             invalid_inputs: vec![
                 "SELECT order FROM domain_table_49;\n</sql>".into(),
                 "SELECT `order` FROM domain_table_49;\n</sql>".into(),
                 "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
                 "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
+                "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;\n</sql>".into(),
             ],
             max_ms_per_tok: 5.0,
         });
@@ -2333,4 +2344,83 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_compact_and_three_d
         (45..=60).contains(&k_count),
         "expected ~48-55 K_* terminals in portable_sql_dml.lark, got {k_count}"
     );
+    assert_eq!(crate::SqlIdent::new("match").render_sql(), "\"match\"");
+    assert_eq!(crate::SqlIdent::new("materialized").render_sql(), "\"materialized\"");
+}
+
+#[test]
+fn expr_visitor_catches_hallucinated_columns_inside_distinct_from_tuple_extract_and_collate() {
+    let schemas = vec![TableSchema::new(
+        "events",
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("created_at", "TIMESTAMP", false),
+        ],
+    )];
+
+    for bad_sql in [
+        "SELECT \"id\" FROM events WHERE \"id\" IS DISTINCT FROM bogus_col;",
+        "SELECT \"id\" FROM events WHERE \"id\" IS NOT DISTINCT FROM bogus_col;",
+        "SELECT \"id\" FROM events WHERE (\"id\", bogus_col) = (1, 2);",
+        "SELECT EXTRACT(YEAR FROM bogus_col) FROM events;",
+        "SELECT \"id\" FROM events WHERE bogus_col COLLATE NOCASE = 'x';",
+    ] {
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            let err = validate_completed_sql_against_schemas_for_dialect(dialect, bad_sql, &schemas)
+                .expect_err("Visitor must reject hallucinated column inside deep Expr variant");
+            assert!(
+                err.contains("bogus_col"),
+                "expected error mentioning `bogus_col` for `{bad_sql}` on {dialect}, got `{err}`"
+            );
+        }
+    }
+
+    for good_sql in [
+        "SELECT \"id\" FROM events WHERE \"id\" IS DISTINCT FROM 7;",
+        "SELECT \"id\" FROM events WHERE (\"id\", created_at) IS NOT NULL;",
+        "SELECT EXTRACT(YEAR FROM created_at) FROM events;",
+        "SELECT e.* FROM events AS e;",
+    ] {
+        for dialect in crate::backend::SqlDialectKind::ALL {
+            validate_completed_sql_against_schemas_for_dialect(dialect, good_sql, &schemas)
+                .unwrap_or_else(|e| panic!("unexpected error for `{good_sql}` on {dialect}: {e}"));
+        }
+    }
+    for dialect in [
+        crate::backend::SqlDialectKind::Postgres,
+        crate::backend::SqlDialectKind::MySql,
+    ] {
+        validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT \"id\" FROM events UNION ALL TABLE events;",
+            &schemas,
+        )
+        .unwrap_or_else(|e| panic!("unexpected error for `UNION ALL TABLE events` on {dialect}: {e}"));
+    }
+
+    for dialect in crate::backend::SqlDialectKind::ALL {
+        let wild_err = validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT ghost_alias.* FROM events;",
+            &schemas,
+        )
+        .expect_err("qualified wildcard on out-of-scope alias must fail");
+        assert!(wild_err.contains("ghost_alias"), "{wild_err}");
+    }
+    for dialect in [
+        crate::backend::SqlDialectKind::Postgres,
+        crate::backend::SqlDialectKind::MySql,
+    ] {
+        let tbl_err = validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT \"id\" FROM events UNION ALL TABLE ghost_table;",
+            &schemas,
+        )
+        .expect_err("TABLE query on unknown table must fail");
+        assert!(tbl_err.contains("ghost_table"), "{tbl_err}");
+    }
+
+    let del_summary = inspect_top_level_sql_clauses("DELETE FROM events WHERE \"id\" = 1;", &schemas);
+    assert_eq!(del_summary.statement_keyword, Some(SqlStatementVerb::Delete));
+    assert_eq!(del_summary.statement_keyword.as_deref(), Some("DELETE"));
 }

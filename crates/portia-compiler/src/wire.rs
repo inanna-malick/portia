@@ -179,7 +179,7 @@ pub struct WireCartridgeHeader {
     pub capture_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WireBisimulationReceipt {
     pub total_leaves_verified: usize,
     pub positive_rows_checked: usize,
@@ -188,15 +188,10 @@ pub struct WireBisimulationReceipt {
     pub max_negative_gate_pre_silu: f64,
     pub max_negative_swiglu_leak_l2: f64,
     pub min_positive_chordal_cosine: f64,
-    #[serde(flatten)]
     pub mode_decode: ModeDecodeAudit,
     pub residual_source: ResidualSource,
-    pub bisimulation_holds: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub epistemic_bridges: Vec<EpistemicBridgeAudit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deltanet_controls: Vec<DeltaNetControlAudit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reflex_clamps: Vec<ReflexClampAudit>,
 }
 
@@ -205,6 +200,13 @@ impl WireBisimulationReceipt {
     #[must_use]
     pub fn compute_acceptance(&self) -> ReceiptAcceptanceSummary {
         crate::wire_receipt::compute_receipt_acceptance(self)
+    }
+
+    /// Authoritative pass verdict derived directly from `self.compute_acceptance().all_passed()`.
+    #[inline]
+    #[must_use]
+    pub fn bisimulation_holds(&self) -> bool {
+        self.compute_acceptance().all_passed()
     }
 }
 
@@ -333,9 +335,10 @@ impl WireCartridgeManifestJson {
             }
         }
         if let Some(rcpt) = &self.bisimulation_receipt {
-            if rcpt.bisimulation_holds && !rcpt.compute_acceptance().all_passed() {
+            if !rcpt.bisimulation_holds() {
                 return Err(V2CompilerError::WireIntegrity(
-                    "bisimulation_receipt claims bisimulation_holds=true while compute_acceptance() failed".to_string(),
+                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
+                        .to_string(),
                 ));
             }
         }

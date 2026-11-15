@@ -115,7 +115,7 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let acct = schemas.iter().find(|s| s.table_name == "accounts").unwrap();
     let (desc_cols, desc_rows) = format_describe_table_rows(acct);
     assert_eq!(desc_cols, vec!["cid", "name", "type", "notnull", "pk"]);
-    assert_eq!(desc_rows[0], serde_json::json!([0, "account_id", "INTEGER", 0, 1]).as_array().unwrap().clone());
+    assert_eq!(desc_rows[0], serde_json::json!([0, "account_id", "INTEGER", 1, 1]).as_array().unwrap().clone());
     assert_eq!(desc_rows[1][2], serde_json::json!("TEXT"));
     assert_eq!(desc_rows[2][2], serde_json::json!("BOOLEAN"));
     assert_eq!(desc_rows[3][2], serde_json::json!("JSON"));
@@ -215,7 +215,7 @@ fn steward_sql_governance_max_write_rows_and_wal_backup_clone_work_end_to_end() 
 
     db.execute_raw_setup("CREATE TABLE other (target_id INTEGER PRIMARY KEY); INSERT INTO other VALUES (3);").unwrap();
     let join_err = db.execute_guarded_write("UPDATE incidents SET status = 'hijacked' FROM other WHERE incidents.id = other.target_id", "incidents", SqlWriteOp::Update, 5, &pcols, StewardAuthState::Granted, None).unwrap_err();
-    assert!(matches!(join_err, GuardedWriteError::StewardUnsupportedMultiTableWrite { ref table } if table == "incidents"), "{join_err:?}");
+    assert!(matches!(join_err, GuardedWriteError::StewardUnsupportedMultiTableWrite { ref table } if table == "main.incidents"), "{join_err:?}");
     assert_eq!(db.query_readonly("SELECT status FROM incidents WHERE id = 3", SqlQueryBudget::default(), None).unwrap().rows, vec![vec![serde_json::json!("open")]]);
     assert!(matches!(db.execute_guarded_write("INSERT INTO incidents VALUES (4, 'open', 'RED_VETO')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::Granted, None), Err(GuardedWriteError::StewardRowDenied { .. })));
     assert!(matches!(db.execute_guarded_write("INSERT INTO incidents VALUES (5, 'open', 'AMBER_STEWARD')", "incidents", SqlWriteOp::Insert, 5, &pcols, StewardAuthState::PendingAsk, None), Err(GuardedWriteError::StewardApprovalRequired { auth: StewardAuthState::PendingAsk, .. })));

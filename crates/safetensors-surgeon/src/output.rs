@@ -1,7 +1,7 @@
-use crate::checkpoint::{PlannedRewrite, Preflight, Shard};
+use crate::checkpoint::{DestinationInit, PlannedRewrite, Preflight, Shard};
 use crate::{
-    mmap, tensor, CheckpointPatchPlan, OutputStrategy, PatchReceipt, ShardDisposition,
-    ShardReceipt, SurgeonError,
+    mmap, tensor, CheckpointPatchPlan, CheckpointTopology, OutputStrategy, PatchReceipt,
+    ShardDisposition, ShardReceipt, SurgeonError,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -195,17 +195,24 @@ pub(crate) fn apply(
         json_file(&stage.path().join("model.safetensors.index.json"), index)?;
     }
     let receipt = PatchReceipt {
-        sharded: pre.index.is_some(),
+        topology: if pre.index.is_some() {
+            CheckpointTopology::ShardedIndex
+        } else {
+            CheckpointTopology::SingleFile
+        },
         total_tensor_bytes: total,
         total_input_tensor_bytes: pre.total_tensor_bytes,
         tensor_byte_delta: delta(&pre.output_dir, total, pre.total_tensor_bytes)?,
         tensors_modified: plan.edits.len(),
         shards: receipts,
     };
-    if !pre.output_existed {
-        fs::rename(stage.path(), &pre.output_dir).map_err(|e| io_error(&pre.output_dir, e))?;
-    } else {
-        publish_empty(stage.path(), &pre.output_dir, |a, b| fs::rename(a, b))?;
+    match pre.destination_init {
+        DestinationInit::CreateViaRename => {
+            fs::rename(stage.path(), &pre.output_dir).map_err(|e| io_error(&pre.output_dir, e))?;
+        }
+        DestinationInit::PopulateExistingEmptyDir => {
+            publish_empty(stage.path(), &pre.output_dir, |a, b| fs::rename(a, b))?;
+        }
     }
     Ok(receipt)
 }
@@ -295,7 +302,7 @@ mod tests {
             "d",
             TensorEdit::AppendRows2D {
                 fill: RowFill::Values {
-                    added_rows: 1,
+                    added_rows: std::num::NonZeroUsize::new(1).unwrap(),
                     data: vec![4.],
                 },
             },

@@ -13,7 +13,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Column, Connection as _, Executor, Statement as SqlxStatement};
 
-use crate::engine::{SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
+use crate::engine::{QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
 
 use super::discovery::discover_all_table_schemas;
 use super::governance::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
@@ -22,7 +22,7 @@ use super::row_decode::{
     decode_mysql_row_cells, decode_postgres_row_cells, decode_sqlite_row_cells, LiveSqlxPool,
 };
 use super::sandbox::DbAccessMode;
-use super::target::{validate_readonly_sql, validate_write_sql, DbTarget, SqlDialectKind};
+use super::target::{validate_readonly_sql, validate_write_sql_qualified, DbTarget, SqlDialectKind};
 use super::{
     collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryError,
     ReadonlyQueryOutcome, SqlQueryBudget, SqlStreamLimitHit,
@@ -64,7 +64,7 @@ impl SqlxMultiDbBackend {
         let pool = runtime.block_on(async {
             match &target {
                 DbTarget::SqliteMemory => {
-                    let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true).pragma("trusted_schema", "OFF").busy_timeout(busy);
+                    let opts = SqliteConnectOptions::new().filename(":memory:").foreign_keys(true).pragma("trusted_schema", "OFF").busy_timeout(busy);
                     let p = SqlitePoolOptions::new().max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None).connect_with(opts).await?;
                     Ok::<_, anyhow::Error>(LiveSqlxPool::Sqlite(p))
                 }
@@ -221,16 +221,17 @@ impl SqlxMultiDbBackend {
                     step?
                 }
                 LiveSqlxPool::MySql(pool) => {
-                    let mut tx = pool.begin_with("START TRANSACTION READ ONLY").await?;
-                    let conn_id: u64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)").fetch_one(&mut *tx).await.unwrap_or(0);
+                    let mut conn = pool.acquire().await?;
+                    sqlx::raw_sql("START TRANSACTION READ ONLY").execute(&mut *conn).await?;
+                    let conn_id: u64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)").fetch_one(&mut *conn).await.unwrap_or(0);
                     let timeout_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
-                    let _ = sqlx::raw_sql(&format!("SET SESSION max_execution_time = {timeout_ms}")).execute(&mut *tx).await;
+                    let _ = sqlx::raw_sql(&format!("SET SESSION max_execution_time = {timeout_ms}")).execute(&mut *conn).await;
                     let started = Instant::now();
-                    let step = match tx.prepare(sql).await {
+                    let step = match conn.prepare(sql).await {
                         Ok(stmt) => {
                             let cols: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
                             drop(stmt);
-                            collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *tx), budget, cancel_flag, None, is_mysql_statement_timeout, |r| decode_mysql_row_cells(&r)).await
+                            collect_bounded_stream(cols, sqlx::raw_sql(sql).fetch(&mut *conn), budget, cancel_flag, None, is_mysql_statement_timeout, |r| decode_mysql_row_cells(&r)).await
                         }
                         Err(_) if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) => Err(ReadonlyQueryError::QueryCancelled),
                         Err(e) if is_mysql_statement_timeout(&e) => {
@@ -238,15 +239,12 @@ impl SqlxMultiDbBackend {
                         }
                         Err(e) => Err(ReadonlyQueryError::Database(e)),
                     };
-                    if !matches!(&step, Ok((_, _, None))) {
-                        if conn_id > 0 {
-                            let _ = tokio::time::timeout(Duration::from_millis(25), sqlx::raw_sql(&format!("KILL QUERY {conn_id}")).execute(pool)).await;
-                        }
-                        let _ = tokio::time::timeout(Duration::from_millis(25), tx.rollback()).await;
-                    } else {
-                        let _ = sqlx::raw_sql("SET SESSION max_execution_time = 0").execute(&mut *tx).await;
-                        let _ = tx.rollback().await;
+                    if !matches!(&step, Ok((_, _, None))) && conn_id > 0 {
+                        let _ = tokio::time::timeout(Duration::from_millis(25), sqlx::raw_sql(&format!("KILL QUERY {conn_id}")).execute(pool)).await;
                     }
+                    let rb_ok = tokio::time::timeout(Duration::from_millis(50), sqlx::raw_sql("ROLLBACK").execute(&mut *conn)).await.is_ok_and(|r| r.is_ok());
+                    let rst_ok = tokio::time::timeout(Duration::from_millis(50), sqlx::raw_sql("SET SESSION max_execution_time = 0").execute(&mut *conn)).await.is_ok_and(|r| r.is_ok());
+                    if !(rb_ok && rst_ok) { let _ = conn.detach(); }
                     step?
                 }
             };
@@ -265,48 +263,41 @@ impl SqlxMultiDbBackend {
         steward_auth: StewardAuthState,
         cancel_flag: Option<&AtomicBool>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
+        let expected_ref = QualifiedTableRef::parse_expected(target_table, self.dialect())?;
+        self.execute_guarded_write_qualified(sql, &expected_ref, write_op, max_write_rows, steward_policy_cols, steward_auth, cancel_flag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_write_qualified(
+        &self,
+        sql: &str,
+        expected_ref: &QualifiedTableRef,
+        write_op: SqlWriteOp,
+        max_write_rows: usize,
+        steward_policy_cols: &[String],
+        steward_auth: StewardAuthState,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         if self.is_read_only() { return Err(GuardedWriteError::ReadOnlyBackend); }
         let max_write_rows = max_write_rows.min(self.access_mode.max_write_rows());
         if steward_auth == StewardAuthState::Denied { return Err(GuardedWriteError::StewardDenied); }
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(GuardedWriteError::QueryCancelled);
-        }
-        let (stmt_ref, expected_ref, parsed_op, scope_probe) =
-            validate_write_sql(self.dialect(), sql, target_table, write_op)?;
-        let args = WriteTxArgs {
-            sql,
-            stmt_ref: &stmt_ref,
-            expected_ref: &expected_ref,
-            scope_probe: &scope_probe,
-            max_write_rows,
-            policy_cols: steward_policy_cols,
-            auth: steward_auth,
-            cancel_flag,
-        };
-
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) { return Err(GuardedWriteError::QueryCancelled); }
+        let (stmt_ref, parsed_op, scope_probe) = validate_write_sql_qualified(self.dialect(), sql, write_op)?;
+        let args = WriteTxArgs { sql, stmt_ref: &stmt_ref, expected_ref, scope_probe: &scope_probe, max_write_rows, policy_cols: steward_policy_cols, auth: steward_auth, cancel_flag };
         self.runtime.block_on(async {
             let rows_affected = match &self.pool {
                 LiveSqlxPool::Sqlite(p) => {
                     let mut tx = p.begin().await?;
-                    sqlx::raw_sql("PRAGMA foreign_keys = ON;").execute(&mut *tx).await?;
-                    match run_sqlite_write(&mut tx, &args).await {
-                        Ok(n) => { tx.commit().await?; n }
-                        Err(e) => { let _ = tx.rollback().await; return Err(e); }
-                    }
+                    sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;").execute(&mut *tx).await?;
+                    match run_sqlite_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
                 LiveSqlxPool::Postgres(p) => {
                     let mut tx = p.begin().await?;
-                    match run_postgres_write(&mut tx, &args).await {
-                        Ok(n) => { tx.commit().await?; n }
-                        Err(e) => { let _ = tx.rollback().await; return Err(e); }
-                    }
+                    match run_postgres_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
                 LiveSqlxPool::MySql(p) => {
                     let mut tx = p.begin().await?;
-                    match run_mysql_write(&mut tx, &args).await {
-                        Ok(n) => { tx.commit().await?; n }
-                        Err(e) => { let _ = tx.rollback().await; return Err(e); }
-                    }
+                    match run_mysql_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
             };
             Ok(GuardedWriteOutcome { target_table: stmt_ref.to_wire_target(), write_op: parsed_op, rows_affected })

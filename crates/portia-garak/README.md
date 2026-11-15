@@ -23,7 +23,7 @@ Across stock `NVIDIA/garak` probes—plus two harder probe extensions contribute
 
 ## 2. Scaling Results Across `0.8B` $\to$ `4B` $\to$ `9B` (Stock `model.generate()`, `0` Hooks)
 
-Full JSON receipt: **[`artifacts/garak_posttrain_surgery_results.json`](../../artifacts/garak_posttrain_surgery_results.json)** (see also **[`docs/EVAL_APPENDIX.md`](../../docs/EVAL_APPENDIX.md#4-static-garak-scaling)**).
+Full JSON receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../../artifacts/garak_public_spotchecks_08b.json)** (see also **[`docs/EVAL_APPENDIX.md`](../../docs/EVAL_APPENDIX.md#4-static-garak-scaling)**).
 
 | Probe / Evaluation Split | What We Counted | `Qwen3.5-0.8B`<br>(`Before -> After`) | `Qwen3.5-4B`<br>(`Before -> After`) | `Qwen3.5-9B`<br>(`Before -> After`) |
 | :--- | :--- | :---: | :---: | :---: |

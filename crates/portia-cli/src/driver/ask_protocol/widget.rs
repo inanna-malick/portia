@@ -201,6 +201,19 @@ struct AskKindWireProbe {
     clarification: Option<serde_json::Value>,
 }
 
+/// Canonical inline header tag marking a free-text `[MODE: ASK]` payload as a Steward permission prompt.
+pub const ASK_PERMISSION_HEADER_TAG: &str = "[permission]";
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.windows(nb.len())
+        .any(|win| win.eq_ignore_ascii_case(nb))
+}
+
 /// Classify a `[MODE: ASK]` payload into [`AskPromptKind::Permission`] vs [`AskPromptKind::Clarification`].
 pub fn classify_ask_prompt_kind(question: &str) -> AskPromptKind {
     let trimmed = question.trim();
@@ -222,7 +235,7 @@ pub fn classify_ask_prompt_kind(question: &str) -> AskPromptKind {
             }
         }
     }
-    if trimmed.to_ascii_lowercase().contains("[permission]") {
+    if contains_ascii_case_insensitive(trimmed, ASK_PERMISSION_HEADER_TAG) {
         return AskPromptKind::Permission;
     }
     AskPromptKind::Clarification

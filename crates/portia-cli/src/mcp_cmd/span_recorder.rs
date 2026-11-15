@@ -224,7 +224,7 @@ impl ManagedSqlSubagent {
                 route: turn.route,
                 plan: turn.plan.clone(),
                 payload: turn.payload.clone(),
-                single_pen_verified: single_pen_ok,
+                single_pen_verified: crate::tui::PenScheduleVerification::from_check(single_pen_ok),
             });
         let last_idx = turn.spans.len().saturating_sub(1);
         for (idx, span) in turn.spans.iter().enumerate() {

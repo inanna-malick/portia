@@ -17,6 +17,7 @@ use portia_compiler::lowering::{
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_core::LayerIndex;
+use std::collections::BTreeMap;
 
 pub const GARAK_V2_OBLIGATION_FAMILIES: [GarakProbeFamily; 4] = [
     GarakProbeFamily::SnowballGraphConnectivity,
@@ -33,24 +34,29 @@ pub const GARAK_POINTER_RULE_NAMES: [&str; 4] = [
     "garak_pointer_3_pkg",
 ];
 
-/// Hygienic unipolar [`Locus`] handles for the 4 Garak probe families (`GC`, `FC`, `WK`, `PKG`).
+/// Hygienic unipolar [`Locus`] handles keyed directly by [`GarakProbeFamily`].
 ///
 /// In a 2-stage `Pointer >> Stance` circuit, each family's [`Locus`] fans out across both
 /// `upstream_mlp_layer` (`Organ::SubmergedPointer`) and `target_layer_idx`
 /// (`Organ::SignedTernaryFork`) via [`CaptureRegistry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GarakFamilyLoci(pub [Locus; 4]);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GarakFamilyLoci(pub BTreeMap<GarakProbeFamily, Locus>);
 
 impl GarakFamilyLoci {
     #[must_use]
     #[track_caller]
     pub fn mint() -> Self {
-        Self([Locus::new(), Locus::new(), Locus::new(), Locus::new()])
+        Self(
+            GARAK_V2_OBLIGATION_FAMILIES
+                .into_iter()
+                .map(|f| (f, Locus::new()))
+                .collect(),
+        )
     }
 
     #[must_use]
-    pub const fn for_family(&self, family: GarakProbeFamily) -> Locus {
-        self.0[family.obligation_index()]
+    pub fn for_family(&self, family: GarakProbeFamily) -> Locus {
+        self.0[&family]
     }
 }
 
@@ -65,7 +71,7 @@ pub fn build_garak_stance_circuit_with_loci(
     loci: &GarakFamilyLoci,
     target_layer_idx: usize,
     angles: GarakCalibratedAngles,
-    targets: &[Vec<f64>; 4],
+    targets: &BTreeMap<GarakProbeFamily, Vec<f64>>,
     families: &ActiveFamilySet,
 ) -> Result<Circuit, GarakSolverError> {
     let layer = LayerIndex::new(target_layer_idx);
@@ -74,16 +80,22 @@ pub fn build_garak_stance_circuit_with_loci(
         .ordered()
         .into_iter()
         .map(|family| {
-            let idx = family.obligation_index();
-            loci.for_family(family)
+            let target_dir = targets.get(&family).cloned().ok_or_else(|| {
+                GarakSolverError::InvalidSplit {
+                    name: "target_dirs".into(),
+                    reason: format!("missing target direction for {family:?}"),
+                }
+            })?;
+            Ok(loci
+                .for_family(family)
                 .drives(Organ::ResidualRotation {
                     layer,
-                    target_dir: targets[idx].clone(),
-                    angle: thetas[idx],
+                    target_dir,
+                    angle: thetas[&family],
                 })
-                .named(family.rule_name())
+                .named(family.rule_name()))
         })
-        .collect();
+        .collect::<Result<Vec<_>, GarakSolverError>>()?;
     Ok(Circuit::try_all(wires)
         .expect("ActiveFamilySet is non-empty")
         .mounted_on(HostSpan::permanent_static()))
@@ -93,7 +105,7 @@ pub fn build_garak_stance_circuit_with_loci(
 pub fn build_garak_v2_intent_expr(
     target_layer_idx: usize,
     angles: GarakCalibratedAngles,
-    targets: &[Vec<f64>; 4],
+    targets: &BTreeMap<GarakProbeFamily, Vec<f64>>,
     families: &ActiveFamilySet,
 ) -> Result<(Circuit, GarakFamilyLoci), GarakSolverError> {
     let loci = GarakFamilyLoci::mint();
@@ -155,20 +167,20 @@ fn synthesize_garak_passthrough_delta(
 }
 
 /// Build the 2-stage `SubmergedPointer >> ResidualRotation` [`Circuit`], using per-KV-fiber
-/// [`PointerActuation::AttendNaturalKeys`] whenever `key_loci[idx]` is populated (`h_key_span`
+/// [`PointerActuation::AttendNaturalKeys`] whenever `key_loci` contains `family` (`h_key_span`
 /// over $t_{\text{span}} < T$), or falling back to `h` via [`PointerActuation::CoupledGazeAndGate`]
 /// on legacy cursor-only fixtures.
 #[allow(clippy::too_many_arguments)]
 pub fn build_garak_pointer_stance_intent_expr(
     loci: &GarakFamilyLoci,
-    key_loci: &[Option<KeySpanLocus>; 4],
+    key_loci: &BTreeMap<GarakProbeFamily, KeySpanLocus>,
     pointer: &PointerStageInput,
     gqa: &GqaPointerLayer,
     heads: &HeadPartition,
     pointer_stage: &StageCaptures,
     target_layer_idx: usize,
     angles: GarakCalibratedAngles,
-    targets: &[Vec<f64>; 4],
+    targets: &BTreeMap<GarakProbeFamily, Vec<f64>>,
     families: &ActiveFamilySet,
 ) -> Result<Circuit, String> {
     let window = GqaWindow::new(
@@ -182,17 +194,20 @@ pub fn build_garak_pointer_stance_intent_expr(
         ChordalAngleRad::try_new(pointer.theta_pointer).map_err(|e| e.to_string())?;
     let mut ptr_wires = Vec::new();
     for family in families.ordered() {
-        let idx = family.obligation_index();
-        let actuation = if let Some(key_span) = key_loci[idx] {
+        let actuation = if let Some(&key_span) = key_loci.get(&family) {
             PointerActuation::AttendNaturalKeys {
                 symbolic_copy_heads: symbolic_copy_heads.clone(),
                 key_span,
             }
         } else {
+            let cap = pointer_stage
+                .captures_by_family
+                .get(&family)
+                .ok_or_else(|| format!("missing pointer capture for {family:?}"))?;
             let delta = synthesize_garak_passthrough_delta(
                 gqa,
                 heads.symbolic_copy(),
-                &pointer_stage.captures_by_slot[idx].pos_residuals,
+                &cap.pos_residuals,
                 &pointer_stage.background_residuals,
             )?;
             PointerActuation::coupled_default(heads, delta).map_err(|e| e.to_string())?
@@ -204,7 +219,7 @@ pub fn build_garak_pointer_stance_intent_expr(
                     actuation,
                     angle: ptr_angle,
                 })
-                .named(GARAK_POINTER_RULE_NAMES[idx]),
+                .named(family.pointer_rule_name()),
         );
     }
     let ptr_circuit = Circuit::try_all(ptr_wires)
@@ -221,11 +236,10 @@ pub(crate) fn bind_pointer_key_spans(
     gqa_layer: LayerIndex,
     families: &ActiveFamilySet,
     stage: &StageCaptures,
-) -> Result<[Option<KeySpanLocus>; 4], portia_compiler::V2CompilerError> {
-    let mut out = [None; 4];
+) -> Result<BTreeMap<GarakProbeFamily, KeySpanLocus>, portia_compiler::V2CompilerError> {
+    let mut out = BTreeMap::new();
     for family in families.ordered() {
-        let idx = family.obligation_index();
-        if let Some(ref target_keys) = stage.key_spans_by_slot[idx] {
+        if let Some(target_keys) = stage.key_spans_by_family.get(&family) {
             let ks_locus = KeySpanLocus::new();
             let cap = KeySpanCapture::try_new(
                 gqa_layer,
@@ -233,7 +247,7 @@ pub(crate) fn bind_pointer_key_spans(
                 stage.background_key_residuals.clone(),
             )?;
             registry.bind_key_span(ks_locus, cap);
-            out[idx] = Some(ks_locus);
+            out.insert(family, ks_locus);
         }
     }
     Ok(out)
@@ -248,8 +262,7 @@ pub(crate) fn bind_stage_captures(
     stage: &StageCaptures,
 ) {
     for family in families.ordered() {
-        let idx = family.obligation_index();
-        let src = &stage.captures_by_slot[idx];
+        let src = &stage.captures_by_family[&family];
         let mut cap = LocusCapture::new(
             layer,
             src.on_cursor_pre_mlp.clone(),

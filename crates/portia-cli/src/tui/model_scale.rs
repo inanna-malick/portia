@@ -96,19 +96,110 @@ fn compact_badge_from_family(normalized: &str) -> String {
         .collect()
 }
 
-fn canonical_architecture_tuple(normalized: &str) -> (usize, usize, usize, usize, usize, usize) {
-    let lower = normalized.to_ascii_lowercase();
-    if lower.contains("27b") {
-        (64, 5120, 17408, 48, 16, 62)
-    } else if lower.contains("9b") {
-        (32, 4096, 12288, 24, 8, 30)
-    } else if lower.contains("4b") {
-        (32, 2560, 9216, 24, 8, 30)
-    } else if lower.contains("2b") {
-        (24, 2048, 6144, 18, 6, 22)
-    } else {
-        (24, 1024, 3584, 18, 6, 22)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalScaleBand {
+    B0_8,
+    B1_9,
+    B2,
+    B4,
+    B9,
+    B14,
+    B27,
+    B32,
+}
+
+impl CanonicalScaleBand {
+    const fn architecture_tuple(self) -> (usize, usize, usize, usize, usize, usize) {
+        match self {
+            Self::B32 => (64, 5120, 25600, 48, 16, 62),
+            Self::B27 => (64, 5120, 17408, 48, 16, 62),
+            Self::B14 => (40, 5120, 17408, 30, 10, 38),
+            Self::B9 => (32, 4096, 12288, 24, 8, 30),
+            Self::B4 => (32, 2560, 9216, 24, 8, 30),
+            Self::B2 | Self::B1_9 => (24, 2048, 6144, 18, 6, 22),
+            Self::B0_8 => (24, 1024, 3584, 18, 6, 22),
+        }
     }
+}
+
+fn parse_scale_band_from_token(tok: &str) -> Option<CanonicalScaleBand> {
+    let num_str = tok
+        .strip_suffix('b')
+        .or_else(|| tok.strip_suffix('B'))?;
+    if num_str.is_empty() || num_str.len() > 5 {
+        return None;
+    }
+    if !num_str.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    match num_str {
+        "32" | "32.0" => Some(CanonicalScaleBand::B32),
+        "27" | "27.0" => Some(CanonicalScaleBand::B27),
+        "14" | "14.0" => Some(CanonicalScaleBand::B14),
+        "9" | "9.0" => Some(CanonicalScaleBand::B9),
+        "4" | "4.0" => Some(CanonicalScaleBand::B4),
+        "2" | "2.0" => Some(CanonicalScaleBand::B2),
+        "1.9" => Some(CanonicalScaleBand::B1_9),
+        "0.8" => Some(CanonicalScaleBand::B0_8),
+        other => {
+            let billions: f64 = other.parse().ok()?;
+            if !billions.is_finite() || billions <= 0.0 {
+                return None;
+            }
+            if billions >= 30.0 {
+                Some(CanonicalScaleBand::B32)
+            } else if billions >= 20.0 {
+                Some(CanonicalScaleBand::B27)
+            } else if billions >= 12.0 {
+                Some(CanonicalScaleBand::B14)
+            } else if billions >= 7.0 {
+                Some(CanonicalScaleBand::B9)
+            } else if billions >= 3.0 {
+                Some(CanonicalScaleBand::B4)
+            } else if billions >= 1.5 {
+                Some(CanonicalScaleBand::B2)
+            } else {
+                Some(CanonicalScaleBand::B0_8)
+            }
+        }
+    }
+}
+
+fn resolve_canonical_scale_band(normalized: &str) -> CanonicalScaleBand {
+    let trimmed = normalized.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "qwen/qwen3.5-27b" | "qwen/qwen3.5-27b-base" => return CanonicalScaleBand::B27,
+        "qwen/qwen3.5-9b" | "qwen/qwen3.5-9b-base" => return CanonicalScaleBand::B9,
+        "qwen/qwen3.5-4b" | "qwen/qwen3.5-4b-base" => return CanonicalScaleBand::B4,
+        "qwen/qwen3.5-2b" | "qwen/qwen3.5-2b-base" => return CanonicalScaleBand::B2,
+        "qwen/qwen3.5-0.8b" | "qwen/qwen3.5-0.8b-base" => return CanonicalScaleBand::B0_8,
+        _ => {}
+    }
+
+    // For HuggingFace cache paths (`.../models--Org--Repo/snapshots/<hex>`), inspect the repo
+    // segment before `snapshots` so hex commit hashes like `14b` or `9b` cannot shadow the model scale.
+    let scan_target = if let Some((before_snap, _)) = trimmed.split_once("/snapshots/") {
+        before_snap
+    } else if let Some((before_snap, _)) = trimmed.split_once("\\snapshots\\") {
+        before_snap
+    } else {
+        trimmed
+    };
+
+    for tok in scan_target
+        .split(['/', '\\', '-', '_', ' ', ':'])
+        .rev()
+    {
+        if let Some(band) = parse_scale_band_from_token(tok) {
+            return band;
+        }
+    }
+
+    CanonicalScaleBand::B0_8
+}
+
+fn canonical_architecture_tuple(normalized: &str) -> (usize, usize, usize, usize, usize, usize) {
+    resolve_canonical_scale_band(normalized).architecture_tuple()
 }
 
 fn candidate_cartridge_paths(cartridge_label: &str) -> Vec<PathBuf> {
@@ -399,4 +490,40 @@ pub fn format_cartridge_bank_badge_for_scale(
 #[must_use]
 pub fn format_cartridge_bank_badge(bank: CartridgeBank) -> String {
     format_cartridge_bank_badge_for_scale(bank, &TuiModelScaleSpec::default_08b_base())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_architecture_tuple_uses_token_delimited_scale_parsing_without_substring_collisions() {
+        // Regression checks for substring collisions (`"32b"` != `"2b"`, `"14b"` != `"4b"`, `"1.9b"` != `"9b"`):
+        let qwen3_32b = TuiModelScaleSpec::from_model_name("Qwen3-32B");
+        assert_eq!(qwen3_32b.num_layers, 64);
+        assert_eq!(qwen3_32b.hidden_dim, 5120);
+        assert_ne!(qwen3_32b.hidden_dim, 2048, "Qwen3-32B must not misroute to 2B");
+
+        let qwen3_14b = TuiModelScaleSpec::from_model_name("Qwen3-14B");
+        assert_eq!(qwen3_14b.num_layers, 40);
+        assert_eq!(qwen3_14b.hidden_dim, 5120);
+        assert_ne!(qwen3_14b.hidden_dim, 2560, "Qwen3-14B must not misroute to 4B");
+
+        let qwen35_19b = TuiModelScaleSpec::from_model_name("Qwen3.5-1.9B");
+        assert_eq!(qwen35_19b.num_layers, 24);
+        assert_eq!(qwen35_19b.hidden_dim, 2048);
+        assert_ne!(qwen35_19b.hidden_dim, 4096, "Qwen3.5-1.9B must not misroute to 9B");
+
+        let qwen35_9b = TuiModelScaleSpec::from_model_name("Qwen/Qwen3.5-9B");
+        assert_eq!(qwen35_9b.num_layers, 32);
+        assert_eq!(qwen35_9b.hidden_dim, 4096);
+        assert_eq!(qwen35_9b.base_intermediate_size, 12288);
+        assert_eq!(qwen35_9b.router_layer, 30);
+
+        let snap_9b = TuiModelScaleSpec::from_model_name(
+            "/models/models--Qwen--Qwen3.5-9B-Base/snapshots/2b",
+        );
+        assert_eq!(snap_9b.num_layers, 32);
+        assert_eq!(snap_9b.hidden_dim, 4096);
+    }
 }

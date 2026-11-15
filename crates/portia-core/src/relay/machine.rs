@@ -2,11 +2,10 @@
 
 use super::scanners::find_any_close_tag_outside_literals;
 use super::{
-    json_has_unclosed_string, sql_has_unclosed_quote, verify_single_pen_schedule, BankMount,
-    BankResolutionPolicy, CompletedRelayTurn, GrammarCartridgeSpec, NonEmptyLiterals,
-    PayloadGrammarAutomaton, PenSpanRecord, PlannedTrunkStep, RelayPhase, SpanCartridge,
-    TypedTurnAction, PLAN_BODY_SINGLE_LINE_LARK, POST_MODE_FRAMING, TURN_CLOSE_SUFFIX,
-    TURN_OPEN_PREFILL,
+    verify_single_pen_schedule, BankResolutionPolicy, CompletedRelayTurn, GrammarCartridgeSpec,
+    NonEmptyLiterals, PayloadGrammarAutomaton, PenSpanRecord, PlannedTrunkStep, RelayPhase,
+    SpanCartridge, TypedTurnAction, PLAN_BODY_SINGLE_LINE_LARK, POST_MODE_FRAMING,
+    TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
 };
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix};
 use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
@@ -66,14 +65,6 @@ impl RelayMachine {
             legal_modes: None,
             bank_resolution,
         }
-    }
-
-    /// Bind the authoritative [`BankResolutionPolicy`] for this turn so [`Self::active_cartridge_bank`],
-    /// [`Self::active_span_cartridge`], [`Self::flush_harness_prefill`], and
-    /// [`Self::plan_sampled_trunk_token`] resolve banks from a single source of truth.
-    pub fn bind_bank_resolution(&mut self, policy: BankResolutionPolicy) -> &mut Self {
-        self.bank_resolution = policy;
-        self
     }
 
     /// Borrow the currently bound [`BankResolutionPolicy`].
@@ -220,30 +211,6 @@ impl RelayMachine {
     #[must_use]
     pub fn active_cartridge_bank(&self) -> CartridgeBank {
         self.resolve_bank(self.active_requested_cartridge_bank())
-    }
-
-    /// `(requested, resolved)` [`BankMount`] at the current phase.
-    #[must_use]
-    pub fn active_bank_mount(&self) -> BankMount {
-        self.bank_resolution
-            .resolve_mount(self.active_requested_cartridge_bank())
-    }
-
-    /// True if `PayloadPen` is currently inside an unclosed single-quoted SQL literal or
-    /// double-quoted JSON string inside `<sql>` / `<to_user>`, so control tags like `</sql>` or
-    /// `<|im_end|>` appearing inside literals must be treated as source data, not stop tags.
-    pub fn control_tokens_are_source(&self) -> bool {
-        if self.phase != RelayPhase::PayloadBody {
-            return false;
-        }
-        let Some(mode) = self.selected_mode else {
-            return false;
-        };
-        match mode {
-            Mode::Probe | Mode::Read | Mode::Write => sql_has_unclosed_quote(&self.payload_buf),
-            Mode::Result | Mode::Abstain => json_has_unclosed_string(&self.payload_buf),
-            Mode::Ask => false,
-        }
     }
 
     /// Consume the pending `H = 0` `HarnessPen` prefill chunk (updating KV/DeltaNet state under

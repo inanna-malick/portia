@@ -148,9 +148,13 @@ struct AskPermissionJsonReply {
 
 fn parse_decision_keyword(norm_lower: &str, allow_short: bool) -> Option<AskDecision> {
     match norm_lower {
-        "allow" | "allowed" | "approve" | "approved" | "yes" => Some(AskDecision::Allow),
+        "allow" | "allowed" | "allow_with_override" | "approve" | "approved" | "yes" => {
+            Some(AskDecision::Allow)
+        }
         "y" if allow_short => Some(AskDecision::Allow),
-        "deny" | "denied" | "reject" | "rejected" | "no" => Some(AskDecision::Deny),
+        "deny" | "denied" | "require_additional_read" | "reject" | "rejected" | "no" => {
+            Some(AskDecision::Deny)
+        }
         "n" if allow_short => Some(AskDecision::Deny),
         _ => None,
     }
@@ -172,6 +176,20 @@ pub fn parse_ask_user_reply_for_kind(kind: AskPromptKind, raw: &str) -> Result<A
                 return Ok(AskUserReply::Decision { decision, raw_reply: trimmed.to_string() });
             }
             if trimmed.starts_with('{') {
+                if let Ok(parsed_perm) = serde_json::from_str::<AskPermissionJsonReply>(trimmed) {
+                    if let Some(ref dec_str) = parsed_perm.decision {
+                        if let Some(decision) =
+                            parse_decision_keyword(&dec_str.trim().to_ascii_lowercase(), false)
+                        {
+                            return Ok(AskUserReply::Decision {
+                                decision,
+                                raw_reply: parsed_perm
+                                    .reply
+                                    .unwrap_or_else(|| trimmed.to_string()),
+                            });
+                        }
+                    }
+                }
                 if let Ok(parsed) = serde_json::from_str::<AskClarifyJsonReply>(trimmed) {
                     if let Some(clar_str) = parsed.clarification {
                         let clar_trimmed = clar_str.trim();

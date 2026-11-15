@@ -45,10 +45,36 @@ impl SqlPredicateAst {
             }
         }
 
+        fn lower_comparison_ops(
+            op: &sqlparser::ast::BinaryOperator,
+        ) -> Option<(SqlComparisonOp, SqlComparisonOp)> {
+            match op {
+                sqlparser::ast::BinaryOperator::Eq => Some((SqlComparisonOp::Eq, SqlComparisonOp::Eq)),
+                sqlparser::ast::BinaryOperator::NotEq => {
+                    Some((SqlComparisonOp::Ne, SqlComparisonOp::Ne))
+                }
+                sqlparser::ast::BinaryOperator::Lt => Some((SqlComparisonOp::Lt, SqlComparisonOp::Gt)),
+                sqlparser::ast::BinaryOperator::Gt => Some((SqlComparisonOp::Gt, SqlComparisonOp::Lt)),
+                sqlparser::ast::BinaryOperator::LtEq => {
+                    Some((SqlComparisonOp::Le, SqlComparisonOp::Ge))
+                }
+                sqlparser::ast::BinaryOperator::GtEq => {
+                    Some((SqlComparisonOp::Ge, SqlComparisonOp::Le))
+                }
+                _ => None,
+            }
+        }
+
         enum PredicateUnfoldSeed<'a> {
-            Expr {
-                expr: &'a sqlparser::ast::Expr,
-                unwrapping_negated: bool,
+            Expr(&'a sqlparser::ast::Expr),
+            PositiveInList {
+                col_expr: &'a sqlparser::ast::Expr,
+                list: &'a [sqlparser::ast::Expr],
+            },
+            PositiveBetween {
+                column: SqlColumnRef,
+                low: SqlScalarValue,
+                high: SqlScalarValue,
             },
             SyntheticComparison {
                 column: SqlColumnRef,
@@ -63,10 +89,7 @@ impl SqlPredicateAst {
             SqlPredicateAst,
             String,
         >(
-            PredicateUnfoldSeed::Expr {
-                expr,
-                unwrapping_negated: false,
-            },
+            PredicateUnfoldSeed::Expr(expr),
             |seed| match seed {
                 PredicateUnfoldSeed::SyntheticComparison {
                     column,
@@ -77,60 +100,51 @@ impl SqlPredicateAst {
                     op,
                     literal,
                 }),
-                PredicateUnfoldSeed::Expr {
-                    expr: mut cur,
-                    unwrapping_negated,
-                } => {
-                    if !unwrapping_negated {
-                        while let sqlparser::ast::Expr::Nested(inner) = cur {
-                            cur = inner.as_ref();
-                        }
+                PredicateUnfoldSeed::PositiveInList { col_expr, list } => {
+                    let literals = list
+                        .iter()
+                        .map(SqlScalarValue::from_sqlparser_expr)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(SqlPredicateFrame::InList {
+                        column: extract_column_ident(col_expr)?,
+                        literals,
+                    })
+                }
+                PredicateUnfoldSeed::PositiveBetween { column, low, high } => {
+                    Ok(SqlPredicateFrame::And(
+                        PredicateUnfoldSeed::SyntheticComparison {
+                            column: column.clone(),
+                            op: SqlComparisonOp::Ge,
+                            literal: low,
+                        },
+                        PredicateUnfoldSeed::SyntheticComparison {
+                            column,
+                            op: SqlComparisonOp::Le,
+                            literal: high,
+                        },
+                    ))
+                }
+                PredicateUnfoldSeed::Expr(mut cur) => {
+                    while let sqlparser::ast::Expr::Nested(inner) = cur {
+                        cur = inner.as_ref();
                     }
                     match cur {
                         sqlparser::ast::Expr::BinaryOp { left, op, right } => match op {
                             sqlparser::ast::BinaryOperator::And => Ok(SqlPredicateFrame::And(
-                                PredicateUnfoldSeed::Expr {
-                                    expr: left.as_ref(),
-                                    unwrapping_negated: false,
-                                },
-                                PredicateUnfoldSeed::Expr {
-                                    expr: right.as_ref(),
-                                    unwrapping_negated: false,
-                                },
+                                PredicateUnfoldSeed::Expr(left.as_ref()),
+                                PredicateUnfoldSeed::Expr(right.as_ref()),
                             )),
                             sqlparser::ast::BinaryOperator::Or => Ok(SqlPredicateFrame::Or(
-                                PredicateUnfoldSeed::Expr {
-                                    expr: left.as_ref(),
-                                    unwrapping_negated: false,
-                                },
-                                PredicateUnfoldSeed::Expr {
-                                    expr: right.as_ref(),
-                                    unwrapping_negated: false,
-                                },
+                                PredicateUnfoldSeed::Expr(left.as_ref()),
+                                PredicateUnfoldSeed::Expr(right.as_ref()),
                             )),
-                            sqlparser::ast::BinaryOperator::Eq
-                            | sqlparser::ast::BinaryOperator::NotEq
-                            | sqlparser::ast::BinaryOperator::Lt
-                            | sqlparser::ast::BinaryOperator::Gt
-                            | sqlparser::ast::BinaryOperator::LtEq
-                            | sqlparser::ast::BinaryOperator::GtEq => {
-                                let forward_op = match op {
-                                    sqlparser::ast::BinaryOperator::Eq => SqlComparisonOp::Eq,
-                                    sqlparser::ast::BinaryOperator::NotEq => SqlComparisonOp::Ne,
-                                    sqlparser::ast::BinaryOperator::Lt => SqlComparisonOp::Lt,
-                                    sqlparser::ast::BinaryOperator::Gt => SqlComparisonOp::Gt,
-                                    sqlparser::ast::BinaryOperator::LtEq => SqlComparisonOp::Le,
-                                    sqlparser::ast::BinaryOperator::GtEq => SqlComparisonOp::Ge,
-                                    _ => unreachable!(),
-                                };
-                                let reversed_op = match op {
-                                    sqlparser::ast::BinaryOperator::Eq => SqlComparisonOp::Eq,
-                                    sqlparser::ast::BinaryOperator::NotEq => SqlComparisonOp::Ne,
-                                    sqlparser::ast::BinaryOperator::Lt => SqlComparisonOp::Gt,
-                                    sqlparser::ast::BinaryOperator::Gt => SqlComparisonOp::Lt,
-                                    sqlparser::ast::BinaryOperator::LtEq => SqlComparisonOp::Ge,
-                                    sqlparser::ast::BinaryOperator::GtEq => SqlComparisonOp::Le,
-                                    _ => unreachable!(),
+                            other_op => {
+                                let Some((forward_op, reversed_op)) =
+                                    lower_comparison_ops(other_op)
+                                else {
+                                    return Err(format!(
+                                        "unsupported binary operator in predicate: {other_op}"
+                                    ));
                                 };
                                 if let (Ok(column), Ok(literal)) = (
                                     extract_column_ident(left),
@@ -160,17 +174,13 @@ impl SqlPredicateAst {
                                     })
                                 }
                             }
-                            other => {
-                                Err(format!("unsupported binary operator in predicate: {other}"))
-                            }
                         },
                         sqlparser::ast::Expr::UnaryOp {
                             op: sqlparser::ast::UnaryOperator::Not,
                             expr: inner,
-                        } => Ok(SqlPredicateFrame::Not(PredicateUnfoldSeed::Expr {
-                            expr: inner.as_ref(),
-                            unwrapping_negated: false,
-                        })),
+                        } => Ok(SqlPredicateFrame::Not(PredicateUnfoldSeed::Expr(
+                            inner.as_ref(),
+                        ))),
                         sqlparser::ast::Expr::IsNull(inner) => Ok(SqlPredicateFrame::IsNull {
                             column: extract_column_ident(inner)?,
                             negated: false,
@@ -184,11 +194,9 @@ impl SqlPredicateAst {
                             list,
                             negated,
                         } => {
-                            if *negated && !unwrapping_negated {
-                                Ok(SqlPredicateFrame::Not(PredicateUnfoldSeed::Expr {
-                                    expr: cur,
-                                    unwrapping_negated: true,
-                                }))
+                            let pos_seed = PredicateUnfoldSeed::PositiveInList { col_expr, list };
+                            if *negated {
+                                Ok(SqlPredicateFrame::Not(pos_seed))
                             } else {
                                 let literals = list
                                     .iter()
@@ -209,11 +217,14 @@ impl SqlPredicateAst {
                             let column = extract_column_ident(col_expr)?;
                             let low_lit = SqlScalarValue::from_sqlparser_expr(low)?;
                             let high_lit = SqlScalarValue::from_sqlparser_expr(high)?;
-                            if *negated && !unwrapping_negated {
-                                Ok(SqlPredicateFrame::Not(PredicateUnfoldSeed::Expr {
-                                    expr: cur,
-                                    unwrapping_negated: true,
-                                }))
+                            if *negated {
+                                Ok(SqlPredicateFrame::Not(
+                                    PredicateUnfoldSeed::PositiveBetween {
+                                        column,
+                                        low: low_lit,
+                                        high: high_lit,
+                                    },
+                                ))
                             } else {
                                 Ok(SqlPredicateFrame::And(
                                     PredicateUnfoldSeed::SyntheticComparison {

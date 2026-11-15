@@ -1514,6 +1514,49 @@ class LiveQwen35Engine:
 QwenStdioWorker = LiveQwen35Engine
 
 
+def _sql_has_unclosed_quote(s: str) -> bool:
+    """True if `s` has an unclosed single-quoted (`'...'`) or double-quoted (`"..."`) SQL literal."""
+    i = 0
+    n = len(s)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and s[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        i += 1
+    return in_single or in_double
+
+
+def _has_completed_close_tag_outside_literals(buf: str, close_tag: str) -> bool:
+    """True if `buf` has `close_tag` outside SQL quotes, with non-empty body before it and only whitespace after."""
+    search_from = 0
+    while True:
+        pos = buf.find(close_tag, search_from)
+        if pos < 0:
+            return False
+        prefix = buf[:pos]
+        if not _sql_has_unclosed_quote(prefix):
+            after_tag = buf[pos + len(close_tag) :]
+            body_only = prefix[:-1] if prefix.endswith("\n") else prefix
+            return after_tag.strip() == "" and body_only.strip() != ""
+        search_from = pos + 1
+
+
 def run_self_test() -> dict[str, Any]:
     """Deterministic `llguidance` + incremental KV + bank-mounting self-test."""
     import torch
@@ -1702,12 +1745,19 @@ def run_self_test() -> dict[str, Any]:
         )
         assert sampled_tid == tid and len(worker.model.calls) == calls_before_sample
         accumulated_sql += sampled_piece
-        consume_bank = "Base" if accumulated_sql.endswith("</sql>") else "ModePayload:Read"
+        consume_bank = (
+            "Base"
+            if _has_completed_close_tag_outside_literals(accumulated_sql, "</sql>")
+            else "ModePayload:Read"
+        )
         worker.consume_token(consume_bank, sampled_tid)
         assert len(worker.model.calls) == calls_before_sample + 1
         body_consume_banks.append(worker.model.calls[-1]["bank"])
     assert accumulated_sql == two_phase_sql
     assert body_consume_banks[-1] == "Base" and all(b == "ModePayload:Read" for b in body_consume_banks[:-1])
+    assert not _has_completed_close_tag_outside_literals("SELECT '</sql>'", "</sql>")
+    assert not _has_completed_close_tag_outside_literals("SELECT '</sql>';", "</sql>")
+    assert _has_completed_close_tag_outside_literals("SELECT '</sql>';\n</sql>  ", "</sql>")
 
     squid_sql = "SELECT '🦑';\n</sql>"
     squid_pieces = _drive_span(
@@ -1935,7 +1985,7 @@ def main() -> int:
             op = req.get("op")
             if op == "runtime_metadata":
                 resp = {"status": "runtime_metadata", "provenance": engine.runtime_provenance}
-            elif op in ("reset_session", "begin_task", "reset_task"):
+            elif op in ("reset_session", "begin_task"):
                 (engine.reset_session if op == "reset_session" else engine.reset_task_execution_state)()
                 resp: dict[str, Any] = {"status": "prefilled", "token_ids": []}
             elif op == "prefill":
@@ -1972,35 +2022,6 @@ def main() -> int:
                     lambda: engine.consume_token(req.get("bank", "Base"), cid),
                 )
                 resp = {"status": "consumed_token", "token_ids": [cid], **({"captured_pre_mlp": cap} if cap is not None else {})}
-            elif op == "step_token":
-                (tid, piece), cap = engine._capture_layer_pre_mlp(
-                    req.get("capture_layer"),
-                    lambda: engine.step_token(
-                        req.get("bank", "Base"),
-                        req.get("pen", "PayloadPen"),
-                        req.get("phase", "PayloadBody"),
-                        req.get("allowed_token_ids"),
-                        req.get("grammar_spec"),
-                    ),
-                )
-                resp = {
-                    "status": "token",
-                    "token_id": int(tid),
-                    "token_piece": str(piece),
-                    "token_ids": list(engine._last_step_token_ids),
-                    **({"captured_pre_mlp": cap} if cap is not None else {}),
-                }
-            elif op == "capture_activations":
-                resp = {
-                    "status": "activations",
-                    **engine.capture_activations(
-                        req.get("prompts"),
-                        req["layers"],
-                        bool(req.get("include_prefix_background", False)),
-                        int(req.get("background_stride", 8)),
-                        sequences=req.get("sequences"),
-                    ),
-                }
             elif op == "extract_compiler_weight_geometry":
                 resp = {
                     "status": "weight_geometry",
@@ -2034,7 +2055,7 @@ def main() -> int:
                     ),
                 }
             else:
-                resp = {"status": "error", "message": f"Unknown op: {op!r}"}
+                resp = {"status": "unknown_op", "op": "" if op is None else str(op)}
         except Exception as exc:  # noqa: BLE001
             resp = {"status": "error", "message": str(exc)}
         sys.stdout.write(json.dumps(resp) + "\n")

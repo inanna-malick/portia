@@ -56,7 +56,9 @@ fn coerce_sql_cell_to_f64(val: &serde_json::Value) -> Option<f64> {
         serde_json::Value::Number(num) => num.as_f64().filter(|v| v.is_finite()),
         serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
+        serde_json::Value::Null
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => None,
     }
 }
 
@@ -88,7 +90,9 @@ fn sql_cell_equals_string_literal(val: &serde_json::Value, expected: &str) -> bo
             (*b && (expected.eq_ignore_ascii_case("true") || expected == "1"))
                 || (!*b && (expected.eq_ignore_ascii_case("false") || expected == "0"))
         }
-        _ => false,
+        serde_json::Value::Null
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => false,
     }
 }
 

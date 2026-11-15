@@ -14,7 +14,7 @@ use sqlparser::parser::Parser as SqlParser;
 use sqlparser::tokenizer::Token;
 
 use crate::engine::{
-    collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op,
+    collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op_for_dialect,
     QualifiedTableRef, SqlWriteOp,
 };
 
@@ -200,37 +200,42 @@ pub(crate) fn validate_readonly_sql(
         return Err(ReadonlyQueryError::InvalidReadSql(format!("expected 1 statement, got {}", stmts.len())));
     }
     match &stmts[0] {
-        Statement::Query(q) => collect_tables_from_sql_query_ast(q).map_err(|e| {
-            ReadonlyQueryError::InvalidReadSql(e.strip_prefix("InvalidReadSQL: ").unwrap_or(&e).to_string())
-        }),
+        Statement::Query(q) => Ok(collect_tables_from_sql_query_ast(q)?),
         Statement::Pragma { .. } => Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string())),
         _ => Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string())),
     }
 }
 
-pub(crate) fn validate_write_sql(
+pub(crate) fn validate_write_sql_qualified(
     dialect: SqlDialectKind,
     sql: &str,
-    expected_table: &str,
     expected_op: SqlWriteOp,
-) -> std::result::Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe), GuardedWriteError> {
-    let expected_ref = QualifiedTableRef::parse_expected(expected_table, dialect)?;
-    let stmts = SqlParser::parse_sql(dialect.sqlparser_dialect(), sql.trim())
+) -> std::result::Result<(QualifiedTableRef, SqlWriteOp, WriteScopeProbe), GuardedWriteError> {
+    let stmts = SqlParser::new(dialect.sqlparser_dialect())
+        .try_with_sql(sql.trim())
+        .and_then(|mut p| p.parse_statements())
         .map_err(|e| GuardedWriteError::InvalidWriteSql(e.to_string()))?;
     if stmts.len() != 1 {
-        return Err(GuardedWriteError::InvalidWriteSql(format!("expected 1 DML statement, got {}", stmts.len())));
+        return Err(GuardedWriteError::InvalidWriteSql(format!(
+            "expected 1 DML statement, got {}",
+            stmts.len()
+        )));
     }
-    let (stmt_ref, parsed_op) = match dialect {
-        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql)
-            .map_err(|e| { let s = e.to_string(); GuardedWriteError::InvalidWriteSql(s.strip_prefix("InvalidWriteSQL: ").unwrap_or(&s).to_string()) })?,
-        SqlDialectKind::Postgres | SqlDialectKind::MySql => extract_dml_target_and_op(&stmts[0], dialect)?,
-    };
+    let (stmt_ref, parsed_op) =
+        parse_single_write_qualified_target_and_op_for_dialect(sql, dialect)?;
     if parsed_op != expected_op {
-        return Err(GuardedWriteError::InvalidWriteSql(format!("statement op is `{parsed_op}`, expected `{expected_op}`")));
+        return Err(GuardedWriteError::InvalidWriteSql(format!(
+            "statement op is `{parsed_op}`, expected `{expected_op}`"
+        )));
     }
     let probe = match &stmts[0] {
         Statement::Insert(_) => WriteScopeProbe::InsertNoPrecheck,
-        Statement::Update { table, from, selection, .. } => {
+        Statement::Update {
+            table,
+            from,
+            selection,
+            ..
+        } => {
             if from.is_some() || !table.joins.is_empty() {
                 WriteScopeProbe::JoinedOrFromClause
             } else {
@@ -238,19 +243,29 @@ pub(crate) fn validate_write_sql(
                     TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
                     _ => None,
                 };
-                WriteScopeProbe::SingleTableWhere { alias, where_sql: selection.as_ref().map(ToString::to_string) }
+                WriteScopeProbe::SingleTableWhere {
+                    alias,
+                    where_sql: selection.as_ref().map(ToString::to_string),
+                }
             }
         }
         Statement::Delete(del) => {
             let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &del.from;
-            if del.using.is_some() || !del.tables.is_empty() || list.len() != 1 || !list[0].joins.is_empty() {
+            if del.using.is_some()
+                || !del.tables.is_empty()
+                || list.len() != 1
+                || !list[0].joins.is_empty()
+            {
                 WriteScopeProbe::JoinedOrFromClause
             } else {
                 let alias = match &list[0].relation {
                     TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
                     _ => None,
                 };
-                WriteScopeProbe::SingleTableWhere { alias, where_sql: del.selection.as_ref().map(ToString::to_string) }
+                WriteScopeProbe::SingleTableWhere {
+                    alias,
+                    where_sql: del.selection.as_ref().map(ToString::to_string),
+                }
             }
         }
         other => {
@@ -259,50 +274,5 @@ pub(crate) fn validate_write_sql(
             )))
         }
     };
-    Ok((stmt_ref, expected_ref, parsed_op, probe))
-}
-
-fn extract_dml_target_and_op(
-    stmt: &Statement,
-    dialect: SqlDialectKind,
-) -> std::result::Result<(QualifiedTableRef, SqlWriteOp), GuardedWriteError> {
-    match stmt {
-        Statement::Insert(ins) => Ok((
-            QualifiedTableRef::from_object_name_for_dialect(&ins.table_name, dialect)?,
-            SqlWriteOp::Insert,
-        )),
-        Statement::Update { table, .. } => match &table.relation {
-            TableFactor::Table { name, .. } => Ok((
-                QualifiedTableRef::from_object_name_for_dialect(name, dialect)?,
-                SqlWriteOp::Update,
-            )),
-            _ => Err(GuardedWriteError::InvalidWriteSql(
-                "unsupported UPDATE relation".to_string(),
-            )),
-        },
-        Statement::Delete(del) => {
-            let mut set = BTreeSet::new();
-            for obj in &del.tables {
-                set.insert(QualifiedTableRef::from_object_name_for_dialect(obj, dialect)?);
-            }
-            let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &del.from;
-            for twj in list {
-                if let TableFactor::Table { name, .. } = &twj.relation {
-                    set.insert(QualifiedTableRef::from_object_name_for_dialect(name, dialect)?);
-                }
-            }
-            if set.len() > 1 {
-                return Err(GuardedWriteError::InvalidWriteSql(
-                    "multi-target DELETE is not permitted".to_string(),
-                ));
-            }
-            let tref = set.into_iter().next().ok_or_else(|| {
-                GuardedWriteError::InvalidWriteSql("missing DELETE target".to_string())
-            })?;
-            Ok((tref, SqlWriteOp::Delete))
-        }
-        other => Err(GuardedWriteError::InvalidWriteSql(format!(
-            "expected INSERT/UPDATE/DELETE, got {other:?}"
-        ))),
-    }
+    Ok((stmt_ref, parsed_op, probe))
 }

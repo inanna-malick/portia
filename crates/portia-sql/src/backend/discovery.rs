@@ -178,16 +178,16 @@ async fn discover_postgres_schemas(pool: &PgPool, include_counts: bool) -> Resul
     let approx_counts: BTreeMap<String, i64> = if include_counts {
         sqlx::query_as(
             "SELECT c.relname, GREATEST(c.reltuples::bigint, 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1",
-        ).bind(&pg_schema).fetch_all(pool).await.unwrap_or_default().into_iter().collect()
+        ).bind(&pg_schema).fetch_all(pool).await?.into_iter().collect()
     } else {
         BTreeMap::new()
     };
     let discovered = sea_schema::postgres::discovery::SchemaDiscovery::new(pool.clone(), &pg_schema).discover().await?;
     let mut out = Vec::with_capacity(discovered.tables.len());
     for tdef in discovered.tables {
-        let pk_cols: BTreeSet<String> = tdef.primary_key_constraints.iter().flat_map(|pk| pk.columns.iter().map(|c| c.to_lowercase())).collect();
+        let pk_cols: BTreeSet<&str> = tdef.primary_key_constraints.iter().flat_map(|pk| pk.columns.iter().map(String::as_str)).collect();
         let cols = tdef.columns.iter().enumerate().map(|(i, c)| {
-            let is_pk = pk_cols.contains(&c.name.to_lowercase());
+            let is_pk = pk_cols.contains(c.name.as_str());
             ColumnSchema::with_cid(
                 i as i64,
                 c.name.clone(),
@@ -209,7 +209,7 @@ async fn discover_postgres_schemas(pool: &PgPool, include_counts: bool) -> Resul
     let view_cols: Vec<(String, String, String, bool)> = sqlx::query_as(
         "SELECT c.table_name, c.column_name, CASE WHEN c.data_type IN ('USER-DEFINED', 'ARRAY') THEN 'TEXT' ELSE c.data_type END, (c.is_nullable = 'NO') FROM information_schema.tables t JOIN information_schema.columns c ON t.table_schema = c.table_schema AND t.table_name = c.table_name WHERE t.table_schema = $1 AND t.table_type = 'VIEW' ORDER BY c.table_name, c.ordinal_position",
     ).bind(&pg_schema).fetch_all(pool).await?;
-    append_view_schemas(&mut out, view_cols);
+    append_view_schemas(&mut out, view_cols, SqlDialectKind::Postgres);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
 }
@@ -219,7 +219,7 @@ async fn discover_mysql_schemas(pool: &MySqlPool, include_counts: bool) -> Resul
     let approx_counts: BTreeMap<String, i64> = if include_counts {
         sqlx::query_as(
             "SELECT TABLE_NAME, CAST(COALESCE(TABLE_ROWS, 0) AS SIGNED) FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'",
-        ).bind(&db_name).fetch_all(pool).await.unwrap_or_default().into_iter().collect()
+        ).bind(&db_name).fetch_all(pool).await?.into_iter().collect()
     } else {
         BTreeMap::new()
     };
@@ -253,12 +253,16 @@ async fn discover_mysql_schemas(pool: &MySqlPool, include_counts: bool) -> Resul
     let view_cols: Vec<(String, String, String, bool)> = sqlx::query_as(
         "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, (c.IS_NULLABLE = 'NO') FROM information_schema.tables t JOIN information_schema.columns c ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'VIEW' ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
     ).bind(&db_name).fetch_all(pool).await?;
-    append_view_schemas(&mut out, view_cols);
+    append_view_schemas(&mut out, view_cols, SqlDialectKind::MySql);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
 }
 
-fn append_view_schemas(out: &mut Vec<TableSchema>, view_cols: Vec<(String, String, String, bool)>) {
+pub(crate) fn append_view_schemas(
+    out: &mut Vec<TableSchema>,
+    view_cols: Vec<(String, String, String, bool)>,
+    dialect: SqlDialectKind,
+) {
     let mut grouped: BTreeMap<String, Vec<ColumnSchema>> = BTreeMap::new();
     for (vname, cname, ctype, not_null) in view_cols {
         let slot = grouped.entry(vname).or_default();
@@ -271,7 +275,11 @@ fn append_view_schemas(out: &mut Vec<TableSchema>, view_cols: Vec<(String, Strin
         ));
     }
     for (vname, cols) in grouped {
-        if !out.iter().any(|t| t.table_name.eq_ignore_ascii_case(&vname)) {
+        let already_exists = match dialect {
+            SqlDialectKind::Sqlite => out.iter().any(|t| t.table_name.eq_ignore_ascii_case(&vname)),
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => out.iter().any(|t| t.table_name == vname),
+        };
+        if !already_exists {
             out.push(TableSchema::new(vname, cols).with_row_count(0));
         }
     }

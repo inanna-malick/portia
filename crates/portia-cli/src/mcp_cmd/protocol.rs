@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -100,17 +100,48 @@ pub fn mcp_tool_err(message: impl Into<String>) -> Value {
     })
 }
 
+/// Maximum single JSON-RPC frame payload (`8 MiB`) accepted over MCP `stdio` so corrupt or
+/// hostile `Content-Length` headers and runaway single-line inputs fail closed before OOM.
+pub const MAX_RPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RPC_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_RPC_HEADER_LINES: usize = 64;
+
+fn read_bounded_line(
+    reader: &mut dyn BufRead,
+    max_bytes: usize,
+    context_label: &str,
+) -> Result<Option<String>> {
+    let mut line = String::new();
+    let n = (&mut *reader)
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)
+        .with_context(|| format!("failed reading {context_label}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes && !line.ends_with('\n') {
+        bail!("{context_label} exceeded maximum size ({max_bytes} bytes)");
+    }
+    let body_len = line
+        .strip_suffix('\n')
+        .map_or(line.len(), |s| s.strip_suffix('\r').map_or(s.len(), str::len));
+    if body_len > max_bytes {
+        bail!("{context_label} exceeded maximum size ({max_bytes} bytes)");
+    }
+    Ok(Some(line))
+}
+
 /// Read the next `JSON-RPC 2.0` message from `reader`, auto-detecting `Content-Length:` vs
 /// newline-delimited single-line JSON. Returns `Ok(None)` on clean `EOF`.
 pub fn read_framed_rpc_message(
     reader: &mut dyn BufRead,
 ) -> Result<Option<(RpcWireFraming, String)>> {
     loop {
-        let mut first_line = String::new();
-        let n = reader.read_line(&mut first_line)?;
-        if n == 0 {
+        let Some(first_line) =
+            read_bounded_line(reader, MAX_RPC_FRAME_BYTES, "JSON-RPC frame line")?
+        else {
             return Ok(None);
-        }
+        };
         let trimmed = first_line.trim();
         if trimmed.is_empty() {
             continue;
@@ -120,12 +151,25 @@ pub fn read_framed_rpc_message(
                 .trim()
                 .parse()
                 .with_context(|| format!("invalid Content-Length header: {trimmed:?}"))?;
+            if byte_len > MAX_RPC_FRAME_BYTES {
+                bail!(
+                    "Content-Length ({byte_len} bytes) exceeds MAX_RPC_FRAME_BYTES ({MAX_RPC_FRAME_BYTES} bytes)"
+                );
+            }
+            let mut header_lines = 0usize;
             loop {
-                let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
-                if hn == 0 {
-                    bail!("unexpected EOF inside Content-Length header block");
+                header_lines += 1;
+                if header_lines > MAX_RPC_HEADER_LINES {
+                    bail!("exceeded maximum Content-Length header lines ({MAX_RPC_HEADER_LINES})");
                 }
+                let Some(hdr) = read_bounded_line(
+                    reader,
+                    MAX_RPC_HEADER_LINE_BYTES,
+                    "Content-Length header line",
+                )?
+                else {
+                    bail!("unexpected EOF inside Content-Length header block");
+                };
                 if hdr.trim().is_empty() {
                     break;
                 }
@@ -300,5 +344,35 @@ mod tests {
             })
         );
         assert!(err_json.get("result").is_none());
+    }
+
+    #[test]
+    fn read_framed_rpc_message_rejects_oversized_content_length_before_allocating() {
+        let hostile = format!(
+            "Content-Length: {}\r\n\r\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}",
+            MAX_RPC_FRAME_BYTES + 1
+        );
+        let mut cursor = std::io::Cursor::new(hostile.into_bytes());
+        let err = read_framed_rpc_message(&mut cursor)
+            .expect_err("Content-Length above MAX_RPC_FRAME_BYTES must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("MAX_RPC_FRAME_BYTES"),
+            "expected MAX_RPC_FRAME_BYTES in error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn read_framed_rpc_message_rejects_oversized_single_line_frame() {
+        let mut oversized = vec![b'a'; MAX_RPC_FRAME_BYTES + 16];
+        oversized.push(b'\n');
+        let mut cursor = std::io::Cursor::new(oversized);
+        let err = read_framed_rpc_message(&mut cursor)
+            .expect_err("single-line frame above MAX_RPC_FRAME_BYTES must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeded maximum size"),
+            "expected bounded-line error, got: {msg}"
+        );
     }
 }

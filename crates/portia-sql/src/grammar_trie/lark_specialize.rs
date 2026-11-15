@@ -27,33 +27,32 @@ pub const SQLITE_RESERVED_KEYWORDS: &[&str] = &[
     "then", "to", "transaction", "union", "unique", "update", "using", "values", "when", "where",
 ];
 
-/// Sorted union of ANSI SQL, SQLite, PostgreSQL, and MySQL reserved keywords (`"order"`, `"group"`,
-/// `"select"`, `"where"`, `"user"`, `"check"`, `"table"`, `"index"`, `"key"`, `"lag"`, `"true"`,
-/// `"false"`, etc.) that MUST be double-quoted (`"..."`) in model-emitted portable ANSI SQL.
+/// Sorted union of ANSI SQL, SQLite (including 3.25+ window/upsert/returning & literal keywords),
+/// PostgreSQL, and MySQL reserved keywords (`"order"`, `"group"`, `"select"`, `"where"`, `"user"`,
+/// `"check"`, `"table"`, `"index"`, `"key"`, `"match"`, `"view"`, `"true"`, `"false"`, etc.) that
+/// MUST be double-quoted (`"..."`) in model-emitted portable ANSI SQL and [`crate::SqlIdent`].
 pub const PORTABLE_SQL_RESERVED_KEYWORDS: &[&str] = &[
-    "add", "all", "alter", "analyze", "and", "as", "asc", "autoincrement", "between", "both",
-    "by", "case", "cast", "check", "collate", "column", "commit", "constraint", "create", "cross",
-    "current_date", "current_time", "current_timestamp", "current_user", "database", "default",
-    "deferrable", "delete", "dense_rank", "desc", "describe", "distinct", "div", "drop", "else",
-    "end", "escape", "except", "exists", "explain", "false", "fetch", "for", "foreign", "from",
-    "full", "grant", "group", "having", "if", "ignore", "in", "index", "inner", "insert",
-    "intersect", "interval", "into", "is", "isnull", "join", "key", "lag", "lead", "leading",
-    "left", "like", "limit", "localtime", "localtimestamp", "mod", "natural", "not", "notnull",
-    "null", "offset", "on", "only", "or", "order", "outer", "over", "partition", "placing",
-    "primary", "raise", "rank", "recursive", "references", "regexp", "release", "rename",
-    "replace", "restrict", "returning", "revoke", "right", "rlike", "rollback", "row_number",
-    "savepoint", "select", "session_user", "set", "show", "some", "symmetric", "table", "then",
-    "to", "trailing", "transaction", "trigger", "true", "union", "unique", "unlock", "update",
-    "user", "using", "values", "variadic", "when", "where", "window", "with", "xor",
+    "abort", "action", "add", "after", "all", "alter", "always", "analyze", "and", "as", "asc",
+    "attach", "autoincrement", "before", "begin", "between", "both", "by", "cascade", "case",
+    "cast", "check", "collate", "column", "commit", "conflict", "constraint", "create", "cross",
+    "current", "current_date", "current_time", "current_timestamp", "current_user", "database",
+    "default", "deferrable", "deferred", "delete", "dense_rank", "desc", "describe", "detach",
+    "distinct", "div", "do", "drop", "each", "else", "end", "escape", "except", "exclude",
+    "exclusive", "exists", "explain", "fail", "false", "fetch", "filter", "first", "following",
+    "for", "foreign", "from", "full", "generated", "glob", "grant", "group", "groups", "having",
+    "if", "ignore", "immediate", "in", "index", "indexed", "initially", "inner", "insert",
+    "instead", "intersect", "interval", "into", "is", "isnull", "join", "key", "lag", "last",
+    "lead", "leading", "left", "like", "limit", "localtime", "localtimestamp", "match",
+    "materialized", "mod", "natural", "no", "not", "nothing", "notnull", "null", "nulls", "of",
+    "offset", "on", "only", "or", "order", "others", "outer", "over", "partition", "placing",
+    "plan", "pragma", "preceding", "primary", "query", "raise", "range", "rank", "recursive",
+    "references", "regexp", "reindex", "release", "rename", "replace", "restrict", "returning",
+    "revoke", "right", "rlike", "rollback", "row", "row_number", "rows", "savepoint", "select",
+    "session_user", "set", "show", "some", "symmetric", "table", "temp", "temporary", "then",
+    "ties", "to", "trailing", "transaction", "trigger", "true", "unbounded", "union", "unique",
+    "unlock", "update", "user", "using", "vacuum", "values", "variadic", "view", "virtual",
+    "when", "where", "window", "with", "within", "without", "xor",
 ];
-
-/// Non-reserved `K_*` keyword terminals in `portable_sql_dml.lark` (empty because all 55 `K_*`
-/// terminals in `portable_sql_dml.lark` belong to [`PORTABLE_SQL_RESERVED_KEYWORDS`]).
-pub(crate) const PORTABLE_LARK_NONRESERVED_KEYWORDS: &[&str] = &[];
-
-/// Compatibility alias for [`PORTABLE_LARK_NONRESERVED_KEYWORDS`].
-#[allow(dead_code)]
-pub(crate) const SQLITE_LARK_NONRESERVED_KEYWORDS: &[&str] = PORTABLE_LARK_NONRESERVED_KEYWORDS;
 
 /// Return `true` if `ident` (unquoted) is a SQLite reserved keyword.
 #[inline]
@@ -69,13 +68,6 @@ pub fn is_portable_sql_reserved_keyword(ident: &str) -> bool {
     let low = ident.trim().to_ascii_lowercase();
     PORTABLE_SQL_RESERVED_KEYWORDS
         .binary_search(&low.as_str())
-        .is_ok()
-}
-
-#[inline]
-fn is_portable_lark_nonreserved_keyword(ident_lower: &str) -> bool {
-    PORTABLE_LARK_NONRESERVED_KEYWORDS
-        .binary_search(&ident_lower)
         .is_ok()
 }
 
@@ -136,58 +128,48 @@ pub(super) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let mut seen = BTreeSet::new();
+    let mut seen_exact = BTreeSet::new();
+    let mut seen_unquoted = BTreeSet::new();
     let mut unquoted_branches = Vec::new();
     let mut double_quoted_branches = Vec::new();
-    let mut nonreserved_kw_literals = Vec::new();
 
     for raw in idents {
         let ident = raw.trim();
-        if ident.is_empty() {
-            continue;
-        }
-        let low = ident.to_ascii_lowercase();
-        if !seen.insert(low.clone()) {
+        if ident.is_empty() || !seen_exact.insert(ident) {
             continue;
         }
         let dq_escaped = escape_lark_regex_literal(&ident.replace('"', "\"\""));
         double_quoted_branches.push(dq_escaped);
 
-        if is_simple_ascii_sql_ident(ident) && !is_portable_sql_reserved_keyword(ident) {
-            if is_portable_lark_nonreserved_keyword(&low) {
-                let lit_esc = ident.replace('\\', "\\\\").replace('"', "\\\"");
-                nonreserved_kw_literals.push(format!("\"{lit_esc}\"i"));
-            } else {
-                unquoted_branches.push(escape_lark_regex_literal(ident));
-            }
+        if is_simple_ascii_sql_ident(ident)
+            && !ident.bytes().any(|b| b.is_ascii_uppercase())
+            && !is_portable_sql_reserved_keyword(ident)
+            && seen_unquoted.insert(ident)
+        {
+            unquoted_branches.push(escape_lark_regex_literal(ident));
         }
     }
 
-    if seen.is_empty() {
+    if seen_exact.is_empty() {
         return None;
     }
 
     let mut top_groups = Vec::with_capacity(2);
     if !unquoted_branches.is_empty() {
-        top_groups.push(format!("(?:{})", unquoted_branches.join("|")));
+        top_groups.push(format!("(?i:{})", unquoted_branches.join("|")));
     }
     if !double_quoted_branches.is_empty() {
         top_groups.push(format!("\\\"(?:{})\\\"", double_quoted_branches.join("|")));
     }
 
-    let mut rhs_parts = Vec::with_capacity(1 + nonreserved_kw_literals.len());
-    let terminal_def = if !top_groups.is_empty() {
-        rhs_parts.push(terminal_name.to_string());
-        Some(format!(
-            "{terminal_name}: /(?i-u:(?:{}))/",
+    let terminal_def = (!top_groups.is_empty()).then(|| {
+        format!(
+            "{terminal_name}: /(?-u:(?:{}))/",
             top_groups.join("|")
-        ))
-    } else {
-        None
-    };
-    rhs_parts.extend(nonreserved_kw_literals);
+        )
+    });
 
-    Some((rhs_parts.join(" | "), terminal_def))
+    Some((terminal_name.to_string(), terminal_def))
 }
 
 pub(super) fn specialize_portable_lark_for_schemas(

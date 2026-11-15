@@ -44,7 +44,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
     else:
-        resp = {{"status": "error", "message": "unknown op"}}
+        resp = {{"status": "unknown_op", "op": str(op)}}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#

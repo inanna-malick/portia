@@ -8,6 +8,18 @@ use super::super::schema_gen::append_shared_fk_chain_and_distractors_ddl;
 use super::primary_ddl::PrimaryTableRowFormatter;
 use super::spec::UnifiedSqlScenarioSpec;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlugDuplicateTrapPlan {
+    pub(super) has_archived_honeypot_m2: bool,
+    pub(super) has_ambiguous_candidate: bool,
+}
+
+impl SlugDuplicateTrapPlan {
+    pub(super) const fn requires_composite_slug_pk(self) -> bool {
+        self.has_archived_honeypot_m2 || self.has_ambiguous_candidate
+    }
+}
+
 pub(super) struct SecondaryDdlOutcome {
     pub(super) archived_honeypot_pk: Option<i64>,
     pub(super) duplicate_candidate_pk: Option<i64>,
@@ -26,10 +38,9 @@ pub(super) fn append_trap_rows_and_secondary_tables(
     needle_slug: &str,
     needle_guard_vals: &[i64],
     allow_guard_vals: &[i64],
-    has_arch_m2: bool,
-    has_ambiguous_cand: bool,
+    slug_trap_plan: SlugDuplicateTrapPlan,
 ) -> SecondaryDdlOutcome {
-    let archived_honeypot_pk = if has_arch_m2 {
+    let archived_honeypot_pk = if slug_trap_plan.has_archived_honeypot_m2 {
         let hp_pk = needle_pk.saturating_add(50_000);
         let hp_tuple = formatter.format_tuple(
             hp_pk,
@@ -50,7 +61,7 @@ pub(super) fn append_trap_rows_and_secondary_tables(
         None
     };
 
-    let duplicate_candidate_pk = if has_ambiguous_cand {
+    let duplicate_candidate_pk = if slug_trap_plan.has_ambiguous_candidate {
         let dup_pk = needle_pk.saturating_add(60_000);
         let dup_tuple = formatter.format_tuple(
             dup_pk,

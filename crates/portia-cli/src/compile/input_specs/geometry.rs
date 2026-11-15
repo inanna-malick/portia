@@ -12,9 +12,7 @@ use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn default_mean_natural_token_norm() -> f64 {
-    1.0
-}
+use crate::worker::protocol::default_mean_natural_token_norm;
 
 /// Complete weight-space geometry payload extracted from a loaded Qwen3.5 checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

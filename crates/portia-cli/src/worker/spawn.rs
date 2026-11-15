@@ -21,7 +21,7 @@ use portia_core::{
     PrefillSegmentKind, RouteTag,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -29,6 +29,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_WORKER_RPC_TIMEOUT_SECS: u64 = 300;
+/// Maximum single JSONL line accepted from the Python worker stdout (`64 MiB`) so multi-megabyte
+/// activation/geometry captures succeed while runaway stdout output fails closed before OOM.
+pub const MAX_WORKER_LINE_BYTES: usize = 64 * 1024 * 1024;
+const WORKER_STDOUT_CHANNEL_BOUND: usize = 64;
 
 fn default_worker_rpc_timeout() -> Duration {
     if let Ok(raw) = std::env::var("PORTIA_WORKER_TIMEOUT_SECS") {
@@ -42,14 +46,29 @@ fn default_worker_rpc_timeout() -> Duration {
 }
 
 fn spawn_stdout_line_reader(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(WORKER_STDOUT_CHANNEL_BOUND);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut line = String::new();
-            match reader.read_line(&mut line) {
+            match (&mut reader)
+                .take((MAX_WORKER_LINE_BYTES + 1) as u64)
+                .read_line(&mut line)
+            {
                 Ok(0) => break,
                 Ok(_) => {
+                    let body_len = line
+                        .strip_suffix('\n')
+                        .map_or(line.len(), |s| s.strip_suffix('\r').map_or(s.len(), str::len));
+                    if body_len > MAX_WORKER_LINE_BYTES {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "worker stdout line exceeded MAX_WORKER_LINE_BYTES ({MAX_WORKER_LINE_BYTES} bytes)"
+                            ),
+                        )));
+                        break;
+                    }
                     if tx.send(Ok(line)).is_err() {
                         break;
                     }
@@ -461,6 +480,9 @@ impl StdioQwenWorkerClient {
         if let WorkerResponse::Error { message } = &resp {
             bail!("Qwen stdio worker error: {}", message);
         }
+        if let WorkerResponse::UnknownOp { op } = &resp {
+            bail!("Qwen stdio worker reported unknown op: {op:?}");
+        }
         match &resp {
             WorkerResponse::Prefilled {
                 captured_pre_mlp: Some(vec),
@@ -491,13 +513,11 @@ impl StdioQwenWorkerClient {
     /// `last_observed_row`, `write_applied_in_session`) at the start of a new user task in a
     /// multi-task REPL or TUI session while preserving `past_key_values`.
     pub fn begin_task(&mut self) -> Result<()> {
-        let resp = self.send_raw_rpc(&WorkerRequest::BeginTask)?;
-        if let WorkerResponse::Error { message } = &resp {
-            if !message.to_ascii_lowercase().contains("unknown") {
-                bail!("Qwen stdio worker error: {}", message);
-            }
+        match self.send_raw_rpc(&WorkerRequest::BeginTask)? {
+            WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
+            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
+            other => bail!("unexpected response to begin_task: {other:?}"),
         }
-        Ok(())
     }
 
     pub fn prefill_chunk_typed(
@@ -639,9 +659,32 @@ impl StdioQwenWorkerClient {
         target_layer: Option<usize>,
         token_ids: Vec<u32>,
     ) -> Result<(usize, usize, crate::compile::CompilerWeightGeometrySpec)> {
+        self.extract_compiler_weight_geometry_with_architecture(
+            target_layer,
+            token_ids,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            serde_json::Map::new(),
+        )
+    }
+
+    pub fn extract_compiler_weight_geometry_with_architecture(
+        &mut self,
+        target_layer: Option<usize>,
+        token_ids: Vec<u32>,
+        qk_attn_layers: Vec<usize>,
+        deltanet_layers: Vec<usize>,
+        protected_token_ids: Vec<u32>,
+        qk_head_partitions: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(usize, usize, crate::compile::CompilerWeightGeometrySpec)> {
         match self.query_stdio_worker(&WorkerRequest::ExtractCompilerWeightGeometry {
             target_layer,
             token_ids,
+            qk_attn_layers,
+            deltanet_layers,
+            protected_token_ids,
+            qk_head_partitions,
         })? {
             WorkerResponse::WeightGeometry(payload) => {
                 let WorkerWeightGeometryPayload {

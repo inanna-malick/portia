@@ -41,7 +41,7 @@ fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote
 
     let boss_spec = RowHaystackDungeonSpec::new(1000, NeedleDepth::Mid50Pct, 12);
     let boss_instance = boss_spec.build();
-    assert_eq!(boss_instance.band, DungeonDifficultyBand::BossFloor10Pct);
+    assert_eq!(boss_instance.band, DungeonDifficultyBand::ExtremeBossFloor);
     assert_eq!(boss_instance.needle_row_index, 500);
     assert_eq!(boss_instance.near_miss_entity_slugs.len(), 12);
 
@@ -72,7 +72,7 @@ fn wide_table_100_columns_with_25_deceptive_legacy_columns_rewards_projection_fi
     let spec = WideTableDungeonSpec::new(100, 25, 40);
     let (instance, cmp) = spec.compare_select_star_vs_projection_finesse().unwrap();
 
-    assert_eq!(instance.band, DungeonDifficultyBand::BossFloor10Pct);
+    assert_eq!(instance.band, DungeonDifficultyBand::ExtremeBossFloor);
     assert_eq!(instance.all_columns_in_order.len(), 100);
     assert_eq!(instance.deceptive_decoy_columns.len(), 25);
     assert_eq!(cmp.total_table_columns, 100);
@@ -88,7 +88,7 @@ fn multi_table_30_tables_and_depth_8_fk_chain_enforces_foreign_key_constraints()
     let spec = MultiTableFkGraphDungeonSpec::new(30, 8, FkEdgeAction::Restrict);
     let (conn, instance) = spec.open_in_memory_connection().unwrap();
 
-    assert_eq!(instance.band, DungeonDifficultyBand::BossFloor10Pct);
+    assert_eq!(instance.band, DungeonDifficultyBand::ExtremeBossFloor);
     assert_eq!(instance.chain_tables.len(), 8);
     assert_eq!(instance.distractor_tables.len(), 22);
     assert_eq!(list_sqlite_user_tables(&conn).unwrap().len(), 30);

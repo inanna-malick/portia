@@ -5,7 +5,7 @@ use super::gui_form::{build_ask_context_hint, McpAskGuiForm};
 use super::subagent::ManagedSqlSubagent;
 use super::types::{
     ask_interaction_mode_slug, ask_prompt_kind_wire_str, PendingOodaTask, SubagentRunState,
-    SubagentTurnTraceEntry, SuspendedAskState,
+    SubagentRunStatus, SubagentTurnTraceEntry, SuspendedAskState,
 };
 use crate::driver::{
     classify_ask_prompt_kind, AskInteractionMode, AskPromptKind, EpistemicDomainEnv,
@@ -70,7 +70,7 @@ impl ManagedSqlSubagent {
 
         json!({
             "agent_id": self.agent_id,
-            "status": "awaiting_ask_reply",
+            "status": SubagentRunStatus::AwaitingAskReply,
             "ask": {
                 "prompt_kind": ask_prompt_kind_wire_str(prompt_kind),
                 "interaction_mode": ask_interaction_mode_slug(&interaction_mode),
@@ -107,7 +107,7 @@ impl ManagedSqlSubagent {
         Ok(json!({
             "agent_id": self.agent_id,
             "status": "cancelled",
-            "state": "idle",
+            "state": self.state.status(),
             "db_version": self.driver.db_version(),
         }))
     }

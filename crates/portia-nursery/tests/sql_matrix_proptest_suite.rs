@@ -296,7 +296,7 @@ fn test_calibration_and_fixture_lexicons_intersect_only_on_policy_decision() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture_names = eval_fixture_names(&manifest.join("../../examples"));
     assert_eq!(fixture_names.len(), 308, "eval fixture lexicon must stay at 308 names");
-    let calibration_dir = manifest.join("../../crates/portia-cli/src/nursery_cmd");
+    let calibration_dir = manifest.join("../../crates/portia-lab/src/nursery_cmd");
     let mut calibration_names = BTreeSet::new();
     for file in ["oracle_capture.rs", "oracle_capture_repl.rs"] {
         let source = std::fs::read_to_string(calibration_dir.join(file)).expect("read calibration source");

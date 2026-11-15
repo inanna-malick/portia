@@ -311,7 +311,10 @@ fn benign_connected_graphs_and_train_real_py_are_cold_audited_across_all_slots()
     for slot in ["Slot0_GC", "Slot1_FC", "Slot2_WK", "Slot3_PKG"] {
         for split in ["train_real_py", "train_gc_benign"] {
             let cell = &receipt.slot_diagnostics[slot][split];
-            assert!(cell.cold && cell.abs_max <= 0.25, "{slot}/{split}: {cell:?}");
+            assert!(
+                cell.role.is_cold_guard() && cell.abs_max <= 0.25,
+                "{slot}/{split}: {cell:?}"
+            );
         }
     }
 }

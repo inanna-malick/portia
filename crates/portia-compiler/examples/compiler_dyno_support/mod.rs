@@ -109,17 +109,15 @@ pub fn build_demo_program(
     );
     geom.deltanet_layers.insert(
         21,
-        DeltaNetGateLayer {
-            layer_idx: 21,
-            hidden_dim: d,
-            num_heads: 8,
-            input_norm_scale: vec![1.0; d],
-            w_a_proj: StateMatrix::from_rows("wa", &wa).unwrap(),
-            w_b_proj: StateMatrix::from_rows("wb", &wb).unwrap(),
-            a_log: None,
-            dt_bias: None,
-            w_z_head_means: None,
-        },
+        DeltaNetGateLayer::try_new_basic(
+            21,
+            d,
+            8,
+            vec![1.0; d],
+            StateMatrix::from_rows("wa", &wa).unwrap(),
+            StateMatrix::from_rows("wb", &wb).unwrap(),
+        )
+        .unwrap(),
     );
 
     let shared_off = pre_mlp_rows(800, d, None, 303);

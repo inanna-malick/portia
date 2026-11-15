@@ -6,7 +6,9 @@ pub mod conic_active_set;
 pub mod conic_qp;
 pub mod conic_subspace;
 pub mod deltanet_control;
+pub mod deltanet_layer;
 pub mod deltanet_scrub;
+pub mod mlp_audit;
 pub mod mlp_control;
 pub mod scale;
 

@@ -3,9 +3,9 @@
 use crate::lab_cli_runner::run_nursery_mode;
 use crate::nursery_cmd::{
     build_nursery_sweep_coordinates, run_oracle_capture_harvest, run_sql_matrix,
-    BranchingBeamConfig, LiveGeneratorSweepConfig, NurseryAppFilter, NurserySynthMode,
-    OracleCaptureHarvestConfig, SqlMatrixRunConfig, DEFAULT_SQL_MATRIX_MAX_TURNS,
-    DEFAULT_SQL_MATRIX_SEED,
+    BranchingBeamConfig, LiveGeneratorSweepConfig, NurseryAppFilter, NurseryCoordPartition,
+    NurserySynthMode, OracleCaptureHarvestConfig, SqlMatrixRunConfig,
+    DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -191,7 +191,11 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 followup_waves,
                 run_coroner: coroner,
             };
-            let coords = build_nursery_sweep_coordinates(sweep_cfg.episodes, sweep_cfg.app_filter);
+            let coords = build_nursery_sweep_coordinates(
+                NurseryCoordPartition::HeldOutEval,
+                sweep_cfg.episodes,
+                sweep_cfg.app_filter,
+            );
             let beam_cfg = BranchingBeamConfig {
                 branch_factor: branch_factor
                     .unwrap_or(if synth_mode == NurserySynthMode::Luna { 3 } else { 1 })

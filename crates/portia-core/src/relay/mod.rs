@@ -27,6 +27,31 @@ pub const POST_MODE_FRAMING: &str = "\nPlan:";
 pub const TURN_CLOSE_SUFFIX: &str = "<|im_end|>\n";
 pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]{3,}\\n/";
 
+/// Format the canonical assistant turn prefix up to the payload body (`<{sql|to_user}>\n`) and
+/// the canonical closing tag (`\n</{sql|to_user}>` or `</{sql|to_user}>`) using the exact same
+/// `TURN_OPEN_PREFILL`, `POST_MODE_FRAMING`, and `RouteTag` delimiters as [`RelayMachine`].
+#[must_use]
+pub fn format_assistant_turn_payload_framing(
+    prefix_wire: &str,
+    mode: crate::Mode,
+    plan_line: &str,
+) -> (String, String) {
+    let clean_plan = plan_line.trim_end_matches(['\r', '\n']);
+    let plan_with_leading_space = if clean_plan.starts_with(' ') {
+        clean_plan.to_string()
+    } else {
+        format!(" {clean_plan}")
+    };
+    let route = mode.route_tag();
+    let payload_prefix = format!(
+        "{prefix_wire}{TURN_OPEN_PREFILL} {}]{POST_MODE_FRAMING}{plan_with_leading_space}\n</think>\n{}\n",
+        mode.as_str(),
+        route.open_tag(),
+    );
+    let closing_tag = format!("\n{}", route.close_tag());
+    (payload_prefix, closing_tag)
+}
+
 pub use machine::RelayMachine;
 pub use scanners::{
     find_unquoted_sql_char, has_completed_close_tag_outside_literals, json_has_unclosed_string,

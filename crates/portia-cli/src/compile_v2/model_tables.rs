@@ -184,19 +184,23 @@ pub(crate) fn populate_model_geometry_tables(
                     .filter(|rows| !rows.is_empty())
                     .map(|rows| StateMatrix::from_rows("dn_w_z_means", rows))
                     .transpose()?;
+                let retention = portia_compiler::RetentionSchedule::from_optional_pair(
+                    dn_spec.a_log.clone(),
+                    dn_spec.dt_bias.clone(),
+                    num_heads,
+                )?;
                 geom.deltanet_layers.insert(
                     upstream_l + 1,
-                    DeltaNetGateLayer {
-                        layer_idx: upstream_l + 1,
-                        hidden_dim: d,
+                    DeltaNetGateLayer::try_new(
+                        upstream_l + 1,
+                        d,
                         num_heads,
                         input_norm_scale,
                         w_a_proj,
                         w_b_proj,
-                        a_log: dn_spec.a_log.clone(),
-                        dt_bias: dn_spec.dt_bias.clone(),
+                        retention,
                         w_z_head_means,
-                    },
+                    )?,
                 );
             }
         }

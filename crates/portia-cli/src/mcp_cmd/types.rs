@@ -9,8 +9,9 @@ use crate::driver::{AskInteractionMode, AskPromptKind, SqlExecutionLimitHit, Tab
 use crate::worker::protocol::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
 pub use crate::worker::{CartridgeSelection, MountedCartridgeState};
 use crate::worker::{SessionEvent, SessionRunError};
-use portia_core::relay::CompletedRelayTurn;
-use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
+use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
+use portia_sql::RedactedDbDisplay;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -137,6 +138,25 @@ pub struct SuspendedAskState {
 }
 
 /// Typestate of a managed SQL subagent (`Idle` vs paused on `[MODE: ASK]`).
+/// Serializable wire status of a managed SQL subagent (`"idle"` vs `"awaiting_ask_reply"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRunStatus {
+    #[default]
+    Idle,
+    AwaitingAskReply,
+}
+
+impl SubagentRunStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::AwaitingAskReply => "awaiting_ask_reply",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub enum SubagentRunState {
     #[default]
@@ -146,11 +166,16 @@ pub enum SubagentRunState {
 
 impl SubagentRunState {
     #[must_use]
-    pub const fn slug(&self) -> &'static str {
+    pub const fn status(&self) -> SubagentRunStatus {
         match self {
-            Self::Idle => "idle",
-            Self::AwaitingAskReply(_) => "awaiting_ask_reply",
+            Self::Idle => SubagentRunStatus::Idle,
+            Self::AwaitingAskReply(_) => SubagentRunStatus::AwaitingAskReply,
         }
+    }
+
+    #[must_use]
+    pub const fn slug(&self) -> &'static str {
+        self.status().as_str()
     }
 }
 
@@ -240,11 +265,21 @@ pub struct AgentIdArgs {
     pub agent_id: SubagentId,
 }
 
+/// Wire label of a [`RouteTag`] serialized as its canonical open tag (`"<sql>"` vs `"<to_user>"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireRouteOpenTag(pub RouteTag);
+
+impl Serialize for WireRouteOpenTag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.open_tag())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentTurnTraceEntry {
     pub turn_index: usize,
-    pub mode: String,
-    pub route: String,
+    pub mode: WireModeLabel,
+    pub route: WireRouteOpenTag,
     pub plan: String,
     pub payload: String,
     pub ok: bool,
@@ -273,8 +308,8 @@ impl SubagentTurnTraceEntry {
         let truncated = (total_rows > keep) || ev.observation.execution_limit_hit.is_some();
         Self {
             turn_index,
-            mode: ev.mode.as_str().to_string(),
-            route: ev.route.open_tag().to_string(),
+            mode: WireModeLabel(ev.mode),
+            route: WireRouteOpenTag(ev.route),
             plan: ev.plan.trim().to_string(),
             payload: ev.payload.trim().to_string(),
             ok: ev.observation.ok,
@@ -293,12 +328,12 @@ impl SubagentTurnTraceEntry {
 pub struct SubagentSpawnReceipt {
     pub agent_id: SubagentId,
     pub label: String,
-    pub db_path: String,
-    pub working_db_path: String,
+    pub db_path: RedactedDbDisplay,
+    pub working_db_path: RedactedDbDisplay,
     pub isolated_db_copy: bool,
     pub model: String,
     pub cartridge: String,
     pub read_only: bool,
     pub tables: Vec<TableSchemaInfo>,
-    pub state: String,
+    pub state: SubagentRunStatus,
 }

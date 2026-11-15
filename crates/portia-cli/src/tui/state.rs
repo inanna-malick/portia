@@ -110,6 +110,28 @@ pub struct AnnotatedContextSpan {
     pub control_badges: Vec<ControlTokenBadge>,
 }
 
+/// Closed 3-state verification lifecycle for Single-Pen schedule auditing on an assistant turn
+/// (`|Type| == |ValidStates|`: never claims `Verified` while a streaming turn is still in flight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PenScheduleVerification {
+    Pending,
+    Verified,
+    Failed,
+}
+
+impl PenScheduleVerification {
+    #[inline]
+    #[must_use]
+    pub const fn from_check(ok: bool) -> Self {
+        if ok {
+            Self::Verified
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// A single turn entry in the left-hand Interaction pane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InteractionItem {
@@ -124,7 +146,7 @@ pub enum InteractionItem {
         route: RouteTag,
         plan: String,
         payload: String,
-        single_pen_verified: bool,
+        single_pen_verified: PenScheduleVerification,
     },
     Observation {
         turn_index: usize,
@@ -329,16 +351,32 @@ impl TwoPaneTuiState {
         })
     }
 
-    /// Clean up an aborted in-flight `AssistantTurn` when the user cancels mid-stream (`Esc` / `Ctrl+C`).
-    pub fn prune_cancelled_streaming_turn(&mut self) {
+    /// Roll back an incomplete/cancelled/errored streaming turn and synchronize the UI context-span
+    /// ledger with a worker KV reset (`reset_kv_window_tracking`), removing any `Pending`
+    /// `AssistantTurn` so partial `RelayPenSpan` records never orphan in `context_spans`.
+    pub fn rollback_streaming_turn(&mut self) {
         self.is_streaming = false;
-        if let Some(InteractionItem::AssistantTurn { plan, payload, .. }) = self.interactions.last()
+        while let Some(InteractionItem::AssistantTurn {
+            single_pen_verified,
+            plan,
+            payload,
+            ..
+        }) = self.interactions.last()
         {
-            let is_placeholder =
-                (plan.trim().is_empty() || plan == "streaming...") && payload.trim().is_empty();
-            if is_placeholder {
+            let is_incomplete = *single_pen_verified == PenScheduleVerification::Pending
+                || ((plan.trim().is_empty() || plan == "streaming...") && payload.trim().is_empty());
+            if is_incomplete {
                 self.interactions.pop();
+            } else {
+                break;
             }
         }
+        self.reset_kv_window_tracking();
+    }
+
+    /// Clean up an aborted in-flight `AssistantTurn` and synchronize KV span tracking when the
+    /// user cancels mid-stream (`Esc` / `Ctrl+C`).
+    pub fn prune_cancelled_streaming_turn(&mut self) {
+        self.rollback_streaming_turn();
     }
 }

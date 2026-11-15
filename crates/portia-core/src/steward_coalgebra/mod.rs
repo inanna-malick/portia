@@ -208,7 +208,7 @@ pub fn apply_env_observation_to_pocket_state(
             StewardNegotiationOutcome::UnconditionalAllow { .. }
             | StewardNegotiationOutcome::ConditionalAllowWithOverride { .. } => {
                 if next.steward_grant_approved.is_none() {
-                    next.steward_grant_approved = Some(true);
+                    next.steward_grant_approved = Some(crate::StewardDecision::Allow);
                     if next.row_policy == PolicyState::Deny {
                         next.row_policy = PolicyState::Allow;
                     }
@@ -221,7 +221,7 @@ pub fn apply_env_observation_to_pocket_state(
             }
             StewardNegotiationOutcome::ExplicitDeny { .. } => {
                 if next.steward_grant_approved.is_none() {
-                    next.steward_grant_approved = Some(false);
+                    next.steward_grant_approved = Some(crate::StewardDecision::Deny);
                     next.row_policy = PolicyState::Deny;
                 }
             }

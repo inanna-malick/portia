@@ -35,8 +35,7 @@ pub use relay::{
     SpanCartridge, UnconstrainedGrammarCartridge, WireModeLabel,
 };
 pub use slot_types::{
-    BaseIntermediateSize, EnvelopeKind, LayerIndex, PhysicalSlotIndex, RelativeSlotOffset,
-    SlotPairOffset, TokenId,
+    BaseIntermediateSize, LayerIndex, PhysicalSlotIndex, RelativeSlotOffset, TokenId,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).
@@ -146,12 +145,6 @@ impl Mode {
             tangential_slot: 2 * idx + 1,
         }
     }
-
-    /// Reserved 2-slot coupled `[rad, tan]` index pair inside `[0 .. 32)` router bank.
-    pub const fn router_slot_pair_offset(self) -> (usize, usize) {
-        let pair = self.router_slot_pair();
-        (pair.radial_slot, pair.tangential_slot)
-    }
 }
 
 impl fmt::Display for Mode {
@@ -180,16 +173,6 @@ impl RouteTag {
             RouteTag::ToDatabase => "</sql>",
             RouteTag::ToInquirer => "</to_user>",
         }
-    }
-
-    /// Pretrain-LOTL single-token Qwen3.5 `<tool_call>` open tag (`248058`).
-    pub const fn lotl_open_tag(self) -> &'static str {
-        "<tool_call>"
-    }
-
-    /// Pretrain-LOTL single-token Qwen3.5 `</tool_call>` close tag (`248059`).
-    pub const fn lotl_close_tag(self) -> &'static str {
-        "</tool_call>"
     }
 
     /// Accepted closing tags for this route (`</sql>` and `</to_user>` canonical, with aliases

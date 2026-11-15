@@ -96,9 +96,17 @@ pub fn clone_backend_to_temp(src: &SqlxMultiDbBackend) -> Result<SqlxMultiDbBack
     Ok(src.clone_sqlite_isolated()?)
 }
 
-fn primary_key_map(db: &SqlxMultiDbBackend) -> BTreeMap<String, Vec<String>> {
-    db.discover_schemas_metadata()
-        .unwrap_or_default()
+fn table_pk_lookup_key(dialect: SqlDialectKind, table_name: &str) -> String {
+    match dialect {
+        SqlDialectKind::Sqlite => table_name.to_ascii_lowercase(),
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => table_name.to_string(),
+    }
+}
+
+fn primary_key_map(db: &SqlxMultiDbBackend) -> Result<BTreeMap<String, Vec<String>>, EngineError> {
+    let dialect = db.dialect();
+    Ok(db
+        .discover_schemas_metadata()?
         .into_iter()
         .map(|schema| {
             let pks = schema
@@ -107,9 +115,9 @@ fn primary_key_map(db: &SqlxMultiDbBackend) -> BTreeMap<String, Vec<String>> {
                 .filter(|c| c.is_primary_key())
                 .map(|c| c.name)
                 .collect();
-            (schema.table_name.to_lowercase(), pks)
+            (table_pk_lookup_key(dialect, &schema.table_name), pks)
         })
-        .collect()
+        .collect())
 }
 
 /// Compute the algebraic [`RelationalDiff`] between `agent_db` and `ref_db` across all user tables.
@@ -119,8 +127,8 @@ pub fn diff_shadow_databases(
 ) -> Result<RelationalDiff, EngineError> {
     let agent_dump = dump_all_tables(agent_db)?;
     let ref_dump = dump_all_tables(ref_db)?;
-    let agent_pks = primary_key_map(agent_db);
-    let ref_pks = primary_key_map(ref_db);
+    let agent_pks = primary_key_map(agent_db)?;
+    let ref_pks = primary_key_map(ref_db)?;
 
     let all_tables: BTreeSet<String> = agent_dump.keys().chain(ref_dump.keys()).cloned().collect();
     let mut table_diffs = BTreeMap::new();
@@ -131,11 +139,12 @@ pub fn diff_shadow_databases(
         if a_rows == r_rows {
             continue;
         }
-        let lower = table.to_lowercase();
+        let agent_key = table_pk_lookup_key(agent_db.dialect(), &table);
+        let ref_key = table_pk_lookup_key(ref_db.dialect(), &table);
         let pk_cols = agent_pks
-            .get(&lower)
+            .get(&agent_key)
             .filter(|v| !v.is_empty())
-            .or_else(|| ref_pks.get(&lower))
+            .or_else(|| ref_pks.get(&ref_key))
             .cloned()
             .unwrap_or_default();
 

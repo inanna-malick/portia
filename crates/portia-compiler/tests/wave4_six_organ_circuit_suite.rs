@@ -105,17 +105,24 @@ fn linker_enforces_unlinked_and_wrong_layer_guards_and_bipolar_axis_drives_contr
     };
     geom.deltanet_layers.insert(
         18,
-        DeltaNetGateLayer {
-            layer_idx: 18,
-            hidden_dim: d,
-            num_heads: 4,
-            input_norm_scale: vec![1.0; d],
-            w_a_proj: StateMatrix::from_rows("wa", &wa).unwrap(),
-            w_b_proj: StateMatrix::from_rows("wb", &wb).unwrap(),
-            a_log: Some(vec![0.2, 0.9, 0.1, 0.0]),
-            dt_bias: Some(vec![0.1, 0.2, 0.0, 0.0]),
-            w_z_head_means: None,
-        },
+        DeltaNetGateLayer::try_new(
+            18,
+            d,
+            4,
+            vec![1.0; d],
+            StateMatrix::from_rows("wa", &wa).unwrap(),
+            StateMatrix::from_rows("wb", &wb).unwrap(),
+            portia_compiler::RetentionSchedule::PerHead(
+                portia_compiler::PerHeadDecay::new(
+                    vec![0.2, 0.9, 0.1, 0.0],
+                    vec![0.1, 0.2, 0.0, 0.0],
+                    4,
+                )
+                .unwrap(),
+            ),
+            None,
+        )
+        .unwrap(),
     );
     geom.downstream_mlps.insert(
         23,
@@ -254,7 +261,13 @@ fn linker_enforces_unlinked_and_wrong_layer_guards_and_bipolar_axis_drives_contr
     );
 
     let out = compile_circuit(&circuit, &reg, &geom).unwrap();
-    assert!(out.manifest.bisimulation_receipt.as_ref().unwrap().bisimulation_holds);
+    assert!(
+        out.manifest
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .bisimulation_holds()
+    );
     assert!(out.manifest.mode_grammars.contains_key(&Mode::Write));
     assert_eq!(out.deltanet_controls.len(), 2);
     assert_eq!(out.reflex_clamps.len(), 1);

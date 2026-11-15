@@ -1,8 +1,10 @@
 //! Expression-level `sqlparser::ast` walkers, reserved-keyword checks, and column-scope validators.
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 use portia_core::TableSchema;
+use sqlparser::ast::{Visit, Visitor};
 
 use crate::backend::SqlDialectKind;
 
@@ -58,93 +60,88 @@ pub(super) fn find_table_schema<'a>(
         .find(|sc| sc.table_name.eq_ignore_ascii_case(name))
 }
 
-fn try_walk_expr_shallow<F>(expr: &sqlparser::ast::Expr, f: &mut F) -> Result<(), String>
-where
-    F: FnMut(&sqlparser::ast::Expr) -> Result<(), String>,
-{
-    use sqlparser::ast::Expr;
-    f(expr)?;
-    match expr {
-        Expr::BinaryOp { left, right, .. }
-        | Expr::AnyOp { left, right, .. }
-        | Expr::AllOp { left, right, .. } => {
-            try_walk_expr_shallow(left, f)?;
-            try_walk_expr_shallow(right, f)
+struct ShallowColumnRefVisitor<'a> {
+    dialect: SqlDialectKind,
+    clause_label: &'a str,
+    nested_query_depth: usize,
+    out: &'a mut Vec<(Option<String>, String)>,
+}
+
+impl Visitor for ShallowColumnRefVisitor<'_> {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.nested_query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.nested_query_depth = self.nested_query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &sqlparser::ast::Expr) -> ControlFlow<Self::Break> {
+        if self.nested_query_depth > 0 {
+            return ControlFlow::Continue(());
         }
-        Expr::Like { expr, pattern, .. }
-        | Expr::ILike { expr, pattern, .. }
-        | Expr::RLike { expr, pattern, .. } => {
-            try_walk_expr_shallow(expr, f)?;
-            try_walk_expr_shallow(pattern, f)
-        }
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::Nested(inner)
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
-        | Expr::IsTrue(inner)
-        | Expr::IsNotTrue(inner)
-        | Expr::IsFalse(inner)
-        | Expr::IsNotFalse(inner)
-        | Expr::Cast { expr: inner, .. }
-        | Expr::InSubquery { expr: inner, .. } => try_walk_expr_shallow(inner, f),
-        Expr::InList {
-            expr: target, list, ..
-        } => {
-            try_walk_expr_shallow(target, f)?;
-            for item in list {
-                try_walk_expr_shallow(item, f)?;
+        match expr {
+            sqlparser::ast::Expr::Identifier(ident) => {
+                if let Err(e) =
+                    ensure_ident_not_unquoted_reserved(ident, self.dialect, self.clause_label)
+                {
+                    return ControlFlow::Break(e);
+                }
+                self.out.push((None, ident.value.clone()));
             }
-            Ok(())
-        }
-        Expr::Between {
-            expr: target,
-            low,
-            high,
-            ..
-        } => {
-            try_walk_expr_shallow(target, f)?;
-            try_walk_expr_shallow(low, f)?;
-            try_walk_expr_shallow(high, f)
-        }
-        Expr::Function(func) => {
-            if let sqlparser::ast::FunctionArguments::List(arg_list) = &func.args {
-                for arg in &arg_list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    )
-                    | sqlparser::ast::FunctionArg::Named {
-                        arg: sqlparser::ast::FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
+            sqlparser::ast::Expr::CompoundIdentifier(idents) => {
+                for ident in idents {
+                    if let Err(e) =
+                        ensure_ident_not_unquoted_reserved(ident, self.dialect, self.clause_label)
                     {
-                        try_walk_expr_shallow(e, f)?;
+                        return ControlFlow::Break(e);
                     }
                 }
+                if let Some(col_ident) = idents.last() {
+                    let qual = (idents.len() >= 2).then(|| idents[idents.len() - 2].value.clone());
+                    self.out.push((qual, col_ident.value.clone()));
+                }
             }
-            Ok(())
+            _ => {}
         }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            if let Some(op) = operand {
-                try_walk_expr_shallow(op, f)?;
+        ControlFlow::Continue(())
+    }
+}
+
+struct ImmediateSubqueryValidatorVisitor<'a, 'b> {
+    dialect: SqlDialectKind,
+    schemas: &'a [TableSchema],
+    cte_names: &'b BTreeSet<String>,
+    outer_scope: &'b [(String, &'a TableSchema)],
+    nested_query_depth: usize,
+}
+
+impl Visitor for ImmediateSubqueryValidatorVisitor<'_, '_> {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        if self.nested_query_depth == 0 {
+            if let Err(e) = validate_query_ast_with_outer_scope(
+                query,
+                self.dialect,
+                self.schemas,
+                self.cte_names,
+                self.outer_scope,
+            ) {
+                return ControlFlow::Break(e);
             }
-            for cond in conditions {
-                try_walk_expr_shallow(cond, f)?;
-            }
-            for res in results {
-                try_walk_expr_shallow(res, f)?;
-            }
-            if let Some(el) = else_result {
-                try_walk_expr_shallow(el, f)?;
-            }
-            Ok(())
         }
-        _ => Ok(()),
+        self.nested_query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.nested_query_depth = self.nested_query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
     }
 }
 
@@ -154,26 +151,16 @@ fn collect_expr_column_refs(
     clause_label: &str,
     out: &mut Vec<(Option<String>, String)>,
 ) -> Result<(), String> {
-    use sqlparser::ast::Expr;
-    try_walk_expr_shallow(expr, &mut |node| {
-        match node {
-            Expr::Identifier(ident) => {
-                ensure_ident_not_unquoted_reserved(ident, dialect, clause_label)?;
-                out.push((None, ident.value.clone()));
-            }
-            Expr::CompoundIdentifier(idents) => {
-                for ident in idents {
-                    ensure_ident_not_unquoted_reserved(ident, dialect, clause_label)?;
-                }
-                if let Some(col_ident) = idents.last() {
-                    let qual = (idents.len() >= 2).then(|| idents[idents.len() - 2].value.clone());
-                    out.push((qual, col_ident.value.clone()));
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    })
+    let mut visitor = ShallowColumnRefVisitor {
+        dialect,
+        clause_label,
+        nested_query_depth: 0,
+        out,
+    };
+    match expr.visit(&mut visitor) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(err) => Err(err),
+    }
 }
 
 pub(super) fn validate_expr_subqueries<'a>(
@@ -183,15 +170,17 @@ pub(super) fn validate_expr_subqueries<'a>(
     cte_names: &BTreeSet<String>,
     outer_scope: &[(String, &'a TableSchema)],
 ) -> Result<(), String> {
-    use sqlparser::ast::Expr;
-    try_walk_expr_shallow(expr, &mut |node| match node {
-        Expr::InSubquery { subquery, .. }
-        | Expr::Subquery(subquery)
-        | Expr::Exists { subquery, .. } => {
-            validate_query_ast_with_outer_scope(subquery, dialect, schemas, cte_names, outer_scope)
-        }
-        _ => Ok(()),
-    })
+    let mut visitor = ImmediateSubqueryValidatorVisitor {
+        dialect,
+        schemas,
+        cte_names,
+        outer_scope,
+        nested_query_depth: 0,
+    };
+    match expr.visit(&mut visitor) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(err) => Err(err),
+    }
 }
 
 pub(super) fn validate_column_ref_in_scope(

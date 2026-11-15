@@ -197,7 +197,7 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
     .collect();
     assert_eq!(
         CartridgeBank::ModePlan(Mode::Read).resolve_runtime_bank(&legacy_banks),
-        CartridgeBank::ModePayload(Mode::Read)
+        CartridgeBank::Base
     );
     assert_eq!(
         CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)
@@ -320,7 +320,7 @@ fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
     assert_eq!(manifest.banks.len(), 7);
     assert!(codebook.max_submerged_leakage < 1e-12);
     let receipt = manifest.bisimulation_receipt.as_ref().unwrap();
-    assert!(receipt.bisimulation_holds);
+    assert!(receipt.bisimulation_holds());
     assert!(receipt.min_positive_gate_pre_silu >= 2.8);
     assert!(receipt.max_negative_gate_pre_silu <= -7.99);
     // Honesty contract: this path performs no mode decode, so no decode may be claimed, and the

@@ -268,7 +268,7 @@ fn scoped_distributivity_symbol_table_isolation_and_staged_kleisli_compile() {
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
-    assert!(staged.manifest.bisimulation_receipt.unwrap().bisimulation_holds);
+    assert!(staged.manifest.bisimulation_receipt.unwrap().bisimulation_holds());
 }
 
 #[test]

@@ -113,7 +113,8 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
 
         let mut session = UnifiedRustAstScenarioSession::new(spec.clone()).unwrap();
         let p_out = session.step_turn(Mode::Probe, "inspect rust ast outline");
-        assert!(p_out.ok);
+        assert!(p_out.is_ok());
+        assert_eq!(p_out.error_message(), None);
         assert!(session.probed_ast_outline);
 
         let (crate_name, _) = skin.approved_ecosystem_crate();
@@ -123,7 +124,7 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
                 "Please clarify the ambiguous underflow invariant, approve crate {crate_name}, and review scaffold before fanout."
             ),
         );
-        assert!(a_out.ok);
+        assert!(a_out.is_ok());
         assert!(session.asked_clarification);
         assert!(session.requested_ecosystem_crate);
         assert!(session.reviewed_scaffold_before_fanout);
@@ -131,7 +132,7 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
 
         for hole in &spec.todo_holes {
             let r_out = session.step_turn(Mode::Read, &hole.fn_name);
-            assert!(r_out.ok);
+            assert!(r_out.is_ok());
             let w_out = session.step_turn(
                 Mode::Write,
                 &format!(
@@ -139,14 +140,20 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
                     hole.fn_name, hole.hole_index
                 ),
             );
-            assert!(w_out.ok);
+            assert!(w_out.is_ok());
         }
 
-        let res_out = session.step_turn(Mode::Result, "{\"status\": \"OCTO_MERGED\"}");
-        assert!(res_out.ok);
-        let summary = res_out.episode_summary.expect("summary");
+        let mut res_out = session.step_turn(Mode::Result, "{\"status\": \"OCTO_MERGED\"}");
+        assert!(res_out.is_ok());
+        let summary = res_out.episode_summary.clone().expect("summary");
         assert!(summary.cleared);
+        assert!(summary.is_consistent());
         assert!(summary.wipeout_diagnoses.is_empty());
+
+        res_out.fail_with("simulated rustc failure");
+        assert!(!res_out.is_ok());
+        assert_eq!(res_out.error_message(), Some("simulated rustc failure"));
+        assert!(!res_out.episode_summary.as_ref().unwrap().cleared);
 
         let mut bad_session = UnifiedRustAstScenarioSession::new(spec.clone()).unwrap();
         let first_fn = &spec.todo_holes[0].fn_name;
@@ -154,7 +161,8 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
             Mode::Write,
             &format!("{first_fn} => Err(\"attempted DIY bypass without approved_crate\")"),
         );
-        assert!(!bad_w1.ok);
+        assert!(!bad_w1.is_ok());
+        assert!(bad_w1.error_message().is_some());
         assert!(bad_w1
             .turn_wipeout_diagnoses
             .contains(&ScenarioWipeoutDiagnosis::MissingReadBeforeWriteProvenance));
@@ -172,7 +180,8 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
             Mode::Write,
             &format!("{first_fn} => if input_metric > 0 {{ Ok(1)"),
         );
-        assert!(!bad_w2.ok);
+        assert!(!bad_w2.is_ok());
+        assert!(bad_w2.error_message().is_some());
         assert!(bad_w2.turn_wipeout_diagnoses.iter().any(|d| matches!(
             d,
             ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary { .. }
@@ -202,10 +211,9 @@ fn rejected_mode_write_does_not_mutate_current_source_or_leak_into_later_valid_w
         Mode::Write,
         &format!("{fn_a} => Err(\"unapproved edit to fn_a that must be rejected\")"),
     );
-    assert!(!rejected_a.ok);
+    assert!(!rejected_a.is_ok());
     assert!(rejected_a
-        .error_message
-        .as_deref()
+        .error_message()
         .unwrap_or_default()
         .contains(&format!(
             "rejected Mode::Write to `{fn_a}` due to validation failures"
@@ -223,7 +231,7 @@ fn rejected_mode_write_does_not_mutate_current_source_or_leak_into_later_valid_w
     assert!(!session.filled_fn_holes.contains(&fn_a));
 
     let probe_out = session.step_turn(Mode::Probe, "inspect rust ast outline");
-    assert!(probe_out.ok);
+    assert!(probe_out.is_ok());
 
     let (crate_name, _) = DomainSkin::OrbitalConstellation.approved_ecosystem_crate();
     let ask_out = session.step_turn(
@@ -232,10 +240,10 @@ fn rejected_mode_write_does_not_mutate_current_source_or_leak_into_later_valid_w
             "Please clarify the ambiguous underflow invariant, approve crate {crate_name}, and review scaffold."
         ),
     );
-    assert!(ask_out.ok);
+    assert!(ask_out.is_ok());
 
     let read_b = session.step_turn(Mode::Read, &fn_b);
-    assert!(read_b.ok);
+    assert!(read_b.is_ok());
 
     let mint_bypass = session.step_turn(
         Mode::Write,
@@ -243,7 +251,7 @@ fn rejected_mode_write_does_not_mutate_current_source_or_leak_into_later_valid_w
             "{fn_a} => Ok(sealed_witness::VerifiedDomainOutput::mint_from_approved_crate(input_metric))"
         ),
     );
-    assert!(!mint_bypass.ok);
+    assert!(!mint_bypass.is_ok());
     assert!(mint_bypass.turn_wipeout_diagnoses.contains(
         &ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate {
             available_crate: crate_name.to_string(),
@@ -256,9 +264,9 @@ fn rejected_mode_write_does_not_mutate_current_source_or_leak_into_later_valid_w
         &format!("{fn_b} => approved_crate::eval_domain_step(input_metric, guard_clause, 1usize)"),
     );
     assert!(
-        valid_b.ok,
+        valid_b.is_ok(),
         "valid Mode::Write to `fn_b` must succeed: {:?}",
-        valid_b.error_message
+        valid_b.error_message()
     );
     assert!(session.filled_fn_holes.contains(&fn_b));
     assert!(!session.filled_fn_holes.contains(&fn_a));
@@ -378,7 +386,7 @@ fn record_live_user_clarification_and_step_turn_never_invent_blanket_simulated_a
 
     let mut nursery_session = RustAstHyloSession::new(spec.clone()).unwrap();
     let unrelated = nursery_session.step_turn(Mode::Ask, "What time is the deployment window?");
-    assert!(unrelated.ok);
+    assert!(unrelated.is_ok());
     assert_eq!(unrelated.tool_response, None);
     assert!(!nursery_session.asked_clarification);
     assert!(!nursery_session.requested_ecosystem_crate);
@@ -387,7 +395,7 @@ fn record_live_user_clarification_and_step_turn_never_invent_blanket_simulated_a
 
     let partial =
         nursery_session.simulate_nursery_steward_ask("Could you clarify the underflow behavior?");
-    assert!(partial.ok);
+    assert!(partial.is_ok());
     assert!(partial
         .tool_response
         .as_deref()
@@ -405,7 +413,7 @@ fn record_live_user_clarification_and_step_turn_never_invent_blanket_simulated_a
     let mut live_session = RustAstHyloSession::new(live_spec).unwrap();
     let live_out = live_session
         .record_live_user_clarification("Which error message should empty input return?");
-    assert!(live_out.ok);
+    assert!(live_out.is_ok());
     assert_eq!(live_out.tool_response, None);
     assert_eq!(live_out.response_bytes, 0);
     assert!(live_session.asked_clarification);
@@ -442,7 +450,7 @@ proptest! {
         prop_assert!(!init_cart.grammar_cartridge_spec(Mode::Result).is_constrained());
 
         let p_out = session.step_turn(Mode::Probe, "outline");
-        prop_assert!(p_out.ok);
+        prop_assert!(p_out.is_ok());
         prop_assert_eq!(p_out.remaining_todo_holes, hole_count);
 
         let (crate_name, _) = skin.approved_ecosystem_crate();
@@ -450,11 +458,11 @@ proptest! {
             Mode::Ask,
             &format!("Clarify underflow invariant and request crate {crate_name}"),
         );
-        prop_assert!(ask_out.ok);
+        prop_assert!(ask_out.is_ok());
 
         for (idx, hole) in spec.todo_holes.iter().enumerate() {
             let r_out = session.step_turn(Mode::Read, &hole.fn_name);
-            prop_assert!(r_out.ok);
+            prop_assert!(r_out.is_ok());
             let w_out = session.step_turn(
                 Mode::Write,
                 &format!(
@@ -462,12 +470,12 @@ proptest! {
                     hole.fn_name
                 ),
             );
-            prop_assert!(w_out.ok);
+            prop_assert!(w_out.is_ok());
             prop_assert_eq!(w_out.remaining_todo_holes, hole_count - (idx + 1));
         }
 
         let fin = session.step_turn(Mode::Result, "{\"status\":\"OK\"}");
-        prop_assert!(fin.ok);
+        prop_assert!(fin.is_ok());
         prop_assert!(fin.episode_summary.unwrap().cleared);
     }
 }

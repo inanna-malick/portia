@@ -27,49 +27,7 @@ pub enum BiasedScaleBand {
 /// Alias used in SQL dungeon modules.
 pub type DungeonDifficultyBand = BiasedScaleBand;
 
-/// Alias used in horizon endurance modules.
-pub type HorizonBand = BiasedScaleBand;
-
-/// Alias used in AST roguelite modules.
-pub type AstDungeonFloorBand = BiasedScaleBand;
-
-#[allow(non_upper_case_globals)]
 impl BiasedScaleBand {
-    pub const SweetSpot65Pct: Self = Self::TacticalSweetSpot;
-    pub const DeepDungeon25Pct: Self = Self::DeepDungeon;
-    pub const BossFloor10Pct: Self = Self::ExtremeBossFloor;
-    pub const TwoTurnBaseline: Self = Self::SubSweetSpotFloor;
-    pub const SweetSpot: Self = Self::TacticalSweetSpot;
-    pub const BossFloor: Self = Self::ExtremeBossFloor;
-
-    /// Nominal sampling probability (`0.0`, `0.65`, `0.25`, `0.10`).
-    #[inline]
-    pub const fn nominal_probability(self) -> f64 {
-        match self {
-            Self::SubSweetSpotFloor => 0.0,
-            Self::TacticalSweetSpot => 0.65,
-            Self::DeepDungeon => 0.25,
-            Self::ExtremeBossFloor => 0.10,
-        }
-    }
-
-    /// Target sampling weight percentage (`0`, `65`, `25`, `10`).
-    #[inline]
-    pub const fn target_weight_pct(self) -> u8 {
-        match self {
-            Self::SubSweetSpotFloor => 0,
-            Self::TacticalSweetSpot => 65,
-            Self::DeepDungeon => 25,
-            Self::ExtremeBossFloor => 10,
-        }
-    }
-
-    /// Alias for [`Self::target_weight_pct`].
-    #[inline]
-    pub const fn weight_pct(self) -> u8 {
-        self.target_weight_pct()
-    }
-
     /// Classify any integer value given `(sweet_min, sweet_max)` and `deep_max`.
     #[inline]
     pub const fn classify_bounds(
@@ -105,51 +63,6 @@ impl BiasedScaleBand {
     pub const fn classify_table_count(t: usize) -> Self {
         Self::classify_bounds(t, (2, 6), 15)
     }
-
-    /// Classify Dimension 5 episode turn count (`2` baseline, `3..=10` sweet, `11..=25` deep, `26..=50` boss).
-    #[inline]
-    pub const fn from_turns(turns: usize) -> Option<Self> {
-        match turns {
-            2 => Some(Self::SubSweetSpotFloor),
-            3..=10 => Some(Self::TacticalSweetSpot),
-            11..=25 => Some(Self::DeepDungeon),
-            26..=50 => Some(Self::ExtremeBossFloor),
-            _ => None,
-        }
-    }
-
-    /// Inclusive `(min_turns, max_turns)` range for episode horizon bands.
-    #[inline]
-    pub const fn turn_range(self) -> (usize, usize) {
-        match self {
-            Self::SubSweetSpotFloor => (2, 2),
-            Self::TacticalSweetSpot => (3, 10),
-            Self::DeepDungeon => (11, 25),
-            Self::ExtremeBossFloor => (26, 50),
-        }
-    }
-
-    /// Classify Dimension 6 AST symbol count (`5..=30` sweet, `31..=100` deep, `101..=300` boss).
-    #[inline]
-    pub const fn from_symbol_count(symbol_count: usize) -> Self {
-        if symbol_count <= 30 {
-            Self::TacticalSweetSpot
-        } else if symbol_count <= 100 {
-            Self::DeepDungeon
-        } else {
-            Self::ExtremeBossFloor
-        }
-    }
-
-    /// Inclusive `(min_symbols, max_symbols)` range for AST symbol bands.
-    #[inline]
-    pub const fn symbol_range(self) -> (usize, usize) {
-        match self {
-            Self::SubSweetSpotFloor | Self::TacticalSweetSpot => (5, 30),
-            Self::DeepDungeon => (31, 100),
-            Self::ExtremeBossFloor => (101, 300),
-        }
-    }
 }
 
 /// Canonical relative depth of a target needle inside a row or symbol haystack (`Top10Pct`, `Mid50Pct`, `Bot90Pct`).
@@ -165,9 +78,6 @@ pub enum NeedleDepth {
 
 /// Alias used in `roguelite_lattice`.
 pub type NeedleDepthBand = NeedleDepth;
-
-/// Alias used in AST roguelite scenarios.
-pub type NeedleDepthPosition = NeedleDepth;
 
 impl NeedleDepth {
     pub const ALL: [NeedleDepth; 3] = [Self::Top10Pct, Self::Mid50Pct, Self::Bot90Pct];

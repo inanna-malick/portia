@@ -31,7 +31,7 @@ fn compile_v2_multiscale_episode_reverifies_from_the_written_manifest() {
         )
         .unwrap_or_else(|e| panic!("d = {d} episode must compile: {e}"));
 
-        assert!(prov.bisim.bisimulation_holds, "d = {d} bisimulation failed");
+        assert!(prov.bisim.bisimulation_holds(), "d = {d} bisimulation failed");
         assert_eq!(prov.hidden_dim, d);
         assert_eq!(cartridge.base_intermediate_size, base_inter);
         assert!(
@@ -82,7 +82,7 @@ fn compile_v2_multiscale_episode_reverifies_from_the_written_manifest() {
         let rerun = verify_wire_cartridge_bisimulation(&emitted, &prep.capture, &obs)
             .expect("independent wire re-verification");
 
-        assert!(rerun.bisimulation_holds, "d = {d} re-verification failed");
+        assert!(rerun.bisimulation_holds(), "d = {d} re-verification failed");
         assert_eq!(rerun.positive_rows_checked, stamp.positive_rows_checked);
         assert_eq!(rerun.negative_rows_checked, stamp.negative_rows_checked);
         assert_eq!(rerun.mode_decode.checked(), stamp.mode_decode.checked());
@@ -136,5 +136,5 @@ fn compile_v2_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
     )
     .expect("d = 1024 may use the 0.8B default tables");
     assert_eq!(cartridge.base_intermediate_size, 3584);
-    assert!(prov.bisim.bisimulation_holds);
+    assert!(prov.bisim.bisimulation_holds());
 }

@@ -227,7 +227,10 @@ fn try_evaluate_sql_value_comparison_three_valued(
             let matched = match op {
                 SqlComparisonOp::Eq => eq,
                 SqlComparisonOp::Ne => !eq,
-                _ => {
+                SqlComparisonOp::Lt
+                | SqlComparisonOp::Gt
+                | SqlComparisonOp::Le
+                | SqlComparisonOp::Ge => {
                     return Err(SqlRowDomainError {
                         column: column.to_string(),
                         expected_domain: "equality operator (= or !=) on boolean literal"
@@ -257,7 +260,10 @@ fn try_evaluate_sql_value_comparison_three_valued(
                     Ok(SqlTruthValue::False)
                 }
             }
-            _ => {
+            SqlComparisonOp::Lt
+            | SqlComparisonOp::Gt
+            | SqlComparisonOp::Le
+            | SqlComparisonOp::Ge => {
                 let matched = match val {
                     serde_json::Value::String(s) => compare_ord(s.as_str(), lit_str.as_str(), op),
                     serde_json::Value::Number(num) => {
@@ -271,7 +277,10 @@ fn try_evaluate_sql_value_comparison_three_valued(
                             });
                         }
                     }
-                    _ => {
+                    serde_json::Value::Null
+                    | serde_json::Value::Bool(_)
+                    | serde_json::Value::Array(_)
+                    | serde_json::Value::Object(_) => {
                         return Err(SqlRowDomainError {
                             column: column.to_string(),
                             expected_domain: "comparable string or numeric cell".to_string(),

@@ -14,29 +14,15 @@ use serde::{Deserialize, Serialize};
 /// fire directly at cursor `0` of `RouterPen`.
 pub const TURN_PREFIX_MODE_OPEN_IDS: [u32; 3] = [58, 22098, 25];
 
-pub const TOKEN_OPEN_BRACKET: u32 = 58; // "["
-pub const TOKEN_MODE_WORD: u32 = 22098; // "MODE"
-pub const TOKEN_COLON: u32 = 25; // ":"
 pub const TOKEN_SPACE: u32 = 220; // " "
 pub const TOKEN_CLOSE_BRACKET: u32 = 60; // "]"
-pub const TOKEN_SPACE_CLOSE_BRACKET: u32 = 2205; // " ]"
-pub const TOKEN_NEWLINE: u32 = 198; // "\n"
 pub const TOKEN_DOUBLE_NEWLINE: u32 = 271; // "\n\n"
-pub const TOKEN_PLAN_WORD: u32 = 19860; // "Plan"
-pub const TOKEN_COLON_CLOSE_TAG: u32 = 7518; // ":</"
 
-/// Pretrain Living-Off-The-Land (`LOTL`) Qwen3.5 ChatML & Tool-Call single-token constants (`tokenizer_config.json`):
+/// Qwen3.5 ChatML & `<think>` single-token boundary IDs (`tokenizer_config.json`):
 pub const TOKEN_IM_START: u32 = 248045; // "<|im_start|>"
 pub const TOKEN_IM_END: u32 = 248046; // "<|im_end|>"
-pub const TOKEN_SYSTEM: u32 = 8678; // "system"
-pub const TOKEN_USER: u32 = 846; // "user"
-pub const TOKEN_ASSISTANT: u32 = 74455; // "assistant"
 pub const TOKEN_THINK_OPEN: u32 = 248068; // "<think>"
 pub const TOKEN_THINK_CLOSE: u32 = 248069; // "</think>"
-pub const TOKEN_TOOL_CALL_OPEN: u32 = 248058; // "<tool_call>"
-pub const TOKEN_TOOL_CALL_CLOSE: u32 = 248059; // "</tool_call>"
-pub const TOKEN_TOOL_RESPONSE_OPEN: u32 = 248066; // "<tool_response>"
-pub const TOKEN_TOOL_RESPONSE_CLOSE: u32 = 248067; // "</tool_response>"
 
 /// Space-prefixed canonical first-token IDs in Qwen3.5 when prefill ends at `[MODE:`.
 pub const TOKEN_SPACE_PRO: u32 = 5140; // " PRO"
@@ -61,16 +47,6 @@ pub const TOKEN_CONT_BE: u32 = 11261; // "BE" (completes " PRO" + "BE" -> " PROB
 pub const TOKEN_CONT_K: u32 = 42; // "K"  (completes " AS" + "K" -> " ASK")
 pub const TOKEN_CONT_ST: u32 = 759; // "ST" (completes " AB" + "ST" + "AIN")
 pub const TOKEN_CONT_AIN: u32 = 6622; // "AIN"
-
-/// Canonical 6-mode first-token array in `Mode::ALL` order (`[Probe, Read, Ask, Write, Result, Abstain]`).
-pub const CANONICAL_MODE_FIRST_TOKENS: [u32; 6] = [
-    TOKEN_SPACE_PRO,
-    TOKEN_SPACE_READ,
-    TOKEN_SPACE_AS,
-    TOKEN_SPACE_WRITE,
-    TOKEN_SPACE_RESULT,
-    TOKEN_SPACE_AB,
-];
 
 /// Resolves a Qwen3.5 first-token ID (either canonical space-prefixed or bare no-space)
 /// after `[MODE:` into its target `Mode` and whether continuation tokens are still required.

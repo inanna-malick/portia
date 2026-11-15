@@ -6,7 +6,9 @@ use portia_core::Mode;
 use crate::nursery_scenario::DialogicCodingAffordance;
 
 use super::cst_extract::{extract_rust_todo_holes, parse_rust_fn_items};
-use super::scenario_session::{RustAstTurnOutcome, UnifiedRustAstScenarioSession};
+use super::scenario_session::{
+    RustAstTurnOutcome, RustAstTurnStatus, UnifiedRustAstScenarioSession,
+};
 
 /// Format the Lark `hole_body` rule for `Mode::Write`, attaching the optional nursery
 /// sealed-witness namespace prefix when `approved_crate_name` is active.
@@ -216,7 +218,7 @@ impl UnifiedRustAstScenarioSession {
         RustAstTurnOutcome {
             turn_index,
             mode: Mode::Ask,
-            ok: true,
+            status: RustAstTurnStatus::Ok,
             active_pipeline_stage: self.active_pipeline_stage(),
             tool_response: None,
             remaining_todo_holes,
@@ -224,7 +226,6 @@ impl UnifiedRustAstScenarioSession {
             estimated_bpe_tokens: 0,
             turn_wipeout_diagnoses: Vec::new(),
             episode_summary: None,
-            error_message: None,
         }
     }
 

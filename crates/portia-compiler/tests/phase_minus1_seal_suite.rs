@@ -67,34 +67,34 @@ fn sample_valid_receipt() -> WireBisimulationReceipt {
     let bridge = EpistemicBridgeAudit {
         bridge_name: "bus#1".into(), window: win, axes_stamped: vec![EpistemicAxis::Verification],
         reader_count: 1, min_matched_qk_gain: 0.42, max_cross_axis_crosstalk: 1e-4,
-        max_wv_leakage: 1e-5, max_post_bf16_wv_leakage: 2e-3, passed: true,
-    }.with_verdict();
+        max_wv_leakage: 1e-5, max_post_bf16_wv_leakage: 2e-3,
+    };
     let dn_scrub = DeltaNetControlAudit {
         leaf_label: "scrub_l17".into(), upstream_mlp_layer: 16, target_deltanet_layer: 17,
-        wu_leakage_norm: 1e-3, passed: true,
+        wu_leakage_norm: 1e-3,
         detail: DeltaNetControlAuditKind::DecayScrub {
             min_flush_head_da: 0.35, max_lock_head_da: -0.08, max_beta_crosstalk: 0.02,
         },
-    }.with_verdict();
+    };
     let dn_shield = DeltaNetControlAudit {
         leaf_label: "shield_l17".into(), upstream_mlp_layer: 16, target_deltanet_layer: 17,
-        wu_leakage_norm: 1e-3, passed: true,
+        wu_leakage_norm: 1e-3,
         detail: DeltaNetControlAuditKind::WriteShield {
             max_shield_head_db: -0.40, max_alpha_crosstalk: 0.01, max_unshielded_beta_crosstalk: 0.02,
         },
-    }.with_verdict();
+    };
     let reflex = ReflexClampAudit {
         leaf_label: "clamp_l23".into(), upstream_mlp_layer: 22, target_mlp_layer: 23,
         clamped_neuron_indices: vec![3, 9], mean_gate_delta_on_clamped: -0.25,
         direct_reflex_dir_leak: 1e-3, wu_leakage_norm: 1e-3,
-        mean_downstream_reflex_suppression: 0.18, passed: true,
-    }.with_verdict();
+        mean_downstream_reflex_suppression: 0.18,
+    };
     WireBisimulationReceipt {
         total_leaves_verified: 4, positive_rows_checked: 8, negative_rows_checked: 16,
         min_positive_gate_pre_silu: 3.1, max_negative_gate_pre_silu: -8.1,
         max_negative_swiglu_leak_l2: 0.004, min_positive_chordal_cosine: 0.96,
         mode_decode: ModeDecodeAudit::new(8, 8).unwrap(),
-        residual_source: ResidualSource::SolverPostFitGateAndPushAudit, bisimulation_holds: true,
+        residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
         epistemic_bridges: vec![bridge], deltanet_controls: vec![dn_scrub, dn_shield],
         reflex_clamps: vec![reflex],
     }
@@ -253,9 +253,18 @@ fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_a
     bad_decode.mode_decode = ModeDecodeAudit::new(8, 7).unwrap();
 
     for forged in [bad_bridge, bad_dn, bad_reflex, bad_decode] {
+        assert!(!forged.bisimulation_holds());
         assert!(!forged.compute_acceptance().all_passed());
-        let raw = wrap(forged).to_json_compact().unwrap();
-        assert!(WireCartridgeManifestJson::from_json_str(&raw).is_err());
+        let mut raw_val = serde_json::to_value(wrap(forged)).unwrap();
+        // Even if an unverified receipt serializes with `bisimulation_holds: false`, manifest
+        // schema verification rejects unverified receipts, and forging `bisimulation_holds: true`
+        // fails directly inside `Deserialize`.
+        let unverified_manifest: WireCartridgeManifestJson =
+            serde_json::from_str(&raw_val.to_string()).unwrap();
+        assert!(unverified_manifest.verify_schema_integrity().is_err());
+        assert!(WireCartridgeManifestJson::from_json_str(&raw_val.to_string()).is_err());
+        raw_val["bisimulation_receipt"]["bisimulation_holds"] = serde_json::json!(true);
+        assert!(WireCartridgeManifestJson::from_json_str(&raw_val.to_string()).is_err());
     }
 }
 
@@ -287,7 +296,12 @@ fn safetensors_io_rejects_corrupt_weights_and_distinguishes_missing_optional_ten
     write_f32_checkpoint(&d_miss, &base_dn);
     assert!(load_optional_safetensor_f64(&d_miss, &format!("{pfx}.linear_attn.A_log")).unwrap().is_none());
     let dn_ok = load_qwen35_deltanet_layer(&d_miss, 0).expect("missing optional A_log must succeed");
-    assert!(dn_ok.a_log.is_none() && dn_ok.dt_bias.is_none() && dn_ok.w_z_head_means.is_none());
+    assert!(
+        matches!(
+            dn_ok.retention(),
+            portia_compiler::RetentionSchedule::Uniform
+        ) && dn_ok.w_z_head_means().is_none()
+    );
     assert!(load_w_u_top_singular_subspace(&d_miss, 2).is_ok());
 
     // 2. Present `A_log` containing `NaN` fails closed with `NonFiniteValue`:

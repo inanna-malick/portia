@@ -141,10 +141,14 @@ fn v2_lowering_full_downstream_mlp_secant_nullspace_and_slot_relocation() {
     let entries = &roundtrip.permanent_static[&LayerIndex::new(22)];
     assert_eq!((entries.len(), entries[0].slot_lo, entries[3].slot_hi), (4, 3584 + 48, 3584 + 56));
 
-    for (slot_idx, entry) in entries.iter().enumerate() {
+    for (family, entry) in portia_garak::v2_concolic::GARAK_V2_OBLIGATION_FAMILIES
+        .into_iter()
+        .zip(entries.iter())
+    {
         let w_gate_f64: Vec<f64> = entry.w_gate[0].iter().map(|&v| v as f64).collect();
         let w_norm = l2_norm(&w_gate_f64).max(1e-12);
-        if let Some(q_pres) = &prepared.stages.stance().captures_by_slot[slot_idx].q_preserve_gate {
+        if let Some(q_pres) = &prepared.stages.stance().captures_by_family[&family].q_preserve_gate
+        {
             let resid = q_pres.project_out(&w_gate_f64);
             let leaked_sq: f64 = w_gate_f64.iter().zip(&resid).map(|(a, b)| (a - b).powi(2)).sum();
             assert!(leaked_sq.sqrt() / w_norm < 1e-2);

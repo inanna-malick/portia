@@ -20,7 +20,7 @@ pub use builders::{
 pub use coordinate::{AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage};
 pub use coroner::{
     build_default_steward_agenda, ScenarioEpisodeSummary, ScenarioWipeoutDiagnosis,
-    WaveTransitionReceipt,
+    Wave1Disposition, WaveTransitionReceipt,
 };
 pub use rust_hylo_spec::{
     evaluate_nursery_candidate_with_rustc, render_sealed_witness_and_approved_crate_block,

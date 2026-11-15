@@ -16,9 +16,10 @@ pub use grammar_trie::{
     inspect_top_level_sql_clauses, is_portable_sql_reserved_keyword,
     is_quarantined_grammar_trie_decoy_column, sealed_mode_empty_payload_spec,
     validate_completed_sql_against_schemas, validate_completed_sql_against_schemas_for_dialect,
-    CatalogDiscovery, EpistemicSqlGrammarCartridge, SessionMutability, StewardWindow,
-    TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
-    UPSTREAM_SQLITE_LARK_GRAMMAR,
+    CatalogDiscovery, EpistemicSqlGrammarCartridge, SessionMutability, SqlJoinClauseShape,
+    SqlQuoteBalance, SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape,
+    StewardWindow, TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR,
+    PORTABLE_SQL_RESERVED_KEYWORDS, UPSTREAM_SQLITE_LARK_GRAMMAR,
 };
 pub use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
 
@@ -32,10 +33,15 @@ pub use backend::{
 pub use engine::{
     clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
     collect_tables_from_sql_query_ast, diff_shadow_databases, dump_all_tables,
-    list_sqlite_user_tables, parse_normalized_probe_command, parse_read_or_probe_tables,
-    parse_single_write_qualified_target_and_op, parse_single_write_statement_target_and_op,
-    parse_single_write_target_table, verify_shadow_equivalence, BytecodeAuthorizerTrace, ColumnRef,
-    EngineError, NormalizedProbeCommand, QualifiedTableRef, SqlRow, SqlValue, SqlWriteOp,
+    list_sqlite_user_tables, parse_normalized_probe_command, parse_normalized_probe_command_typed,
+    parse_read_or_probe_tables, parse_read_or_probe_tables_typed,
+    parse_single_write_qualified_target_and_op,
+    parse_single_write_qualified_target_and_op_for_dialect,
+    parse_single_write_statement_target_and_op,
+    parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
+    verify_shadow_equivalence, BytecodeAuthorizerTrace, ColumnRef, EngineError,
+    NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlRow, SqlValue,
+    SqlWriteOp,
 };
 pub use relational_ast::{
     col, qualified_col, ForeignKeyEdge, MutantMatchBasis, MutantMatchDiagnosis,

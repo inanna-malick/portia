@@ -15,9 +15,9 @@ pub use nursery_cmd::{
     build_sql_nursery_initial_user_prompt, run_live_openai_generator_sweep,
     run_live_sql_beam_tree_sweep, run_live_synth_user_generator_sweep, run_nursery_batch_sweep,
     run_oracle_capture_harvest, run_sql_matrix, BranchingBeamConfig, LiveGeneratorSweepConfig,
-    NurseryAppFilter, NurserySynthMode, OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt,
-    SqlMatrixReport, SqlMatrixRunConfig, DEFAULT_CODEX_LUNA_MODEL, DEFAULT_SQL_MATRIX_MAX_TURNS,
-    DEFAULT_SQL_MATRIX_SEED,
+    NurseryAppFilter, NurseryCoordPartition, NurserySynthMode, OracleCaptureHarvestConfig,
+    OracleCaptureHarvestReceipt, SqlMatrixReport, SqlMatrixRunConfig, DEFAULT_CODEX_LUNA_MODEL,
+    DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
 };
 pub use rust_driver::{
     parse_domain_skin_flexible, parse_scenario_language_flexible, LiveRustAstDailyDriver,

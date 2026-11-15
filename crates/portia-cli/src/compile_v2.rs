@@ -67,7 +67,7 @@ pub fn compile_cartridge_v2_with_governance(
         .bisimulation_receipt
         .as_ref()
         .context("portia-compiler emitted no bisimulation_receipt")?;
-    if !compiler_rcpt.bisimulation_holds {
+    if !compiler_rcpt.bisimulation_holds() {
         bail!(
             "portia-compiler strict prototype audit failed (bisimulation_holds=false): \
              min_pos_gate={:.3} (>= 0.5), max_neg_gate={:.3} (<= -7.95), \
@@ -102,7 +102,7 @@ pub fn compile_cartridge_v2_with_governance(
     let bisim_receipt =
         verify_wire_cartridge_bisimulation(&cartridge, &prep.capture, &bisim_obligations)
             .context("WireCartridgeManifestJson failed verify_wire_cartridge_bisimulation()")?;
-    if !bisim_receipt.bisimulation_holds {
+    if !bisim_receipt.bisimulation_holds() {
         bail!("bisimulation_receipt reported bisimulation_holds=false");
     }
     cartridge.bisimulation_receipt = Some(bisim_receipt.clone());

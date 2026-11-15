@@ -78,7 +78,7 @@ pub fn compile_subcommand(
             "active_modes": provenance.active_modes,
             "guarded_rules": provenance.guarded_rules,
             "rule_state_bindings": provenance.rule_state_bindings,
-            "bisimulation_holds": provenance.bisim.bisimulation_holds,
+            "bisimulation_holds": provenance.bisim.bisimulation_holds(),
             "min_positive_gate_pre_silu": provenance.bisim.min_positive_gate_pre_silu,
             "max_negative_gate_pre_silu": provenance.bisim.max_negative_gate_pre_silu,
             "min_positive_chordal_cosine": provenance.bisim.min_positive_chordal_cosine,

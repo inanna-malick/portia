@@ -289,7 +289,7 @@ fn parallel_thread_scope_lowering_is_byte_exact_deterministic() {
         "measured chordal push cosine out of range: {}",
         rcpt.min_positive_chordal_cosine
     );
-    assert!(rcpt.bisimulation_holds);
+    assert!(rcpt.bisimulation_holds());
     let baseline = first.manifest.to_json_pretty().unwrap();
     for _ in 0..6 {
         let again = compile_circuit(&circuit, &reg, &geom)

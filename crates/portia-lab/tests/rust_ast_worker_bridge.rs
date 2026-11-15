@@ -92,7 +92,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
         else:
-            resp = {"status": "error", "message": "unknown"}
+            resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "####;
@@ -153,7 +153,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .filter(|r| r["op"] == "sample_token" || r["op"] == "step_token")
+        .filter(|r| r["op"] == "sample_token")
         .collect();
 
     let mode_grammar_reqs: Vec<&serde_json::Value> = step_reqs

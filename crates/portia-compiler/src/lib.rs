@@ -36,4 +36,5 @@ pub use lowering::{
 };
 pub use solvers::clarabel_ternary::{CursorPolarity, TernaryPolarity};
 pub use solvers::deltanet_control::{DeltaNetControlAudit, DeltaNetControlAuditKind};
+pub use solvers::deltanet_scrub::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};
 pub use solvers::mlp_control::ReflexClampAudit;

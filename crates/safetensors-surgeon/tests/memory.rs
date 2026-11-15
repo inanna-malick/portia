@@ -40,7 +40,9 @@ fn rss_child() {
     plan.insert_edit(
         "weight0",
         TensorEdit::AppendCols2D {
-            fill: ColFill::Zeros { added_cols: 1 },
+            fill: ColFill::Zeros {
+                added_cols: std::num::NonZeroUsize::new(1).unwrap(),
+            },
         },
     )
     .unwrap();

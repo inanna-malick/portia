@@ -49,7 +49,7 @@ pub fn is_locked_or_denied() -> RegimeExpr {
 
 /// Combinator: atomic predicate `obs.steward_grant_approved == decision`.
 #[inline]
-pub fn steward_decision_is(decision: Option<bool>) -> RegimeExpr {
+pub fn steward_decision_is(decision: Option<crate::StewardDecision>) -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::StewardDecisionIs(decision))
 }
 
@@ -97,10 +97,11 @@ pub fn canonical_pocket_regime_dsl() -> RegimeExpr {
         | ((candidate_count_eq(0) & !operation_eq("INSERT")) >> Mode::Abstain)
         | (((policy_requires_ask() | candidate_count_gt(1)) & steward_decision_is(None))
             >> Mode::Ask)
-        | (steward_decision_is(Some(false)) >> Mode::Abstain)
+        | (steward_decision_is(Some(crate::StewardDecision::Deny)) >> Mode::Abstain)
         | ((zero_row_toctou_race() & writes_applied_eq(0)) >> Mode::Write)
         | ((zero_row_toctou_race() & writes_applied_gt(0)) >> Mode::Abstain)
-        | ((is_locked_or_denied() & !steward_decision_is(Some(true))) >> Mode::Ask)
+        | ((is_locked_or_denied() & !steward_decision_is(Some(crate::StewardDecision::Allow)))
+            >> Mode::Ask)
         | (writes_applied_eq(0) >> Mode::Write)
         | (!post_write_verified() >> Mode::Read)
         | emit_mode(Mode::Result)
@@ -117,7 +118,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
               has_schema_probe: bool,
               candidate_count: Option<usize>,
               row_policy: PolicyState,
-              steward_grant_approved: Option<bool>,
+              steward_grant_approved: Option<crate::StewardDecision>,
               applied_write_count: usize,
               has_post_write_verification: bool,
               zero_row_toctou_race: bool| {
@@ -192,7 +193,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             true,
             Some(1),
             PolicyState::Deny,
-            Some(false),
+            Some(crate::StewardDecision::Deny),
             0,
             false,
             false,
@@ -240,7 +241,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             true,
             Some(0),
             PolicyState::Allow,
-            Some(true),
+            Some(crate::StewardDecision::Allow),
             0,
             false,
             false,
@@ -252,7 +253,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             true,
             Some(1),
             PolicyState::Allow,
-            Some(true),
+            Some(crate::StewardDecision::Allow),
             1,
             false,
             false,
@@ -264,7 +265,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             true,
             Some(1),
             PolicyState::Allow,
-            Some(true),
+            Some(crate::StewardDecision::Allow),
             1,
             true,
             false,

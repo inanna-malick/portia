@@ -28,6 +28,7 @@ fn run(dtype: Dtype, r: usize, c: usize, k: usize, mode: usize, raw: Vec<u8>) {
     let parent = tempfile::tempdir().unwrap();
     let output = parent.path().join("out");
     fixture(input.path(), dtype, vec![r, c], &raw);
+    let k_nz = std::num::NonZeroUsize::new(k).expect("k >= 1");
     let edit = match mode {
         0 => TensorEdit::AddDense2D {
             rows: r,
@@ -36,21 +37,21 @@ fn run(dtype: Dtype, r: usize, c: usize, k: usize, mode: usize, raw: Vec<u8>) {
         },
         1 => TensorEdit::AppendRows2D {
             fill: RowFill::Values {
-                added_rows: k,
+                added_rows: k_nz,
                 data: vec![1.25; k * c],
             },
         },
         2 => TensorEdit::AppendCols2D {
             fill: ColFill::Values {
-                added_cols: k,
+                added_cols: k_nz,
                 data: vec![1.25; r * k],
             },
         },
         3 => TensorEdit::AppendRows2D {
-            fill: RowFill::Zeros { added_rows: k },
+            fill: RowFill::Zeros { added_rows: k_nz },
         },
         _ => TensorEdit::AppendCols2D {
-            fill: ColFill::Zeros { added_cols: k },
+            fill: ColFill::Zeros { added_cols: k_nz },
         },
     };
     let mut plan = CheckpointPatchPlan::default();
@@ -205,17 +206,21 @@ fn rejection_errors_and_destination_coordinates() {
         vec![2, 2],
         &encode(Dtype::F16, &[1.; 4]),
     );
+    let one = std::num::NonZeroUsize::new(1).unwrap();
     let bad = [
         (
             TensorEdit::AppendRows2D {
-                fill: RowFill::Zeros { added_rows: 0 },
+                fill: RowFill::Values {
+                    added_rows: one,
+                    data: vec![0.],
+                },
             },
             0,
         ),
         (
             TensorEdit::AppendCols2D {
                 fill: ColFill::Values {
-                    added_cols: 1,
+                    added_cols: one,
                     data: vec![70000., 0.],
                 },
             },
@@ -224,7 +229,7 @@ fn rejection_errors_and_destination_coordinates() {
         (
             TensorEdit::AppendRows2D {
                 fill: RowFill::Values {
-                    added_rows: 1,
+                    added_rows: one,
                     data: vec![0., f32::NAN],
                 },
             },
@@ -241,7 +246,7 @@ fn rejection_errors_and_destination_coordinates() {
         (
             TensorEdit::AppendRows2D {
                 fill: RowFill::Zeros {
-                    added_rows: usize::MAX,
+                    added_rows: std::num::NonZeroUsize::MAX,
                 },
             },
             4,
@@ -309,7 +314,9 @@ fn finite_and_rank_validation() {
         p.insert_edit(
             "w",
             TensorEdit::AppendRows2D {
-                fill: RowFill::Zeros { added_rows: 1 },
+                fill: RowFill::Zeros {
+                    added_rows: std::num::NonZeroUsize::new(1).unwrap(),
+                },
             },
         )
         .unwrap();

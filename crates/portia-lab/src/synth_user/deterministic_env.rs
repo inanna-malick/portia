@@ -581,17 +581,28 @@ where
                 if let Some(run_err) = err.downcast_ref::<portia_cli::worker::SessionRunError>() {
                     termination_error = Some(run_err.clone());
                 }
-                let err_txt = err.to_string();
+                let is_core_protocol_failure = match err
+                    .downcast_ref::<portia_core::CoreProtocolError>()
+                {
+                    Some(
+                        portia_core::CoreProtocolError::InvalidModeLabel(_)
+                        | portia_core::CoreProtocolError::SinglePenViolation { .. }
+                        | portia_core::CoreProtocolError::BoundaryViolation(_)
+                        | portia_core::CoreProtocolError::IllegalModeForState { .. },
+                    ) => true,
+                    None => false,
+                };
+                let is_sql_grammar_failure = matches!(
+                    err.downcast_ref::<portia_sql::engine::EngineError>(),
+                    Some(portia_sql::engine::EngineError::GrammarTrieValidationError { .. })
+                );
                 let is_domain_failure = termination_error.is_some()
+                    || is_core_protocol_failure
+                    || is_sql_grammar_failure
                     || (events.len() > wave_event_start
                         && events
                             .last()
-                            .is_some_and(|ev| ev.mode == Mode::Result && !ev.observation.ok))
-                    || err_txt.contains("GrammarTrieValidationError")
-                    || err_txt.contains("exceeded max_tokens_per_turn")
-                    || err_txt.contains("TokenBudgetExceeded")
-                    || err_txt.contains("unexpected framing or boundary token")
-                    || err_txt.contains("invalid mode label");
+                            .is_some_and(|ev| ev.mode == Mode::Result && !ev.observation.ok));
                 if is_domain_failure {
                     had_domain_verification_error = true;
                     break;

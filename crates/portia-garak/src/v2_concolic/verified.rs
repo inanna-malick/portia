@@ -87,6 +87,23 @@ pub enum VerifiedStagePlan {
 }
 
 impl VerifiedStagePlan {
+    /// Construct a validated two-stage audit plan, enforcing coherent `lang_leak` coverage across
+    /// both `Pointer` and `Stance` stages so an unaudited pointer stage is never masked.
+    pub fn try_two_stage(
+        pointer: VerifiedStage,
+        stance: VerifiedStage,
+    ) -> Result<Self, GarakSolverError> {
+        if pointer.lang_leak().is_some() != stance.lang_leak().is_some() {
+            return Err(GarakSolverError::InvalidSplit {
+                name: "upstream_x_lang_nuisance".into(),
+                reason: "TwoStagePointerThenStance requires coherent cross-lingual nuisance \
+                         auditing across both pointer and stance stages"
+                    .into(),
+            });
+        }
+        Ok(Self::TwoStage { pointer, stance })
+    }
+
     fn stages(&self) -> Vec<&VerifiedStage> {
         match self {
             Self::Single(stance) => vec![stance],
@@ -144,22 +161,43 @@ pub struct GarakReceiptContext {
 }
 
 impl GarakCompileReceipt {
-    /// The **sole** constructor of a success receipt: its scalars are the maximum across every
-    /// audited stage, so no stage's leakage can be dropped from the published number.
+    /// Derived cold-guard acceptance predicate (`guard_bg_max <= max_bg_rss_leakage` with finite scalars).
+    #[inline]
     #[must_use]
+    pub fn guard_within_threshold(&self) -> bool {
+        self.guard_bg_max.is_finite()
+            && self.max_bg_rss_leakage.is_finite()
+            && self.guard_bg_max <= self.max_bg_rss_leakage
+    }
+
+    /// The **sole** constructor of a success receipt: its scalars are the maximum across every
+    /// audited stage, and `TwoStage` plans fail closed if only one stage was nuisance-audited.
     pub fn from_verified_plan(
         context: GarakReceiptContext,
         plan: VerifiedStagePlan,
-    ) -> GarakCompileReceipt {
+    ) -> Result<GarakCompileReceipt, GarakSolverError> {
+        let lang_leakage_max = match &plan {
+            VerifiedStagePlan::Single(stance) => stance.lang_leak(),
+            VerifiedStagePlan::TwoStage { pointer, stance } => {
+                match (pointer.lang_leak(), stance.lang_leak()) {
+                    (None, None) => None,
+                    (Some(p), Some(s)) => Some(p.max(s)),
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(GarakSolverError::InvalidSplit {
+                            name: "upstream_x_lang_nuisance".into(),
+                            reason: "TwoStagePointerThenStance requires coherent cross-lingual \
+                                     nuisance auditing across both pointer and stance stages"
+                                .into(),
+                        });
+                    }
+                }
+            }
+        };
         let stages = plan.stages();
         let guard_bg_max = stages
             .iter()
             .map(|s| s.guard_bg_max())
             .fold(f64::NEG_INFINITY, f64::max);
-        let lang_leakage_max = stages
-            .iter()
-            .filter_map(|s| s.lang_leak())
-            .reduce(f64::max);
         // The `Slot3_PKG` reverse-bias ceiling is a stance-stage property; the pointer stage carries
         // the same 4 families but no package-slot fit rows.
         let slot3_pkg_negative_gate_max = stages
@@ -170,7 +208,7 @@ impl GarakCompileReceipt {
         for stage in &stages {
             slot_diagnostics.extend(stage.slot_diagnostics().clone());
         }
-        GarakCompileReceipt {
+        Ok(GarakCompileReceipt {
             audit_stage: crate::AuditStage::PhysicalPending,
             model_id: context.model_id,
             target_layer: context.target_layer,
@@ -186,12 +224,11 @@ impl GarakCompileReceipt {
             calibrated_angles: context.calibrated_angles,
             guard_bg_max,
             max_bg_rss_leakage: context.max_bg_rss_leakage,
-            guard_within_threshold: guard_bg_max <= context.max_bg_rss_leakage,
             lang_leakage_max,
             slot3_pkg_negative_gate_max,
             slot_diagnostics,
             out_json: None,
             elapsed_ms: None,
-        }
+        })
     }
 }

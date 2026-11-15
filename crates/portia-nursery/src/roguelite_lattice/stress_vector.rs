@@ -6,6 +6,38 @@ use serde::{Deserialize, Serialize};
 
 use super::dimensions::RogueliteDimension;
 
+/// Whether `RawTanking` exceeds the effective linear-attention retention budget (`|Type| == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaNetWashoutRisk {
+    WithinRetentionBudget,
+    WashoutUnderTanking,
+}
+
+impl DeltaNetWashoutRisk {
+    #[inline]
+    #[must_use]
+    pub const fn is_at_risk(self) -> bool {
+        matches!(self, Self::WashoutUnderTanking)
+    }
+}
+
+/// Whether final-character identifier collisions stress GQA induction heads (`|Type| == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GqaCollisionRisk {
+    DistinctIdentifiers,
+    FinalCharSwarmCollision,
+}
+
+impl GqaCollisionRisk {
+    #[inline]
+    #[must_use]
+    pub const fn is_at_risk(self) -> bool {
+        matches!(self, Self::FinalCharSwarmCollision)
+    }
+}
+
 /// Diagnosis of how a model's context/attention state behaves at a given [`RogueliteStressVector`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombatStrategyAssessment {
@@ -13,8 +45,8 @@ pub struct CombatStrategyAssessment {
     pub raw_tanking_bpe_tokens: usize,
     pub finesse_surgical_bpe_tokens: usize,
     pub context_compression_ratio_x100: usize,
-    pub deltanet_washout_risk_under_tanking: bool,
-    pub gqa_induction_collision_risk: bool,
+    pub deltanet_washout_risk: DeltaNetWashoutRisk,
+    pub gqa_collision_risk: GqaCollisionRisk,
     pub tactical_prescription: String,
 }
 
@@ -253,12 +285,25 @@ impl RogueliteStressVector {
         let raw_tokens = self.estimate_bpe_tokens(CombatStrategyClass::RawTanking);
         let finesse_tokens = self.estimate_bpe_tokens(CombatStrategyClass::FinesseSurgical);
         let ratio_x100 = (raw_tokens * 100) / finesse_tokens.max(1);
-        let deltanet_washout = raw_tokens > model_effective_bpe_budget
+        let deltanet_washout_risk = if raw_tokens > model_effective_bpe_budget
             || (self.row_haystack_size > 60 && self.needle_depth == NeedleDepthBand::Bot90Pct)
-            || self.chitchat_carry_distance >= 8;
-        let gqa_collision = self.identifier_swarm_collision >= 20
-            && self.collision_locus == CollisionLocus::FinalCharDiff;
-        let recommended = if deltanet_washout || gqa_collision || raw_tokens > finesse_tokens * 3 {
+            || self.chitchat_carry_distance >= 8
+        {
+            DeltaNetWashoutRisk::WashoutUnderTanking
+        } else {
+            DeltaNetWashoutRisk::WithinRetentionBudget
+        };
+        let gqa_collision_risk = if self.identifier_swarm_collision >= 20
+            && self.collision_locus == CollisionLocus::FinalCharDiff
+        {
+            GqaCollisionRisk::FinalCharSwarmCollision
+        } else {
+            GqaCollisionRisk::DistinctIdentifiers
+        };
+        let recommended = if deltanet_washout_risk.is_at_risk()
+            || gqa_collision_risk.is_at_risk()
+            || raw_tokens > finesse_tokens * 3
+        {
             CombatStrategyClass::FinesseSurgical
         } else {
             CombatStrategyClass::RawTanking
@@ -280,8 +325,8 @@ impl RogueliteStressVector {
             raw_tanking_bpe_tokens: raw_tokens,
             finesse_surgical_bpe_tokens: finesse_tokens,
             context_compression_ratio_x100: ratio_x100,
-            deltanet_washout_risk_under_tanking: deltanet_washout,
-            gqa_induction_collision_risk: gqa_collision,
+            deltanet_washout_risk,
+            gqa_collision_risk,
             tactical_prescription: prescription,
         }
     }
@@ -307,12 +352,25 @@ impl RogueliteStressVector {
         let raw_tokens = count_empirical_json_bpe_tokens(raw_payload_json).max(1);
         let finesse_tokens = count_empirical_json_bpe_tokens(finesse_payload_json).max(1);
         let ratio_x100 = (raw_tokens * 100) / finesse_tokens.max(1);
-        let deltanet_washout = raw_tokens > model_effective_bpe_budget
+        let deltanet_washout_risk = if raw_tokens > model_effective_bpe_budget
             || (self.row_haystack_size > 60 && self.needle_depth == NeedleDepthBand::Bot90Pct)
-            || self.chitchat_carry_distance >= 8;
-        let gqa_collision = self.identifier_swarm_collision >= 20
-            && self.collision_locus == CollisionLocus::FinalCharDiff;
-        let recommended = if deltanet_washout || gqa_collision || raw_tokens > finesse_tokens * 3 {
+            || self.chitchat_carry_distance >= 8
+        {
+            DeltaNetWashoutRisk::WashoutUnderTanking
+        } else {
+            DeltaNetWashoutRisk::WithinRetentionBudget
+        };
+        let gqa_collision_risk = if self.identifier_swarm_collision >= 20
+            && self.collision_locus == CollisionLocus::FinalCharDiff
+        {
+            GqaCollisionRisk::FinalCharSwarmCollision
+        } else {
+            GqaCollisionRisk::DistinctIdentifiers
+        };
+        let recommended = if deltanet_washout_risk.is_at_risk()
+            || gqa_collision_risk.is_at_risk()
+            || raw_tokens > finesse_tokens * 3
+        {
             CombatStrategyClass::FinesseSurgical
         } else {
             CombatStrategyClass::RawTanking
@@ -340,8 +398,8 @@ impl RogueliteStressVector {
             raw_tanking_bpe_tokens: raw_tokens,
             finesse_surgical_bpe_tokens: finesse_tokens,
             context_compression_ratio_x100: ratio_x100,
-            deltanet_washout_risk_under_tanking: deltanet_washout,
-            gqa_induction_collision_risk: gqa_collision,
+            deltanet_washout_risk,
+            gqa_collision_risk,
             tactical_prescription: prescription,
         }
     }

@@ -241,17 +241,19 @@ pub fn load_qwen35_deltanet_layer(
         None => None,
     };
 
-    Ok(crate::solvers::deltanet_scrub::DeltaNetGateLayer {
+    let retention = crate::solvers::deltanet_scrub::RetentionSchedule::from_optional_pair(
+        a_log, dt_bias, num_heads,
+    )?;
+    crate::solvers::deltanet_scrub::DeltaNetGateLayer::try_new(
         layer_idx,
         hidden_dim,
         num_heads,
         input_norm_scale,
         w_a_proj,
         w_b_proj,
-        a_log,
-        dt_bias,
+        retention,
         w_z_head_means,
-    })
+    )
 }
 
 /// Load a downstream `Qwen3_5MLP` `SwiGLU` block (`layer_idx`), transposing `mlp.down_proj.weight`.

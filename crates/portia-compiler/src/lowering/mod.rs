@@ -167,20 +167,16 @@ pub(crate) fn assemble_compiled_circuit(
     let mut epistemic_bridges = Vec::with_capacity(bus_meta.len());
     for (bus_id, (bus, pre, axes, reader_count)) in bus_meta {
         let min_matched_qk_gain = pre.codebook.min_matched_qk_gain_for(axes.iter());
-        epistemic_bridges.push(
-            EpistemicBridgeAudit {
-                bridge_name: bus.to_string(),
-                window: bus.window(),
-                axes_stamped: axes.into_iter().collect(),
-                reader_count,
-                min_matched_qk_gain,
-                max_cross_axis_crosstalk: pre.codebook.max_cross_axis_crosstalk,
-                max_wv_leakage: pre.codebook.max_wv_leakage,
-                max_post_bf16_wv_leakage: post_bf16_bus_leaks.get(&bus_id).copied().unwrap_or(0.0),
-                passed: true,
-            }
-            .with_verdict(),
-        );
+        epistemic_bridges.push(EpistemicBridgeAudit {
+            bridge_name: bus.to_string(),
+            window: bus.window(),
+            axes_stamped: axes.into_iter().collect(),
+            reader_count,
+            min_matched_qk_gain,
+            max_cross_axis_crosstalk: pre.codebook.max_cross_axis_crosstalk,
+            max_wv_leakage: pre.codebook.max_wv_leakage,
+            max_post_bf16_wv_leakage: post_bf16_bus_leaks.get(&bus_id).copied().unwrap_or(0.0),
+        });
     }
 
     let (eff_min_pos, eff_max_neg, eff_min_cos) = if any_active_entry {
@@ -190,7 +186,7 @@ pub(crate) fn assemble_compiled_circuit(
         (1.0, -10.0, 1.0)
     };
 
-    let mut receipt = WireBisimulationReceipt {
+    let receipt = WireBisimulationReceipt {
         total_leaves_verified,
         positive_rows_checked: total_pos_checked,
         negative_rows_checked: total_neg_checked,
@@ -200,12 +196,10 @@ pub(crate) fn assemble_compiled_circuit(
         min_positive_chordal_cosine: eff_min_cos,
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
-        bisimulation_holds: false,
         epistemic_bridges: epistemic_bridges.clone(),
         deltanet_controls: deltanet_controls.clone(),
         reflex_clamps: reflex_clamps.clone(),
     };
-    receipt.bisimulation_holds = receipt.compute_acceptance().all_passed();
 
     let manifest = WireCartridgeManifestJson {
         header: Some(WireCartridgeHeader {

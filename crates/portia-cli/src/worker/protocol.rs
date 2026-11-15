@@ -124,8 +124,12 @@ impl MountedCartridgeState {
     }
 }
 
-fn default_worker_mean_natural_token_norm() -> f64 {
-    1.0
+/// Canonical serde default for `mean_natural_token_norm` shared between worker RPC payloads
+/// and compiler weight-geometry input specs.
+pub const DEFAULT_MEAN_NATURAL_TOKEN_NORM: f64 = 1.0;
+
+pub(crate) const fn default_mean_natural_token_norm() -> f64 {
+    DEFAULT_MEAN_NATURAL_TOKEN_NORM
 }
 
 /// Validate an explicitly supplied `--cartridge` JSON path before spawning the worker so missing,
@@ -203,6 +207,14 @@ pub enum WorkerRequest {
         target_layer: Option<usize>,
         #[serde(default)]
         token_ids: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        qk_attn_layers: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deltanet_layers: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        protected_token_ids: Vec<u32>,
+        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+        qk_head_partitions: serde_json::Map<String, serde_json::Value>,
     },
     CapturePayloadActivations {
         wire_prefix: String,
@@ -237,7 +249,7 @@ pub struct WorkerWeightGeometryPayload {
     pub protected_sql_embeddings: Vec<Vec<f64>>,
     #[serde(alias = "final_norm_weight", alias = "model_norm_weight")]
     pub norm_weight: Vec<f64>,
-    #[serde(default = "default_worker_mean_natural_token_norm")]
+    #[serde(default = "default_mean_natural_token_norm")]
     pub mean_natural_token_norm: f64,
     #[serde(default, with = "portia_compiler::wire_layer::keyed_by_layer")]
     pub qk_layer_vectors: portia_compiler::wire_layer::LayerMap<crate::compile::QkLayerVectorsSpec>,
@@ -379,5 +391,8 @@ pub enum WorkerResponse {
     },
     Error {
         message: String,
+    },
+    UnknownOp {
+        op: String,
     },
 }

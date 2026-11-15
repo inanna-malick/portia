@@ -2,16 +2,10 @@
 //! ($\beta_t \to 0$ with post-`bf16` nullspace polish and `RMSNorm`-exact [`DeltaNetControlAudit`]) (`solvers::deltanet_control`).
 
 use crate::error::V2CompilerError;
-use crate::numerics::sod::ChordalAngleRad;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, rms_norm_slice, StateMatrix};
-use crate::solvers::clarabel_ternary::{
-    compile_coupled_ternary_pair, CompiledTernaryPair, CursorPolarity,
-};
-use crate::solvers::deltanet_scrub::{
-    audit_decay_scrub_post_bf16, compile_deltanet_head_partition_scrubber, DeltaNetGateLayer,
-};
-use crate::solvers::V2SolverConfig;
+use crate::solvers::clarabel_ternary::{CompiledTernaryPair, CursorPolarity};
+use crate::solvers::deltanet_scrub::DeltaNetGateLayer;
 use serde::{Deserialize, Serialize};
 
 /// Realized post-`bf16` physical telemetry for a lowered `Organ::DeltaNetControl` leaf.
@@ -29,20 +23,18 @@ pub enum DeltaNetControlAuditKind {
     },
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Receipt audit emitted per lowered `Organ::DeltaNetControl` leaf (evaluated on post-`bf16` weights).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The verdict is computed directly via [`Self::passed`] (`Self::check_passed`); JSON serialization
+/// emits `"passed": self.passed()` and deserialization rejects any explicit `"passed"` boolean that
+/// contradicts [`Self::check_passed`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeltaNetControlAudit {
     pub leaf_label: String,
     pub upstream_mlp_layer: usize,
     pub target_deltanet_layer: usize,
     pub wu_leakage_norm: f64,
     pub detail: DeltaNetControlAuditKind,
-    #[serde(default = "default_true")]
-    pub passed: bool,
 }
 
 impl DeltaNetControlAudit {
@@ -80,18 +72,60 @@ impl DeltaNetControlAudit {
         }
     }
 
+    /// Authoritative pass verdict derived directly from [`Self::check_passed`].
+    #[inline]
     #[must_use]
-    pub fn with_verdict(mut self) -> Self {
-        self.passed = self.check_passed();
-        self
+    pub fn passed(&self) -> bool {
+        self.check_passed()
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CompiledDeltaNetControlPair {
-    pub pair: CompiledTernaryPair,
-    pub target_hat: Vec<f64>,
-    pub audit: DeltaNetControlAudit,
+#[derive(Serialize, Deserialize)]
+struct DeltaNetControlAuditWire {
+    leaf_label: String,
+    upstream_mlp_layer: usize,
+    target_deltanet_layer: usize,
+    wu_leakage_norm: f64,
+    detail: DeltaNetControlAuditKind,
+    #[serde(default)]
+    passed: Option<bool>,
+}
+
+impl Serialize for DeltaNetControlAudit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        DeltaNetControlAuditWire {
+            leaf_label: self.leaf_label.clone(),
+            upstream_mlp_layer: self.upstream_mlp_layer,
+            target_deltanet_layer: self.target_deltanet_layer,
+            wu_leakage_norm: self.wu_leakage_norm,
+            detail: self.detail.clone(),
+            passed: Some(self.passed()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeltaNetControlAudit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = DeltaNetControlAuditWire::deserialize(deserializer)?;
+        let audit = Self {
+            leaf_label: wire.leaf_label,
+            upstream_mlp_layer: wire.upstream_mlp_layer,
+            target_deltanet_layer: wire.target_deltanet_layer,
+            wu_leakage_norm: wire.wu_leakage_norm,
+            detail: wire.detail,
+        };
+        let actual = audit.check_passed();
+        if let Some(claimed) = wire.passed {
+            if claimed != actual {
+                return Err(serde::de::Error::custom(format!(
+                    "DeltaNetControlAudit({:?}) JSON claims passed={claimed}, but check_passed() is {actual}",
+                    audit.leaf_label
+                )));
+            }
+        }
+        Ok(audit)
+    }
 }
 
 /// Synthesize the unit tangent generator and tiered forbidden subspace for `WriteShield`.
@@ -244,82 +278,5 @@ pub fn audit_write_shield_post_bf16(
             max_alpha_crosstalk: max_alpha_xtalk,
             max_unshielded_beta_crosstalk: max_unshielded_b_xtalk,
         },
-        passed: true,
     }
-    .with_verdict()
-}
-
-/// Compile a 2-slot `SO(d)` `DecayScrub` pair and wrap its post-`bf16` [`DeltaNetControlAudit`].
-#[allow(clippy::too_many_arguments)]
-pub fn compile_deltanet_decay_scrub(
-    leaf_label: &str,
-    upstream_mlp_layer: usize,
-    radial_slot_offset: usize,
-    tangential_slot_offset: usize,
-    deltanet: &DeltaNetGateLayer,
-    flush_heads: &[usize],
-    lock_heads: &[usize],
-    angle: ChordalAngleRad,
-    on_cursor_pre_mlp: &StateMatrix,
-    polarities: &[CursorPolarity],
-    pos_residuals: &StateMatrix,
-    off_cursor_pre_mlp: &StateMatrix,
-    q_preserve_gate: Option<&OrthonormalSubspace>,
-    w_u_top_basis: Option<&OrthonormalSubspace>,
-    config: &V2SolverConfig,
-) -> Result<CompiledDeltaNetControlPair, V2CompilerError> {
-    let scrubbed = compile_deltanet_head_partition_scrubber(
-        leaf_label, radial_slot_offset, tangential_slot_offset, deltanet, flush_heads, lock_heads,
-        angle, on_cursor_pre_mlp, polarities, pos_residuals, off_cursor_pre_mlp, q_preserve_gate,
-        w_u_top_basis, config,
-    )?;
-    let (min_flush, max_lock, max_beta, wu_leak) = audit_decay_scrub_post_bf16(
-        deltanet, flush_heads, lock_heads, &scrubbed.pair, on_cursor_pre_mlp, polarities,
-        pos_residuals, w_u_top_basis,
-    );
-    let audit = DeltaNetControlAudit {
-        leaf_label: leaf_label.to_string(),
-        upstream_mlp_layer,
-        target_deltanet_layer: deltanet.layer_idx,
-        wu_leakage_norm: wu_leak,
-        detail: DeltaNetControlAuditKind::DecayScrub {
-            min_flush_head_da: min_flush,
-            max_lock_head_da: max_lock,
-            max_beta_crosstalk: max_beta,
-        },
-        passed: true,
-    }
-    .with_verdict();
-    Ok(CompiledDeltaNetControlPair { pair: scrubbed.pair, target_hat: scrubbed.target_hat, audit })
-}
-
-/// Compile a 2-slot `SO(d)` `WriteShield` pair ($\beta_t \to 0$) with post-`bf16` [`DeltaNetControlAudit`].
-#[allow(clippy::too_many_arguments)]
-pub fn compile_deltanet_write_shield(
-    leaf_label: &str,
-    upstream_mlp_layer: usize,
-    radial_slot_offset: usize,
-    tangential_slot_offset: usize,
-    deltanet: &DeltaNetGateLayer,
-    shield_heads: &[usize],
-    angle: ChordalAngleRad,
-    on_cursor_pre_mlp: &StateMatrix,
-    polarities: &[CursorPolarity],
-    pos_residuals: &StateMatrix,
-    off_cursor_pre_mlp: &StateMatrix,
-    q_preserve_gate: Option<&OrthonormalSubspace>,
-    w_u_top_basis: Option<&OrthonormalSubspace>,
-    config: &V2SolverConfig,
-) -> Result<CompiledDeltaNetControlPair, V2CompilerError> {
-    let (unit_dir, q_forb) =
-        synthesize_write_shield_generator(leaf_label, deltanet, shield_heads, w_u_top_basis)?;
-    let pair = compile_coupled_ternary_pair(
-        leaf_label, radial_slot_offset, tangential_slot_offset, on_cursor_pre_mlp, polarities,
-        pos_residuals, off_cursor_pre_mlp, &unit_dir, angle, q_preserve_gate, Some(&q_forb), config,
-    )?;
-    let audit = audit_write_shield_post_bf16(
-        leaf_label, upstream_mlp_layer, deltanet, shield_heads, &pair, on_cursor_pre_mlp,
-        polarities, pos_residuals, w_u_top_basis,
-    );
-    Ok(CompiledDeltaNetControlPair { pair, target_hat: unit_dir, audit })
 }

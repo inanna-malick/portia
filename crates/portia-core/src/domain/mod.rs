@@ -23,9 +23,9 @@ pub use policy_matrix::{
     generate_compound_policy_matrix, CompoundPolicyMatrix, PolicyClauseKind, PolicyGuardClause,
 };
 pub use scale_bands::{
-    sample_biased_three_band_u64, AstDungeonFloorBand, BiasedScaleBand, CollisionLocus,
-    CombatStrategyClass, DungeonDifficultyBand, HorizonBand, NeedleDepth, NeedleDepthBand,
-    NeedleDepthPosition, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT, SWEET_SPOT_WEIGHT,
+    sample_biased_three_band_u64, BiasedScaleBand, CollisionLocus, CombatStrategyClass,
+    DungeonDifficultyBand, NeedleDepth, NeedleDepthBand, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT,
+    SWEET_SPOT_WEIGHT,
 };
 pub use schema::{
     normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema,

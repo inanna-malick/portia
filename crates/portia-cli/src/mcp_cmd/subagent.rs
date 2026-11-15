@@ -2,7 +2,7 @@
 
 use super::types::{
     CapturedSpanSample, CartridgeSelection, McpServerCliArgs, SpawnSubagentArgs, SubagentId,
-    SubagentRunState, SubagentSpawnReceipt,
+    SubagentRunState, SubagentRunStatus, SubagentSpawnReceipt,
 };
 use super::workspace::open_mcp_session_driver;
 use crate::driver::{EpistemicDomainEnv, LiveSqlSessionDriver};
@@ -73,11 +73,11 @@ impl ManagedSqlSubagent {
             cartridge_selection.as_optional_path(),
         );
         let tables = driver.inspect_schema()?;
-        let source_db_display = driver.backend().source_db_display().as_str().to_string();
-        let working_db_display = driver.backend().working_db_display().as_str().to_string();
+        let source_db_display = driver.backend().source_db_display().clone();
+        let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
         let tui_state = TwoPaneTuiState::new(
-            working_db_display.clone(),
+            working_db_display.as_str().to_string(),
             &normalized_model,
             cart_label.clone(),
             tables.clone(),
@@ -129,7 +129,7 @@ impl ManagedSqlSubagent {
             cartridge: cart_label,
             read_only,
             tables,
-            state: "idle".to_string(),
+            state: SubagentRunStatus::Idle,
         };
 
         let subagent = Self {
@@ -160,7 +160,7 @@ impl ManagedSqlSubagent {
             "working_db_path": self.driver.backend().working_db_display(),
             "isolated_db_copy": self.driver.backend().is_isolated_copy(),
             "read_only": self.driver.is_read_only(),
-            "state": self.state.slug(),
+            "state": self.state.status(),
             "total_tokens_in_kv": self.tui_state.total_context_tokens,
             "task_count": self.task_count,
             "db_version": self.driver.db_version(),
@@ -186,7 +186,7 @@ impl ManagedSqlSubagent {
         Ok(json!({
             "agent_id": self.agent_id,
             "status": "reset",
-            "state": self.state.slug(),
+            "state": self.state.status(),
             "total_tokens_in_kv": 0,
             "db_version": self.driver.db_version(),
         }))

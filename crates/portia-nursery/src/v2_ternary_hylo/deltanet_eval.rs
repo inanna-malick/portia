@@ -122,23 +122,31 @@ impl Qwen35GatedDeltaNetLayer {
                 }
             }
         }
-        DeltaNetGateLayer {
-            layer_idx: self.layer_idx,
-            hidden_dim: self.hidden_dim,
-            num_heads: self.num_heads,
-            input_norm_scale: self.input_norm_scale.clone(),
-            w_a_proj: self.in_proj_a.clone(),
-            w_b_proj: self.in_proj_b.clone(),
-            a_log: Some(self.a_log.clone()),
-            dt_bias: Some(self.dt_bias.clone()),
-            w_z_head_means: StateMatrix::try_new(
+        let retention = portia_compiler::RetentionSchedule::PerHead(
+            portia_compiler::PerHeadDecay::new(
+                self.a_log.clone(),
+                self.dt_bias.clone(),
+                self.num_heads,
+            )
+            .expect("RealDeltaNetLayer validates a_log and dt_bias to num_heads"),
+        );
+        DeltaNetGateLayer::try_new(
+            self.layer_idx,
+            self.hidden_dim,
+            self.num_heads,
+            self.input_norm_scale.clone(),
+            self.in_proj_a.clone(),
+            self.in_proj_b.clone(),
+            retention,
+            StateMatrix::try_new(
                 "w_z_head_means",
                 self.num_heads,
                 self.hidden_dim,
                 wz_means,
             )
             .ok(),
-        }
+        )
+        .expect("RealDeltaNetLayer invariants match DeltaNetGateLayer::try_new")
     }
 
     /// Allocate a zeroed recurrent + `conv1d` state snapshot.

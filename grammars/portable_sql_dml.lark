@@ -1,8 +1,8 @@
-// Dialect-invariant ANSI SQL DML grammar (`SELECT`, `INSERT`, `UPDATE`, `DELETE`)
-// spoken identically across SQLite, PostgreSQL, and MySQL (`ANSI_QUOTES`).
+// Dialect-invariant ANSI SQL DML grammar (SELECT, INSERT, UPDATE, DELETE)
+// spoken identically across SQLite, PostgreSQL, and MySQL (ANSI_QUOTES).
 //
-// Specialized per turn by `portia-sql::grammar_trie` to bind `table_name` and `column_name`
-// strictly to discovered `TableSchema` identifiers (`"..."` double-quoted or simple ASCII).
+// Specialized per turn by portia-sql::grammar_trie to bind table_name and column_name
+// strictly to discovered TableSchema identifiers ("..." double-quoted or simple ASCII).
 
 start		: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) ";"?
 
@@ -12,11 +12,11 @@ select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column
 
 compound_operator : K_UNION K_ALL? | K_INTERSECT | K_EXCEPT
 
-insert_stmt	: with_clause? K_INSERT K_INTO table_name ( "(" column_name ( "," column_name )* ")" )? ( K_VALUES "(" expr ( "," expr )* ")" ( "," "(" expr ( "," expr )* ")" )* | select_stmt )
+insert_stmt	: K_INSERT K_INTO table_name ( "(" column_name ( "," column_name )* ")" )? ( K_VALUES "(" expr ( "," expr )* ")" ( "," "(" expr ( "," expr )* ")" )* | select_stmt )
 
-update_stmt	: with_clause? K_UPDATE table_name K_SET column_name "=" expr ( "," column_name "=" expr )* ( K_WHERE expr )?
+update_stmt	: K_UPDATE table_name K_SET column_name "=" expr ( "," column_name "=" expr )* ( K_WHERE expr )?
 
-delete_stmt	: with_clause? K_DELETE K_FROM table_name ( K_WHERE expr )?
+delete_stmt	: K_DELETE K_FROM table_name ( K_WHERE expr )?
 
 with_clause	: K_WITH K_RECURSIVE? common_table_expression ( "," common_table_expression )*
 
@@ -24,10 +24,10 @@ common_table_expression : table_name ( "(" column_name ( "," column_name )* ")" 
 
 ordering_term	: expr ( K_ASC | K_DESC )?
 
-// Prefix-disjoint non-literal projection rules banning degenerate bare-literal `SELECT 1`,
-// `SELECT 'ok'`, `SELECT NULL`, `SELECT TRUE`, `SELECT -1`, `SELECT (1)`, and `SELECT 1 + 2`
-// while preserving `*`, `t.*`, columns, functions/aggregates, `CASE`, `CAST`, subqueries,
-// `(col + 1)`, `col + 1`, and `1 + col` with zero Earley ambiguity.
+// Prefix-disjoint non-literal projection rules banning degenerate bare-literal SELECT 1,
+// SELECT 'ok', SELECT NULL, SELECT TRUE, SELECT -1, SELECT (1), and SELECT 1 + 2
+// while preserving *, t.*, columns, functions/aggregates, CASE, CAST, subqueries,
+// (col + 1), col + 1, and 1 + col with zero Earley ambiguity.
 result_column	: "*" | table_name "." "*" | proj_expr ( K_AS? column_alias )?
 proj_expr	: proj_or_expr | proj_lit_lhs ( "*" | "/" | "%" | "+" | "-" | "||" ) proj_expr
 proj_lit_lhs	: ( "-" | "+" )* literal_value

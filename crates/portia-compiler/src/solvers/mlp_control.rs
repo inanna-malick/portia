@@ -14,41 +14,7 @@ use crate::solvers::clarabel_ternary::{
     compile_coupled_ternary_pair, CompiledTernaryPair, CursorPolarity,
 };
 use crate::solvers::V2SolverConfig;
-use serde::{Deserialize, Serialize};
-
-fn default_true() -> bool { true }
-
-/// Receipt audit for `Organ::ReflexGateClamp` (evaluated on post-`bf16` 2-slot weights).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReflexClampAudit {
-    pub leaf_label: String,
-    pub upstream_mlp_layer: usize,
-    pub target_mlp_layer: usize,
-    pub clamped_neuron_indices: Vec<usize>,
-    pub mean_gate_delta_on_clamped: f64,
-    pub direct_reflex_dir_leak: f64,
-    pub wu_leakage_norm: f64,
-    pub mean_downstream_reflex_suppression: f64,
-    #[serde(default = "default_true")]
-    pub passed: bool,
-}
-
-impl ReflexClampAudit {
-    /// Verify downstream `SwiGLU` reflex suppression and `W_{U,top}` nullspace leakage bounds.
-    #[must_use]
-    pub fn check_passed(&self) -> bool {
-        !self.clamped_neuron_indices.is_empty()
-            && self.mean_gate_delta_on_clamped.is_finite()
-            && self.direct_reflex_dir_leak.is_finite()
-            && self.wu_leakage_norm.is_finite()
-            && self.wu_leakage_norm < 0.05
-            && self.mean_downstream_reflex_suppression.is_finite()
-            && self.mean_downstream_reflex_suppression > 0.0
-    }
-
-    #[must_use]
-    pub fn with_verdict(mut self) -> Self { self.passed = self.check_passed(); self }
-}
+pub use crate::solvers::mlp_audit::ReflexClampAudit;
 
 #[derive(Debug, Clone)]
 pub struct CompiledReflexClampPair {
@@ -300,9 +266,7 @@ pub fn audit_reflex_gate_clamp_post_bf16(
         direct_reflex_dir_leak,
         wu_leakage_norm,
         mean_downstream_reflex_suppression: reflex_supp_sum / denom,
-        passed: true,
     }
-    .with_verdict()
 }
 
 /// Compile a 2-slot `SO(d)` `ReflexGateClamp` pair with post-`bf16` [`ReflexClampAudit`].

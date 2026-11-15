@@ -269,6 +269,104 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
             ["reset_session", "begin_task", "prefill:Base:False:2", "sample:ModePayload:Read:PayloadBody", "close"],
         )
 
+    def test_quote_aware_close_tag_scanner_ignores_quoted_tags(self) -> None:
+        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>'", "</sql>"))
+        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>';", "</sql>"))
+        self.assertFalse(
+            worker_mod._has_completed_close_tag_outside_literals("SELECT 'it''s </sql> fine';", "</sql>")
+        )
+        self.assertFalse(worker_mod._has_completed_close_tag_outside_literals("   </sql>", "</sql>"))
+        self.assertTrue(
+            worker_mod._has_completed_close_tag_outside_literals("SELECT '</sql>';\n</sql>  ", "</sql>")
+        )
+
+    def test_unknown_op_and_deleted_legacy_ops_return_typed_unknown_op_and_arch_forwarded(self) -> None:
+        class ArchStubEngine:
+            runtime_provenance = {"resolved_model_family": "Qwen/Qwen3.5-0.8B-Base"}
+            _last_step_token_ids = [7]
+
+            def __init__(self) -> None:
+                self.weight_geom_calls: list[dict[str, object]] = []
+
+            def extract_compiler_weight_geometry(
+                self,
+                qk_attn_layers: object = None,
+                deltanet_layers: object = None,
+                *,
+                target_layer: object = None,
+                token_ids: object = None,
+                protected_token_ids: object = None,
+                qk_head_partitions: object = None,
+            ) -> dict[str, object]:
+                self.weight_geom_calls.append(
+                    {
+                        "qk_attn_layers": qk_attn_layers,
+                        "deltanet_layers": deltanet_layers,
+                        "target_layer": target_layer,
+                        "token_ids": token_ids,
+                        "protected_token_ids": protected_token_ids,
+                        "qk_head_partitions": qk_head_partitions,
+                    }
+                )
+                return {"d_model": 8, "base_intermediate_size": 16}
+
+            def close(self) -> None:
+                pass
+
+        stub = ArchStubEngine()
+        rpc_lines = [
+            json.dumps({"op": "step_token", "bank": "Base", "pen": "PayloadPen", "phase": "PayloadBody"}),
+            json.dumps({"op": "capture_activations", "layers": [1], "sequences": []}),
+            json.dumps({"op": "reset_task"}),
+            json.dumps({"op": "bogus_op"}),
+            json.dumps(
+                {
+                    "op": "extract_compiler_weight_geometry",
+                    "target_layer": 22,
+                    "token_ids": [5140, 18104],
+                    "qk_attn_layers": [23],
+                    "deltanet_layers": [21, 22],
+                    "protected_token_ids": [60, 198],
+                    "qk_head_partitions": {"23": {"pos_heads": [0], "neg_heads": [1], "set_heads": [2], "where_heads": [3]}},
+                }
+            ),
+        ]
+        stdout_buf = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["portia_qwen_stdio_worker.py", "--model-path", "Qwen/Qwen3.5-0.8B-Base"]),
+            patch.object(worker_mod, "LiveQwen35Engine", return_value=stub),
+            patch.object(sys, "stdin", io.StringIO("\n".join(rpc_lines) + "\n")),
+            patch.object(sys, "stdout", stdout_buf),
+        ):
+            rc = worker_mod.main()
+        self.assertEqual(rc, 0)
+        responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(
+            responses[:4],
+            [
+                {"status": "unknown_op", "op": "step_token"},
+                {"status": "unknown_op", "op": "capture_activations"},
+                {"status": "unknown_op", "op": "reset_task"},
+                {"status": "unknown_op", "op": "bogus_op"},
+            ],
+        )
+        self.assertEqual(responses[4]["status"], "weight_geometry")
+        self.assertEqual(
+            stub.weight_geom_calls,
+            [
+                {
+                    "qk_attn_layers": [23],
+                    "deltanet_layers": [21, 22],
+                    "target_layer": 22,
+                    "token_ids": [5140, 18104],
+                    "protected_token_ids": [60, 198],
+                    "qk_head_partitions": {
+                        "23": {"pos_heads": [0], "neg_heads": [1], "set_heads": [2], "where_heads": [3]}
+                    },
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

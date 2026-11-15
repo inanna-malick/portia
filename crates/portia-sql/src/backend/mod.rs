@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::{Stream, StreamExt};
+use portia_core::domain::PolicyState;
 use portia_core::StewardAuthState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlparser::ast::ObjectName;
 use sqlparser::parser::Parser as SqlParser;
+use sqlparser::tokenizer::Token;
 
 use crate::engine::SqlWriteOp;
 
@@ -21,6 +23,7 @@ mod governance;
 mod redaction;
 mod row_decode;
 mod sandbox;
+mod sqlite_epoch;
 mod target;
 mod write_error;
 
@@ -127,19 +130,7 @@ impl ProtectedRowMultisetDigest {
 
 impl QualifiedTableRef {
     pub fn from_object_name_for_dialect(name: &ObjectName, dialect: SqlDialectKind) -> std::result::Result<Self, GuardedWriteError> {
-        let map_e = |e: String| GuardedWriteError::InvalidWriteSql(e.strip_prefix("InvalidWriteSQL: ").unwrap_or(&e).to_string());
-        match dialect {
-            SqlDialectKind::Sqlite => Self::from_sqlite_object_name(name, "InvalidWriteSQL").map_err(map_e),
-            SqlDialectKind::Postgres => {
-                let raw = Self::from_object_name(name).map_err(map_e)?;
-                let fold = |idx: usize, s: String| if name.0[idx].quote_style.is_none() { s.to_lowercase() } else { s };
-                Ok(match raw.schema {
-                    Some(sch) => Self { schema: Some(fold(0, sch)), table: fold(1, raw.table) },
-                    None => Self { schema: None, table: fold(0, raw.table) },
-                })
-            }
-            SqlDialectKind::MySql => Self::from_object_name(name).map_err(map_e),
-        }
+        Ok(Self::from_object_name_checked(name, dialect)?)
     }
 
     pub fn parse_expected(expected_table: &str, dialect: SqlDialectKind) -> std::result::Result<Self, GuardedWriteError> {
@@ -147,31 +138,40 @@ impl QualifiedTableRef {
         if trimmed.is_empty() {
             return Err(GuardedWriteError::InvalidWriteSql("expected_table must not be empty".to_string()));
         }
+        let is_bare = |s: &str| {
+            !s.is_empty()
+                && s.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+        };
         let fold = |s: &str| match dialect {
             SqlDialectKind::Sqlite | SqlDialectKind::Postgres => s.to_lowercase(),
             SqlDialectKind::MySql => s.to_string(),
         };
-        if !trimmed.contains('.') && !matches!(trimmed.chars().next(), Some('"' | '`' | '[' | '\'')) {
+        if is_bare(trimmed) {
             return Ok(Self { schema: None, table: fold(trimmed) });
         }
         if let Ok(mut p) = SqlParser::new(dialect.sqlparser_dialect()).try_with_sql(trimmed) {
             if let Ok(idents) = p.parse_multipart_identifier() {
-                let obj = ObjectName(idents);
-                let mut qref = Self::from_object_name(&obj).map_err(|e| GuardedWriteError::InvalidWriteSql(e.strip_prefix("InvalidWriteSQL: ").unwrap_or(&e).to_string()))?;
-                if matches!(dialect, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) {
-                    if let Some(s) = &mut qref.schema {
-                        if obj.0[0].quote_style.is_none() { *s = s.to_lowercase(); }
+                if p.peek_token().token == Token::EOF {
+                    let obj = ObjectName(idents);
+                    let mut qref = Self::from_object_name(&obj)?;
+                    if matches!(dialect, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) {
+                        if let Some(s) = &mut qref.schema {
+                            if obj.0[0].quote_style.is_none() { *s = s.to_lowercase(); }
+                        }
+                        if obj.0[obj.0.len() - 1].quote_style.is_none() {
+                            qref.table = qref.table.to_lowercase();
+                        }
                     }
-                    if obj.0[obj.0.len() - 1].quote_style.is_none() {
-                        qref.table = qref.table.to_lowercase();
-                    }
+                    return Ok(qref);
                 }
-                return Ok(qref);
             }
         }
-        let parts: Vec<&str> = trimmed.split('.').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            return Ok(Self { schema: Some(fold(parts[0])), table: fold(parts[1]) });
+        if let Some((sch, tbl)) = trimmed.split_once('.') {
+            if is_bare(sch) && is_bare(tbl) {
+                return Ok(Self { schema: Some(fold(sch)), table: fold(tbl) });
+            }
         }
         Err(GuardedWriteError::InvalidWriteSql(format!("malformed expected_table `{expected_table}`")))
     }
@@ -183,6 +183,15 @@ impl QualifiedTableRef {
             Some(_) | None => dialect.quote_ident(&self.table),
         }
     }
+
+    #[must_use]
+    pub fn to_sql_qualified(&self, dialect: SqlDialectKind) -> String {
+        self.quoted(dialect)
+    }
+}
+
+pub(crate) fn policy_sql_in_list(literals: &[&str]) -> String {
+    literals.iter().map(|lit| format!("'{}'", lit.replace('\'', "''"))).collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) fn build_steward_tier_count_sql(
@@ -193,6 +202,7 @@ pub(crate) fn build_steward_tier_count_sql(
     where_sql: Option<&str>,
 ) -> String {
     let (cast_txt, cast_int) = (dialect.text_cast_type(), dialect.bigint_cast_type());
+    let (deny_in, ask_in) = (policy_sql_in_list(PolicyState::DENY_SQL_LITERALS), policy_sql_in_list(PolicyState::ASK_SQL_LITERALS));
     let (mut deny_terms, mut ask_terms) = (Vec::with_capacity(policy_cols.len()), Vec::with_capacity(policy_cols.len()));
     for col in policy_cols {
         let col_ref = match alias {
@@ -200,8 +210,8 @@ pub(crate) fn build_steward_tier_count_sql(
             None => dialect.quote_ident(col),
         };
         let norm = format!("UPPER(TRIM(CAST({col_ref} AS {cast_txt})))");
-        deny_terms.push(format!("CASE WHEN {norm} IN ('DENY', '2', 'RED_VETO', 'FORBIDDEN') THEN 1 ELSE 0 END"));
-        ask_terms.push(format!("CASE WHEN {norm} IN ('ASK', '1', 'AMBER_STEWARD', 'STEWARD_REQUIRED') THEN 1 ELSE 0 END"));
+        deny_terms.push(format!("CASE WHEN {norm} IN ({deny_in}) THEN 1 ELSE 0 END"));
+        ask_terms.push(format!("CASE WHEN {norm} IN ({ask_in}) THEN 1 ELSE 0 END"));
     }
     let mut q = format!(
         "SELECT CAST(COALESCE(SUM({}), 0) AS {cast_int}), CAST(COALESCE(SUM({}), 0) AS {cast_int}) FROM {}",
@@ -302,5 +312,6 @@ pub use row_decode::{
     format_sql_blob_cell, LiveSqlxPool,
 };
 pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
+pub use sqlite_epoch::SqliteEpochSnapshot;
 pub use target::{DbTarget, SqlDialectKind};
 pub use write_error::{GuardedWriteError, ReadonlyQueryError};

@@ -81,9 +81,11 @@ fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
     let mlp23 = load_qwen35_downstream_swiglu_block(&snap, 23).unwrap();
     let d = gqa11.hidden_dim;
     assert_eq!(d, 1024);
-    assert!(dn18.a_log.is_some());
-    assert!(dn18.dt_bias.is_some());
-    assert!(dn18.w_z_head_means.is_some());
+    assert!(matches!(
+        dn18.retention(),
+        portia_compiler::RetentionSchedule::PerHead(_)
+    ));
+    assert!(dn18.w_z_head_means().is_some());
 
     // Real streaming randomized top-SVD over the full vocabulary unembedding matrix!
     let q_wu = load_w_u_top_singular_subspace(&snap, 24).unwrap();
@@ -295,7 +297,7 @@ fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
         WireCartridgeManifestJson::from_json_str(&out.manifest.to_json_compact().unwrap()).unwrap();
     let rcpt = parsed.bisimulation_receipt.as_ref().unwrap();
     assert!(
-        rcpt.bisimulation_holds,
+        rcpt.bisimulation_holds(),
         "acc={:?} rcpt={rcpt:#?}",
         rcpt.compute_acceptance()
     );

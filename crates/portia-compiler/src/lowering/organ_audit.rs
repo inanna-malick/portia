@@ -87,21 +87,17 @@ pub(crate) fn run_post_bf16_pending_audit(
                     &cap.pos_residuals,
                     geom.w_u_top_basis.as_ref(),
                 );
-            deltanet_audits.push(
-                DeltaNetControlAudit {
-                    leaf_label: rule_name,
-                    upstream_mlp_layer: host_mlp_layer,
-                    target_deltanet_layer: dn_layer,
-                    wu_leakage_norm,
-                    detail: DeltaNetControlAuditKind::DecayScrub {
-                        min_flush_head_da,
-                        max_lock_head_da,
-                        max_beta_crosstalk,
-                    },
-                    passed: true,
-                }
-                .with_verdict(),
-            );
+            deltanet_audits.push(DeltaNetControlAudit {
+                leaf_label: rule_name,
+                upstream_mlp_layer: host_mlp_layer,
+                target_deltanet_layer: dn_layer,
+                wu_leakage_norm,
+                detail: DeltaNetControlAuditKind::DecayScrub {
+                    min_flush_head_da,
+                    max_lock_head_da,
+                    max_beta_crosstalk,
+                },
+            });
         }
         PendingOrganAudit::WriteShield {
             rule_name,

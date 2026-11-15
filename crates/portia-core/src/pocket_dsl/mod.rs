@@ -11,7 +11,6 @@ mod combinators;
 mod expr;
 mod simplify_rules;
 mod specialize;
-mod trace_diff;
 
 #[cfg(test)]
 mod tests;
@@ -25,4 +24,3 @@ pub use combinators::{
 };
 pub use expr::{RegimeEvaluation, RegimeExpr, RegimeExprFrame};
 pub use simplify_rules::{partition_states_by_guard, GuardedModeRule, GuardedRuleStateBinding};
-pub use trace_diff::{DivergenceClassification, ExtractedDslObligation};

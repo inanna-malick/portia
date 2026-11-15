@@ -14,11 +14,8 @@ pub const COMPOSER_PLACEHOLDER: &str =
 #[must_use]
 pub fn db_basename(db_path: &str) -> &str {
     let trimmed = db_path.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == ":memory:" {
         return ":memory:";
-    }
-    if trimmed == ":memory:" || trimmed.starts_with("rust_ast::") {
-        return trimmed;
     }
     Path::new(trimmed)
         .file_name()

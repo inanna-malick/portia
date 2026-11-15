@@ -224,7 +224,12 @@ proptest! {
         let compiled = compile_circuit(&expr, &reg, &geom).unwrap();
         prop_assert_eq!(compiled.allocated.len(), 1);
         prop_assert_eq!(compiled.allocated[0].rel_slot_hi - compiled.allocated[0].rel_slot_lo, 2);
-        prop_assert!(compiled.manifest.bisimulation_receipt.as_ref().unwrap().bisimulation_holds);
+        prop_assert!(compiled
+            .manifest
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .bisimulation_holds());
 
         let orient_key = portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk);
         let wire_entry = &compiled.manifest.banks[&orient_key][&LayerIndex::new(22)][0];

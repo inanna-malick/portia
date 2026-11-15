@@ -65,7 +65,9 @@ fn append(name: &str) -> CheckpointPatchPlan {
     plan.insert_edit(
         name,
         TensorEdit::AppendRows2D {
-            fill: RowFill::Zeros { added_rows: 1 },
+            fill: RowFill::Zeros {
+                added_rows: std::num::NonZeroUsize::new(1).unwrap(),
+            },
         },
     )
     .unwrap();
@@ -107,7 +109,11 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
         let mut plan = append("a");
         plan.output_strategy = strategy;
         let receipt = apply_checkpoint_patch(&input, &output, &plan).unwrap();
-        assert!(receipt.sharded);
+        assert_eq!(
+            receipt.topology,
+            safetensors_surgeon::CheckpointTopology::ShardedIndex
+        );
+        assert!(receipt.topology.is_sharded());
         assert_eq!(receipt.total_input_tensor_bytes, 8);
         assert_eq!(receipt.total_tensor_bytes, 12);
         assert_eq!(receipt.tensor_byte_delta, 4);
@@ -575,7 +581,15 @@ proptest! {
         for (bucket,tensors) in &groups { shard(&input,&format!("part-{bucket}.safetensors"),tensors,None); }
         index(&input, weights.clone().into());
         let mut plan=CheckpointPatchPlan::default();
-        plan.insert_edit("tensor_0",TensorEdit::AppendCols2D { fill:ColFill::Zeros { added_cols:added } }).unwrap();
+        plan.insert_edit(
+            "tensor_0",
+            TensorEdit::AppendCols2D {
+                fill: ColFill::Zeros {
+                    added_cols: std::num::NonZeroUsize::new(added).unwrap(),
+                },
+            },
+        )
+        .unwrap();
         let receipt=apply_checkpoint_patch(&input,&output,&plan).unwrap();
         let first=&originals["tensor_0"];
         let delta=first.1*added*if first.0==Dtype::F32 {4}else{2};
@@ -681,7 +695,7 @@ fn lowered_mlp_validates_zero_filled_layers_and_widens_all_projections() {
             up_rows: vec![2.; 64],
             down_cols: vec![3.; 64],
         }],
-        uniform_across_all_layers: true,
+        layer_scope: safetensors_surgeon::MlpWideningScope::UniformAllLayers,
         output_strategy: OutputStrategy::default(),
     }
     .into_patch_plan()
@@ -739,7 +753,7 @@ fn official_bit_count_overflow_is_rejected_before_staging() {
         "w",
         TensorEdit::AppendRows2D {
             fill: RowFill::Zeros {
-                added_rows: usize::MAX / 32 + 1,
+                added_rows: std::num::NonZeroUsize::new(usize::MAX / 32 + 1).unwrap(),
             },
         },
     )

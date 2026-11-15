@@ -271,7 +271,7 @@ impl TwoPaneTuiState {
             route: turn.route,
             plan: turn.plan.clone(),
             payload: turn.payload.clone(),
-            single_pen_verified: single_pen_ok,
+            single_pen_verified: super::state::PenScheduleVerification::from_check(single_pen_ok),
         });
         for (idx, span) in turn.spans.iter().enumerate() {
             self.record_pen_span_record(turn_index, idx, span);
@@ -285,7 +285,7 @@ impl TwoPaneTuiState {
             route: RouteTag::ToDatabase,
             plan: String::new(),
             payload: String::new(),
-            single_pen_verified: true,
+            single_pen_verified: super::state::PenScheduleVerification::Pending,
         });
         self.left_viewport = PaneScrollViewport::new_follow_tail();
         self.right_viewport = PaneScrollViewport::new_follow_tail();
@@ -338,6 +338,7 @@ impl TwoPaneTuiState {
         turn: &CompletedRelayTurn,
     ) {
         let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans).is_ok();
+        let verification = super::state::PenScheduleVerification::from_check(single_pen_ok);
         if let Some(InteractionItem::AssistantTurn {
             mode,
             route,
@@ -358,7 +359,7 @@ impl TwoPaneTuiState {
             *route = turn.route;
             *plan = turn.plan.clone();
             *payload = turn.payload.clone();
-            *single_pen_verified = single_pen_ok;
+            *single_pen_verified = verification;
         } else {
             self.interactions.push(InteractionItem::AssistantTurn {
                 turn_index,
@@ -366,7 +367,7 @@ impl TwoPaneTuiState {
                 route: turn.route,
                 plan: turn.plan.clone(),
                 payload: turn.payload.clone(),
-                single_pen_verified: single_pen_ok,
+                single_pen_verified: verification,
             });
         }
 

@@ -398,7 +398,7 @@ for line in sys.stdin:
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
     else:
-        resp = {"status": "error", "message": f"unknown op {op}"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#,
@@ -514,7 +514,7 @@ for line in sys.stdin:
             time.sleep(0.025)
             resp = {"status": "sampled_token", "token_id": 2001, "token_piece": "word "}
     else:
-        resp = {"status": "error", "message": f"unknown op {op}"}
+        resp = {"status": "unknown_op", "op": str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "#,
@@ -565,6 +565,17 @@ for line in sys.stdin:
         })
     });
     assert!(!cancelled_snap.is_streaming);
+    assert!(
+        cancelled_snap.context_spans.is_empty(),
+        "rollback_streaming_turn must clear KV context_spans when worker KV is reset"
+    );
+    assert!(
+        !cancelled_snap
+            .interactions
+            .iter()
+            .any(|it| matches!(it, InteractionItem::AssistantTurn { .. })),
+        "rollback_streaming_turn must remove aborted in-flight AssistantTurn"
+    );
 
     actor.shutdown();
     let _ = std::fs::remove_file(db_path);

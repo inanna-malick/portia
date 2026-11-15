@@ -101,18 +101,6 @@ pub struct PenSpanRecord {
 }
 
 impl PenSpanRecord {
-    /// Resolved producer bank executed by the worker (`None` on `HarnessPen` prefill spans).
-    #[must_use]
-    pub const fn resolved_producer_bank(&self) -> Option<CartridgeBank> {
-        self.producer_bank
-    }
-
-    /// Resolved consumer bank executed by the worker when forwarding tokens into KV/DeltaNet state.
-    #[must_use]
-    pub const fn resolved_consumer_bank(&self) -> CartridgeBank {
-        self.consumer_bank
-    }
-
     /// Canonical requested producer bank for this span's phase and `turn_mode` before manifest resolution.
     #[must_use]
     pub const fn requested_producer_bank(&self, turn_mode: Mode) -> Option<CartridgeBank> {
@@ -161,15 +149,6 @@ impl PenSpanRecord {
             _ => None,
         }
     }
-
-    /// `(requested, resolved)` consumer [`BankMount`] for this span.
-    #[must_use]
-    pub fn consumer_mount(&self, turn_mode: Mode) -> BankMount {
-        BankMount {
-            requested: self.requested_consumer_bank(turn_mode),
-            resolved: self.consumer_bank,
-        }
-    }
 }
 
 /// Executable two-phase handoff decision produced by [`super::RelayMachine::plan_sampled_trunk_token`]
@@ -198,14 +177,6 @@ impl PlannedTrunkStep {
         BankMount {
             requested: self.requested_producer_bank,
             resolved: self.producer_bank,
-        }
-    }
-
-    #[must_use]
-    pub const fn consume_mount(&self) -> BankMount {
-        BankMount {
-            requested: self.requested_consume_bank,
-            resolved: self.consume_bank,
         }
     }
 }

@@ -40,7 +40,8 @@ pub use proptest_support::{
     dimension_biased_strategy, roguelite_stress_vector_strategy, RogueliteStressStrategy,
 };
 pub use stress_vector::{
-    count_empirical_json_bpe_tokens, CombatStrategyAssessment, RogueliteStressVector,
+    count_empirical_json_bpe_tokens, CombatStrategyAssessment, DeltaNetWashoutRisk,
+    GqaCollisionRisk, RogueliteStressVector,
 };
 pub use swarm::{char_hamming_distance, generate_identifier_swarm, IdentifierSwarm};
 pub use value_tree::{sample_biased_roguelite_stress_vector, RogueliteValueTree};

@@ -3,19 +3,6 @@
 use serde::{Deserialize, Serialize};
 use sqlparser::dialect::SQLiteDialect;
 
-/// Sorted list of additional SQLite 3.25+ window/upsert/returning & boolean literal keywords
-/// that must be double-quoted when rendered in identifier position so both SQLite and `sqlparser`
-/// parse them unambiguously as identifiers rather than keywords or boolean/temporal literals.
-const SQLITE_EXTRA_QUOTED_KEYWORDS: &[&str] = &[
-    "abort", "action", "after", "always", "attach", "before", "begin", "cascade", "conflict",
-    "current", "deferred", "detach", "do", "each", "exclude", "exclusive", "fail", "false",
-    "filter", "first", "following", "generated", "glob", "groups", "immediate", "indexed",
-    "initially", "instead", "last", "materialized", "match", "no", "nothing", "nulls", "of",
-    "others", "over", "partition", "plan", "pragma", "preceding", "query", "range", "reindex",
-    "returning", "row", "rows", "temp", "temporary", "ties", "true", "unbounded", "vacuum",
-    "view", "virtual", "window", "within", "without",
-];
-
 /// Structured SQL identifier preserving exact raw spelling (`name` without `.trim()`) and
 /// delimiter quote metadata (`quoted`), with canonical SQLite double-quote rendering (`""` escape).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -58,22 +45,9 @@ impl SqlIdent {
         }
     }
 
-    /// Return `true` if `name` (exact spelling, without `.trim()`) matches a SQLite keyword or
-    /// boolean/temporal literal keyword.
-    pub fn is_sqlite_keyword(name: &str) -> bool {
-        if !name.is_ascii() {
-            return false;
-        }
-        let low = name.to_ascii_lowercase();
-        let s = low.as_str();
-        crate::grammar_trie::PORTABLE_SQL_RESERVED_KEYWORDS
-            .binary_search(&s)
-            .is_ok()
-            || SQLITE_EXTRA_QUOTED_KEYWORDS.binary_search(&s).is_ok()
-    }
-
-    /// Return `true` when `name` cannot be rendered safely as a bare unquoted SQLite identifier
-    /// (empty string, leading digit, whitespace, punctuation, or SQLite keyword).
+    /// Return `true` when `name` cannot be rendered safely as a bare unquoted portable SQL
+    /// identifier (empty string, leading digit, whitespace, punctuation, or reserved keyword in
+    /// [`crate::grammar_trie::PORTABLE_SQL_RESERVED_KEYWORDS`]).
     pub fn needs_quoting(name: &str) -> bool {
         let mut chars = name.chars();
         let Some(first) = chars.next() else {
@@ -91,7 +65,7 @@ impl SqlIdent {
         if !valid_rest {
             return true;
         }
-        Self::is_sqlite_keyword(name)
+        name.is_ascii() && crate::grammar_trie::is_portable_sql_reserved_keyword(name)
     }
 
     /// Render this identifier as valid SQLite SQL, wrapping in double quotes and escaping internal

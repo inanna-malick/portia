@@ -152,3 +152,136 @@ fn open_session_isolates_wal_sqlite_via_vacuum_into_and_never_falls_back_from_re
         assert!(!msg.contains("fake_secret") && !msg.contains("encoded_key_secret"), "{msg}");
     }
 }
+
+#[test]
+fn dialect_aware_governance_preserves_case_distinct_tables_on_postgres_and_mysql() {
+    use std::collections::BTreeMap;
+    use crate::engine::QualifiedTableRef;
+    use super::governance::{build_governed_specs, find_target_spec, verify_protected_snapshots, SnapshotMap};
+    use super::target::SqlDialectKind;
+    use super::{GuardedWriteError, ProtectedRowMultisetDigest};
+    use portia_core::StewardAuthState;
+
+    for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        let grouped = BTreeMap::from([
+            (("public".to_string(), "Foo".to_string()), vec!["id".to_string(), "policy".to_string()]),
+            (("public".to_string(), "foo".to_string()), vec!["id".to_string(), "policy".to_string()]),
+        ]);
+        let specs = build_governed_specs(dialect, grouped, &["policy".to_string()]);
+        assert_eq!(specs.len(), 2);
+        let upper_ref = QualifiedTableRef { schema: Some("public".to_string()), table: "Foo".to_string() };
+        let lower_ref = QualifiedTableRef { schema: Some("public".to_string()), table: "foo".to_string() };
+        assert_eq!(find_target_spec(&specs, &upper_ref).unwrap().table, "Foo");
+        assert_eq!(find_target_spec(&specs, &lower_ref).unwrap().table, "foo");
+
+        let mut deny_d = ProtectedRowMultisetDigest::default();
+        deny_d.insert([0xAA; 32]);
+        let empty = ProtectedRowMultisetDigest::default();
+        let before: SnapshotMap = BTreeMap::from([
+            (specs[0].snapshot_key(), (specs[0].clone(), deny_d, empty)),
+            (specs[1].snapshot_key(), (specs[1].clone(), empty, empty)),
+        ]);
+        assert_eq!(before.len(), 2, "{dialect} must not collapse `Foo` and `foo` into one SnapshotMap key");
+        let after_mutated_upper: SnapshotMap = BTreeMap::from([
+            (specs[0].snapshot_key(), (specs[0].clone(), empty, empty)),
+            (specs[1].snapshot_key(), (specs[1].clone(), empty, empty)),
+        ]);
+        let err = verify_protected_snapshots(&before, &after_mutated_upper, StewardAuthState::Granted).unwrap_err();
+        assert!(matches!(err, GuardedWriteError::StewardRowDenied { ref table } if table == "public.Foo"), "{err:?}");
+    }
+
+    let sq_specs = build_governed_specs(
+        SqlDialectKind::Sqlite,
+        BTreeMap::from([(("main".to_string(), "Foo".to_string()), vec!["id".to_string(), "policy".to_string()])]),
+        &["policy".to_string()],
+    );
+    assert_eq!(sq_specs[0].snapshot_key(), ("main".to_string(), "foo".to_string()));
+    assert!(find_target_spec(&sq_specs, &QualifiedTableRef { schema: Some("main".to_string()), table: "foo".to_string() }).is_some());
+}
+
+#[test]
+fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_sqlite() {
+    use crate::engine::{
+        parse_single_write_qualified_target_and_op_for_dialect,
+        parse_single_write_statement_target_and_op, QualifiedTableRef, SqlAstError,
+        SqlObjectNameError, SqlWriteOp,
+    };
+    use super::governance::{verify_resolved_target_and_scope, WriteTxArgs};
+    use super::target::{validate_write_sql_qualified, DbTarget, SqlDialectKind};
+    use super::{GuardedWriteError, SqlxMultiDbBackend};
+    use portia_core::StewardAuthState;
+
+    for (dialect, default_sch) in [(SqlDialectKind::Postgres, "public"), (SqlDialectKind::MySql, "app")] {
+        for (sql, exp_sch, exp_tbl) in [
+            ("UPDATE \"Items\" SET v = 1 WHERE id = 1", None, "Items"),
+            ("UPDATE \"Sales\".\"Items\" SET v = 1 WHERE id = 1", Some("Sales"), "Items"),
+            ("UPDATE \"Sales\".\"order\" SET v = 1 WHERE id = 1", Some("Sales"), "order"),
+            ("UPDATE \"order\" SET v = 1 WHERE id = 1", None, "order"),
+        ] {
+            let (qref, op) = parse_single_write_qualified_target_and_op_for_dialect(sql, dialect).unwrap();
+            assert_eq!((qref.schema.as_deref(), qref.table.as_str(), op), (exp_sch, exp_tbl, SqlWriteOp::Update));
+            let (wire, wop) = parse_single_write_statement_target_and_op(sql).unwrap();
+            assert_eq!(wop, SqlWriteOp::Update);
+            for encoded in [wire, qref.to_sql_qualified(dialect)] {
+                let parsed_exp = QualifiedTableRef::parse_expected(&encoded, dialect).unwrap();
+                let (stmt_ref, _, probe) = validate_write_sql_qualified(dialect, sql, wop).unwrap();
+                let args = WriteTxArgs {
+                    sql, stmt_ref: &stmt_ref, expected_ref: &parsed_exp, scope_probe: &probe,
+                    max_write_rows: 8, policy_cols: &[], auth: StewardAuthState::NotRequired, cancel_flag: None,
+                };
+                let resolved = verify_resolved_target_and_scope(dialect, default_sch, &args).unwrap();
+                assert_eq!((resolved.schema.as_deref(), resolved.table.as_str()), (Some(exp_sch.unwrap_or(default_sch)), exp_tbl));
+            }
+        }
+
+        let (stmt_ref, _, probe) = validate_write_sql_qualified(dialect, "UPDATE \"Items\" SET v = 1", SqlWriteOp::Update).unwrap();
+        let wrong_case = QualifiedTableRef::parse_expected("items", dialect).unwrap();
+        let mismatch = WriteTxArgs {
+            sql: "UPDATE \"Items\" SET v = 1", stmt_ref: &stmt_ref, expected_ref: &wrong_case, scope_probe: &probe,
+            max_write_rows: 8, policy_cols: &[], auth: StewardAuthState::NotRequired, cancel_flag: None,
+        };
+        assert!(matches!(verify_resolved_target_and_scope(dialect, default_sch, &mismatch), Err(GuardedWriteError::InvalidWriteSql(_))));
+
+        assert!(parse_single_write_qualified_target_and_op_for_dialect("INSERT INTO sqlite_audit_log VALUES (1)", dialect).is_ok());
+        for bad in ["\"Items\" trailing", "\"Sales\".\"Items\" trailing", "items trailing", ""] {
+            assert!(QualifiedTableRef::parse_expected(bad, dialect).is_err(), "{bad} must fail closed");
+        }
+    }
+
+    let sq_err = parse_single_write_qualified_target_and_op_for_dialect("INSERT INTO sqlite_audit_log VALUES (1)", SqlDialectKind::Sqlite).unwrap_err();
+    assert!(matches!(sq_err, SqlAstError::InvalidWriteSql(msg) if msg.contains(&SqlObjectNameError::SystemTableNotWritable("sqlite_audit_log".into()).to_string())));
+
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup("CREATE TABLE \"Items\"(id INTEGER PRIMARY KEY, v INTEGER, policy TEXT); INSERT INTO \"Items\" VALUES (1, 10, 'ALLOW');").unwrap();
+    let (qref, op) = parse_single_write_qualified_target_and_op_for_dialect("UPDATE \"Items\" SET v = 20 WHERE id = 1", SqlDialectKind::Sqlite).unwrap();
+    let out = db.execute_guarded_write_qualified("UPDATE \"Items\" SET v = 20 WHERE id = 1", &qref, op, 8, &["policy".into()], StewardAuthState::NotRequired, None).unwrap();
+    assert_eq!((out.rows_affected, out.target_table.as_str()), (1, "\"Items\""));
+}
+
+#[test]
+fn append_view_schemas_and_lark_specialize_preserve_mixed_case_tables() {
+    use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;
+    use crate::relational_ast::{ColumnSchema, TableSchema};
+    use super::discovery::append_view_schemas;
+    use super::target::SqlDialectKind;
+    use portia_core::{ColumnConstraint, GrammarCartridgeSpec, Mode};
+
+    let base = TableSchema::new("Items", vec![ColumnSchema::with_cid(0, "ID", "INTEGER", ColumnConstraint::from_pk_and_notnull(true, true))]);
+    let view_rows = vec![("items".to_string(), "id".to_string(), "INTEGER".to_string(), false)];
+    for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        let mut tables = vec![base.clone()];
+        append_view_schemas(&mut tables, view_rows.clone(), dialect);
+        assert_eq!(tables.len(), 2, "{dialect} must retain lowercase view `items` alongside base table `Items`");
+    }
+    let mut sq_tables = vec![base.clone()];
+    append_view_schemas(&mut sq_tables, view_rows, SqlDialectKind::Sqlite);
+    assert_eq!(sq_tables.len(), 1, "SQLite view deduplication remains ASCII case-insensitive");
+
+    let mut both = vec![base];
+    append_view_schemas(&mut both, vec![("items".into(), "id".into(), "INTEGER".into(), false)], SqlDialectKind::Postgres);
+    let GrammarCartridgeSpec::LarkGrammar(lark) = compile_portable_lark_grammar_for_schemas(&both, Mode::Read) else {
+        panic!("expected LarkGrammar");
+    };
+    assert!(lark.contains("\\\"(?:Items|items)\\\"") && lark.contains("(?i:items)"), "{lark}");
+    assert!(!lark.contains("(?i:Items"), "mixed-case `Items` must not be emitted unquoted: {lark}");
+}

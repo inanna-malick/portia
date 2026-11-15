@@ -104,6 +104,22 @@ impl TryFrom<StagePlanWire> for GarakStagePlan {
     type Error = GarakSolverError;
 
     fn try_from(wire: StagePlanWire) -> Result<Self, Self::Error> {
+        if wire.x_lang_nuisance.as_ref().is_some_and(Vec::is_empty) {
+            return Err(invalid(
+                "x_lang_nuisance",
+                "supplied x_lang_nuisance must be non-empty".to_string(),
+            ));
+        }
+        if wire
+            .upstream_x_lang_nuisance
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(invalid(
+                "upstream_x_lang_nuisance",
+                "supplied upstream_x_lang_nuisance must be non-empty".to_string(),
+            ));
+        }
         let stance = StageInput {
             splits: wire.splits,
             x_lang_nuisance: wire.x_lang_nuisance,
@@ -112,7 +128,10 @@ impl TryFrom<StagePlanWire> for GarakStagePlan {
             GarakCircuitTopology::SingleLayerStance => {
                 // `P2-A6`: upstream pointer splits on a single-layer run used to be built,
                 // validated, and thrown away. They are now unrepresentable.
-                if !wire.upstream_splits.is_empty() || wire.gqa_layer.is_some() {
+                if !wire.upstream_splits.is_empty()
+                    || wire.upstream_x_lang_nuisance.is_some()
+                    || wire.gqa_layer.is_some()
+                {
                     return Err(invalid(
                         "upstream_splits",
                         "upstream pointer inputs require `circuit_topology.kind = \
@@ -133,6 +152,15 @@ impl TryFrom<StagePlanWire> for GarakStagePlan {
                     return Err(invalid(
                         "upstream_splits",
                         "TwoStagePointerThenStance requires upstream_splits at L_1".to_string(),
+                    ));
+                }
+                if stance.x_lang_nuisance.is_some() != wire.upstream_x_lang_nuisance.is_some() {
+                    return Err(invalid(
+                        "upstream_x_lang_nuisance",
+                        "TwoStagePointerThenStance requires stage-coherent cross-lingual nuisance \
+                         auditing (supply both `x_lang_nuisance` and `upstream_x_lang_nuisance`, \
+                         or omit both)"
+                            .to_string(),
                     ));
                 }
                 Ok(Self::TwoStage {

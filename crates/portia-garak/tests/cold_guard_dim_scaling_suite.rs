@@ -147,7 +147,7 @@ fn one_relative_ceiling_holds_at_every_sweep_width() {
         }
         let (_, receipt, _) = outcome
             .unwrap_or_else(|e| panic!("d={d}: scaled ceiling must absorb the √d growth: {e}"));
-        assert!(receipt.guard_within_threshold, "d={d}");
+        assert!(receipt.guard_within_threshold(), "d={d}");
         assert_eq!(receipt.max_bg_rss_leakage, cold_guard_ceiling(d, base), "d={d}");
         assert!(guard > base, "d={d}");
     }

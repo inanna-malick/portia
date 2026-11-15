@@ -99,7 +99,7 @@ fn bench_conic_and_full_lowering() {
         WireCartridgeManifestJson::from_json_str(&out.manifest.to_json_pretty().unwrap()).unwrap();
     rt.verify_schema_integrity().unwrap();
     let rcpt = rt.bisimulation_receipt.as_ref().unwrap();
-    assert!(rcpt.bisimulation_holds);
+    assert!(rcpt.bisimulation_holds());
     println!(
         "  12-leaf Circuit lowering + regalloc + bf16 bisimulation: {prog_ms:.2} ms (min_pos={:.2}, max_neg={:.2})",
         rcpt.min_positive_gate_pre_silu, rcpt.max_negative_gate_pre_silu
@@ -138,9 +138,12 @@ fn inspect_cached_qwen08b(snap: &Path) {
 
     let dn18 = load_qwen35_deltanet_layer(snap, 18).unwrap();
     println!(
-        "  L18 DeltaNet loaded: heads={}, has_a_log={}",
-        dn18.num_heads,
-        dn18.a_log.is_some()
+        "  L18 DeltaNet loaded: heads={}, has_per_head_decay={}",
+        dn18.num_heads(),
+        matches!(
+            dn18.retention(),
+            portia_compiler::RetentionSchedule::PerHead(_)
+        )
     );
 
     let ds = load_qwen35_downstream_swiglu_block(snap, 23).unwrap();

@@ -16,6 +16,7 @@ pub mod workspace;
 pub use server::McpFleetServer;
 pub use types::{
     CapturedSpanSample, CartridgeSelection, McpServerCliArgs, MountedCartridgeState, SubagentId,
+    SubagentRunStatus, SubagentSpawnReceipt, SubagentTurnTraceEntry, WireRouteOpenTag,
 };
 
 use anyhow::Result;

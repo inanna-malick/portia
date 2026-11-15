@@ -184,7 +184,9 @@ impl ReceiptAcceptanceSummary {
 }
 
 pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> ReceiptAcceptanceSummary {
-    let rows_ok = r.positive_rows_checked > 0 && r.negative_rows_checked > 0;
+    let rows_ok = r.total_leaves_verified > 0
+        && r.positive_rows_checked > 0
+        && r.negative_rows_checked > 0;
     let finite_gates = r.min_positive_gate_pre_silu.is_finite()
         && r.max_negative_gate_pre_silu.is_finite()
         && r.min_positive_chordal_cosine.is_finite();
@@ -217,8 +219,89 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         gates_ok,
         leak_ok,
         mode_decode_ok,
-        epistemic_bridges_ok: r.epistemic_bridges.iter().all(|a| a.passed && a.check_passed()),
-        deltanet_controls_ok: r.deltanet_controls.iter().all(|a| a.passed && a.check_passed()),
-        reflex_clamps_ok: r.reflex_clamps.iter().all(|a| a.passed && a.check_passed()),
+        epistemic_bridges_ok: r
+            .epistemic_bridges
+            .iter()
+            .all(crate::ir::EpistemicBridgeAudit::passed),
+        deltanet_controls_ok: r
+            .deltanet_controls
+            .iter()
+            .all(crate::solvers::deltanet_control::DeltaNetControlAudit::passed),
+        reflex_clamps_ok: r
+            .reflex_clamps
+            .iter()
+            .all(crate::solvers::mlp_control::ReflexClampAudit::passed),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBisimulationReceiptWire {
+    total_leaves_verified: usize,
+    positive_rows_checked: usize,
+    negative_rows_checked: usize,
+    min_positive_gate_pre_silu: f64,
+    max_negative_gate_pre_silu: f64,
+    max_negative_swiglu_leak_l2: f64,
+    min_positive_chordal_cosine: f64,
+    #[serde(flatten)]
+    mode_decode: ModeDecodeAudit,
+    residual_source: ResidualSource,
+    #[serde(default)]
+    bisimulation_holds: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    epistemic_bridges: Vec< crate::ir::EpistemicBridgeAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deltanet_controls: Vec<crate::solvers::deltanet_control::DeltaNetControlAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reflex_clamps: Vec<crate::solvers::mlp_control::ReflexClampAudit>,
+}
+
+impl Serialize for WireBisimulationReceipt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WireBisimulationReceiptWire {
+            total_leaves_verified: self.total_leaves_verified,
+            positive_rows_checked: self.positive_rows_checked,
+            negative_rows_checked: self.negative_rows_checked,
+            min_positive_gate_pre_silu: self.min_positive_gate_pre_silu,
+            max_negative_gate_pre_silu: self.max_negative_gate_pre_silu,
+            max_negative_swiglu_leak_l2: self.max_negative_swiglu_leak_l2,
+            min_positive_chordal_cosine: self.min_positive_chordal_cosine,
+            mode_decode: self.mode_decode,
+            residual_source: self.residual_source,
+            bisimulation_holds: Some(self.bisimulation_holds()),
+            epistemic_bridges: self.epistemic_bridges.clone(),
+            deltanet_controls: self.deltanet_controls.clone(),
+            reflex_clamps: self.reflex_clamps.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WireBisimulationReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WireBisimulationReceiptWire::deserialize(deserializer)?;
+        let rcpt = Self {
+            total_leaves_verified: wire.total_leaves_verified,
+            positive_rows_checked: wire.positive_rows_checked,
+            negative_rows_checked: wire.negative_rows_checked,
+            min_positive_gate_pre_silu: wire.min_positive_gate_pre_silu,
+            max_negative_gate_pre_silu: wire.max_negative_gate_pre_silu,
+            max_negative_swiglu_leak_l2: wire.max_negative_swiglu_leak_l2,
+            min_positive_chordal_cosine: wire.min_positive_chordal_cosine,
+            mode_decode: wire.mode_decode,
+            residual_source: wire.residual_source,
+            epistemic_bridges: wire.epistemic_bridges,
+            deltanet_controls: wire.deltanet_controls,
+            reflex_clamps: wire.reflex_clamps,
+        };
+        let actual = rcpt.bisimulation_holds();
+        if let Some(claimed) = wire.bisimulation_holds {
+            if claimed != actual {
+                return Err(serde::de::Error::custom(format!(
+                    "WireBisimulationReceipt JSON claims bisimulation_holds={claimed}, but compute_acceptance().all_passed() is {actual}"
+                )));
+            }
+        }
+        Ok(rcpt)
     }
 }

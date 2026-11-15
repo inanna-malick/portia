@@ -22,9 +22,15 @@ pub(crate) struct PlannedRewrite {
     pub payload_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestinationInit {
+    CreateViaRename,
+    PopulateExistingEmptyDir,
+}
+
 pub(crate) struct Preflight {
     pub output_dir: PathBuf,
-    pub output_existed: bool,
+    pub destination_init: DestinationInit,
     pub shards: Vec<Shard>,
     pub index: Option<Value>,
     pub config: Option<Value>,
@@ -50,36 +56,43 @@ fn format_error(path: &Path, message: impl Into<String>) -> SurgeonError {
     }
 }
 
-fn destination(input: &Path, output: &Path) -> Result<(PathBuf, bool), SurgeonError> {
-    let existed = exists(output)?;
-    let path = if existed {
-        let metadata = fs::symlink_metadata(output).map_err(|e| io_error(output, e))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(invalid(output, "output must be a directory, not a symlink"));
-        }
-        if fs::read_dir(output)
-            .map_err(|e| io_error(output, e))?
-            .next()
-            .transpose()
-            .map_err(|e| io_error(output, e))?
-            .is_some()
-        {
-            return Err(invalid(output, "output directory must be empty"));
-        }
-        fs::canonicalize(output).map_err(|e| io_error(output, e))?
+fn destination(input: &Path, output: &Path) -> Result<(PathBuf, DestinationInit), SurgeonError> {
+    let init = if exists(output)? {
+        DestinationInit::PopulateExistingEmptyDir
     } else {
-        let name = output
-            .file_name()
-            .ok_or_else(|| invalid(output, "missing output directory name"))?;
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let parent = fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
-        if !parent.is_dir() {
-            return Err(invalid(&parent, "output parent must be a directory"));
+        DestinationInit::CreateViaRename
+    };
+    let path = match init {
+        DestinationInit::PopulateExistingEmptyDir => {
+            let metadata = fs::symlink_metadata(output).map_err(|e| io_error(output, e))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(invalid(output, "output must be a directory, not a symlink"));
+            }
+            if fs::read_dir(output)
+                .map_err(|e| io_error(output, e))?
+                .next()
+                .transpose()
+                .map_err(|e| io_error(output, e))?
+                .is_some()
+            {
+                return Err(invalid(output, "output directory must be empty"));
+            }
+            fs::canonicalize(output).map_err(|e| io_error(output, e))?
         }
-        parent.join(name)
+        DestinationInit::CreateViaRename => {
+            let name = output
+                .file_name()
+                .ok_or_else(|| invalid(output, "missing output directory name"))?;
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
+            if !parent.is_dir() {
+                return Err(invalid(&parent, "output parent must be a directory"));
+            }
+            parent.join(name)
+        }
     };
     if path.starts_with(input) || input.starts_with(&path) {
         return Err(invalid(
@@ -87,7 +100,7 @@ fn destination(input: &Path, output: &Path) -> Result<(PathBuf, bool), SurgeonEr
             "input and output directories must be distinct and not nested",
         ));
     }
-    Ok((path, existed))
+    Ok((path, init))
 }
 
 fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, SurgeonError> {
@@ -231,7 +244,7 @@ pub(crate) fn preflight(
     if !input.is_dir() {
         return Err(invalid(&input, "input must be a directory"));
     }
-    let (output_dir, output_existed) = destination(&input, output)?;
+    let (output_dir, destination_init) = destination(&input, output)?;
     let (index, weights, names) = discover(&input)?;
     let mut shards = Vec::new();
     let mut owners = BTreeMap::new();
@@ -287,7 +300,7 @@ pub(crate) fn preflight(
     }
     Ok(Preflight {
         output_dir,
-        output_existed,
+        destination_init,
         shards,
         index,
         config,

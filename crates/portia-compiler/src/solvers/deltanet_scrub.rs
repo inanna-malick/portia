@@ -15,79 +15,7 @@ use crate::solvers::V2SolverConfig;
 use faer::prelude::Solve;
 use faer::Mat;
 
-/// Gate-projection weights and retention schedule parameters of a `Qwen3_5GatedDeltaNet` sublayer.
-#[derive(Debug, Clone)]
-pub struct DeltaNetGateLayer {
-    pub layer_idx: usize,
-    pub hidden_dim: usize,
-    pub num_heads: usize,
-    pub input_norm_scale: Vec<f64>,
-    /// `(num_heads, hidden_dim)` `in_proj_a` weights (retention decay $\alpha$).
-    pub w_a_proj: StateMatrix,
-    /// `(num_heads, hidden_dim)` `in_proj_b` weights (scalar erase+write $\beta$).
-    pub w_b_proj: StateMatrix,
-    /// Optional `(num_heads,)` `A_log` vector ($A_h = \exp(\text{A\_log}_h)$).
-    pub a_log: Option<Vec<f64>>,
-    /// Optional `(num_heads,)` `dt_bias` vector ($g_h = -A_h \operatorname{softplus}(a_h + b_{\text{dt},h})$).
-    pub dt_bias: Option<Vec<f64>>,
-    /// Optional `(num_heads, hidden_dim)` head-averaged `in_proj_z.weight` rows guarding output gates.
-    pub w_z_head_means: Option<StateMatrix>,
-}
-
-impl DeltaNetGateLayer {
-    #[must_use]
-    pub fn new_basic(
-        layer_idx: usize,
-        hidden_dim: usize,
-        num_heads: usize,
-        input_norm_scale: Vec<f64>,
-        w_a_proj: StateMatrix,
-        w_b_proj: StateMatrix,
-    ) -> Self {
-        Self {
-            layer_idx,
-            hidden_dim,
-            num_heads,
-            input_norm_scale,
-            w_a_proj,
-            w_b_proj,
-            a_log: None,
-            dt_bias: None,
-            w_z_head_means: None,
-        }
-    }
-
-    /// Active retention Jacobian weight $|\partial \alpha_h / \partial a_h| = \alpha_h\,A_h\,\sigma(\bar{a}_h + b_{\text{dt},h})$.
-    #[must_use]
-    pub fn retention_jacobian_slope(&self, head: usize, mean_normed_x: &[f64]) -> f64 {
-        match (&self.a_log, &self.dt_bias) {
-            (Some(alog), Some(dtb)) if head < alog.len() && head < dtb.len() => {
-                let z = dot_f64(self.w_a_proj.row(head), mean_normed_x) + dtb[head];
-                let a_exp = alog[head].exp();
-                let sig = 1.0 / (1.0 + (-z).exp());
-                let softplus = z.max(0.0) + (-z.abs()).exp().ln_1p();
-                let alpha_h = (-a_exp * softplus).exp();
-                (alpha_h * a_exp * sig).clamp(1e-4, 50.0)
-            }
-            _ => 1.0,
-        }
-    }
-
-    pub(crate) fn wz_subspace(&self) -> Result<OrthonormalSubspace, V2CompilerError> {
-        let Some(wz) = &self.w_z_head_means else {
-            return Ok(OrthonormalSubspace::empty(self.hidden_dim));
-        };
-        let d = self.hidden_dim;
-        let mut rows = Vec::with_capacity(wz.nrows() * d);
-        for r in 0..wz.nrows() {
-            for (&w, &s) in wz.row(r).iter().zip(&self.input_norm_scale) {
-                rows.push(w * s);
-            }
-        }
-        let mat = StateMatrix::try_new("deltanet_wz_scaled", wz.nrows(), d, rows)?;
-        OrthonormalSubspace::from_row_space_svd("deltanet_wz_scaled", &mat, 1e-6, wz.nrows())
-    }
-}
+pub use crate::solvers::deltanet_layer::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};
 
 #[derive(Debug, Clone)]
 pub struct CompiledDeltaNetScrubPair {
@@ -166,7 +94,7 @@ pub fn synthesize_decay_scrub_generator(
     let raw_flush_slopes: Vec<f64> = flush_heads
         .iter()
         .map(|&h| deltanet.retention_jacobian_slope(h, &mean_x))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let max_flush_slope = raw_flush_slopes.iter().copied().fold(1e-4_f64, f64::max);
     let flush_floor = 0.20 * max_flush_slope;
 
@@ -194,7 +122,8 @@ pub fn synthesize_decay_scrub_generator(
             .zip(&deltanet.input_norm_scale)
             .map(|(&wa, &s)| wa * s)
             .collect();
-        let rel = (deltanet.retention_jacobian_slope(h, &mean_x) / max_flush_slope).clamp(0.25, 0.85);
+        let lock_slope = deltanet.retention_jacobian_slope(h, &mean_x)?;
+        let rel = (lock_slope / max_flush_slope).clamp(0.25, 0.85);
         active_rows.push(q_forb.project_out(&scaled));
         targets.push(-rel);
     }

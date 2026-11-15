@@ -333,13 +333,15 @@ fn test_reflex_recoil_guard_and_deltanet_alpha_weighted_retention_jacobian() {
     assert_eq!(cp.pair.tangential_slot.w_down[0].to_f64(), 0.0, "tangential recoil leaked onto shared dim 0");
 
     // DeltaNet chain rule: fast dead head (A_log = 3.5 -> alpha_h ~ 0) vs live head (A_log = 0.0):
-    let dn = DeltaNetGateLayer {
-        layer_idx: 18, hidden_dim: d, num_heads: 2, input_norm_scale: vec![1.0; d],
-        w_a_proj: StateMatrix::from_rows("wa", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
-        w_b_proj: StateMatrix::from_rows("wb", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
-        a_log: Some(vec![3.5, 0.0]), dt_bias: Some(vec![0.5, 0.0]), w_z_head_means: None,
-    };
-    let s_dead = dn.retention_jacobian_slope(0, &vec![0.0; d]);
-    let s_live = dn.retention_jacobian_slope(1, &vec![0.0; d]);
+    use portia_compiler::solvers::deltanet_scrub::{PerHeadDecay, RetentionSchedule};
+    let dn = DeltaNetGateLayer::try_new(
+        18, d, 2, vec![1.0; d],
+        StateMatrix::from_rows("wa", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
+        StateMatrix::from_rows("wb", &[vec![0.0; d], vec![0.0; d]]).unwrap(),
+        RetentionSchedule::PerHead(PerHeadDecay::new(vec![3.5, 0.0], vec![0.5, 0.0], 2).unwrap()),
+        None,
+    ).unwrap();
+    let s_dead = dn.retention_jacobian_slope(0, &vec![0.0; d]).unwrap();
+    let s_live = dn.retention_jacobian_slope(1, &vec![0.0; d]).unwrap();
     assert!(s_live > 10.0 * s_dead, "expected live memory head ({s_live}) >> dead fast head ({s_dead})");
 }

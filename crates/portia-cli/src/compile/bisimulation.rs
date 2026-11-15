@@ -319,13 +319,12 @@ pub fn verify_wire_cartridge_bisimulation(
         min_positive_chordal_cosine,
         mode_decode,
         residual_source,
-        bisimulation_holds,
         epistemic_bridges: cartridge.bisimulation_receipt.as_ref().map_or_else(Vec::new, |r| r.epistemic_bridges.clone()),
         deltanet_controls: cartridge.bisimulation_receipt.as_ref().map_or_else(Vec::new, |r| r.deltanet_controls.clone()),
         reflex_clamps: cartridge.bisimulation_receipt.as_ref().map_or_else(Vec::new, |r| r.reflex_clamps.clone()),
     };
 
-    if !bisimulation_holds {
+    if !bisimulation_holds || !receipt.bisimulation_holds() {
         bail!("WireCartridgeManifestJson forward bf16 SwiGLU bisimulation failed: {receipt:?}");
     }
 

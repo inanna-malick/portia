@@ -19,12 +19,38 @@ use super::cst_extract::{
 use super::grammar::RustAstHoleGrammarCartridge;
 use super::splice_merge::{splice_rust_todo_hole_body, validate_hole_replacement_block_ast};
 
+/// Sealed per-turn outcome status eliminating `(ok: true, error_message: Some(_))` and
+/// `(ok: false, error_message: None)` state desynchronization (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RustAstTurnStatus {
+    Ok,
+    Failed { error_message: String },
+}
+
+impl RustAstTurnStatus {
+    #[inline]
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Ok => None,
+            Self::Failed { error_message } => Some(error_message.as_str()),
+        }
+    }
+}
+
 /// Per-turn step outcome returned by [`UnifiedRustAstScenarioSession::step_turn`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RustAstTurnOutcome {
     pub turn_index: usize,
     pub mode: Mode,
-    pub ok: bool,
+    pub status: RustAstTurnStatus,
     pub active_pipeline_stage: RustHyloPipelineStage,
     pub tool_response: Option<String>,
     pub remaining_todo_holes: usize,
@@ -32,7 +58,31 @@ pub struct RustAstTurnOutcome {
     pub estimated_bpe_tokens: usize,
     pub turn_wipeout_diagnoses: Vec<ScenarioWipeoutDiagnosis>,
     pub episode_summary: Option<ScenarioEpisodeSummary>,
-    pub error_message: Option<String>,
+}
+
+impl RustAstTurnOutcome {
+    #[inline]
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.status.is_ok()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.status.error_message()
+    }
+
+    /// Transition this turn outcome to [`RustAstTurnStatus::Failed`] and keep any attached
+    /// [`ScenarioEpisodeSummary`] synchronized (`cleared = false`).
+    pub fn fail_with(&mut self, error_message: impl Into<String>) {
+        self.status = RustAstTurnStatus::Failed {
+            error_message: error_message.into(),
+        };
+        if let Some(summary) = &mut self.episode_summary {
+            summary.cleared = false;
+        }
+    }
 }
 
 /// Interactive step-by-step coalgebra driving a [`CleanroomRustHyloSpec`] across `Mode::Probe`,
@@ -383,14 +433,28 @@ impl UnifiedRustAstScenarioSession {
         let remaining_todo_holes = extract_rust_todo_holes(&self.current_source)
             .map(|h| h.len())
             .unwrap_or(0);
-        let ok = turn_diags.is_empty()
-            && error_message.is_none()
-            && episode_summary.as_ref().map(|s| s.cleared).unwrap_or(true);
+        let cleared_or_nonterminal = episode_summary.as_ref().map(|s| s.cleared).unwrap_or(true);
+        let status = if turn_diags.is_empty() && error_message.is_none() && cleared_or_nonterminal {
+            RustAstTurnStatus::Ok
+        } else {
+            let msg = error_message.unwrap_or_else(|| {
+                if !turn_diags.is_empty() {
+                    format!("turn failed with coroner diagnoses: {turn_diags:?}")
+                } else {
+                    format!(
+                        "episode failed to clear at {} due to prior wipeout diagnoses: {:?}",
+                        mode.as_str(),
+                        self.wipeout_diagnoses
+                    )
+                }
+            });
+            RustAstTurnStatus::Failed { error_message: msg }
+        };
 
         RustAstTurnOutcome {
             turn_index,
             mode,
-            ok,
+            status,
             active_pipeline_stage: self.active_pipeline_stage(),
             tool_response,
             remaining_todo_holes,
@@ -398,7 +462,6 @@ impl UnifiedRustAstScenarioSession {
             estimated_bpe_tokens,
             turn_wipeout_diagnoses: turn_diags,
             episode_summary,
-            error_message,
         }
     }
 }

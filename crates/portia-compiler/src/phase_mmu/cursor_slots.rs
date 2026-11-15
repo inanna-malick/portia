@@ -316,7 +316,6 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         min_positive_chordal_cosine: if min_cos.is_finite() { min_cos } else { 0.0 },
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::IntraPhaseKroneckerCursor4ColorAsid,
-        bisimulation_holds: pos_rows > 0 && neg_rows > 0 && min_gp > 0.5 && max_gn <= solver_cfg.g_neg_ceiling + 1e-3 && min_cos > 0.5,
         epistemic_bridges: Vec::new(),
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),

@@ -29,8 +29,8 @@ pub use ask_protocol::{
     CoroutineStepEffect, ReadObservation, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
 pub use observation::{
-    AstOperation, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv, ObservationOperation,
-    ReadPurpose, TableName, TableSchemaInfo,
+    strip_markdown_code_fence, AstOperation, ColumnSchemaInfo, DriverObservation,
+    EpistemicDomainEnv, ObservationOperation, ReadPurpose, TableName, TableSchemaInfo,
 };
 pub use sqlite_env::{
     DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, LiveSqliteDailyDriver,

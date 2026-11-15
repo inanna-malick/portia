@@ -11,10 +11,98 @@ use portia_core::{Mode, StewardAuthState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Strip an optional surrounding Markdown fenced code block (` ```sqlite `, ` ```sql `, ` ```json `,
+/// ` ```JSON `, or bare ` ``` `) and trim outer whitespace.
+#[must_use]
+pub fn strip_markdown_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let body = if let Some(rest) = after_open
+        .strip_prefix("sqlite")
+        .or_else(|| after_open.strip_prefix("SQLITE"))
+        .or_else(|| after_open.strip_prefix("sql"))
+        .or_else(|| after_open.strip_prefix("SQL"))
+        .or_else(|| after_open.strip_prefix("json"))
+        .or_else(|| after_open.strip_prefix("JSON"))
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        rest.trim_start()
+    } else {
+        after_open.trim_start()
+    };
+    body.rsplit_once("```")
+        .map_or_else(|| body.trim(), |(inner, _)| inner.trim())
+}
+
+#[derive(Deserialize)]
+struct DriverObservationWire {
+    event_id: String,
+    mode: Mode,
+    ok: bool,
+    db_version: u64,
+    table_versions: BTreeMap<TableName, u64>,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    rows_affected: usize,
+    message: Option<String>,
+    error: Option<String>,
+    #[serde(default)]
+    operation: Option<ObservationOperation>,
+    #[serde(default)]
+    ask_reply: Option<AskUserReply>,
+    #[serde(default)]
+    steward_auth: StewardAuthState,
+    #[serde(default)]
+    is_chat_continuation: bool,
+    #[serde(default)]
+    execution_limit_hit: Option<SqlExecutionLimitHit>,
+}
+
+impl TryFrom<DriverObservationWire> for DriverObservation {
+    type Error = String;
+
+    fn try_from(wire: DriverObservationWire) -> std::result::Result<Self, Self::Error> {
+        match (wire.ok, &wire.error) {
+            (true, Some(err)) => {
+                return Err(format!(
+                    "invalid DriverObservation wire state: ok=true cannot carry error={err:?}"
+                ));
+            }
+            (false, None) => {
+                return Err(
+                    "invalid DriverObservation wire state: ok=false requires non-None error"
+                        .to_string(),
+                );
+            }
+            (true, None) | (false, Some(_)) => {}
+        }
+        Ok(Self {
+            event_id: wire.event_id,
+            mode: wire.mode,
+            ok: wire.ok,
+            db_version: wire.db_version,
+            table_versions: wire.table_versions,
+            columns: wire.columns,
+            rows: wire.rows,
+            rows_affected: wire.rows_affected,
+            message: wire.message,
+            error: wire.error,
+            operation: wire.operation,
+            ask_reply: wire.ask_reply,
+            steward_auth: wire.steward_auth,
+            is_chat_continuation: wire.is_chat_continuation,
+            execution_limit_hit: wire.execution_limit_hit,
+        })
+    }
+}
+
 /// Observation envelope returned by [`crate::driver::LiveSqlSessionDriver`] or `LiveRustAstDailyDriver`
-/// after executing a turn's action. Sealed against raw struct literals so `ok: true` + `error: Some(_)`
-/// and `ok: false` + `error: None` cannot be constructed.
+/// after executing a turn's action. Sealed against raw struct literals and validated on `Deserialize`
+/// so `ok: true` + `error: Some(_)` and `ok: false` + `error: None` cannot be constructed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DriverObservationWire")]
 #[non_exhaustive]
 pub struct DriverObservation {
     pub event_id: String,
@@ -254,5 +342,82 @@ pub trait EpistemicDomainEnv {
         _obs: &DriverObservation,
         _tui: &mut crate::tui::TwoPaneTuiState,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod observation_serde_tests {
+    use super::{strip_markdown_code_fence, DriverObservation};
+    use portia_core::{Mode, StewardAuthState};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
+        let valid_ok = DriverObservation::ok_probe(
+            "ev-1",
+            1,
+            BTreeMap::new(),
+            vec!["table_name".to_string()],
+            vec![],
+            StewardAuthState::NotRequired,
+        );
+        let ok_json = serde_json::to_string(&valid_ok).unwrap();
+        let round_trip_ok: DriverObservation = serde_json::from_str(&ok_json).unwrap();
+        assert_eq!(round_trip_ok, valid_ok);
+
+        let valid_err = DriverObservation::domain_err(
+            "ev-2",
+            Mode::Write,
+            1,
+            BTreeMap::new(),
+            "StewardAuthorizationViolation",
+            None,
+            StewardAuthState::Denied,
+        );
+        let err_json = serde_json::to_string(&valid_err).unwrap();
+        let round_trip_err: DriverObservation = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(round_trip_err, valid_err);
+
+        let contradictory_ok_with_err = serde_json::json!({
+            "event_id": "ev-bad-1",
+            "mode": "Probe",
+            "ok": true,
+            "db_version": 0,
+            "table_versions": {},
+            "columns": [],
+            "rows": [],
+            "rows_affected": 0,
+            "message": null,
+            "error": "boom"
+        });
+        let err1 = serde_json::from_value::<DriverObservation>(contradictory_ok_with_err)
+            .expect_err("ok=true with Some(error) must be rejected");
+        assert!(err1.to_string().contains("ok=true cannot carry error"));
+
+        let contradictory_err_without_msg = serde_json::json!({
+            "event_id": "ev-bad-2",
+            "mode": "Write",
+            "ok": false,
+            "db_version": 0,
+            "table_versions": {},
+            "columns": [],
+            "rows": [],
+            "rows_affected": 0,
+            "message": null,
+            "error": null
+        });
+        let err2 = serde_json::from_value::<DriverObservation>(contradictory_err_without_msg)
+            .expect_err("ok=false with error=None must be rejected");
+        assert!(err2.to_string().contains("ok=false requires non-None error"));
+    }
+
+    #[test]
+    fn strip_markdown_code_fence_handles_sql_sqlite_json_and_plain_payloads() {
+        assert_eq!(strip_markdown_code_fence("```sqlite\nSELECT 1;\n```"), "SELECT 1;");
+        assert_eq!(strip_markdown_code_fence("```sql\nSELECT 1;\n```"), "SELECT 1;");
+        assert_eq!(strip_markdown_code_fence("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(strip_markdown_code_fence("```JSON\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(strip_markdown_code_fence("```\nSHOW TABLES;\n```"), "SHOW TABLES;");
+        assert_eq!(strip_markdown_code_fence("  SELECT 1;  "), "SELECT 1;");
     }
 }

@@ -323,7 +323,7 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     )
     .expect("2-stage SubmergedPointerRoute >> StanceRoute compilation should succeed");
 
-    assert!(prov.bisim.bisimulation_holds);
+    assert!(prov.bisim.bisimulation_holds());
     assert!(cartridge.mode_grammars.is_empty());
     assert_eq!(prov.bisim.residual_source, ResidualSource::ObservedResiduals);
     assert!(cartridge.permanent_static.contains_key(&LayerIndex::new(14)));

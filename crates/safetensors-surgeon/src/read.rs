@@ -189,11 +189,40 @@ pub fn read_checkpoint_tensor_f64<S: AsRef<str>>(
         }
     };
     if let Some(idx) = elems.iter().position(|v| !v.is_finite()) {
+        let (row, col) = crate::tensor::flat_index_to_row_col(&info.shape, idx);
         return Err(SurgeonError::NonFiniteResult {
             name: resolved_name.to_owned(),
-            row: idx,
-            col: 0,
+            row,
+            col,
         });
     }
     Ok((info.shape.clone(), elems))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::TensorView;
+
+    #[test]
+    fn read_2d_bf16_tensor_reports_exact_row_and_col_for_non_finite_cell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (rows, cols) = (4usize, 8usize);
+        let mut cells = vec![bf16::from_f32(1.25); rows * cols];
+        cells[2 * cols + 5] = bf16::INFINITY;
+        let raw_bytes: Vec<u8> = cells.into_iter().flat_map(bf16::to_le_bytes).collect();
+        let view = TensorView::new(Dtype::BF16, vec![rows, cols], &raw_bytes).expect("tensor view");
+        let serialized = safetensors::serialize([("proj.weight", view)], None).expect("serialize");
+        fs::write(dir.path().join("model.safetensors"), serialized).expect("write shard");
+
+        let err = read_checkpoint_tensor_f64(dir.path(), &["proj.weight"])
+            .expect_err("Inf cell at (2, 5) must fail closed");
+        match err {
+            SurgeonError::NonFiniteResult { name, row, col } => {
+                assert_eq!(name, "proj.weight");
+                assert_eq!((row, col), (2, 5));
+            }
+            other => panic!("expected NonFiniteResult at (2, 5), got {other:?}"),
+        }
+    }
 }

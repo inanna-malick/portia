@@ -3,6 +3,8 @@
 
 use portia_core::StewardAuthState;
 
+use crate::engine::{SqlAstError, SqlObjectNameError};
+
 /// Closed error algebra for read-only query validation, streaming budgets, and cancellation.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadonlyQueryError {
@@ -56,4 +58,28 @@ pub enum GuardedWriteError {
     Database(#[from] sqlx::Error),
     #[error("internal write governance error: {0}")]
     Internal(String),
+}
+
+impl From<SqlAstError> for ReadonlyQueryError {
+    fn from(err: SqlAstError) -> Self {
+        match err {
+            SqlAstError::InvalidReadSql(m) | SqlAstError::InvalidWriteSql(m) => {
+                Self::InvalidReadSql(m)
+            }
+            SqlAstError::InvalidProbeSql(m) => Self::InvalidProbeSql(m),
+            SqlAstError::AuthorizerDenied(m) => Self::AuthorizerDenied(m),
+        }
+    }
+}
+
+impl From<SqlObjectNameError> for GuardedWriteError {
+    fn from(err: SqlObjectNameError) -> Self {
+        Self::InvalidWriteSql(err.to_string())
+    }
+}
+
+impl From<SqlAstError> for GuardedWriteError {
+    fn from(err: SqlAstError) -> Self {
+        Self::InvalidWriteSql(err.detail().to_string())
+    }
 }

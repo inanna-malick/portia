@@ -58,11 +58,19 @@ pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> 
 
 pub(super) fn parse_local_sqlite_url_path(raw_url: &str) -> Option<PathBuf> {
     let trimmed = raw_url.trim();
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !parsed.scheme().eq_ignore_ascii_case("sqlite")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    let normalized = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("sqlite://") {
+        let rest = &trimmed[9..];
+        match rest.find('/') {
+            Some(slash) if rest[..slash].ends_with('@') => {
+                format!("{}localhost{}", &trimmed[..9 + slash], &rest[slash..])
+            }
+            _ => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = url::Url::parse(&normalized).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("sqlite") {
         return None;
     }
     match parsed.host_str() {
@@ -71,19 +79,13 @@ pub(super) fn parse_local_sqlite_url_path(raw_url: &str) -> Option<PathBuf> {
     }
     let raw_path = parsed.path();
     let stripped = if !trimmed.contains("://") {
-        raw_path
-            .strip_prefix("file:")
-            .or_else(|| raw_path.strip_prefix("FILE:"))
-            .unwrap_or(raw_path)
+        raw_path.strip_prefix("file:").or_else(|| raw_path.strip_prefix("FILE:")).unwrap_or(raw_path)
     } else {
         raw_path
     };
-    if stripped.is_empty() || stripped.contains('@') || stripped.eq_ignore_ascii_case(":memory:") {
-        return None;
-    }
+    if stripped.is_empty() || stripped.eq_ignore_ascii_case(":memory:") { return None; }
     let decoded = percent_encoding::percent_decode_str(stripped).decode_utf8_lossy();
-    (!decoded.is_empty() && !decoded.eq_ignore_ascii_case(":memory:"))
-        .then(|| PathBuf::from(decoded.as_ref()))
+    (!decoded.is_empty() && !decoded.eq_ignore_ascii_case(":memory:")).then(|| PathBuf::from(decoded.as_ref()))
 }
 
 fn local_sqlite_url_file_path(target: &DbTarget) -> Option<PathBuf> {
@@ -149,6 +151,17 @@ impl SqlxMultiDbBackend {
             (false, DbAccessMode::ReadWrite { max_write_rows }) => DbAccessMode::ReadWrite { max_write_rows },
             (false, DbAccessMode::ReadOnly) => DbAccessMode::ReadWrite { max_write_rows: usize::MAX },
         };
+        if !read_only {
+            if let LiveSqlxPool::Sqlite(pool) = &self.pool {
+                self.runtime.block_on(async {
+                    if let Ok(mut conn) = pool.acquire().await {
+                        let _ = sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;")
+                            .execute(&mut *conn)
+                            .await;
+                    }
+                });
+            }
+        }
         Ok(())
     }
 

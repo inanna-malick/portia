@@ -343,5 +343,5 @@ fn seq_enforces_causal_order_and_staged_provenance_while_parallel_accepts_trunk_
         mk_cap(100).after_upstream_layers([LayerIndex::new(14)]),
     );
     let ok = compile_circuit(&seq_prog, &reg, &geom).unwrap();
-    assert!(ok.manifest.bisimulation_receipt.unwrap().bisimulation_holds);
+    assert!(ok.manifest.bisimulation_receipt.unwrap().bisimulation_holds());
 }

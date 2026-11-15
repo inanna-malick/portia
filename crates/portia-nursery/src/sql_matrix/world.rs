@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::str::FromStr;
 
 use portia_core::domain::{LockState, PolicyState};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
@@ -93,7 +92,7 @@ impl WorldConn {
     }
 
     pub fn open_in_memory() -> sqlx::Result<Self> {
-        Self::connect_single(SqliteConnectOptions::from_str("sqlite::memory:")?)
+        Self::connect_single(SqliteConnectOptions::new().filename(":memory:"))
     }
 
     pub fn open_read_only_file(path: &Path) -> sqlx::Result<Self> {

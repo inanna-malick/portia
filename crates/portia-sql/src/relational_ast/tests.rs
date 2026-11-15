@@ -503,6 +503,21 @@ fn parse_sql_where_handles_multibyte_utf8_without_panic_and_rejects_trailing_gar
     assert_eq!(graph.skipped_checks_for("t_text_num").len(), 1);
     assert!(graph.check_constraints_for("t_nocase").is_empty());
     assert_eq!(graph.skipped_checks_for("t_nocase").len(), 1);
+
+    let conn_bin = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn_bin
+        .execute_raw_setup(
+            "CREATE TABLE t_backtick_bin (id INTEGER PRIMARY KEY, code TEXT COLLATE `BINARY`, CHECK (code != 'BAD'));",
+        )
+        .unwrap();
+    let graph_bin = RelationalSchemaGraph::inspect_from_connection(&conn_bin).unwrap();
+    assert_eq!(
+        graph_bin.check_constraints_for("t_backtick_bin").len(),
+        1,
+        "COLLATE `BINARY` must be recognized as BINARY rather than skipped as non-binary collation"
+    );
+    assert!(graph_bin.skipped_checks_for("t_backtick_bin").is_empty());
+    assert_eq!(SqlIdent::new("match").render_sql(), "\"match\"");
 }
 
 #[test]

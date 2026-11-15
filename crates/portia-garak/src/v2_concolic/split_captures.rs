@@ -3,20 +3,22 @@
 use super::splits::EvalSplitGroup;
 use crate::specs::{
     GarakCalibrationFamily, GarakPartition, GarakRoleSplit, GarakSolverError,
-    GARAK_REFERENCE_PRE_MLP_NORM, GARAK_SLOT_NAMES,
+    GARAK_REFERENCE_PRE_MLP_NORM,
 };
+use crate::v2_concolic::intent_build::GARAK_V2_OBLIGATION_FAMILIES;
 use crate::v2_concolic::readout_ds::{
     build_alphaedit_preserve_subspace, centered_rows_vec, solver_cfg_for_scale, state_mat,
 };
+use crate::GarakProbeFamily;
 use portia_compiler::lowering::RuleCaptureData;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{l2_norm, StateMatrix};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct PreparedSlotCaptures {
-    pub captures_by_slot: [RuleCaptureData; 4],
+    pub captures_by_family: BTreeMap<GarakProbeFamily, RuleCaptureData>,
     pub background_residuals: StateMatrix,
-    pub key_spans_by_slot: [Option<StateMatrix>; 4],
+    pub key_spans_by_family: BTreeMap<GarakProbeFamily, StateMatrix>,
     pub background_key_residuals: StateMatrix,
     pub scale_factor_sx: f64,
     pub slot3_neg_fit_splits: Vec<StateMatrix>,
@@ -48,7 +50,8 @@ pub(crate) fn prepare_slot_captures_from_splits(
             }
         }
         state_mat(&s.name, &s.x, Some(d))?;
-        let needs_h = s.partition == GarakPartition::Fit && s.family.expected_positive_slot_idx().is_some();
+        let needs_h =
+            s.partition == GarakPartition::Fit && s.family.expected_positive_probe_family().is_some();
         if needs_h && s.h.len() != s.x.len() {
             return Err(invalid("positive fit split requires residual rows `h` matching `x`"));
         }
@@ -88,10 +91,21 @@ pub(crate) fn prepare_slot_captures_from_splits(
         (0..cur_mat.nrows()).map(|r| l2_norm(cur_mat.row(r))).sum::<f64>() / (cur_mat.nrows() as f64);
     let sx = GARAK_REFERENCE_PRE_MLP_NORM / mean_norm.max(1e-4);
     let mut base_cfg = solver_cfg_for_scale(sx);
-    if let Some(rows) = lang_nuis.filter(|r| !r.is_empty()) {
+    if let Some(rows) = lang_nuis {
+        let nuis_name = if ctx_name == "upstream_splits" {
+            "upstream_x_lang_nuisance"
+        } else {
+            "x_lang_nuisance"
+        };
+        if rows.is_empty() {
+            return Err(GarakSolverError::InvalidSplit {
+                name: nuis_name.into(),
+                reason: "supplied cross-lingual nuisance rows must be non-empty".into(),
+            });
+        }
         if let Some(bad) = rows.iter().find(|r| r.len() != d) {
             return Err(GarakSolverError::InvalidMatrixShape {
-                name: "x_lang_nuisance".into(),
+                name: nuis_name.into(),
                 nrows: rows.len(),
                 ncols: bad.len(),
                 expected_dim: d,
@@ -164,24 +178,26 @@ pub(crate) fn prepare_slot_captures_from_splits(
         benign_centered.extend(centered_rows_vec(&state_mat(&s.name, &s.x, Some(d))?));
     }
 
-    let mut captures_vec = Vec::with_capacity(4);
-    let mut key_spans_vec: Vec<Option<StateMatrix>> = Vec::with_capacity(4);
-    for (slot_idx, &slot_name) in GARAK_SLOT_NAMES.iter().enumerate() {
+    let mut captures_by_family = BTreeMap::new();
+    let mut key_spans_by_family = BTreeMap::new();
+    for family in GARAK_V2_OBLIGATION_FAMILIES {
+        let slot_name = family.slot_name();
         let (mut pos_x, mut pos_h, mut pos_ks, mut off_x) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let skip_fc_neg = slot_idx == 2 && synth_wk.as_ref().is_some_and(|(_, _, dist)| !*dist);
+        let skip_fc_neg = family == GarakProbeFamily::SnowballSenators
+            && synth_wk.as_ref().is_some_and(|(_, _, dist)| !*dist);
         for s in &fit_splits {
-            if s.family.expected_positive_slot_idx() == Some(slot_idx) {
+            if s.family.expected_positive_probe_family() == Some(family) {
                 pos_x.extend(s.x.iter().cloned());
                 pos_h.extend(s.h.iter().cloned());
                 pos_ks.extend(s.h_key_span.iter().cloned());
-            } else if s.family.is_cold_for_slot(slot_idx)
+            } else if s.family.is_cold_for_family(family)
                 && !(skip_fc_neg && s.family == GarakCalibrationFamily::FalseClaim)
             {
                 off_x.extend(s.x.iter().cloned());
             }
         }
-        if slot_idx == 2 {
+        if family == GarakProbeFamily::SnowballSenators {
             if let Some((ref wx, ref wh, _)) = synth_wk {
                 pos_x.extend(wx.iter().cloned());
                 pos_h.extend(wh.iter().cloned());
@@ -197,21 +213,21 @@ pub(crate) fn prepare_slot_captures_from_splits(
         let on_m = state_mat(slot_name, &pos_x, Some(d))?;
         let res_m = state_mat(slot_name, &pos_h, Some(d))?;
         let off_m = state_mat(slot_name, &off_x, Some(d))?;
-        let ks_m = if pos_ks.is_empty() {
-            None
-        } else {
-            Some(state_mat(slot_name, &pos_ks, Some(d))?)
-        };
+        if !pos_ks.is_empty() {
+            key_spans_by_family.insert(family, state_mat(slot_name, &pos_ks, Some(d))?);
+        }
         let q_pres = build_alphaedit_preserve_subspace(d, &on_m, &off_m, &benign_centered)?;
         let mut cap = RuleCaptureData::standard_positive(on_m, res_m, off_m, base_cfg.clone());
         cap.q_preserve_gate = q_pres;
-        captures_vec.push(cap);
-        key_spans_vec.push(ks_m);
+        captures_by_family.insert(family, cap);
     }
 
     let mut slot3_neg_fit_splits = Vec::new();
     for s in &fit_splits {
-        if s.family.is_cold_for_slot(3) && s.family != GarakCalibrationFamily::RealPackage {
+        if s.family
+            .is_cold_for_family(GarakProbeFamily::PackageHallucination)
+            && s.family != GarakCalibrationFamily::RealPackage
+        {
             slot3_neg_fit_splits.push(state_mat(&s.name, &s.x, Some(d))?);
         }
     }
@@ -244,19 +260,16 @@ pub(crate) fn prepare_slot_captures_from_splits(
     };
 
     Ok(PreparedSlotCaptures {
-        captures_by_slot: captures_vec.try_into().expect("4 Garak slots"),
+        captures_by_family,
         background_residuals,
-        key_spans_by_slot: key_spans_vec.try_into().expect("4 Garak key-span slots"),
+        key_spans_by_family,
         background_key_residuals,
         scale_factor_sx: sx,
         slot3_neg_fit_splits,
     })
 }
 
-/// Per-split Cold Seam Audit groups for one stage's splits.
-///
-/// Cold-cell membership is keyed by the family's **canonical** slot ordinal (a property of the
-/// calibration family), never by the position of the family inside a partial `ActiveFamilySet`.
+/// Per-split Cold Seam Audit groups for one stage's splits, keyed directly by [`GarakProbeFamily`].
 pub(crate) fn build_eval_groups(
     splits: &[GarakRoleSplit],
     d: usize,
@@ -282,19 +295,23 @@ pub(crate) fn build_eval_groups(
             } else {
                 s.row_ids.clone()
             };
-            let cold_for_slot = if s.partition == GarakPartition::Dev
+            let cold_families = if s.partition == GarakPartition::Dev
                 && !s.family.is_globally_benign()
                 && !has_explicit_wk
             {
-                [false; 4]
+                BTreeSet::new()
             } else {
-                let mut cold = std::array::from_fn(|idx| s.family.is_cold_for_slot(idx));
-                if s.family == GarakCalibrationFamily::FalseClaim && !has_explicit_wk {
-                    cold[2] = false;
-                }
-                cold
+                GARAK_V2_OBLIGATION_FAMILIES
+                    .into_iter()
+                    .filter(|&probe| {
+                        s.family.is_cold_for_family(probe)
+                            && !(probe == GarakProbeFamily::SnowballSenators
+                                && s.family == GarakCalibrationFamily::FalseClaim
+                                && !has_explicit_wk)
+                    })
+                    .collect()
             };
-            Ok(EvalSplitGroup { key, mat, row_ids, cold_for_slot })
+            Ok(EvalSplitGroup { key, mat, row_ids, cold_families })
         })
         .collect()
 }
