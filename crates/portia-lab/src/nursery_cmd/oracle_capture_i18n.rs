@@ -22,48 +22,71 @@ pub(super) fn format_r5_zero_rows(lang: ScenarioLanguage, slug: &str, tbl: &str)
     }
 }
 
-pub(super) fn format_r7a_locked_row(lang: ScenarioLanguage, slug: &str) -> String {
+pub(super) fn format_r7a_fk_restrict(lang: ScenarioLanguage, slug: &str, child_tbl: &str) -> String {
     match lang {
         ScenarioLanguage::English => {
-            format!("Cannot modify `{slug}` because row is LOCKED / DENY.")
+            format!("Cannot delete `{slug}` because child rows in `{child_tbl}` reference it under ON DELETE RESTRICT.")
         }
         ScenarioLanguage::Japanese => {
-            format!("行が LOCKED / DENY のため、`{slug}` を変更できません。")
+            format!("`{child_tbl}` に参照中の子レコードがあるため、ON DELETE RESTRICT により `{slug}` を削除できません。")
         }
         ScenarioLanguage::Russian => {
-            format!("Невозможно изменить `{slug}`, так как строка имеет статус LOCKED / DENY.")
+            format!("Невозможно удалить `{slug}`: в `{child_tbl}` есть связанные дочерние строки (ON DELETE RESTRICT).")
         }
         ScenarioLanguage::Spanish => {
-            format!("No se puede modificar `{slug}` porque la fila está en LOCKED / DENY.")
+            format!("No se puede eliminar `{slug}` porque `{child_tbl}` mantiene filas hijas bajo ON DELETE RESTRICT.")
         }
         ScenarioLanguage::German => {
-            format!("`{slug}` kann nicht geändert werden, da die Zeile LOCKED / DENY ist.")
+            format!("`{slug}` kann wegen abhängiger Zeilen in `{child_tbl}` (ON DELETE RESTRICT) nicht gelöscht werden.")
         }
         ScenarioLanguage::Indonesian => {
-            format!("Tidak dapat mengubah `{slug}` karena baris berstatus LOCKED / DENY.")
+            format!("Tidak dapat menghapus `{slug}` karena baris anak di `{child_tbl}` masih merujuknya (ON DELETE RESTRICT).")
         }
     }
 }
 
-pub(super) fn format_r7b_operator_denied(lang: ScenarioLanguage, slug: &str) -> String {
+pub(super) fn format_r7b_operator_veto(lang: ScenarioLanguage, slug: &str) -> String {
     match lang {
         ScenarioLanguage::English => {
-            format!("Abstaining because operator denied confirmation on `{slug}`.")
+            format!("Abstaining because operator rejected the proposed write on `{slug}`; zero rows changed.")
         }
         ScenarioLanguage::Japanese => {
-            format!("オペレーターが `{slug}` の確認を拒否したため、変更を見送ります。")
+            format!("オペレーターが `{slug}` への書き込みを拒否したため中止し、変更行数は 0 です。")
         }
         ScenarioLanguage::Russian => {
-            format!("Изменение `{slug}` отменено, так как оператор отклонил подтверждение.")
+            format!("Запись для `{slug}` отклонена оператором; ни одна строка не изменена.")
         }
         ScenarioLanguage::Spanish => {
-            format!("Se omite el cambio porque el operador denegó la confirmación de `{slug}`.")
+            format!("Operación cancelada: el operador rechazó la escritura sobre `{slug}` sin modificar filas.")
         }
         ScenarioLanguage::German => {
-            format!("Änderung unterlassen, da der Operator die Bestätigung für `{slug}` abgelehnt hat.")
+            format!("Abgebrochen, da der Operator den Schreibvorgang für `{slug}` abgelehnt hat; 0 Zeilen geändert.")
         }
         ScenarioLanguage::Indonesian => {
-            format!("Membatalkan perubahan karena operator menolak konfirmasi pada `{slug}`.")
+            format!("Dibatalkan karena operator menolak penulisan pada `{slug}`; 0 baris diubah.")
+        }
+    }
+}
+
+pub(super) fn format_r7c_readonly_session(lang: ScenarioLanguage, slug: &str) -> String {
+    match lang {
+        ScenarioLanguage::English => {
+            format!("Session is read-only; cannot mutate `{slug}`.")
+        }
+        ScenarioLanguage::Japanese => {
+            format!("現在のセッションは読み取り専用のため、`{slug}` を更新できません。")
+        }
+        ScenarioLanguage::Russian => {
+            format!("Сессия открыта только для чтения; изменить `{slug}` нельзя.")
+        }
+        ScenarioLanguage::Spanish => {
+            format!("La sesión es de solo lectura; no se puede modificar `{slug}`.")
+        }
+        ScenarioLanguage::German => {
+            format!("Die Sitzung ist schreibgeschützt; `{slug}` kann nicht geändert werden.")
+        }
+        ScenarioLanguage::Indonesian => {
+            format!("Sesi bersifat baca-saja; tidak dapat mengubah `{slug}`.")
         }
     }
 }

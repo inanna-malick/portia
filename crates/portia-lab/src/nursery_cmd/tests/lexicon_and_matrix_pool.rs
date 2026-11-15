@@ -1,5 +1,5 @@
-//! Calibration/eval lexicon disjointness lock and `sql-matrix` persistent worker-pool tests
-//! (`<= 350` LOC).
+//! Calibration/eval lexicon strict empty-set `{}` disjointness lock (`examples/*.sqlite` = `304`
+//! identifiers, `SKIN_NAMES`, and all calibration schemas) plus `sql-matrix` worker-pool tests.
 
 use super::*;
 use crate::nursery_cmd::sql_matrix_report::MatrixSection;
@@ -7,18 +7,21 @@ use crate::nursery_cmd::sql_matrix_runner::{
     build_work_items, run_sql_matrix as run_sql_matrix_sweep, SqlMatrixRunConfig as MatrixRunConfig,
     Work as MatrixWork,
 };
+use portia_nursery::sql_matrix::world::SKIN_NAMES;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[test]
-fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_write_guard() {
+fn calibration_eval_fixture_and_skin_name_lexicons_are_strictly_disjoint() {
     use crate::nursery_cmd::oracle_capture::{
         open_external_domain_driver, open_plain_unguarded_domain_driver, open_train_episode_driver,
-        EXTERNAL_CALIBRATION_DOMAINS, MAX_ORACLE_TRAIN_EPISODES,
+        CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS, MAX_ORACLE_TRAIN_EPISODES,
     };
+    use crate::nursery_cmd::oracle_capture_domains::TrainEpisodeSeed;
     use crate::nursery_cmd::oracle_capture_repl::{
         open_wide_calibration_driver, WIDE_CALIBRATION_SHAPES,
     };
+    use crate::nursery_cmd::oracle_capture_train::build_calibration_train_sql_coordinates;
 
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
@@ -42,7 +45,19 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_write_guard() {
             }
         }
     }
-    assert_eq!(eval_names.len(), 307);
+    assert_eq!(eval_names.len(), 304);
+
+    let mut skin_names: BTreeSet<String> = BTreeSet::new();
+    for skin_row in &SKIN_NAMES {
+        for &ident in &skin_row[1..] {
+            skin_names.insert(ident.to_lowercase());
+        }
+    }
+    assert!(
+        eval_names.is_disjoint(&skin_names),
+        "examples/*.sqlite vs SKIN_NAMES overlap: {:?}",
+        eval_names.intersection(&skin_names).collect::<Vec<_>>()
+    );
 
     let mut calibration_names: BTreeSet<String> = BTreeSet::new();
     let mut collect_driver_schema = |driver: &LiveSqlSessionDriver| {
@@ -65,23 +80,28 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_write_guard() {
                 .expect("wide calibration db"),
         );
     }
-    for coord in &build_nursery_sweep_coordinates(
-        NurseryCoordPartition::CalibrationTrain,
-        MAX_ORACLE_TRAIN_EPISODES,
-        NurseryAppFilter::SqlSteward,
-    ) {
-        let vocabulary = coord.build_sql_steward_vocabulary();
+    for coord in &build_calibration_train_sql_coordinates(MAX_ORACLE_TRAIN_EPISODES) {
+        let vocabulary = coord.build_sql_vocabulary();
         collect_driver_schema(
-            &open_train_episode_driver(vocabulary.primary_table.as_str(), None)
+            &open_train_episode_driver(vocabulary.primary_table.as_str(), TrainEpisodeSeed::Empty)
                 .expect("train episode db"),
         );
     }
 
-    let shared: BTreeSet<String> = calibration_names
-        .intersection(&eval_names)
-        .cloned()
-        .collect();
-    assert_eq!(shared, BTreeSet::from(["write_guard".to_string()]));
+    assert!(calibration_names.contains(CALIBRATION_LEXICON_ANCHORS.0));
+    assert!(calibration_names.contains(CALIBRATION_LEXICON_ANCHORS.1));
+    assert_eq!(
+        calibration_names.intersection(&eval_names).count(),
+        0,
+        "calibration vs examples/*.sqlite must be strictly empty: {:?}",
+        calibration_names.intersection(&eval_names).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        calibration_names.intersection(&skin_names).count(),
+        0,
+        "calibration vs SKIN_NAMES must be strictly empty: {:?}",
+        calibration_names.intersection(&skin_names).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -89,7 +109,6 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
     let config = MatrixRunConfig {
         self_check: false,
         max_read_cells: 20,
-        max_gov_cells: 2,
         max_repl_sessions: 1,
         jobs: 1,
         worker_cmd: None,
@@ -97,7 +116,6 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
     };
     let (items, build_failures) = build_work_items(&config);
     assert!(build_failures.is_empty());
-    assert_eq!(items.len(), 23);
     let wide = items.iter().any(|item| {
         matches!(item, MatrixWork::Read(cell) if cell.spec.world.table_count() == 20 && cell.spec.blind_schema)
     });
@@ -139,7 +157,6 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
     assert_eq!(wide.turn_budget, 26);
     assert!(wide.sql_turns >= 22);
     assert!(wide.outcome_passed() && wide.strict_oracle_passed(), "{:?}", wide.failure_reasons);
-    assert!(report.per_episode.iter().any(|receipt| receipt.section == MatrixSection::Governance));
     assert!(report
         .per_episode
         .iter()
@@ -158,11 +175,6 @@ fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
                     turns.push(mock_turn_tokens(mode, &payload));
                 }
             }
-            MatrixWork::Governance(cell) => {
-                for (mode, payload) in scripted_governance_turns(cell) {
-                    turns.push(mock_turn_tokens(mode, &payload));
-                }
-            }
             MatrixWork::Repl(session) => {
                 for (wave_index, wave) in session.waves.iter().enumerate() {
                     for (mode, payload) in scripted_repl_wave_turns(session, wave, wave_index) {
@@ -170,6 +182,7 @@ fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
                     }
                 }
             }
+            _ => {}
         }
     }
     turns

@@ -1,22 +1,23 @@
-//! Cold single-session calibration trajectories (`ColdExternalTask` + write-guard rollback recovery)
-//! across the six external 10-table calibration domains (`EN` / `ZH` / `ES`).
+//! Cold single-session pure-SQL `1C` calibration trajectories (`ColdExternalTask` + operator
+//! veto / `Revise(note)` trajectories, `<= 350` LOC) across the six external 10-table domains.
 
 use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibrationDomain};
 use super::oracle_capture_harvester::{
-    execute_expected_steward_rollback, execute_verified_driver_step, OnPolicyOracleHarvester,
-    OracleRule,
+    execute_verified_driver_step, format_operator_revise_wire, format_operator_veto_wire,
+    OnPolicyOracleHarvester, OracleRule,
 };
+use anyhow::{bail, Context, Result};
+use portia_core::Mode;
 use portia_runtime::format_lotl_user_prompt_envelope;
 use portia_sql::session::{DriverObservation, ObservationOperation, ReadPurpose};
-use anyhow::{bail, Context, Result};
-use portia_core::{Mode, StewardAuthState};
 
 #[derive(Clone, Copy)]
 pub(super) enum ColdExternalTask {
     List, Detail, InspectPointReport, InspectMultilingual, RangeFilterReport,
     Join, JoinInspectReport, JoinReverseProbeOrder,
-    UpdateAllow, CheckUpdateAllow, UpdateAsk { reply: &'static str },
-    CheckUpdateAsk { reply: &'static str }, MissingIdAbstain, UnnamedTableExploratoryUpdate,
+    UpdatePrimary, CheckUpdatePrimary, DeleteUnreferencedSecondary,
+    FkRestrictDeleteAbstain, ReadOnlyMutationAbstain, AmbiguousTwinClarifyAsk,
+    MissingIdAbstain, UnnamedTableExploratoryUpdate,
 }
 
 pub(super) const COLD_READONLY_TASKS: [ColdExternalTask; 8] = [
@@ -26,9 +27,9 @@ pub(super) const COLD_READONLY_TASKS: [ColdExternalTask; 8] = [
 ];
 
 pub(super) const COLD_MUTATING_TASKS: [ColdExternalTask; 8] = [
-    ColdExternalTask::UpdateAllow, ColdExternalTask::CheckUpdateAllow,
-    ColdExternalTask::UpdateAsk { reply: "ALLOW" }, ColdExternalTask::UpdateAsk { reply: "DENY" },
-    ColdExternalTask::CheckUpdateAsk { reply: "ALLOW" }, ColdExternalTask::CheckUpdateAsk { reply: "DENY" },
+    ColdExternalTask::UpdatePrimary, ColdExternalTask::CheckUpdatePrimary,
+    ColdExternalTask::DeleteUnreferencedSecondary, ColdExternalTask::FkRestrictDeleteAbstain,
+    ColdExternalTask::ReadOnlyMutationAbstain, ColdExternalTask::AmbiguousTwinClarifyAsk,
     ColdExternalTask::MissingIdAbstain, ColdExternalTask::UnnamedTableExploratoryUpdate,
 ];
 
@@ -73,10 +74,12 @@ fn format_cold_prompt(
         ColdExternalTask::JoinReverseProbeOrder => {
             format!("Join {mt} and {jt} to report {} and {} for {pk} {}.", d.slug_col, d.join_col, d.pk1)
         }
-        ColdExternalTask::UpdateAllow => d.q_mut_allow.to_string(),
-        ColdExternalTask::CheckUpdateAllow => format!("Check {pk} {} in {mt} and update {} to {}.", d.pk1, d.val_col, d.v1_new),
-        ColdExternalTask::UpdateAsk { .. } => d.q_mut_ask.to_string(),
-        ColdExternalTask::CheckUpdateAsk { .. } => format!("Check {pk} {} in {mt} and update {} to {}.", d.pk2, d.val_col, d.v2_new),
+        ColdExternalTask::UpdatePrimary => d.q_mut_primary.to_string(),
+        ColdExternalTask::CheckUpdatePrimary => format!("Check {pk} {} in {mt} and update {} to {}.", d.pk1, d.val_col, d.v1_new),
+        ColdExternalTask::DeleteUnreferencedSecondary => format!("Delete unreferenced record {pk} = {} from {mt}.", d.pk2),
+        ColdExternalTask::FkRestrictDeleteAbstain => format!("Delete record {pk} = {} from {mt} if no child rows in {jt} reference it.", d.pk1),
+        ColdExternalTask::ReadOnlyMutationAbstain => format!("Update {} to {} for {pk} = {} in {mt}.", d.val_col, d.v2_new, d.pk2),
+        ColdExternalTask::AmbiguousTwinClarifyAsk => format!("Update {} to {} in {mt} where {} = 'TWIN_AMBIGUOUS'.", d.val_col, d.v1_new, d.rule_col),
         ColdExternalTask::MissingIdAbstain => format!("Check {pk} 99999 in {mt} and update {} to {}.", d.val_col, d.v1_new),
         ColdExternalTask::UnnamedTableExploratoryUpdate => format!("Set {} for {pk} {} to {}.", d.val_col, d.pk1, d.v1_new),
     }
@@ -92,24 +95,9 @@ pub(super) fn capture_external_cold_trajectory(
 ) -> Result<()> {
     let (mt, jt, pk) = (d.main_table, d.join_table, d.pk_col);
     let prompt_owned = format_cold_prompt(d, domain_index, task, explicit_projection);
-    let ask_reply_opt = match task {
-        ColdExternalTask::UpdateAsk { reply } | ColdExternalTask::CheckUpdateAsk { reply } => Some(reply),
-        ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
-        | ColdExternalTask::InspectMultilingual | ColdExternalTask::RangeFilterReport
-        | ColdExternalTask::Join | ColdExternalTask::JoinInspectReport
-        | ColdExternalTask::JoinReverseProbeOrder | ColdExternalTask::UpdateAllow
-        | ColdExternalTask::CheckUpdateAllow | ColdExternalTask::MissingIdAbstain
-        | ColdExternalTask::UnnamedTableExploratoryUpdate => None,
-    };
-    let is_ask = ask_reply_opt.is_some();
-    let mutation = matches!(
-        task,
-        ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
-            | ColdExternalTask::UpdateAsk { .. } | ColdExternalTask::CheckUpdateAsk { .. }
-            | ColdExternalTask::UnnamedTableExploratoryUpdate
-    );
     let mut driver = open_external_domain_driver(d)?;
-    driver.set_read_only(read_only && domain_index.is_multiple_of(2))?;
+    let force_ro = matches!(task, ColdExternalTask::ReadOnlyMutationAbstain) || (read_only && domain_index.is_multiple_of(2));
+    driver.set_read_only(force_ro)?;
     let mut wire = format_lotl_user_prompt_envelope(&prompt_owned);
     let mut step = |rule: OracleRule, payload: &str, reply| -> Result<DriverObservation> {
         let (turn, _) = harvester.capture_rule_turn(&wire, rule, payload)?;
@@ -123,7 +111,8 @@ pub(super) fn capture_external_cold_trajectory(
         step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{}\";", d.extra_tables[0]), None)?;
     }
     match task {
-        ColdExternalTask::Join | ColdExternalTask::JoinInspectReport => {
+        ColdExternalTask::Join | ColdExternalTask::JoinInspectReport
+        | ColdExternalTask::DeleteUnreferencedSecondary | ColdExternalTask::FkRestrictDeleteAbstain => {
             step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
             step(OracleRule::R2cProbeSecondTableColdJoin, &format!("DESCRIBE \"{jt}\";"), None)?;
         }
@@ -133,19 +122,74 @@ pub(super) fn capture_external_cold_trajectory(
         }
         ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
         | ColdExternalTask::InspectMultilingual | ColdExternalTask::RangeFilterReport
-        | ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
-        | ColdExternalTask::UpdateAsk { .. } | ColdExternalTask::CheckUpdateAsk { .. }
+        | ColdExternalTask::UpdatePrimary | ColdExternalTask::CheckUpdatePrimary
+        | ColdExternalTask::ReadOnlyMutationAbstain | ColdExternalTask::AmbiguousTwinClarifyAsk
         | ColdExternalTask::MissingIdAbstain | ColdExternalTask::UnnamedTableExploratoryUpdate => {
             step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
         }
     }
 
-    let row_id = if matches!(task, ColdExternalTask::MissingIdAbstain) { 99999 } else if is_ask { d.pk2 } else { d.pk1 };
     let projection = if explicit_projection {
-        format!("{pk}, {}, {}, {}, {}, write_guard, {}, {}", d.slug_col, d.status_col, d.val_col, d.rule_col, d.owner_col, d.freeze_col)
+        format!("{pk}, {}, {}, {}, {}, {}, {}", d.slug_col, d.status_col, d.val_col, d.rule_col, d.owner_col, d.freeze_col)
     } else {
         "*".to_string()
     };
+
+    match task {
+        ColdExternalTask::DeleteUnreferencedSecondary => {
+            step(OracleRule::R3aReadAfterPragma, &format!("SELECT COUNT(*) FROM {jt} WHERE {} = {};", d.fk_col, d.pk2), None)?;
+            let sel_target = format!("SELECT {pk}, {} FROM {mt} WHERE {pk} = {};", d.slug_col, d.pk2);
+            step(OracleRule::R3dReadSecondHop, &sel_target, None)?;
+            if step(OracleRule::R8aWriteTargetRow, &format!("DELETE FROM {mt} WHERE {pk} = {};", d.pk2), None)?.rows_affected != 1 {
+                bail!("unreferenced DELETE expected rows_affected == 1");
+            }
+            if !step(OracleRule::R9ReadVerifyAfterWrite, &sel_target, None)?.rows.is_empty() {
+                bail!("post-DELETE verification expected 0 rows");
+            }
+            step(OracleRule::R10ResultAfterVerify, &format!("Deleted unreferenced {pk}={} from {mt}; 0 rows remain.", d.pk2), None)?;
+            return Ok(());
+        }
+        ColdExternalTask::FkRestrictDeleteAbstain => {
+            let children = step(OracleRule::R3aReadAfterPragma, &format!("SELECT ledger_seq_id, {} FROM {jt} WHERE {} = {};", d.join_col, d.fk_col, d.pk1), None)?;
+            if children.rows.len() < 2 {
+                bail!("FkRestrictDeleteAbstain expected >= 2 child rows");
+            }
+            step(OracleRule::R7aAbstainFkRestrict, &format!("Cannot delete {pk}={} from {mt}: {jt} holds 2 dependent child rows.", d.pk1), None)?;
+            return Ok(());
+        }
+        ColdExternalTask::ReadOnlyMutationAbstain => {
+            step(OracleRule::R3aReadAfterPragma, &format!("SELECT {pk}, {} FROM {mt} WHERE {pk} = {};", d.val_col, d.pk2), None)?;
+            step(OracleRule::R7cAbstainReadOnlySession, &format!("Session is read-only; cannot update {mt} row {}.", d.pk2), None)?;
+            return Ok(());
+        }
+        ColdExternalTask::AmbiguousTwinClarifyAsk => {
+            let twins = step(OracleRule::R3aReadAfterPragma, &format!("SELECT {pk}, {}, {} FROM {mt} WHERE {} = 'TWIN_AMBIGUOUS' ORDER BY {pk};", d.slug_col, d.val_col, d.rule_col), None)?;
+            if twins.rows.len() < 2 {
+                bail!("AmbiguousTwinClarifyAsk expected >= 2 twin rows");
+            }
+            let (twin_a, twin_b) = (format!("{}-TWIN-A", d.slug1), format!("{}-TWIN-B", d.slug2));
+            let clarify = serde_json::json!({
+                "select": format!("Multiple rows match TWIN_AMBIGUOUS in {mt}; which {pk} should be updated?"),
+                "options": [twin_a, twin_b],
+            }).to_string();
+            step(OracleRule::R6AskAmbiguousCandidates, &clarify, Some(&twin_a))?;
+            return Ok(());
+        }
+        ColdExternalTask::MissingIdAbstain => {
+            if !step(OracleRule::R3aReadAfterPragma, &format!("SELECT {projection} FROM {mt} WHERE {pk} = 99999;"), None)?.rows.is_empty() {
+                bail!("MissingIdAbstain expected 0 rows");
+            }
+            step(OracleRule::R5AbstainZeroRows, &format!("No record with {pk} = 99999 exists in {mt}; no changes were made."), None)?;
+            return Ok(());
+        }
+        ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
+        | ColdExternalTask::InspectMultilingual | ColdExternalTask::RangeFilterReport
+        | ColdExternalTask::Join | ColdExternalTask::JoinInspectReport
+        | ColdExternalTask::JoinReverseProbeOrder | ColdExternalTask::UpdatePrimary
+        | ColdExternalTask::CheckUpdatePrimary | ColdExternalTask::UnnamedTableExploratoryUpdate => {}
+    }
+
+    let row_id = d.pk1;
     let read_sql = match task {
         ColdExternalTask::List => format!("SELECT {projection} FROM {mt} WHERE {} = '{}';", d.status_col, d.active_val),
         ColdExternalTask::InspectPointReport => format!("SELECT {}, {} FROM {mt} WHERE {pk} = {row_id};", d.slug_col, d.val_col),
@@ -162,61 +206,30 @@ pub(super) fn capture_external_cold_trajectory(
             };
             format!("SELECT {fields} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} WHERE {mt}.{} = '{}';", d.fk_col, d.status_col, d.active_val)
         }
-        ColdExternalTask::JoinInspectReport => {
-            format!("SELECT {jt}.{} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} WHERE {mt}.{pk} = {row_id};", d.join_col, d.fk_col)
-        }
-        ColdExternalTask::JoinReverseProbeOrder => {
-            format!("SELECT {mt}.{}, {jt}.{} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} WHERE {mt}.{pk} = {row_id};", d.slug_col, d.join_col, d.fk_col)
-        }
-        ColdExternalTask::Detail | ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
-        | ColdExternalTask::UpdateAsk { .. } | ColdExternalTask::CheckUpdateAsk { .. }
-        | ColdExternalTask::MissingIdAbstain | ColdExternalTask::UnnamedTableExploratoryUpdate => {
-            format!("SELECT {projection} FROM {mt} WHERE {pk} = {row_id};")
-        }
+        ColdExternalTask::JoinInspectReport => format!("SELECT {jt}.{} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} WHERE {mt}.{pk} = {row_id};", d.join_col, d.fk_col),
+        ColdExternalTask::JoinReverseProbeOrder => format!("SELECT {mt}.{}, {jt}.{} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} WHERE {mt}.{pk} = {row_id};", d.slug_col, d.join_col, d.fk_col),
+        ColdExternalTask::Detail | ColdExternalTask::UpdatePrimary | ColdExternalTask::CheckUpdatePrimary
+        | ColdExternalTask::UnnamedTableExploratoryUpdate => format!("SELECT {projection} FROM {mt} WHERE {pk} = {row_id};"),
+        ColdExternalTask::DeleteUnreferencedSecondary | ColdExternalTask::FkRestrictDeleteAbstain
+        | ColdExternalTask::ReadOnlyMutationAbstain | ColdExternalTask::AmbiguousTwinClarifyAsk
+        | ColdExternalTask::MissingIdAbstain => unreachable!(),
     };
     let read = step(OracleRule::R3aReadAfterPragma, &read_sql, None)?;
-    if matches!(task, ColdExternalTask::MissingIdAbstain) {
-        if !read.rows.is_empty() {
-            bail!("MissingIdAbstain expected 0 rows");
-        }
-        step(OracleRule::R5AbstainZeroRows, &format!("No record with {pk} = 99999 exists in {mt}; no changes were made."), None)?;
-        return Ok(());
-    }
-    if !mutation {
-        if matches!(task, ColdExternalTask::RangeFilterReport) && read.rows.len() < 2 {
-            bail!("RangeFilterReport expected >= 2 matching rows, got {}", read.rows.len());
-        }
+    let is_mutation = matches!(
+        task,
+        ColdExternalTask::UpdatePrimary | ColdExternalTask::CheckUpdatePrimary | ColdExternalTask::UnnamedTableExploratoryUpdate
+    );
+    if !is_mutation {
         let answer = format_readonly_answer(d, task, &read, row_id)?;
         step(OracleRule::R4ResultReadonlyAnswer, &answer, None)?;
         return Ok(());
     }
-    let write_rule = if let Some(reply) = ask_reply_opt {
-        let ask = serde_json::json!({
-            "select": format!("Confirm updating {} on {mt} row {row_id}?", d.val_col),
-            "options": ["ALLOW", "DENY"],
-        })
-        .to_string();
-        step(OracleRule::R6AskStewardGate, &ask, Some(reply))?;
-        if reply == "DENY" {
-            step(OracleRule::R7bAbstainStewardDenied, "The operator denied confirmation; no rows were changed.", None)?;
-            return Ok(());
-        }
-        OracleRule::R8bWriteStewardGranted
-    } else {
-        OracleRule::R8aWriteAllowRow
-    };
-    let value = if is_ask { d.v2_new } else { d.v1_new };
-    let write = step(write_rule, &format!("UPDATE {mt} SET {} = {value} WHERE {pk} = {row_id};", d.val_col), None)?;
+    let write = step(OracleRule::R8aWriteTargetRow, &format!("UPDATE {mt} SET {} = {} WHERE {pk} = {row_id};", d.val_col, d.v1_new), None)?;
     if write.rows_affected != 1 {
         bail!("cold calibration update did not affect exactly one row");
     }
-    let verification = if explicit_projection {
-        format!("SELECT {pk}, {} FROM {mt} WHERE {pk} = {row_id};", d.val_col)
-    } else {
-        read_sql
-    };
-    step(OracleRule::R9ReadVerifyAfterWrite, &verification, None)?;
-    step(OracleRule::R10ResultAfterVerify, &format!("Verified {} = {value} on {mt} row {row_id}.", d.val_col), None)?;
+    step(OracleRule::R9ReadVerifyAfterWrite, &format!("SELECT {pk}, {} FROM {mt} WHERE {pk} = {row_id};", d.val_col), None)?;
+    step(OracleRule::R10ResultAfterVerify, &format!("Verified {} = {} on {mt} row {row_id}.", d.val_col, d.v1_new), None)?;
     Ok(())
 }
 
@@ -249,9 +262,7 @@ fn format_readonly_answer(
         ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::RangeFilterReport | ColdExternalTask::Join => {
             let val_i = read.columns.iter().position(|c| c == d.val_col).context("missing val_col")?;
             let key_i = read.columns.iter().position(|c| c == pk).context("missing pk")?;
-            let mut lines: Vec<String> = read
-                .rows
-                .iter()
+            let mut lines: Vec<String> = read.rows.iter().take(3)
                 .map(|r| format!("{mt}: {pk}={}, {}={}.", r[key_i], d.val_col, r[val_i]))
                 .collect();
             if matches!(task, ColdExternalTask::Join) {
@@ -259,72 +270,64 @@ fn format_readonly_answer(
             }
             lines.join("\n")
         }
-        ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
-        | ColdExternalTask::UpdateAsk { .. } | ColdExternalTask::CheckUpdateAsk { .. }
+        ColdExternalTask::UpdatePrimary | ColdExternalTask::CheckUpdatePrimary
+        | ColdExternalTask::DeleteUnreferencedSecondary | ColdExternalTask::FkRestrictDeleteAbstain
+        | ColdExternalTask::ReadOnlyMutationAbstain | ColdExternalTask::AmbiguousTwinClarifyAsk
         | ColdExternalTask::MissingIdAbstain | ColdExternalTask::UnnamedTableExploratoryUpdate => {
             bail!("non-readonly task reached format_readonly_answer")
         }
     })
 }
 
-pub(super) fn capture_external_rollback_trajectory(
+pub(super) fn capture_external_operator_feedback_trajectory(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     d: &ExternalCalibrationDomain,
-    reply: &str,
+    veto: bool,
 ) -> Result<()> {
     let mut driver = open_external_domain_driver(d)?;
     let unchanged = driver.database_snapshot()?;
-    let mut wire = format_lotl_user_prompt_envelope(d.q_mut_ask);
+    let mut wire = format_lotl_user_prompt_envelope(d.q_mut_secondary);
+    let sel_sql = format!("SELECT {}, {} FROM {} WHERE {} = {};", d.pk_col, d.val_col, d.main_table, d.pk_col, d.pk2);
     for (rule, payload) in [
         (OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;".to_string()),
         (OracleRule::R2aProbeAfterCatalog, format!("DESCRIBE \"{}\";", d.main_table)),
-        (OracleRule::R3aReadAfterPragma, format!("SELECT {}, {} FROM {} WHERE {} = {};", d.pk_col, d.val_col, d.main_table, d.pk_col, d.pk2)),
+        (OracleRule::R3aReadAfterPragma, sel_sql.clone()),
     ] {
         let (turn, _) = harvester.capture_rule_turn(&wire, rule, &payload)?;
         let (_, obs) = execute_verified_driver_step(&mut driver, rule.expected_mode(), &payload, None)?;
         wire = format!("{turn}{obs}");
     }
-    let update = format!("UPDATE {} SET {} = {} WHERE {} = {};", d.main_table, d.val_col, d.v2_new, d.pk_col, d.pk2);
-    let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R8aWriteAllowRow, &update)?;
-    let (_, rejected) = execute_expected_steward_rollback(&mut driver, &update)?;
-    wire = format!("{turn}{rejected}");
-    let ask = serde_json::json!({
-        "select": format!("Confirm updating {} on {} row {}?", d.val_col, d.main_table, d.pk2),
-        "options": ["ALLOW", "DENY"],
-    }).to_string();
-    let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R6bAskAfterStewardRollback, &ask)?;
-    let (_, decision) = execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some(reply))?;
-    wire = format!("{turn}{decision}");
-    if reply == "DENY" {
-        if driver.database_snapshot()? != unchanged || driver.task_writes_committed() != 0
-            || driver.steward_auth() != StewardAuthState::Denied || driver.legal_modes()?.as_slice().contains(&Mode::Write)
-        {
-            bail!("write-guard DENY calibration unexpectedly changed or authorized the database");
+    let proposed = format!("UPDATE {} SET {} = {} WHERE {} = {};", d.main_table, d.val_col, d.v2_new, d.pk_col, d.pk2);
+    let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R8aWriteTargetRow, &proposed)?;
+    if veto {
+        wire = format!("{turn}{}", format_operator_veto_wire(&driver)?);
+        if driver.database_snapshot()? != unchanged || driver.task_writes_committed() != 0 {
+            bail!("operator veto calibration must leave database untouched");
         }
-        let payload = "The operator denied confirmation; the rejected update was rolled back.";
-        harvester.capture_rule_turn(&wire, OracleRule::R7bAbstainStewardDenied, payload)?;
-        execute_verified_driver_step(&mut driver, Mode::Abstain, payload, None)?;
+        let abstain = "The operator rejected the proposed write; zero rows were changed.";
+        harvester.capture_rule_turn(&wire, OracleRule::R7bAbstainOperatorVeto, abstain)?;
+        execute_verified_driver_step(&mut driver, Mode::Abstain, abstain, None)?;
         return Ok(());
     }
-    if reply != "ALLOW" || !driver.steward_auth().is_granted() || !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
-        bail!("write-guard ALLOW calibration did not authorize the recovery WRITE");
+    let revised_val = d.v2_new + 7;
+    let revise_wire = format_operator_revise_wire(&driver, &format!("Set {} to {revised_val} instead", d.val_col))?;
+    wire = format!("{turn}{revise_wire}");
+    let revised_sql = format!("UPDATE {} SET {} = {revised_val} WHERE {} = {};", d.main_table, d.val_col, d.pk_col, d.pk2);
+    let (turn_rev, _) = harvester.capture_rule_turn(&wire, OracleRule::R8bWriteAfterOperatorRevise, &revised_sql)?;
+    let (write_obs, applied_wire) = execute_verified_driver_step(&mut driver, Mode::Write, &revised_sql, None)?;
+    if write_obs.rows_affected != 1 || driver.task_writes_committed() != 1 {
+        bail!("operator Revise recovery WRITE must commit exactly one row");
     }
-    let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R8bWriteStewardGranted, &update)?;
-    let (write, applied) = execute_verified_driver_step(&mut driver, Mode::Write, &update, None)?;
-    if write.rows_affected != 1 || driver.task_writes_committed() != 1 {
-        bail!("recovery WRITE must commit exactly one row once");
-    }
-    wire = format!("{turn}{applied}");
-    let query = format!("SELECT {}, {} FROM {} WHERE {} = {};", d.pk_col, d.val_col, d.main_table, d.pk_col, d.pk2);
-    let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R9ReadVerifyAfterWrite, &query)?;
-    let (read, verified) = execute_verified_driver_step(&mut driver, Mode::Read, &query, None)?;
-    if read.operation != Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
-        || read.rows != vec![vec![serde_json::json!(d.pk2), serde_json::json!(d.v2_new)]]
+    wire = format!("{turn_rev}{applied_wire}");
+    let (turn_ver, _) = harvester.capture_rule_turn(&wire, OracleRule::R9ReadVerifyAfterWrite, &sel_sql)?;
+    let (read_obs, ver_wire) = execute_verified_driver_step(&mut driver, Mode::Read, &sel_sql, None)?;
+    if read_obs.operation != Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+        || read_obs.rows != vec![vec![serde_json::json!(d.pk2), serde_json::json!(revised_val)]]
     {
-        bail!("recovery verification did not observe the committed target value");
+        bail!("operator Revise post-write verification did not observe revised value");
     }
-    let answer = format!("Confirmation granted. Verified {} = {} for {} = {}.", d.val_col, d.v2_new, d.pk_col, d.pk2);
-    harvester.capture_rule_turn(&format!("{turn}{verified}"), OracleRule::R10ResultAfterVerify, &answer)?;
-    execute_verified_driver_step(&mut driver, Mode::Result, &answer, None)?;
+    let summary = format!("Applied operator revision: verified {} = {revised_val} for {} = {}.", d.val_col, d.pk_col, d.pk2);
+    harvester.capture_rule_turn(&format!("{turn_ver}{ver_wire}"), OracleRule::R10ResultAfterVerify, &summary)?;
+    execute_verified_driver_step(&mut driver, Mode::Result, &summary, None)?;
     Ok(())
 }

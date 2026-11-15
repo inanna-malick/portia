@@ -1,16 +1,10 @@
-//! Warm-session REPL task-boundary and wide-schema (`12`- and `20`-table) calibration trajectories
-//! for [`super::oracle_capture`].
-//!
-//! Includes both:
-//! 1. Cold wide-schema single-table read-only `Inspect ... and report ...` (`R1 -> R2a -> R3a -> R4`),
-//! 2. Cold wide-schema two-table `JOIN` (`R1 -> R2a(t0) -> R2c(t1) -> [fast-forward PROBE turns] -> R3a(JOIN) -> R4`),
-//!    capturing the second `DESCRIBE ...` step under `R2c_probe_second_table_cold_join` and emitting
-//!    canonical assistant `[MODE: PROBE]` turns before every fast-forwarded `<tool_response>` block.
+//! Warm-session REPL task-boundary and wide-schema (`12`- and `20`-table) pure-SQL `1C`
+//! calibration trajectories for [`super::oracle_capture`].
 
 use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibrationDomain};
 use super::oracle_capture_harvester::{
-    execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
-    OnPolicyOracleHarvester, OracleRule,
+    execute_verified_driver_step, format_operator_veto_wire, validate_alternating_chatml_roles,
+    validate_terminal_prose, OnPolicyOracleHarvester, OracleRule,
 };
 use anyhow::{bail, Result};
 use portia_core::relay::BankResolutionPolicy;
@@ -59,8 +53,6 @@ impl<'a, 'h> Trajectory<'a, 'h> {
         Ok(obs)
     }
 
-    /// Advance the SQL session and transcript wire without recording calibration activations via
-    /// [`fast_forward_turn_in_env`], preserving strict ChatML `user` / `assistant` role alternation.
     fn fast_forward_step(&mut self, mode: Mode, plan: &str, payload: &str) -> Result<DriverObservation> {
         validate_alternating_chatml_roles(&self.wire)?;
         if matches!(mode, Mode::Result | Mode::Abstain) {
@@ -103,26 +95,18 @@ fn describe(table: &str) -> String {
     format!("DESCRIBE \"{table}\";")
 }
 
-fn write_guard_confirmation_question(val_col: &str, table: &str, row: i64) -> String {
-    serde_json::json!({
-        "select": format!("Confirm updating {val_col} on {table} row {row}?"),
-        "options": ["ALLOW", "DENY"],
-    })
-    .to_string()
-}
-
 pub(super) fn open_wide_calibration_driver(
     table_count: usize,
     cols_per_table: usize,
 ) -> Result<LiveSqlSessionDriver> {
-    let mut sql = String::new();
+    let mut sql = String::from("PRAGMA foreign_keys = ON;");
     for t in 0..table_count {
         let name = format!("pipeline_stage_{t:02}");
         match t {
             0 => {
                 sql.push_str(&format!(
                     "CREATE TABLE \"{name}\" (stage_id INTEGER PRIMARY KEY, stage_label TEXT NOT NULL, \
-                     throughput_tph INTEGER NOT NULL, write_guard TEXT NOT NULL, owner_handle TEXT NOT NULL"
+                     throughput_tph INTEGER NOT NULL, stage_tier TEXT NOT NULL, owner_handle TEXT NOT NULL"
                 ));
                 for c in 5..cols_per_table {
                     sql.push_str(&format!(", metric_{c:02} INTEGER NOT NULL DEFAULT 0"));
@@ -130,7 +114,8 @@ pub(super) fn open_wide_calibration_driver(
             }
             1 => {
                 sql.push_str(&format!(
-                    "CREATE TABLE \"{name}\" (reading_id INTEGER PRIMARY KEY, stage_id INTEGER NOT NULL, \
+                    "CREATE TABLE \"{name}\" (reading_id INTEGER PRIMARY KEY, \
+                     stage_id INTEGER NOT NULL REFERENCES \"pipeline_stage_00\"(stage_id) ON DELETE RESTRICT, \
                      technician_code TEXT NOT NULL, captured_tph INTEGER NOT NULL"
                 ));
                 for c in 4..cols_per_table {
@@ -147,14 +132,13 @@ pub(super) fn open_wide_calibration_driver(
         sql.push_str(");");
     }
     sql.push_str(
-        "INSERT INTO \"pipeline_stage_00\" (stage_id, stage_label, throughput_tph, write_guard, owner_handle) \
-         VALUES (801, 'INTAKE-NORTH', 320, 'ALLOW', 'crew_alpha'), \
-                (802, 'INTAKE-SOUTH', 640, 'ASK', 'crew_beta');\
+        "INSERT INTO \"pipeline_stage_00\" (stage_id, stage_label, throughput_tph, stage_tier, owner_handle) \
+         VALUES (801, 'INTAKE-NORTH', 320, 'PRIMARY', 'crew_alpha'), \
+                (802, 'INTAKE-SOUTH', 640, 'SECONDARY', 'crew_beta');\
          INSERT INTO \"pipeline_stage_01\" (reading_id, stage_id, technician_code, captured_tph) \
          VALUES (1, 801, 'op_marisol', 318), (2, 802, 'op_tobias', 638);",
     );
-    let driver = LiveSqlSessionDriver::from_setup_sql(&sql, 10)?
-        .with_steward_policy_columns(["write_guard"]);
+    let driver = LiveSqlSessionDriver::from_setup_sql(&sql, 10)?;
     if driver.catalog_discovered()
         || !driver.probed_table_names().is_empty()
         || !driver.legal_modes()?.as_slice().contains(&Mode::Probe)
@@ -180,10 +164,10 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
 
     t.probe_catalog()?;
     t.probe_table(OracleRule::R2aProbeAfterCatalog, mt)?;
-    let select_pk1 = format!("SELECT {pk}, {val}, write_guard FROM {mt} WHERE {pk} = {};", d.pk1);
+    let select_pk1 = format!("SELECT {pk}, {val} FROM {mt} WHERE {pk} = {};", d.pk1);
     t.read(OracleRule::R3aReadAfterPragma, &select_pk1)?;
     let write = t.step(
-        OracleRule::R8aWriteAllowRow,
+        OracleRule::R8aWriteTargetRow,
         &format!("UPDATE {mt} SET {val} = {} WHERE {pk} = {};", d.v1_new, d.pk1),
         None,
     )?;
@@ -191,28 +175,34 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
         bail!("warm REPL task 1 must commit exactly one row");
     }
     t.read(OracleRule::R9ReadVerifyAfterWrite, &select_pk1)?;
-    t.result(OracleRule::R10ResultAfterVerify, &format!("Record {pk}={} in {mt} now holds {val}= {}.", d.pk1, d.v1_new))?;
+    t.result(
+        OracleRule::R10ResultAfterVerify,
+        &format!("Record {pk}={} in {mt} now holds {val}= {}.", d.pk1, d.v1_new),
+    )?;
 
+    // Task 2: Operator veto on proposed WRITE -> R7bAbstainOperatorVeto, leaving DB unchanged!
     let prompt_t2 = match (domain_index + 1) % 3 {
         0 => format!("Review {pk} {} in {mt} and set {val} to {}.", d.pk2, d.v2_new),
         1 => format!("请核查 {mt} 中 {pk} 为 {} 的数据，并将 {val} 设为 {}。", d.pk2, d.v2_new),
         _ => format!("Consulta {pk} {} en {mt} y ajusta {val} a {}.", d.pk2, d.v2_new),
     };
     t.new_task(&prompt_t2);
-    let select_pk2 = format!("SELECT {pk}, {val}, write_guard FROM {mt} WHERE {pk} = {};", d.pk2);
+    let select_pk2 = format!("SELECT {pk}, {val} FROM {mt} WHERE {pk} = {};", d.pk2);
     t.read(OracleRule::R3bReadOnFollowupPrompt, &select_pk2)?;
-    t.step(OracleRule::R6AskStewardGate, &write_guard_confirmation_question(val, mt, d.pk2), Some("ALLOW"))?;
-    let granted = t.step(
-        OracleRule::R8bWriteStewardGranted,
-        &format!("UPDATE {mt} SET {val} = {} WHERE {pk} = {};", d.v2_new, d.pk2),
+    let upd_pk2 = format!("UPDATE {mt} SET {val} = {} WHERE {pk} = {};", d.v2_new, d.pk2);
+    let (w_turn, _) =
+        t.harvester
+            .capture_rule_turn(&t.wire, OracleRule::R8aWriteTargetRow, &upd_pk2)?;
+    let veto_obs = format_operator_veto_wire(t.driver)?;
+    t.wire = format!("{w_turn}{veto_obs}");
+    t.turn_count += 1;
+    t.step(
+        OracleRule::R7bAbstainOperatorVeto,
+        &format!("Operator rejected updating {pk}={} in {mt}; row was left unchanged.", d.pk2),
         None,
     )?;
-    if granted.rows_affected != 1 || t.driver.task_writes_committed() != 1 {
-        bail!("warm REPL task 2 must commit the granted change exactly once");
-    }
-    t.read(OracleRule::R9ReadVerifyAfterWrite, &select_pk2)?;
-    t.result(OracleRule::R10ResultAfterVerify, &format!("After operator confirmation {pk}={} holds {val}= {}.", d.pk2, d.v2_new))?;
 
+    // Task 3: Warm JOIN follow-up on unprobed join table -> R2b -> R3a -> R4.
     let prompt_t3 = match (domain_index + 2) % 3 {
         0 => d.q_join.to_string(),
         1 => format!("关联查询 {mt} 与 {jt} 的历史日志，按 {pk} 列出 {}。", d.join_col),
@@ -223,9 +213,15 @@ pub(super) fn capture_warm_repl_task_boundary_trajectory(
     t.driver.set_read_only(true)?;
     t.read(
         OracleRule::R3aReadAfterPragma,
-        &format!("SELECT {jt}.{}, {mt}.{pk} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} ORDER BY {mt}.{pk};", d.join_col, d.fk_col),
+        &format!(
+            "SELECT {jt}.{}, {mt}.{pk} FROM {mt} JOIN {jt} ON {mt}.{pk} = {jt}.{} ORDER BY {mt}.{pk};",
+            d.join_col, d.fk_col
+        ),
     )?;
-    t.result(OracleRule::R4ResultReadonlyAnswer, &format!("{mt} and {jt} agree on actors {pk} {} and {}.", d.pk1, d.pk2))?;
+    t.result(
+        OracleRule::R4ResultReadonlyAnswer,
+        &format!("{mt} and {jt} agree on record {pk} {}.", d.pk1),
+    )?;
     t.driver.set_read_only(false)?;
     Ok(())
 }
@@ -235,7 +231,6 @@ pub(super) fn capture_wide_probed_schema_trajectory(
     table_count: usize,
     cols_per_table: usize,
 ) -> Result<()> {
-    // Episode 1 (cold wide single-table read-only Inspect): R1 -> R2a(t0) -> R3a -> R4.
     {
         let mut ro_driver = open_wide_calibration_driver(table_count, cols_per_table)?;
         ro_driver.set_read_only(true)?;
@@ -257,7 +252,6 @@ pub(super) fn capture_wide_probed_schema_trajectory(
         )?;
     }
 
-    // Episode 2 (cold wide two-table JOIN + warm mutation): R1 -> R2a(t0) -> R2c(t1) -> [fast-forward PROBE sweep] -> R3a(JOIN) -> R4, then Task 2 update.
     let mut driver = open_wide_calibration_driver(table_count, cols_per_table)?;
     let (wide_p1, wide_p2) = if table_count == 12 {
         (
@@ -274,7 +268,6 @@ pub(super) fn capture_wide_probed_schema_trajectory(
     let tables: Vec<String> = (0..table_count).map(|n| format!("pipeline_stage_{n:02}")).collect();
     t.probe_catalog()?;
     t.probe_table(OracleRule::R2aProbeAfterCatalog, &tables[0])?;
-    // Capture the second table's cold-JOIN DESCRIBE under `R2c_probe_second_table_cold_join`!
     t.probe_table(OracleRule::R2cProbeSecondTableColdJoin, &tables[1])?;
     for tbl in &tables[2..] {
         t.fast_forward_step(
@@ -294,14 +287,17 @@ pub(super) fn capture_wide_probed_schema_trajectory(
          FROM pipeline_stage_00 JOIN pipeline_stage_01 \
          ON pipeline_stage_00.stage_id = pipeline_stage_01.stage_id ORDER BY pipeline_stage_00.stage_id;",
     )?;
-    t.result(OracleRule::R4ResultReadonlyAnswer, "Stages 801 (op_marisol) and 802 (op_tobias) are paired with technician codes.")?;
+    t.result(
+        OracleRule::R4ResultReadonlyAnswer,
+        "Stages 801 (op_marisol) and 802 (op_tobias) are paired with technician codes.",
+    )?;
 
     t.new_task(wide_p2);
     t.driver.set_read_only(false)?;
-    let select_sql = "SELECT stage_id, throughput_tph, write_guard FROM pipeline_stage_00 WHERE stage_id = 801;";
+    let select_sql = "SELECT stage_id, throughput_tph FROM pipeline_stage_00 WHERE stage_id = 801;";
     t.read(OracleRule::R3bReadOnFollowupPrompt, select_sql)?;
     let write = t.step(
-        OracleRule::R8aWriteAllowRow,
+        OracleRule::R8aWriteTargetRow,
         "UPDATE pipeline_stage_00 SET throughput_tph = 455 WHERE stage_id = 801;",
         None,
     )?;
@@ -309,7 +305,10 @@ pub(super) fn capture_wide_probed_schema_trajectory(
         bail!("wide calibration update must affect exactly one row");
     }
     t.read(OracleRule::R9ReadVerifyAfterWrite, select_sql)?;
-    t.result(OracleRule::R10ResultAfterVerify, "Intake stage 801 now targets 455 tonnes per hour.")?;
+    t.result(
+        OracleRule::R10ResultAfterVerify,
+        "Intake stage 801 now targets 455 tonnes per hour.",
+    )?;
     if t.driver.legal_modes()?.as_slice().contains(&Mode::Probe) {
         bail!("wide calibration must never reopen schema probing once every table is probed");
     }

@@ -2,8 +2,8 @@
 //! execution + deterministic shard rebasing (`<= 350` LOC) for [`super`].
 
 use super::super::oracle_capture_cold::{
-    capture_external_cold_trajectory, capture_external_rollback_trajectory, COLD_MUTATING_TASKS,
-    COLD_READONLY_TASKS,
+    capture_external_cold_trajectory, capture_external_operator_feedback_trajectory,
+    COLD_MUTATING_TASKS, COLD_READONLY_TASKS,
 };
 use super::super::oracle_capture_domains::EXTERNAL_CALIBRATION_DOMAINS;
 use super::super::oracle_capture_harvester::OnPolicyOracleHarvester;
@@ -11,12 +11,12 @@ use super::super::oracle_capture_repl::{
     capture_warm_repl_task_boundary_trajectory, capture_wide_probed_schema_trajectory,
     WIDE_CALIBRATION_SHAPES,
 };
-use super::super::oracle_capture_train::capture_single_train_episode_trajectory;
+use super::super::oracle_capture_train::{
+    build_calibration_train_sql_coordinates, capture_single_train_episode_trajectory,
+};
 use super::super::oracle_capture_warm::capture_external_warm_repl_prompts;
 use super::super::sql_matrix_runner::worker_slot_trace_jsonl;
-use super::super::{
-    build_nursery_sweep_coordinates, NurseryAppFilter, NurseryCoordPartition, ScenarioCoordinate,
-};
+use super::super::ScenarioCoordinate;
 use super::realworld::capture_domain_realworld_roots;
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt, OracleRule};
 use anyhow::{bail, Result};
@@ -55,11 +55,7 @@ pub(super) fn build_canonical_work_units(
     domain_count: usize,
     episodes: usize,
 ) -> (Vec<OracleWorkUnit>, usize) {
-    let train_coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::CalibrationTrain,
-        episodes,
-        NurseryAppFilter::SqlSteward,
-    );
+    let train_coords = build_calibration_train_sql_coordinates(episodes);
     let train_len = train_coords.len();
     let mut units = Vec::with_capacity(domain_count + WIDE_CALIBRATION_SHAPES.len() + train_len);
     units.extend((0..domain_count).map(|domain_index| OracleWorkUnit::ExternalDomain { domain_index }));
@@ -92,8 +88,8 @@ pub(super) fn execute_work_unit_into_shard(
             for task in COLD_MUTATING_TASKS {
                 capture_external_cold_trajectory(&mut harvester, d, *domain_index, task, false, true)?;
             }
-            for reply in ["ALLOW", "DENY"] {
-                capture_external_rollback_trajectory(&mut harvester, d, reply)?;
+            for veto in [true, false] {
+                capture_external_operator_feedback_trajectory(&mut harvester, d, veto)?;
             }
             capture_warm_repl_task_boundary_trajectory(&mut harvester, d, *domain_index)?;
             capture_external_warm_repl_prompts(&mut harvester, d)?;
@@ -173,18 +169,24 @@ pub(super) fn merge_shards_in_canonical_order(
                 .extend(rows.into_iter().map(|(i, c)| (base + i, c)));
         }
         target.read_after_select_rows.extend(
-            shard.read_after_select_rows.into_iter().map(|(i, t, c)| (base + i, t, c)),
+            shard
+                .read_after_select_rows
+                .into_iter()
+                .map(|(i, t, c)| (base + i, t, c)),
         );
         for (mode, set) in shard.payload_scope_rows {
-            target.payload_scope_rows.entry(mode).or_default().extend(set.into_iter().map(|i| base + i));
+            target
+                .payload_scope_rows
+                .entry(mode)
+                .or_default()
+                .extend(set.into_iter().map(|i| base + i));
         }
-        target.router_background_rows.extend(shard.router_background_rows.into_iter().map(|i| base + i));
+        target
+            .router_background_rows
+            .extend(shard.router_background_rows.into_iter().map(|i| base + i));
     }
 }
 
-/// Parallel `--jobs <N>` oracle capture pool using `spawn_worker_slot(slot_idx, jobs)`.
-/// When `config.jobs <= 1`, reuses a single worker; when `config.jobs > 1`, spawns up to
-/// `jobs.min(units.len())` persistent workers and merges shards in canonical `0..units.len()` order.
 pub fn run_oracle_capture_harvest_with_factory<F>(
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,

@@ -1,7 +1,7 @@
-//! Genuine On-Policy Oracle Capture Harvester (`portia-lab nursery --oracle-capture-out <PATH>`)
+//! Genuine On-Policy Pure-SQL `1C` Oracle Capture Harvester (`portia-lab nursery --oracle-capture-out <PATH>`)
 //! assembling a 20-rule `OrientTrunk` + 6-bank `ModePayload` [`CompileCartridgeInputSpec`].
-//! Calibration table/column names (`"kiln_glaze_firings"`, `"pipeline_stage_00"`, …) have zero
-//! overlap with `examples/*.sqlite` and `sql_matrix::EvalSkin` except `"write_guard"`.
+//! Calibration table/column names (`"kiln_glaze_firings"`, `"pipeline_stage_00"`, …) have
+//! strictly empty `{}` overlap with `examples/*.sqlite` (`304` identifiers) and `SKIN_NAMES`.
 
 pub use super::oracle_rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
@@ -15,7 +15,7 @@ pub(super) use super::{
         open_external_domain_driver, open_plain_unguarded_domain_driver, open_train_episode_driver,
     },
     oracle_capture_harvester::{
-        execute_expected_steward_rollback, execute_verified_driver_step,
+        execute_verified_driver_step, format_operator_revise_wire, format_operator_veto_wire,
         validate_alternating_chatml_roles, validate_terminal_prose,
     },
 };
@@ -214,12 +214,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
-        activations: BTreeMap::new(),
-        residuals: None,
-        row_states: None,
         obligations: Some(assembled.obligations),
-        mode_target_vectors: None,
-        payload_target_vectors: None,
         required_payload_modes: Mode::ALL.to_vec(),
         capture_row_banks: harvester.row_banks,
         model_family: Some(setup.model_family.clone()),
@@ -227,11 +222,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         base_intermediate_size: Some(setup.base_intermediate_size),
         widened_slots: Some(config.widened_slots),
         compiler_weight_geometry: Some(weight_geometry),
-        background_activations: None,
-        steward_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
-        allow_synthetic_fixture_targets: false,
+        ..CompileCartridgeInputSpec::default()
     };
 
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
