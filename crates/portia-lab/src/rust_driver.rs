@@ -3,7 +3,7 @@
 //! optional on-disk `.rs` file synchronization, `rustc --crate-type lib` compilation verification,
 //! and Boyd OODA `CoroutineStepEffect` classification.
 
-use crate::driver::{
+use portia_cli::driver::{
     classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
     parse_ask_user_reply_for_kind, AskDecision, AskInteractionMode, AskPromptKind, AskUserReply,
     AstOperation, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv, ObservationOperation,
@@ -891,9 +891,13 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
         self.steward_auth
     }
 
-    fn legal_modes(&self) -> Result<Vec<Mode>> {
+    fn legal_modes(&self) -> Result<portia_core::LegalModeSet> {
         if !self.session.probed_ast_outline {
-            return Ok(vec![Mode::Probe, Mode::Ask, Mode::Abstain]);
+            return Ok(portia_core::LegalModeSet::new([
+                Mode::Probe,
+                Mode::Ask,
+                Mode::Abstain,
+            ]));
         }
         let holes_empty = self.remaining_todo_holes()?.is_empty();
         let mut modes = vec![Mode::Probe, Mode::Read, Mode::Ask];
@@ -904,7 +908,7 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
             modes.push(Mode::Result);
         }
         modes.push(Mode::Abstain);
-        Ok(modes)
+        Ok(portia_core::LegalModeSet::new(modes))
     }
 
     fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {

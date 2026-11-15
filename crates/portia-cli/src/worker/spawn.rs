@@ -108,8 +108,7 @@ pub struct StdioQwenWorkerClient {
     capture_layer: Option<usize>,
     pub(super) captured_pre_mlp_trace: Vec<Vec<f32>>,
     manifest_mode_grammars: BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
-    manifest_available_banks: BTreeSet<String>,
-    unpatched_base_trunk: bool,
+    mounted_cartridge: super::protocol::MountedCartridgeState,
     trace_file: Option<std::fs::File>,
     pub(super) trace_task_id: u64,
     pub provenance: RuntimeProvenance,
@@ -131,7 +130,7 @@ fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
 ) -> Result<(
     BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
-    BTreeSet<String>,
+    BTreeSet<CartridgeBank>,
 )> {
     let raw = std::fs::read_to_string(cartridge_path).with_context(|| {
         format!(
@@ -155,7 +154,7 @@ fn load_manifest_mode_grammars_and_banks(
     let banks = bundle
         .banks
         .keys()
-        .filter_map(|k| CartridgeBank::from_wire_key(k).map(|b| b.wire_key().to_string()))
+        .filter_map(|k| CartridgeBank::from_wire_key(k))
         .collect();
     Ok((grammars, banks))
 }
@@ -270,6 +269,13 @@ impl StdioQwenWorkerClient {
                 }
             }
         }
+        let mounted_cartridge = if unpatched_base_trunk {
+            super::protocol::MountedCartridgeState::UnpatchedBaseTrunk
+        } else {
+            super::protocol::MountedCartridgeState::LoadedManifest {
+                available_banks: manifest_available_banks,
+            }
+        };
         let mut cmd = Command::new(&python_bin);
         cmd.args(&args)
             .stdin(Stdio::piped())
@@ -300,8 +306,7 @@ impl StdioQwenWorkerClient {
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars,
-            manifest_available_banks,
-            unpatched_base_trunk,
+            mounted_cartridge,
             trace_file: None,
             trace_task_id: 0,
             provenance,
@@ -353,8 +358,7 @@ impl StdioQwenWorkerClient {
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars: BTreeMap::new(),
-            manifest_available_banks: BTreeSet::new(),
-            unpatched_base_trunk: false,
+            mounted_cartridge: super::protocol::MountedCartridgeState::CustomWorkerNoManifest,
             trace_file: None,
             trace_task_id: 0,
             provenance: RuntimeProvenance::default(),
@@ -389,39 +393,38 @@ impl StdioQwenWorkerClient {
         Ok(())
     }
 
+    #[must_use]
+    pub const fn mounted_cartridge(&self) -> &super::protocol::MountedCartridgeState {
+        &self.mounted_cartridge
+    }
+
     /// Load `mode_grammars` and `banks` keys from a cartridge JSON manifest on disk.
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
         if is_unpatched_base_cartridge_sentinel(cartridge_path) {
-            self.unpatched_base_trunk = true;
+            self.mounted_cartridge = super::protocol::MountedCartridgeState::UnpatchedBaseTrunk;
             self.manifest_mode_grammars.clear();
-            self.manifest_available_banks.clear();
             return Ok(());
         }
         let resolved = resolve_explicit_cartridge_against_roots(cartridge_path);
         validate_explicit_cartridge_path(&resolved)?;
         let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
-        self.unpatched_base_trunk = false;
         self.manifest_mode_grammars = grammars;
-        self.manifest_available_banks = banks;
+        self.mounted_cartridge = super::protocol::MountedCartridgeState::LoadedManifest {
+            available_banks: banks,
+        };
         Ok(())
     }
 
     #[must_use]
     pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool {
-        self.manifest_available_banks.contains(bank.wire_key())
+        self.mounted_cartridge.has_manifest_bank(bank)
     }
 
     /// Authoritative [`BankResolutionPolicy`] derived from the loaded cartridge manifest
     /// (or [`BankResolutionPolicy::UnpatchedBaseTrunk`] when `--cartridge none` is active).
     #[must_use]
     pub fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        if self.unpatched_base_trunk {
-            BankResolutionPolicy::UnpatchedBaseTrunk
-        } else {
-            BankResolutionPolicy::from_manifest_wire_keys(
-                self.manifest_available_banks.iter().map(String::as_str),
-            )
-        }
+        self.mounted_cartridge.bank_resolution_policy()
     }
 
     /// Resolve a requested [`CartridgeBank`] against [`Self::bank_resolution_policy`],
@@ -452,7 +455,7 @@ impl StdioQwenWorkerClient {
         std::mem::take(&mut self.captured_pre_mlp_trace)
     }
 
-    /// Attach live `PRAGMA table_info` schema metadata (`table_name`, `columns`, and `tables`)
+    /// Attach live `DESCRIBE` schema metadata (`table_name`, `columns`, and `tables`)
     /// so the worker's `SqlSchemaBpeTrieMasker` receives the finite schema set on `reset_session`
     /// or the first subsequent request without re-sending it on every token step.
     pub fn set_schema_context(&mut self, tables: Vec<TableSchema>, primary_table: Option<&str>) {

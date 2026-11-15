@@ -4,7 +4,7 @@
 //! routes all `uv sync` stdout traffic strictly to `stderr` so JSON-RPC 2.0 `stdio` streams
 //! never corrupt.
 
-use rusqlite::Connection;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -33,7 +33,7 @@ if cart_path and cart_path.lower() != "none":
 
 SCRIPT_TURNS = [
     [(5140, " PROBE", [5140]), (60, "]", [60]), (1001, "Inspect schema.\n", [1001, 198]),
-     (2001, "PRAGMA table_info(items)", [2001]), (198, "\n</sql>", [198, 523])],
+     (2001, "DESCRIBE items;", [2001]), (198, "\n</sql>", [198, 523])],
     [(18104, " READ", [18104]), (60, "]", [60]), (1002, "Read items.\n", [1002, 198]),
      (2002, "SELECT id, name FROM items ORDER BY id", [2002]), (198, "\n</sql>", [198, 523])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1003, "Return summary.\n", [1003, 198]),
@@ -81,9 +81,9 @@ fn write_executable(path: &Path, contents: &str) {
 }
 
 fn create_items_db(path: &Path) {
-    Connection::open(path)
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), false)
         .unwrap()
-        .execute_batch(
+        .execute_raw_setup(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              INSERT INTO items VALUES (1, 'hydrofoil');",
         )

@@ -14,7 +14,9 @@ pub mod types;
 pub mod workspace;
 
 pub use server::McpFleetServer;
-pub use types::McpServerCliArgs;
+pub use types::{
+    CapturedSpanSample, CartridgeSelection, McpServerCliArgs, MountedCartridgeState, SubagentId,
+};
 
 use anyhow::Result;
 use std::io::{self, BufWriter};

@@ -20,9 +20,9 @@ pub use crate::model_identity::normalize_model_identifier;
 pub use protocol::{
     format_driver_observation_for_worker, format_live_schema_summary,
     format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,
-    validate_explicit_cartridge_path, ActivationState, CaptureBoundary,
-    OnPolicyCaptureWithBackground, PayloadActivationRow, WorkerRequest, WorkerResponse,
-    WorkerWeightGeometryPayload,
+    validate_explicit_cartridge_path, ActivationState, CaptureBoundary, CartridgeSelection,
+    MountedCartridgeState, OnPolicyCaptureWithBackground, PayloadActivationRow, WorkerRequest,
+    WorkerResponse, WorkerWeightGeometryPayload,
 };
 pub use session_loop::{
     run_epistemic_env_turn_sequence_streaming_cancellable_into,

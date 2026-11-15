@@ -1,10 +1,13 @@
 //! End-to-end OS-pipe integration suite for `portia-cli mcp`: 6-tool surface, concurrent
 //! stateful SQL subagents, `[MODE: ASK]` coroutine pause/resume, immediate SQLite autocommit
-//! durability while subagents remain alive, WAL-safe `rusqlite::backup::Backup` sandbox
-//! isolation with uncheckpointed `-wal` frames, and forensic `CartridgeBank` dumps.
+//! durability while subagents remain alive, WAL-safe `VACUUM INTO` sandbox isolation with
+//! uncheckpointed `-wal` frames, and forensic `CartridgeBank` dumps.
 
-use rusqlite::Connection;
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection as _, Executor as _};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     ]
 
 WALLETS_TASK = [
-    turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "PRAGMA table_info(wallets)", "</sql>"),
+    turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
     turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits, policy FROM wallets WHERE wallet_id = 101", "</sql>"),
     turn(5574, "ASK", 1003, "Request Steward approval.", 2003, '{"select": "Approve +50 credits on locked wallet 101?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
     turn(37272, "WRITE", 1004, "Apply approved +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
@@ -31,7 +34,7 @@ WALLETS_TASK = [
 ]
 
 INVENTORY_TASK = [
-    turn(5140, "PROBE", 1101, "Inspect inventory.", 2101, "PRAGMA table_info(inventory)", "</sql>"),
+    turn(5140, "PROBE", 1101, "Inspect inventory.", 2101, "DESCRIBE inventory;", "</sql>"),
     turn(18104, "READ", 1102, "Read all WAL-cloned stock.", 2102, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
     turn(37272, "WRITE", 1103, "Restock +10 in sandbox.", 2103, "UPDATE inventory SET qty = qty + 10 WHERE item_id = 1", "</sql>"),
     turn(18104, "READ", 1104, "Verify stock.", 2104, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
@@ -157,14 +160,18 @@ impl Drop for LiveMcpClient {
 
 #[test]
 fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_forensics() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();
     let worker_script = temp_dir.path().join("mock_mcp_worker.py");
     std::fs::write(&worker_script, MOCK_WORKER_PY).unwrap();
 
     let wallets_db = temp_dir.path().join("wallets.sqlite");
-    Connection::open(&wallets_db)
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db.clone()), false)
         .unwrap()
-        .execute_batch(
+        .execute_raw_setup(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, policy TEXT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500, 'ASK');",
         )
@@ -172,29 +179,36 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
 
     // Prepare a WAL-mode database with uncheckpointed `-wal` frames pinned by an active reader!
     let inventory_db = temp_dir.path().join("inventory.sqlite");
-    let writer_conn = Connection::open(&inventory_db).unwrap();
-    writer_conn
-        .execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE inventory (item_id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INT NOT NULL);
-             INSERT INTO inventory VALUES (1, 'relay-valve', 20);
-             PRAGMA wal_checkpoint(FULL);",
-        )
-        .unwrap();
-    let pinned_reader = Connection::open(&inventory_db).unwrap();
-    pinned_reader.execute_batch("BEGIN DEFERRED;").unwrap();
-    let pinned_count: i64 = pinned_reader
-        .query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(pinned_count, 1);
-
-    // Commit 2 new rows purely into `-wal` (cannot checkpoint into main DB file while `pinned_reader` holds snapshot 1!).
-    writer_conn
-        .execute_batch(
-            "INSERT INTO inventory VALUES (2, 'deltanet-spool', 75), (3, 'bpe-prism', 42);",
-        )
-        .unwrap();
+    let (writer_conn, pinned_reader) = rt.block_on(async {
+        let opts = SqliteConnectOptions::new()
+            .filename(&inventory_db)
+            .create_if_missing(true);
+        let mut writer = SqliteConnection::connect_with(&opts).await.unwrap();
+        writer
+            .execute(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE inventory (item_id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INT NOT NULL);
+                 INSERT INTO inventory VALUES (1, 'relay-valve', 20);
+                 PRAGMA wal_checkpoint(FULL);",
+            )
+            .await
+            .unwrap();
+        let mut reader = SqliteConnection::connect_with(&opts).await.unwrap();
+        reader.execute("BEGIN DEFERRED;").await.unwrap();
+        let pinned_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inventory")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(pinned_count, 1);
+        writer
+            .execute(
+                "INSERT INTO inventory VALUES (2, 'deltanet-spool', 75), (3, 'bpe-prism', 42);",
+            )
+            .await
+            .unwrap();
+        (writer, reader)
+    });
     let wal_path = temp_dir.path().join("inventory.sqlite-wal");
     assert!(
         std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
@@ -231,7 +245,7 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
     let removed_undo = client.request_jsonl("tools/call", json!({ "name": "undo_subagent", "arguments": { "agent_id": "agent-1" } }));
     assert!(removed_undo.get("error").is_some(), "undo_subagent must be rejected as unknown tool");
 
-    // 2. Spawn `agent-1` (direct) and `agent-2` (`isolate_db_copy: true` via WAL-safe `rusqlite::backup::Backup`).
+    // 2. Spawn `agent-1` (direct) and `agent-2` (`isolate_db_copy: true` via WAL-safe `VACUUM INTO`).
     let sub1 = client.call_tool_ok(
         "spawn_subagent",
         json!({
@@ -253,13 +267,27 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
     );
     let sub2_working_path = PathBuf::from(sub2["working_db_path"].as_str().unwrap());
     assert!(sub2_working_path.exists() && sub2_working_path != inventory_db);
-    let cloned_rows: Vec<(i64, String, i64)> = Connection::open(&sub2_working_path)
-        .unwrap()
-        .prepare("SELECT item_id, sku, qty FROM inventory ORDER BY item_id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
+    let cloned_out = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(sub2_working_path.clone()),
+        true,
+    )
+    .unwrap()
+    .query_readonly(
+        "SELECT item_id, sku, qty FROM inventory ORDER BY item_id",
+        SqlQueryBudget::default(),
+        None,
+    )
+    .unwrap();
+    let cloned_rows: Vec<(i64, String, i64)> = cloned_out
+        .rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_i64().unwrap(),
+                r[1].as_str().unwrap().to_string(),
+                r[2].as_i64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         cloned_rows,
@@ -268,7 +296,7 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
             (2, "deltanet-spool".to_string(), 75),
             (3, "bpe-prism".to_string(), 42),
         ],
-        "rusqlite::backup::Backup must capture 100% of uncheckpointed WAL frames"
+        "VACUUM INTO clone must capture 100% of uncheckpointed WAL frames"
     );
     drop(pinned_reader);
     drop(writer_conn);
@@ -289,9 +317,19 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
     );
     assert_eq!(agent2_done["status"], json!("completed"));
     assert_eq!(agent2_done["turns"][1]["rows"].as_array().unwrap().len(), 3);
-    let orig_inv_qty: i64 = Connection::open(&inventory_db)
-        .unwrap()
-        .query_row("SELECT qty FROM inventory WHERE item_id = 1", [], |r| r.get(0))
+    let orig_inv_qty = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(inventory_db.clone()),
+        true,
+    )
+    .unwrap()
+    .query_readonly(
+        "SELECT qty FROM inventory WHERE item_id = 1",
+        SqlQueryBudget::default(),
+        None,
+    )
+    .unwrap()
+    .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(orig_inv_qty, 20, "isolated sandbox must leave source inventory.sqlite untouched");
 
@@ -303,15 +341,24 @@ fn mcp_stdio_server_manages_concurrent_subagents_autocommit_wal_backup_and_foren
     assert_eq!(agent1_done["writes_committed"], json!(1));
 
     // CRITICAL DURABILITY CHECK: While `agent-1` is STILL ALIVE, an external SQLite connection sees `550` immediately & writes without lock contention!
-    let ext_conn = Connection::open(&wallets_db).unwrap();
-    let live_credits: i64 = ext_conn
-        .query_row("SELECT credits FROM wallets WHERE wallet_id = 101", [], |r| r.get(0))
+    let ext_db =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db.clone()), false)
+            .unwrap();
+    let live_credits = ext_db
+        .query_readonly(
+            "SELECT credits FROM wallets WHERE wallet_id = 101",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(live_credits, 550, "autocommitted write must be immediately visible on disk while subagent is alive");
-    ext_conn
-        .execute("INSERT INTO wallets VALUES (102, 'Astra', 900, 'OPEN')", [])
+    ext_db
+        .execute_raw_setup("INSERT INTO wallets VALUES (102, 'Astra', 900, 'OPEN');")
         .expect("idle subagent must hold zero SQLite write locks");
-    drop(ext_conn);
+    drop(ext_db);
 
     // 4. Forensic `dump_context_window`, `reset_subagent`, & `kill_subagent`.
     let dump = client.call_tool_ok(

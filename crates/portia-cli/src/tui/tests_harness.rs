@@ -18,7 +18,8 @@ use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_core::domain::ColumnSchema;
 use portia_core::{Mode, StewardAuthState};
-use rusqlite::Connection;
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -343,14 +344,13 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
 #[test]
 fn session_actor_sqlite_writes_autocommit_immediately_and_refresh_schema_across_turns() {
     let db_path = temp_test_path("autocommit_writes", "sqlite");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
              INSERT INTO items (id, label) VALUES (1, 'seed');",
         )
         .unwrap();
-    }
 
     // Scripted worker executes two multi-turn WRITE prompts:
     // Prompt 1 probes the schema then inserts id=2; Prompt 2 inserts id=3.
@@ -362,7 +362,7 @@ turns = [
         [5140, " PROBE"],
         [60, "]"],
         [1000, "Probe items schema.\n"],
-        [2000, "PRAGMA table_info(items);\n</sql>"],
+        [2000, "DESCRIBE items;\n</sql>"],
     ],
     [
         [45829, " WRITE"],
@@ -437,14 +437,17 @@ for line in sys.stdin:
     assert_eq!(after_step1.tables[0].row_count, 2);
 
     {
-        let external_conn = Connection::open(&db_path).unwrap();
-        let mid_labels: Vec<String> = external_conn
-            .prepare("SELECT label FROM items ORDER BY id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let mid_labels: Vec<String> = SqlxMultiDbBackend::open_with_mode(
+            DbTarget::SqliteFile(db_path.clone()),
+            true,
+        )
+        .unwrap()
+        .query_readonly("SELECT label FROM items ORDER BY id", SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
         assert_eq!(mid_labels, vec!["seed".to_string(), "step_one".to_string()]);
     }
 
@@ -458,14 +461,17 @@ for line in sys.stdin:
 
     actor.shutdown();
 
-    let verify_conn = Connection::open(&db_path).unwrap();
-    let labels: Vec<String> = verify_conn
-        .prepare("SELECT label FROM items ORDER BY id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let labels: Vec<String> = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(db_path.clone()),
+        true,
+    )
+    .unwrap()
+    .query_readonly("SELECT label FROM items ORDER BY id", SqlQueryBudget::default(), None)
+    .unwrap()
+    .rows
+    .into_iter()
+    .map(|r| r[0].as_str().unwrap().to_string())
+    .collect();
     assert_eq!(
         labels,
         vec![
@@ -480,14 +486,13 @@ for line in sys.stdin:
 #[test]
 fn session_actor_mid_stream_cancellation_interrupts_slow_worker_without_corrupting_db() {
     let db_path = temp_test_path("cancel_stream", "sqlite");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
              INSERT INTO notes (id, body) VALUES (1, 'intact');",
         )
         .unwrap();
-    }
 
     // Slow streaming worker yields tokens every 25ms in Payload phase so UI thread can cancel mid-flight:
     let worker = spawn_python_mock_worker(

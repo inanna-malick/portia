@@ -8,7 +8,6 @@ license-file.workspace = true
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 portia-garak = { path = "../portia-garak" }
-portia-nursery = { path = "../portia-nursery" }
 portia-sql = { path = "../portia-sql" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
@@ -17,7 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 clap.workspace = true
-rusqlite.workspace = true
 sqlx.workspace = true
 sea-schema.workspace = true
 tokio.workspace = true

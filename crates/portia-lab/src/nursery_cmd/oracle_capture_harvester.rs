@@ -2,8 +2,8 @@
 //! [`OnPolicyOracleHarvester`] activation + structural payload boundary recorder.
 
 use super::oracle_capture::{is_compiled_structural_payload_boundary, UNIMODAL_ORACLE_RULES};
-use crate::driver::{DriverObservation, EpistemicDomainEnv, LiveSqliteDailyDriver};
-use crate::worker::{
+use portia_cli::driver::{DriverObservation, LiveSqliteDailyDriver};
+use portia_cli::worker::{
     format_observation_wire_chunk, CaptureBoundary, SessionEvent, StdioQwenWorkerClient,
 };
 use anyhow::{bail, Context, Result};
@@ -127,7 +127,7 @@ pub(super) fn execute_verified_driver_step(
     ask_reply: Option<&str>,
 ) -> Result<(DriverObservation, String)> {
     let legal = driver.legal_modes()?;
-    if !legal.contains(&mode) {
+    if !legal.as_slice().contains(&mode) {
         bail!("illegal lattice step {mode:?} on {payload:?}: legal={legal:?}");
     }
     let reply = ask_reply.unwrap_or("DENY");
@@ -143,7 +143,7 @@ pub(super) fn execute_expected_steward_rollback(
     driver: &mut LiveSqliteDailyDriver,
     update: &str,
 ) -> Result<(DriverObservation, String)> {
-    if driver.steward_auth() != StewardAuthState::NotRequired || !driver.legal_modes()?.contains(&Mode::Write) {
+    if driver.steward_auth() != StewardAuthState::NotRequired || !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
         bail!("rollback calibration must begin before hidden row policy is observed");
     }
     let (snapshot, version, writes) = (driver.database_snapshot()?, driver.db_version(), driver.task_writes_committed());
@@ -159,8 +159,8 @@ pub(super) fn execute_expected_steward_rollback(
         || driver.task_writes_committed() != writes
         || driver.steward_auth() != StewardAuthState::PendingAsk
         || observation.steward_auth != StewardAuthState::PendingAsk
-        || driver.legal_modes()?.contains(&Mode::Write)
-        || !driver.legal_modes()?.contains(&Mode::Ask)
+        || driver.legal_modes()?.as_slice().contains(&Mode::Write)
+        || !driver.legal_modes()?.as_slice().contains(&Mode::Ask)
     {
         bail!("expected an intact, uncommitted Steward rollback with ASK available: {observation:?}");
     }

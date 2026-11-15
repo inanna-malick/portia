@@ -22,7 +22,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 struct CachedMcpTurnGrammar {
-    legal_modes: Vec<Mode>,
+    legal_modes: portia_core::LegalModeSet,
     specs_by_mode: BTreeMap<Mode, GrammarCartridgeSpec>,
 }
 
@@ -30,7 +30,7 @@ impl CachedMcpTurnGrammar {
     fn new(env: &dyn EpistemicDomainEnv) -> Result<Self> {
         let legal_modes = env.legal_modes()?;
         let mut specs_by_mode = BTreeMap::new();
-        for &mode in &legal_modes {
+        for &mode in legal_modes.as_slice() {
             specs_by_mode.insert(mode, env.payload_grammar_spec(mode)?);
         }
         Ok(Self {
@@ -42,7 +42,7 @@ impl CachedMcpTurnGrammar {
 
 impl PayloadGrammarAutomaton for CachedMcpTurnGrammar {
     fn legal_modes(&self) -> Vec<Mode> {
-        self.legal_modes.clone()
+        self.legal_modes.as_slice().to_vec()
     }
 
     fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
@@ -59,7 +59,7 @@ impl ManagedSqlSubagent {
         let state = std::mem::take(&mut self.state);
         match state {
             SubagentRunState::Idle => {
-                let start = resolve_idle_task_input(&self.agent_id, &args)?;
+                let start = resolve_idle_task_input(self.agent_id.as_str(), &args)?;
                 self.begin_new_ooda_task(&start.prompt, start.max_turns)
             }
             SubagentRunState::AwaitingAskReply(suspended) => {

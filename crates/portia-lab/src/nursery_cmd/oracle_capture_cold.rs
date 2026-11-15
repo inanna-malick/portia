@@ -6,8 +6,8 @@ use super::oracle_capture_harvester::{
     execute_expected_steward_rollback, execute_verified_driver_step, OnPolicyOracleHarvester,
     OracleRule,
 };
-use crate::driver::{DriverObservation, EpistemicDomainEnv, ObservationOperation, ReadPurpose};
-use crate::worker::format_lotl_user_prompt_envelope;
+use portia_cli::driver::{DriverObservation, ObservationOperation, ReadPurpose};
+use portia_cli::worker::format_lotl_user_prompt_envelope;
 use anyhow::{bail, Context, Result};
 use portia_core::{Mode, StewardAuthState};
 
@@ -298,7 +298,7 @@ pub(super) fn capture_external_rollback_trajectory(
         if driver.database_snapshot()? != unchanged
             || driver.task_writes_committed() != 0
             || driver.steward_auth() != StewardAuthState::Denied
-            || driver.legal_modes()?.contains(&Mode::Write)
+            || driver.legal_modes()?.as_slice().contains(&Mode::Write)
         {
             bail!("Steward DENY calibration unexpectedly changed or authorized the database");
         }
@@ -307,7 +307,7 @@ pub(super) fn capture_external_rollback_trajectory(
         execute_verified_driver_step(&mut driver, Mode::Abstain, payload, None)?;
         return Ok(());
     }
-    if reply != "ALLOW" || !driver.steward_auth().is_granted() || !driver.legal_modes()?.contains(&Mode::Write) {
+    if reply != "ALLOW" || !driver.steward_auth().is_granted() || !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
         bail!("Steward ALLOW calibration did not authorize the recovery WRITE");
     }
     let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R8bWriteStewardGranted, &update)?;

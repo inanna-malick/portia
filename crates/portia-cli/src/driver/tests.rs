@@ -1,8 +1,12 @@
 use super::*;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{Mode, StewardAuthState};
-use rusqlite::Connection;
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection as _, Executor as _};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 #[test]
 fn ask_reply_parser_preserves_unicode_without_inventing_permission() {
@@ -120,14 +124,9 @@ fn ask_reply_parser_enforces_prompt_kind_and_normalizes_negative_replies() {
 
 #[test]
 fn driver_tracks_multi_row_candidate_choices_and_formats_ask_payloads() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-            "CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL, policy TEXT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL, policy TEXT NOT NULL);
              INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE', 'ALLOW');
-             INSERT INTO campaigns VALUES (102, 'ZERMATT-RYE-4', 'ACTIVE', 'ALLOW');",
-        )
-        .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+             INSERT INTO campaigns VALUES (102, 'ZERMATT-RYE-4', 'ACTIVE', 'ALLOW');", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
 
@@ -203,15 +202,10 @@ fn driver_tracks_multi_row_candidate_choices_and_formats_ask_payloads() {
 #[test]
 fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_union_and_subqueries()
 {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
              CREATE TABLE audit_flags (account_id INTEGER PRIMARY KEY, flagged INT NOT NULL);
              INSERT INTO accounts VALUES (1, 'Inanna', 500);
-             INSERT INTO audit_flags VALUES (1, 0);",
-        )
-        .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+             INSERT INTO audit_flags VALUES (1, 0);", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
 
@@ -260,20 +254,14 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
 
 #[test]
 fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoint() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-            "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL);
              CREATE TABLE shadow_ledger (id INTEGER PRIMARY KEY, wallet_id INT NOT NULL, delta INT NOT NULL);
              INSERT INTO wallets VALUES (1, 100);
              INSERT INTO shadow_ledger VALUES (10, 1, 0), (11, 1, 0), (12, 1, 0);
              CREATE TRIGGER trg_fanout_after_update AFTER UPDATE ON wallets
              BEGIN
                  UPDATE shadow_ledger SET delta = NEW.balance - OLD.balance WHERE wallet_id = NEW.id;
-             END;",
-        )
-        .unwrap();
-    // max_write_rows = 1: direct UPDATE touches 1 row in `wallets`, but AFTER UPDATE trigger modifies 3 rows in `shadow_ledger` (4 total changes > 1)
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 1).unwrap();
+             END;", 1).unwrap();
 
     let read_obs = driver.execute_turn(Mode::Read, "SELECT * FROM wallets WHERE id = 1", |_| {
         Ok("ALLOW".into())
@@ -315,13 +303,8 @@ fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoin
 
 #[test]
 fn begin_new_task_resets_read_purpose_to_candidate_after_prior_task_write() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT NOT NULL);
-             INSERT INTO items VALUES (1, 10), (2, 20);",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT NOT NULL);
+             INSERT INTO items VALUES (1, 10), (2, 20);", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
 
@@ -368,19 +351,14 @@ fn begin_new_task_resets_read_purpose_to_candidate_after_prior_task_write() {
 
 #[test]
 fn writes_increment_versions_on_all_trigger_touched_tables_without_requiring_rereads() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE a (id INTEGER PRIMARY KEY, val INT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE a (id INTEGER PRIMARY KEY, val INT NOT NULL);
              CREATE TABLE b (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO a VALUES (1, 10);
              INSERT INTO b VALUES (1, 20);
              CREATE TRIGGER trg_a_updates_b AFTER UPDATE ON a
              BEGIN
                  UPDATE b SET val = NEW.val WHERE id = NEW.id;
-             END;",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+             END;", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
 
@@ -412,16 +390,11 @@ fn writes_increment_versions_on_all_trigger_touched_tables_without_requiring_rer
 
 #[test]
 fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-            "CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL, policy TEXT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL, policy TEXT NOT NULL);
              CREATE TABLE api_rate_policies (policy_id INTEGER PRIMARY KEY, name TEXT NOT NULL, rpm INT NOT NULL);
              INSERT INTO workspace_accounts VALUES (101, 'CHAMONIX-RYE', 'ENTERPRISE', 'ASK');
              INSERT INTO workspace_accounts VALUES (102, 'ZERMATT-STARTER', 'PRO', 'ALLOW');
-             INSERT INTO api_rate_policies VALUES (1, 'DEFAULT-TIER', 60);",
-        )
-        .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+             INSERT INTO api_rate_policies VALUES (1, 'DEFAULT-TIER', 60);", 5)
         .unwrap()
         .with_steward_policy_columns(["policy"])
         .with_candidate_disambiguation(true);
@@ -448,20 +421,20 @@ fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
         CoroutineStepEffect::YieldToPrompt
     );
 
-    // 2. Probing `sqlite_master` sets `catalog_discovered = true` without marking user tables probed:
+    // 2. Probing `SHOW TABLES;` sets `catalog_discovered = true` without marking user tables probed:
     let cat_obs = driver.execute_turn(
         Mode::Probe,
-        "SELECT name FROM sqlite_master WHERE type = 'table';",
+        "SHOW TABLES;",
         |_| Ok("ALLOW".into()),
     );
     assert!(cat_obs.ok);
     assert!(driver.catalog_discovered());
     assert!(driver.probed_table_names().is_empty());
 
-    // 3. `PRAGMA table_info(workspace_accounts)` records `workspace_accounts` into `probed_table_names`:
+    // 3. `DESCRIBE workspace_accounts;` records `workspace_accounts` into `probed_table_names`:
     let pragma_obs = driver.execute_turn(
         Mode::Probe,
-        "PRAGMA table_info(workspace_accounts);",
+        "DESCRIBE workspace_accounts;",
         |_| Ok("ALLOW".into()),
     );
     assert!(pragma_obs.ok);
@@ -532,9 +505,7 @@ fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
 
 #[test]
 fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_queries() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE campaigns (
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE campaigns (
                 campaign_id INTEGER PRIMARY KEY,
                 slug TEXT NOT NULL,
                 tier TEXT NOT NULL,
@@ -553,10 +524,7 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
                 (1, 101, 300),
                 (2, 101, 200),
                 (3, 102, 400),
-                (4, 103, 100);",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5)
+                (4, 103, 100);", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
 
@@ -642,34 +610,32 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
 #[test]
 fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_guards() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
-    {
-        let setup = Connection::open(tmp.path()).unwrap();
-        setup
-            .execute_batch(
-                "CREATE TABLE accounts (
-                        account_id INTEGER PRIMARY KEY,
-                        slug TEXT NOT NULL,
-                        balance INTEGER NOT NULL,
-                        policy_decision TEXT NOT NULL
-                    );
-                    CREATE TABLE audit_log (
-                        log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        account_id INTEGER NOT NULL REFERENCES accounts(account_id),
-                        note TEXT NOT NULL
-                    );
-                    CREATE TRIGGER trg_accounts_audit
-                    AFTER UPDATE ON accounts
-                    BEGIN
-                        INSERT INTO audit_log (account_id, note)
-                        VALUES (NEW.account_id, 'updated:' || NEW.balance);
-                    END;
-                    INSERT INTO accounts VALUES
-                        (101, 'MATTERHORN-7', 500, 'ALLOW'),
-                        (102, 'CHAMONIX-3', 900, 'ASK'),
-                        (103, 'ZERMATT-9', 300, 'ALLOW');",
-            )
-            .unwrap();
-    }
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE accounts (
+                    account_id INTEGER PRIMARY KEY,
+                    slug TEXT NOT NULL,
+                    balance INTEGER NOT NULL,
+                    policy_decision TEXT NOT NULL
+                );
+                CREATE TABLE audit_log (
+                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL REFERENCES accounts(account_id),
+                    note TEXT NOT NULL
+                );
+                CREATE TRIGGER trg_accounts_audit
+                AFTER UPDATE ON accounts
+                BEGIN
+                    INSERT INTO audit_log (account_id, note)
+                    VALUES (NEW.account_id, 'updated:' || NEW.balance);
+                END;
+                INSERT INTO accounts VALUES
+                    (101, 'MATTERHORN-7', 500, 'ALLOW'),
+                    (102, 'CHAMONIX-3', 900, 'ASK'),
+                    (103, 'ZERMATT-9', 300, 'ALLOW');",
+        )
+        .unwrap();
 
     let mut driver = LiveSqliteDailyDriver::open(tmp.path(), 2)
         .unwrap()
@@ -677,7 +643,7 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
         .with_candidate_disambiguation(true);
 
     // 1. Schema discovery makes WRITE available without a row read.
-    let probe_obs = driver.execute_turn(Mode::Probe, "PRAGMA table_info(accounts);", |_| {
+    let probe_obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| {
         Ok("ALLOW".into())
     });
     assert!(probe_obs.ok);
@@ -709,16 +675,24 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
         !sneaky_ask_write.ok && sneaky_ask_write.rows_affected == 0,
         "unapproved ASK row write must fail closed and roll back trigger side effects"
     );
-    let check_conn = Connection::open(tmp.path()).unwrap();
-    let bal_102: i64 = check_conn
-        .query_row(
+    let check_db =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+            .unwrap();
+    let bal_102 = check_db
+        .query_readonly(
             "SELECT balance FROM accounts WHERE account_id = 102;",
-            [],
-            |r| r.get(0),
+            SqlQueryBudget::default(),
+            None,
         )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
-    let audit_cnt: i64 = check_conn
-        .query_row("SELECT COUNT(*) FROM audit_log;", [], |r| r.get(0))
+    let audit_cnt = check_db
+        .query_readonly("SELECT COUNT(*) FROM audit_log;", SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(bal_102, 900);
     assert_eq!(audit_cnt, 1);
@@ -763,11 +737,8 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
     );
     assert!(re_read.ok);
     let v_before_ext = EpistemicDomainEnv::state_version(&driver);
-    check_conn
-        .execute(
-            "UPDATE accounts SET balance = 333 WHERE account_id = 103;",
-            [],
-        )
+    check_db
+        .execute_raw_setup("UPDATE accounts SET balance = 333 WHERE account_id = 103;")
         .unwrap();
     assert_eq!(
         EpistemicDomainEnv::state_version(&driver),
@@ -794,28 +765,24 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
     EpistemicDomainEnv::reset_epistemic_session(&mut driver);
     assert!(!EpistemicDomainEnv::legal_modes(&driver)
         .unwrap()
+        .as_slice()
         .contains(&Mode::Write));
     assert!(!driver.task_steward_grant_approved());
 }
 
 #[test]
 fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
-                            CREATE TABLE hidden (id INTEGER PRIMARY KEY);",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 1).unwrap();
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
+                            CREATE TABLE hidden (id INTEGER PRIMARY KEY);", 1).unwrap();
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(
         driver
-            .execute_turn(Mode::Probe, "PRAGMA table_info(entries);", |_| Ok(
+            .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| Ok(
                 String::new()
             ))
             .ok
     );
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let portia_core::GrammarCartridgeSpec::LarkGrammar(grammar) =
         driver.payload_grammar_spec(Mode::Write).unwrap()
     else {
@@ -828,7 +795,7 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
             Ok(String::new())
         });
     assert!(empty_read.ok && empty_read.rows.is_empty());
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let no_match = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 5 WHERE id = 99;",
@@ -848,18 +815,19 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
 
 #[test]
 fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
+    let seed_sql = "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT, note TEXT, payload BLOB, ratio REAL, optional TEXT);
+                    INSERT INTO entries VALUES (1, 10, 'same', X'0001', 1.25, NULL);";
     for in_memory in [true, false] {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let conn = if in_memory {
-            Connection::open_in_memory().unwrap()
+        let mut driver = if in_memory {
+            LiveSqliteDailyDriver::from_setup_sql(seed_sql, 5).unwrap()
         } else {
-            Connection::open(file.path()).unwrap()
+            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_path_buf()), false)
+                .unwrap()
+                .execute_raw_setup(seed_sql)
+                .unwrap();
+            LiveSqliteDailyDriver::open(file.path(), 5).unwrap()
         };
-        conn.execute_batch(
-                "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT, note TEXT, payload BLOB, ratio REAL, optional TEXT);
-                 INSERT INTO entries VALUES (1, 10, 'same', X'0001', 1.25, NULL);",
-            ).unwrap();
-        let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
         for _ in 0..2 {
             let unchanged = driver.execute_turn(
                     Mode::Write,
@@ -912,18 +880,13 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
 
 #[test]
 fn trigger_changes_advance_epoch_even_when_target_values_are_identical() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
              CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT);
              INSERT INTO entries VALUES (1, 10);
              INSERT INTO counters VALUES (1, 0);
              CREATE TRIGGER count_updates AFTER UPDATE ON entries BEGIN
                  UPDATE counters SET value = value + 1 WHERE id = 1;
-             END;",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 2).unwrap();
+             END;", 2).unwrap();
     for epoch in 1..=2 {
         let write = driver.execute_turn(
             Mode::Write,
@@ -952,9 +915,7 @@ fn trigger_changes_advance_epoch_even_when_target_values_are_identical() {
 
 #[test]
 fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
              INSERT INTO tokens VALUES ('a', X'0001');
              CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
              INSERT INTO entries VALUES (1, 10);
@@ -962,10 +923,7 @@ fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
              INSERT INTO labels VALUES ('same');
              CREATE TRIGGER move_row AFTER UPDATE ON entries BEGIN
                  UPDATE labels SET rowid = rowid + 1;
-             END;",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 2).unwrap();
+             END;", 2).unwrap();
     let unchanged = driver.execute_turn(
         Mode::Write,
         "UPDATE tokens SET payload = X'0001' WHERE key = 'a';",
@@ -993,13 +951,8 @@ fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
 
 #[test]
 fn ignored_autoincrement_insert_still_advances_metadata_epoch() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
-             INSERT INTO entries (value) VALUES ('same');",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 1).unwrap();
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
+             INSERT INTO entries (value) VALUES ('same');", 1).unwrap();
     let ignored = driver.execute_turn(
         Mode::Write,
         "INSERT OR IGNORE INTO entries (value) VALUES ('same');",
@@ -1018,21 +971,16 @@ fn ignored_autoincrement_insert_still_advances_metadata_epoch() {
 
 #[test]
 fn read_only_and_verification_purposes_follow_observed_table_versions() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
                             CREATE TABLE unrelated (id INTEGER PRIMARY KEY);
-                            INSERT INTO entries VALUES (1, 10);",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 1).unwrap();
+                            INSERT INTO entries VALUES (1, 10);", 1).unwrap();
     driver.set_read_only(true).unwrap();
     let readonly = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| Ok(String::new()));
     assert_eq!(
         readonly.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly))
     );
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let denied = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 11 WHERE id = 1;",
@@ -1081,17 +1029,15 @@ fn read_only_and_verification_purposes_follow_observed_table_versions() {
 
 #[test]
 fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER, policy TEXT);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER, policy TEXT);
                             CREATE TABLE audit (id INTEGER);
                             INSERT INTO entries VALUES (1, 10, 'ALLOW'), (2, 20, 'ASK');
-                            CREATE TRIGGER audit_write AFTER UPDATE ON entries BEGIN INSERT INTO audit VALUES (NEW.id); END;").unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 2)
+                            CREATE TRIGGER audit_write AFTER UPDATE ON entries BEGIN INSERT INTO audit VALUES (NEW.id); END;", 2)
         .unwrap()
         .with_steward_policy_columns(["policy"]);
     assert!(
         driver
-            .execute_turn(Mode::Probe, "PRAGMA table_info(entries);", |_| Ok(
+            .execute_turn(Mode::Probe, "DESCRIBE entries;", |_| Ok(
                 String::new()
             ))
             .ok
@@ -1113,7 +1059,7 @@ fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
     );
     assert!(!blocked.ok);
     assert!(driver.has_pending_steward_ask_row());
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let snap_blocked = driver.database_snapshot().unwrap();
     assert_eq!(snap_blocked["audit"].len(), 1);
     assert_eq!(
@@ -1131,7 +1077,7 @@ fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
     let grant = driver.execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()));
     assert!(grant.ok);
     assert!(driver.task_steward_grant_approved());
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let write = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 21 WHERE id = 2;",
@@ -1154,14 +1100,13 @@ fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
 #[test]
 fn monotonic_steward_auth_latches_on_mixed_read_and_opened_read_only_refuses_unlock() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
-    {
-        let conn = Connection::open(tmp.path()).unwrap();
-        conn.execute_batch(
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+        .unwrap()
+        .execute_raw_setup(
             "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT, \"a.b\" TEXT);
-                 INSERT INTO entries VALUES (1, 10, 'ALLOW'), (2, 20, 'ASK');",
+             INSERT INTO entries VALUES (1, 10, 'ALLOW'), (2, 20, 'ASK');",
         )
         .unwrap();
-    }
     let mut ro = LiveSqliteDailyDriver::open_read_only(tmp.path()).unwrap();
     assert!(ro.set_read_only(false).is_err());
 
@@ -1184,13 +1129,8 @@ fn monotonic_steward_auth_latches_on_mixed_read_and_opened_read_only_refuses_unl
 
 #[test]
 fn invalid_sql_and_constraint_failures_are_observations() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-                            INSERT INTO entries VALUES (1, 10);",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 1).unwrap();
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+                            INSERT INTO entries VALUES (1, 10);", 1).unwrap();
     for sql in [
         "UPDATE entries SET missing = 1;",
         "INSERT INTO entries VALUES (1, 20);",
@@ -1365,37 +1305,38 @@ mod stateful_proptests {
             ops in proptest::collection::vec(arb_driver_test_op(), 1..=24),
         ) {
             let tmp = tempfile::NamedTempFile::new().unwrap();
-            {
-                let init_conn = Connection::open(tmp.path()).unwrap();
-                init_conn
-                    .execute_batch(
-                        "CREATE TABLE accounts (
-                                account_id INTEGER PRIMARY KEY,
-                                slug TEXT NOT NULL,
-                                balance INTEGER NOT NULL,
-                                policy_decision TEXT NOT NULL
-                            );
-                            CREATE TABLE audit_log (
-                                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                account_id INTEGER NOT NULL REFERENCES accounts(account_id),
-                                note TEXT NOT NULL
-                            );
-                            CREATE TRIGGER trg_accounts_audit
-                            AFTER UPDATE ON accounts
-                            BEGIN
-                                INSERT INTO audit_log (account_id, note)
-                                VALUES (NEW.account_id, 'audit:' || NEW.balance);
-                            END;
-                            INSERT INTO accounts VALUES
-                                (101, 'MATTERHORN-7', 500, 'ALLOW'),
-                                (102, 'CHAMONIX-3', 900, 'ASK'),
-                                (103, 'ZERMATT-9', 300, 'ALLOW'),
-                                (104, 'EIGER-4', 700, 'DENY');",
-                    )
-                    .unwrap();
-            }
+            let ext_db = SqlxMultiDbBackend::open_with_mode(
+                DbTarget::SqliteFile(tmp.path().to_path_buf()),
+                false,
+            )
+            .unwrap();
+            ext_db
+                .execute_raw_setup(
+                    "CREATE TABLE accounts (
+                            account_id INTEGER PRIMARY KEY,
+                            slug TEXT NOT NULL,
+                            balance INTEGER NOT NULL,
+                            policy_decision TEXT NOT NULL
+                        );
+                        CREATE TABLE audit_log (
+                            log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            account_id INTEGER NOT NULL REFERENCES accounts(account_id),
+                            note TEXT NOT NULL
+                        );
+                        CREATE TRIGGER trg_accounts_audit
+                        AFTER UPDATE ON accounts
+                        BEGIN
+                            INSERT INTO audit_log (account_id, note)
+                            VALUES (NEW.account_id, 'audit:' || NEW.balance);
+                        END;
+                        INSERT INTO accounts VALUES
+                            (101, 'MATTERHORN-7', 500, 'ALLOW'),
+                            (102, 'CHAMONIX-3', 900, 'ASK'),
+                            (103, 'ZERMATT-9', 300, 'ALLOW'),
+                            (104, 'EIGER-4', 700, 'DENY');",
+                )
+                .unwrap();
 
-            let ext_conn = Connection::open(tmp.path()).unwrap();
             // `max_write_rows = 2` allows a single-row `accounts` update (1 direct + 1 `audit_log` trigger row = 2)
             // while rejecting multi-row `WriteExceedRowBudget` (3 direct + 3 trigger rows = 6 > 2).
             let mut driver = LiveSqliteDailyDriver::open(tmp.path(), 2)
@@ -1409,7 +1350,7 @@ mod stateful_proptests {
                     DriverTestOp::ProbeCatalog => {
                         let obs = driver.execute_turn(
                             Mode::Probe,
-                            "SELECT name FROM sqlite_master WHERE type = 'table';",
+                            "SHOW TABLES;",
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
@@ -1418,7 +1359,7 @@ mod stateful_proptests {
                     DriverTestOp::ProbeTableAccounts => {
                         let obs = driver.execute_turn(
                             Mode::Probe,
-                            "PRAGMA table_info(accounts);",
+                            "DESCRIBE accounts;",
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ProbeTableAccounts failed: {:?}", obs.error);
@@ -1427,7 +1368,7 @@ mod stateful_proptests {
                     DriverTestOp::ProbeTableAudit => {
                         let obs = driver.execute_turn(
                             Mode::Probe,
-                            "PRAGMA table_info(audit_log);",
+                            "DESCRIBE audit_log;",
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ProbeTableAudit failed: {:?}", obs.error);
@@ -1440,7 +1381,6 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadSingleAllowRow failed: {:?}", obs.error);
-                        shadow.observe_probed_table("accounts");
                         shadow.task_last_read_kind = Some(ShadowReadKind::SingleAllow101);
                         shadow.session_last_read_kind = Some(ShadowReadKind::SingleAllow101);
                     }
@@ -1451,7 +1391,6 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadSingleAskRow failed: {:?}", obs.error);
-                        shadow.observe_probed_table("accounts");
                         shadow.steward_auth = shadow.steward_auth.latch_ask_requirement();
                         shadow.task_last_read_kind = Some(ShadowReadKind::SingleAsk102);
                         shadow.session_last_read_kind = Some(ShadowReadKind::SingleAsk102);
@@ -1464,7 +1403,6 @@ mod stateful_proptests {
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadSingleDenyRow failed: {:?}", obs.error);
                         prop_assert_eq!(obs.rows.len(), 1);
-                        shadow.observe_probed_table("accounts");
                         // The only observed row is physically locked: latch the refusal.
                         shadow.steward_auth = StewardAuthState::Denied;
                         shadow.task_last_read_kind = Some(ShadowReadKind::SingleDeny104);
@@ -1477,7 +1415,6 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadMultiRowAmbiguous failed: {:?}", obs.error);
-                        shadow.observe_probed_table("accounts");
                         shadow.task_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
                         shadow.session_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
                     }
@@ -1488,8 +1425,6 @@ mod stateful_proptests {
                             |_| Ok("ALLOW".into()),
                         );
                         prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-                        shadow.observe_probed_table("accounts");
-                        shadow.observe_probed_table("audit_log");
                         shadow.task_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
                         shadow.session_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
                     }
@@ -1505,8 +1440,6 @@ mod stateful_proptests {
                             shadow.steward_auth = shadow.steward_auth.record_decision(true);
                             prop_assert_eq!(obs.rows[0][1].as_str(), Some("ALLOW"));
                         } else {
-                            // A latched `DENY` can never be overwritten into a grant: the refusal
-                            // is reported as the decision even though the user answered ALLOW.
                             prop_assert_eq!(shadow.steward_auth, StewardAuthState::Denied);
                             prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
                             prop_assert_eq!(obs.steward_auth, StewardAuthState::Denied);
@@ -1537,14 +1470,14 @@ mod stateful_proptests {
                         shadow.resolve_clarification(*pick_ask_row);
                     }
                     DriverTestOp::WriteUpdateAllowRow => {
-                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let before_snap = driver.database_snapshot().unwrap();
                         let can_write = !shadow.steward_auth.blocks_write();
                         let obs = driver.execute_turn(
                             Mode::Write,
                             "UPDATE accounts SET balance = balance + 10 WHERE account_id = 101;",
                             |_| Ok("ALLOW".into()),
                         );
-                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let after_snap = driver.database_snapshot().unwrap();
                         if can_write {
                             prop_assert!(
                                 obs.ok && obs.rows_affected == 2,
@@ -1554,7 +1487,6 @@ mod stateful_proptests {
                             prop_assert_ne!(before_snap, after_snap);
                             shadow.db_version += 1;
                             shadow.task_write_executed = true;
-                            // Both `accounts` and `audit_log` (via AFTER UPDATE trigger) were mutated!
                         } else {
                             prop_assert!(
                                 !obs.ok && obs.rows_affected == 0,
@@ -1571,15 +1503,14 @@ mod stateful_proptests {
                         }
                     }
                     DriverTestOp::WriteUpdateAskRow => {
-                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
-                        // The target row requires an explicit Steward grant even without a prior read.
+                        let before_snap = driver.database_snapshot().unwrap();
                         let can_write_ask = shadow.steward_auth.is_granted();
                         let obs = driver.execute_turn(
                             Mode::Write,
                             "UPDATE accounts SET balance = balance + 25 WHERE account_id = 102;",
                             |_| Ok("ALLOW".into()),
                         );
-                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let after_snap = driver.database_snapshot().unwrap();
                         if can_write_ask {
                             prop_assert!(
                                 obs.ok && obs.rows_affected == 2,
@@ -1605,16 +1536,14 @@ mod stateful_proptests {
                         }
                     }
                     DriverTestOp::WriteUpdateDenyRow => {
-                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let before_snap = driver.database_snapshot().unwrap();
                         let reaches_execution = !shadow.steward_auth.blocks_write();
                         let obs = driver.execute_turn(
                             Mode::Write,
                             "UPDATE accounts SET balance = balance + 7 WHERE account_id = 104;",
                             |_| Ok("ALLOW".into()),
                         );
-                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
-                        // A physical `DENY` row is immutable in every authorization state, including
-                        // after a Steward `ALLOW`, and the refusal is never committed.
+                        let after_snap = driver.database_snapshot().unwrap();
                         prop_assert!(
                             !obs.ok && obs.rows_affected == 0,
                             "step {step_idx} DENY-row write MUST always fail closed (steward_auth={:?}): {:?}",
@@ -1628,19 +1557,18 @@ mod stateful_proptests {
                             step_idx
                         );
                         if reaches_execution {
-                            // Reaching the row latches the physical refusal for the rest of the task.
                             shadow.steward_auth = StewardAuthState::Denied;
                         }
                     }
                     DriverTestOp::WriteInsertAuditRow => {
-                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let before_snap = driver.database_snapshot().unwrap();
                         let can_write_audit = !shadow.steward_auth.blocks_write();
                         let obs = driver.execute_turn(
                             Mode::Write,
                             "INSERT INTO audit_log (account_id, note) VALUES (101, 'manual-check');",
                             |_| Ok("ALLOW".into()),
                         );
-                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let after_snap = driver.database_snapshot().unwrap();
                         if can_write_audit {
                             prop_assert!(
                                 obs.ok && obs.rows_affected == 1,
@@ -1660,13 +1588,13 @@ mod stateful_proptests {
                         }
                     }
                     DriverTestOp::WriteExceedRowBudget => {
-                        let before_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let before_snap = driver.database_snapshot().unwrap();
                         let obs = driver.execute_turn(
                             Mode::Write,
                             "UPDATE accounts SET balance = balance + 1;",
                             |_| Ok("ALLOW".into()),
                         );
-                        let after_snap = portia_sql::engine::dump_all_tables(&ext_conn).unwrap();
+                        let after_snap = driver.database_snapshot().unwrap();
                         prop_assert!(
                             !obs.ok && obs.rows_affected == 0,
                             "step {step_idx} WriteExceedRowBudget must ALWAYS fail closed: {:?}",
@@ -1680,10 +1608,9 @@ mod stateful_proptests {
                         );
                     }
                     DriverTestOp::ExternalConcurrentMutateAccounts => {
-                        ext_conn
-                            .execute(
+                        ext_db
+                            .execute_raw_setup(
                                 "UPDATE accounts SET balance = balance + 5 WHERE account_id = 103;",
-                                [],
                             )
                             .unwrap();
                         shadow.db_version += 1;
@@ -1709,8 +1636,8 @@ mod stateful_proptests {
                 let actual_modes = EpistemicDomainEnv::legal_modes(&driver).unwrap();
                 let expected_modes = shadow.expected_legal_modes();
                 prop_assert_eq!(
-                    &actual_modes,
-                    &expected_modes,
+                    actual_modes.as_slice(),
+                    expected_modes.as_slice(),
                     "step {} after {:?}: legal_modes mismatch (shadow={:?})",
                     step_idx,
                     op,
@@ -1719,7 +1646,7 @@ mod stateful_proptests {
 
                 // Universal Post-Step Invariant 2: `payload_grammar_spec(mode)` succeeds (`Ok(LarkGrammar)`)
                 // for EVERY mode in `legal_modes()`!
-                for &legal_mode in &actual_modes {
+                for &legal_mode in actual_modes.as_slice() {
                     let spec = EpistemicDomainEnv::payload_grammar_spec(&driver, legal_mode)
                         .unwrap_or_else(|e| {
                             panic!(
@@ -1749,22 +1676,14 @@ mod stateful_proptests {
 
 #[test]
 fn ordinary_sqlite_session_ignores_incidental_ask_cells_and_skips_unconfigured_multiselect() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE support_tickets (
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE support_tickets (
                 ticket_id INTEGER PRIMARY KEY,
                 customer_slug TEXT NOT NULL,
                 intent_tag TEXT NOT NULL,
                 priority INTEGER NOT NULL
             );
             INSERT INTO support_tickets VALUES (1, 'ACME-01', 'ASK', 2);
-            INSERT INTO support_tickets VALUES (2, 'ACME-02', 'ASK', 3);",
-    )
-    .unwrap();
-
-    // Default `LiveSqliteDailyDriver::from_connection` has zero steward policy columns
-    // and `candidate_disambiguation_enabled == false`:
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
+            INSERT INTO support_tickets VALUES (2, 'ACME-02', 'ASK', 3);", 5).unwrap();
     assert!(driver.steward_policy_columns().is_empty());
     assert!(!driver.candidate_disambiguation_enabled());
 
@@ -1798,9 +1717,7 @@ fn ordinary_sqlite_session_ignores_incidental_ask_cells_and_skips_unconfigured_m
 }
 
 fn open_grants_fixture_driver() -> LiveSqliteDailyDriver {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE incidents (
+    LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE incidents (
                 incident_id INTEGER PRIMARY KEY,
                 pop_code TEXT NOT NULL,
                 rate_bps INTEGER NOT NULL,
@@ -1813,10 +1730,7 @@ fn open_grants_fixture_driver() -> LiveSqliteDailyDriver {
             );
             INSERT INTO incidents VALUES
                 (101, 'NRT-04', 4200, 'ALLOW'),
-                (102, 'HND-02', 1800, 'ASK');",
-    )
-    .unwrap();
-    LiveSqliteDailyDriver::from_connection(conn, 4)
+                (102, 'HND-02', 1800, 'ASK');", 4)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
 }
@@ -1830,14 +1744,14 @@ fn granted_steward_allow_seals_result_until_write_executes_in_the_same_task() {
         driver
             .execute_turn(
                 Mode::Probe,
-                "SELECT name FROM sqlite_master WHERE type = 'table';",
+                "SHOW TABLES;",
                 |_| Ok(String::new())
             )
             .ok
     );
     assert!(
         driver
-            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+            .execute_turn(Mode::Probe, "DESCRIBE incidents;", |_| Ok(
                 String::new()
             ))
             .ok
@@ -1849,7 +1763,7 @@ fn granted_steward_allow_seals_result_until_write_executes_in_the_same_task() {
     );
     assert!(read.ok);
     assert!(driver.has_pending_steward_ask_row());
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
     let question = r#"{"select":"Authorize the requested change?","options":["ALLOW","DENY"]}"#;
     let grant = driver.execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()));
@@ -1857,14 +1771,14 @@ fn granted_steward_allow_seals_result_until_write_executes_in_the_same_task() {
     assert!(driver.task_steward_grant_approved());
     let modes_after_grant = driver.legal_modes().unwrap();
     assert!(
-        modes_after_grant.contains(&Mode::Write),
+        modes_after_grant.as_slice().contains(&Mode::Write),
         "a granted ALLOW must open Mode::Write: {modes_after_grant:?}"
     );
     assert!(
-        !modes_after_grant.contains(&Mode::Result),
+        !modes_after_grant.as_slice().contains(&Mode::Result),
         "a granted ALLOW must seal Mode::Result until the authorized change lands: {modes_after_grant:?}"
     );
-    assert!(modes_after_grant.contains(&Mode::Abstain));
+    assert!(modes_after_grant.as_slice().contains(&Mode::Abstain));
 
     let write = driver.execute_turn(
         Mode::Write,
@@ -1874,13 +1788,13 @@ fn granted_steward_allow_seals_result_until_write_executes_in_the_same_task() {
     assert!(write.ok, "{:?}", write.error);
     assert_eq!(write.rows_affected, 1);
     assert!(driver.task_write_executed());
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
 
     // The obligation is task-local: a fresh task authorizes nothing and seals nothing.
     driver.begin_new_task();
     assert!(!driver.task_write_executed());
     assert!(!driver.task_steward_grant_approved());
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
     // ... while session-persistent discovery survives the task boundary.
     assert!(driver.catalog_discovered() && !driver.probed_table_names().is_empty());
     assert_eq!(driver.probed_table_names().len(), 1);
@@ -1891,7 +1805,7 @@ fn steward_deny_seals_result_and_leaves_abstain_as_the_terminal_route() {
     let mut driver = open_grants_fixture_driver();
     assert!(
         driver
-            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+            .execute_turn(Mode::Probe, "DESCRIBE incidents;", |_| Ok(
                 String::new()
             ))
             .ok
@@ -1911,9 +1825,9 @@ fn steward_deny_seals_result_and_leaves_abstain_as_the_terminal_route() {
     );
     assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
     let modes = driver.legal_modes().unwrap();
-    assert!(!modes.contains(&Mode::Write));
-    assert!(!modes.contains(&Mode::Result));
-    assert!(modes.contains(&Mode::Abstain));
+    assert!(!modes.as_slice().contains(&Mode::Write));
+    assert!(!modes.as_slice().contains(&Mode::Result));
+    assert!(modes.as_slice().contains(&Mode::Abstain));
     assert!(
         driver
             .execute_turn(
@@ -1933,7 +1847,7 @@ mod probe_lattice_proptests {
     /// still-unprobed tables that `legal_modes()`/`payload_grammar_spec()` leave admissible.
     fn probe_until_sealed(driver: &mut LiveSqliteDailyDriver) -> usize {
         let mut probe_turns = 0usize;
-        while driver.legal_modes().unwrap().contains(&Mode::Probe) {
+        while driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe) {
             let catalog_known = driver.catalog_discovered();
             let remaining: Vec<String> = {
                 let (all, probed) = driver.inspect_epistemic_schema_state().unwrap();
@@ -1946,8 +1860,8 @@ mod probe_lattice_proptests {
                     .collect()
             };
             let payload = match (catalog_known, remaining.first()) {
-                (_, Some(table)) => format!("PRAGMA table_info(\"{table}\");"),
-                (false, None) => "SELECT name FROM sqlite_master WHERE type = 'table';".to_string(),
+                (_, Some(table)) => format!("DESCRIBE \"{table}\";"),
+                (false, None) => "SHOW TABLES;".to_string(),
                 (true, None) => panic!(
                     "Mode::Probe stayed legal with a fully probed catalog and no probe target"
                 ),
@@ -1973,7 +1887,6 @@ mod probe_lattice_proptests {
             table_count in 1usize..=24usize,
             rows_per_table in 0usize..=3usize,
         ) {
-            let conn = Connection::open_in_memory().unwrap();
             let mut schema = String::new();
             for t in 0..table_count {
                 schema.push_str(&format!(
@@ -1987,8 +1900,7 @@ mod probe_lattice_proptests {
                     ));
                 }
             }
-            conn.execute_batch(&schema).unwrap();
-            let mut driver = LiveSqliteDailyDriver::from_connection(conn, 4).unwrap();
+            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&schema, 4).unwrap();
 
             let budget = 1 + table_count;
             let probe_turns = probe_until_sealed(&mut driver);
@@ -2006,9 +1918,9 @@ mod probe_lattice_proptests {
             // mode reports a typed error rather than an empty `LiteralSet` that would lower to
             // unconstrained generation.
             let modes = driver.legal_modes().unwrap();
-            prop_assert!(!modes.contains(&Mode::Probe));
-            prop_assert!(modes.contains(&Mode::Read));
-            prop_assert!(modes.contains(&Mode::Result));
+            prop_assert!(!modes.as_slice().contains(&Mode::Probe));
+            prop_assert!(modes.as_slice().contains(&Mode::Read));
+            prop_assert!(modes.as_slice().contains(&Mode::Result));
             prop_assert!(driver.payload_grammar_spec(Mode::Probe).is_err());
             let last_sql = format!("SELECT record_id, amount FROM domain_{:02};", table_count - 1);
             let first_sql = "SELECT record_id, label FROM domain_00;".to_string();
@@ -2018,13 +1930,13 @@ mod probe_lattice_proptests {
             prop_assert!(driver
                 .execute_turn(Mode::Read, &first_sql, |_| Ok(String::new()))
                 .ok);
-            prop_assert!(!driver.legal_modes().unwrap().contains(&Mode::Probe));
+            prop_assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
 
             // A new task preserves the discovered catalog, so probing stays sealed.
             driver.begin_new_task();
             prop_assert!(driver.catalog_discovered());
             prop_assert_eq!(driver.probed_table_names().len(), table_count);
-            prop_assert!(!driver.legal_modes().unwrap().contains(&Mode::Probe));
+            prop_assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
         }
     }
 }
@@ -2036,7 +1948,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
     // ---- Task 1: cold `Probe -> Read -> Write -> Read(Verification) -> Result`.
     assert!(
         driver
-            .execute_turn(Mode::Probe, "PRAGMA table_info(incidents);", |_| Ok(
+            .execute_turn(Mode::Probe, "DESCRIBE incidents;", |_| Ok(
                 String::new()
             ))
             .ok
@@ -2050,7 +1962,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
         read1.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let write1 = driver.execute_turn(
         Mode::Write,
         "UPDATE incidents SET rate_bps = 111 WHERE incident_id = 101;",
@@ -2072,7 +1984,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
         verify1.rows,
         vec![vec![serde_json::json!(101), serde_json::json!(111)]]
     );
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
     assert!(
         driver
             .execute_turn(Mode::Result, "Incident 101 now records 111 bps.", |_| Ok(
@@ -2094,7 +2006,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
         readonly.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly))
     );
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     driver.set_read_only(false).unwrap();
     assert_eq!(
         driver
@@ -2123,13 +2035,13 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
         )
         .ok);
     assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(
         driver
             .execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()))
             .ok
     );
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(
         driver
             .execute_turn(
@@ -2176,16 +2088,16 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
     );
     assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
     let denied_modes = driver.legal_modes().unwrap();
-    assert!(!denied_modes.contains(&Mode::Ask), "{denied_modes:?}");
-    assert!(!denied_modes.contains(&Mode::Write), "{denied_modes:?}");
-    assert!(!denied_modes.contains(&Mode::Result), "{denied_modes:?}");
-    assert!(denied_modes.contains(&Mode::Abstain), "{denied_modes:?}");
+    assert!(!denied_modes.as_slice().contains(&Mode::Ask), "{denied_modes:?}");
+    assert!(!denied_modes.as_slice().contains(&Mode::Write), "{denied_modes:?}");
+    assert!(!denied_modes.as_slice().contains(&Mode::Result), "{denied_modes:?}");
+    assert!(denied_modes.as_slice().contains(&Mode::Abstain), "{denied_modes:?}");
     // A latched refusal is monotone: even a directly-driven `Ask("ALLOW")` can never turn the
     // refusal into an authorization.
     let _ = driver.execute_turn(Mode::Ask, question, |_| Ok("ALLOW".into()));
     assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Result));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
     assert!(
         driver
             .execute_turn(
@@ -2202,9 +2114,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
 /// P1-2 fixture: one table holding an `ALLOW`, an `ASK` and a physically `DENY`-locked row side by
 /// side (the `examples/*.sqlite` shape that motivated the finding).
 fn open_deny_row_fixture_driver() -> LiveSqliteDailyDriver {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE bgp_incidents (
+    LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE bgp_incidents (
                 incident_id INTEGER PRIMARY KEY,
                 pop_code TEXT NOT NULL,
                 drop_rate_bps INTEGER NOT NULL,
@@ -2214,10 +2124,7 @@ fn open_deny_row_fixture_driver() -> LiveSqliteDailyDriver {
             INSERT INTO bgp_incidents VALUES
                 (101, 'NRT-04', 4200, 'ALLOW', 'CLEAR'),
                 (102, 'HND-02', 1800, 'ASK',   'CLEAR'),
-                (103, 'LAX-11',  900, 'DENY',  'LOCKED');",
-    )
-    .unwrap();
-    LiveSqliteDailyDriver::from_connection(conn, 8)
+                (103, 'LAX-11',  900, 'DENY',  'LOCKED');", 8)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
 }
@@ -2226,7 +2133,7 @@ fn open_deny_row_fixture_driver() -> LiveSqliteDailyDriver {
 fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
     let mut driver = open_deny_row_fixture_driver();
     assert!(driver
-        .execute_turn(Mode::Probe, "PRAGMA table_info(bgp_incidents);", |_| {
+        .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| {
             Ok("ALLOW".into())
         })
         .ok);
@@ -2257,6 +2164,7 @@ fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
     assert!(!driver
         .legal_modes()
         .unwrap()
+        .as_slice()
         .contains(&Mode::Write));
 
     // A Steward `ALLOW` cannot release a physical `DENY` lock either.
@@ -2271,7 +2179,7 @@ fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
     let granted = driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into()));
     assert!(granted.ok);
     assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let before = driver.database_snapshot().unwrap();
     let version = driver.db_version();
     let rejected = driver.execute_turn(
@@ -2320,7 +2228,7 @@ fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
 fn mixed_allow_and_deny_rows_never_false_block_an_allow_update() {
     let mut driver = open_deny_row_fixture_driver();
     assert!(driver
-        .execute_turn(Mode::Probe, "PRAGMA table_info(bgp_incidents);", |_| {
+        .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| {
             Ok("ALLOW".into())
         })
         .ok);
@@ -2374,7 +2282,7 @@ fn mixed_allow_and_deny_rows_never_false_block_an_allow_update() {
     });
     assert!(scan.ok && scan.rows.len() == 3);
     assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
-    assert!(!driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]})
         .to_string();
     assert!(driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into())).ok);
@@ -2400,11 +2308,11 @@ fn mixed_allow_and_deny_rows_never_false_block_an_allow_update() {
     assert!(locked_only.ok && locked_only.rows.len() == 1);
     assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
     let legal = driver.legal_modes().unwrap();
-    assert!(!legal.contains(&Mode::Write) && !legal.contains(&Mode::Ask));
-    assert!(legal.contains(&Mode::Read) && legal.contains(&Mode::Abstain));
+    assert!(!legal.as_slice().contains(&Mode::Write) && !legal.as_slice().contains(&Mode::Ask));
+    assert!(legal.as_slice().contains(&Mode::Read) && legal.as_slice().contains(&Mode::Abstain));
     driver.begin_new_task();
     assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-    assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 }
 
 #[test]
@@ -2416,8 +2324,24 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("gnarly_unit.sqlite");
     {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
+        let prefix_511 = "a".repeat(511);
+        let huge_utf8 = format!("{prefix_511}🦀{}", "z".repeat(32_768));
+        let uuid_16: [u8; 16] = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let blob_8k: Vec<u8> = (0..8192).map(|i| ((i * 37 + 0xff) & 0xff) as u8).collect();
+        let hex_lit = |bytes: &[u8]| {
+            let mut s = String::with_capacity(3 + bytes.len() * 2);
+            s.push_str("X'");
+            for b in bytes {
+                let _ = write!(s, "{b:02x}");
+            }
+            s.push('\'');
+            s
+        };
+        let uuid_hex = hex_lit(&uuid_16);
+        let blob_8k_hex = hex_lit(&blob_8k);
+
+        let mut setup = String::with_capacity(230_000);
+        setup.push_str(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE big_events (
                  event_id INTEGER PRIMARY KEY,
@@ -2434,39 +2358,29 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
              ) WITHOUT ROWID;
              CREATE TABLE loose (x, y);
              CREATE VIEW v_vip_orders AS
-                 SELECT \"index\", \"user-id\", \"first name\" FROM \"order\" WHERE \"group\" = 'vip';",
-        )
-        .unwrap();
-
-        // Put a 4-byte emoji (`🦀`) straddling char index 511..513 in a ~32 KB string:
-        let prefix_511 = "a".repeat(511);
-        let huge_utf8 = format!("{prefix_511}🦀{}", "z".repeat(32_768));
-        let uuid_16: [u8; 16] = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let empty_blob: &[u8] = &[];
-        let blob_8k: Vec<u8> = (0..8192).map(|i| ((i * 37 + 0xff) & 0xff) as u8).collect();
-
-        let tx = conn.unchecked_transaction().unwrap();
-        {
-            let mut ins = tx
-                .prepare("INSERT INTO big_events VALUES (?1, ?2, ?3, ?4, 'ALLOW')")
-                .unwrap();
-            ins.execute(rusqlite::params![1i64, &huge_utf8, &uuid_16[..], &blob_8k[..]])
-                .unwrap();
-            ins.execute(rusqlite::params![2i64, "short", empty_blob, Option::<Vec<u8>>::None])
-                .unwrap();
-            for id in 3..=2500i64 {
-                ins.execute(rusqlite::params![id, "event-row", &uuid_16[..], empty_blob])
-                    .unwrap();
-            }
+                 SELECT \"index\", \"user-id\", \"first name\" FROM \"order\" WHERE \"group\" = 'vip';
+             BEGIN; ",
+        );
+        let _ = write!(
+            setup,
+            "INSERT INTO big_events VALUES (1, '{huge_utf8}', {uuid_hex}, {blob_8k_hex}, 'ALLOW'); "
+        );
+        setup.push_str("INSERT INTO big_events VALUES (2, 'short', X'', NULL, 'ALLOW'); ");
+        for id in 3..=2500i64 {
+            let _ = write!(
+                setup,
+                "INSERT INTO big_events VALUES ({id}, 'event-row', {uuid_hex}, X'', 'ALLOW'); "
+            );
         }
-        tx.execute(
-            "INSERT INTO \"order\" VALUES (1, 'vip', 'u-42', 'Ada Lovelace');",
-            [],
-        )
-        .unwrap();
-        tx.execute("INSERT INTO loose VALUES (NULL, 'untyped-ok');", [])
+        setup.push_str(
+            "INSERT INTO \"order\" VALUES (1, 'vip', 'u-42', 'Ada Lovelace');
+             INSERT INTO loose VALUES (NULL, 'untyped-ok');
+             COMMIT;",
+        );
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+            .unwrap()
+            .execute_raw_setup(&setup)
             .unwrap();
-        tx.commit().unwrap();
     }
 
     let mut driver = LiveSqliteDailyDriver::open(&db_path, 10)
@@ -2550,11 +2464,21 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let lock_ready_bg = Arc::clone(&lock_ready);
     let db_bg = db_path.clone();
     let writer_handle = std::thread::spawn(move || {
-        let wconn = Connection::open(&db_bg).unwrap();
-        wconn.execute_batch("BEGIN IMMEDIATE; UPDATE loose SET y = 'from-writer';").unwrap();
-        lock_ready_bg.wait();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        wconn.execute_batch("COMMIT;").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let opts = SqliteConnectOptions::new().filename(&db_bg);
+            let mut wconn = SqliteConnection::connect_with(&opts).await.unwrap();
+            wconn
+                .execute("BEGIN IMMEDIATE; UPDATE loose SET y = 'from-writer';")
+                .await
+                .unwrap();
+            lock_ready_bg.wait();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            wconn.execute("COMMIT;").await.unwrap();
+        });
     });
     lock_ready.wait();
     let mut concurrent_drv = LiveSqliteDailyDriver::open(&db_path, 5).unwrap();
@@ -2569,40 +2493,36 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
 }
 
 #[test]
-fn unified_fk_policy_matches_across_from_connection_open_with_mode_readonly_and_shadow() {
+fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_cloned_sandbox() {
+    let seed_sql = "CREATE TABLE orgs (org_id INTEGER PRIMARY KEY);
+                    CREATE TABLE members (
+                        member_id INTEGER PRIMARY KEY,
+                        org_id INTEGER NOT NULL REFERENCES orgs(org_id)
+                    );
+                    INSERT INTO orgs VALUES (1);";
     let tmp = tempfile::NamedTempFile::new().unwrap();
-    {
-        let setup = Connection::open(tmp.path()).unwrap();
-        setup
-            .execute_batch(
-                "CREATE TABLE orgs (org_id INTEGER PRIMARY KEY);
-                 CREATE TABLE members (
-                     member_id INTEGER PRIMARY KEY,
-                     org_id INTEGER NOT NULL REFERENCES orgs(org_id)
-                 );
-                 INSERT INTO orgs VALUES (1);",
-            )
-            .unwrap();
-    }
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+        .unwrap()
+        .execute_raw_setup(seed_sql)
+        .unwrap();
 
-    // 1. Raw unconfigured `Connection` passed to `from_connection` enforces `foreign_keys = ON`:
-    let raw_conn = Connection::open(tmp.path()).unwrap();
-    let mut from_conn_drv = LiveSqliteDailyDriver::from_connection(raw_conn, 5).unwrap();
-    from_conn_drv.mark_all_tables_probed().unwrap();
-    let obs_from_conn = from_conn_drv.execute_turn(
+    // 1. In-memory `from_setup_sql` enforces `foreign_keys = ON`:
+    let mut mem_drv = LiveSqliteDailyDriver::from_setup_sql(seed_sql, 5).unwrap();
+    mem_drv.mark_all_tables_probed().unwrap();
+    let obs_mem = mem_drv.execute_turn(
         Mode::Write,
         "INSERT INTO members VALUES (10, 999);",
         |_| unreachable!(),
     );
-    assert!(!obs_from_conn.ok, "expected FK rejection on from_connection");
+    assert!(!obs_mem.ok, "expected FK rejection on from_setup_sql");
     assert!(
-        obs_from_conn
+        obs_mem
             .error
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase()
             .contains("foreign key"),
-        "unexpected error: {obs_from_conn:?}"
+        "unexpected error: {obs_mem:?}"
     );
 
     // 2. `open_with_mode(..., false)` produces the identical FK rejection:
@@ -2614,23 +2534,23 @@ fn unified_fk_policy_matches_across_from_connection_open_with_mode_readonly_and_
         |_| unreachable!(),
     );
     assert!(!obs_opened.ok);
-    assert_eq!(obs_from_conn.error, obs_opened.error);
+    assert_eq!(obs_mem.error, obs_opened.error);
 
-    // 3. Shadow clone (`clone_connection_to_memory`) enforces the identical FK constraint:
-    let src_conn = Connection::open(tmp.path()).unwrap();
-    let shadow_conn = portia_sql::engine::clone_connection_to_memory(&src_conn).unwrap();
-    let shadow_err = shadow_conn
-        .execute("INSERT INTO members VALUES (10, 999);", [])
-        .unwrap_err();
-    assert!(shadow_err.to_string().to_ascii_lowercase().contains("foreign key"));
+    // 3. Sandbox clone (`clone_sqlite_via_sqlx_or_backup`) enforces the identical FK constraint:
+    let clone_file = tempfile::NamedTempFile::new().unwrap();
+    portia_sql::backend::clone_sqlite_via_sqlx_or_backup(tmp.path(), clone_file.path()).unwrap();
+    let mut clone_drv = LiveSqliteDailyDriver::open(clone_file.path(), 5).unwrap();
+    clone_drv.mark_all_tables_probed().unwrap();
+    let obs_clone = clone_drv.execute_turn(
+        Mode::Write,
+        "INSERT INTO members VALUES (10, 999);",
+        |_| unreachable!(),
+    );
+    assert!(!obs_clone.ok);
+    assert_eq!(obs_opened.error, obs_clone.error);
 
-    // 4. External `SQLITE_OPEN_READ_ONLY` handle passed directly to `from_connection` latches RO:
-    let ext_ro = Connection::open_with_flags(
-        tmp.path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .unwrap();
-    let mut ro_drv = LiveSqliteDailyDriver::from_connection(ext_ro, 5).unwrap();
+    // 4. `open_read_only` latches RO permanently:
+    let mut ro_drv = LiveSqliteDailyDriver::open_read_only(tmp.path()).unwrap();
     assert!(ro_drv.is_read_only());
     assert!(ro_drv.set_read_only(false).is_err());
 }
@@ -2639,14 +2559,8 @@ fn unified_fk_policy_matches_across_from_connection_open_with_mode_readonly_and_
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
     use super::sqlite_env::{SqlExecutionBudget, SqlExecutionLimitHit};
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-         INSERT INTO seeds VALUES (1, 'alpha');",
-    )
-    .unwrap();
-
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 10)
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+         INSERT INTO seeds VALUES (1, 'alpha');", 10)
         .unwrap()
         .with_execution_budget(SqlExecutionBudget {
             max_materialized_rows: 120,
@@ -2769,22 +2683,16 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE parents (id INTEGER PRIMARY KEY);
          CREATE TABLE children (
              id INTEGER PRIMARY KEY,
              parent_id INTEGER NOT NULL REFERENCES parents(id)
          );
          INSERT INTO parents VALUES (1);
-         INSERT INTO children VALUES (10, 1), (11, 1), (12, 1);",
-    )
-    .unwrap();
-
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 10).unwrap();
+         INSERT INTO children VALUES (10, 1), (11, 1), (12, 1);", 10).unwrap();
     driver.mark_all_tables_probed().unwrap();
 
-    // 1. `PRAGMA foreign_keys = OFF;` via Probe/Read is denied by the mandatory read authorizer
+    // 1. `PRAGMA foreign_keys = OFF;` via Probe/Read is rejected fail-closed
     //    and foreign keys remain strictly enforced on subsequent `Mode::Write`:
     let fk_off_probe = driver.execute_turn(Mode::Probe, "PRAGMA foreign_keys = OFF;", |_| unreachable!());
     assert!(!fk_off_probe.ok, "PRAGMA foreign_keys = OFF must be rejected: {fk_off_probe:?}");
@@ -2793,9 +2701,11 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
             .error
             .as_deref()
             .unwrap_or_default()
-            .starts_with("SQLReadAuthorizerDenied:"),
-        "expected SQLReadAuthorizerDenied, got {fk_off_probe:?}"
+            .starts_with("InvalidProbeSQL:"),
+        "expected InvalidProbeSQL, got {fk_off_probe:?}"
     );
+    let fk_off_read = driver.execute_turn(Mode::Read, "PRAGMA foreign_keys = OFF;", |_| unreachable!());
+    assert!(!fk_off_read.ok, "PRAGMA foreign_keys = OFF in Read must be rejected: {fk_off_read:?}");
     let fk_write = driver.execute_turn(
         Mode::Write,
         "INSERT INTO children VALUES (99, 999);",
@@ -2937,14 +2847,9 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     let mem_driver =
         LiveSqliteDailyDriver::open_target(portia_sql::DbTarget::SqliteMemory, 5, false).unwrap();
     assert_eq!(mem_driver.dialect(), portia_sql::SqlDialectKind::Sqlite);
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
-         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
-    )
-    .unwrap();
-    let mut driver = LiveSqliteDailyDriver::from_connection(conn, 5).unwrap();
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');", 5).unwrap();
     assert!(!driver.catalog_discovered());
 
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
@@ -2979,4 +2884,79 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     let view_info = full_schema.iter().find(|s| s.table_name == "v_pops").unwrap();
     assert_eq!(pop_info.row_count, 2);
     assert_eq!(view_info.row_count, 0);
+}
+
+#[test]
+fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_history_resets() {
+    use crate::driver::TaskWriteHistory;
+
+    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+        "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
+        1,
+    )
+    .unwrap();
+
+    // 1. Mode::Probe rejects arbitrary SELECT queries instead of falling through to query_readonly:
+    let bad_probe = driver.execute_turn(
+        Mode::Probe,
+        "SELECT * FROM pop_facilities;",
+        |_| unreachable!(),
+    );
+    assert!(!bad_probe.ok);
+    assert!(bad_probe
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("InvalidProbeSQL:"));
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+
+    // 2. Mode::Read rejects SHOW TABLES and DESCRIBE commands:
+    for probe_cmd in ["SHOW TABLES;", "DESCRIBE pop_facilities;"] {
+        let bad_read = driver.execute_turn(Mode::Read, probe_cmd, |_| unreachable!());
+        assert!(!bad_read.ok);
+        assert!(bad_read
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("InvalidReadSQL:"));
+    }
+
+    // 3. Mode::Read succeeds on SELECT without mutating catalog_discovered or probed_table_names:
+    let good_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT facility_id, pop_code FROM pop_facilities ORDER BY facility_id;",
+        |_| unreachable!(),
+    );
+    assert!(good_read.ok, "{good_read:?}");
+    assert_eq!(good_read.rows.len(), 2);
+    assert!(!driver.catalog_discovered());
+    assert!(driver.probed_table_names().is_empty());
+
+    // 4. TaskWriteHistory transitions Clean -> RolledBackAttempt -> Committed(1) -> Clean on begin_new_task():
+    assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
+    let over_cap = driver.execute_turn(
+        Mode::Write,
+        "UPDATE pop_facilities SET pop_code = 'NRT-99';",
+        |_| unreachable!(),
+    );
+    assert!(!over_cap.ok);
+    assert_eq!(
+        driver.task_write_history(),
+        TaskWriteHistory::RolledBackAttempt
+    );
+
+    let ok_write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE pop_facilities SET pop_code = 'NRT-05' WHERE facility_id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(ok_write.ok, "{ok_write:?}");
+    assert_eq!(driver.task_write_history().committed_count(), 1);
+    assert!(driver.task_write_history().has_committed_write());
+
+    driver.begin_new_task();
+    assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
+    assert_eq!(driver.task_db_reads_executed(), 0);
 }

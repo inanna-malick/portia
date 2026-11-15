@@ -7,20 +7,122 @@ use crate::driver::{
 };
 use crate::model_identity::RuntimeProvenance;
 use anyhow::{bail, Context, Result};
-use portia_core::relay::RelayPhase;
+use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, ColumnSchema, LotlNormalizedWireChunk, Mode, PenOwner, StewardAuthState,
-    TableSchema,
+    CartridgeBank, ColumnSchema, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
+    StewardAuthState, TableSchema,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"`).
 pub fn is_unpatched_base_cartridge_sentinel(cartridge: &Path) -> bool {
     cartridge
         .to_str()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+}
+
+/// Explicit cartridge selection policy (`|Type| == |ValidStates|`: distinguishes `--cartridge none`
+/// unpatched trunk, auto-resolved default model cartridge, and explicit manifest paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CartridgeSelection {
+    UnpatchedBase,
+    DefaultForModel,
+    ExplicitManifest(PathBuf),
+}
+
+impl CartridgeSelection {
+    #[must_use]
+    pub fn from_optional_path(cartridge: Option<&Path>) -> Self {
+        match cartridge {
+            None => Self::DefaultForModel,
+            Some(p) if is_unpatched_base_cartridge_sentinel(p) => Self::UnpatchedBase,
+            Some(p) => Self::ExplicitManifest(p.to_path_buf()),
+        }
+    }
+
+    #[must_use]
+    pub fn from_optional_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Self::DefaultForModel,
+            Some(s) => Self::from_optional_path(Some(Path::new(s))),
+        }
+    }
+
+    #[must_use]
+    pub fn as_optional_path(&self) -> Option<&Path> {
+        match self {
+            Self::DefaultForModel => None,
+            Self::UnpatchedBase => Some(Path::new("none")),
+            Self::ExplicitManifest(p) => Some(p.as_path()),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_unpatched_base(&self) -> bool {
+        matches!(self, Self::UnpatchedBase)
+    }
+}
+
+/// Runtime cartridge mount state (`|Type| == |ValidStates|`: replaces `unpatched_trunk: bool` +
+/// `has_loaded_manifest_file: bool` + untyped `BTreeSet<String>` bank sets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountedCartridgeState {
+    /// `--cartridge none`: zero widened MLP slots mounted; every bank resolves to `CartridgeBank::Base`.
+    UnpatchedBaseTrunk,
+    /// Custom `--worker-cmd` subprocess without a disk manifest file.
+    CustomWorkerNoManifest,
+    /// Validated cartridge manifest JSON loaded from disk with parsed [`CartridgeBank`] keys.
+    LoadedManifest {
+        available_banks: BTreeSet<CartridgeBank>,
+    },
+}
+
+impl MountedCartridgeState {
+    #[must_use]
+    pub const fn is_unpatched_base_trunk(&self) -> bool {
+        matches!(self, Self::UnpatchedBaseTrunk)
+    }
+
+    #[must_use]
+    pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool {
+        match self {
+            Self::UnpatchedBaseTrunk | Self::CustomWorkerNoManifest => false,
+            Self::LoadedManifest { available_banks } => available_banks.contains(&bank),
+        }
+    }
+
+    #[must_use]
+    pub fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        match self {
+            Self::UnpatchedBaseTrunk => BankResolutionPolicy::UnpatchedBaseTrunk,
+            Self::CustomWorkerNoManifest => BankResolutionPolicy::ManifestMounted(BTreeSet::new()),
+            Self::LoadedManifest { available_banks } => {
+                BankResolutionPolicy::ManifestMounted(available_banks.clone())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_prefill_bank(&self, seg: PrefillSegmentKind) -> CartridgeBank {
+        let preferred = CartridgeBank::PrefillSegment(seg);
+        match self {
+            Self::UnpatchedBaseTrunk => CartridgeBank::Base,
+            Self::CustomWorkerNoManifest => preferred,
+            Self::LoadedManifest { available_banks } => {
+                preferred.resolve_runtime_bank(available_banks)
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn widened_slots(&self, scale_default: usize) -> usize {
+        match self {
+            Self::UnpatchedBaseTrunk => 0,
+            Self::CustomWorkerNoManifest | Self::LoadedManifest { .. } => scale_default,
+        }
+    }
 }
 
 fn default_worker_mean_natural_token_norm() -> f64 {
@@ -311,7 +413,7 @@ pub enum WorkerResponse {
 pub const MAX_WIRE_OBSERVATION_ROWS: usize = 50;
 
 /// Maximum number of `Mode::Probe` metadata rows serialized into a single `<tool_response>` wire chunk
-/// (large enough for 500-column `PRAGMA table_info` / 500-table `sqlite_master` catalogs).
+/// (large enough for 500-column `DESCRIBE` / 500-table `SHOW TABLES` catalogs).
 pub const MAX_WIRE_PROBE_ROWS: usize = 500;
 
 /// Maximum Unicode scalar values (`char`s) emitted for any single string cell in `<tool_response>`.

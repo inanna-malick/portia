@@ -1,7 +1,7 @@
 use super::*;
-use crate::driver::LiveSqliteDailyDriver;
+use portia_cli::driver::LiveSqliteDailyDriver;
 use crate::rust_driver::LiveRustAstDailyDriver;
-use crate::worker::SessionOutcomeStatus;
+use portia_cli::worker::SessionOutcomeStatus;
 use portia_nursery::nursery_scenario::{
     arb_scenario_coordinate, render_sealed_witness_and_approved_crate_block, HyloCartridgeLevel,
     HyloCartridgePhase, RustHyloPipelineStage, RustTodoHoleSpec,
@@ -524,7 +524,7 @@ turns = [
         (11261, "BE", [11261]),
         (60, "]", [60]),
         (1001, "Inspect bgp_peering_sessions schema.\n", [1001, 198]),
-        (2001, "PRAGMA table_info(bgp_peering_sessions);", [2001]),
+        (2001, "DESCRIBE bgp_peering_sessions;", [2001]),
         (198, "\n</sql>", [198, 522]),
     ],
     [
@@ -879,7 +879,7 @@ turns = [
         (5140, " PROBE", [5140]),
         (60, "]", [60]),
         (1000, "Probe peer schema.\n", [1000, 198]),
-        (2000, "PRAGMA table_info(bgp_peering_sessions);", [2000]),
+        (2000, "DESCRIBE bgp_peering_sessions;", [2000]),
         (198, "\n</sql>", [198, 522]),
     ],
     [

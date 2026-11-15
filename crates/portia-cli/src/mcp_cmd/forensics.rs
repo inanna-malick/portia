@@ -41,11 +41,8 @@ impl ManagedSqlSubagent {
         let mut spans_out = Vec::with_capacity(self.tui_state.context_spans.len());
         for (idx, span) in self.tui_state.context_spans.iter().enumerate() {
             concatenated_raw_context.push_str(&span.raw_text);
-            let phase_bank = self
-                .span_phase_banks
-                .get(idx)
-                .copied()
-                .unwrap_or(span.consumer_bank);
+            let sample = self.captured_spans.get(idx);
+            let phase_bank = sample.map_or(span.consumer_bank, |s| s.phase_bank);
             let mut obj = serde_json::Map::new();
             obj.insert("span_index".into(), json!(span.global_span_index));
             obj.insert("pen_owner".into(), json!(pen_owner_wire_str(span.pen)));
@@ -61,11 +58,7 @@ impl ManagedSqlSubagent {
                 obj.insert("token_ids".into(), json!(span.token_ids));
             }
             if include_captured_norms {
-                let norms = self
-                    .span_captured_norms
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_default();
+                let norms = sample.map(|s| s.captured_norms.as_slice()).unwrap_or(&[]);
                 obj.insert("captured_pre_mlp_l2_norms".into(), json!(norms));
             }
             obj.insert("raw_text".into(), json!(span.raw_text));
@@ -97,7 +90,7 @@ impl ManagedSqlSubagent {
             "runtime_provenance": {
                 "model": self.tui_state.model_name,
                 "cartridge": self.tui_state.cartridge_label,
-                "widened_slots": if self.unpatched_trunk { 0 } else { scale.widened_slots },
+                "widened_slots": self.worker.mounted_cartridge().widened_slots(scale.widened_slots),
                 "base_intermediate_size": scale.base_intermediate_size,
                 "router_layer": scale.router_layer,
                 "worker_provenance": self.worker.provenance,

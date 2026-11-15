@@ -50,10 +50,13 @@ fn scrub_secret_from_error_removes_both_encoded_and_decoded_secret_forms() {
 fn failed_postgres_or_mysql_urls_never_fall_back_to_local_sqlite_file() {
     let td = tempfile::tempdir().unwrap();
     let trap_file = td.path().join("db.sqlite");
-    let conn = rusqlite::Connection::open(&trap_file).unwrap();
-    conn.execute("CREATE TABLE local_only_witness(id INTEGER PRIMARY KEY)", [])
-        .unwrap();
-    drop(conn);
+    portia_sql::SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(trap_file.clone()),
+        false,
+    )
+    .unwrap()
+    .execute_raw_setup("CREATE TABLE local_only_witness(id INTEGER PRIMARY KEY);")
+    .unwrap();
 
     for scheme in ["postgres", "mysql"] {
         let raw_url = format!(

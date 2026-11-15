@@ -133,7 +133,7 @@ pub fn run_live_worker_turn_sequence_into(
 }
 
 struct CachedTurnGrammar {
-    legal_modes: Vec<Mode>,
+    legal_modes: portia_core::LegalModeSet,
     specs_by_mode: BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
 }
 
@@ -144,7 +144,7 @@ impl CachedTurnGrammar {
     fn new<E: EpistemicDomainEnv + ?Sized>(env: &E) -> Result<Self> {
         let legal_modes = env.legal_modes()?;
         let mut specs_by_mode = BTreeMap::new();
-        for &mode in &legal_modes {
+        for &mode in legal_modes.as_slice() {
             let spec = env.payload_grammar_spec(mode)?;
             specs_by_mode.insert(mode, spec);
         }
@@ -157,7 +157,7 @@ impl CachedTurnGrammar {
 
 impl portia_core::PayloadGrammarAutomaton for CachedTurnGrammar {
     fn legal_modes(&self) -> Vec<Mode> {
-        self.legal_modes.clone()
+        self.legal_modes.as_slice().to_vec()
     }
 
     fn grammar_cartridge_spec(&self, mode: Mode) -> portia_core::GrammarCartridgeSpec {
@@ -174,7 +174,7 @@ impl portia_core::PayloadGrammarAutomaton for CachedTurnGrammar {
 }
 
 /// Generic prompt-blind (`∀prompt`) OODA coroutine loop driving any [`EpistemicDomainEnv`]
-/// ([`LiveSqliteDailyDriver`] or [`crate::rust_driver::LiveRustAstDailyDriver`]) over OS pipes
+/// ([`LiveSqliteDailyDriver`] or `LiveRustAstDailyDriver`) over OS pipes
 /// against [`StdioQwenWorkerClient`], invoking `on_tui_frame` on every prefill, stepped token,
 /// and domain observation.
 #[allow(clippy::too_many_arguments)]

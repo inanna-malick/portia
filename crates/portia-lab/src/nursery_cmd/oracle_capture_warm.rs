@@ -5,7 +5,7 @@ use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibra
 use super::oracle_capture_harvester::{
     execute_verified_driver_step, OnPolicyOracleHarvester, OracleRule,
 };
-use crate::worker::format_lotl_user_prompt_envelope;
+use portia_cli::worker::format_lotl_user_prompt_envelope;
 use anyhow::Result;
 use portia_core::Mode;
 

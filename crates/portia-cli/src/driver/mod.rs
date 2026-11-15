@@ -32,6 +32,8 @@ pub use observation::{
     ReadPurpose, TableSchemaInfo,
 };
 pub use sqlite_env::{
-    DriverInterruptHandle, LiveSqliteDailyDriver, SqlExecutionBudget, SqlExecutionLimitHit,
-    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
+    DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, LiveSqliteDailyDriver,
+    ReadPreviewSnapshot, SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
+    TaskWriteHistory, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
+    DEFAULT_MAX_QUERY_ELAPSED,
 };

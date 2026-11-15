@@ -1,8 +1,8 @@
 //! Culture Mind Nursery Runner (`portia-cli nursery`) & Counterexample Harvest Receipt
 //! bridging `ScenarioCoordinate` (`AppType × 3-Tuple`) across `SqlSteward` and `RustAstHylo`.
 
-use crate::driver::EpistemicDomainEnv;
-use crate::driver::LiveSqliteDailyDriver;
+use portia_cli::driver::EpistemicDomainEnv;
+use portia_cli::driver::LiveSqliteDailyDriver;
 use crate::rust_driver::LiveRustAstDailyDriver;
 #[allow(unused_imports)]
 pub use crate::synth_user::{
@@ -21,7 +21,7 @@ pub use crate::synth_user::{
     DEFAULT_CODEX_LUNA_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
     DEFAULT_OPENAI_SYNTH_MODEL,
 };
-use crate::worker::{
+use portia_cli::worker::{
     format_lotl_user_prompt_envelope, format_observation_wire_chunk,
     run_epistemic_env_turn_sequence_streaming_into, summarize_session_outcome, SessionEvent,
     SessionOutcomeStatus, StdioQwenWorkerClient,

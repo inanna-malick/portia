@@ -3,7 +3,8 @@
 //! `decision` validation & retry, `cancel: true` (`Esc` parity), immediate SQLite autocommit
 //! durability, and native SQL result grids.
 
-use rusqlite::Connection;
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -21,7 +22,7 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
     ]
 
 MULTI_SELECT_TASK = [
-    turn(5140, "PROBE", 1001, "Inspect tickets schema.", 2001, "PRAGMA table_info(tickets)", "</sql>"),
+    turn(5140, "PROBE", 1001, "Inspect tickets schema.", 2001, "DESCRIBE tickets;", "</sql>"),
     turn(18104, "READ", 1002, "Read open tickets.", 2002, "SELECT ticket_id, service, severity FROM tickets WHERE policy = 'OPEN' ORDER BY ticket_id", "</sql>"),
     turn(5574, "ASK", 1003, "Disambiguate target services.", 2003, '{"multiselect": "Which services should be escalated to severity 0?", "options": ["ticket_id=1 · auth-api", "ticket_id=2 · billing-worker", "None of the above — enter custom filter"]}', "</to_user>"),
     turn(37272, "WRITE", 1004, "Escalate selected tickets 1 and 2.", 2004, "UPDATE tickets SET severity = 0 WHERE ticket_id IN (1, 2)", "</sql>"),
@@ -49,7 +50,7 @@ PAUSE_WARM_TASK = [
 ]
 
 AFTER_CANCEL_TASK = [
-    turn(5140, "PROBE", 1311, "Inspect schema cleanly after Esc cancel.", 2311, "PRAGMA table_info(tickets)", "</sql>"),
+    turn(5140, "PROBE", 1311, "Inspect schema cleanly after Esc cancel.", 2311, "DESCRIBE tickets;", "</sql>"),
     turn(18104, "READ", 1312, "Read all 3 tickets.", 2312, "SELECT ticket_id, severity FROM tickets ORDER BY ticket_id", "</sql>"),
     turn(27604, "RESULT", 1313, "Confirm all 3 severities remain 0.", 2313, '{"verified": true}', "</to_user>"),
 ]
@@ -159,13 +160,19 @@ impl Drop for LiveGuiMcpClient {
 }
 
 fn read_severities_on_disk(db_path: &Path) -> Vec<(i64, i64)> {
-    Connection::open(db_path)
-        .unwrap()
-        .prepare("SELECT ticket_id, severity FROM tickets ORDER BY ticket_id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
+    let db =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.to_path_buf()), true)
+            .unwrap();
+    let out = db
+        .query_readonly(
+            "SELECT ticket_id, severity FROM tickets ORDER BY ticket_id",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap();
+    out.rows
+        .into_iter()
+        .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
         .collect()
 }
 
@@ -176,9 +183,9 @@ fn mcp_steward_dock_gui_json_multiselect_validation_decisions_cancel_and_sql_gri
     std::fs::write(&worker_script, MOCK_GUI_WORKER_PY).unwrap();
 
     let tickets_db = temp_dir.path().join("tickets.sqlite");
-    Connection::open(&tickets_db)
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tickets_db.clone()), false)
         .unwrap()
-        .execute_batch(
+        .execute_raw_setup(
             "CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, service TEXT NOT NULL, severity INT NOT NULL, policy TEXT NOT NULL);
              INSERT INTO tickets VALUES (1, 'auth-api', 2, 'OPEN'), (2, 'billing-worker', 2, 'OPEN'), (3, 'vault-core', 2, 'ASK');",
         )

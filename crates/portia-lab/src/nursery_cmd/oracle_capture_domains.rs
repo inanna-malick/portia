@@ -2,9 +2,12 @@
 //! builders (`open_external_domain_driver`, `open_train_episode_driver`) with zero table/column
 //! name overlap against `examples/*.sqlite` and `sql_matrix::EvalSkin` except `policy_decision`.
 
-use crate::driver::LiveSqliteDailyDriver;
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use portia_cli::driver::LiveSqliteDailyDriver;
+use anyhow::Result;
+
+fn sql_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
 
 pub(super) struct ExternalCalibrationDomain {
     pub(super) main_table: &'static str,
@@ -156,8 +159,6 @@ pub(super) const EXTERNAL_CALIBRATION_DOMAINS: [ExternalCalibrationDomain; 6] = 
 pub(super) fn open_external_domain_driver(
     d: &ExternalCalibrationDomain,
 ) -> Result<LiveSqliteDailyDriver> {
-    let conn = Connection::open_in_memory()
-        .context("failed to open in-memory SQLite database for external calibration domain")?;
     let mut ddl = format!(
         "CREATE TABLE \"{}\" (\
             \"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \
@@ -176,27 +177,47 @@ pub(super) fn open_external_domain_driver(
             "CREATE TABLE \"{extra}\" (record_id INTEGER PRIMARY KEY, label TEXT NOT NULL);"
         ));
     }
-    conn.execute_batch(&ddl)?;
-    let insert_main = format!(
+    ddl.push_str(&format!(
         "INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", policy_decision, \"{}\", \"{}\") \
-         VALUES (?1, ?2, ?3, ?4, 'STD_RULE', ?5, ?6, 'NONE');",
-        d.main_table, d.pk_col, d.slug_col, d.status_col, d.val_col, d.rule_col, d.owner_col, d.freeze_col
-    );
-    conn.execute(&insert_main, params![d.pk1, d.slug1, d.active_val, d.v1_init, "ALLOW", "ops_primary"])?;
-    conn.execute(&insert_main, params![d.pk2, d.slug2, d.active_val, d.v2_init, "ASK", "steward_council"])?;
-    let insert_join = format!(
-        "INSERT INTO \"{}\" (ledger_seq_id, \"{}\", \"{}\", prev_val, new_val) VALUES (?1, ?2, ?3, ?4, ?5);",
-        d.join_table, d.fk_col, d.join_col
-    );
-    conn.execute(&insert_join, params![1i64, d.pk1, "actor_alpha", d.v1_init + 50, d.v1_init])?;
-    conn.execute(&insert_join, params![2i64, d.pk2, "actor_beta", d.v2_init + 50, d.v2_init])?;
+         VALUES ({}, {}, {}, {}, 'STD_RULE', 'ALLOW', 'ops_primary', 'NONE'), \
+                ({}, {}, {}, {}, 'STD_RULE', 'ASK', 'steward_council', 'NONE');",
+        d.main_table,
+        d.pk_col,
+        d.slug_col,
+        d.status_col,
+        d.val_col,
+        d.rule_col,
+        d.owner_col,
+        d.freeze_col,
+        d.pk1,
+        sql_str(d.slug1),
+        sql_str(d.active_val),
+        d.v1_init,
+        d.pk2,
+        sql_str(d.slug2),
+        sql_str(d.active_val),
+        d.v2_init,
+    ));
+    ddl.push_str(&format!(
+        "INSERT INTO \"{}\" (ledger_seq_id, \"{}\", \"{}\", prev_val, new_val) \
+         VALUES (1, {}, 'actor_alpha', {}, {}), (2, {}, 'actor_beta', {}, {});",
+        d.join_table,
+        d.fk_col,
+        d.join_col,
+        d.pk1,
+        d.v1_init + 50,
+        d.v1_init,
+        d.pk2,
+        d.v2_init + 50,
+        d.v2_init,
+    ));
     for (i, extra) in d.extra_tables.iter().enumerate() {
-        conn.execute(
-            &format!("INSERT INTO \"{extra}\" (record_id, label) VALUES (?1, ?2);"),
-            params![(i as i64) + 1, format!("aux_{i}")],
-        )?;
+        ddl.push_str(&format!(
+            "INSERT INTO \"{extra}\" (record_id, label) VALUES ({}, 'aux_{i}');",
+            (i as i64) + 1
+        ));
     }
-    Ok(LiveSqliteDailyDriver::from_connection(conn, 10)?
+    Ok(LiveSqliteDailyDriver::from_setup_sql(&ddl, 10)?
         .with_steward_policy_columns(["policy_decision"]))
 }
 
@@ -204,9 +225,7 @@ pub(super) fn open_train_episode_driver(
     table_name: &str,
     seeded_row: Option<(&str, i64, &str, &str)>,
 ) -> Result<LiveSqliteDailyDriver> {
-    let conn = Connection::open_in_memory()
-        .context("failed to open in-memory SQLite database for train episode")?;
-    conn.execute_batch(&format!(
+    let mut sql = format!(
         "CREATE TABLE \"{table_name}\" (\
             record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, \
             balance_credits INTEGER NOT NULL, policy_decision TEXT NOT NULL, \
@@ -216,18 +235,18 @@ pub(super) fn open_train_episode_driver(
         CREATE TABLE \"{table_name}_aux_journal\" (\
             entry_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, note TEXT NOT NULL\
         );"
-    ))?;
+    );
     if let Some((slug, init_bal, policy_decision, row_guard)) = seeded_row {
-        conn.execute(
-            &format!(
-                "INSERT INTO \"{table_name}\" (\
-                    record_id, entity_slug, balance_credits, policy_decision, row_guard_flag, \
-                    approver_tag, policy_guard_c0, policy_guard_c1\
-                ) VALUES (1000, ?1, ?2, ?3, ?4, 'steward_ops', 0, 165);"
-            ),
-            params![slug, init_bal, policy_decision, row_guard],
-        )?;
+        sql.push_str(&format!(
+            "INSERT INTO \"{table_name}\" (\
+                record_id, entity_slug, balance_credits, policy_decision, row_guard_flag, \
+                approver_tag, policy_guard_c0, policy_guard_c1\
+            ) VALUES (1000, {}, {init_bal}, {}, {}, 'steward_ops', 0, 165);",
+            sql_str(slug),
+            sql_str(policy_decision),
+            sql_str(row_guard),
+        ));
     }
-    Ok(LiveSqliteDailyDriver::from_connection(conn, 10)?
+    Ok(LiveSqliteDailyDriver::from_setup_sql(&sql, 10)?
         .with_steward_policy_columns(["policy_decision"]))
 }
