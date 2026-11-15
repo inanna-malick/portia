@@ -1,5 +1,8 @@
 //! Portable ANSI SQL DML Lark specialization (`grammars/portable_sql_dml.lark`),
-//! 3-dialect reserved keyword tables, and schema-parameterized `llguidance` lowering.
+//! 3-dialect reserved keyword tables, and programmatic schema-parameterized `llguidance` lowering.
+
+#[path = "lark_dml_builder.rs"]
+mod lark_dml_builder;
 
 use std::collections::BTreeSet;
 
@@ -31,7 +34,6 @@ pub const PORTABLE_ANSI_FUNC_RULE: &str = concat!(
 const SQLITE_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|VARCHAR(?:\\([0-9]+\\))?))/";
 const POSTGRES_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE[ \\t]+PRECISION|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|TIME|TIMESTAMP|VARCHAR(?:\\([0-9]+\\))?))/";
 const MYSQL_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE|FLOAT|JSON|SIGNED|TIME|UNSIGNED))/";
-const DEFAULT_PORTABLE_CAST_TYPE_LINE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SIGNED|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED|VARCHAR(?:\\([0-9]+\\))?))/";
 
 /// Sorted list of the 58 SQLite reserved keywords rejected unquoted in identifier positions by
 /// SQLite's parser (`SELECT order FROM ...`).
@@ -121,19 +123,17 @@ fn escape_lark_regex_literal(s: &str) -> String {
                 out.push('\\');
                 out.push(ch);
             }
-            '"' => {
-                out.push_str("\\\"");
-            }
+            '"' => out.push_str("\\\""),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
+            other => out.push(other),
         }
     }
     out
 }
 
-fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'static str {
+pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'static str {
     match dialect {
         SqlDialectKind::Sqlite => SQLITE_CAST_TYPE_RULE,
         SqlDialectKind::Postgres => POSTGRES_CAST_TYPE_RULE,
@@ -141,21 +141,19 @@ fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'static str {
     }
 }
 
-/// Compile a deduplicated list of schema identifiers into `(rule_rhs, optional_terminal_def)`
-/// under `dialect`:
+/// Compile a deduplicated list of schema identifiers into a terminal definition under `dialect`
+/// (`None` iff `idents` yields zero non-empty identifiers):
 /// - Every identifier (including reserved keywords and special-character names) is accepted in
 ///   ANSI `"..."` (`""` escaped) inside `terminal_name` (**zero** MySQL backticks emitted).
 /// - On `Sqlite | Postgres`, simple lowercase ASCII identifiers absent from
-///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are also accepted unquoted via `(?i:...)` (uppercase
-///   catalog identifiers require `"..."` because unquoted tokens fold lowercase on Postgres).
+///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are also accepted unquoted via `(?i:...)`.
 /// - On `MySql` (`lower_case_table_names = 0`), simple ASCII identifiers absent from
-///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are accepted unquoted in **exact** schema case `(?:...)`
-///   (never `(?i:...)`, which would permit `USERS` for `users` and fail on Linux MySQL!).
-pub(super) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
+///   [`PORTABLE_SQL_RESERVED_KEYWORDS`] are accepted unquoted in **exact** schema case `(?:...)`.
+pub(super) fn compile_schema_ident_terminal<'a, I>(
     idents: I,
     terminal_name: &str,
     dialect: SqlDialectKind,
-) -> Option<(String, Option<String>)>
+) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -207,14 +205,24 @@ where
         top_groups.push(format!("\\\"(?:{})\\\"", double_quoted_branches.join("|")));
     }
 
-    let terminal_def = (!top_groups.is_empty()).then(|| {
-        format!(
-            "{terminal_name}: /(?-u:(?:{}))/",
-            top_groups.join("|")
-        )
-    });
+    Some(format!(
+        "{terminal_name}: /(?-u:(?:{}))/",
+        top_groups.join("|")
+    ))
+}
 
-    Some((terminal_name.to_string(), terminal_def))
+/// Compatibility helper returning `(terminal_name, Some(terminal_def))` for callers in
+/// `epistemic_cartridge`.
+pub(super) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
+    idents: I,
+    terminal_name: &str,
+    dialect: SqlDialectKind,
+) -> Option<(String, Option<String>)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let term_def = compile_schema_ident_terminal(idents, terminal_name, dialect)?;
+    Some((terminal_name.to_string(), Some(term_def)))
 }
 
 pub(super) fn specialize_portable_lark_for_schemas(
@@ -223,59 +231,15 @@ pub(super) fn specialize_portable_lark_for_schemas(
     empty_fallback_mode: portia_core::Mode,
     dialect: SqlDialectKind,
 ) -> portia_core::GrammarCartridgeSpec {
-    let Some((table_rhs, table_term_def)) = compile_schema_ident_lark_rule_and_terminal(
-        schemas.iter().map(|sc| sc.table_name.as_str()),
-        "SCHEMA_TABLE_IDENT",
+    lark_dml_builder::assemble_specialized_portable_lark(
+        schemas,
+        start_rule,
+        empty_fallback_mode,
         dialect,
-    ) else {
-        return super::epistemic_cartridge::sealed_mode_empty_payload_spec(empty_fallback_mode);
-    };
-
-    let col_compiled = compile_schema_ident_lark_rule_and_terminal(
-        schemas
-            .iter()
-            .flat_map(|sc| sc.columns.iter().map(|c| c.name.as_str())),
-        "SCHEMA_COLUMN_IDENT",
-        dialect,
-    );
-
-    let table_rule = format!("table_name\t: {table_rhs}");
-    let (column_rule, col_term_def) = match col_compiled {
-        Some((col_rhs, term_def)) => (format!("column_name\t: {col_rhs}"), term_def),
-        None => ("column_name\t: any_name".to_string(), None),
-    };
-
-    let mut lark = PORTABLE_SQL_DML_LARK_GRAMMAR
-        .replacen(
-            "start\t\t: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) \";\"?",
-            start_rule,
-            1,
-        )
-        .replacen("table_name\t: any_name", &table_rule, 1)
-        .replacen("column_name\t: any_name", &column_rule, 1)
-        .replacen(
-            DEFAULT_PORTABLE_CAST_TYPE_LINE,
-            cast_type_rule_for_dialect(dialect),
-            1,
-        );
-
-    if let Some(t_def) = table_term_def {
-        lark.push('\n');
-        lark.push_str(&t_def);
-    }
-    if let Some(c_def) = col_term_def {
-        lark.push('\n');
-        lark.push_str(&c_def);
-    }
-    let partition = super::lark_numeric::classify_typed_column_partition(schemas, dialect);
-    let mut lark = super::lark_numeric::apply_typed_column_partition(lark, &partition);
-    lark.push('\n');
-
-    portia_core::GrammarCartridgeSpec::LarkGrammar(lark)
+    )
 }
 
-/// Compile a dialect-, mode-, and schema-specialized `llguidance` Lark grammar from
-/// [`PORTABLE_SQL_DML_LARK_GRAMMAR`] and `schemas`.
+/// Compile a dialect-, mode-, and schema-specialized `llguidance` Lark grammar from `schemas`.
 pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
     schemas: &[TableSchema],
     mode: portia_core::Mode,
@@ -319,9 +283,6 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
 }
 
 /// Compile a mode- and schema-specialized `llguidance` Lark grammar under [`SqlDialectKind::Sqlite`].
-///
-/// When `schemas.is_empty()` on `Mode::Read | Mode::Write`, fails closed by returning
-/// [`super::epistemic_cartridge::sealed_mode_empty_payload_spec`] rather than `Unconstrained`.
 pub fn compile_portable_lark_grammar_for_schemas(
     schemas: &[TableSchema],
     mode: portia_core::Mode,

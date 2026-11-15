@@ -1,48 +1,66 @@
-//! Prompt-blind (`∀prompt`) schema-typed numeric vs. non-numeric column specialization
-//! for [`super::lark_specialize::PORTABLE_SQL_DML_LARK_GRAMMAR`] (`<= 350` LOC).
+//! Prompt-blind (`∀prompt`) cross-table homonym-safe numeric vs. non-numeric column partitioning
+//! and programmatic expression-rule emission (`<= 350` LOC; zero substring-patching calls).
 //!
-//! Partitions pure-numeric columns (`CanonicalSqlType::Integer | CanonicalSqlType::Real`) against
-//! non-numeric columns strictly from `TableSchema` (`DESCRIBE <table>;`), falling back to untyped
-//! `column_name` whenever any table lacks column schemas or any column name appears as both
-//! numeric and non-numeric across tables.
+//! Partitions column names across discovered `TableSchema`s into three disjoint sets:
+//! - `strictly_numeric`: `Integer | Real` in **every** table where that column name appears;
+//! - `strictly_non_numeric`: non-numeric in **every** table where that column name appears;
+//! - `homonym_mixed`: numeric in at least one table and non-numeric in at least one table
+//!   (routed into the general expression bucket for `SELECT`/`WHERE` without sacrificing strict
+//!   numeric typing on `strictly_numeric` columns).
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use portia_core::TableSchema;
 
 use crate::backend::SqlDialectKind;
 
-use super::lark_specialize::compile_schema_ident_lark_rule_and_terminal;
+use super::lark_specialize::compile_schema_ident_terminal;
 
-/// Closed 3-way column-type specialization witness (`|Type| == |ValidStates|`).
+/// Disjoint 3-way column-name classification across `schemas` (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CrossTableColumnSets<'a> {
+    pub strictly_numeric: Vec<&'a str>,
+    pub strictly_non_numeric: Vec<&'a str>,
+    pub homonym_mixed: Vec<&'a str>,
+}
+
+/// Closed 3-state expression-typing witness for `SELECT` / `WHERE` clauses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TypedColumnPartition {
-    /// Untyped fallback: empty column schema on at least one table, zero numeric columns, or
-    /// cross-table numeric vs non-numeric column name collision.
-    UntypedFallback,
-    /// Mixed schema: disjoint non-empty `SCHEMA_NUM_COLUMN_IDENT` and `SCHEMA_NON_NUM_COLUMN_IDENT`.
-    Mixed {
+pub(super) enum SelectExprColumnPartition {
+    /// Fallback when any table lacks column schemas or `strictly_numeric` is empty.
+    AllUntyped,
+    /// Non-empty `strictly_numeric` alongside non-empty `strictly_non_numeric ∪ homonym_mixed`.
+    Partitioned {
         num_term_def: String,
         non_num_term_def: String,
     },
-    /// Pure-numeric schema: every column across all tables is `Integer | Real`.
-    AllNumeric {
+    /// Every column across every table is `strictly_numeric`.
+    AllStrictlyNumeric {
         num_term_def: String,
     },
 }
 
-pub(super) fn classify_typed_column_partition(
-    schemas: &[TableSchema],
-    dialect: SqlDialectKind,
-) -> TypedColumnPartition {
-    if schemas.is_empty() || schemas.iter().any(|sc| sc.columns.is_empty()) {
-        return TypedColumnPartition::UntypedFallback;
+/// Normalize a schema column identifier to its dialect homonym key:
+/// - `Postgres`: unquoted tokens fold lowercase while uppercase catalog names require `"..."`, so
+///   exact trimmed spellings map 1-to-1 with disjoint regex branches unless lowercase-equal;
+///   folding ASCII case on `Sqlite | Postgres` and `MySql` (where SQL column names are
+///   case-insensitive) guarantees zero token overlap between `SCHEMA_NUM_COLUMN_IDENT` and
+///   `SCHEMA_NON_NUM_COLUMN_IDENT`.
+#[inline]
+pub(super) fn column_homonym_key(trimmed: &str, dialect: SqlDialectKind) -> String {
+    match dialect {
+        SqlDialectKind::Postgres => trimmed.to_string(),
+        SqlDialectKind::Sqlite | SqlDialectKind::MySql => trimmed.to_ascii_lowercase(),
     }
+}
 
-    let mut num_raw: Vec<&str> = Vec::new();
-    let mut non_num_raw: Vec<&str> = Vec::new();
-    let mut num_folded: BTreeSet<String> = BTreeSet::new();
-    let mut non_num_folded: BTreeSet<String> = BTreeSet::new();
+pub(super) fn partition_cross_table_columns<'a>(
+    schemas: &'a [TableSchema],
+    dialect: SqlDialectKind,
+) -> CrossTableColumnSets<'a> {
+    let mut seen_num_keys = BTreeSet::new();
+    let mut seen_non_num_keys = BTreeSet::new();
 
     for sc in schemas {
         for col in &sc.columns {
@@ -50,169 +68,130 @@ pub(super) fn classify_typed_column_partition(
             if trimmed.is_empty() {
                 continue;
             }
-            let key = match dialect {
-                SqlDialectKind::Sqlite | SqlDialectKind::Postgres => trimmed.to_ascii_lowercase(),
-                SqlDialectKind::MySql => trimmed.to_string(),
-            };
+            let key = column_homonym_key(trimmed, dialect);
             if col.col_type.is_numeric() {
-                num_raw.push(trimmed);
-                num_folded.insert(key);
+                seen_num_keys.insert(key);
             } else {
-                non_num_raw.push(trimmed);
-                non_num_folded.insert(key);
+                seen_non_num_keys.insert(key);
             }
         }
     }
 
-    if num_folded.is_empty() || !num_folded.is_disjoint(&non_num_folded) {
-        return TypedColumnPartition::UntypedFallback;
+    let mut sets = CrossTableColumnSets::default();
+    for sc in schemas {
+        for col in &sc.columns {
+            let trimmed = col.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = column_homonym_key(trimmed, dialect);
+            match (
+                seen_num_keys.contains(&key),
+                seen_non_num_keys.contains(&key),
+            ) {
+                (true, false) => sets.strictly_numeric.push(trimmed),
+                (false, true) => sets.strictly_non_numeric.push(trimmed),
+                (true, true) => sets.homonym_mixed.push(trimmed),
+                (false, false) => unreachable!("every non-empty column inserted into at least one set"),
+            }
+        }
+    }
+    sets
+}
+
+pub(super) fn classify_typed_column_partition(
+    schemas: &[TableSchema],
+    dialect: SqlDialectKind,
+) -> SelectExprColumnPartition {
+    if schemas.is_empty() || schemas.iter().any(|sc| sc.columns.is_empty()) {
+        return SelectExprColumnPartition::AllUntyped;
     }
 
-    let Some((_, Some(num_term_def))) = compile_schema_ident_lark_rule_and_terminal(
-        num_raw,
+    let sets = partition_cross_table_columns(schemas, dialect);
+    let Some(num_term_def) = compile_schema_ident_terminal(
+        sets.strictly_numeric.iter().copied(),
         "SCHEMA_NUM_COLUMN_IDENT",
         dialect,
     ) else {
-        return TypedColumnPartition::UntypedFallback;
+        return SelectExprColumnPartition::AllUntyped;
     };
 
-    if non_num_folded.is_empty() {
-        return TypedColumnPartition::AllNumeric { num_term_def };
-    }
-
-    let Some((_, Some(non_num_term_def))) = compile_schema_ident_lark_rule_and_terminal(
-        non_num_raw,
-        "SCHEMA_NON_NUM_COLUMN_IDENT",
-        dialect,
-    ) else {
-        return TypedColumnPartition::UntypedFallback;
-    };
-
-    TypedColumnPartition::Mixed {
-        num_term_def,
-        non_num_term_def,
+    let general_cols = sets
+        .strictly_non_numeric
+        .iter()
+        .copied()
+        .chain(sets.homonym_mixed.iter().copied());
+    match compile_schema_ident_terminal(general_cols, "SCHEMA_NON_NUM_COLUMN_IDENT", dialect) {
+        None => SelectExprColumnPartition::AllStrictlyNumeric { num_term_def },
+        Some(non_num_term_def) => SelectExprColumnPartition::Partitioned {
+            num_term_def,
+            non_num_term_def,
+        },
     }
 }
 
-pub(super) fn apply_typed_column_partition(lark: String, partition: &TypedColumnPartition) -> String {
+pub(super) fn emit_typed_expr_rules(
+    out: &mut String,
+    terminal_defs: &mut Vec<String>,
+    partition: &SelectExprColumnPartition,
+) {
     match partition {
-        TypedColumnPartition::UntypedFallback => lark,
-        TypedColumnPartition::Mixed {
+        SelectExprColumnPartition::AllUntyped => {
+            out.push_str(concat!(
+                "proj_cmp_expr\t: proj_gen_add gen_cmp_tail?\n",
+                "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
+                "proj_atom\t: proj_other_atom\n",
+                "cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                "non_str_cmp : gen_non_str gen_cmp_tail?\n",
+                "other_atom : non_num_col_ref | non_col_other_atom\n",
+                "non_str_add : gen_non_str\n",
+                "add_expr : non_num_add\n",
+                "col_ref : non_num_col_ref\n",
+                "non_num_col_ref : ( qual_name \".\" )? non_num_column_name\n",
+                "non_num_column_name : column_name\n",
+            ));
+        }
+        SelectExprColumnPartition::Partitioned {
             num_term_def,
             non_num_term_def,
         } => {
-            let mut out = lark
-                .replacen(
-                    "update_assign\t: non_num_column_name \"=\" expr",
-                    "update_assign\t: num_column_name \"=\" non_str_expr | non_num_column_name \"=\" expr",
-                    1,
-                )
-                .replacen(
-                    "proj_cmp_expr\t: proj_gen_add gen_cmp_tail?",
-                    "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "proj_atom\t: proj_other_atom",
-                    "proj_atom\t: num_col_ref | proj_other_atom",
-                    1,
-                )
-                .replacen(
-                    "cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "non_str_cmp : gen_non_str gen_cmp_tail?",
-                    "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "non_str_add : gen_non_str",
-                    "non_str_add : num_col_ref | gen_non_str",
-                    1,
-                )
-                .replacen(
-                    "add_expr : non_num_add",
-                    "add_expr : num_col_ref | non_num_add",
-                    1,
-                )
-                .replacen(
-                    "col_ref : non_num_col_ref",
-                    "col_ref : num_col_ref | non_num_col_ref\nnum_col_ref : ( qual_name \".\" )? num_column_name",
-                    1,
-                )
-                .replacen(
-                    "non_num_column_name : column_name",
-                    "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT\nnon_num_column_name\t: SCHEMA_NON_NUM_COLUMN_IDENT",
-                    1,
-                );
-            out.push('\n');
-            out.push_str(num_term_def);
-            out.push('\n');
-            out.push_str(non_num_term_def);
-            out
+            out.push_str(concat!(
+                "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?\n",
+                "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
+                "proj_atom\t: num_col_ref | proj_other_atom\n",
+                "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                "other_atom : non_num_col_ref | non_col_other_atom\n",
+                "non_str_add : num_col_ref | gen_non_str\n",
+                "add_expr : num_col_ref | non_num_add\n",
+                "col_ref : num_col_ref | non_num_col_ref\n",
+                "num_col_ref : ( qual_name \".\" )? num_column_name\n",
+                "non_num_col_ref : ( qual_name \".\" )? non_num_column_name\n",
+                "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT\n",
+                "non_num_column_name\t: SCHEMA_NON_NUM_COLUMN_IDENT\n",
+            ));
+            terminal_defs.push(num_term_def.clone());
+            terminal_defs.push(non_num_term_def.clone());
         }
-        TypedColumnPartition::AllNumeric { num_term_def } => {
-            let mut out = lark
-                .replacen(
-                    "update_assign\t: non_num_column_name \"=\" expr",
-                    "update_assign\t: num_column_name \"=\" non_str_expr",
-                    1,
-                )
-                .replacen(
-                    "proj_cmp_expr\t: proj_gen_add gen_cmp_tail?",
-                    "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "proj_other_atom\t: function_call | non_num_col_ref | ",
-                    "proj_other_atom\t: function_call | ",
-                    1,
-                )
-                .replacen(
-                    "proj_atom\t: proj_other_atom",
-                    "proj_atom\t: num_col_ref | proj_other_atom",
-                    1,
-                )
-                .replacen(
-                    "cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "non_str_cmp : gen_non_str gen_cmp_tail?",
-                    "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?",
-                    1,
-                )
-                .replacen(
-                    "other_atom : non_str_literal | function_call | non_num_col_ref | ",
-                    "other_atom : non_str_literal | function_call | ",
-                    1,
-                )
-                .replacen(
-                    "non_str_add : gen_non_str",
-                    "non_str_add : num_col_ref | gen_non_str",
-                    1,
-                )
-                .replacen(
-                    "add_expr : non_num_add",
-                    "add_expr : num_col_ref | non_num_add",
-                    1,
-                )
-                .replacen(
-                    "col_ref : non_num_col_ref\nnon_num_col_ref : ( qual_name \".\" )? non_num_column_name",
-                    "col_ref : num_col_ref\nnum_col_ref : ( qual_name \".\" )? num_column_name",
-                    1,
-                )
-                .replacen(
-                    "non_num_column_name : column_name",
+        SelectExprColumnPartition::AllStrictlyNumeric { num_term_def } => {
+            let _ = writeln!(
+                out,
+                "{}",
+                concat!(
+                    "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?\n",
+                    "proj_other_atom\t: proj_non_col_atom\n",
+                    "proj_atom\t: num_col_ref | proj_other_atom\n",
+                    "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                    "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                    "other_atom : non_col_other_atom\n",
+                    "non_str_add : num_col_ref | gen_non_str\n",
+                    "add_expr : num_col_ref | non_num_add\n",
+                    "col_ref : num_col_ref\n",
+                    "num_col_ref : ( qual_name \".\" )? num_column_name\n",
                     "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT",
-                    1,
-                );
-            out.push('\n');
-            out.push_str(num_term_def);
-            out
+                )
+            );
+            terminal_defs.push(num_term_def.clone());
         }
     }
 }
