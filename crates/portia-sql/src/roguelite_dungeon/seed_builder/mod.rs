@@ -1,5 +1,5 @@
 //! Unified Tensor-Product SQL Scenario Compiler ([`UnifiedSqlScenarioSpec`] & [`UnifiedSqlScenarioInstance`])
-//! seeding `rusqlite::Connection` in-memory or on-disk SQLite files across all stress dimensions.
+//! seeding [`crate::SqlxMultiDbBackend`] in-memory or on-disk SQLite files across all stress dimensions.
 
 mod primary_ddl;
 mod secondary_ddl;

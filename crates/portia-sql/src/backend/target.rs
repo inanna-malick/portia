@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::engine::{
     collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op,
-    QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    QualifiedTableRef, SqlWriteOp,
 };
 
 use super::WriteScopeProbe;
@@ -170,28 +169,6 @@ impl DbTarget {
     pub fn from_sqlite_path(path: &Path) -> Self {
         Self::SqliteFile(path.to_path_buf())
     }
-}
-
-/// Clone a local SQLite database (including live WAL frames) into `dst` via SQLite Online Backup.
-pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> {
-    if !source.exists() {
-        bail!("SQLiteBackupMissingSource: `{}` does not exist", source.display());
-    }
-    if let Some(parent) = dst.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let busy = Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
-    let src = rusqlite::Connection::open_with_flags(
-        source,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    src.busy_timeout(busy)?;
-    let mut dst_conn = rusqlite::Connection::open(dst)?;
-    dst_conn.busy_timeout(busy)?;
-    rusqlite::backup::Backup::new(&src, &mut dst_conn)?.run_to_completion(256, Duration::from_millis(5), None)?;
-    Ok(())
 }
 
 pub(crate) fn validate_readonly_sql(dialect: SqlDialectKind, sql: &str) -> Result<BTreeSet<String>> {

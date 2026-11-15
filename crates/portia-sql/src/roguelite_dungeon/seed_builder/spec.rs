@@ -12,10 +12,10 @@ use portia_nursery::roguelite_lattice::{
     WavePermutation,
 };
 use proptest::prelude::*;
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{configure_hardened_sqlite, EngineError};
+use crate::backend::{DbTarget, SqlxMultiDbBackend};
+use crate::engine::EngineError;
 
 use super::super::postcondition_oracle::sql_tokens_reference_identifier;
 use super::super::schema_gen::{open_seeded_in_memory_connection, FkEdgeAction};
@@ -174,8 +174,8 @@ impl UnifiedSqlScenarioSpec {
 }
 
 impl UnifiedSqlScenarioInstance {
-    /// Open a fresh hardened in-memory `rusqlite::Connection` seeded with `self.setup_sql`.
-    pub fn open_in_memory_connection(&self) -> Result<Connection, EngineError> {
+    /// Open a fresh hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
+    pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 
@@ -184,11 +184,9 @@ impl UnifiedSqlScenarioInstance {
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = Connection::open_with_flags(path, flags)?;
-        configure_hardened_sqlite(&conn)?;
+        let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.to_path_buf()))?;
         for stmt in &self.setup_sql {
-            conn.execute_batch(stmt)?;
+            conn.execute_raw_setup(stmt)?;
         }
         Ok(())
     }

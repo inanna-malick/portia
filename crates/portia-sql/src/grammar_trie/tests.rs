@@ -1,7 +1,7 @@
 use proptest::prelude::*;
-use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::backend::{LiveSqlxPool, SqlxMultiDbBackend};
 use super::*;
 
 // ---------------------------------------------------------------------------------------------
@@ -63,8 +63,8 @@ fn sample_bgp_schema() -> TableSchema {
 
 #[test]
 fn live_database_engine_inspect_schema_reads_pragma_table_info_and_catalog() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE bgp_incidents (
             incident_id INTEGER PRIMARY KEY,
             pop_code TEXT NOT NULL,
@@ -1164,8 +1164,9 @@ proptest! {
 
 #[test]
 fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    use sqlx::Executor as _;
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE \"order\" (
             \"index\" INTEGER PRIMARY KEY,
             \"select\" TEXT NOT NULL,
@@ -1192,6 +1193,9 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
 
     let schemas = inspect_all_table_schemas(&conn).unwrap();
     assert_eq!(schemas.len(), 3);
+    let LiveSqlxPool::Sqlite(sqlite_pool) = conn.pool() else {
+        panic!("expected sqlite pool");
+    };
 
     // Reserved keyword queries succeed when quoted in BOTH SQLite and `validate_completed_sql_against_schemas`:
     for valid_sql in [
@@ -1206,7 +1210,8 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
             validate_completed_sql_against_schemas(valid_sql, &schemas).is_ok(),
             "expected valid SQL to pass schema validation: {valid_sql}"
         );
-        conn.prepare(valid_sql)
+        conn.runtime
+            .block_on(sqlite_pool.prepare(valid_sql))
             .unwrap_or_else(|e| panic!("SQLite rejected {valid_sql}: {e}"));
     }
 
@@ -1222,7 +1227,7 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
             "expected unquoted reserved keyword SQL to fail validation: {invalid_sql}"
         );
         assert!(
-            conn.prepare(invalid_sql).is_err(),
+            conn.runtime.block_on(sqlite_pool.prepare(invalid_sql)).is_err(),
             "expected SQLite to reject unquoted reserved keyword SQL: {invalid_sql}"
         );
     }
@@ -1960,7 +1965,7 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     use std::process::{Command, Stdio};
 
     // 1. Empty 0-table database degrades gracefully everywhere:
-    let empty_conn = Connection::open_in_memory().unwrap();
+    let empty_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     let empty_schemas = inspect_all_table_schemas(&empty_conn).unwrap();
     assert!(empty_schemas.is_empty());
     assert_eq!(
@@ -1969,8 +1974,8 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     );
 
     // 2. Real-world gnarly schema: reserved words, hyphens, spaces, WITHOUT ROWID, untyped columns, and VIEWs
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE \"order\" (
             \"index\" INTEGER PRIMARY KEY,
             \"group\" TEXT NOT NULL,
@@ -2005,12 +2010,12 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     assert!(ddl.contains("CREATE TABLE \"order\""), "got:\n{ddl}");
     assert!(ddl.contains("\"user-id\" TEXT NOT NULL"), "got:\n{ddl}");
     assert!(ddl.contains("\"first name\" TEXT NOT NULL"), "got:\n{ddl}");
-    let replay_conn = Connection::open_in_memory().unwrap();
+    let replay_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     let inner_ddl = ddl
         .trim_start_matches("<schema>\n")
         .trim_end_matches("\n</schema>");
     replay_conn
-        .execute_batch(inner_ddl)
+        .execute_raw_setup(inner_ddl)
         .unwrap_or_else(|e| panic!("normalized DDL failed to execute in SQLite: {e}\n{inner_ddl}"));
 
     // `parse_read_or_probe_tables`, `parse_single_write_target_table`, and `validate_completed_sql_against_schemas`:
@@ -2020,9 +2025,6 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         ("DESCRIBE \"order\";", "order"),
         ("DESCRIBE `order`;", "order"),
         ("DESCRIBE [v_order_summary];", "v_order_summary"),
-        ("PRAGMA table_info(\"order\");", "order"),
-        ("PRAGMA main.table_info(`order`);", "order"),
-        ("PRAGMA table_info([v_order_summary]);", "v_order_summary"),
         (
             "SELECT \"user-id\", \"first name\", key, user FROM \"order\" WHERE \"group\" = 'vip' AND \"check\" > 0;",
             "order",
@@ -2042,6 +2044,7 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
             .unwrap_or_else(|e| panic!("validation rejected {sql}: {e}"));
     }
     assert!(parse_read_or_probe_tables("DESCRIBE order;").is_err());
+    assert!(parse_read_or_probe_tables("PRAGMA table_info(\"order\");").is_err());
     assert!(parse_read_or_probe_tables("PRAGMA table_info(order);").is_err());
     assert!(parse_single_write_target_table("UPDATE order SET key = 'x';").is_err());
     assert_eq!(

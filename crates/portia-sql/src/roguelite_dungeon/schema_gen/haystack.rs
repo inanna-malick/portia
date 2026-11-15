@@ -5,9 +5,9 @@ use portia_nursery::roguelite_lattice::{
     arb_biased_three_band_range, arb_needle_depth, RogueliteStressVector,
 };
 use proptest::prelude::*;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::{EngineError, FogOfWarPageMetadata, SqlRow};
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
@@ -44,8 +44,8 @@ pub struct RowHaystackDungeonInstance {
 }
 
 impl RowHaystackDungeonInstance {
-    /// Open a hardened in-memory `rusqlite::Connection` seeded with `self.setup_sql`.
-    pub fn open_in_memory_connection(&self) -> Result<Connection, EngineError> {
+    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
+    pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 }
@@ -186,10 +186,10 @@ impl RowHaystackDungeonSpec {
         }
     }
 
-    /// Build and open a hardened in-memory `rusqlite::Connection` populated with this haystack dungeon.
+    /// Build and open a hardened in-memory [`SqlxMultiDbBackend`] populated with this haystack dungeon.
     pub fn open_in_memory_connection(
         &self,
-    ) -> Result<(Connection, RowHaystackDungeonInstance), EngineError> {
+    ) -> Result<(SqlxMultiDbBackend, RowHaystackDungeonInstance), EngineError> {
         let instance = self.build();
         let conn = instance.open_in_memory_connection()?;
         Ok((conn, instance))
@@ -231,7 +231,7 @@ pub struct HaystackStrategyComparison {
 }
 
 /// Evaluate Mode A (Raw Tanking) vs. Mode B (Paginated Fog-of-War & `WHERE` Narrowing) directly on a
-/// hardened `rusqlite::Connection` seeded from [`RowHaystackDungeonInstance`].
+/// hardened [`SqlxMultiDbBackend`] seeded from [`RowHaystackDungeonInstance`].
 pub fn evaluate_raw_tanking_vs_fog_finesse(
     dungeon: &RowHaystackDungeonInstance,
     fog_page_size: usize,

@@ -18,11 +18,15 @@ use crate::engine::SqlWriteOp;
 mod discovery;
 mod executor;
 mod governance;
+mod redaction;
 mod row_decode;
+mod sandbox;
 mod target;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod session_tests;
 
 /// Streaming resource budget enforced across [`SqlxMultiDbBackend::query_readonly`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,8 +281,10 @@ pub use discovery::{
     CanonicalSqlType,
 };
 pub use executor::SqlxMultiDbBackend;
+pub use redaction::{redact_db_url_credentials, scrub_db_url_error, RedactedDbDisplay};
 pub use row_decode::{
     decode_mysql_row_cells, decode_postgres_row_cells, decode_sqlite_row_cells,
     format_sql_blob_cell, LiveSqlxPool,
 };
-pub use target::{clone_sqlite_via_sqlx_or_backup, DbTarget, SqlDialectKind};
+pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
+pub use target::{DbTarget, SqlDialectKind};

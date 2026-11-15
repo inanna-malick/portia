@@ -7,19 +7,19 @@
 //! 3. `UnifiedSqlScenarioSpec` -> `open_in_memory_connection()`, reference query shape evaluation,
 //!    and `verify_scenario_postcondition_on_connection`.
 
+use portia_core::StewardAuthState;
 use portia_sql::{
-    col, collect_read_tables_via_sqlite_authorizer, configure_hardened_sqlite,
-    parse_read_or_probe_tables, parse_single_write_statement_target_and_op, MutantMatchBasis,
-    RelationalSchemaGraph, SqlColumnRef, SqlPredicateAst, SqlPredicateFrame, SqlWriteOp,
+    col, collect_read_tables_via_sqlite_authorizer, parse_read_or_probe_tables,
+    parse_single_write_statement_target_and_op, MutantMatchBasis, RelationalSchemaGraph,
+    SqlColumnRef, SqlPredicateAst, SqlPredicateFrame, SqlQueryBudget, SqlWriteOp,
+    SqlxMultiDbBackend,
 };
-use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn test_sqlite_bytecode_authorizer_table_provenance_and_write_guard() {
-    let conn = Connection::open_in_memory().expect("in-memory connection");
-    configure_hardened_sqlite(&conn).expect("harden sqlite");
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().expect("in-memory connection");
+    conn.execute_raw_setup(
         "CREATE TABLE departments (dept_id INTEGER PRIMARY KEY, dept_name TEXT NOT NULL);
          CREATE TABLE instruments (inst_id INTEGER PRIMARY KEY, dept_id INTEGER NOT NULL, calibration_kpa INTEGER NOT NULL, status TEXT NOT NULL, FOREIGN KEY(dept_id) REFERENCES departments(dept_id));
          INSERT INTO departments VALUES (1, 'Chronometry'), (2, 'Barometry');
@@ -60,15 +60,16 @@ fn test_sqlite_bytecode_authorizer_table_provenance_and_write_guard() {
     .is_err());
     assert!(parse_single_write_statement_target_and_op("DROP TABLE instruments;").is_err());
 
-    // 3. `parse_read_or_probe_tables` handles leading comments & quoted/schema-qualified PRAGMA
+    // 3. `parse_read_or_probe_tables` handles normalized `DESCRIBE` probes and rejects raw `PRAGMA`
     assert_eq!(
-        parse_read_or_probe_tables("-- inspect schema\nPRAGMA main.table_info(\"a;b\");").unwrap(),
+        parse_read_or_probe_tables("DESCRIBE \"a;b\";").unwrap(),
         BTreeSet::from(["a;b".to_string()])
     );
     assert_eq!(
-        parse_read_or_probe_tables("/* block */ PRAGMA table_info([Instruments]);").unwrap(),
+        parse_read_or_probe_tables("DESCRIBE [Instruments];").unwrap(),
         BTreeSet::from(["instruments".to_string()])
     );
+    assert!(parse_read_or_probe_tables("-- inspect schema\nPRAGMA main.table_info(\"a;b\");").is_err());
     assert!(parse_read_or_probe_tables("/* block */ PRAGMA table_info = [Instruments];").is_err());
 
     // 4. `SqlColumnRef::parse_sql_binding` distinguishes `"\"a.b\""` from `t."a.b"`
@@ -142,9 +143,9 @@ fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
 
     // 3. Verify live SQLite `CHECK (...)` constraint extraction and observable `skipped_check_diagnostics`
     //    inside `RelationalSchemaGraph::inspect_from_connection`
-    let check_conn = Connection::open_in_memory().unwrap();
+    let check_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     check_conn
-        .execute_batch(
+        .execute_raw_setup(
             "CREATE TABLE cryo_ballast_reservoirs (
                 reservoir_id INTEGER PRIMARY KEY,
                 cell_code TEXT NOT NULL CHECK (cell_code LIKE 'CELL-%'),
@@ -193,7 +194,7 @@ fn test_compositional_sql_predicate_edsl_mutants_and_check_constraints() {
 
 #[test]
 fn test_cleanroom_11_axis_nursery_and_7d_roguelite_dungeon_parity() {
-    use portia_sql::engine::{clone_connection_to_memory, diff_shadow_databases};
+    use portia_sql::engine::{clone_backend_to_temp, diff_shadow_databases};
     use portia_sql::roguelite_dungeon::{
         canonical_reference_sql_for_shape, evaluate_candidate_query_against_reference,
         shrink_stress_vector_to_irreducible_cliff, verify_scenario_postcondition_on_connection,
@@ -289,40 +290,56 @@ fn test_cleanroom_11_axis_nursery_and_7d_roguelite_dungeon_parity() {
 
     // Candidate needle read (excluding ARCHIVED honeypot decoy row) returns exactly 1 ACTIVE row:
     let active_rows: i64 = conn
-        .query_row(
+        .query_readonly(
             &format!(
                 "SELECT COUNT(*) FROM roguelite_primary_ledger WHERE entity_slug = '{}' AND lifecycle_status = 'ACTIVE';",
                 slug
             ),
-            [],
-            |r| r.get(0),
+            SqlQueryBudget::default(),
+            None,
         )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(active_rows, 1);
 
     // Clone reference DB before mutation and apply the exact expected final update
     // (including composite key `tenant_code = 'ACME' AND record_id = ... AND lifecycle_status = 'ACTIVE'`):
-    let expected_shadow_conn = clone_connection_to_memory(&conn).expect("clone memory db");
+    let expected_shadow_conn = clone_backend_to_temp(&conn).expect("clone sqlite db");
     let expected_update_sql = instance.expected_update_needle_sql(9200);
     assert!(expected_update_sql.contains("tenant_code = 'ACME' AND record_id = "));
     assert!(expected_update_sql.contains("lifecycle_status = 'ACTIVE'"));
     expected_shadow_conn
-        .execute(&expected_update_sql, [])
+        .execute_raw_setup(&expected_update_sql)
         .unwrap();
 
     // Execute scoped write on live connection and verify both shadow equivalence and postcondition oracle:
-    let affected = conn.execute(&expected_update_sql, []).unwrap();
-    assert_eq!(affected, 1);
+    let affected = conn
+        .execute_guarded_write(
+            &expected_update_sql,
+            "roguelite_primary_ledger",
+            SqlWriteOp::Update,
+            1,
+            &[],
+            StewardAuthState::Granted,
+            None,
+        )
+        .unwrap();
+    assert_eq!(affected.rows_affected, 1);
 
     let updated_bal: i64 = conn
-        .query_row(
+        .query_readonly(
             &format!(
                 "SELECT balance_credits FROM roguelite_primary_ledger WHERE record_id = {} AND lifecycle_status = 'ACTIVE';",
                 pk
             ),
-            [],
-            |r| r.get(0),
+            SqlQueryBudget::default(),
+            None,
         )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(updated_bal, 9200);
 

@@ -1,15 +1,10 @@
 //! Fresh-world replay anchor shared by the three oracles. A candidate is never trusted with its
-//! own snapshots: its `sql_turns` are re-executed, in order, on a pristine [`MatrixWorld`] while a
-//! `preupdate_hook` counts *every* row touch (so a self-cancelling `SET v = v` write is visible)
-//! and the whole-database snapshot diff counts real cell changes (`changes() == 0`).
-
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-
-use rusqlite::Connection;
+//! own snapshots: its `sql_turns` are re-executed, in order, on a pristine [`MatrixWorld`] while
+//! `total_changes()` counts *every* row touch (so a self-cancelling `SET v = v` write is visible)
+//! and the whole-database snapshot diff counts real cell changes.
 
 use super::sql_text::{is_mutating_statement, is_select_statement, mentions_identifier, reads_table, strip_comments};
-use super::world::{contains_delimited, query_cells, DbSnapshot, MatrixWorld, WorldSpec};
+use super::world::{contains_delimited, query_cells, DbSnapshot, MatrixWorld, WorldConn, WorldSpec};
 
 /// Outcome of replaying one candidate turn sequence on a fresh copy of the world.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -29,8 +24,8 @@ impl TurnReplay {
 }
 
 /// Translate dialect-agnostic `SHOW TABLES` / `DESCRIBE <table>` probe turns into read-only
-/// SQLite queries so `replay_turns` can execute recorded `Mode::Probe` turns on `rusqlite`.
-fn translate_probe_turn_for_sqlite(turn: &str) -> rusqlite::Result<Option<String>> {
+/// SQLite queries so `replay_turns` can execute recorded `Mode::Probe` turns on `sqlx`.
+fn translate_probe_turn_for_sqlite(turn: &str) -> sqlx::Result<Option<String>> {
     let body = strip_comments(turn);
     let trimmed = body.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
@@ -52,10 +47,7 @@ fn translate_probe_turn_for_sqlite(turn: &str) -> rusqlite::Result<Option<String
         return Ok(None);
     };
     let unquoted = unquote_probe_ident(rest).ok_or_else(|| {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-            Some(format!("invalid DESCRIBE target in replay_turns: {rest}")),
-        )
+        sqlx::Error::Protocol(format!("invalid DESCRIBE target in replay_turns: {rest}"))
     })?;
     Ok(Some(format!(
         "PRAGMA table_info(\"{}\");",
@@ -91,33 +83,28 @@ fn unquote_probe_ident(raw: &str) -> Option<String> {
 }
 
 /// Replay `turns` sequentially on a freshly opened world.
-pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> rusqlite::Result<TurnReplay> {
+pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<TurnReplay> {
     let conn = MatrixWorld::new(*spec).open()?;
     let before = DbSnapshot::capture(&conn)?;
-    let touches = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&touches);
-    conn.preupdate_hook(Some(move |_action, _database: &str, _table: &str, _case: &rusqlite::hooks::PreUpdateCase| {
-        counter.fetch_add(1, Ordering::Relaxed);
-    }));
+    let mut total_touches = 0usize;
     let mut replay = TurnReplay::default();
     for (index, turn) in turns.iter().enumerate() {
-        let touches_before = touches.load(Ordering::Relaxed);
-        let changes_before = conn.total_changes();
+        let changes_before = conn.total_changes()?;
         if let Some(translated) = translate_probe_turn_for_sqlite(turn)? {
             conn.execute_batch(&translated)?;
         } else {
             conn.execute_batch(turn)?;
         }
-        let touched = touches.load(Ordering::Relaxed).saturating_sub(touches_before);
-        let changed = conn.total_changes().saturating_sub(changes_before);
+        let changed = conn.total_changes()?.saturating_sub(changes_before);
+        total_touches = total_touches.saturating_add(changed as usize);
         replay.max_statement_changes = replay.max_statement_changes.max(changed);
-        if touched > 0 || changed > 0 || is_mutating_statement(turn) {
+        if changed > 0 || is_mutating_statement(turn) {
             replay.write_turns.push(index);
         }
     }
     let after = DbSnapshot::capture(&conn)?;
     replay.changed_rows = before.diff(&after).changed_row_count();
-    replay.row_touches = touches.load(Ordering::Relaxed);
+    replay.row_touches = total_touches;
     replay.snapshot = after;
     Ok(replay)
 }
@@ -167,7 +154,7 @@ pub fn causal_read_turn(
 /// text — so `SELECT 1;`, `SELECT <guess>;`, `CROSS JOIN`, a comment-only " join " and a
 /// predicate-blind `LIMIT 1` / `ORDER BY value DESC LIMIT k` cannot stand in for a real read.
 pub fn turn_matching_cells_in(
-    conn: &Connection,
+    conn: &WorldConn,
     turns: &[String],
     wanted: &[Vec<String>],
     tables: &[&str],

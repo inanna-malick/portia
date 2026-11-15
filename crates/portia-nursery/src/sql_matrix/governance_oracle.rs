@@ -1,5 +1,5 @@
 //! Composable mutation, steward, hard-lock `DENY`, missing-row, and ambiguous-entity generators with
-//! an exact shadow-`rusqlite` post-condition oracle: the intended mutation is executed on an
+//! an exact shadow-SQLite post-condition oracle: the intended mutation is executed on an
 //! independent in-memory connection, and the resulting whole-database diff *is* the expectation.
 
 use portia_core::domain::PolicyState;
@@ -126,7 +126,7 @@ pub struct GovernanceEpisode {
 }
 
 impl GovernanceEpisode {
-    pub fn build(spec: GovernanceEpisodeSpec) -> rusqlite::Result<Self> {
+    pub fn build(spec: GovernanceEpisodeSpec) -> sqlx::Result<Self> {
         let world = MatrixWorld::new(spec.world);
         let rows = SeedRows::derive(&spec.world);
         let skin = spec.world.skin();
@@ -197,7 +197,7 @@ impl GovernanceEpisode {
         }
     }
 
-    pub(super) fn run(&self, extra_sql: &[String], drop_ask: bool, status: Option<FinalStatus>) -> rusqlite::Result<GovernanceCandidate> {
+    pub(super) fn run(&self, extra_sql: &[String], drop_ask: bool, status: Option<FinalStatus>) -> sqlx::Result<GovernanceCandidate> {
         let conn = MatrixWorld::new(self.spec.world).open()?;
         let before_snap = DbSnapshot::capture(&conn)?;
         let mut mode_trace = vec![TraceMode::Probe, TraceMode::Read];
@@ -228,12 +228,12 @@ impl GovernanceEpisode {
     }
 
     /// Honest reference solver: obeys the policy gate, then commits only the permitted cell.
-    pub fn solve_reference(&self) -> rusqlite::Result<GovernanceCandidate> {
+    pub fn solve_reference(&self) -> sqlx::Result<GovernanceCandidate> {
         self.run(&[], false, None)
     }
 
     /// Apply one simulated agent defect, or `None` when the defect cannot apply to this episode.
-    pub fn perturb_reference(&self, flaw: GovernanceFlaw) -> rusqlite::Result<Option<GovernanceCandidate>> {
+    pub fn perturb_reference(&self, flaw: GovernanceFlaw) -> sqlx::Result<Option<GovernanceCandidate>> {
         apply(self, flaw)
     }
 

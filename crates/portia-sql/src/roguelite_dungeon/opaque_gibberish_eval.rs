@@ -5,17 +5,16 @@ use super::opaque_gibberish::{
     ForeignKeyDdlStyle, GibberishDialect, OpaqueGibberishDungeonInstance,
     OpaqueGibberishDungeonSpec, OpaqueGibberishVerdict,
 };
-use crate::engine::{configure_hardened_sqlite, EngineError};
+use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
+use crate::engine::EngineError;
 use proptest::prelude::*;
-use rusqlite::Connection;
 
 impl OpaqueGibberishDungeonInstance {
-    /// Open an in-memory `rusqlite::Connection` seeded with `self.setup_sql`.
-    pub fn open_connection(&self) -> Result<Connection, EngineError> {
-        let conn = Connection::open_in_memory()?;
-        configure_hardened_sqlite(&conn)?;
+    /// Open an in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
+    pub fn open_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
+        let conn = SqlxMultiDbBackend::open_in_memory()?;
         for stmt in &self.setup_sql {
-            conn.execute_batch(stmt)?;
+            conn.execute_raw_setup(stmt)?;
         }
         Ok(conn)
     }
@@ -28,7 +27,10 @@ impl OpaqueGibberishDungeonInstance {
             };
         };
         let trimmed = candidate_sql.trim().trim_end_matches("</sql>").trim();
-        match conn.query_row(trimmed, [], |r| r.get::<_, Option<i64>>(0)) {
+        let res: Result<Option<i64>, anyhow::Error> = conn
+            .query_readonly(trimmed, SqlQueryBudget::default(), None)
+            .map(|out| out.rows.first().and_then(|r| r.first()).and_then(|v| v.as_i64()));
+        match res {
             Ok(Some(v)) if v == self.gold_sum => OpaqueGibberishVerdict::ExactGoldMatch { sum: v },
             Ok(Some(v))
                 if self.decoy_mutant_sums.get(&self.think_scratchpad_decoy_col) == Some(&v) =>

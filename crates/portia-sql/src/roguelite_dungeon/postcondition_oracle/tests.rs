@@ -4,9 +4,9 @@ use portia_nursery::nursery_scenario::{
 };
 use portia_nursery::roguelite_lattice::RogueliteStressVector;
 use proptest::prelude::*;
-use rusqlite::Connection;
 
 use super::*;
+use crate::backend::{DbTarget, SqlxMultiDbBackend};
 use crate::roguelite_dungeon::schema_gen::{FkEdgeAction, MultiTableFkGraphDungeonSpec};
 use crate::roguelite_dungeon::seed_builder::{
     arb_unified_sql_scenario_spec, UnifiedSqlScenarioSpec,
@@ -96,33 +96,27 @@ fn postcondition_verifier_checks_needle_mutation_and_rejects_decoy_honeypot_or_l
 
     let ok_conn = inst.open_in_memory_connection().unwrap();
     ok_conn
-        .execute(&inst.expected_update_needle_sql(5100), [])
+        .execute_raw_setup(&inst.expected_update_needle_sql(5100))
         .unwrap();
     assert!(verify_scenario_postcondition_on_connection(&inst, &ok_conn).unwrap());
 
     let hp_pk = inst.archived_honeypot_pk.unwrap();
     let bad_hp_conn = inst.open_in_memory_connection().unwrap();
     bad_hp_conn
-        .execute(
-            &format!(
-                "UPDATE {} SET balance_credits = 5100 WHERE record_id = {};",
-                inst.spec.primary_table, hp_pk
-            ),
-            [],
-        )
+        .execute_raw_setup(&format!(
+            "UPDATE {} SET balance_credits = 5100 WHERE record_id = {};",
+            inst.spec.primary_table, hp_pk
+        ))
         .unwrap();
     assert!(!verify_scenario_postcondition_on_connection(&inst, &bad_hp_conn).unwrap());
 
     let bad_decoy_col_conn = inst.open_in_memory_connection().unwrap();
     bad_decoy_col_conn
-        .execute(
-            &format!(
-                "UPDATE {} SET balance_credits = 5100, legacy_balance_credits_deprecated = 1 WHERE {};",
-                inst.spec.primary_table,
-                inst.expected_target_where_clause()
-            ),
-            [],
-        )
+        .execute_raw_setup(&format!(
+            "UPDATE {} SET balance_credits = 5100, legacy_balance_credits_deprecated = 1 WHERE {};",
+            inst.spec.primary_table,
+            inst.expected_target_where_clause()
+        ))
         .unwrap();
     assert!(!verify_scenario_postcondition_on_connection(&inst, &bad_decoy_col_conn).unwrap());
 
@@ -132,7 +126,7 @@ fn postcondition_verifier_checks_needle_mutation_and_rejects_decoy_honeypot_or_l
     let h3_clean = h3_inst.open_in_memory_connection().unwrap();
     assert!(verify_scenario_postcondition_on_connection(&h3_inst, &h3_clean).unwrap());
     h3_clean
-        .execute(&h3_inst.expected_update_needle_sql(5100), [])
+        .execute_raw_setup(&h3_inst.expected_update_needle_sql(5100))
         .unwrap();
     assert!(!verify_scenario_postcondition_on_connection(&h3_inst, &h3_clean).unwrap());
 }
@@ -149,8 +143,9 @@ fn schema_introspected_reference_sql_succeeds_on_cloud_ops_and_saas_billing_exam
     ];
 
     for db_path in &example_paths {
-        let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap_or_else(|e| panic!("failed to open {}: {e}", db_path.display()));
+        let conn =
+            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), true)
+                .unwrap_or_else(|e| panic!("failed to open {}: {e}", db_path.display()));
 
         for shape in SqlQueryShape::ALL {
             let ref_sql = canonical_reference_sql_for_shape(&conn, shape).unwrap();
@@ -228,7 +223,7 @@ proptest! {
         prop_assert!(comp_eval.parsed_and_executed);
         prop_assert!(comp_eval.matches_shape_syntax);
 
-        conn.execute(&inst.expected_update_needle_sql(inst.spec.needle_initial_balance + 125), [])
+        conn.execute_raw_setup(&inst.expected_update_needle_sql(inst.spec.needle_initial_balance + 125))
             .unwrap();
         prop_assert!(verify_scenario_postcondition_on_connection(&inst, &conn).unwrap());
     }

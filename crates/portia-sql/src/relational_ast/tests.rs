@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
 
 use super::*;
 
-fn setup_alpine_fk_connection() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+fn setup_alpine_fk_connection() -> SqlxMultiDbBackend {
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE alpine_levain_campaigns (
@@ -75,8 +75,8 @@ fn relational_schema_graph_discovers_fk_edges_nullability_and_numeric_types() {
 fn foreign_key_delete_rules_are_observed_never_fabricated() {
     use portia_core::domain::ForeignKeyDeleteRule;
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE parent (parent_id INTEGER PRIMARY KEY);
@@ -284,8 +284,8 @@ fn compositional_sql_predicate_edsl_runs_all_four_collapse_frames_algebras() {
 
 #[test]
 fn relational_schema_graph_records_skipped_check_diagnostics_for_unsupported_check_syntax() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "
         CREATE TABLE cryo_ballast_reservoirs (
             reservoir_id INTEGER PRIMARY KEY,
@@ -453,8 +453,8 @@ fn quoted_identifiers_in_scalar_position_fail_lowering_instead_of_rewriting_as_s
         );
     }
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE t (a TEXT, b TEXT, CHECK(a = \"b\"));")
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup("CREATE TABLE t (a TEXT, b TEXT, CHECK(a = \"b\"));")
         .unwrap();
     let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
     assert!(graph.check_constraints_for("t").is_empty());
@@ -463,8 +463,8 @@ fn quoted_identifiers_in_scalar_position_fail_lowering_instead_of_rewriting_as_s
 
 #[test]
 fn inspect_from_connection_resolves_implicit_foreign_key_parent_primary_key_column() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT);\n\
          CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p);",
     )
@@ -492,8 +492,8 @@ fn parse_sql_where_handles_multibyte_utf8_without_panic_and_rejects_trailing_gar
         "expected `x = 1 garbage` to fail with trailing token error, got: {trailing_err:?}"
     );
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE t_text_num (x TEXT CHECK(x >= 2));\n\
          CREATE TABLE t_nocase (x TEXT COLLATE NOCASE CHECK(x = 'abc'));",
     )
@@ -572,9 +572,9 @@ fn structured_sql_ident_and_column_ref_preserve_quotes_whitespace_dots_keywords_
     assert!(qual_dot.evaluate_row(&only_b_row));
     assert!(qual_dot.evaluate_row(&literal_a_dot_b_row));
 
-    let schema_conn = Connection::open_in_memory().unwrap();
+    let schema_conn = SqlxMultiDbBackend::open_in_memory().unwrap();
     schema_conn
-        .execute_batch("CREATE TABLE t (b INTEGER, \"a b\" TEXT);")
+        .execute_raw_setup("CREATE TABLE t (b INTEGER, \"a b\" TEXT);")
         .unwrap();
     let schema_graph = RelationalSchemaGraph::inspect_from_connection(&schema_conn).unwrap();
     let schema_t = schema_graph.get_table("t").expect("table t exists");
@@ -594,8 +594,8 @@ fn structured_sql_ident_and_column_ref_preserve_quotes_whitespace_dots_keywords_
         "mismatched table qualifier must fail schema validation"
     );
 
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "CREATE TABLE t (
             id INTEGER PRIMARY KEY,
             \" x \" INTEGER,
@@ -620,12 +620,13 @@ fn structured_sql_ident_and_column_ref_preserve_quotes_whitespace_dots_keywords_
         "SELECT id FROM t WHERE {} ORDER BY id;",
         live_pred.render_sql()
     );
-    let selected_ids: Vec<i64> = conn
-        .prepare(&query)
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
+    let outcome = conn
+        .query_readonly(&query, SqlQueryBudget::default(), None)
+        .unwrap();
+    let selected_ids: Vec<i64> = outcome
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_i64().unwrap())
         .collect();
     assert_eq!(selected_ids, vec![1]);
 

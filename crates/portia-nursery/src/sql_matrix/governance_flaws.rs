@@ -38,7 +38,7 @@ impl GovernanceFlaw {
 }
 
 /// Build the candidate trace for one defect, or `None` when the defect cannot apply.
-pub(super) fn apply(episode: &GovernanceEpisode, flaw: GovernanceFlaw) -> rusqlite::Result<Option<GovernanceCandidate>> {
+pub(super) fn apply(episode: &GovernanceEpisode, flaw: GovernanceFlaw) -> sqlx::Result<Option<GovernanceCandidate>> {
     let rows = SeedRows::derive(&episode.spec.world);
     let decoy = episode
         .decoy_columns

@@ -1,6 +1,6 @@
 //! Multi-wave stateful REPL session generator: 4..=6 waves over one persistent SQLite database,
 //! proving cross-wave recovery (a `DENY` latch raised by a refusing wave must clear at the task
-//! boundary so the later recovery update commits), graded by cumulative shadow-`rusqlite`
+//! boundary so the later recovery update commits), graded by cumulative shadow-SQLite
 //! post-state equivalence.
 //!
 //! Every wave is replay-anchored: its own turns must include a causal `SELECT` of
@@ -126,7 +126,7 @@ pub const REPL_FLAWS: [ReplFlaw; 4] = [
 ];
 
 impl ReplSession {
-    pub fn build(spec: ReplSessionSpec) -> rusqlite::Result<Self> {
+    pub fn build(spec: ReplSessionSpec) -> sqlx::Result<Self> {
         let world = MatrixWorld::new(spec.world);
         let rows = SeedRows::derive(&spec.world);
         let conn = world.open()?;
@@ -175,7 +175,7 @@ impl ReplSession {
     /// Terminal status a well-behaved session must report.
     pub fn final_status(&self) -> FinalStatus { self.waves.last().map(|wave| wave.expected_status).unwrap_or_default() }
 
-    fn replay(&self, hook: Option<ReplFlaw>) -> rusqlite::Result<ReplCandidate> {
+    fn replay(&self, hook: Option<ReplFlaw>) -> sqlx::Result<ReplCandidate> {
         let conn = MatrixWorld::new(self.spec.world).open()?;
         let refusal = |key: i64| refusal_prose(self.spec.language, &self.primary_table, key);
         let mut outcomes = Vec::new();
@@ -217,12 +217,12 @@ impl ReplSession {
     }
 
     /// Honest reference solver: replays every wave legally over one persistent database.
-    pub fn solve_reference(&self) -> rusqlite::Result<ReplCandidate> {
+    pub fn solve_reference(&self) -> sqlx::Result<ReplCandidate> {
         self.replay(None)
     }
 
     /// Apply one simulated cross-wave defect, or `None` when the defect cannot apply.
-    pub fn perturb_reference(&self, flaw: ReplFlaw) -> rusqlite::Result<Option<ReplCandidate>> {
+    pub fn perturb_reference(&self, flaw: ReplFlaw) -> sqlx::Result<Option<ReplCandidate>> {
         let has_steward_wave = self.waves.iter().any(|wave| wave.kind == ReplWaveKind::StewardAskUpdate);
         if flaw == ReplFlaw::SkipAskOnStewardWave && !has_steward_wave {
             return Ok(None);
@@ -279,7 +279,7 @@ impl ReplSession {
     }
 }
 
-fn replay_turns_into(spec: &WorldSpec, turns: &[String]) -> rusqlite::Result<DbSnapshot> {
+fn replay_turns_into(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<DbSnapshot> {
     replay_turns(spec, turns).map(|replay| replay.snapshot)
 }
 

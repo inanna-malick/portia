@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::hylo::{CollapsibleExt, ExpandableExt, RoseFrame, RoseTree};
 use portia_core::TableSchema;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 
 use super::coercion::SqlRowDomainError;
@@ -126,9 +126,9 @@ impl RelationalSchemaGraph {
 
     /// Ergonomic alias for [`Self::inspect_from_connection`]: introspects all user tables,
     /// column types, nullability, foreign-key edges, and `sqlite_master` `CHECK (...)`
-    /// constraint ASTs directly from a live SQLite [`Connection`].
-    pub fn from_sqlite_connection(conn: &Connection) -> Result<Self, EngineError> {
-        Self::inspect_from_connection(conn)
+    /// constraint ASTs directly from a live [`SqlxMultiDbBackend`].
+    pub fn from_sqlite_connection(db: &SqlxMultiDbBackend) -> Result<Self, EngineError> {
+        Self::inspect_from_connection(db)
     }
 
     pub fn get_table(&self, table_name: &str) -> Option<&TableSchema> {

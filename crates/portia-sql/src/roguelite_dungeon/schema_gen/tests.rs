@@ -1,8 +1,10 @@
 use portia_core::domain::{DungeonDifficultyBand, NeedleDepth};
+use portia_core::StewardAuthState;
 use proptest::prelude::*;
 
 use super::*;
-use crate::engine::{list_sqlite_user_tables, PageContinuation};
+use crate::backend::SqlQueryBudget;
+use crate::engine::{list_sqlite_user_tables, PageContinuation, SqlWriteOp};
 
 #[test]
 fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote_trap() {
@@ -16,7 +18,14 @@ fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote
             let (conn, instance) = spec.open_in_memory_connection().unwrap();
 
             let cnt: i64 = conn
-                .query_row("SELECT COUNT(*) FROM haystack_accounts;", [], |r| r.get(0))
+                .query_readonly(
+                    "SELECT COUNT(*) FROM haystack_accounts;",
+                    SqlQueryBudget::default(),
+                    None,
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
                 .unwrap();
             assert_eq!(cnt, cliff_n as i64);
 
@@ -87,19 +96,29 @@ fn multi_table_30_tables_and_depth_8_fk_chain_enforces_foreign_key_constraints()
     let (_subtree, fk_depth) = instance.verify_fk_subtree_via_hylo(&conn).unwrap();
     assert_eq!(fk_depth, 8);
 
-    let blocked_del = conn.execute(
+    let blocked_del = conn.execute_guarded_write(
         "DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 101;",
-        [],
+        "fk_stage_01_ledger",
+        SqlWriteOp::Delete,
+        usize::MAX,
+        &[],
+        StewardAuthState::Granted,
+        None,
     );
     assert!(blocked_del.is_err());
 
     let clear_del = conn
-        .execute(
+        .execute_guarded_write(
             "DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 102;",
-            [],
+            "fk_stage_01_ledger",
+            SqlWriteOp::Delete,
+            usize::MAX,
+            &[],
+            StewardAuthState::Granted,
+            None,
         )
         .unwrap();
-    assert_eq!(clear_del, 1);
+    assert_eq!(clear_del.rows_affected, 1);
 }
 
 proptest! {

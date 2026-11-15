@@ -8,12 +8,12 @@ use lark_bpe_proptest::{
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::RelationalSchemaGraph;
+use portia_sql::SqlxMultiDbBackend;
 use proptest::prelude::*;
-use rusqlite::Connection;
 
 fn hex_schema_lark_grammar() -> String {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE t_9f2 (c_19a INTEGER PRIMARY KEY, c_88d INTEGER NOT NULL);
          CREATE TABLE t_4c1 (c_77b INTEGER NOT NULL REFERENCES t_9f2(c_19a), c_3e1 INTEGER NOT NULL);",

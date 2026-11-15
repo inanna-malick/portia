@@ -1,5 +1,5 @@
-//! Composable `proptest` SQL scenario matrix: seeded `rusqlite` worlds ([`world`]), 8-language
-//! prompt rendering ([`prompts_8lang`]), and shadow-`rusqlite` oracles that grade read cells,
+//! Composable `proptest` SQL scenario matrix: seeded SQLite worlds ([`world`]), 8-language
+//! prompt rendering ([`prompts_8lang`]), and shadow-SQLite oracles that grade read cells,
 //! governance traps, and stateful REPL sessions ([`query_oracle`], [`governance_oracle`], [`repl_oracle`]).
 //!
 //! Every file of this module and of its test suites stays at or below 345 lines, and every
@@ -47,7 +47,7 @@ pub use repl_oracle::{
 };
 pub use sql_text::{any_projects_star, is_select_statement, projects_star, strip_sql_literals};
 pub use world::{
-    execute_statement, query_cells, render_value, DbSnapshot as Snapshot, TableDiff,
+    execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff, WorldConn,
     DECOY_SENTINEL_VALUE, INTERLOCK_COLUMN, MISSING_PRIMARY_KEY, POLICY_COLUMN,
 };
 

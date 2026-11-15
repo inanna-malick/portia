@@ -1,5 +1,5 @@
-//! SQLite relational provenance, hardened connection configuration, C-level bytecode
-//! `authorizer` table extraction, `SAVEPOINT` rollback helpers, and whole-database shadow diffing.
+//! SQL relational provenance (`sqlparser::ast` + VDBE `EXPLAIN`), normalized probe parsing,
+//! schema-qualified DML target verification, and `SqlxMultiDbBackend` shadow diffing.
 
 mod authorizer;
 mod query_ast;
@@ -10,9 +10,8 @@ mod types;
 mod tests;
 
 pub use authorizer::{
-    collect_read_tables_via_sqlite_authorizer, configure_hardened_sqlite,
-    configure_hardened_sqlite_with_mode, list_sqlite_user_tables, rollback_and_release_savepoint,
-    ReadOnlyAuthorizerGuard, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    collect_read_tables_via_sqlite_authorizer, list_sqlite_user_tables,
+    DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 pub use query_ast::{
     collect_tables_from_sql_query_ast, parse_normalized_probe_command, parse_read_or_probe_tables,
@@ -20,7 +19,7 @@ pub use query_ast::{
     parse_single_write_target_table, NormalizedProbeCommand, QualifiedTableRef, SqlWriteOp,
 };
 pub use shadow_diff::{
-    clone_connection_to_memory, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,
+    clone_backend_to_temp, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,
 };
 pub use types::{
     BytecodeAuthorizerTrace, ColumnRef, DatabaseSnapshot, EngineError, FogOfWarPageMetadata,

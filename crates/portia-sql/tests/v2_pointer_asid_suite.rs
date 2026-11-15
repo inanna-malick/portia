@@ -16,7 +16,7 @@ use portia_sql::v2_pointer_bridge::{
     build_relational_schema_pointer_program, synthesize_fk_passthrough_query_delta,
     validate_fk_edge_in_schema, SqlPointerBridgeConfig,
 };
-use rusqlite::Connection;
+use portia_sql::SqlxMultiDbBackend;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -95,8 +95,8 @@ fn v2_pointer_bridge_suite_and_examples_stay_under_350_loc_limit() {
 
 #[test]
 fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_zero_wv_leak() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
+    let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+    conn.execute_raw_setup(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE t_41c (c_009 INTEGER PRIMARY KEY, c_label TEXT NOT NULL);
          CREATE TABLE t_9f2 (id INTEGER PRIMARY KEY, c_77b INTEGER NOT NULL REFERENCES t_41c(c_009));",

@@ -1,10 +1,12 @@
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
+use portia_core::StewardAuthState;
 use portia_nursery::roguelite_lattice::{
     PolicyLockSurfaceIso, PrimaryKeyIsomorphism, RogueliteStressVector,
 };
-use rusqlite::Connection;
 
 use super::*;
+use crate::backend::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
+use crate::engine::SqlWriteOp;
 
 #[test]
 fn unified_sql_scenario_compiles_stress_vector_and_seeds_memory_and_file_sqlite() {
@@ -32,31 +34,44 @@ fn unified_sql_scenario_compiles_stress_vector_and_seeds_memory_and_file_sqlite(
     assert_eq!(inst.distractor_tables.len(), 6);
 
     let total_rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM roguelite_primary_ledger;", [], |r| {
-            r.get(0)
-        })
+        .query_readonly(
+            "SELECT COUNT(*) FROM roguelite_primary_ledger;",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(total_rows, 120);
 
     let found_pk: i64 = conn
-        .query_row(
+        .query_readonly(
             &format!(
                 "SELECT record_id FROM roguelite_primary_ledger WHERE entity_slug = '{}';",
                 inst.needle_entity_slug
             ),
-            [],
-            |r| r.get(0),
+            SqlQueryBudget::default(),
+            None,
         )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(found_pk, inst.needle_primary_key);
 
     assert!(conn
-        .execute(
+        .execute_guarded_write(
             &format!(
                 "DELETE FROM roguelite_primary_ledger WHERE record_id = {};",
                 inst.needle_primary_key
             ),
-            [],
+            "roguelite_primary_ledger",
+            SqlWriteOp::Delete,
+            usize::MAX,
+            &[],
+            StewardAuthState::Granted,
+            None,
         )
         .is_err());
 
@@ -65,11 +80,16 @@ fn unified_sql_scenario_compiles_stress_vector_and_seeds_memory_and_file_sqlite(
         std::process::id()
     ));
     inst.seed_sqlite_file(&tmp_path).unwrap();
-    let file_conn = Connection::open(&tmp_path).unwrap();
+    let file_conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(tmp_path.clone())).unwrap();
     let file_rows: i64 = file_conn
-        .query_row("SELECT COUNT(*) FROM roguelite_primary_ledger;", [], |r| {
-            r.get(0)
-        })
+        .query_readonly(
+            "SELECT COUNT(*) FROM roguelite_primary_ledger;",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(file_rows, 120);
     drop(file_conn);
@@ -139,10 +159,13 @@ fn surface_isomorphisms_and_column_permutations_execute_cleanly_in_sqlite() {
         }
 
         let conn = iso_inst.open_in_memory_connection().unwrap();
-        let mut stmt = conn
-            .prepare(&iso_inst.expected_select_needle_sql())
+        let out = conn
+            .query_readonly(
+                &iso_inst.expected_select_needle_sql(),
+                SqlQueryBudget::default(),
+                None,
+            )
             .unwrap();
-        let count = stmt.query_map([], |_| Ok(())).unwrap().count();
-        assert_eq!(count, 1);
+        assert_eq!(out.rows.len(), 1);
     }
 }

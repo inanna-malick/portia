@@ -15,9 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 use crate::grammar_trie::quote_sqlite_ident_if_needed;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
@@ -195,10 +195,10 @@ pub fn render_canonical_schema_slice(
     format!("<schema>\n{}\n</schema>", blocks.join("\n"))
 }
 
-/// Convenience entry point: introspect `conn` via [`RelationalSchemaGraph::inspect_from_connection`]
+/// Convenience entry point: introspect `db` via [`RelationalSchemaGraph::inspect_from_connection`]
 /// and emit normalized causal-prefix `<schema>...</schema>` DDL across all tables.
-pub fn normalize_connection_schema_ddl(conn: &Connection) -> Result<String, EngineError> {
-    let graph = RelationalSchemaGraph::inspect_from_connection(conn)?;
+pub fn normalize_connection_schema_ddl(db: &SqlxMultiDbBackend) -> Result<String, EngineError> {
+    let graph = RelationalSchemaGraph::inspect_from_connection(db)?;
     Ok(render_canonical_schema_slice(&graph, None, false))
 }
 
@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn inline_references_and_implicit_pk_normalize_to_explicit_table_foreign_key() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
             "CREATE TABLE t_parent (c_pk INTEGER PRIMARY KEY, c_fee INTEGER NOT NULL);
              CREATE TABLE t_child (
                  id INTEGER PRIMARY KEY,
@@ -219,8 +219,8 @@ mod tests {
         )
         .unwrap();
 
-        let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
-        let ddl = normalize_connection_schema_ddl(&conn).unwrap();
+        let graph = RelationalSchemaGraph::inspect_from_connection(&db).unwrap();
+        let ddl = normalize_connection_schema_ddl(&db).unwrap();
         assert!(
             ddl.contains("FOREIGN KEY (c_inline_fk) REFERENCES t_parent(c_pk)"),
             "expected explicit normalized FK clause, got:\n{ddl}"
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn progressive_directory_and_one_hop_slice_isolate_target_tables_from_50_distractors() {
-        let conn = Connection::open_in_memory().unwrap();
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
         let mut batch = String::from(
             "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, shipping_cents INTEGER NOT NULL);
              CREATE TABLE order_items (item_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(order_id), sku TEXT NOT NULL);",
@@ -247,9 +247,9 @@ mod tests {
                 "CREATE TABLE distractor_{idx:02} (id INTEGER PRIMARY KEY, v0 INT, v1 TEXT);"
             ));
         }
-        conn.execute_batch(&batch).unwrap();
+        db.execute_raw_setup(&batch).unwrap();
 
-        let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
+        let graph = RelationalSchemaGraph::inspect_from_connection(&db).unwrap();
         assert_eq!(graph.tables.len(), 50);
         let dir = render_compact_table_directory(&graph);
         assert!(dir.contains("<schema_index tables=\"50\">"));
