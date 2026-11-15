@@ -99,7 +99,9 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
     String::from_utf8(bytes).expect("UTF-8 CSV output")
 }
 
-fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
+/// Allocate collision-free JSON object keys across `cols` (`["x", "x#3", "x"]` -> `["x", "x#3", "x#4"]`).
+#[must_use]
+pub fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
     let literal_set: BTreeSet<&str> = cols.iter().map(String::as_str).collect();
     let mut used: BTreeSet<String> = BTreeSet::new();
     cols.iter()

@@ -39,7 +39,7 @@ use portia_nursery::roguelite_lattice::{
 use portia_sql::roguelite_dungeon::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
 use portia_sql::{
     inspect_top_level_sql_clauses, parse_read_or_probe_tables,
-    parse_single_write_statement_target_and_op,
+    parse_single_write_statement_target_and_op, DbTarget, SqlQueryBudget, SqlxMultiDbBackend,
 };
 use serde::{Deserialize, Serialize};
 use sqlparser::dialect::SQLiteDialect;

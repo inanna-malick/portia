@@ -6,7 +6,7 @@
 use super::ask_protocol::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind, resolve_ask_interaction_mode,
     resolve_clarification_steward_ask_from_rows_with_columns, row_has_steward_ask_policy_in_columns,
-    row_has_steward_deny_policy_in_columns, steward_column_matches, summarize_candidate_row_choice,
+    row_has_steward_deny_policy_in_columns, summarize_candidate_row_choice,
     AskDecision, AskInteractionMode, AskObservationState, AskPromptKind, AskUserReply,
     CoroutineStepEffect, ReadObservation,
 };
@@ -22,7 +22,6 @@ use portia_sql::engine::{
     parse_single_write_statement_target_and_op, EngineError, NormalizedProbeCommand, SqlRow,
     SqlValue, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
-use portia_sql::grammar_trie::validate_completed_sql_against_schemas;
 use portia_sql::{
     format_describe_table_rows, format_show_tables_rows, parse_normalized_probe_command, DbTarget,
     ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
@@ -241,6 +240,18 @@ impl LiveSqlSessionDriver {
             }
         }
         let backend = SqlxMultiDbBackend::open_with_mode(target, read_only)?;
+        Self::from_backend(backend, max_write_rows)
+    }
+
+    /// Open any raw database target (`:memory:`, `.sqlite` path, `sqlite://`, `postgres://`, `mysql://`)
+    /// with optional `VACUUM INTO` SQLite sandbox isolation and scrubbed error reporting.
+    pub fn open_session(
+        raw_db: &str,
+        isolate_sqlite_copy: bool,
+        access: portia_sql::DbAccessMode,
+    ) -> Result<Self> {
+        let max_write_rows = access.max_write_rows();
+        let backend = SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?;
         Self::from_backend(backend, max_write_rows)
     }
 
@@ -1100,15 +1111,19 @@ impl LiveSqlSessionDriver {
         }
 
         let schemas = self.inspect_schema_metadata().unwrap_or_default();
-        if self.backend.dialect() == SqlDialectKind::Sqlite {
-            if let Err(trie_err) = validate_completed_sql_against_schemas(sql, &schemas) {
-                return self.fail_obs(
-                    event_id,
-                    Mode::Read,
-                    format!("GrammarTrieValidationError: {trie_err}"),
-                    None,
-                );
-            }
+        if let Err(trie_err) =
+            portia_sql::grammar_trie::validate_completed_sql_against_schemas_for_dialect(
+                self.backend.dialect(),
+                sql,
+                &schemas,
+            )
+        {
+            return self.fail_obs(
+                event_id,
+                Mode::Read,
+                format!("GrammarTrieValidationError: {trie_err}"),
+                None,
+            );
         }
 
         let budget: SqlQueryBudget = self.execution_budget.into();
@@ -1283,14 +1298,18 @@ impl LiveSqlSessionDriver {
             return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), best_effort_op);
         }
         let schemas = self.inspect_schema_metadata().unwrap_or_default();
-        if self.backend.dialect() == SqlDialectKind::Sqlite {
-            if let Err(trie_err) = validate_completed_sql_against_schemas(sql, &schemas) {
-                let dom_err = EngineError::GrammarTrieValidationError {
-                    sql: sql.to_string(),
-                    detail: trie_err,
-                };
-                return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), best_effort_op);
-            }
+        if let Err(trie_err) =
+            portia_sql::grammar_trie::validate_completed_sql_against_schemas_for_dialect(
+                self.backend.dialect(),
+                sql,
+                &schemas,
+            )
+        {
+            let dom_err = EngineError::GrammarTrieValidationError {
+                sql: sql.to_string(),
+                detail: trie_err,
+            };
+            return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), best_effort_op);
         }
         let (target_table, sql_write_op) = match parse_single_write_statement_target_and_op(sql) {
             Ok(pair) => pair,
@@ -1307,24 +1326,6 @@ impl LiveSqlSessionDriver {
             return self.fail_obs(event_id, Mode::Write, reason.to_string(), Some(write_op));
         }
 
-        let matched_policy_cols: Vec<String> = schemas
-            .iter()
-            .find(|sc| sc.table_name.eq_ignore_ascii_case(&target_table))
-            .map(|sc| {
-                sc.columns
-                    .iter()
-                    .filter(|c| {
-                        steward_column_matches(
-                            &self.steward_policy_columns,
-                            Some(&sc.table_name),
-                            &c.name,
-                        )
-                    })
-                    .map(|c| c.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let pre_epoch = self.sqlite_epoch_fingerprint();
         let write_res = {
             let cancel_ref = self.active_cancel_flag();
@@ -1333,7 +1334,7 @@ impl LiveSqlSessionDriver {
                 &target_table,
                 sql_write_op,
                 self.max_write_rows,
-                &matched_policy_cols,
+                &self.steward_policy_columns,
                 self.task.steward_auth,
                 Some(cancel_ref),
             )

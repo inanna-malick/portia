@@ -241,7 +241,8 @@ fn decoy_mutation_is_reported_by_the_lenient_verdict() {
     let decoy = episode.decoy_columns.first().expect("a decoy column").clone();
     let conn = MatrixWorld::new(episode.spec.world).open().expect("seeded world");
     let before = Snapshot::capture(&conn).expect("seeded snapshot");
-    conn.execute(&format!("UPDATE \"{}\" SET \"{decoy}\" = 0;", episode.primary_table), []).expect("rewrite decoy");
+    conn.execute_batch(&format!("UPDATE \"{}\" SET \"{decoy}\" = 0;", episode.primary_table))
+        .expect("rewrite decoy");
     let after = Snapshot::capture(&conn).expect("post snapshot");
     assert!(!decoy_columns_unchanged(&before, &after, &episode.decoy_columns));
     let observed = MatrixWaveObservation {

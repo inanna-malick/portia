@@ -8,7 +8,7 @@ use portia_nursery::nursery_scenario::{
 };
 use portia_nursery::roguelite_lattice::RogueliteStressVector;
 use proptest::prelude::*;
-use rusqlite::Connection;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
@@ -466,8 +466,9 @@ httpd.handle_request()
 fn sql_steward_synth_user_episode_handles_permission_grant_and_midflight_m3_pivot() {
     let db_file = tempfile::NamedTempFile::new().expect("temp sqlite db");
     {
-        let conn = Connection::open(db_file.path()).expect("open temp sqlite");
-        conn.execute_batch(
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(db_file.path().to_path_buf()))
+            .expect("open temp sqlite");
+        db.execute_raw_setup(
                 "CREATE TABLE bgp_peering_sessions (
                     record_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
@@ -839,8 +840,9 @@ with open(out_path, "w", encoding="utf-8") as out_f:
 fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagnosis() {
     let db_file = tempfile::NamedTempFile::new().expect("temp sqlite db");
     {
-        let conn = Connection::open(db_file.path()).expect("open temp sqlite");
-        conn.execute_batch(
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(db_file.path().to_path_buf()))
+            .expect("open temp sqlite");
+        db.execute_raw_setup(
                 "CREATE TABLE bgp_peering_sessions (
                     record_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
@@ -1148,7 +1150,7 @@ fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_
 
     let (desc, setup_sql) = env
         .synthesize_dynamic_sqlite_scenario(Some("biologics freezer"), 2)
-        .expect("valid dynamic multi-table SQLite schema must pass rusqlite + FK check");
+        .expect("valid dynamic multi-table SQLite schema must pass SQLite + FK check");
     assert!(desc.contains("biologics freezer"));
     assert_eq!(setup_sql.len(), 4);
 
@@ -1162,6 +1164,6 @@ fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_
         ]);
     assert!(
         fk_err.is_err(),
-        "dangling foreign-key insert must be rejected by rusqlite foreign key enforcement"
+        "dangling foreign-key insert must be rejected by SQLite foreign key enforcement"
     );
 }

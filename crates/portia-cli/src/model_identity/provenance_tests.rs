@@ -129,36 +129,39 @@ fn rust_and_python_checkpoint_compatibility_fingerprint_have_exact_byte_framing_
     let rust_key =
         compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None)
             .unwrap();
-    let mut rust_shard_hasher = Sha256::new();
-    hash_safetensors_payload_window(
-        &mut rust_shard_hasher,
-        "model.safetensors",
-        &dir.path().join("model.safetensors"),
-    )
-    .unwrap();
-    let rust_shard_sample_sha256 = format!("{:x}", rust_shard_hasher.finalize());
+    let key_json = serde_json::to_value(&rust_key).unwrap();
+    assert_eq!(key_json["canonical_model_family"], "Qwen/Qwen3.5-0.8B");
+    assert_eq!(key_json["compute_dtype"], "bfloat16");
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
     let script_path = repo_root.join("scripts/garak_eval_lib.py");
+    let mock_cli = dir.path().join("mock_portia_cli.sh");
+    let key_str = serde_json::to_string(&rust_key).unwrap();
+    std::fs::write(&mock_cli, format!("#!/bin/sh\nprintf '%s\\n' '{key_str}'\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     let py_code = r#"
-import hashlib, json, pathlib, runpy, sys
+import json, pathlib, runpy, sys
 lib = runpy.run_path(sys.argv[1])
 snap = pathlib.Path(sys.argv[2])
 fp = lib["compute_checkpoint_compatibility_fingerprint"](snap, "bfloat16")
-h = hashlib.sha256()
-lib["_hash_safetensors_payload_window"](h, "model.safetensors", snap / "model.safetensors")
-print(json.dumps({"fp": fp, "shard_sample_sha256": h.hexdigest()}))
+print(json.dumps(fp))
 "#;
     let out = Command::new("python3")
+        .env("PORTIA_CLI_BIN", &mock_cli)
         .arg("-c")
         .arg(py_code)
         .arg(&script_path)
         .arg(dir.path())
         .output()
-        .expect("spawn python3 for checkpoint framing parity check");
+        .expect("spawn python3 for checkpoint framing delegation check");
     assert!(
         out.status.success(),
         "python3 exited with {:?}: {}",
@@ -167,15 +170,11 @@ print(json.dumps({"fp": fp, "shard_sample_sha256": h.hexdigest()}))
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
-        parsed["shard_sample_sha256"].as_str(),
-        Some(rust_shard_sample_sha256.as_str())
-    );
-    assert_eq!(
-        parsed["fp"]["checkpoint_config_sha256"].as_str(),
+        parsed["checkpoint_config_sha256"].as_str(),
         Some(rust_key.checkpoint_config_sha256())
     );
     assert_eq!(
-        parsed["fp"]["tokenizer_sha256"].as_str(),
+        parsed["tokenizer_sha256"].as_str(),
         Some(rust_key.tokenizer_sha256())
     );
     let cart = dir.path().join("py_cart.json");
@@ -185,7 +184,7 @@ print(json.dumps({"fp": fp, "shard_sample_sha256": h.hexdigest()}))
             "model_id": "Qwen/Qwen3.5-0.8B",
             "widened_slots": 4,
             "banks": {},
-            "checkpoint_compatibility": parsed["fp"]
+            "checkpoint_compatibility": parsed
         })
         .to_string(),
     )

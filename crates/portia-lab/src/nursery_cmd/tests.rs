@@ -1000,14 +1000,30 @@ fn branching_beam_tree_collapses_history_caps_beam_width_and_isolates_sqlite_sna
 
     // 3. Real `.sqlite` file snapshot isolation: Branch 0 (`node_0000.sqlite`) committed `UPDATE`
     //    to `target_bal`, whereas sibling Branch 1 (`node_0001.sqlite`) stayed strictly read-only!
-    let b0_conn = rusqlite::Connection::open(&receipt.nodes[0].sqlite_snapshot_path).unwrap();
-    let b1_conn = rusqlite::Connection::open(&receipt.nodes[1].sqlite_snapshot_path).unwrap();
-    let bal_query = format!("SELECT balance_credits FROM {tbl} WHERE entity_slug = ?1;");
-    let b0_bal: i64 = b0_conn
-        .query_row(&bal_query, rusqlite::params![slug], |r| r.get(0))
+    let b0_db = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(receipt.nodes[0].sqlite_snapshot_path.clone()),
+        true,
+    )
+    .unwrap();
+    let b1_db = SqlxMultiDbBackend::open_with_mode(
+        DbTarget::SqliteFile(receipt.nodes[1].sqlite_snapshot_path.clone()),
+        true,
+    )
+    .unwrap();
+    let escaped_slug = slug.replace('\'', "''");
+    let bal_query =
+        format!("SELECT balance_credits FROM {tbl} WHERE entity_slug = '{escaped_slug}';");
+    let b0_bal = b0_db
+        .query_readonly(&bal_query, SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
-    let b1_bal: i64 = b1_conn
-        .query_row(&bal_query, rusqlite::params![slug], |r| r.get(0))
+    let b1_bal = b1_db
+        .query_readonly(&bal_query, SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
     assert_eq!(
         b0_bal, target_bal,
@@ -1170,7 +1186,7 @@ fn unpruned_full_3_pow_d_tree_and_parallel_luna_concurrency_preserve_determinist
 }
 
 #[test]
-fn oracle_capture_harvest_drives_real_rusqlite_over_stdio_and_compiles_bisimulation_verified() {
+fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulation_verified() {
     use portia_cli::compile::compile_cartridge_for_target;
     use portia_cli::worker::{resolve_default_worker_argv, validate_explicit_cartridge_path};
 
@@ -1433,7 +1449,7 @@ for raw_line in sys.stdin:
         external_domain_limit: Some(3),
     };
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
-        .expect("run_oracle_capture_harvest should succeed over real rusqlite worlds");
+        .expect("run_oracle_capture_harvest should succeed over real SQLite worlds");
 
     assert_eq!(receipt.status, "ORACLE_CAPTURE_OK");
     assert_eq!(receipt.target_layer, 22);

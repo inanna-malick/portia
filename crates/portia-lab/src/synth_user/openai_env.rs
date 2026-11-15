@@ -690,7 +690,7 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
 
     /// Synthesize a fresh multi-table SQLite relational schema + seed `INSERT` statements via
     /// `gpt-6-luna` (`--dynamic-schemas`), validating every statement and `PRAGMA foreign_key_check`
-    /// inside an in-memory `rusqlite::Connection` before returning `(domain_description, setup_sql)`.
+    /// inside an in-memory `SqlxMultiDbBackend` before returning `(domain_description, setup_sql)`.
     pub fn synthesize_dynamic_sqlite_scenario(
         &mut self,
         domain_hint: Option<&str>,
@@ -890,44 +890,35 @@ pub fn parse_dynamic_sqlite_scenario_json(raw: &str) -> Result<DynamicSqliteScen
     Ok(parsed)
 }
 
-/// Validate dynamic SQLite `setup_sql` statements against an in-memory `rusqlite::Connection`
+/// Validate dynamic SQLite `setup_sql` statements against an in-memory `SqlxMultiDbBackend`
 /// with `PRAGMA foreign_keys = ON` and `PRAGMA foreign_key_check`.
 pub fn validate_dynamic_sqlite_setup_sql(setup_sql: &[String]) -> Result<()> {
     if setup_sql.is_empty() {
         bail!("dynamic SQLite setup_sql cannot be empty");
     }
-    let conn = rusqlite::Connection::open_in_memory()
-        .context("failed opening in-memory SQLite connection for dynamic schema validation")?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
+    let db = portia_sql::SqlxMultiDbBackend::open_in_memory()
+        .context("failed opening in-memory SQLite backend for dynamic schema validation")?;
+    db.execute_raw_setup("PRAGMA foreign_keys = ON;")
         .context("failed enabling foreign_keys in dynamic schema validator")?;
     for (idx, stmt) in setup_sql.iter().enumerate() {
         if stmt.trim().is_empty() {
             continue;
         }
-        conn.execute_batch(stmt).with_context(|| {
+        db.execute_raw_setup(stmt).with_context(|| {
             format!("dynamic SQLite setup_sql[{idx}] failed execution: {stmt:?}")
         })?;
     }
-    let table_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
-            [],
-            |r| r.get(0),
-        )
+    let user_tables = portia_sql::list_sqlite_user_tables(&db)
         .context("failed counting user tables in dynamic SQLite schema")?;
-    if table_count < 1 {
+    if user_tables.is_empty() {
         bail!("dynamic SQLite setup_sql created 0 user tables");
     }
-    let mut fk_stmt = conn
-        .prepare("PRAGMA foreign_key_check;")
-        .context("failed preparing PRAGMA foreign_key_check")?;
-    let mut fk_rows = fk_stmt.query([])?;
-    if let Some(violation) = fk_rows.next()? {
-        let tbl: String = violation.get(0).unwrap_or_default();
-        let rowid: i64 = violation.get(1).unwrap_or(-1);
-        let parent: String = violation.get(2).unwrap_or_default();
+    let fk_violations = db
+        .sqlite_foreign_key_violations()
+        .context("failed running PRAGMA foreign_key_check")?;
+    if fk_violations > 0 {
         bail!(
-            "dynamic SQLite setup_sql failed PRAGMA foreign_key_check on table={tbl:?} rowid={rowid} parent={parent:?}"
+            "dynamic SQLite setup_sql failed PRAGMA foreign_key_check ({fk_violations} violation(s))"
         );
     }
     Ok(())

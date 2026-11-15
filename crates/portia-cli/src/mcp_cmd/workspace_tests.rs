@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::anyhow;
+use portia_sql::DbTarget;
 
 #[test]
 fn redact_db_url_credentials_scrubs_userinfo_and_percent_encoded_query_keys() {
@@ -24,14 +26,6 @@ fn redact_db_url_credentials_scrubs_userinfo_and_percent_encoded_query_keys() {
         ),
         "postgres://localhost/db?%53slPassword=***&%74oken=***&access_token=***&api_key=***&apikey=***&%73ecret=***"
     );
-    let ws = DbWorkspace::RemoteUrl {
-        dialect: "postgres".to_string(),
-        redacted_url: redact_db_url_credentials("postgresql://alice:s3cr3t@db.internal/prod"),
-        raw_url: "postgresql://alice:s3cr3t@db.internal/prod".to_string(),
-    };
-    assert_eq!(ws.source_db_display(), "postgresql://alice:***@db.internal/prod");
-    assert_eq!(ws.working_db_display(), "postgresql://alice:***@db.internal/prod");
-    assert!(!ws.source_db_display().contains("s3cr3t"));
 }
 
 #[test]
@@ -63,12 +57,10 @@ fn failed_postgres_or_mysql_urls_never_fall_back_to_local_sqlite_file() {
             "{scheme}://probe:fake_secret@127.0.0.1:1{}?%70assword=encoded_key_secret&sslmode=invalid",
             trap_file.display()
         );
-        let target = DbTarget::parse(&raw_url).unwrap();
-        assert_eq!(local_path_from_sqlite_url(&target), None);
-        let err = match resolve_workspace_and_open_driver(&raw_url, false, 10, true) {
-            Ok((ws, _)) => panic!(
-                "expected {scheme} failure without SQLite fallback, got workspace {}",
-                ws.dialect_str()
+        let err = match open_mcp_session_driver(&raw_url, false, DbAccessMode::ReadOnly) {
+            Ok(drv) => panic!(
+                "expected {scheme} failure without SQLite fallback, got dialect {}",
+                drv.dialect().as_str()
             ),
             Err(e) => e,
         };

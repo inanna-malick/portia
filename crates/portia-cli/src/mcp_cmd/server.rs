@@ -245,7 +245,7 @@ impl McpFleetServer {
                     anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id.as_str())
                 })?;
                 subagent.shutdown();
-                let isolated_cleaned = subagent.workspace.is_isolated_copy();
+                let isolated_cleaned = subagent.driver.backend().is_isolated_copy();
                 let label = subagent.label.clone();
                 drop(subagent);
                 Ok(json!({

@@ -1,16 +1,17 @@
 //! Stateful `ManagedSqlSubagent` lifecycle, multi-DB [`DbWorkspace`] binding, and warm-KV reset.
 
 use super::types::{
-    CapturedSpanSample, CartridgeSelection, DbWorkspace, McpServerCliArgs, SpawnSubagentArgs,
-    SubagentId, SubagentRunState, SubagentSpawnReceipt,
+    CapturedSpanSample, CartridgeSelection, McpServerCliArgs, SpawnSubagentArgs, SubagentId,
+    SubagentRunState, SubagentSpawnReceipt,
 };
-use super::workspace::resolve_workspace_and_open_driver;
-use crate::driver::{EpistemicDomainEnv, LiveSqliteDailyDriver};
+use super::workspace::open_mcp_session_driver;
+use crate::driver::{EpistemicDomainEnv, LiveSqlSessionDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::spawn_configured_worker;
 use crate::tui::TwoPaneTuiState;
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
+use portia_sql::DbAccessMode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -18,8 +19,7 @@ use std::path::{Path, PathBuf};
 pub struct ManagedSqlSubagent {
     pub agent_id: SubagentId,
     pub label: String,
-    pub workspace: DbWorkspace,
-    pub driver: LiveSqliteDailyDriver,
+    pub driver: LiveSqlSessionDriver,
     pub worker: StdioQwenWorkerClient,
     pub tui_state: TwoPaneTuiState,
     pub state: SubagentRunState,
@@ -31,7 +31,7 @@ pub struct ManagedSqlSubagent {
 }
 
 impl ManagedSqlSubagent {
-    /// Spawn a warm worker + open `LiveSqliteDailyDriver` across local SQLite, `:memory:`, or URL targets.
+    /// Spawn a warm worker + open `LiveSqlSessionDriver` across local SQLite, `:memory:`, or URL targets.
     pub fn spawn(
         agent_id: SubagentId,
         args: SpawnSubagentArgs,
@@ -43,13 +43,13 @@ impl ManagedSqlSubagent {
         let max_write_rows = args.max_write_rows.unwrap_or(100);
         let disambiguate = args.disambiguate_candidates.unwrap_or(false);
         let steward_cols = args.steward_columns.unwrap_or_default();
+        let access = if read_only {
+            DbAccessMode::ReadOnly
+        } else {
+            DbAccessMode::ReadWrite { max_write_rows }
+        };
 
-        let (workspace, mut driver) = resolve_workspace_and_open_driver(
-            &args.db,
-            isolate_copy,
-            max_write_rows,
-            read_only,
-        )?;
+        let mut driver = open_mcp_session_driver(&args.db, isolate_copy, access)?;
         if !steward_cols.is_empty() {
             driver.set_steward_policy_columns(&steward_cols);
         }
@@ -73,7 +73,9 @@ impl ManagedSqlSubagent {
             cartridge_selection.as_optional_path(),
         );
         let tables = driver.inspect_schema()?;
-        let working_db_display = workspace.working_db_display();
+        let source_db_display = driver.backend().source_db_display().as_str().to_string();
+        let working_db_display = driver.backend().working_db_display().as_str().to_string();
+        let is_isolated_copy = driver.backend().is_isolated_copy();
         let tui_state = TwoPaneTuiState::new(
             working_db_display.clone(),
             &normalized_model,
@@ -120,9 +122,9 @@ impl ManagedSqlSubagent {
         let receipt = SubagentSpawnReceipt {
             agent_id: agent_id.clone(),
             label: label.clone(),
-            db_path: workspace.source_db_display(),
+            db_path: source_db_display,
             working_db_path: working_db_display,
-            isolated_db_copy: workspace.is_isolated_copy(),
+            isolated_db_copy: is_isolated_copy,
             model: normalized_model,
             cartridge: cart_label,
             read_only,
@@ -133,7 +135,6 @@ impl ManagedSqlSubagent {
         let subagent = Self {
             agent_id,
             label,
-            workspace,
             driver,
             worker,
             tui_state,
@@ -154,10 +155,10 @@ impl ManagedSqlSubagent {
             "label": self.label,
             "model": self.tui_state.model_name,
             "cartridge": self.tui_state.cartridge_label,
-            "dialect": self.workspace.dialect_str(),
-            "db_path": self.workspace.source_db_display(),
-            "working_db_path": self.workspace.working_db_display(),
-            "isolated_db_copy": self.workspace.is_isolated_copy(),
+            "dialect": self.driver.dialect().as_str(),
+            "db_path": self.driver.backend().source_db_display(),
+            "working_db_path": self.driver.backend().working_db_display(),
+            "isolated_db_copy": self.driver.backend().is_isolated_copy(),
             "read_only": self.driver.is_read_only(),
             "state": self.state.slug(),
             "total_tokens_in_kv": self.tui_state.total_context_tokens,

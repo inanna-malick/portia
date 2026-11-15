@@ -467,17 +467,13 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<String> 
     let rows_exceed_wire_cap = total_rows > wire_rows.len();
     let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
 
+    let unique_keys = crate::tui::export_data::allocate_unique_json_column_keys(&obs.columns);
     let row_maps: Vec<BTreeMap<String, serde_json::Value>> = wire_rows
         .iter()
         .map(|r| {
             let mut map = BTreeMap::new();
-            for (col_idx, (col_name, val)) in obs.columns.iter().zip(r.iter()).enumerate() {
-                let wire_val = truncate_wire_cell_value(val);
-                if !map.contains_key(col_name) {
-                    map.insert(col_name.clone(), wire_val);
-                } else {
-                    map.insert(format!("{}#{}", col_name, col_idx + 1), wire_val);
-                }
+            for (key, val) in unique_keys.iter().zip(r.iter()) {
+                map.insert(key.clone(), truncate_wire_cell_value(val));
             }
             map
         })

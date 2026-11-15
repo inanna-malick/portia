@@ -10,10 +10,9 @@ mod tests;
 
 pub use portia_sql::engine::{
     collect_read_tables_via_sqlite_authorizer, collect_tables_from_sql_query_ast,
-    configure_hardened_sqlite, configure_hardened_sqlite_with_mode, list_sqlite_user_tables,
-    parse_read_or_probe_tables, parse_single_write_statement_target_and_op,
-    parse_single_write_target_table, rollback_and_release_savepoint, EngineError,
-    ReadOnlyAuthorizerGuard, SqlWriteOp,
+    list_sqlite_user_tables, parse_read_or_probe_tables,
+    parse_single_write_statement_target_and_op, parse_single_write_target_table, EngineError,
+    SqlWriteOp,
 };
 
 pub use ask_protocol::{

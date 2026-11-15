@@ -30,7 +30,6 @@ memmap2 = "0.9"
 tempfile = "3.10"
 faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
 clarabel = "0.9"
-rusqlite = { version = "0.32", features = ["bundled", "hooks", "preupdate_hook", "backup", "functions", "serde_json"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql", "json"] }
 sea-schema = { version = "0.16.2", default-features = false, features = ["discovery", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "with-serde"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "fs"] }

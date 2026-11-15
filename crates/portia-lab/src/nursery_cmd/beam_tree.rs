@@ -79,14 +79,12 @@ fn seed_sql_steward_root_database_file(
     root_sqlite_path: &Path,
     dynamic_setup_sql: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    let conn = rusqlite::Connection::open(root_sqlite_path)
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(root_sqlite_path.to_path_buf()))
         .with_context(|| format!("failed opening root SQLite snapshot {:?}", root_sqlite_path))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .context("failed enabling PRAGMA foreign_keys on root SQLite snapshot")?;
 
     if let Some(custom_sql) = dynamic_setup_sql {
         for stmt in custom_sql {
-            conn.execute_batch(stmt)
+            db.execute_raw_setup(stmt)
                 .with_context(|| format!("failed executing dynamic setup_sql statement: {stmt}"))?;
         }
         return Ok(Vec::new());
@@ -103,19 +101,17 @@ fn seed_sql_steward_root_database_file(
     let decoy_columns = coord.build_sql_steward_vocabulary().deceptive_decoy_columns;
 
     for stmt in &instance.setup_sql {
-        conn.execute_batch(stmt).with_context(|| {
+        db.execute_raw_setup(stmt).with_context(|| {
             format!("failed executing setup SQL batch on {:?}", root_sqlite_path)
         })?;
     }
+    let escaped_slug = target_slug.replace('\'', "''");
     let align_sql = format!(
-        "UPDATE {} SET entity_slug = ?1 WHERE record_id = ?2;",
-        spec.primary_table
+        "UPDATE {} SET entity_slug = '{escaped_slug}' WHERE record_id = {};",
+        spec.primary_table, instance.needle_primary_key
     );
-    conn.execute(
-        &align_sql,
-        rusqlite::params![target_slug, instance.needle_primary_key],
-    )
-    .context("failed aligning needle entity_slug in root beam-tree SQLite database")?;
+    db.execute_raw_setup(&align_sql)
+        .context("failed aligning needle entity_slug in root beam-tree SQLite database")?;
 
     Ok(decoy_columns)
 }

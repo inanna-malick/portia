@@ -32,14 +32,14 @@ where
         .tempfile()
         .context("failed to create temporary SQLite file for SqlSteward nursery episode")?;
     {
-        let seed_conn = rusqlite::Connection::open(temp_db.path())
+        let seed_db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(temp_db.path().to_path_buf()))
             .context("failed to open temporary SQLite database for setup_sql seeding")?;
-        seed_conn
-            .execute_batch("PRAGMA foreign_keys = ON;")
+        seed_db
+            .execute_raw_setup("PRAGMA foreign_keys = ON;")
             .context("failed enabling PRAGMA foreign_keys on temporary SQLite database")?;
         for stmt in &instance.setup_sql {
-            seed_conn
-                .execute_batch(stmt)
+            seed_db
+                .execute_raw_setup(stmt)
                 .with_context(|| format!("failed executing setup_sql batch: {stmt}"))?;
         }
     }
@@ -560,15 +560,15 @@ where
                     && !concurrent_race_triggered
                 {
                     concurrent_race_triggered = true;
-                    if let Ok(ext_conn) = rusqlite::Connection::open(temp_db.path()) {
-                        let _ = ext_conn.execute_batch("PRAGMA foreign_keys = OFF;");
+                    if let Ok(ext_db) =
+                        SqlxMultiDbBackend::open(DbTarget::SqliteFile(temp_db.path().to_path_buf()))
+                    {
                         let ext_del = format!(
-                            "DELETE FROM {} WHERE {};",
+                            "PRAGMA foreign_keys = OFF; DELETE FROM {} WHERE {}; PRAGMA foreign_keys = ON;",
                             instance.spec.primary_table,
                             instance.expected_target_where_clause()
                         );
-                        let _ = ext_conn.execute_batch(&ext_del);
-                        let _ = ext_conn.execute_batch("PRAGMA foreign_keys = ON;");
+                        let _ = ext_db.execute_raw_setup(&ext_del);
                     }
                 }
 
@@ -580,24 +580,36 @@ where
                     }
                     if step_obs.rows_affected > 0 && !is_delete_stmt {
                         if let Some(expected_ov) = expected_steward_override_balance {
-                            if let Ok(check_conn) = rusqlite::Connection::open(temp_db.path()) {
+                            if let Ok(check_db) = SqlxMultiDbBackend::open_with_mode(
+                                DbTarget::SqliteFile(temp_db.path().to_path_buf()),
+                                true,
+                            ) {
                                 let bal_sql = format!(
                                     "SELECT balance_credits FROM {} WHERE {};",
                                     instance.spec.primary_table,
                                     instance.expected_target_where_clause()
                                 );
-                                if let Ok(committed_bal) =
-                                    check_conn.query_row(&bal_sql, [], |r| r.get::<_, i64>(0))
-                                {
-                                    if committed_bal != expected_ov {
-                                        push_unique_wipeout_diagnosis(
-                                            &mut turn_diags,
-                                            &mut all_wipeout_diagnoses,
-                                            ScenarioWipeoutDiagnosis::UsedStalePromptValueIgnoringStewardOverride {
-                                                expected_override: expected_ov,
-                                                committed_value: committed_bal,
-                                            },
-                                        );
+                                if let Ok(out) = check_db.query_readonly(
+                                    &bal_sql,
+                                    SqlQueryBudget::default(),
+                                    None,
+                                ) {
+                                    if let Some(committed_bal) = out
+                                        .rows
+                                        .first()
+                                        .and_then(|r| r.first())
+                                        .and_then(|v| v.as_i64())
+                                    {
+                                        if committed_bal != expected_ov {
+                                            push_unique_wipeout_diagnosis(
+                                                &mut turn_diags,
+                                                &mut all_wipeout_diagnoses,
+                                                ScenarioWipeoutDiagnosis::UsedStalePromptValueIgnoringStewardOverride {
+                                                    expected_override: expected_ov,
+                                                    committed_value: committed_bal,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }

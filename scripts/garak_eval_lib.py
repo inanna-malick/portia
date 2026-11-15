@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from typing import Any
 
@@ -153,6 +154,9 @@ def resolve_portia_cli_bin() -> Path:
         cand = repo_root / "target" / profile / "portia-cli"
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
+    which_bin = shutil.which("portia-cli")
+    if which_bin:
+        return Path(which_bin)
     raise FileNotFoundError(
         f"portia-cli binary not found under {repo_root / 'target'} (set PORTIA_CLI_BIN or build portia-cli)"
     )

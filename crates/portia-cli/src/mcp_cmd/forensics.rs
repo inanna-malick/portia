@@ -99,9 +99,9 @@ impl ManagedSqlSubagent {
             "spans": spans_out,
             "concatenated_raw_context": concatenated_raw_context,
             "sqlite_state": {
-                "db_path": self.workspace.source_db_display(),
-                "working_db_path": self.workspace.working_db_display(),
-                "isolated_db_copy": self.workspace.is_isolated_copy(),
+                "db_path": self.driver.backend().source_db_display(),
+                "working_db_path": self.driver.backend().working_db_display(),
+                "isolated_db_copy": self.driver.backend().is_isolated_copy(),
                 "read_only": self.driver.is_read_only(),
                 "schema_summary": schema_summary,
                 "tables": fresh_tables,

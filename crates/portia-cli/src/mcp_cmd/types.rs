@@ -63,7 +63,7 @@ pub struct McpServerCliArgs {
     pub allow_cartridge_model_mismatch: bool,
 }
 
-pub use super::workspace::{redact_db_url_credentials, DbWorkspace};
+pub use super::workspace::redact_db_url_credentials;
 
 /// Cycle detector preserved across `[MODE: ASK]` coroutine pause/resume boundaries.
 #[derive(Debug, Default)]

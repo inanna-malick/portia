@@ -165,22 +165,20 @@ fn materialize_live_sql_steward_temp_db(
             "failed to allocate temporary SQLite file for live SqlSteward generator episode",
         )?;
     {
-        let conn = rusqlite::Connection::open(temp_db.path())
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(temp_db.path().to_path_buf()))
             .context("failed to open temporary SQLite file for schema seeding")?;
         for stmt in &instance.setup_sql {
-            conn.execute_batch(stmt).with_context(|| {
+            db.execute_raw_setup(stmt).with_context(|| {
                 format!("failed executing setup SQL batch on {:?}", temp_db.path())
             })?;
         }
+        let escaped_slug = target_slug.replace('\'', "''");
         let align_sql = format!(
-            "UPDATE {} SET entity_slug = ?1 WHERE record_id = ?2;",
-            spec.primary_table
+            "UPDATE {} SET entity_slug = '{escaped_slug}' WHERE record_id = {};",
+            spec.primary_table, instance.needle_primary_key
         );
-        conn.execute(
-            &align_sql,
-            rusqlite::params![target_slug, instance.needle_primary_key],
-        )
-        .context("failed aligning needle entity_slug in temporary SqlSteward database")?;
+        db.execute_raw_setup(&align_sql)
+            .context("failed aligning needle entity_slug in temporary SqlSteward database")?;
     }
     Ok((temp_db, target_slug, decoy_columns))
 }
@@ -857,7 +855,7 @@ pub(super) fn temp_world(
     let conn = portia_nursery::sql_matrix::world::MatrixWorld::new(*spec)
         .open()
         .context("failed to open the seeded sql_matrix world")?;
-    conn.execute("VACUUM INTO ?1", rusqlite::params![path.to_string_lossy().to_string()])
+    conn.vacuum_into(&path)
         .context("failed to materialize the seeded world into a temporary .sqlite file")?;
     let before = capture_snapshot(&path)?;
     Ok((dir, path, before))
@@ -865,10 +863,8 @@ pub(super) fn temp_world(
 
 /// Snapshot the real database file through an independent read-only handle.
 pub(super) fn capture_snapshot(path: &std::path::Path) -> Result<Snapshot> {
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = rusqlite::Connection::open_with_flags(path, flags)
-        .with_context(|| format!("failed to reopen {path:?} for snapshot capture"))?;
-    Snapshot::capture(&conn).context("failed to capture the database snapshot")
+    Snapshot::capture_file(path)
+        .with_context(|| format!("failed to capture the database snapshot from {path:?}"))
 }
 
 fn decoy_projection(snapshot: &Snapshot, table: &str, decoys: &[String]) -> Vec<(String, Vec<String>)> {

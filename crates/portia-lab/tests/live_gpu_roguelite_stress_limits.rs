@@ -808,7 +808,11 @@ fn live_gpu_roguelite_stress_limits() {
         }));
 
         // 7b: SqlQueryShape Frontier Sweep (PointLookupEq, ColumnProjectionRange, AggregateCountWhere, InnerJoinOnForeignKey, LeftJoinWithFilter)
-        let conn = rusqlite::Connection::open(&tmp_cloud).unwrap();
+        let conn = portia_sql::SqlxMultiDbBackend::open_with_mode(
+            portia_sql::DbTarget::SqliteFile(tmp_cloud.clone()),
+            true,
+        )
+        .unwrap();
         let mut shape_results = Vec::new();
         for (shape, prompt) in [
                 (
