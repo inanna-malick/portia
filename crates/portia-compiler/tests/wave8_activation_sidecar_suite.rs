@@ -3,10 +3,10 @@
 
 use half::{bf16, f16};
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_for_tables_with_governance, BackgroundActivationsSpec, CaptureStatus,
+    compile_cartridge_for_tables_with_bindings, BackgroundActivationsSpec, CaptureStatus,
     CompileCartridgeInputSpec, CompileSessionMutability, CompilerWeightGeometrySpec,
     ExplicitObligationOrgan, MountTarget, PipeSlotObligationSpec, QkLayerVectorsSpec,
-    SchemaGovernanceColumns, SlotRange, TargetReadoutPolicy,
+    SchemaColumnBindings, SlotRange, TargetReadoutPolicy,
 };
 use portia_compiler::{read_activation_sidecar, write_f64_row_matrices_sidecar};
 use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
@@ -135,7 +135,7 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             downstream_mlp_anti_echo: None,
         }),
         background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         allow_synthetic_fixture_targets: false,
@@ -154,12 +154,12 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     // (`serde_json` without `float_roundtrip` can shift non-dyadic base-10 literals by 1 ULP on text parse).
     let parsed_inline_spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
 
-    let (manifest_inline, prov_inline) = compile_cartridge_for_tables_with_governance(
+    let (manifest_inline, prov_inline) = compile_cartridge_for_tables_with_bindings(
         &inline_in,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &inline_out,
     )
@@ -196,12 +196,12 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let sidecar_out = dir.path().join("sidecar_manifest.json");
     std::fs::write(&sidecar_in, &sidecar_json).unwrap();
 
-    let (manifest_sidecar, prov_sidecar) = compile_cartridge_for_tables_with_governance(
+    let (manifest_sidecar, prov_sidecar) = compile_cartridge_for_tables_with_bindings(
         &sidecar_in,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &sidecar_out,
     )
@@ -300,12 +300,12 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     missing_spec.activations.clear();
     let missing_in = dir.path().join("missing_sc.json");
     std::fs::write(&missing_in, serde_json::to_string(&missing_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_governance(
+    assert!(compile_cartridge_for_tables_with_bindings(
         &missing_in,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &dir.path().join("unused.json"),
     )
@@ -328,12 +328,12 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     mis_spec.residuals = None;
     let mis_in = dir.path().join("mis_in.json");
     std::fs::write(&mis_in, serde_json::to_string(&mis_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_governance(
+    assert!(compile_cartridge_for_tables_with_bindings(
         &mis_in,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &dir.path().join("unused2.json"),
     )

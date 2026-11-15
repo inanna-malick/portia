@@ -134,7 +134,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             completed.mode,
             &completed.payload,
             env.state_version(),
-            env.steward_auth(),
+            env.write_confirm_state(),
             turn_idx,
         ) {
             self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
@@ -238,8 +238,13 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
     ) -> Result<()> {
         let obs_chunk = obs.format_wire_chunk()?;
         let text = obs_chunk.as_str().to_string();
-        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let res = worker.bank_resolution_policy().resolve(req);
+        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res = worker.bank_resolution_policy().resolve(raw_req);
+        let req = if res == raw_req {
+            raw_req
+        } else {
+            CartridgeBank::Base
+        };
         let out = worker.prefill(
             res,
             PenOwner::HarnessPen,

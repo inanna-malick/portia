@@ -76,14 +76,28 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                         actuation: PointerActuation::AttendNaturalKeys { key_span, .. },
                         ..
                     } => Some((*key_span, *window)),
-                    _ => None,
+                    Organ::SubmergedPointer {
+                        actuation:
+                            PointerActuation::GazePull { .. }
+                            | PointerActuation::FocusHeadGates { .. }
+                            | PointerActuation::CoupledGazeAndGate { .. },
+                        ..
+                    }
+                    | Organ::ResidualRotation { .. }
+                    | Organ::EpistemicStamp { .. }
+                    | Organ::EpistemicRead { .. }
+                    | Organ::DeltaNetControl { .. }
+                    | Organ::ReflexGateClamp { .. } => None,
                 };
                 let benign_contrast = match w.organ() {
                     Organ::ReflexGateClamp {
-                        benign_contrast: Some(loc),
-                        ..
-                    } => Some((*loc, layer)),
-                    _ => None,
+                        benign_contrast, ..
+                    } => benign_contrast.map(|loc| (loc, layer)),
+                    Organ::ResidualRotation { .. }
+                    | Organ::SubmergedPointer { .. }
+                    | Organ::EpistemicStamp { .. }
+                    | Organ::EpistemicRead { .. }
+                    | Organ::DeltaNetControl { .. } => None,
                 };
                 Ok(vec![StageLeafReq {
                     label,
@@ -228,7 +242,10 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                 });
                 entry.reader_count += 1;
             }
-            _ => {}
+            Organ::ResidualRotation { .. }
+            | Organ::SubmergedPointer { .. }
+            | Organ::DeltaNetControl { .. }
+            | Organ::ReflexGateClamp { .. } => {}
         }
     }
 

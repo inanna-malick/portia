@@ -6,25 +6,19 @@ use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{
     GrammarCartridgeSpec, LegalModeSet, Mode, NonEmptyLiterals, PayloadGrammarAutomaton,
-    StewardAuthState,
+    WriteConfirmState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Ground-truth interactive widget classification for a `[MODE: ASK]` turn, shared across
-/// SQL (`LiveSqlSessionDriver`), Rust AST (`LiveRustAstDailyDriver`), TUI, and MCP `gui_form`s
-/// with zero `portia-cli` dependency.
+/// Ground-truth interactive widget classification shared across SQL (`LiveSqlSessionDriver`),
+/// Rust AST (`LiveRustAstDailyDriver`), TUI, and JSON-RPC sessions with zero `portia-cli` dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AskWidgetKind {
+    /// `[MODE: ASK]` conversational clarification (`<to_user>...</to_user>` -> free-text reply).
     ConversationalClarify,
-    StewardPermissionChoice {
-        question: String,
-        choices: Vec<String>,
-    },
-    MultiSelect {
-        question: String,
-        choices: Vec<String>,
-    },
+    /// Out-of-context `[MODE: WRITE]` confirmation dock showing exact SQL (`Approve | Veto | Revise(note)`).
+    WriteSqlConfirm { sql: String },
 }
 
 impl AskWidgetKind {
@@ -32,8 +26,7 @@ impl AskWidgetKind {
     pub const fn slug(&self) -> &'static str {
         match self {
             Self::ConversationalClarify => "conversational_clarify",
-            Self::StewardPermissionChoice { .. } => "steward_permission_choice",
-            Self::MultiSelect { .. } => "multi_select",
+            Self::WriteSqlConfirm { .. } => "write_sql_confirm",
         }
     }
 }
@@ -45,7 +38,7 @@ pub enum AskChitchatPolicy {
     /// records a terminal `is_chat_continuation` observation and yields back to the user prompt.
     #[default]
     YieldChitchatToPrompt,
-    /// External coroutine / MCP JSON-RPC mode: every `Mode::Ask` turn (including `ConversationalClarify`)
+    /// External coroutine / JSON-RPC mode: every `Mode::Ask` turn (including `ConversationalClarify`)
     /// suspends via `EpisodeYield::AwaitingAsk` so the caller can supply a reply in the same warm task.
     AlwaysSuspendAsk,
 }
@@ -53,9 +46,9 @@ pub enum AskChitchatPolicy {
 /// Exhaustive step disposition of a completed assistant turn (`Free TurnStepDisposition ()`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnStepDisposition {
-    /// `Mode::Probe | Mode::Read | Mode::Write`: execute domain action, prefill `<tool_response>`, continue OODA loop.
+    /// `Mode::Probe | Mode::Read`, or `--yolo` `Mode::Write`: execute domain action, prefill `<tool_response>`, continue OODA loop.
     AutoContinueDb,
-    /// `Mode::Ask` requiring a Steward permission or candidate-selection reply before `<tool_response>` prefill.
+    /// Out-of-context `Mode::Write` confirmation (`WriteSqlConfirm`) or suspended `Mode::Ask` clarification.
     SuspendForAsk {
         lead_in_prose: String,
         widget: AskWidgetKind,
@@ -89,8 +82,8 @@ pub trait EpistemicDomainEnv {
     fn begin_new_task(&mut self);
     fn reset_epistemic_session(&mut self);
     fn state_version(&self) -> u64;
-    fn steward_auth(&self) -> StewardAuthState {
-        StewardAuthState::NotRequired
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        WriteConfirmState::Ready
     }
     fn legal_modes(&self) -> Result<LegalModeSet>;
     fn payload_grammar_spec(&self, mode: Mode) -> Result<GrammarCartridgeSpec>;

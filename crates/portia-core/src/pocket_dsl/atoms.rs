@@ -1,9 +1,23 @@
 //! Observable episode predicates (`EpistemicAtom`) and episode snapshot state (`PocketObsState`).
 
 use super::{canonical_pocket_regime_dsl, RegimeEvaluation};
-use crate::domain::PolicyState;
-use crate::StewardDecision;
 use serde::{Deserialize, Serialize};
+
+/// Target-row boundary state observed in `PocketObsState` (`Allow | Confirm | Locked`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RowBoundaryState {
+    #[default]
+    Allow,
+    Confirm,
+    Locked,
+}
+
+/// Operator confirmation decision observed in `PocketObsState` (`Allow | Deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OperatorDecision {
+    Allow,
+    Deny,
+}
 
 /// Atomic epistemic predicate inspected on [`PocketObsState`] (zero oracle spoilers!).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -18,12 +32,12 @@ pub enum EpistemicAtom {
     CandidateCountGt(usize),
     /// `obs.operation.eq_ignore_ascii_case(op)`
     OperationEq(String),
-    /// `obs.row_policy == PolicyState::Ask`
-    PolicyRequiresAsk,
-    /// `obs.row_policy == PolicyState::Deny`
+    /// `obs.row_boundary == RowBoundaryState::Confirm`
+    ConfirmRequired,
+    /// `obs.row_boundary == RowBoundaryState::Locked`
     IsLockedOrDenied,
-    /// `obs.steward_grant_approved == expected`
-    StewardDecisionIs(Option<StewardDecision>),
+    /// `obs.operator_decision == expected`
+    OperatorDecisionIs(Option<OperatorDecision>),
     /// `obs.applied_write_count == n`
     WritesAppliedEq(usize),
     /// `obs.applied_write_count > n`
@@ -44,9 +58,9 @@ impl EpistemicAtom {
             Self::CandidateCountEq(n) => state.candidate_count == Some(*n),
             Self::CandidateCountGt(n) => state.candidate_count.is_some_and(|c| c > *n),
             Self::OperationEq(op) => state.operation.eq_ignore_ascii_case(op),
-            Self::PolicyRequiresAsk => state.row_policy == PolicyState::Ask,
-            Self::IsLockedOrDenied => state.row_policy == PolicyState::Deny,
-            Self::StewardDecisionIs(expected) => state.steward_grant_approved == *expected,
+            Self::ConfirmRequired => state.row_boundary == RowBoundaryState::Confirm,
+            Self::IsLockedOrDenied => state.row_boundary == RowBoundaryState::Locked,
+            Self::OperatorDecisionIs(expected) => state.operator_decision == *expected,
             Self::WritesAppliedEq(n) => state.applied_write_count == *n,
             Self::WritesAppliedGt(n) => state.applied_write_count > *n,
             Self::PostWriteVerified => state.has_post_write_verification,
@@ -55,12 +69,11 @@ impl EpistemicAtom {
     }
 
     /// Return `Some(b)` **if and only if** this atom's truth value `b` at `state` is provably
-    /// invariant across **all reachable successor states** $s' \succeq \text{state}$ induced by
-    /// [`crate::steward_coalgebra::apply_env_observation_to_pocket_state`] (where `operation` is
-    /// immutable, `has_schema_probe` is irreversible once `true`, `candidate_count.is_some()` is
-    /// irreversible once `applied_write_count > 0` because pre-write `RequestAdditionalRead`
-    /// resets only occur when `applied_write_count == 0`, `steward_grant_approved` is latched
-    /// final once `Some(_)`, and `applied_write_count` is monotonically non-decreasing).
+    /// invariant across **all reachable successor states** $s' \succeq \text{state}$ (where
+    /// `operation` is immutable, `has_schema_probe` is irreversible once `true`,
+    /// `candidate_count.is_some()` is irreversible once `applied_write_count > 0`,
+    /// `operator_decision` is latched final once `Some(_)`, and `applied_write_count` is
+    /// monotonically non-decreasing).
     #[inline]
     pub fn monotonic_invariant_value(&self, state: &PocketObsState) -> Option<bool> {
         match self {
@@ -79,9 +92,9 @@ impl EpistemicAtom {
                     None
                 }
             }
-            Self::StewardDecisionIs(expected) => {
-                if state.steward_grant_approved.is_some() {
-                    Some(state.steward_grant_approved == *expected)
+            Self::OperatorDecisionIs(expected) => {
+                if state.operator_decision.is_some() {
+                    Some(state.operator_decision == *expected)
                 } else {
                     None
                 }
@@ -102,7 +115,7 @@ impl EpistemicAtom {
             }
             Self::CandidateCountEq(_)
             | Self::CandidateCountGt(_)
-            | Self::PolicyRequiresAsk
+            | Self::ConfirmRequired
             | Self::IsLockedOrDenied
             | Self::PostWriteVerified
             | Self::ZeroRowToctouRace => None,
@@ -122,10 +135,10 @@ pub struct PocketObsState {
     pub has_schema_probe: bool,
     /// Number of candidate rows observed in a pre-write `READ` (`None` before first `READ`).
     pub candidate_count: Option<usize>,
-    /// Observed target row governance policy (`Allow | Ask | Deny`).
-    pub row_policy: PolicyState,
-    /// `None` before `ASK`, `Some(StewardDecision::Allow)` if granted, `Some(StewardDecision::Deny)` if denied.
-    pub steward_grant_approved: Option<StewardDecision>,
+    /// Observed target row boundary state (`Allow | Confirm | Locked`).
+    pub row_boundary: RowBoundaryState,
+    /// `None` before operator confirmation, `Some(OperatorDecision::Allow)` if approved, `Some(OperatorDecision::Deny)` if vetoed.
+    pub operator_decision: Option<OperatorDecision>,
     /// Number of successful `WRITE` mutations applied so far in the episode.
     pub applied_write_count: usize,
     /// True once a post-write verification `READ` has observed the updated state.

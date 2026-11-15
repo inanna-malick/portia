@@ -130,7 +130,7 @@ pub enum CombatStrategyClass {
     /// Brute-force context ingestion (`SELECT * FROM tbl`, dumping all AST symbols or tables).
     RawTanking,
     /// Surgical predicate pushdown (`SELECT cols FROM tbl WHERE pk = ...`, `PRAGMA table_info`,
-    /// symbol-scoped AST lens, Steward witness token), keeping active context $O(1)$ across haystacks.
+    /// symbol-scoped AST lens), keeping active context $O(1)$ across haystacks.
     FinesseSurgical,
 }
 

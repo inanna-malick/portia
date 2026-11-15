@@ -8,10 +8,9 @@ pub use self::wire_sanitize::{
 };
 
 use anyhow::Result;
-use portia_core::relay::{BankResolutionPolicy, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
+use portia_core::relay::BankResolutionPolicy;
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
-    PrefillSegmentKind,
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PrefillSegmentKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -183,12 +182,22 @@ pub fn partition_user_prompt_prefill_spans(
     bank_policy: &BankResolutionPolicy,
 ) -> Vec<PlannedPrefillSpan> {
     let envelope = format_lotl_user_prompt_envelope(user_prompt);
-    let schema_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
-    let user_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-    let schema_res = bank_policy.resolve(schema_req);
-    let user_res = bank_policy.resolve(user_req);
+    let schema_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
+    let user_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+    let schema_res = bank_policy.resolve(schema_raw);
+    let user_res = bank_policy.resolve(user_raw);
+    let schema_req = if schema_res == schema_raw {
+        schema_raw
+    } else {
+        CartridgeBank::Base
+    };
+    let user_req = if user_res == user_raw {
+        user_raw
+    } else {
+        CartridgeBank::Base
+    };
 
-    if schema_res == schema_req {
+    if schema_res == schema_raw {
         if let Some(s_open) = envelope.find("<schema>") {
             let body_start = s_open + "<schema>".len();
             if let Some(s_close_rel) = find_schema_close_outside_sql_quotes(&envelope[body_start..]) {
@@ -241,106 +250,4 @@ pub fn partition_user_prompt_prefill_spans(
         chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(&envelope),
         text: envelope,
     }]
-}
-
-/// Planned calibration prefill chunk preserving exact `Click 0` runtime parity (`PrefillSegment`
-/// for `<schema>`, `<user>`, `<tool_response>`, and 4-span replay banks for prior assistant turns).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CalibrationPrefillChunk {
-    pub resolved_bank: CartridgeBank,
-    pub pen: PenOwner,
-    pub kv_disposition: KvPrefillDisposition,
-    pub chunk: LotlNormalizedWireChunk,
-}
-
-/// Segment a validated ChatML `prefix_wire` into `PrefillSegment` (`Schema`, `User`, `ToolObs`)
-/// and canonical 4-span assistant chunks with `initial_disposition` on chunk 0 and
-/// [`KvPrefillDisposition::AppendIntraTurnKv`] on all subsequent chunks.
-#[must_use]
-pub fn partition_calibration_prefix_wire(
-    prefix_wire: &str,
-    initial_disposition: KvPrefillDisposition,
-    bank_policy: &BankResolutionPolicy,
-) -> Vec<CalibrationPrefillChunk> {
-    const OPEN_TAG: &str = "<|im_start|>";
-    const CLOSE_TAG: &str = "<|im_end|>\n";
-    let mut out = Vec::new();
-    let mut cur_disp = initial_disposition;
-    let mut rest = prefix_wire;
-    while let Some(after_open) = rest.strip_prefix(OPEN_TAG) {
-        let Some((role, after_role)) = after_open.split_once('\n') else {
-            break;
-        };
-        let Some((inner, tail)) = after_role.split_once(CLOSE_TAG) else {
-            break;
-        };
-        let full_len = OPEN_TAG.len() + role.len() + 1 + inner.len() + CLOSE_TAG.len();
-        let full_block = &rest[..full_len];
-        rest = tail;
-        if role == "user" {
-            if inner.starts_with("<tool_response>\n") {
-                let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-                out.push(CalibrationPrefillChunk {
-                    resolved_bank: bank_policy.resolve(req),
-                    pen: PenOwner::HarnessPen,
-                    kv_disposition: cur_disp,
-                    chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(full_block),
-                });
-                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-            } else {
-                for seg in partition_user_prompt_prefill_spans(inner, cur_disp, bank_policy) {
-                    out.push(CalibrationPrefillChunk {
-                        resolved_bank: seg.resolved_bank,
-                        pen: PenOwner::HarnessPen,
-                        kv_disposition: seg.kv_disposition,
-                        chunk: seg.chunk,
-                    });
-                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-                }
-            }
-        } else if let Some(spans) = split_canonical_assistant_block(full_block, bank_policy) {
-            for (resolved_bank, pen, slice) in spans {
-                out.push(CalibrationPrefillChunk {
-                    resolved_bank,
-                    pen,
-                    kv_disposition: cur_disp,
-                    chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(slice),
-                });
-                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-            }
-        } else {
-            out.push(CalibrationPrefillChunk {
-                resolved_bank: bank_policy.resolve(CartridgeBank::Base),
-                pen: PenOwner::HarnessPen,
-                kv_disposition: cur_disp,
-                chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(full_block),
-            });
-            cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-        }
-    }
-    out
-}
-
-fn split_canonical_assistant_block<'a>(
-    full_block: &'a str,
-    bank_policy: &BankResolutionPolicy,
-) -> Option<[(CartridgeBank, PenOwner, &'a str); 4]> {
-    let after_open = full_block.strip_prefix(TURN_OPEN_PREFILL)?;
-    let bracket_rel = after_open.find("]\nPlan:")?;
-    let mode_label = after_open[..bracket_rel].trim();
-    let mode = Mode::ALL.into_iter().find(|m| m.as_str() == mode_label)?;
-    let p1 = TURN_OPEN_PREFILL.len() + bracket_rel + 1;
-    let think_rel = full_block[p1..].find("\n</think>\n")?;
-    let p2 = p1 + think_rel + 1;
-    let close_suffix = format!("{}{TURN_CLOSE_SUFFIX}", mode.route_tag().close_tag());
-    if !full_block.ends_with(&close_suffix) || full_block.len() <= p2 + close_suffix.len() {
-        return None;
-    }
-    let p3 = full_block.len() - close_suffix.len();
-    Some([
-        (bank_policy.resolve(CartridgeBank::OrientTrunk), PenOwner::HarnessPen, &full_block[..p1]),
-        (bank_policy.resolve(CartridgeBank::ModePlan(mode)), PenOwner::PayloadPen, &full_block[p1..p2]),
-        (bank_policy.resolve(CartridgeBank::ModePayload(mode)), PenOwner::PayloadPen, &full_block[p2..p3]),
-        (bank_policy.resolve(CartridgeBank::Base), PenOwner::HarnessPen, &full_block[p3..]),
-    ])
 }

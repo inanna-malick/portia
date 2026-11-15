@@ -15,7 +15,7 @@ pub enum SessionResetPolicy {
     /// Batch / CLI / `--reset-session`: reset both PyTorch `past_key_values` and epistemic catalog state.
     #[default]
     ResetModelAndEnvSession,
-    /// Warm REPL / TUI / MCP follow-up task: preserve `past_key_values` & probed catalog, reset task counters.
+    /// Warm REPL / TUI / RPC follow-up task: preserve `past_key_values` & probed catalog, reset task counters.
     PreserveWarmSessionKv,
 }
 

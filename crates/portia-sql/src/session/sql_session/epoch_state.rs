@@ -1,16 +1,14 @@
 //! Epoch tracking, schema discovery, and epistemic grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
-use super::{
-    DatabaseSnapshot, DenialSource, LiveSqlSessionDriver, TaskEpistemicState, TaskWriteHistory,
-};
+use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState, TaskWriteHistory};
 use crate::engine::{SqlRow, SqlValue};
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
     compile_epistemic_span_grammar, CatalogDiscovery, EpistemicSqlGrammarCartridge,
-    SessionMutability, SqlQueryBudget, StewardWindow,
+    SessionMutability, SqlQueryBudget,
 };
 use anyhow::Result;
-use portia_core::{LegalModeSet, Mode, StewardAuthState, TableSchema};
+use portia_core::{LegalModeSet, Mode, TableSchema, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -93,18 +91,8 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
-    pub const fn steward_auth(&self) -> StewardAuthState {
-        self.task.steward_auth
-    }
-
-    #[must_use]
-    pub const fn denial_source(&self) -> DenialSource {
-        self.task.denial_source
-    }
-
-    #[must_use]
-    pub const fn task_steward_grant_approved(&self) -> bool {
-        self.task.steward_auth.is_granted()
+    pub const fn write_confirm_state(&self) -> WriteConfirmState {
+        self.task.write_confirm
     }
 
     pub fn mark_all_tables_probed(&mut self) -> Result<()> {
@@ -139,28 +127,8 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
-    pub fn session_candidate_choices(&self) -> &[String] {
-        self.session_last_read
-            .as_ref()
-            .map_or(&[], |s| s.candidate_choices.as_slice())
-    }
-
-    #[must_use]
     pub const fn task_db_reads_executed(&self) -> u64 {
         self.task.db_reads_executed
-    }
-
-    #[must_use]
-    pub const fn has_pending_steward_ask_row(&self) -> bool {
-        self.task.steward_auth.requires_ask()
-    }
-
-    #[must_use]
-    pub fn task_candidate_choices(&self) -> &[String] {
-        self.task
-            .last_read
-            .as_ref()
-            .map_or(&[], |s| s.candidate_choices.as_slice())
     }
 
     #[must_use]
@@ -194,13 +162,7 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            steward: StewardWindow::with_row_lock_prior_auth(
-                self.task.steward_auth,
-                self.task.writes.has_committed_write(),
-                self.task.denial_source,
-                self.task.auth_before_row_lock,
-            ),
-            ambiguous_candidates: self.task_candidate_choices(),
+            write_confirm: self.task.write_confirm,
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {
@@ -278,7 +240,7 @@ impl LiveSqlSessionDriver {
         self.backend.discover_schemas_metadata()
     }
 
-    /// Inspect table and column metadata along with bounded/catalog row counts (`Pass-3 #11`).
+    /// Inspect table and column metadata along with bounded/catalog row counts.
     pub fn inspect_schema(&self) -> Result<Vec<TableSchemaInfo>> {
         self.backend.discover_schemas()
     }
@@ -318,6 +280,8 @@ fn json_cell_to_sql_value(val: serde_json::Value) -> SqlValue {
             }
         }
         serde_json::Value::String(s) => SqlValue::Text(s),
-        other => SqlValue::Text(other.to_string()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            SqlValue::Text(val.to_string())
+        }
     }
 }

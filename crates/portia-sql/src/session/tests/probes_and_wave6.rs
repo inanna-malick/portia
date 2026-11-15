@@ -1,22 +1,19 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::backend::SqlQueryBudget;
-use crate::{DbTarget, SqlxMultiDbBackend};
-use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, StewardAuthState};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{Connection as _, Executor as _};
-use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use portia_core::{Mode, WriteConfirmState};
 
 #[test]
 fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
     let mem_driver =
         LiveSqlSessionDriver::open_target(crate::DbTarget::SqliteMemory, 5, false).unwrap();
     assert_eq!(mem_driver.dialect(), crate::SqlDialectKind::Sqlite);
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
-         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');", 5).unwrap();
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
+        5,
+    )
+    .unwrap();
     assert!(!driver.catalog_discovered());
 
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
@@ -67,9 +64,10 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
         1,
     )
-    .unwrap();
+    .unwrap()
+    .with_yolo(true);
 
-    // 1. Mode::Probe rejects arbitrary SELECT queries instead of falling through to query_readonly:
+    // 1. Mode::Probe rejects arbitrary SELECT queries:
     let bad_probe = driver.execute_turn(
         Mode::Probe,
         "SELECT * FROM pop_facilities;",
@@ -101,12 +99,11 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
         "SELECT facility_id, pop_code FROM pop_facilities ORDER BY facility_id;",
         |_| unreachable!(),
     );
-    assert!(good_read.ok, "{good_read:?}");
-    assert_eq!(good_read.rows.len(), 2);
+    assert!(good_read.ok && good_read.rows.len() == 2);
     assert!(!driver.catalog_discovered());
     assert!(driver.probed_table_names().is_empty());
 
-    // 4. TaskWriteHistory transitions Clean -> RolledBackAttempt -> Committed(1) -> Clean on begin_new_task():
+    // 4. TaskWriteHistory transitions Clean -> RolledBackAttempt -> Committed(1) -> Clean:
     assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
     let over_cap = driver.execute_turn(
         Mode::Write,
@@ -134,50 +131,32 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 }
 
 #[test]
-fn wave6_readonly_steward_non_latching_scoped_policy_columns_and_max_write_rows_restore() {
-    // 1. Read-only sessions never latch write-governance `PendingAsk` or `Denied` when reading rows,
-    //    keeping `Mode::Probe` and `Mode::Result` available; toggling `set_read_only(true -> false)`
-    //    restores the original `max_write_rows = 1` ceiling instead of `usize::MAX`:
+fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_clean_epoch() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE products (id INTEGER PRIMARY KEY, price INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE \"order\" (\"index\" INTEGER PRIMARY KEY, note TEXT NOT NULL);
-         INSERT INTO wallets VALUES (1, 100, 'ASK'), (2, 200, 'DENY');
-         INSERT INTO products VALUES (10, 50, 'ASK'), (20, 75, 'DENY');
+         INSERT INTO wallets VALUES (1, 100, 'VIP'), (2, 200, 'HOLD');
+         INSERT INTO products VALUES (10, 50, 'STD'), (20, 75, 'HOLD');
          INSERT INTO \"order\" VALUES (1, 'initial');",
         1,
     )
     .unwrap()
-    .with_steward_policy_columns(["wallets.tier"]);
+    .with_yolo(true);
 
     driver.set_read_only(true).unwrap();
     let ro_probe = driver.execute_turn(Mode::Probe, "DESCRIBE wallets;", |_| unreachable!());
     assert!(ro_probe.ok, "{ro_probe:?}");
-    let ro_deny_read = driver.execute_turn(
+    let ro_read = driver.execute_turn(
         Mode::Read,
         "SELECT id, balance, tier FROM wallets WHERE id = 2;",
         |_| unreachable!(),
     );
-    assert!(ro_deny_read.ok, "{ro_deny_read:?}");
-    assert_eq!(
-        driver.steward_auth(),
-        StewardAuthState::NotRequired,
-        "ReadOnly session must not latch StewardAuthState::Denied on SELECT"
-    );
+    assert!(ro_read.ok);
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
-
-    let ro_ask_read = driver.execute_turn(
-        Mode::Read,
-        "SELECT id, balance, tier FROM wallets WHERE id = 1;",
-        |_| unreachable!(),
-    );
-    assert!(ro_ask_read.ok, "{ro_ask_read:?}");
-    assert_eq!(
-        driver.steward_auth(),
-        StewardAuthState::NotRequired,
-        "ReadOnly session must not latch StewardAuthState::PendingAsk on SELECT"
-    );
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
     // Restore ReadWrite: `max_write_rows` must still be `1` (not `usize::MAX`!):
     driver.set_read_only(false).unwrap();
@@ -197,43 +176,8 @@ fn wave6_readonly_steward_non_latching_scoped_policy_columns_and_max_write_rows_
         .unwrap_or_default()
         .contains("MaxWriteRowsExceeded"));
 
-    // 2. Table-qualified `wallets.tier` never false-latches when reading `products.tier`,
-    //    and DOES latch when reading `wallets.tier`:
-    driver.begin_new_task();
-    let prod_ask = driver.execute_turn(
-        Mode::Read,
-        "SELECT id, price, tier FROM products WHERE id = 10;",
-        |_| unreachable!(),
-    );
-    assert!(prod_ask.ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-    let prod_deny = driver.execute_turn(
-        Mode::Read,
-        "SELECT id, price, tier FROM products WHERE id = 20;",
-        |_| unreachable!(),
-    );
-    assert!(prod_deny.ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-
-    let wallet_ask = driver.execute_turn(
-        Mode::Read,
-        "SELECT id, balance, tier FROM wallets WHERE id = 1;",
-        |_| unreachable!(),
-    );
-    assert!(wallet_ask.ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
-
-    driver.begin_new_task();
-    let wallet_deny = driver.execute_turn(
-        Mode::Read,
-        "SELECT id, balance, tier FROM wallets WHERE id = 2;",
-        |_| unreachable!(),
-    );
-    assert!(wallet_deny.ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
-
-    // 3. Reserved-keyword table `"order"` updates `table_versions` and `pending_verification_tables`
-    //    under canonical unquoted `TableName("order")` (zero `"\"order\""` quote pollution):
+    // Reserved-keyword table `"order"` updates `table_versions` and `pending_verification_tables`
+    // under canonical unquoted `TableName("order")` (zero `"\"order\""` quote pollution):
     driver.begin_new_task();
     let ord_write = driver.execute_turn(
         Mode::Write,

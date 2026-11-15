@@ -48,7 +48,10 @@ pub(crate) fn prebuild_bus_codebooks(
                     .or_insert_with(|| (bus.clone(), BTreeSet::new(), 0));
                 entry.2 += 1;
             }
-            _ => {}
+            Organ::ResidualRotation { .. }
+            | Organ::SubmergedPointer { .. }
+            | Organ::DeltaNetControl { .. }
+            | Organ::ReflexGateClamp { .. } => {}
         }
     }
 

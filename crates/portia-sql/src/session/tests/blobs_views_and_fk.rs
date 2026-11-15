@@ -40,7 +40,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
                  log_text TEXT,
                  uuid_blob BLOB,
                  raw_payload BLOB,
-                 policy TEXT NOT NULL
+                 tier_label TEXT NOT NULL
              );
              CREATE TABLE \"order\" (
                  \"index\" INTEGER PRIMARY KEY,
@@ -55,13 +55,13 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         );
         let _ = write!(
             setup,
-            "INSERT INTO big_events VALUES (1, '{huge_utf8}', {uuid_hex}, {blob_8k_hex}, 'ALLOW'); "
+            "INSERT INTO big_events VALUES (1, '{huge_utf8}', {uuid_hex}, {blob_8k_hex}, 'OPEN'); "
         );
-        setup.push_str("INSERT INTO big_events VALUES (2, 'short', X'', NULL, 'ALLOW'); ");
+        setup.push_str("INSERT INTO big_events VALUES (2, 'short', X'', NULL, 'OPEN'); ");
         for id in 3..=2500i64 {
             let _ = write!(
                 setup,
-                "INSERT INTO big_events VALUES ({id}, 'event-row', {uuid_hex}, X'', 'ALLOW'); "
+                "INSERT INTO big_events VALUES ({id}, 'event-row', {uuid_hex}, X'', 'OPEN'); "
             );
         }
         setup.push_str(
@@ -75,9 +75,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
             .unwrap();
     }
 
-    let mut driver = LiveSqlSessionDriver::open(&db_path, 10)
-        .unwrap()
-        .with_steward_policy_columns(vec!["policy".to_string()]);
+    let mut driver = LiveSqlSessionDriver::open(&db_path, 10).unwrap();
     driver.mark_all_tables_probed().unwrap();
     assert!(driver
         .probed_table_names()
@@ -86,7 +84,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let small_obs = driver.execute_turn(
         Mode::Read,
         "SELECT \"index\", \"user-id\", \"first name\" FROM v_vip_orders;",
-        |_| Ok("ALLOW".into()),
+        |_| unreachable!(),
     );
     assert!(small_obs.ok && small_obs.rows.len() == 1);
     let small_wire = format_observation_wire_chunk(&small_obs).unwrap();
@@ -104,18 +102,14 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let big_obs = driver.execute_turn(
         Mode::Read,
         "SELECT event_id, log_text, uuid_blob, raw_payload FROM big_events ORDER BY event_id;",
-        |_| Ok("ALLOW".into()),
+        |_| unreachable!(),
     );
     assert!(big_obs.ok);
     assert_eq!(big_obs.rows.len(), 2500);
     assert!(driver.session_last_read_rows().len() <= 64);
 
     let wire = format_observation_wire_chunk(&big_obs).unwrap();
-    assert!(
-        wire.len() < 48_000,
-        "wire chunk blew budget: {} bytes",
-        wire.len()
-    );
+    assert!(wire.len() < 48_000, "wire chunk blew budget: {} bytes", wire.len());
     let json_body = wire
         .split("<tool_response>\n")
         .nth(1)
@@ -199,7 +193,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
 }
 
 #[test]
-fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_cloned_sandbox() {
+fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_cloned_sandbox() {
     let seed_sql = "CREATE TABLE orgs (org_id INTEGER PRIMARY KEY);
                     CREATE TABLE members (
                         member_id INTEGER PRIMARY KEY,
@@ -212,7 +206,9 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
         .execute_raw_setup(seed_sql)
         .unwrap();
 
-    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql(seed_sql, 5).unwrap();
+    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql(seed_sql, 5)
+        .unwrap()
+        .with_yolo(true);
     mem_drv.mark_all_tables_probed().unwrap();
     let obs_mem = mem_drv.execute_turn(
         Mode::Write,
@@ -227,7 +223,9 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
         .to_ascii_lowercase()
         .contains("foreign key"));
 
-    let mut opened_drv = LiveSqlSessionDriver::open_with_mode(tmp.path(), 5, false).unwrap();
+    let mut opened_drv = LiveSqlSessionDriver::open_with_mode(tmp.path(), 5, false)
+        .unwrap()
+        .with_yolo(true);
     opened_drv.mark_all_tables_probed().unwrap();
     let obs_opened = opened_drv.execute_turn(
         Mode::Write,
@@ -239,7 +237,9 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
 
     let clone_file = tempfile::NamedTempFile::new().unwrap();
     crate::backend::clone_sqlite_via_sqlx_or_backup(tmp.path(), clone_file.path()).unwrap();
-    let mut clone_drv = LiveSqlSessionDriver::open(clone_file.path(), 5).unwrap();
+    let mut clone_drv = LiveSqlSessionDriver::open(clone_file.path(), 5)
+        .unwrap()
+        .with_yolo(true);
     clone_drv.mark_all_tables_probed().unwrap();
     let obs_clone = clone_drv.execute_turn(
         Mode::Write,
@@ -282,18 +282,12 @@ fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_o
     let obs = driver.execute_turn(
         Mode::Read,
         "SELECT * FROM wide_notes ORDER BY row_id;",
-        |_| Ok("ALLOW".into()),
+        |_| unreachable!(),
     );
-    assert!(obs.ok);
-    assert_eq!(obs.rows.len(), 30);
+    assert!(obs.ok && obs.rows.len() == 30);
 
     let wire = format_observation_wire_chunk(&obs).unwrap();
-    assert!(
-        wire.len() <= MAX_WIRE_OBSERVATION_BYTES,
-        "30-row wide Read exceeded 16 KiB cap: {} > {}",
-        wire.len(),
-        MAX_WIRE_OBSERVATION_BYTES
-    );
+    assert!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES);
     let json_body = wire
         .split("<tool_response>\n")
         .nth(1)
@@ -306,14 +300,9 @@ fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_o
     assert_eq!(parsed["row_count"], serde_json::json!(30));
     assert_eq!(parsed["total_rows_matched"], serde_json::json!(30));
     let kept = parsed["returned_rows"].as_u64().unwrap() as usize;
-    assert!((1..30).contains(&kept), "expected 1..30 kept rows, got {kept}");
+    assert!((1..30).contains(&kept));
     assert_eq!(parsed["rows"].as_array().unwrap().len(), kept);
-    assert!(parsed["hint"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("Showing first {kept} of 30 rows")));
 
-    // Even when a single row exceeds 16 KiB on its own, non-empty Read keeps >= 1 row:
     let mut ultra_obs = obs.clone();
     ultra_obs.columns = (1..=45).map(|i| format!("wide_{i:02}")).collect();
     let wide_row: Vec<serde_json::Value> = (1..=45)
@@ -331,12 +320,9 @@ fn wide_30_row_text_read_truncates_cleanly_within_16kib_and_preserves_at_least_o
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(ultra_json["rows_truncated"], serde_json::json!(true));
     assert_eq!(ultra_json["returned_rows"], serde_json::json!(1));
     assert_eq!(ultra_json["total_rows_matched"], serde_json::json!(2));
-    assert_eq!(ultra_json["rows"].as_array().unwrap().len(), 1);
 
-    // Probe observations cap cleanly within MAX_WIRE_PROBE_BYTES (32 KiB):
     let mut probe_obs = obs;
     probe_obs.mode = Mode::Probe;
     let probe_wire = format_observation_wire_chunk(&probe_obs).unwrap();

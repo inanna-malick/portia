@@ -86,7 +86,7 @@ cargo test -p portia-sql
 
 # 2. Interactive Two-Pane TUI (`--model 0.8b-base | 2b-base | 4b-base | 9b-base`, or `/model 4b-base` live inside the TUI):
 cp examples/cloud_ops_production.sqlite /tmp/demo_sql.sqlite
-cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite --confirm-col write_guard
+cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite
 
 # 3. Harvest rollout states & compile a unified cartridge on CPU (`~50–60s`):
 cargo run --release -p portia-lab -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/oracle_captures.json

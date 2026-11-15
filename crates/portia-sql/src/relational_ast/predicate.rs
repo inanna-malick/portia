@@ -193,36 +193,22 @@ impl SqlTruthValue {
 
 impl std::ops::Not for SqlTruthValue {
     type Output = Self;
-
-    fn not(self) -> Self::Output {
-        self.negate()
-    }
+    fn not(self) -> Self::Output { self.negate() }
 }
 
 impl std::ops::BitAnd for SqlTruthValue {
     type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        SqlTruthValue::and(self, rhs)
-    }
+    fn bitand(self, rhs: Self) -> Self::Output { Self::and(self, rhs) }
 }
 
 impl std::ops::BitOr for SqlTruthValue {
     type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        SqlTruthValue::or(self, rhs)
-    }
+    fn bitor(self, rhs: Self) -> Self::Output { Self::or(self, rhs) }
 }
 
 impl SqlPredicateAst {
-    pub fn new(frame: SqlPredicateFrame<Self>) -> Self {
-        Self::from_frame(frame)
-    }
-
-    pub fn frame(&self) -> &SqlPredicateFrame<Self> {
-        &self.0
-    }
+    pub fn new(frame: SqlPredicateFrame<Self>) -> Self { Self::from_frame(frame) }
+    pub fn frame(&self) -> &SqlPredicateFrame<Self> { &self.0 }
 
     pub fn comparison(
         column: impl Into<SqlColumnRef>,
@@ -237,31 +223,18 @@ impl SqlPredicateAst {
     }
 
     pub fn is_null(column: impl Into<SqlColumnRef>, negated: bool) -> Self {
-        Self::from_frame(SqlPredicateFrame::IsNull {
-            column: column.into(),
-            negated,
-        })
+        Self::from_frame(SqlPredicateFrame::IsNull { column: column.into(), negated })
     }
 
     pub fn in_list(column: impl Into<SqlColumnRef>, literals: Vec<SqlScalarValue>) -> Self {
-        Self::from_frame(SqlPredicateFrame::InList {
-            column: column.into(),
-            literals,
-        })
+        Self::from_frame(SqlPredicateFrame::InList { column: column.into(), literals })
     }
 
-    pub fn and(left: Self, right: Self) -> Self {
-        Self::from_frame(SqlPredicateFrame::And(left, right))
-    }
-
-    pub fn or(left: Self, right: Self) -> Self {
-        Self::from_frame(SqlPredicateFrame::Or(left, right))
-    }
+    pub fn and(left: Self, right: Self) -> Self { Self::from_frame(SqlPredicateFrame::And(left, right)) }
+    pub fn or(left: Self, right: Self) -> Self { Self::from_frame(SqlPredicateFrame::Or(left, right)) }
 
     #[allow(clippy::should_implement_trait)]
-    pub fn not(inner: Self) -> Self {
-        Self::from_frame(SqlPredicateFrame::Not(inner))
-    }
+    pub fn not(inner: Self) -> Self { Self::from_frame(SqlPredicateFrame::Not(inner)) }
 
     /// Render this predicate AST as canonical SQLite SQL with automatic precedence parenthesization
     /// and valid double-quoting on structured [`SqlColumnRef`] identifiers.

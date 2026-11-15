@@ -15,6 +15,4 @@ mod proptest_step_exec;
 mod proptest_write_exec;
 mod runtime_episode_suite;
 mod stateful_proptest;
-mod steward_grants_repl;
-mod steward_repl_matrix;
 mod streaming_and_cancel;

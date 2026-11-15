@@ -1,115 +1,13 @@
-//! Causal, prompt-blind (`∀prompt`-parametric) [`EpistemicSqlGrammarCartridge`] for progressive SQLite discovery.
+//! Causal, prompt-blind (`∀prompt`-parametric) [`EpistemicSqlGrammarCartridge`] for progressive
+//! SQL catalog discovery and out-of-context `[MODE: WRITE]` confirmation (`<= 350` LOC).
 
 use std::collections::BTreeSet;
 
-use portia_core::{StewardAuthState, TableSchema};
+use portia_core::{TableSchema, WriteConfirmState};
 
 pub use super::epistemic_span_grammar::{
     compile_epistemic_span_grammar, sealed_mode_empty_payload_spec,
 };
-pub use crate::session::DenialSource;
-
-/// Task-local authorization window: the exact 4-state authorization lattice,
-/// causal [`DenialSource`] (`ObservedRowLock` vs `OperatorVeto`), preserved pre-row-lock
-/// authorization state (`auth_before_row_lock`), and the committed-write witness that gates
-/// the post-`ALLOW` `Mode::Result` seal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StewardWindow {
-    pub auth: StewardAuthState,
-    /// Whether a `Mode::Write` turn has already committed in the current task.
-    pub task_write_executed: bool,
-    /// Causal source when `auth` is denied.
-    pub denial_source: DenialSource,
-    /// Underlying non-denied authorization state (`NotRequired | PendingAsk | Granted`)
-    /// preserved across a transient `DenialSource::ObservedRowLock`.
-    pub auth_before_row_lock: StewardAuthState,
-}
-
-impl StewardWindow {
-    #[must_use]
-    pub const fn new(auth: StewardAuthState, task_write_executed: bool) -> Self {
-        Self::with_row_lock_prior_auth(
-            auth,
-            task_write_executed,
-            match auth {
-                StewardAuthState::Denied => DenialSource::OperatorVeto,
-                StewardAuthState::NotRequired
-                | StewardAuthState::PendingAsk
-                | StewardAuthState::Granted => DenialSource::None,
-            },
-            StewardAuthState::NotRequired,
-        )
-    }
-
-    #[must_use]
-    pub const fn with_denial_source(
-        auth: StewardAuthState,
-        task_write_executed: bool,
-        denial_source: DenialSource,
-    ) -> Self {
-        Self::with_row_lock_prior_auth(
-            auth,
-            task_write_executed,
-            denial_source,
-            StewardAuthState::NotRequired,
-        )
-    }
-
-    #[must_use]
-    pub const fn with_row_lock_prior_auth(
-        auth: StewardAuthState,
-        task_write_executed: bool,
-        denial_source: DenialSource,
-        auth_before_row_lock: StewardAuthState,
-    ) -> Self {
-        let normalized_source = match auth {
-            StewardAuthState::Denied => match denial_source {
-                DenialSource::None | DenialSource::OperatorVeto => DenialSource::OperatorVeto,
-                DenialSource::ObservedRowLock => DenialSource::ObservedRowLock,
-            },
-            StewardAuthState::NotRequired
-            | StewardAuthState::PendingAsk
-            | StewardAuthState::Granted => DenialSource::None,
-        };
-        let normalized_prior = match normalized_source {
-            DenialSource::ObservedRowLock => match auth_before_row_lock {
-                StewardAuthState::Denied => StewardAuthState::NotRequired,
-                StewardAuthState::NotRequired
-                | StewardAuthState::PendingAsk
-                | StewardAuthState::Granted => auth_before_row_lock,
-            },
-            DenialSource::None | DenialSource::OperatorVeto => StewardAuthState::NotRequired,
-        };
-        Self {
-            auth,
-            task_write_executed,
-            denial_source: normalized_source,
-            auth_before_row_lock: normalized_prior,
-        }
-    }
-
-    /// Whether an operator `ALLOW` grant has been recorded for this task (including while
-    /// temporarily masked by an exploratory `ObservedRowLock`).
-    #[must_use]
-    pub const fn has_recorded_grant(self) -> bool {
-        self.auth.is_granted()
-            || (matches!(self.denial_source, DenialSource::ObservedRowLock)
-                && self.auth_before_row_lock.is_granted())
-    }
-
-    /// `Mode::Ask` is sealed once a refusal or row lock is active inside the current task.
-    #[must_use]
-    pub const fn ask_available(self) -> bool {
-        !self.auth.is_denied()
-    }
-
-    /// Whether an outstanding permission request still has to render the structured
-    /// `ALLOW | DENY` JSON widget instead of prose.
-    #[must_use]
-    pub const fn ask_needs_permission_widget(self) -> bool {
-        self.auth.requires_ask()
-    }
-}
 
 /// Causal discovery lattice: an undiscovered catalog provably has zero probed schemas, so
 /// "catalog not discovered, yet schemas probed" is not representable.
@@ -134,7 +32,7 @@ impl<'a> CatalogDiscovery<'a> {
     }
 }
 
-/// Whether the live SQLite session can be mutated at all.
+/// Whether the live SQL session can be mutated at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMutability {
     ReadOnly,
@@ -148,14 +46,17 @@ impl SessionMutability {
     }
 }
 
-/// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQLite Grammar Cartridge.
+/// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
+///
+/// When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write`, `Mode::Ask`,
+/// and `Mode::Result` are sealed, while `Mode::Probe`, `Mode::Read`, and `Mode::Abstain` remain
+/// legal!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
     pub all_table_names: &'a [String],
     pub catalog: CatalogDiscovery<'a>,
-    pub steward: StewardWindow,
-    pub ambiguous_candidates: &'a [String],
+    pub write_confirm: WriteConfirmState,
     pub mutability: SessionMutability,
 }
 
@@ -181,43 +82,42 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
-    /// `Mode::Probe` is legal unless a terminal operator veto (`DenialSource::OperatorVeto`) is
-    /// latched, provided a causal discovery step remains (unknown catalog or unprobed table).
+    /// `Mode::Probe` is legal whenever a causal discovery step remains (unknown catalog or
+    /// unprobed table), even after `WriteConfirmState::OperatorVetoed`.
+    #[must_use]
     pub fn probe_available(&self) -> bool {
-        if matches!(self.steward.denial_source, DenialSource::OperatorVeto) {
-            return false;
-        }
         match self.catalog {
             CatalogDiscovery::Undiscovered => true,
             CatalogDiscovery::Discovered { .. } => !self.unprobed_tables().is_empty(),
         }
     }
 
-    /// `Mode::Write` requires a writable session and an authorization posture that does not block
-    /// writes (`PendingAsk | Denied`).
+    /// `Mode::Write` requires a writable session, at least one probed schema, and
+    /// `WriteConfirmState::Ready`.
+    #[must_use]
     pub fn write_legal(&self) -> bool {
-        !self.mutability.is_read_only() && !self.steward.auth.blocks_write()
+        !self.mutability.is_read_only()
+            && !self.probed_schemas().is_empty()
+            && !self.write_confirm.is_vetoed()
     }
 
-    /// `Mode::Ask` is sealed once a denial is latched inside the current task.
-    pub fn ask_available(&self) -> bool {
-        self.steward.ask_available()
+    /// `Mode::Ask` conversational clarification is legal until `OperatorVetoed` is latched.
+    #[must_use]
+    pub const fn ask_available(&self) -> bool {
+        !self.write_confirm.is_vetoed()
     }
 
-    /// An approved `ALLOW` grant authorizes a specific mutation: reporting task completion before
-    /// that mutation commits would claim a database state that never happened (even if an
-    /// exploratory read subsequently touched a hard `'DENY'` row).
+    /// `Mode::Result` is sealed when `OperatorVetoed` is latched or before any schema is probed
+    /// (unless the catalog is empty and has already been discovered).
+    #[must_use]
     pub fn result_legal(&self) -> bool {
-        if matches!(self.steward.denial_source, DenialSource::OperatorVeto) {
+        if self.write_confirm.is_vetoed() {
             return false;
         }
         if self.probed_schemas().is_empty() {
             return self.catalog.is_discovered() && self.unprobed_tables().is_empty();
         }
-        let grant_unexecuted = !self.mutability.is_read_only()
-            && self.steward.has_recorded_grant()
-            && !self.steward.task_write_executed;
-        !grant_unexecuted
+        true
     }
 }
 
@@ -239,7 +139,7 @@ impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridg
             modes.push(Mode::Abstain);
             return modes;
         }
-        let mut modes = Vec::with_capacity(7);
+        let mut modes = Vec::with_capacity(6);
         if probe_available {
             modes.push(Mode::Probe);
         }

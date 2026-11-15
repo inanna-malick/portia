@@ -1,5 +1,5 @@
 //! `portia-core` — Canonical Wire Protocol, Single-Pen Automaton,
-//! Hylomorphism Frame (`MappableFrame`), & Pocket/Steward Coalgebras.
+//! Hylomorphism Frame (`MappableFrame`), & Epistemic Regime Combinators.
 //!
 //! Enforces zero vocabulary drift across all crates:
 //! - One canonical 6-mode epistemic action vocabulary (`Mode`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`)
@@ -19,10 +19,10 @@ pub mod pocket_dsl;
 pub mod provenance;
 pub mod relay;
 mod slot_types;
-pub mod steward_coalgebra;
 
 pub use domain::{
     normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema,
+    WriteConfirmReply, WriteConfirmState,
 };
 pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
 pub use provenance::{
@@ -182,88 +182,6 @@ impl RouteTag {
         match self {
             RouteTag::ToDatabase => &["</sql>", "</tool_call>", "</to_database>", "</to_sql>"],
             RouteTag::ToInquirer => &["</to_user>"],
-        }
-    }
-}
-
-/// Explicit Steward governance decision (`Allow` vs `Deny`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StewardDecision {
-    Allow,
-    Deny,
-}
-
-/// Monotonic per-task Steward governance state machine (`NotRequired -> PendingAsk -> {Granted | Denied}`).
-///
-/// Eliminates illegal `(observed=false, approved=true)` boolean combinations and prevents subsequent
-/// `Mode::Read` turns from accidentally clearing a latched `PendingAsk` requirement after an `"ASK"`
-/// row observation or `SAVEPOINT` rollback.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardAuthState {
-    #[default]
-    NotRequired,
-    PendingAsk,
-    Granted,
-    Denied,
-}
-
-impl StewardAuthState {
-    #[inline]
-    #[must_use]
-    pub const fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::NotRequired => "not_required",
-            Self::PendingAsk => "pending_ask",
-            Self::Granted => "granted",
-            Self::Denied => "denied",
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn requires_ask(self) -> bool {
-        matches!(self, Self::PendingAsk)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn blocks_write(self) -> bool {
-        matches!(self, Self::PendingAsk | Self::Denied)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_granted(self) -> bool {
-        matches!(self, Self::Granted)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_denied(self) -> bool {
-        matches!(self, Self::Denied)
-    }
-
-    /// Monotonically latch a discovered Steward `ASK` requirement (from either a `Mode::Read`
-    /// row or a `Mode::Write` `StewardAuthorizationViolation` rollback) without clobbering an
-    /// already-resolved `Granted` or `Denied` decision for the current task.
-    #[inline]
-    #[must_use]
-    pub const fn latch_ask_requirement(self) -> Self {
-        match self {
-            Self::NotRequired | Self::PendingAsk => Self::PendingAsk,
-            Self::Granted => Self::Granted,
-            Self::Denied => Self::Denied,
-        }
-    }
-
-    /// Record an explicit Steward decision (`Allow` -> `Granted`, `Deny` -> `Denied`).
-    #[inline]
-    #[must_use]
-    pub const fn record_decision(self, decision: StewardDecision) -> Self {
-        match decision {
-            StewardDecision::Allow => Self::Granted,
-            StewardDecision::Deny => Self::Denied,
         }
     }
 }

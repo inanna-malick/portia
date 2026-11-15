@@ -1,0 +1,241 @@
+//! Phase-specific trunk-token transitions (`ModeLabel`, `PlanBody`, `PayloadBody`) and turn
+//! finalization (`into_completed_turn`) for [`super::RelayMachine`].
+
+use super::scanners::find_any_close_tag_outside_literals;
+use super::{
+    verify_single_pen_schedule, CompletedRelayTurn, PenSpanRecord, RelayMachine, RelayPhase,
+    TypedTurnAction, POST_MODE_FRAMING, TURN_CLOSE_SUFFIX,
+};
+use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix};
+use crate::{CartridgeBank, CoreProtocolError, PenOwner};
+
+impl RelayMachine {
+    pub(super) fn step_router_mode_token(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        let mut candidate = self.mode_buf.clone();
+        candidate.push_str(token_piece);
+        let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
+
+        if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
+            let mode = heal_mode_label_buffer(&split.head_before_delimiter)?;
+            if let Some(legal) = self.legal_modes.as_ref() {
+                if !legal.contains(&mode) {
+                    return Err(CoreProtocolError::IllegalModeForState {
+                        mode,
+                        legal: legal.clone(),
+                    });
+                }
+            }
+            self.selected_mode = Some(mode);
+            self.mode_buf = split.head_before_delimiter;
+
+            let record = PenSpanRecord {
+                step_index: self.spans.len(),
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(orient_bank),
+                consumer_bank: orient_bank,
+                text: token_piece.to_string(),
+                token_ids: vec![token_id],
+            };
+            self.full_wire_text.push_str(token_piece);
+            self.spans.push(record.clone());
+
+            self.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.phase = if self.pending_harness_prefill.is_empty() {
+                RelayPhase::PlanBody
+            } else {
+                RelayPhase::PostModePrefill
+            };
+            return Ok(record);
+        }
+
+        if !is_valid_mode_label_prefix(&candidate) {
+            return Err(CoreProtocolError::InvalidModeLabel(candidate));
+        }
+
+        self.mode_buf = candidate;
+        let record = PenSpanRecord {
+            step_index: self.spans.len(),
+            phase: RelayPhase::ModeLabel,
+            pen: PenOwner::RouterPen,
+            producer_bank: Some(orient_bank),
+            consumer_bank: orient_bank,
+            text: token_piece.to_string(),
+            token_ids: vec![token_id],
+        };
+        self.full_wire_text.push_str(token_piece);
+        self.spans.push(record.clone());
+        Ok(record)
+    }
+
+    pub(super) fn step_payload_plan_token(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        let mode = self
+            .selected_mode
+            .expect("selected_mode must be set in PlanBody");
+        let bank = self.resolve_bank(CartridgeBank::ModePlan(mode));
+        let upcoming_framing = format!("</think>\n{}\n", mode.route_tag().open_tag());
+
+        let mut candidate = self.plan_buf.clone();
+        candidate.push_str(token_piece);
+
+        if let Some(split) = heal_delimiter_crossing(&candidate, "\n", &upcoming_framing)? {
+            if split.head_before_delimiter.trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "empty Plan: line is not permitted".to_string(),
+                ));
+            }
+            let clean_plan = split
+                .head_before_delimiter
+                .strip_prefix(' ')
+                .unwrap_or(&split.head_before_delimiter)
+                .to_string();
+            self.plan_buf = clean_plan;
+            let (wire_piece, recorded_tid) = if split.healed_double_newline {
+                let piece = token_piece
+                    .find('\n')
+                    .map_or(token_piece, |first_nl| &token_piece[..=first_nl]);
+                let tid = if token_id == crate::bpe::TOKEN_DOUBLE_NEWLINE && piece == "\n" {
+                    crate::bpe::TOKEN_NEWLINE
+                } else {
+                    token_id
+                };
+                (piece, tid)
+            } else {
+                (token_piece, token_id)
+            };
+
+            let record = PenSpanRecord {
+                step_index: self.spans.len(),
+                phase: RelayPhase::PlanBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(bank),
+                consumer_bank: bank,
+                text: wire_piece.to_string(),
+                token_ids: vec![recorded_tid],
+            };
+            self.full_wire_text.push_str(wire_piece);
+            self.spans.push(record.clone());
+
+            self.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.phase = if self.pending_harness_prefill.is_empty() {
+                RelayPhase::PayloadBody
+            } else {
+                RelayPhase::PostPlanPrefill
+            };
+            return Ok(record);
+        }
+
+        self.plan_buf = candidate;
+        let record = PenSpanRecord {
+            step_index: self.spans.len(),
+            phase: RelayPhase::PlanBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(bank),
+            consumer_bank: bank,
+            text: token_piece.to_string(),
+            token_ids: vec![token_id],
+        };
+        self.full_wire_text.push_str(token_piece);
+        self.spans.push(record.clone());
+        Ok(record)
+    }
+
+    pub(super) fn step_payload_body_token(
+        &mut self,
+        token_id: u32,
+        token_piece: &str,
+    ) -> Result<PenSpanRecord, CoreProtocolError> {
+        let mode = self
+            .selected_mode
+            .expect("selected_mode must be set in PayloadBody");
+        let bank = self.resolve_bank(CartridgeBank::ModePayload(mode));
+
+        let mut candidate = self.payload_buf.clone();
+        candidate.push_str(token_piece);
+
+        let mut completed = false;
+        let mut wire_piece = token_piece;
+        if let Some((tag_pos, matched_tag)) =
+            find_any_close_tag_outside_literals(&candidate, mode, mode.route_tag())
+        {
+            let after_tag = &candidate[tag_pos + matched_tag.len()..];
+            if !after_tag.trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "trailing bytes {:?} after closing route tag {}",
+                    after_tag, matched_tag
+                )));
+            }
+            let body_only = candidate[..tag_pos]
+                .strip_suffix('\n')
+                .unwrap_or(&candidate[..tag_pos])
+                .to_string();
+            if body_only.trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "empty payload body before closing route tag".to_string(),
+                ));
+            }
+            if !after_tag.is_empty() && token_piece.len() >= after_tag.len() {
+                wire_piece = &token_piece[..token_piece.len() - after_tag.len()];
+            }
+            self.payload_buf = body_only;
+            completed = true;
+        } else {
+            self.payload_buf = candidate;
+        }
+
+        self.full_wire_text.push_str(wire_piece);
+        let consumer_bank = if completed { CartridgeBank::Base } else { bank };
+
+        let record = PenSpanRecord {
+            step_index: self.spans.len(),
+            phase: RelayPhase::PayloadBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(bank),
+            consumer_bank,
+            text: wire_piece.to_string(),
+            token_ids: vec![token_id],
+        };
+        self.spans.push(record.clone());
+
+        if completed {
+            self.pending_harness_prefill = TURN_CLOSE_SUFFIX.to_string();
+            self.phase = RelayPhase::TurnComplete;
+        }
+
+        Ok(record)
+    }
+
+    /// Finalize the turn once `RelayPhase::TurnComplete` is reached (flushing `<|im_end|>\n` if still pending).
+    pub fn into_completed_turn(
+        mut self,
+        encode_fn: impl FnOnce(&str) -> Vec<u32>,
+    ) -> Result<CompletedRelayTurn, CoreProtocolError> {
+        if self.phase != RelayPhase::TurnComplete {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "cannot finalize turn in incomplete phase {:?}",
+                self.phase
+            )));
+        }
+        let _ = self.flush_harness_prefill(encode_fn)?;
+        verify_single_pen_schedule(&self.spans)?;
+        let mode = self.selected_mode.expect("completed turn must have mode");
+        let action = TypedTurnAction::parse_for_mode(mode, &self.payload_buf)?;
+        Ok(CompletedRelayTurn {
+            mode,
+            route: mode.route_tag(),
+            plan: self.plan_buf,
+            payload: self.payload_buf,
+            action,
+            full_wire_text: self.full_wire_text,
+            spans: self.spans,
+        })
+    }
+}

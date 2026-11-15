@@ -1,26 +1,21 @@
 //! Shared deterministic domain environment + dumb-tensor mock worker transport for
-//! `portia-runtime` unit and `proptest` suites.
+//! `portia-runtime` unit and `proptest` suites (`<= 350` LOC).
 
 #![allow(dead_code)]
 
-use anyhow::{bail, Result};
-use portia_compiler::wire_layer::LayerMap;
-use portia_core::bpe::{
-    TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
-    TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO,
-    TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE,
-};
-use portia_core::relay::{BankResolutionPolicy, RelayPhase, TypedTurnAction};
+pub mod worker;
+#[allow(unused_imports)]
+pub use self::worker::{mode_tokens, RecordedOp, ScriptedWorker};
+
+use anyhow::Result;
+use portia_core::relay::TypedTurnAction;
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LegalModeSet,
-    LotlNormalizedWireChunk, Mode, PenOwner, StewardAuthState,
+    GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmReply, WriteConfirmState,
 };
 use portia_runtime::{
-    AskWidgetKind, CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, EpistemicDomainEnv,
-    EpisodeObservation, ObservationWireChunk, PrefillOutcome, RuntimeProvenance,
-    SampledTokenOutcome, TurnStepDisposition, WorkerTransport,
+    AskWidgetKind, EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk,
+    TurnStepDisposition,
 };
-use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockObs {
@@ -32,6 +27,34 @@ pub struct MockObs {
     pub ask_reply: Option<String>,
     pub chat_cont: bool,
     pub body_json: String,
+}
+
+impl MockObs {
+    fn ok_json(id: String, mode: Mode, body: serde_json::Value) -> Self {
+        Self {
+            id,
+            mode,
+            ok: true,
+            err: None,
+            rows_affected: 0,
+            ask_reply: None,
+            chat_cont: false,
+            body_json: body.to_string(),
+        }
+    }
+
+    fn err_msg(id: String, mode: Mode, msg: impl Into<String>, body: serde_json::Value) -> Self {
+        Self {
+            id,
+            mode,
+            ok: false,
+            err: Some(msg.into()),
+            rows_affected: 0,
+            ask_reply: None,
+            chat_cont: false,
+            body_json: body.to_string(),
+        }
+    }
 }
 
 impl EpisodeObservation for MockObs {
@@ -64,15 +87,16 @@ impl EpisodeObservation for MockObs {
     }
 }
 
-/// Deterministic epistemic domain environment modelling catalog discovery, row reads, Steward
-/// `Ask` gating (`PendingAsk -> Granted | Denied`), row mutations, and post-write verification.
+/// Deterministic epistemic domain environment modelling catalog discovery, row reads,
+/// out-of-context `[MODE: WRITE]` confirmation (`Approve | Veto | Revise(note)` + `yolo`),
+/// conversational `[MODE: ASK]` clarification, and post-write verification.
 #[derive(Debug, Clone)]
 pub struct MockDomainEnv {
     pub version: u64,
     pub catalog_probed: bool,
     pub row_read: bool,
-    pub steward_auth: StewardAuthState,
-    pub require_steward_ask: bool,
+    pub write_confirm: WriteConfirmState,
+    pub yolo: bool,
     pub write_committed_in_task: bool,
     pub verified_after_write: bool,
     pub next_seq: usize,
@@ -85,8 +109,8 @@ impl Default for MockDomainEnv {
             version: 1,
             catalog_probed: false,
             row_read: false,
-            steward_auth: StewardAuthState::NotRequired,
-            require_steward_ask: true,
+            write_confirm: WriteConfirmState::Ready,
+            yolo: false,
             write_committed_in_task: false,
             verified_after_write: false,
             next_seq: 0,
@@ -101,14 +125,12 @@ impl EpistemicDomainEnv for MockDomainEnv {
     fn begin_new_task(&mut self) {
         self.write_committed_in_task = false;
         self.verified_after_write = false;
-        if self.steward_auth != StewardAuthState::NotRequired {
-            self.steward_auth = StewardAuthState::NotRequired;
-        }
+        self.write_confirm = WriteConfirmState::Ready;
     }
 
     fn reset_epistemic_session(&mut self) {
         *self = Self {
-            require_steward_ask: self.require_steward_ask,
+            yolo: self.yolo,
             fail_result_before_verify: self.fail_result_before_verify,
             ..Self::default()
         };
@@ -118,13 +140,19 @@ impl EpistemicDomainEnv for MockDomainEnv {
         self.version
     }
 
-    fn steward_auth(&self) -> StewardAuthState {
-        self.steward_auth
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        self.write_confirm
     }
 
     fn legal_modes(&self) -> Result<LegalModeSet> {
         let mut modes = Vec::new();
-        if !self.catalog_probed {
+        if self.write_confirm.is_vetoed() {
+            modes.push(Mode::Probe);
+            if self.catalog_probed {
+                modes.push(Mode::Read);
+            }
+            modes.push(Mode::Abstain);
+        } else if !self.catalog_probed {
             modes.push(Mode::Probe);
             modes.push(Mode::Ask);
             modes.push(Mode::Abstain);
@@ -132,12 +160,11 @@ impl EpistemicDomainEnv for MockDomainEnv {
             modes.push(Mode::Probe);
             modes.push(Mode::Read);
             modes.push(Mode::Ask);
-            if self.steward_auth != StewardAuthState::PendingAsk
-                && self.steward_auth != StewardAuthState::Denied
+            modes.push(Mode::Write);
+            if !self.write_committed_in_task
+                || self.verified_after_write
+                || !self.fail_result_before_verify
             {
-                modes.push(Mode::Write);
-            }
-            if !self.write_committed_in_task || self.verified_after_write || !self.fail_result_before_verify {
                 modes.push(Mode::Result);
             }
             modes.push(Mode::Abstain);
@@ -151,21 +178,20 @@ impl EpistemicDomainEnv for MockDomainEnv {
 
     fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition {
         match mode {
-            Mode::Probe | Mode::Read | Mode::Write => TurnStepDisposition::AutoContinueDb,
-            Mode::Ask => {
-                if payload.trim_start().starts_with('{') || payload.contains("Authorize") {
+            Mode::Probe | Mode::Read => TurnStepDisposition::AutoContinueDb,
+            Mode::Write => {
+                if self.yolo {
+                    TurnStepDisposition::AutoContinueDb
+                } else {
                     TurnStepDisposition::SuspendForAsk {
-                        lead_in_prose: payload.to_string(),
-                        widget: AskWidgetKind::StewardPermissionChoice {
-                            question: payload.to_string(),
-                            choices: vec!["ALLOW".to_string(), "DENY".to_string()],
+                        lead_in_prose: String::new(),
+                        widget: AskWidgetKind::WriteSqlConfirm {
+                            sql: payload.trim().to_string(),
                         },
                     }
-                } else {
-                    TurnStepDisposition::YieldToPrompt
                 }
             }
-            Mode::Result | RepliesToPromptPlaceholder::ABSTAIN => TurnStepDisposition::YieldToPrompt,
+            Mode::Ask | Mode::Result | Mode::Abstain => TurnStepDisposition::YieldToPrompt,
         }
     }
 
@@ -179,119 +205,107 @@ impl EpistemicDomainEnv for MockDomainEnv {
         match action {
             TypedTurnAction::ProbeSchema { sql } => {
                 self.catalog_probed = true;
-                MockObs {
-                    id,
-                    mode: Mode::Probe,
-                    ok: true,
-                    err: None,
-                    rows_affected: 0,
-                    ask_reply: None,
-                    chat_cont: false,
-                    body_json: serde_json::json!({"ok": true, "probe": sql, "tables": ["accounts"]})
-                        .to_string(),
-                }
+                MockObs::ok_json(id, Mode::Probe, serde_json::json!({"ok": true, "probe": sql, "tables": ["accounts"]}))
             }
             TypedTurnAction::ReadQuery { sql } => {
                 self.row_read = true;
                 if self.write_committed_in_task {
                     self.verified_after_write = true;
-                } else if self.require_steward_ask && self.steward_auth == StewardAuthState::NotRequired {
-                    self.steward_auth = StewardAuthState::PendingAsk;
                 }
-                MockObs {
-                    id,
-                    mode: Mode::Read,
-                    ok: true,
-                    err: None,
-                    rows_affected: 0,
-                    ask_reply: None,
-                    chat_cont: false,
-                    body_json: serde_json::json!({"ok": true, "read": sql, "rows": [{"id": 7, "policy": "ASK"}]})
-                        .to_string(),
-                }
+                MockObs::ok_json(id, Mode::Read, serde_json::json!({"ok": true, "read": sql, "rows": [{"id": 7}]}))
             }
-            TypedTurnAction::AskSteward { question } => match ask_callback(question) {
+            TypedTurnAction::AskUser { question } => match ask_callback(question) {
                 Ok(raw_reply) => {
                     let trimmed = raw_reply.trim();
-                    if trimmed.eq_ignore_ascii_case("ALLOW") {
-                        self.steward_auth = StewardAuthState::Granted;
-                        MockObs {
+                    if trimmed.is_empty() {
+                        MockObs::err_msg(
                             id,
-                            mode: Mode::Ask,
-                            ok: true,
-                            err: None,
-                            rows_affected: 0,
-                            ask_reply: Some("ALLOW".to_string()),
-                            chat_cont: false,
-                            body_json: serde_json::json!({"ok": true, "ask_reply": "ALLOW"}).to_string(),
-                        }
-                    } else if trimmed.eq_ignore_ascii_case("DENY") {
-                        self.steward_auth = StewardAuthState::Denied;
-                        MockObs {
-                            id,
-                            mode: Mode::Ask,
-                            ok: true,
-                            err: None,
-                            rows_affected: 0,
-                            ask_reply: Some("DENY".to_string()),
-                            chat_cont: false,
-                            body_json: serde_json::json!({"ok": true, "ask_reply": "DENY"}).to_string(),
-                        }
+                            Mode::Ask,
+                            "Interactive [MODE: ASK] reply must not be empty",
+                            serde_json::json!({"ok": false, "error": "empty reply"}),
+                        )
                     } else {
-                        MockObs {
+                        let mut obs = MockObs::ok_json(
                             id,
-                            mode: Mode::Ask,
-                            ok: false,
-                            err: Some(format!("Invalid Steward reply {trimmed:?}: expected ALLOW or DENY")),
-                            rows_affected: 0,
-                            ask_reply: None,
-                            chat_cont: false,
-                            body_json: serde_json::json!({"ok": false, "error": "invalid reply"}).to_string(),
+                            Mode::Ask,
+                            serde_json::json!({"clarification": trimmed, "status": "CLARIFIED"}),
+                        );
+                        obs.ask_reply = Some(trimmed.to_string());
+                        obs
+                    }
+                }
+                Err(e) => MockObs::err_msg(
+                    id,
+                    Mode::Ask,
+                    format!("{e:#}"),
+                    serde_json::json!({"ok": false, "error": format!("{e:#}")}),
+                ),
+            },
+            TypedTurnAction::WriteMutation { sql } => {
+                if !self.yolo {
+                    let reply = match ask_callback(sql).and_then(|raw| WriteConfirmReply::parse(&raw)) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            return MockObs::err_msg(
+                                id,
+                                Mode::Write,
+                                format!("{e:#}"),
+                                serde_json::json!({"ok": false}),
+                            );
+                        }
+                    };
+                    match reply {
+                        WriteConfirmReply::Approve => {}
+                        WriteConfirmReply::Veto => {
+                            self.write_confirm = WriteConfirmState::OperatorVetoed;
+                            let mut obs = MockObs::ok_json(
+                                id,
+                                Mode::Write,
+                                serde_json::json!({"rows_affected": 0, "status": "REJECTED_BY_OPERATOR"}),
+                            );
+                            obs.ask_reply = Some("DENY".to_string());
+                            return obs;
+                        }
+                        WriteConfirmReply::Revise(note) => {
+                            let mut obs = MockObs::ok_json(
+                                id,
+                                Mode::Write,
+                                serde_json::json!({
+                                    "operator_note": note,
+                                    "rows_affected": 0,
+                                    "status": "REJECTED_WITH_FEEDBACK",
+                                }),
+                            );
+                            obs.ask_reply = Some(note);
+                            return obs;
                         }
                     }
                 }
-                Err(e) => MockObs {
-                    id,
-                    mode: Mode::Ask,
-                    ok: false,
-                    err: Some(format!("{e:#}")),
-                    rows_affected: 0,
-                    ask_reply: None,
-                    chat_cont: false,
-                    body_json: serde_json::json!({"ok": false, "error": format!("{e:#}")}).to_string(),
-                },
-            },
-            TypedTurnAction::WriteMutation { sql } => {
-                let idempotent = sql.contains("IDEMPOTENT");
-                if !idempotent {
+                if sql.contains("FK_ERROR") {
+                    return MockObs::err_msg(
+                        id,
+                        Mode::Write,
+                        "FOREIGN KEY constraint failed",
+                        serde_json::json!({"error": "FOREIGN KEY constraint failed", "status": "ERROR"}),
+                    );
+                }
+                if !sql.contains("IDEMPOTENT") {
                     self.version += 1;
                 }
                 self.write_committed_in_task = true;
                 self.verified_after_write = false;
-                MockObs {
-                    id,
-                    mode: Mode::Write,
-                    ok: true,
-                    err: None,
-                    rows_affected: 1,
-                    ask_reply: None,
-                    chat_cont: false,
-                    body_json: serde_json::json!({"ok": true, "rows_affected": 1, "version": self.version})
-                        .to_string(),
-                }
+                let mut obs = MockObs::ok_json(id, Mode::Write, serde_json::json!({"rows_affected": 1, "status": "OK"}));
+                obs.rows_affected = 1;
+                obs
             }
             TypedTurnAction::SubmitResult { report_json } => {
                 if self.write_committed_in_task && !self.verified_after_write {
-                    return MockObs {
+                    return MockObs::err_msg(
                         id,
-                        mode: Mode::Result,
-                        ok: false,
-                        err: Some("UnverifiedWriteResult: must READ after WRITE".to_string()),
-                        rows_affected: 0,
-                        ask_reply: None,
-                        chat_cont: false,
-                        body_json: serde_json::json!({"ok": false}).to_string(),
-                    };
+                        Mode::Result,
+                        "UnverifiedWriteResult: must READ after WRITE",
+                        serde_json::json!({"ok": false}),
+                    );
                 }
                 MockObs {
                     id,
@@ -328,239 +342,5 @@ impl EpistemicDomainEnv for MockDomainEnv {
             chat_cont: true,
             body_json: serde_json::json!({"ok": true, "chat": true}).to_string(),
         }
-    }
-}
-
-struct RepliesToPromptPlaceholder;
-impl RepliesToPromptPlaceholder {
-    const ABSTAIN: Mode = Mode::Abstain;
-}
-
-/// Recorded worker operation for white-box bank/pen/token audit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordedOp {
-    ResetSession,
-    ResetTaskState,
-    Prefill {
-        bank: CartridgeBank,
-        pen: PenOwner,
-        text: String,
-        reset_kv: bool,
-        capture_layers: Vec<usize>,
-        capture_residual: bool,
-    },
-    SampleToken {
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        grammar_mounted: bool,
-    },
-    ConsumeToken {
-        bank: CartridgeBank,
-        pen: PenOwner,
-        token_id: u32,
-        capture_layers: Vec<usize>,
-        capture_residual: bool,
-    },
-}
-
-/// Deterministic mock worker queueing `(token_id, piece, top_token_ids)` samples.
-pub struct ScriptedWorker {
-    pub policy: BankResolutionPolicy,
-    pub samples: VecDeque<(u32, String, Vec<u32>)>,
-    pub ops: Vec<RecordedOp>,
-    pub step_counter: usize,
-    pub provenance: RuntimeProvenance,
-    pub manifest_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-}
-
-impl ScriptedWorker {
-    pub fn new(policy: BankResolutionPolicy) -> Self {
-        Self {
-            policy,
-            samples: VecDeque::new(),
-            ops: Vec::new(),
-            step_counter: 0,
-            provenance: RuntimeProvenance {
-                requested_model: "mock-qwen3.5".to_string(),
-                ..RuntimeProvenance::default()
-            },
-            manifest_grammars: BTreeMap::new(),
-        }
-    }
-
-    pub fn push_turn(&mut self, mode: Mode, plan: &str, payload: &str, use_double_newline_271: bool) {
-        for (tid, piece) in mode_tokens(mode) {
-            self.samples.push_back((tid, piece.to_string(), vec![tid, 999]));
-        }
-        self.samples
-            .push_back((3001, format!(" {}", plan.trim()), vec![3001, 3002]));
-        if use_double_newline_271 {
-            self.samples
-                .push_back((TOKEN_DOUBLE_NEWLINE, "\n\n".to_string(), vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE]));
-        } else {
-            self.samples
-                .push_back((TOKEN_NEWLINE, "\n".to_string(), vec![TOKEN_NEWLINE, 3003]));
-        }
-        self.samples
-            .push_back((4001, payload.trim().to_string(), vec![4001, 4002]));
-        self.samples
-            .push_back((TOKEN_NEWLINE, "\n".to_string(), vec![TOKEN_NEWLINE, 4003]));
-        let close_tag = mode.route_tag().close_tag().to_string();
-        self.samples
-            .push_back((5001, close_tag, vec![5001, 5002]));
-    }
-
-    fn make_captures(&mut self, req: &CaptureRequest, tag_val: u32) -> LayerMap<CapturedLayerState> {
-        self.step_counter += 1;
-        let mut out = LayerMap::new();
-        for &layer in &req.layers {
-            let base = (layer as f64) * 100.0 + (self.step_counter as f64) + f64::from(tag_val % 17) * 0.1;
-            out.insert(
-                LayerIndex(layer),
-                CapturedLayerState {
-                    pre_mlp: vec![base, base + 1.0, base + 2.0, base + 3.0],
-                    residual: req
-                        .values
-                        .includes_residual()
-                        .then(|| vec![base * 0.5, base * 0.5 + 0.25, base * 0.5 + 0.5, base * 0.5 + 0.75]),
-                },
-            );
-        }
-        out
-    }
-}
-
-pub fn mode_tokens(mode: Mode) -> Vec<(u32, &'static str)> {
-    let mut v = match mode {
-        Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
-        Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
-        Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
-        Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
-        Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
-        Mode::Abstain => vec![
-            (TOKEN_SPACE_AB, " AB"),
-            (TOKEN_CONT_ST, "ST"),
-            (TOKEN_CONT_AIN, "AIN"),
-        ],
-    };
-    v.push((TOKEN_CLOSE_BRACKET, "]"));
-    v
-}
-
-impl WorkerTransport for ScriptedWorker {
-    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.policy.clone()
-    }
-
-    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
-        self.manifest_grammars.get(&mode).cloned()
-    }
-
-    fn provenance(&self) -> RuntimeProvenance {
-        self.provenance.clone()
-    }
-
-    fn reset_session(&mut self) -> Result<()> {
-        self.ops.push(RecordedOp::ResetSession);
-        Ok(())
-    }
-
-    fn reset_task_state(&mut self) -> Result<()> {
-        self.ops.push(RecordedOp::ResetTaskState);
-        Ok(())
-    }
-
-    fn prefill(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-        capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
-        let text = chunk.into_inner();
-        let tids: Vec<u32> = text.bytes().take(8).map(u32::from).collect();
-        self.ops.push(RecordedOp::Prefill {
-            bank,
-            pen,
-            text,
-            reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: capture.layers.clone(),
-            capture_residual: capture.values.includes_residual(),
-        });
-        let captured_layers = self.make_captures(capture, 11);
-        Ok(PrefillOutcome {
-            token_ids: if tids.is_empty() { vec![1] } else { tids },
-            captured_layers,
-            top_token_ids: vec![777, 888],
-        })
-    }
-
-    fn sample_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        _allowed_token_ids: Option<Vec<u32>>,
-        grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<SampledTokenOutcome> {
-        let grammar_mounted = grammar_spec.is_some();
-        if let Some(GrammarCartridgeSpec::LiteralSet(lits)) = grammar_spec {
-            if self.samples.is_empty() {
-                let target = lits.as_slice()[0].clone();
-                if let Some(rest) = target.strip_prefix('\n') {
-                    self.samples
-                        .push_back((TOKEN_NEWLINE, "\n".to_string(), vec![TOKEN_NEWLINE, 901]));
-                    if !rest.is_empty() {
-                        self.samples
-                            .push_back((5001, rest.to_string(), vec![5001, 902]));
-                    }
-                } else {
-                    for (idx, chunk) in target.as_bytes().chunks(4).enumerate() {
-                        let s = std::str::from_utf8(chunk).unwrap_or(target.as_str()).to_string();
-                        let tid = 6000 + (idx as u32);
-                        self.samples.push_back((tid, s, vec![tid, 950 + (idx as u32)]));
-                    }
-                }
-            }
-        }
-        let Some((token_id, token_piece, top_token_ids)) = self.samples.pop_front() else {
-            bail!("ScriptedWorker ran out of queued tokens in phase {phase:?}");
-        };
-        self.ops.push(RecordedOp::SampleToken {
-            bank,
-            pen,
-            phase,
-            grammar_mounted,
-        });
-        Ok(SampledTokenOutcome {
-            token_id,
-            token_piece,
-            token_ids: vec![token_id],
-            top_token_ids,
-        })
-    }
-
-    fn consume_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        token_id: u32,
-        capture: &CaptureRequest,
-    ) -> Result<ConsumeTokenOutcome> {
-        self.ops.push(RecordedOp::ConsumeToken {
-            bank,
-            pen,
-            token_id,
-            capture_layers: capture.layers.clone(),
-            capture_residual: capture.values.includes_residual(),
-        });
-        let captured_layers = self.make_captures(capture, token_id);
-        Ok(ConsumeTokenOutcome {
-            token_ids: vec![token_id],
-            captured_layers,
-            top_token_ids: vec![token_id + 10, token_id + 20],
-        })
     }
 }

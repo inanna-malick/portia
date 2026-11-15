@@ -8,19 +8,22 @@
 
 mod atoms;
 mod combinators;
+mod eval;
 mod expr;
+mod simplify;
 mod simplify_rules;
 mod specialize;
 
 #[cfg(test)]
 mod tests;
 
-pub use atoms::{EpistemicAtom, PocketObsState};
+pub use atoms::{EpistemicAtom, OperatorDecision, PocketObsState, RowBoundaryState};
 pub use combinators::{
     candidate_count_eq, candidate_count_gt, candidates_observed,
-    canonical_compile_fixture_row_states, canonical_pocket_regime_dsl, emit_mode, has_schema_probe,
-    is_locked_or_denied, operation_eq, policy_requires_ask, post_write_verified,
-    steward_decision_is, writes_applied_eq, writes_applied_gt, zero_row_toctou_race,
+    canonical_compile_fixture_row_states, canonical_pocket_regime_dsl, confirm_required, emit_mode,
+    has_schema_probe, is_locked_or_denied, operation_eq, operator_decision_is, post_write_verified,
+    writes_applied_eq, writes_applied_gt, zero_row_toctou_race,
 };
-pub use expr::{RegimeEvaluation, RegimeExpr, RegimeExprFrame};
+pub use eval::RegimeEvaluation;
+pub use expr::{RegimeExpr, RegimeExprFrame};
 pub use simplify_rules::{partition_states_by_guard, GuardedModeRule, GuardedRuleStateBinding};

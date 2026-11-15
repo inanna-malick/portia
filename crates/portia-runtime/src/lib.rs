@@ -1,7 +1,7 @@
 //! `portia-runtime` — Single Resumable `EpisodeMachine` Coroutine, Domain-Environment Coalgebra,
 //! Exact 4-Span Replay, Calibration Capture Harvester, and Dumb-Tensor JSON-Stdio Worker Client.
 //!
-//! Replaces all four duplicate turn/episode drivers (`portia-cli` `session_loop`, `mcp_cmd::coroutine`,
+//! Replaces all four duplicate turn/episode drivers (`portia-cli` `session_loop`, RPC coroutines,
 //! `oracle_capture_harvester` + `oracle_capture_repl`, and `beam_tree` 4-span replay) under strict
 //! `<= 350` LOC per file and `|Type| == |ValidStates|`.
 
@@ -28,9 +28,9 @@ pub mod worker_launch;
 pub use calibration::{
     canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
     drive_teacher_forced_or_on_policy_capture_turn, plan_ended_complete_sentence,
-    validate_alternating_chatml_roles, CalibrationPlanMode, CalibrationTurnCapture,
-    CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow, ForcedPayloadSpec,
-    RouterBackgroundStep,
+    validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
+    CalibrationPlanMode, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
+    CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
 };
 pub use cycle::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome,
@@ -62,10 +62,9 @@ pub use stdio_client::{
 };
 pub use wire_chunks::{
     allocate_unique_json_column_keys, build_lotl_followup_prompt, build_lotl_initial_prompt,
-    format_lotl_user_prompt_envelope, partition_calibration_prefix_wire,
-    partition_user_prompt_prefill_spans, truncate_wire_cell_value, CalibrationPrefillChunk,
-    ObservationWireChunk, PlannedPrefillSpan, MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS,
-    MAX_WIRE_PROBE_ROWS,
+    format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans,
+    truncate_wire_cell_value, ObservationWireChunk, PlannedPrefillSpan, MAX_WIRE_CELL_CHARS,
+    MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 pub use worker_launch::{
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,

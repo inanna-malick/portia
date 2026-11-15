@@ -6,8 +6,8 @@ pub use crate::episode_types::{
 pub use crate::relay_driver::drive_single_relay_turn;
 
 use crate::calibration::{
-    drive_teacher_forced_or_on_policy_capture_turn, CalibrationPlanMode, CalibrationTurnCapture,
-    ForcedPayloadSpec,
+    drive_teacher_forced_or_on_policy_capture_turn, CalibrationHistoryEntry, CalibrationPlanMode,
+    CalibrationTurnCapture, ForcedPayloadSpec,
 };
 use crate::cycle::{
     attach_session_error, RunCompletionState, SessionEvent, SessionSummaryReceipt,
@@ -19,7 +19,7 @@ use crate::replay::emit_replay_spans_for_turn;
 use crate::spans::EpisodeWireSpan;
 use anyhow::{bail, Result};
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmReply};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone)]
@@ -35,7 +35,7 @@ pub(crate) enum EpisodePhase {
     Finished { completion: RunCompletionState },
 }
 
-/// Resumable multi-turn episode state machine unifying CLI/TUI sessions, MCP JSON-RPC coroutines,
+/// Resumable multi-turn episode state machine unifying CLI/TUI sessions, JSON-RPC coroutines,
 /// calibration capture, and 4-span replay.
 #[derive(Debug, Clone)]
 pub struct EpisodeMachine<Obs> {
@@ -76,7 +76,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
     pub fn capture_calibration_turn<W: WorkerTransport + ?Sized>(
         worker: &mut W,
         turn_index: usize,
-        prefix_wire: &str,
+        history: &[CalibrationHistoryEntry],
         oracle_mode: Mode,
         plan_mode: CalibrationPlanMode,
         forced_payload: ForcedPayloadSpec,
@@ -85,7 +85,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         drive_teacher_forced_or_on_policy_capture_turn(
             worker,
             turn_index,
-            prefix_wire,
+            history,
             oracle_mode,
             plan_mode,
             forced_payload,
@@ -174,9 +174,21 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
                 bail!("EpisodeMachine::resume_ask_reply called when not in SuspendedAsk")
             }
         };
+        if completed.mode == Mode::Write {
+            WriteConfirmReply::parse(reply)?;
+        } else if completed.mode == Mode::Ask && reply.trim().is_empty() {
+            bail!("Empty [MODE: ASK] clarification reply");
+        }
         let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.to_string()));
-        if !obs.is_ok() {
-            bail!("{}", obs.error_message().unwrap_or("Interactive [MODE: ASK] reply rejected"));
+        if completed.mode == Mode::Ask && !obs.is_ok() {
+            bail!(
+                "{}",
+                obs.error_message()
+                    .unwrap_or("Interactive [MODE: ASK] reply rejected")
+            );
+        }
+        if completed.mode == Mode::Write && obs.is_ok() && obs.rows_affected() > 0 {
+            self.cycles.allow_post_write_verification_reads();
         }
         if obs.has_ask_reply() {
             self.cycles.new_input();
@@ -226,7 +238,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         let obs = env.execute_action(&completed.action, &mut |_q| Err(anyhow::anyhow!("{msg}")));
         let surfaced = anyhow::anyhow!(
             "{}",
-            obs.error_message().unwrap_or("Interactive [MODE: ASK] failed without steward reply")
+            obs.error_message()
+                .unwrap_or("Interactive prompt failed without operator reply")
         );
         self.events.push(SessionEvent {
             mode: completed.mode,

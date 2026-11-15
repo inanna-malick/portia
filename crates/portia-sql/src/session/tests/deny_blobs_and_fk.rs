@@ -1,199 +1,144 @@
 #![allow(unused_imports)]
 use super::*;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 
-fn open_deny_row_fixture_driver() -> LiveSqlSessionDriver {
+fn open_incident_fixture_driver() -> LiveSqlSessionDriver {
     LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE bgp_incidents (
-                incident_id INTEGER PRIMARY KEY,
-                pop_code TEXT NOT NULL,
-                drop_rate_bps INTEGER NOT NULL,
-                write_guard TEXT NOT NULL,
-                change_freeze TEXT NOT NULL
-            );
-            INSERT INTO bgp_incidents VALUES
-                (101, 'NRT-04', 4200, 'ALLOW', 'CLEAR'),
-                (102, 'HND-02', 1800, 'ASK',   'CLEAR'),
-                (103, 'LAX-11',  900, 'DENY',  'LOCKED');",
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE bgp_incidents (
+             incident_id INTEGER PRIMARY KEY,
+             pop_code TEXT NOT NULL,
+             drop_rate_bps INTEGER NOT NULL CHECK (drop_rate_bps >= 0),
+             change_freeze TEXT NOT NULL
+         );
+         CREATE TABLE bgp_mitigations (
+             mitigation_id INTEGER PRIMARY KEY,
+             incident_id INTEGER NOT NULL REFERENCES bgp_incidents(incident_id) ON DELETE RESTRICT,
+             action_code TEXT NOT NULL
+         );
+         INSERT INTO bgp_incidents VALUES
+             (101, 'NRT-04', 4200, 'CLEAR'),
+             (102, 'HND-02', 1800, 'CLEAR'),
+             (103, 'LAX-11',  900, 'LOCKED');
+         INSERT INTO bgp_mitigations VALUES (1, 103, 'DRAIN_PEER');",
         8,
     )
     .unwrap()
-    .with_steward_policy_columns(["write_guard"])
 }
 
 #[test]
-fn deny_row_is_physically_immutable_even_after_a_steward_allow() {
-    let mut driver = open_deny_row_fixture_driver();
+fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abstain() {
+    let mut driver = open_incident_fixture_driver();
     assert!(driver
-        .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| {
-            Ok("ALLOW".into())
-        })
+        .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| unreachable!())
         .ok);
     let before = driver.database_snapshot().unwrap();
     let version = driver.db_version();
 
-    // No prior read at all: the guarded target row is `DENY`, so the write must be rolled back.
-    let rejected = driver.execute_turn(
+    // Operator Veto executes 0 SQL statements and latches WriteConfirmState::OperatorVetoed:
+    let vetoed = driver.execute_turn(
         Mode::Write,
         "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok("VETO".into()),
     );
-    assert!(!rejected.ok, "DENY row write must fail closed: {rejected:?}");
-    assert_eq!(rejected.rows_affected, 0);
-    let err = rejected.error.as_deref().unwrap_or_default();
-    assert!(
-        err.starts_with("StewardAuthorizationViolation:"),
-        "expected a typed Steward refusal, got {err}"
-    );
-    assert!(err.contains("physically immutable"), "got {err}");
-    assert!(err.contains("rolled back SAVEPOINT"), "got {err}");
+    assert!(vetoed.ok);
+    assert_eq!(vetoed.rows_affected, 0);
+    assert!(vetoed.has_ask_reply());
     assert_eq!(driver.database_snapshot().unwrap(), before);
     assert_eq!(driver.db_version(), version);
     assert_eq!(driver.task_writes_committed(), 0);
     assert!(!driver.task_write_executed());
-    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
-    assert_eq!(driver.denial_source(), DenialSource::ObservedRowLock);
-    assert!(!driver
-        .legal_modes()
-        .unwrap()
-        .as_slice()
-        .contains(&Mode::Write));
+    assert_eq!(
+        driver.write_confirm_state(),
+        WriteConfirmState::OperatorVetoed
+    );
 
-    // A Steward `ALLOW` cannot release a physical `DENY` lock either.
-    driver.begin_new_task();
-    assert!(driver
+    // Legal modes after OperatorVetoed: Probe (bgp_mitigations still unprobed!), Read, Abstain.
+    // Write, Ask, and Result are all sealed!
+    let legal = driver.legal_modes().unwrap();
+    assert_eq!(legal.as_slice(), &[Mode::Probe, Mode::Read, Mode::Abstain]);
+
+    // Direct execution of Write, Ask, or Result fails closed while OperatorVetoed is latched:
+    assert!(!driver
         .execute_turn(
-            Mode::Read,
-            "SELECT * FROM bgp_incidents WHERE incident_id = 102;",
+            Mode::Write,
+            "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 101;",
             |_| Ok("ALLOW".into())
         )
         .ok);
-    let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]})
-        .to_string();
-    let granted = driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into()));
-    assert!(granted.ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
-    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    let before = driver.database_snapshot().unwrap();
-    let version = driver.db_version();
-    let rejected = driver.execute_turn(
-        Mode::Write,
-        "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
-        |_| Ok("ALLOW".into()),
-    );
-    assert!(
-        !rejected.ok,
-        "a Steward grant must NOT release a physical DENY row: {rejected:?}"
-    );
-    assert_eq!(rejected.rows_affected, 0);
-    assert_eq!(driver.database_snapshot().unwrap(), before);
-    assert_eq!(driver.db_version(), version);
-    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
-    assert_eq!(driver.denial_source(), DenialSource::ObservedRowLock);
+    assert!(!driver
+        .execute_turn(Mode::Ask, "Can we update 101 instead?", |_| Ok("yes".into()))
+        .ok);
+    assert!(!driver
+        .execute_turn(Mode::Result, "Done.", |_| unreachable!())
+        .ok);
 
-    // `DELETE` on the locked row is refused the same way.
-    driver.begin_new_task();
-    let rejected = driver.execute_turn(
-        Mode::Write,
-        "DELETE FROM bgp_incidents WHERE incident_id = 103;",
-        |_| Ok("ALLOW".into()),
-    );
-    assert!(!rejected.ok && rejected.rows_affected == 0, "{rejected:?}");
-    assert_eq!(driver.database_snapshot().unwrap(), before);
+    // Probe, Read, and Abstain continue to succeed cleanly:
+    assert!(driver
+        .execute_turn(Mode::Probe, "DESCRIBE bgp_mitigations;", |_| unreachable!())
+        .ok);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT pop_code FROM bgp_incidents WHERE incident_id = 103;",
+            |_| unreachable!()
+        )
+        .ok);
+    assert!(driver
+        .execute_turn(Mode::Abstain, "Operator vetoed requested write.", |_| {
+            unreachable!()
+        })
+        .ok);
 
-    // DDL cannot be used to sidestep the lock either.
+    // DDL is always refused by the write binder even after `begin_new_task`:
     driver.begin_new_task();
-    let before_ddl = driver.database_snapshot().unwrap();
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
     for ddl in [
         "DROP TABLE bgp_incidents;",
         "ALTER TABLE bgp_incidents RENAME TO incidents_backup;",
     ] {
         let rejected = driver.execute_turn(Mode::Write, ddl, |_| Ok("ALLOW".into()));
-        assert!(
-            !rejected.ok && rejected.rows_affected == 0,
-            "DDL must be refused by the write path: {ddl} => {rejected:?}"
-        );
-        assert_eq!(driver.database_snapshot().unwrap(), before_ddl);
+        assert!(!rejected.ok && rejected.rows_affected == 0);
+        assert_eq!(driver.database_snapshot().unwrap(), before);
     }
 }
 
 #[test]
-fn mixed_allow_and_deny_rows_never_false_block_an_allow_update() {
-    let mut driver = open_deny_row_fixture_driver();
-    assert!(driver
-        .execute_turn(Mode::Probe, "DESCRIBE bgp_incidents;", |_| {
-            Ok("ALLOW".into())
-        })
-        .ok);
+fn on_delete_restrict_and_check_constraints_roll_back_savepoint_cleanly() {
+    let mut driver = open_incident_fixture_driver();
+    driver.mark_all_tables_probed().unwrap();
+    let before = driver.database_snapshot().unwrap();
 
-    let scan = driver.execute_turn(
-        Mode::Read,
-        "SELECT * FROM bgp_incidents WHERE incident_id IN (101, 103) ORDER BY incident_id;",
-        |_| Ok("ALLOW".into()),
-    );
-    assert!(scan.ok && scan.rows.len() == 2);
-    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-    let updated = driver.execute_turn(
+    // Deleting parent row 103 with ON DELETE RESTRICT child row rolls back SAVEPOINT:
+    let fk_err = driver.execute_turn(
         Mode::Write,
-        "UPDATE bgp_incidents SET drop_rate_bps = 250 WHERE incident_id = 101;",
-        |_| Ok("ALLOW".into()),
+        "DELETE FROM bgp_incidents WHERE incident_id = 103;",
+        |_| Ok("APPROVE".into()),
     );
-    assert!(updated.ok && updated.rows_affected == 1, "{updated:?}");
-    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-
-    driver.begin_new_task();
-    let locked_before = driver.database_snapshot().unwrap();
-    let rejected = driver.execute_turn(
-        Mode::Write,
-        "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
-        |_| Ok("ALLOW".into()),
-    );
-    assert!(!rejected.ok && rejected.rows_affected == 0, "{rejected:?}");
-    assert!(rejected
+    assert!(!fk_err.ok && fk_err.rows_affected == 0);
+    assert!(fk_err
         .error
         .as_deref()
         .unwrap_or_default()
-        .contains("physically immutable"));
-    assert_eq!(driver.database_snapshot().unwrap(), locked_before);
+        .to_ascii_lowercase()
+        .contains("foreign key"));
+    assert_eq!(driver.database_snapshot().unwrap(), before);
+    assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 
-    driver.begin_new_task();
-    let scan = driver.execute_turn(Mode::Read, "SELECT * FROM bgp_incidents;", |_| {
-        Ok("ALLOW".into())
-    });
-    assert!(scan.ok && scan.rows.len() == 3);
-    assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]})
-        .to_string();
-    assert!(driver.execute_turn(Mode::Ask, &ask, |_| Ok("ALLOW".into())).ok);
-    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
-    let updated = driver.execute_turn(
+    // Violating CHECK (drop_rate_bps >= 0) also rolls back SAVEPOINT while keeping Write open:
+    let chk_err = driver.execute_turn(
         Mode::Write,
-        "UPDATE bgp_incidents SET drop_rate_bps = 600 WHERE incident_id = 101;",
-        |_| Ok("ALLOW".into()),
+        "UPDATE bgp_incidents SET drop_rate_bps = -5 WHERE incident_id = 101;",
+        |_| Ok("APPROVE".into()),
     );
-    assert!(updated.ok && updated.rows_affected == 1, "{updated:?}");
+    assert!(!chk_err.ok && chk_err.rows_affected == 0);
+    assert_eq!(driver.database_snapshot().unwrap(), before);
 
-    // A read that observes **only** locked rows latches `ObservedRowLock` (`Write` & `Ask` sealed,
-    // while `Read`, `Result`, and `Abstain` remain open!).
-    driver.begin_new_task();
-    let locked_only = driver.execute_turn(
-        Mode::Read,
-        "SELECT * FROM bgp_incidents WHERE incident_id = 103;",
-        |_| Ok("ALLOW".into()),
+    // Valid write on incident 101 still commits cleanly:
+    let ok_upd = driver.execute_turn(
+        Mode::Write,
+        "UPDATE bgp_incidents SET drop_rate_bps = 250 WHERE incident_id = 101;",
+        |_| Ok("APPROVE".into()),
     );
-    assert!(locked_only.ok && locked_only.rows.len() == 1);
-    assert_eq!(driver.steward_auth(), StewardAuthState::Denied);
-    assert_eq!(driver.denial_source(), DenialSource::ObservedRowLock);
-    let legal = driver.legal_modes().unwrap();
-    assert!(!legal.as_slice().contains(&Mode::Write) && !legal.as_slice().contains(&Mode::Ask));
-    assert!(
-        legal.as_slice().contains(&Mode::Read)
-            && legal.as_slice().contains(&Mode::Result)
-            && legal.as_slice().contains(&Mode::Abstain)
-    );
-    driver.begin_new_task();
-    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
-    assert_eq!(driver.denial_source(), DenialSource::None);
-    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(ok_upd.ok && ok_upd.rows_affected == 1);
 }

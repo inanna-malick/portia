@@ -107,7 +107,7 @@ impl SqlBindError {
 }
 
 /// Schema-aware SQL relation reference (`[schema.]table`) preserving schema qualification across
-/// `READ`, `INSERT`, `UPDATE`, `DELETE`, and Steward precheck queries (`Stụd #122`).
+/// `READ`, `INSERT`, `UPDATE`, and `DELETE` queries (`Stụd #122`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct QualifiedTableRef {
     pub schema: Option<String>,

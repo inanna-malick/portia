@@ -4,7 +4,7 @@
 use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::protocol::RuntimeProvenance;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, RouteTag, StewardAuthState};
+use portia_core::{Mode, RouteTag, WriteConfirmState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -103,15 +103,15 @@ pub enum SessionRunError {
     },
 }
 
-/// Epoch-aware cycle detector shared across CLI, REPL/TUI, MCP coroutine, and Nursery loops.
+/// Epoch-aware cycle detector shared across CLI, REPL/TUI, JSON-RPC coroutine, and Nursery loops.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnCycleDetector {
-    epoch: Option<(u64, StewardAuthState)>,
+    epoch: Option<(u64, WriteConfirmState)>,
     seen: BTreeMap<(Mode, String), usize>,
 }
 
 impl TurnCycleDetector {
-    /// Clear seen actions after fresh user/Steward clarification input arrives.
+    /// Clear seen actions after fresh user/operator input arrives.
     pub fn new_input(&mut self) {
         self.seen.clear();
     }
@@ -122,16 +122,16 @@ impl TurnCycleDetector {
         self.seen.retain(|(mode, _), _| *mode != Mode::Read);
     }
 
-    /// Observe `(mode, payload)` at `(version, steward_auth)` on `turn`, failing closed on duplicates.
+    /// Observe `(mode, payload)` at `(version, write_confirm)` on `turn`, failing closed on duplicates.
     pub fn observe(
         &mut self,
         mode: Mode,
         payload: &str,
         version: u64,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
         turn: usize,
     ) -> Result<(), SessionRunError> {
-        let current_epoch = (version, steward_auth);
+        let current_epoch = (version, write_confirm);
         if self.epoch != Some(current_epoch) {
             self.seen.clear();
             self.epoch = Some(current_epoch);
@@ -205,7 +205,7 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
             TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
             TypedTurnAction::ProbeSchema { .. }
             | TypedTurnAction::ReadQuery { .. }
-            | TypedTurnAction::AskSteward { .. }
+            | TypedTurnAction::AskUser { .. }
             | TypedTurnAction::WriteMutation { .. } => {
                 serde_json::from_str::<serde_json::Value>(&ev.payload)
                     .unwrap_or_else(|_| serde_json::Value::String(ev.payload.clone()))

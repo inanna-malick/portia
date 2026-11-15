@@ -1,5 +1,5 @@
 #![allow(unused_imports)]
-use super::proptest_model::{arb_driver_test_op, DriverTestOp};
+use super::proptest_model::{arb_driver_test_op, DriverTestOp, WriteDecisionSpec};
 use super::proptest_step_exec::execute_and_verify_op_sequence;
 use proptest::prelude::*;
 
@@ -14,40 +14,39 @@ proptest! {
     }
 
     #[test]
-    fn prop_row_lock_preserves_pending_ask_and_unexecuted_grant_across_exploratory_reads(
+    fn prop_revise_keeps_write_open_while_veto_seals_write_ask_result_until_new_task(
         prefix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
         middle in proptest::collection::vec(arb_driver_test_op(), 0..=6),
         suffix in proptest::collection::vec(arb_driver_test_op(), 0..=8),
     ) {
         let mut ops = prefix;
-        // Motif A: ReadAsk -> ReadDeny (ObservedRowLock) -> ReadAllow MUST preserve PendingAsk
-        // and keep Mode::Write sealed until AskApprove!
         ops.extend([
+            DriverTestOp::SetReadOnly(false),
+            DriverTestOp::SetYolo(false),
             DriverTestOp::BeginNewTask,
             DriverTestOp::ProbeTableAccounts,
-            DriverTestOp::ReadSingleAskRow,
-            DriverTestOp::ReadSingleDenyRow,
-            DriverTestOp::ReadSingleAllowRow,
-            DriverTestOp::WriteUpdateAllowRow,
-            DriverTestOp::AskApprove,
-            DriverTestOp::ReadSingleDenyRow,
-            // Motif B: AskApprove (unexecuted grant) -> ReadDeny MUST keep Mode::Result sealed,
-            // and subsequent ReadAllow MUST restore Granted so WriteUpdateAskRow commits!
-            DriverTestOp::SubmitResultAfterRead,
-            DriverTestOp::ReadSingleAllowRow,
-            DriverTestOp::WriteUpdateAskRow,
+            DriverTestOp::ReadSingleRow101,
+            // Revise keeps Ready -> next Approve commits cleanly!
+            DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Revise },
+            DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Approve },
             DriverTestOp::SubmitResultAfterRead,
         ]);
         ops.extend(middle);
         ops.extend([
+            DriverTestOp::SetReadOnly(false),
+            DriverTestOp::SetYolo(false),
             DriverTestOp::BeginNewTask,
-            DriverTestOp::ReadSingleAskRow,
-            DriverTestOp::SubmitResultAfterRead,
+            DriverTestOp::ProbeTableAccounts,
+            // Veto latches OperatorVetoed -> Write, Ask, Result sealed; Probe, Read, Abstain remain legal!
+            DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Veto },
             DriverTestOp::ProbeTableAudit,
-            DriverTestOp::AskRefuse,
+            DriverTestOp::ReadSingleRow101,
+            DriverTestOp::AskClarifyQuestion,
             DriverTestOp::SubmitResultAfterRead,
-            DriverTestOp::ReadSingleAllowRow,
-            DriverTestOp::SubmitResultAfterRead,
+            DriverTestOp::SubmitAbstain,
+            // BeginNewTask resets WriteConfirmState back to Ready!
+            DriverTestOp::BeginNewTask,
+            DriverTestOp::WriteInsertAuditRow { decision: WriteDecisionSpec::Approve },
         ]);
         ops.extend(suffix);
         execute_and_verify_op_sequence(&ops)?;

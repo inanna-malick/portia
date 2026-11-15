@@ -142,7 +142,13 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
                 || ev.observation.is_chat_continuation());
         if !yielded_without_obs {
             let obs_chunk = ev.observation.format_wire_chunk()?;
-            let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+            let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+            let res = bank_policy.resolve(raw_req);
+            let req = if res == raw_req {
+                raw_req
+            } else {
+                CartridgeBank::Base
+            };
             out.push(EpisodeWireSpan {
                 kind: EpisodeSpanKind::ToolObservation {
                     turn_index: turn_idx,
@@ -151,7 +157,7 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
                 },
                 pen: PenOwner::HarnessPen,
                 requested_bank: req,
-                resolved_bank: bank_policy.resolve(req),
+                resolved_bank: res,
                 producer_bank: None,
                 inferred_mode: Some(ev.observation.mode()),
                 text: obs_chunk.into_string(),
@@ -206,7 +212,13 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
     let mut spans = emit_replay_spans_for_turn(turn_index, mode, plan, payload, bank_policy).to_vec();
     if !matches!(mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation() {
         let obs_chunk = obs.format_wire_chunk()?;
-        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res = bank_policy.resolve(raw_req);
+        let req = if res == raw_req {
+            raw_req
+        } else {
+            CartridgeBank::Base
+        };
         spans.push(EpisodeWireSpan {
             kind: EpisodeSpanKind::ToolObservation {
                 turn_index,
@@ -215,7 +227,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
             },
             pen: PenOwner::HarnessPen,
             requested_bank: req,
-            resolved_bank: bank_policy.resolve(req),
+            resolved_bank: res,
             producer_bank: None,
             inferred_mode: Some(obs.mode()),
             text: obs_chunk.into_string(),

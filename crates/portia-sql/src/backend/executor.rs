@@ -1,5 +1,5 @@
 //! Transaction-level read-only streaming, server-side deadline/cancellation enforcement, and
-//! Steward write governance (`SqlxMultiDbBackend`).
+//! bounded transactional write execution (`SqlxMultiDbBackend`, `<= 350` LOC).
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use portia_core::{StewardAuthState, TableSchema};
+use portia_core::{TableSchema, WriteConfirmState};
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -16,13 +16,13 @@ use sqlx::{Column, Connection as _, Executor, Statement as SqlxStatement};
 use crate::engine::{QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
 
 use super::discovery::discover_all_table_schemas;
-use super::governance::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
 use super::redaction::RedactedDbDisplay;
 use super::row_decode::{
     decode_mysql_row_cells, decode_postgres_row_cells, decode_sqlite_row_cells, LiveSqlxPool,
 };
 use super::sandbox::DbAccessMode;
 use super::target::{validate_readonly_sql, validate_write_sql_qualified, DbTarget, SqlDialectKind};
+use super::write_tx::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
 use super::{
     collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryError,
     ReadonlyQueryOutcome, SqlQueryBudget, SqlStreamLimitHit,
@@ -265,38 +265,34 @@ impl SqlxMultiDbBackend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn execute_guarded_write(
         &self,
         sql: &str,
         target_table: &str,
         write_op: SqlWriteOp,
         max_write_rows: usize,
-        steward_policy_cols: &[String],
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
         cancel_flag: Option<&AtomicBool>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         let expected_ref = QualifiedTableRef::parse_expected(target_table, self.dialect())?;
-        self.execute_guarded_write_qualified(sql, &expected_ref, write_op, max_write_rows, steward_policy_cols, steward_auth, cancel_flag)
+        self.execute_guarded_write_qualified(sql, &expected_ref, write_op, max_write_rows, write_confirm, cancel_flag)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn execute_guarded_write_qualified(
         &self,
         sql: &str,
         expected_ref: &QualifiedTableRef,
         write_op: SqlWriteOp,
         max_write_rows: usize,
-        steward_policy_cols: &[String],
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
         cancel_flag: Option<&AtomicBool>,
     ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
         if self.is_read_only() { return Err(GuardedWriteError::ReadOnlyBackend); }
         let max_write_rows = max_write_rows.min(self.access_mode.max_write_rows());
-        if steward_auth == StewardAuthState::Denied { return Err(GuardedWriteError::StewardDenied); }
+        if write_confirm.is_vetoed() { return Err(GuardedWriteError::OperatorVetoed); }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) { return Err(GuardedWriteError::QueryCancelled); }
-        let (stmt_ref, parsed_op, scope_probe) = validate_write_sql_qualified(self.dialect(), sql, write_op)?;
-        let args = WriteTxArgs { sql, stmt_ref: &stmt_ref, expected_ref, scope_probe: &scope_probe, max_write_rows, policy_cols: steward_policy_cols, auth: steward_auth, cancel_flag };
+        let (stmt_ref, parsed_op, _scope_probe) = validate_write_sql_qualified(self.dialect(), sql, write_op)?;
+        let args = WriteTxArgs { sql, stmt_ref: &stmt_ref, expected_ref, max_write_rows, cancel_flag };
         self.runtime.block_on(async {
             let target_wire = stmt_ref.to_wire_target();
             let (rows_affected, mutated_tables) = match &self.pool {

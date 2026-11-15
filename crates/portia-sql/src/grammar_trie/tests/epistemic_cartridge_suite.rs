@@ -1,0 +1,321 @@
+use portia_core::relay::{
+    GrammarCartridgeSpec, LegalModeSet, PayloadGrammarAutomaton, RelayMachine, RelayPhase,
+    SpanCartridge, PLAN_BODY_SINGLE_LINE_LARK,
+};
+use portia_core::{CartridgeBank, Mode, WriteConfirmState};
+
+use super::{cart_probed, cart_undiscovered, col_new, *};
+
+#[test]
+fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
+    let bgp_schema = TableSchema::new(
+        "bgp_incidents",
+        vec![
+            col_new("incident_id", "INTEGER", true),
+            col_new("drop_rate_bps", "INTEGER", false),
+            col_new("legacy_drop_rate_v1", "INTEGER", false),
+        ],
+    );
+    let audit_schema = TableSchema::new(
+        "bgp_incidents_audit_log",
+        vec![
+            col_new("incident_id", "INTEGER", true),
+            col_new("audit_actor", "TEXT", false),
+        ],
+    );
+    let schemas = vec![bgp_schema, audit_schema];
+
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("expr : or_expr"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("atom_expr : literal_value"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("%ignore /[ \\t\\r\\n]+/"));
+
+    for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
+        assert_eq!(
+            compile_sqlite_lark_grammar_for_schemas(&schemas, unconstrained_mode),
+            GrammarCartridgeSpec::Unconstrained
+        );
+    }
+    assert_eq!(
+        compile_sqlite_lark_grammar_for_schemas(&[], Mode::Read),
+        sealed_mode_empty_payload_spec(Mode::Read)
+    );
+    assert_eq!(
+        compile_portable_lark_grammar_for_schemas(&[], Mode::Write),
+        sealed_mode_empty_payload_spec(Mode::Write)
+    );
+
+    let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
+    else {
+        panic!("expected LarkGrammar for Mode::Probe");
+    };
+    assert!(probe_lark.contains("start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?"));
+    assert!(probe_lark.contains("table_name\t: SCHEMA_TABLE_IDENT"));
+    assert!(probe_lark.contains("bgp_incidents") && probe_lark.contains("bgp_incidents_audit_log"));
+    assert!(!probe_lark.contains('`'));
+
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
+    else {
+        panic!("expected LarkGrammar for Mode::Read");
+    };
+    assert!(read_lark.contains("start: select_stmt \";\"?"));
+    assert!(read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
+    assert!(!read_lark.contains('`'));
+    for col in [
+        "incident_id",
+        "drop_rate_bps",
+        "legacy_drop_rate_v1",
+        "audit_actor",
+    ] {
+        assert!(read_lark.contains(col), "missing column {col}");
+    }
+
+    let clean_schemas: Vec<TableSchema> = schemas
+        .iter()
+        .map(TableSchema::without_quarantined_decoys)
+        .collect();
+    let GrammarCartridgeSpec::LarkGrammar(clean_read_lark) =
+        compile_sqlite_lark_grammar_for_schemas(&clean_schemas, Mode::Read)
+    else {
+        panic!("expected LarkGrammar for cleaned Mode::Read");
+    };
+    assert!(clean_read_lark.contains("column_name\t: SCHEMA_COLUMN_IDENT"));
+    for col in ["incident_id", "drop_rate_bps", "audit_actor"] {
+        assert!(clean_read_lark.contains(col), "missing clean column {col}");
+    }
+    assert!(!clean_read_lark.contains("legacy_drop_rate_v1"));
+
+    let GrammarCartridgeSpec::LarkGrammar(write_lark) =
+        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
+    else {
+        panic!("expected LarkGrammar for Mode::Write");
+    };
+    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\"?"));
+
+    let grammar = LegalModeSet::all();
+    assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
+
+    let mut relay = RelayMachine::new();
+    assert_eq!(
+        relay.active_span_cartridge(&grammar),
+        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+    );
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(
+        relay.active_span_cartridge(&grammar),
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
+                " PROBE]".to_string(),
+                Mode::ALL[1..].iter().map(|m| format!(" {}]", m.as_str())),
+            )),
+        )
+    );
+
+    let restricted = LegalModeSet::new([Mode::Read, Mode::Abstain]);
+    assert_eq!(
+        relay.active_span_cartridge(&restricted),
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
+                " READ]".to_string(),
+                [" ABSTAIN]".to_string()],
+            )),
+        )
+    );
+
+    relay.step_trunk_token(10, " READ]").unwrap();
+    relay.flush_harness_prefill(|_| vec![2]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PlanBody);
+    assert_eq!(
+        relay.active_span_cartridge(&grammar),
+        SpanCartridge::new(
+            CartridgeBank::Base,
+            GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()),
+        )
+    );
+    relay
+        .step_trunk_token(20, " Query bgp_incidents.\n")
+        .unwrap();
+    relay.flush_harness_prefill(|_| vec![3]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PayloadBody);
+    assert_eq!(
+        relay.active_span_cartridge(&grammar),
+        SpanCartridge::new(
+            CartridgeBank::ModePayload(Mode::Read),
+            GrammarCartridgeSpec::Unconstrained,
+        )
+    );
+}
+
+#[test]
+fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly_laws() {
+    let all_tables = vec![
+        "bgp_incidents".to_string(),
+        "bgp_incidents_audit_log".to_string(),
+    ];
+    let bgp_schema = TableSchema::new(
+        "bgp_incidents",
+        vec![
+            col_new("incident_id", "INTEGER", true),
+            col_new("drop_rate_bps", "INTEGER", false),
+            col_new("legacy_drop_rate_decoy", "INTEGER", false),
+        ],
+    );
+    let audit_schema = TableSchema::new(
+        "bgp_incidents_audit_log",
+        vec![
+            col_new("incident_id", "INTEGER", true),
+            col_new("audit_actor", "TEXT", false),
+        ],
+    );
+
+    let unprobed_unknown_catalog = cart_undiscovered(&[]);
+    assert_eq!(
+        unprobed_unknown_catalog.legal_modes(),
+        vec![Mode::Probe, Mode::Ask, Mode::Abstain]
+    );
+    assert_eq!(
+        compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
+        GrammarCartridgeSpec::LarkGrammar("start: \"SHOW TABLES\"i \";\\n</sql>\"".to_string())
+    );
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
+    assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_err());
+
+    let unprobed_with_table_hints = cart_undiscovered(&all_tables);
+    assert_eq!(
+        unprobed_with_table_hints.legal_modes(),
+        vec![Mode::Probe, Mode::Ask, Mode::Abstain]
+    );
+    assert_eq!(
+        compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
+        GrammarCartridgeSpec::LarkGrammar(
+            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"))/"
+                .to_string()
+        )
+    );
+
+    let probed_bgp_only = [bgp_schema.clone()];
+    let partial_probed_cart = cart_probed(&all_tables, &probed_bgp_only);
+    assert_eq!(
+        partial_probed_cart.legal_modes(),
+        vec![
+            Mode::Probe,
+            Mode::Read,
+            Mode::Ask,
+            Mode::Write,
+            Mode::Result,
+            Mode::Abstain,
+        ]
+    );
+    assert_eq!(
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
+        GrammarCartridgeSpec::LarkGrammar(
+            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
+                .to_string()
+        )
+    );
+
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Read).unwrap()
+    else {
+        panic!("expected LarkGrammar for Mode::Read");
+    };
+    assert!(read_lark.contains("start: select_stmt \";\\n</sql>\""));
+    assert!(read_lark.contains("bgp_incidents") && !read_lark.contains("bgp_incidents_audit_log"));
+    for col in ["incident_id", "drop_rate_bps", "legacy_drop_rate_decoy"] {
+        assert!(read_lark.contains(col), "missing probed column {col}");
+    }
+
+    let GrammarCartridgeSpec::LarkGrammar(write_lark) =
+        compile_epistemic_span_grammar(&partial_probed_cart, Mode::Write).unwrap()
+    else {
+        panic!("expected LarkGrammar for Mode::Write");
+    };
+    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
+    assert!(write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log"));
+
+    let both_probed = [bgp_schema, audit_schema];
+    let all_probed_cart = EpistemicSqlGrammarCartridge {
+        catalog: CatalogDiscovery::Discovered {
+            probed: &both_probed,
+        },
+        ..partial_probed_cart
+    };
+    assert_eq!(
+        all_probed_cart.legal_modes(),
+        vec![Mode::Read, Mode::Ask, Mode::Write, Mode::Result, Mode::Abstain]
+    );
+    assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
+
+    // OperatorVetoed seals Write, Ask, and Result while keeping Probe, Read, and Abstain legal!
+    let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
+        write_confirm: WriteConfirmState::OperatorVetoed,
+        ..partial_probed_cart
+    };
+    assert_eq!(
+        vetoed_partial_cart.legal_modes(),
+        vec![Mode::Probe, Mode::Read, Mode::Abstain]
+    );
+    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Probe).is_ok());
+    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Read).is_ok());
+    assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, Mode::Abstain).is_ok());
+    for sealed in [Mode::Write, Mode::Ask, Mode::Result] {
+        assert!(compile_epistemic_span_grammar(&vetoed_partial_cart, sealed).is_err());
+    }
+
+    let vetoed_all_probed_cart = EpistemicSqlGrammarCartridge {
+        write_confirm: WriteConfirmState::OperatorVetoed,
+        ..all_probed_cart
+    };
+    assert_eq!(
+        vetoed_all_probed_cart.legal_modes(),
+        vec![Mode::Read, Mode::Abstain]
+    );
+
+    for user_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
+        let GrammarCartridgeSpec::LarkGrammar(prose_lark) =
+            compile_epistemic_span_grammar(&partial_probed_cart, user_mode).unwrap()
+        else {
+            panic!("expected LarkGrammar for {user_mode:?}");
+        };
+        assert!(prose_lark.lines().next().unwrap().ends_with("\"\\n</to_user>\""));
+    }
+
+    for wc in [WriteConfirmState::Ready, WriteConfirmState::OperatorVetoed] {
+        let ro_cart = EpistemicSqlGrammarCartridge {
+            mutability: SessionMutability::ReadOnly,
+            write_confirm: wc,
+            ..partial_probed_cart
+        };
+        assert!(!ro_cart.legal_modes().contains(&Mode::Write));
+    }
+
+    let mut relay = RelayMachine::new();
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(
+        relay.active_span_cartridge(&unprobed_unknown_catalog),
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
+                " PROBE]".to_string(),
+                [" ASK]".to_string(), " ABSTAIN]".to_string()],
+            )),
+        )
+    );
+    relay.step_trunk_token(5140, " PROBE]").unwrap();
+    relay.flush_harness_prefill(|_| vec![2]).unwrap();
+    relay
+        .step_trunk_token(20, " Discover SQLite catalog tables.\n")
+        .unwrap();
+    relay.flush_harness_prefill(|_| vec![3]).unwrap();
+    assert_eq!(
+        relay.active_span_cartridge(&unprobed_unknown_catalog),
+        SpanCartridge::new(
+            CartridgeBank::ModePayload(Mode::Probe),
+            compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
+        )
+    );
+}

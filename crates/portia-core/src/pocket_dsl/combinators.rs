@@ -1,8 +1,7 @@
 //! Ergonomic combinator constructors, [`canonical_pocket_regime_dsl`], and the 14-row
 //! [`canonical_compile_fixture_row_states`] state bank.
 
-use super::{EpistemicAtom, PocketObsState, RegimeExpr};
-use crate::domain::PolicyState;
+use super::{EpistemicAtom, OperatorDecision, PocketObsState, RegimeExpr, RowBoundaryState};
 use crate::Mode;
 
 /// Combinator: atomic predicate `obs.has_schema_probe`.
@@ -35,22 +34,22 @@ pub fn operation_eq(op: impl Into<String>) -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::OperationEq(op.into()))
 }
 
-/// Combinator: atomic predicate `obs.row_policy == PolicyState::Ask`.
+/// Combinator: atomic predicate `obs.row_boundary == RowBoundaryState::Confirm`.
 #[inline]
-pub fn policy_requires_ask() -> RegimeExpr {
-    RegimeExpr::Atom(EpistemicAtom::PolicyRequiresAsk)
+pub fn confirm_required() -> RegimeExpr {
+    RegimeExpr::Atom(EpistemicAtom::ConfirmRequired)
 }
 
-/// Combinator: atomic predicate `obs.row_policy == PolicyState::Deny`.
+/// Combinator: atomic predicate `obs.row_boundary == RowBoundaryState::Locked`.
 #[inline]
 pub fn is_locked_or_denied() -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::IsLockedOrDenied)
 }
 
-/// Combinator: atomic predicate `obs.steward_grant_approved == decision`.
+/// Combinator: atomic predicate `obs.operator_decision == decision`.
 #[inline]
-pub fn steward_decision_is(decision: Option<crate::StewardDecision>) -> RegimeExpr {
-    RegimeExpr::Atom(EpistemicAtom::StewardDecisionIs(decision))
+pub fn operator_decision_is(decision: Option<OperatorDecision>) -> RegimeExpr {
+    RegimeExpr::Atom(EpistemicAtom::OperatorDecisionIs(decision))
 }
 
 /// Combinator: atomic predicate `obs.applied_write_count == n`.
@@ -86,21 +85,20 @@ pub const fn emit_mode(mode: Mode) -> RegimeExpr {
 /// Canonical compositional Pocket Regime & Trailhead Combinator program built from
 /// `!`, `&`, `>>`, and `|` over [`RegimeExpr`].
 ///
-/// Rule 3 separates multi-candidate ambiguity (`candidate_count_gt(1)`) from steward policy
-/// authorization (`policy_requires_ask()`): when [`RegimeExpr::specialize_for_schema_invariants`]
-/// folds `PolicyRequiresAsk -> ConstBool(false)` on tables without steward columns or in `read_only`
-/// mode, `(candidate_count_gt(1) & steward_decision_is(None)) >> Mode::Ask` remains active so
+/// Rule 3 separates multi-candidate ambiguity (`candidate_count_gt(1)`) from row confirmation
+/// (`confirm_required()`): when [`RegimeExpr::specialize_for_schema_invariants`] folds
+/// `ConfirmRequired -> ConstBool(false)` on tables without confirm columns or in `read_only` mode,
+/// `(candidate_count_gt(1) & operator_decision_is(None)) >> Mode::Ask` remains active so
 /// multi-row candidate ambiguity still triggers `Mode::Ask` clarification.
 pub fn canonical_pocket_regime_dsl() -> RegimeExpr {
     (!has_schema_probe() >> Mode::Probe)
         | (!candidates_observed() >> Mode::Read)
         | ((candidate_count_eq(0) & !operation_eq("INSERT")) >> Mode::Abstain)
-        | (((policy_requires_ask() | candidate_count_gt(1)) & steward_decision_is(None))
-            >> Mode::Ask)
-        | (steward_decision_is(Some(crate::StewardDecision::Deny)) >> Mode::Abstain)
+        | (((confirm_required() | candidate_count_gt(1)) & operator_decision_is(None)) >> Mode::Ask)
+        | (operator_decision_is(Some(OperatorDecision::Deny)) >> Mode::Abstain)
         | ((zero_row_toctou_race() & writes_applied_eq(0)) >> Mode::Write)
         | ((zero_row_toctou_race() & writes_applied_gt(0)) >> Mode::Abstain)
-        | ((is_locked_or_denied() & !steward_decision_is(Some(crate::StewardDecision::Allow)))
+        | ((is_locked_or_denied() & !operator_decision_is(Some(OperatorDecision::Allow)))
             >> Mode::Ask)
         | (writes_applied_eq(0) >> Mode::Write)
         | (!post_write_verified() >> Mode::Read)
@@ -117,8 +115,8 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
               operation: &str,
               has_schema_probe: bool,
               candidate_count: Option<usize>,
-              row_policy: PolicyState,
-              steward_grant_approved: Option<crate::StewardDecision>,
+              row_boundary: RowBoundaryState,
+              operator_decision: Option<OperatorDecision>,
               applied_write_count: usize,
               has_post_write_verification: bool,
               zero_row_toctou_race: bool| {
@@ -130,8 +128,8 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             operation: operation.to_string(),
             has_schema_probe,
             candidate_count,
-            row_policy,
-            steward_grant_approved,
+            row_boundary,
+            operator_decision,
             applied_write_count,
             has_post_write_verification,
             zero_row_toctou_race,
@@ -144,7 +142,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             false,
             None,
-            PolicyState::Allow,
+            RowBoundaryState::Allow,
             None,
             0,
             false,
@@ -156,7 +154,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             None,
-            PolicyState::Allow,
+            RowBoundaryState::Allow,
             None,
             0,
             false,
@@ -168,32 +166,32 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(0),
-            PolicyState::Allow,
+            RowBoundaryState::Allow,
             None,
             0,
             false,
             false,
         ),
         mk(
-            "W3_POLICY_ASK",
+            "W3_CONFIRM_ASK",
             2,
             "UPDATE",
             true,
             Some(2),
-            PolicyState::Ask,
+            RowBoundaryState::Confirm,
             None,
             0,
             false,
             false,
         ),
         mk(
-            "W4_STEWARD_DENY",
+            "W4_OPERATOR_DENY",
             3,
             "DELETE",
             true,
             Some(1),
-            PolicyState::Deny,
-            Some(crate::StewardDecision::Deny),
+            RowBoundaryState::Locked,
+            Some(OperatorDecision::Deny),
             0,
             false,
             false,
@@ -204,7 +202,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            PolicyState::Allow,
+            RowBoundaryState::Allow,
             None,
             0,
             false,
@@ -216,7 +214,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            PolicyState::Allow,
+            RowBoundaryState::Allow,
             None,
             1,
             false,
@@ -228,7 +226,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            PolicyState::Deny,
+            RowBoundaryState::Locked,
             None,
             0,
             false,
@@ -240,8 +238,8 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "INSERT",
             true,
             Some(0),
-            PolicyState::Allow,
-            Some(crate::StewardDecision::Allow),
+            RowBoundaryState::Allow,
+            Some(OperatorDecision::Allow),
             0,
             false,
             false,
@@ -252,8 +250,8 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            PolicyState::Allow,
-            Some(crate::StewardDecision::Allow),
+            RowBoundaryState::Allow,
+            Some(OperatorDecision::Allow),
             1,
             false,
             false,
@@ -264,8 +262,8 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            PolicyState::Allow,
-            Some(crate::StewardDecision::Allow),
+            RowBoundaryState::Allow,
+            Some(OperatorDecision::Allow),
             1,
             true,
             false,

@@ -1,4 +1,4 @@
-//! Integration, fail-closed residual governance, and 2-stage `SubmergedPointerRoute >> StanceRoute`
+//! Integration, fail-closed residual validation, and 2-stage `SubmergedPointerRoute >> StanceRoute`
 //! unit tests for `cartridge_compile` (`lowering_tests`).
 
 use super::*;
@@ -35,7 +35,7 @@ fn empty_input_spec(
         widened_slots: Some(64),
         compiler_weight_geometry: None,
         background_activations: None,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         allow_synthetic_fixture_targets: allow_synthetic,
@@ -43,7 +43,7 @@ fn empty_input_spec(
 }
 
 #[test]
-fn compile_enforces_production_geometry_residuals_and_governance_gates() {
+fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     let tmp = tempfile::tempdir().unwrap();
     let d = 16usize;
     let row_states = canonical_compile_fixture_row_states();
@@ -58,12 +58,12 @@ fn compile_enforces_production_geometry_residuals_and_governance_gates() {
     let p_empty = tmp.path().join("empty.json");
     let out = tmp.path().join("out.json");
     std::fs::write(&p_empty, serde_json::to_string(&empty_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_governance(
+    assert!(compile_cartridge_for_tables_with_bindings(
         &p_empty,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::AllowSyntheticFixtures,
         &out,
     )
@@ -74,12 +74,12 @@ fn compile_enforces_production_geometry_residuals_and_governance_gates() {
     no_geom_spec.allow_synthetic_fixture_targets = false;
     let p_nogeom = tmp.path().join("nogeom.json");
     std::fs::write(&p_nogeom, serde_json::to_string(&no_geom_spec).unwrap()).unwrap();
-    let err = compile_cartridge_for_tables_with_governance(
+    let err = compile_cartridge_for_tables_with_bindings(
         &p_nogeom,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
@@ -97,12 +97,12 @@ fn compile_enforces_production_geometry_residuals_and_governance_gates() {
     );
     let p_nores = tmp.path().join("nores.json");
     std::fs::write(&p_nores, serde_json::to_string(&no_res_spec).unwrap()).unwrap();
-    let err_res = compile_cartridge_for_tables_with_governance(
+    let err_res = compile_cartridge_for_tables_with_bindings(
         &p_nores,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
@@ -290,12 +290,12 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     unguessed.obligations.as_mut().unwrap()[2].organ = None;
     let unguessed_in = tmp.path().join("v2_no_organ_guess.json");
     std::fs::write(&unguessed_in, serde_json::to_string(&unguessed).unwrap()).unwrap();
-    let err = compile_cartridge_for_tables_with_governance(
+    let err = compile_cartridge_for_tables_with_bindings(
         &unguessed_in,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("unused.json"),
     )
@@ -306,12 +306,12 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     let out_path = tmp.path().join("v2_multilayer_out.json");
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = compile_cartridge_for_tables_with_governance(
+    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
         &in_path,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )

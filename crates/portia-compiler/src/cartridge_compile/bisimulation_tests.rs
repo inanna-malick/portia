@@ -108,7 +108,7 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
         mode_target_vectors: None,
         payload_target_vectors: None,
         allow_synthetic_fixture_targets: false,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         capture_row_banks: Vec::new(),
@@ -128,7 +128,7 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
         None,
         Some(&reg_path),
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .unwrap();

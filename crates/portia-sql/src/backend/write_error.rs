@@ -1,8 +1,6 @@
 //! Closed algebraic error domains (`ReadonlyQueryError`, `GuardedWriteError`) for
 //! [`super::SqlxMultiDbBackend`].
 
-use portia_core::StewardAuthState;
-
 use crate::engine::{SqlAstError, SqlObjectNameError};
 
 /// Closed error algebra for read-only query validation, streaming budgets, and cancellation.
@@ -22,13 +20,13 @@ pub enum ReadonlyQueryError {
     Internal(String),
 }
 
-/// Closed error algebra for transaction-level Steward write governance and row-cap enforcement.
+/// Closed error algebra for transaction-level write execution and `max_write_rows` enforcement.
 #[derive(Debug, thiserror::Error)]
 pub enum GuardedWriteError {
     #[error("ReadOnlyBackend: write refused on read-only database")]
     ReadOnlyBackend,
-    #[error("StewardDenied: write refused after Steward DENY")]
-    StewardDenied,
+    #[error("OperatorVetoed: write refused after operator Veto")]
+    OperatorVetoed,
     #[error("InvalidWriteSQL: {0}")]
     InvalidWriteSql(String),
     #[error(
@@ -38,25 +36,11 @@ pub enum GuardedWriteError {
         affected: usize,
         max_write_rows: usize,
     },
-    #[error("StewardRowDenied: write touches DENY-governed row in `{table}`")]
-    StewardRowDenied { table: String },
-    #[error(
-        "StewardApprovalRequired: write touches ASK-governed row in `{table}` (auth={})",
-        auth.as_wire_str()
-    )]
-    StewardApprovalRequired {
-        table: String,
-        auth: StewardAuthState,
-    },
-    #[error(
-        "StewardUnsupportedMultiTableWrite: multi-table UPDATE/DELETE is not permitted on Steward-governed table `{table}`"
-    )]
-    StewardUnsupportedMultiTableWrite { table: String },
     #[error("SQLQueryCancelled: interrupted by cancel_flag")]
     QueryCancelled,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
-    #[error("internal write governance error: {0}")]
+    #[error("internal write execution error: {0}")]
     Internal(String),
 }
 

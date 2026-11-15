@@ -218,12 +218,18 @@ impl Circuit {
 
     fn try_set_single_leaf_name(&mut self, label: &str) -> bool {
         match self {
-            Self::Wire(leaf) if leaf.leaf_name.is_none() => {
-                leaf.leaf_name = Some(label.to_string());
-                true
+            Self::Wire(leaf) => {
+                if leaf.leaf_name.is_none() {
+                    leaf.leaf_name = Some(label.to_string());
+                    true
+                } else {
+                    false
+                }
             }
             Self::Mounted { inner, .. } => inner.try_set_single_leaf_name(label),
-            _ => false,
+            Self::Parallel(_, _) | Self::Seq(_, _) | Self::Inhibit { .. } | Self::Scoped { .. } => {
+                false
+            }
         }
     }
 

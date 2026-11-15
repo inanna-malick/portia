@@ -3,23 +3,26 @@
 //!    healing, SQL quotes/comments/dollar-quotes (`''`, `'abc\'`, `"col</sql>"`, `-- </sql>\n`,
 //!    `/* </sql> */`), JSON even/odd backslash runs (`\"`, `\\"`, `\\\"`), and `{` prose in `Mode::Ask`.
 //! 2. Exact parity between live `RelayMachine`, `emit_replay_spans_for_episode`,
-//!    `partition_calibration_prefix_wire`, and `WorkerRequest::Prefill` JSON-RPC round-trips (`<= 350` LOC).
+//!    typed `CalibrationHistoryEntry` capture prefill, and `WorkerRequest::Prefill` JSON-RPC round-trips (`<= 350` LOC).
 
+mod common;
+
+use common::{RecordedOp, ScriptedWorker};
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
     TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO,
     TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE,
 };
 use portia_core::relay::{
-    has_completed_close_tag_outside_literals, normalize_lotl_wire_chunk, sql_has_unclosed_quote,
     BankResolutionPolicy, RelayMachine, RelayPhase, UnconstrainedGrammarCartridge,
 };
-use portia_core::{KvPrefillDisposition, LotlNormalizedWireChunk, Mode};
+use portia_core::{KvPrefillDisposition, Mode};
 use portia_runtime::{
-    emit_replay_spans_for_completed_turn, emit_replay_spans_for_episode,
-    format_lotl_user_prompt_envelope, partition_calibration_prefix_wire,
-    partition_user_prompt_prefill_spans, validate_alternating_chatml_roles, EpisodeObservation,
-    ObservationWireChunk, SessionEvent, WorkerRequest,
+    drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_completed_turn,
+    emit_replay_spans_for_episode, format_lotl_user_prompt_envelope,
+    validate_alternating_chatml_roles, CalibrationHistoryEntry, CalibrationPlanMode,
+    CaptureRequest, EpisodeObservation, ForcedPayloadSpec, ObservationWireChunk, SessionEvent,
+    WorkerRequest,
 };
 use proptest::prelude::*;
 
@@ -280,66 +283,60 @@ proptest! {
         let full_dialogue = format!("{rpc_roundtrip_concat}<|im_start|>user\nfollowup<|im_end|>\n");
         validate_alternating_chatml_roles(&full_dialogue).unwrap();
 
-        // Differential parity: `partition_calibration_prefix_wire` on the completed episode wire
-        // must produce identical `(resolved_bank, pen, kv_disposition, text)` chunks!
-        let cal_chunks = partition_calibration_prefix_wire(
-            &rpc_roundtrip_concat,
-            KvPrefillDisposition::ResetSessionKv,
-            &policy,
-        );
-        prop_assert_eq!(cal_chunks.len(), ep_spans.len());
-        for (cal, ep) in cal_chunks.iter().zip(ep_spans.iter()) {
-            prop_assert_eq!(cal.resolved_bank, ep.resolved_bank);
-            prop_assert_eq!(cal.pen, ep.pen);
-            prop_assert_eq!(cal.chunk.as_str(), ep.text.as_str());
+        // Differential parity: typed `&[CalibrationHistoryEntry]` capture prefill emits the
+        // exact same `(resolved_bank, pen, text)` prefill sequence as `emit_replay_spans_for_episode`!
+        if matches!(fine.mode, Mode::Probe | Mode::Read | Mode::Ask | Mode::Write) {
+            let prefix_events = &events[..1];
+            let prefix_ep_spans = emit_replay_spans_for_episode(
+                0,
+                &prompt,
+                KvPrefillDisposition::ResetSessionKv,
+                prefix_events,
+                &policy,
+            ).unwrap();
+            let history = [
+                CalibrationHistoryEntry::UserPrompt(prompt.clone()),
+                CalibrationHistoryEntry::AssistantTurn {
+                    mode: fine.mode,
+                    plan: fine.plan.clone(),
+                    payload: fine.payload.clone(),
+                },
+                CalibrationHistoryEntry::ToolObs(prefix_events[0].observation.format_wire_chunk().unwrap()),
+            ];
+            let mut cal_worker = ScriptedWorker::new(policy.clone());
+            drive_teacher_forced_or_on_policy_capture_turn(
+                &mut cal_worker,
+                1,
+                &history,
+                Mode::Result,
+                CalibrationPlanMode::TeacherForced {
+                    plan_line: "Finish.".to_string(),
+                    plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],
+                },
+                ForcedPayloadSpec::PreTokenized {
+                    body_tokens: vec![(7001, "{\"ok\":true}".to_string())],
+                    close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".to_string()), (8001, "</to_user>".to_string())],
+                },
+                &CaptureRequest::none(),
+            ).unwrap();
+            let prefix_prefills: Vec<_> = cal_worker
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    RecordedOp::Prefill { bank, pen, text, .. } => Some((*bank, *pen, text.as_str())),
+                    RecordedOp::ResetSession
+                    | RecordedOp::ResetTaskState
+                    | RecordedOp::SampleToken { .. }
+                    | RecordedOp::ConsumeToken { .. } => None,
+                })
+                .take(prefix_ep_spans.len())
+                .collect();
+            prop_assert_eq!(prefix_prefills.len(), prefix_ep_spans.len());
+            for ((cal_bank, cal_pen, cal_text), ep) in prefix_prefills.into_iter().zip(prefix_ep_spans.iter()) {
+                prop_assert_eq!(cal_bank, ep.resolved_bank);
+                prop_assert_eq!(cal_pen, ep.pen);
+                prop_assert_eq!(cal_text, ep.text.as_str());
+            }
         }
     }
-}
-
-#[test]
-fn deterministic_regressions_schema_trailing_newline_ask_brace_prose_and_sql_backslash_quote() {
-    // 1. SQLite `'abc\'` closes the single-quoted literal (backslash does NOT escape `'` in SQL!):
-    assert!(!sql_has_unclosed_quote("SELECT 'abc\\'"));
-    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read));
-
-    // 2. Seam A1a: `<schema>...</schema>\n` prompt partition preserves `\n` across JSON-RPC serde:
-    let policy = BankResolutionPolicy::AllRequestedMounted;
-    let prompt = "<schema>CREATE TABLE t(id INT);</schema>\n";
-    let parts = partition_user_prompt_prefill_spans(prompt, KvPrefillDisposition::ResetSessionKv, &policy);
-    let rebuilt: String = parts
-        .iter()
-        .map(|p| {
-            let j = serde_json::to_string(&p.chunk).unwrap();
-            serde_json::from_str::<LotlNormalizedWireChunk>(&j).unwrap().into_inner()
-        })
-        .collect();
-    assert_eq!(rebuilt, format_lotl_user_prompt_envelope(prompt));
-
-    // 3. Seam A1b: `<tool_response>` inside assistant SQL/prose is NEVER rewritten by `normalize_lotl_wire_chunk`:
-    let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1, \"a\": 2}\n</tool_response>';\n";
-    assert_eq!(normalize_lotl_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
-
-    // 4. Seam A1c: `Mode::Ask` prose starting with `{` + inch-mark `"` closes and parses cleanly,
-    //    while non-JSON `{...` in `Mode::Result`/`Mode::Abstain` closes at `</to_user>` without
-    //    hanging and fails closed at `TypedTurnAction::parse_for_mode`:
-    let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
-    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
-    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
-    assert!(portia_core::relay::TypedTurnAction::parse_for_mode(
-        Mode::Result,
-        "{Summary}: 24\" rack offline",
-    )
-    .is_err());
-    // While actual JSON in `Mode::Ask` with unclosed string or `\"` before `</to_user>` stays masked:
-    let ask_json_masked = "{\"select\":\"Allow \\\"</to_user>\\\"?\",\"options\":[\"ALLOW\",\"DENY\"]}\n</to_user>";
-    let completed = drive_relay_with_chunking(
-        Mode::Ask,
-        "Ask operator. ",
-        "{\"select\":\"Allow \\\"</to_user>\\\"?\",\"options\":[\"ALLOW\",\"DENY\"]}",
-        false,
-        &[],
-        &[15, 24],
-    );
-    assert!(ask_json_masked.starts_with(&completed.payload));
-    assert_eq!(completed.plan, "Ask operator. ");
 }

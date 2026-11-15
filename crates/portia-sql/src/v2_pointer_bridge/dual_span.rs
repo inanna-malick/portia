@@ -49,7 +49,7 @@ pub struct PerModeThinkAndSqlPrograms {
     pub think_program: Circuit,
     pub payload_program: Circuit,
     pub payload_handles: SqlBridgeHandles,
-    pub user_governance_stamp: Locus,
+    pub user_boundary_stamp: Locus,
     pub think_cursor: Locus,
 }
 
@@ -154,7 +154,7 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
     config.validate()?;
     let _ = plan_guard;
     let payload_handles = SqlBridgeHandles::mint();
-    let user_governance_stamp = Locus::new();
+    let user_boundary_stamp = Locus::new();
     let think_cursor = Locus::new();
     let mode_bank = CartridgeBank::ModePayload(config.read_mode);
     let think_span = HostSpan::dynamic_bank(mode_bank);
@@ -176,11 +176,11 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
         .and(
             think_bus
                 .stamp(
-                    EpistemicAxis::Governance,
-                    user_governance_stamp,
+                    EpistemicAxis::Boundary,
+                    user_boundary_stamp,
                     config.write_asid_angle,
                 )
-                .named("stamp_governance"),
+                .named("stamp_boundary"),
         )
         .mounted_on(HostSpan::permanent_static());
     let think_dyn = think_bus
@@ -194,7 +194,7 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
             think_bus
                 .try_read(
                     EpistemicAxis::Provenance
-                        - 0.5 * EpistemicAxis::Governance
+                        - 0.5 * EpistemicAxis::Boundary
                         - 0.5 * EpistemicAxis::Verification,
                     think_cursor,
                     config.read_asid_angle,
@@ -241,7 +241,7 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
         think_program,
         payload_program,
         payload_handles,
-        user_governance_stamp,
+        user_boundary_stamp,
         think_cursor,
     })
 }
