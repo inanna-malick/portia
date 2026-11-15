@@ -2,8 +2,8 @@
 //! canonical `capture_sha256` digest computation (`cartridge_compile::sidecar_hydration`).
 
 use super::{BackgroundActivationsSpec, CompileCartridgeInputSpec};
-use crate::numerics::activation_sidecar::read_activation_sidecar;
-use crate::wire_layer::LayerMap;
+use crate::numerics::activation_sidecar::{canonicalize_zero_f64, read_activation_sidecar};
+use crate::wire_layer::{parse_canonical_layer_key, LayerMap};
 use anyhow::{bail, Context, Result};
 use portia_core::LayerIndex;
 use sha2::{Digest, Sha256};
@@ -14,23 +14,58 @@ fn parse_layer_suffix(tensor_name: &str, prefix: &str, sidecar_path: &Path) -> R
     let raw = tensor_name.strip_prefix(prefix).ok_or_else(|| {
         anyhow::anyhow!("internal prefix mismatch on {tensor_name:?}")
     })?;
-    let idx = raw.parse::<usize>().with_context(|| {
-        format!(
-            "non-numeric layer suffix in tensor `{tensor_name}` of activation sidecar {}",
+    parse_canonical_layer_key(raw).map_err(|reason| {
+        anyhow::anyhow!(
+            "invalid layer suffix in tensor `{tensor_name}` of activation sidecar {}: {reason}",
             sidecar_path.display()
         )
-    })?;
-    Ok(LayerIndex::new(idx))
+    })
 }
 
-/// Resolve `spec.activations_safetensors` (relative to `input_json.parent()`) and hydrate empty
-/// inline `activations`, `residuals`, and `background_activations` maps fail-closed.
+fn canonicalize_rows_in_place(label: &str, rows: &mut [Vec<f64>]) -> Result<()> {
+    for (r_idx, row) in rows.iter_mut().enumerate() {
+        for (c_idx, v) in row.iter_mut().enumerate() {
+            if !v.is_finite() {
+                bail!("non-finite activation value at ({r_idx}, {c_idx}) in `{label}`");
+            }
+            *v = canonicalize_zero_f64(*v);
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_capture_matrices_in_place(spec: &mut CompileCartridgeInputSpec) -> Result<()> {
+    for (lk, rows) in &mut spec.activations {
+        canonicalize_rows_in_place(&format!("activations.{lk}"), rows)?;
+    }
+    if let Some(ref mut res_map) = spec.residuals {
+        for (lk, rows) in res_map {
+            canonicalize_rows_in_place(&format!("residuals.{lk}"), rows)?;
+        }
+    }
+    match spec.background_activations {
+        Some(BackgroundActivationsSpec::ByLayer(ref mut bg_map)) => {
+            for (lk, rows) in bg_map {
+                canonicalize_rows_in_place(&format!("background_activations.{lk}"), rows)?;
+            }
+        }
+        Some(BackgroundActivationsSpec::Flat(ref mut rows)) => {
+            canonicalize_rows_in_place("background_activations", rows)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Resolve `spec.activations_safetensors` (relative to `input_json.parent()`), hydrate empty
+/// inline `activations`, `residuals`, and `background_activations` maps fail-closed, and
+/// canonicalize `-0.0 -> +0.0` across all capture matrices.
 pub(crate) fn hydrate_sql_sidecar_if_present(
     spec: &mut CompileCartridgeInputSpec,
     input_json: &Path,
 ) -> Result<()> {
     let Some(ref rel_or_abs) = spec.activations_safetensors else {
-        return Ok(());
+        return canonicalize_capture_matrices_in_place(spec);
     };
     let sidecar_path = if rel_or_abs.is_relative() {
         match input_json.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -56,11 +91,9 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
 
     for (name, rows) in tensors {
         if name.starts_with("activations.") {
-            let lk = parse_layer_suffix(&name, "activations.", &sidecar_path)?;
-            sc_act.insert(lk, rows);
+            sc_act.insert(parse_layer_suffix(&name, "activations.", &sidecar_path)?, rows);
         } else if name.starts_with("residuals.") {
-            let lk = parse_layer_suffix(&name, "residuals.", &sidecar_path)?;
-            sc_res.insert(lk, rows);
+            sc_res.insert(parse_layer_suffix(&name, "residuals.", &sidecar_path)?, rows);
         } else if name.starts_with("background_activations.") {
             let lk = parse_layer_suffix(&name, "background_activations.", &sidecar_path)?;
             sc_bg_layers.insert(lk, rows);
@@ -101,6 +134,15 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
             spec.background_activations = Some(BackgroundActivationsSpec::Flat(flat));
         }
     }
+    canonicalize_capture_matrices_in_place(spec)
+}
+
+fn ensure_row_dims(label: &str, rows: &[Vec<f64>], d: usize) -> Result<()> {
+    for (r_idx, row) in rows.iter().enumerate() {
+        if row.len() != d {
+            bail!("{label} row {r_idx} hidden_dim mismatch: expected {d}, got {}", row.len());
+        }
+    }
     Ok(())
 }
 
@@ -110,108 +152,98 @@ pub(crate) fn validate_hydrated_capture_dimensions(
     d: usize,
     input_json: &Path,
 ) -> Result<()> {
+    let src = input_json.display();
     for (lk, rows) in &spec.activations {
         if rows.is_empty() {
-            bail!(
-                "empty activation matrix at layer {lk} in {}",
-                input_json.display()
-            );
+            bail!("empty activation matrix at layer {lk} in {src}");
         }
-        for (r_idx, row) in rows.iter().enumerate() {
-            if row.len() != d {
-                bail!(
-                    "activation hidden_dim mismatch at layer {lk} row {r_idx} in {}: expected {d}, got {}",
-                    input_json.display(),
-                    row.len()
-                );
-            }
-        }
+        ensure_row_dims(&format!("activation at layer {lk} in {src}"), rows, d)?;
     }
     if let Some(ref res_map) = spec.residuals {
         for (lk, res_rows) in res_map {
             let act_rows = spec.activations.get(lk).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`residuals` has layer {lk} missing from `activations` in {}",
-                    input_json.display()
-                )
+                anyhow::anyhow!("`residuals` has layer {lk} missing from `activations` in {src}")
             })?;
             if res_rows.len() != act_rows.len() {
                 bail!(
-                    "`residuals` row count ({}) != `activations` row count ({}) at layer {lk} in {}",
+                    "`residuals` row count ({}) != `activations` row count ({}) at layer {lk} in {src}",
                     res_rows.len(),
                     act_rows.len(),
-                    input_json.display()
                 );
             }
-            for (r_idx, row) in res_rows.iter().enumerate() {
-                if row.len() != d {
-                    bail!(
-                        "residual hidden_dim mismatch at layer {lk} row {r_idx} in {}: expected {d}, got {}",
-                        input_json.display(),
-                        row.len()
-                    );
-                }
-            }
+            ensure_row_dims(&format!("residual at layer {lk} in {src}"), res_rows, d)?;
         }
     }
     match spec.background_activations {
         Some(BackgroundActivationsSpec::ByLayer(ref bg_map)) => {
             for (lk, rows) in bg_map {
-                for (r_idx, row) in rows.iter().enumerate() {
-                    if row.len() != d {
-                        bail!(
-                            "background_activations hidden_dim mismatch at layer {lk} row {r_idx}: expected {d}, got {}",
-                            row.len()
-                        );
-                    }
-                }
+                ensure_row_dims(&format!("background_activations at layer {lk}"), rows, d)?;
             }
         }
         Some(BackgroundActivationsSpec::Flat(ref rows)) => {
-            for (r_idx, row) in rows.iter().enumerate() {
-                if row.len() != d {
-                    bail!(
-                        "background_activations flat row {r_idx} hidden_dim mismatch: expected {d}, got {}",
-                        row.len()
-                    );
-                }
-            }
+            ensure_row_dims("background_activations flat", rows, d)?;
         }
         None => {}
     }
     Ok(())
 }
 
-fn feed_matrix_f64(hasher: &mut Sha256, rows: &[Vec<f64>]) {
+fn feed_matrix_f64(hasher: &mut Sha256, label: &str, rows: &[Vec<f64>]) -> Result<()> {
     hasher.update((rows.len() as u64).to_le_bytes());
-    for row in rows {
+    for (r_idx, row) in rows.iter().enumerate() {
         hasher.update((row.len() as u64).to_le_bytes());
-        for &v in row {
-            let bits = if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
-            hasher.update(bits.to_le_bytes());
+        for (c_idx, &v) in row.iter().enumerate() {
+            if !v.is_finite() {
+                bail!("non-finite activation value at ({r_idx}, {c_idx}) in `{label}`");
+            }
+            hasher.update(canonicalize_zero_f64(v).to_le_bytes());
         }
     }
+    Ok(())
 }
 
-fn feed_layer_map_f64(hasher: &mut Sha256, tag: &[u8], map: &LayerMap<Vec<Vec<f64>>>) {
+fn feed_layer_map_f64(
+    hasher: &mut Sha256,
+    tag: &[u8],
+    label: &str,
+    map: &LayerMap<Vec<Vec<f64>>>,
+) -> Result<()> {
     hasher.update(tag);
     hasher.update((map.len() as u64).to_le_bytes());
     for (lk, rows) in map {
         hasher.update((lk.get() as u64).to_le_bytes());
-        feed_matrix_f64(hasher, rows);
+        feed_matrix_f64(hasher, &format!("{label}.{lk}"), rows)?;
+    }
+    Ok(())
+}
+
+fn canonicalize_json_numbers(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {}
+        serde_json::Value::Number(n) => {
+            if !n.is_i64() && !n.is_u64() && n.as_f64() == Some(0.0) {
+                *n = serde_json::Number::from_f64(0.0).expect("0.0 is finite JSON number");
+            }
+        }
+        serde_json::Value::Array(arr) => arr.iter_mut().for_each(canonicalize_json_numbers),
+        serde_json::Value::Object(map) => map.values_mut().for_each(canonicalize_json_numbers),
     }
 }
 
 /// Compute a representation-invariant `SHA-256` over `spec`'s non-matrix metadata JSON plus raw
-/// IEEE-754 `f64` matrix bytes (`O(1)` `mem::take` swap; zero ASCII float formatting, 100% bit-exact
-/// between inline JSON and `.safetensors` sidecars).
-pub(crate) fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) -> Result<String> {
+/// IEEE-754 `f64` matrix bytes (`O(1)` `mem::take` swap; canonicalizes `-0.0 -> +0.0` across both
+/// metadata vectors and activation matrices, rejecting `NaN`/`±Inf` fail-closed).
+pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) -> Result<String> {
+    canonicalize_capture_matrices_in_place(spec)?;
     let acts = std::mem::take(&mut spec.activations);
     let res = spec.residuals.take();
     let bg = spec.background_activations.take();
     let sc_path = spec.activations_safetensors.take();
 
-    let meta_result = serde_json::to_vec(spec);
+    let meta_result = serde_json::to_value(&*spec).and_then(|mut v| {
+        canonicalize_json_numbers(&mut v);
+        serde_json::to_vec(&v)
+    });
 
     spec.activations = acts;
     spec.residuals = res;
@@ -223,20 +255,89 @@ pub(crate) fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputS
     hasher.update(b"portia_capture_v2_canonical\0");
     hasher.update((meta_bytes.len() as u64).to_le_bytes());
     hasher.update(&meta_bytes);
-    feed_layer_map_f64(&mut hasher, b"activations\0", &spec.activations);
+    feed_layer_map_f64(&mut hasher, b"activations\0", "activations", &spec.activations)?;
     match spec.residuals {
-        Some(ref r_map) if !r_map.is_empty() => feed_layer_map_f64(&mut hasher, b"residuals_some\0", r_map),
+        Some(ref r_map) if !r_map.is_empty() => {
+            feed_layer_map_f64(&mut hasher, b"residuals_some\0", "residuals", r_map)?;
+        }
         Some(_) | None => hasher.update(b"residuals_none\0"),
     }
     match spec.background_activations {
         Some(BackgroundActivationsSpec::ByLayer(ref b_map)) => {
-            feed_layer_map_f64(&mut hasher, b"bg_by_layer\0", b_map);
+            feed_layer_map_f64(&mut hasher, b"bg_by_layer\0", "background_activations", b_map)?;
         }
         Some(BackgroundActivationsSpec::Flat(ref rows)) => {
             hasher.update(b"bg_flat\0");
-            feed_matrix_f64(&mut hasher, rows);
+            feed_matrix_f64(&mut hasher, "background_activations", rows)?;
         }
         None => hasher.update(b"bg_none\0"),
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
+
+    #[test]
+    fn canonical_sha256_unifies_neg_zero_and_pos_zero_and_rejects_non_finite_or_bad_layer_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let l22 = LayerIndex::new(22);
+        let mk_spec = |z: f64| CompileCartridgeInputSpec {
+            activations: BTreeMap::from([(l22, vec![vec![z, 1.5, z, -2.25]])]),
+            residuals: Some(BTreeMap::from([(l22, vec![vec![z, 6.0, 0.0, -9.0]])])),
+            background_activations: Some(BackgroundActivationsSpec::Flat(vec![vec![z, 0.5, 0.0, 1.0]])),
+            ..CompileCartridgeInputSpec::default()
+        };
+        assert_eq!((-0.0_f64).to_bits(), 0x8000_0000_0000_0000);
+        let (mut spec_neg, mut spec_pos) = (mk_spec(-0.0), mk_spec(0.0));
+        let (sha_neg, sha_pos) = (
+            compute_canonical_capture_sha256(&mut spec_neg).unwrap(),
+            compute_canonical_capture_sha256(&mut spec_pos).unwrap(),
+        );
+        assert_eq!(sha_neg, sha_pos);
+        assert_eq!(spec_neg.activations[&l22][0][0].to_bits(), 0);
+
+        let sc_path = dir.path().join("neg_zero.safetensors");
+        let (raw_act, raw_res, raw_bg) = (
+            vec![vec![-0.0_f64, 1.5, -0.0, -2.25]],
+            vec![vec![-0.0_f64, 6.0, -0.0, -9.0]],
+            vec![vec![-0.0_f64, 0.5, -0.0, 1.0]],
+        );
+        write_f64_row_matrices_sidecar(
+            &sc_path,
+            &BTreeMap::from([
+                ("activations.22".into(), raw_act.as_slice()),
+                ("residuals.22".into(), raw_res.as_slice()),
+                ("background_activations".into(), raw_bg.as_slice()),
+            ]),
+        )
+        .unwrap();
+        let mut sc_spec = CompileCartridgeInputSpec {
+            activations_safetensors: Some(sc_path),
+            ..CompileCartridgeInputSpec::default()
+        };
+        let dummy = dir.path().join("cap.json");
+        hydrate_sql_sidecar_if_present(&mut sc_spec, &dummy).unwrap();
+        assert_eq!(compute_canonical_capture_sha256(&mut sc_spec).unwrap(), sha_pos);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_spec = spec_pos.clone();
+            bad_spec.activations.get_mut(&l22).unwrap()[0][1] = bad;
+            assert!(compute_canonical_capture_sha256(&mut bad_spec).is_err());
+        }
+
+        let bad_key_sc = dir.path().join("bad_layer_key.safetensors");
+        write_f64_row_matrices_sidecar(
+            &bad_key_sc,
+            &BTreeMap::from([("activations.022".into(), raw_act.as_slice())]),
+        )
+        .unwrap();
+        let mut bad_key_spec = CompileCartridgeInputSpec {
+            activations_safetensors: Some(bad_key_sc),
+            ..CompileCartridgeInputSpec::default()
+        };
+        assert!(hydrate_sql_sidecar_if_present(&mut bad_key_spec, &dummy).is_err());
+    }
 }

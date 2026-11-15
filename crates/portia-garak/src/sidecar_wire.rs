@@ -1,14 +1,12 @@
-//! `.safetensors` activation sidecar hydration for [`crate::GarakStagePlan`] and
-//! [`crate::GarakShamC1Request`] (`portia-garak::sidecar_wire`).
+//! `.safetensors` activation sidecar hydration and `-0.0` / finiteness canonicalization for
+//! [`crate::GarakStagePlan`] and [`crate::GarakShamC1Request`] (`portia-garak::sidecar_wire`).
 
-use crate::sham_c1::{
-    GarakShamC1Request, GarakSlotReplayMeta, DEFAULT_SHAM_C1_SEED,
-};
-use crate::specs::{
-    GarakRoleSplit, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE,
-};
+use crate::sham_c1::{GarakShamC1Request, GarakSlotReplayMeta, DEFAULT_SHAM_C1_SEED};
+use crate::specs::{GarakRoleSplit, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE};
 use crate::ActiveFamilySet;
-use portia_compiler::numerics::activation_sidecar::read_activation_sidecar;
+use portia_compiler::numerics::activation_sidecar::{
+    canonicalize_zero_f64, read_activation_sidecar,
+};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
@@ -25,16 +23,31 @@ enum SplitMatrixField {
 }
 
 impl SplitMatrixField {
+    const ALL_NAMED: [(&'static str, Self); 7] = [
+        ("x", Self::X),
+        ("h", Self::H),
+        ("x_key_span", Self::XKeySpan),
+        ("h_key_span", Self::HKeySpan),
+        ("x_user_bg", Self::XUserBg),
+        ("h_user_bg", Self::HUserBg),
+        ("h_ds_mlp_in", Self::HDsMlpIn),
+    ];
+
     fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "x" => Some(Self::X),
-            "h" => Some(Self::H),
-            "x_key_span" => Some(Self::XKeySpan),
-            "h_key_span" => Some(Self::HKeySpan),
-            "x_user_bg" => Some(Self::XUserBg),
-            "h_user_bg" => Some(Self::HUserBg),
-            "h_ds_mlp_in" => Some(Self::HDsMlpIn),
-            _ => None,
+        Self::ALL_NAMED
+            .into_iter()
+            .find_map(|(k, field)| (k == raw).then_some(field))
+    }
+
+    fn slot(self, split: &GarakRoleSplit) -> &Vec<Vec<f64>> {
+        match self {
+            Self::X => &split.x,
+            Self::H => &split.h,
+            Self::XKeySpan => &split.x_key_span,
+            Self::HKeySpan => &split.h_key_span,
+            Self::XUserBg => &split.x_user_bg,
+            Self::HUserBg => &split.h_user_bg,
+            Self::HDsMlpIn => &split.h_ds_mlp_in,
         }
     }
 
@@ -72,6 +85,15 @@ fn parse_indexed_split_key(
             format!("malformed split tensor key `{full_key}` (expected `{prefix}{{i}}.{{field}}`)"),
         )
     })?;
+    if idx_s.is_empty()
+        || !idx_s.bytes().all(|b| b.is_ascii_digit())
+        || (idx_s.len() > 1 && idx_s.starts_with('0'))
+    {
+        return Err(invalid_sc(
+            "activations_safetensors",
+            format!("non-canonical split index `{idx_s}` in `{full_key}`"),
+        ));
+    }
     let idx = idx_s.parse::<usize>().map_err(|_| {
         invalid_sc(
             "activations_safetensors",
@@ -93,6 +115,46 @@ fn parse_indexed_split_key(
     Ok((idx, field))
 }
 
+fn canonicalize_matrix_rows(label: &str, rows: &mut [Vec<f64>]) -> Result<(), GarakSolverError> {
+    for (r_idx, row) in rows.iter_mut().enumerate() {
+        for (c_idx, v) in row.iter_mut().enumerate() {
+            if !v.is_finite() {
+                return Err(invalid_sc(
+                    label,
+                    format!("non-finite activation value at ({r_idx}, {c_idx})"),
+                ));
+            }
+            *v = canonicalize_zero_f64(*v);
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize `-0.0 -> +0.0` and reject `NaN`/`±Inf` across inline and sidecar-hydrated matrices.
+pub(crate) fn canonicalize_garak_matrices(
+    splits: &mut [GarakRoleSplit],
+    x_lang_nuisance: &mut Option<Vec<Vec<f64>>>,
+    upstream_splits: &mut [GarakRoleSplit],
+    upstream_x_lang_nuisance: &mut Option<Vec<Vec<f64>>>,
+) -> Result<(), GarakSolverError> {
+    for (label, group) in [("splits", splits), ("upstream_splits", upstream_splits)] {
+        for (i, sp) in group.iter_mut().enumerate() {
+            for (f_name, field) in SplitMatrixField::ALL_NAMED {
+                canonicalize_matrix_rows(&format!("{label}[{i}].{f_name}"), field.slot_mut(sp))?;
+            }
+        }
+    }
+    for (n_label, opt_nuis) in [
+        ("x_lang_nuisance", x_lang_nuisance.as_mut()),
+        ("upstream_x_lang_nuisance", upstream_x_lang_nuisance.as_mut()),
+    ] {
+        if let Some(rows) = opt_nuis {
+            canonicalize_matrix_rows(n_label, rows)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_split_dims(
     label: &str,
     splits: &[GarakRoleSplit],
@@ -108,43 +170,21 @@ fn check_split_dims(
         if !sp.row_ids.is_empty() && sp.row_ids.len() != sp.x.len() {
             return Err(invalid_sc(
                 &format!("{label}[{i}].row_ids"),
-                format!(
-                    "split `{}` row_ids len ({}) != x rows ({})",
-                    sp.name,
-                    sp.row_ids.len(),
-                    sp.x.len()
-                ),
+                format!("split `{}` row_ids len ({}) != x rows ({})", sp.name, sp.row_ids.len(), sp.x.len()),
             ));
         }
         if !sp.h.is_empty() && sp.h.len() != sp.x.len() {
             return Err(invalid_sc(
                 &format!("{label}[{i}].h"),
-                format!(
-                    "split `{}` residual `h` rows ({}) != `x` rows ({})",
-                    sp.name,
-                    sp.h.len(),
-                    sp.x.len()
-                ),
+                format!("split `{}` residual `h` rows ({}) != `x` rows ({})", sp.name, sp.h.len(), sp.x.len()),
             ));
         }
-        for (f_name, mat) in [
-            ("x", &sp.x),
-            ("h", &sp.h),
-            ("x_key_span", &sp.x_key_span),
-            ("h_key_span", &sp.h_key_span),
-            ("x_user_bg", &sp.x_user_bg),
-            ("h_user_bg", &sp.h_user_bg),
-            ("h_ds_mlp_in", &sp.h_ds_mlp_in),
-        ] {
-            for row in mat {
+        for (f_name, field) in SplitMatrixField::ALL_NAMED {
+            for row in field.slot(sp) {
                 if row.len() != expected_d {
                     return Err(invalid_sc(
                         &format!("{label}[{i}].{f_name}"),
-                        format!(
-                            "split `{}` `{f_name}` hidden_dim mismatch: expected {expected_d}, got {}",
-                            sp.name,
-                            row.len()
-                        ),
+                        format!("split `{}` `{f_name}` hidden_dim mismatch: expected {expected_d}, got {}", sp.name, row.len()),
                     ));
                 }
             }
@@ -194,10 +234,7 @@ pub(crate) fn hydrate_garak_sidecar(
         } else {
             return Err(invalid_sc(
                 "activations_safetensors",
-                format!(
-                    "unrecognized tensor key `{key}` in {}",
-                    sidecar_path.display()
-                ),
+                format!("unrecognized tensor key `{key}` in {}", sidecar_path.display()),
             ));
         }
     }
@@ -227,7 +264,12 @@ pub(crate) fn hydrate_garak_sidecar(
             }
         }
     }
-    Ok(())
+    canonicalize_garak_matrices(
+        splits,
+        x_lang_nuisance,
+        upstream_splits,
+        upstream_x_lang_nuisance,
+    )
 }
 
 const fn d_sham_seed() -> u64 {
@@ -267,6 +309,14 @@ impl<'de> Deserialize<'de> for GarakShamC1Request {
         if let Some(ref sc_path) = w.activations_safetensors {
             hydrate_garak_sidecar(
                 sc_path,
+                &mut w.splits,
+                &mut w.x_lang_nuisance,
+                &mut w.upstream_splits,
+                &mut w.upstream_x_lang_nuisance,
+            )
+            .map_err(serde::de::Error::custom)?;
+        } else {
+            canonicalize_garak_matrices(
                 &mut w.splits,
                 &mut w.x_lang_nuisance,
                 &mut w.upstream_splits,

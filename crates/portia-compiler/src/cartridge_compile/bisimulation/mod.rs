@@ -5,6 +5,7 @@ mod coverage;
 mod mode_decode;
 
 use super::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureResponse};
+use super::on_cursor::OrientTrunkModeSets;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::{
     ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,
@@ -57,6 +58,7 @@ pub fn verify_wire_cartridge_bisimulation(
             .extend(spec.positive_prompt_indices.iter().copied());
     }
 
+    let orient_modes = OrientTrunkModeSets::from_obligations(obligations);
     let mode_readout_bases = mode_readout_bases(obligations)?;
 
     let mut covered: BTreeSet<CoveredEntry> = BTreeSet::new();
@@ -178,12 +180,7 @@ pub fn verify_wire_cartridge_bisimulation(
             &capture.extract_residual_rows(layer_idx, &spec.positive_prompt_indices)?,
         )?;
 
-        let mut all_neg_indices = spec.negative_prompt_indices.clone();
-        for &bg_idx in &spec.background_prompt_indices {
-            if !all_neg_indices.contains(&bg_idx) {
-                all_neg_indices.push(bg_idx);
-            }
-        }
+        let all_neg_indices = orient_modes.resolve_bisim_neg_indices(spec);
         let neg_pre = StateMatrix::from_rows(
             "neg_pre",
             &capture.extract_pre_mlp_rows(layer_idx, &all_neg_indices)?,

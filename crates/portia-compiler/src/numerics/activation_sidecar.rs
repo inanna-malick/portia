@@ -20,6 +20,18 @@ fn non_finite_err(path: &Path, name: &str, row: usize, col: usize) -> V2Compiler
     ))
 }
 
+/// Canonicalize IEEE-754 signed zero (`-0.0 -> +0.0`) so `to_le_bytes()` / `to_bits()` agree
+/// across inline JSON, `bf16` conversions, and `.safetensors` sidecars.
+#[inline]
+#[must_use]
+pub fn canonicalize_zero_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0_f64
+    } else {
+        v
+    }
+}
+
 fn decode_row_f64(
     path: &Path,
     name: &str,
@@ -36,7 +48,7 @@ fn decode_row_f64(
                 if !v.is_finite() {
                     return Err(non_finite_err(path, name, row_idx, c));
                 }
-                row.push(v);
+                row.push(canonicalize_zero_f64(v));
             }
         }
         Dtype::F32 => {
@@ -45,7 +57,7 @@ fn decode_row_f64(
                 if !v.is_finite() {
                     return Err(non_finite_err(path, name, row_idx, c));
                 }
-                row.push(v);
+                row.push(canonicalize_zero_f64(v));
             }
         }
         Dtype::BF16 => {
@@ -54,7 +66,7 @@ fn decode_row_f64(
                 if !v.is_finite() {
                     return Err(non_finite_err(path, name, row_idx, c));
                 }
-                row.push(v);
+                row.push(canonicalize_zero_f64(v));
             }
         }
         Dtype::F16 => {
@@ -63,7 +75,7 @@ fn decode_row_f64(
                 if !v.is_finite() {
                     return Err(non_finite_err(path, name, row_idx, c));
                 }
-                row.push(v);
+                row.push(canonicalize_zero_f64(v));
             }
         }
         other => {
@@ -142,7 +154,8 @@ pub fn read_activation_sidecar(
 }
 
 /// Losslessly write contiguous `(nrows, ncols, &[f64])` matrices to `path` as `Dtype::F64`
-/// `.safetensors`, preserving exact IEEE-754 `f64::to_bits()` patterns and rejecting non-finite values.
+/// `.safetensors`, canonicalizing `-0.0 -> +0.0`, preserving all non-zero IEEE-754 `f64::to_bits()`
+/// patterns, and rejecting non-finite values fail-closed.
 pub fn write_f64_activation_sidecar(
     path: &Path,
     tensors: &BTreeMap<String, (usize, usize, &[f64])>,
@@ -169,7 +182,7 @@ pub fn write_f64_activation_sidecar(
             if !v.is_finite() {
                 return Err(non_finite_err(path, name, idx / ncols, idx % ncols));
             }
-            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&canonicalize_zero_f64(v).to_le_bytes());
         }
         encoded.push((name.clone(), nrows, ncols, bytes));
     }

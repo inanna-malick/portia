@@ -14,6 +14,8 @@ pub(crate) mod lowering_geometry;
 #[cfg(test)]
 mod lowering_tests;
 pub(crate) mod model_tables;
+#[cfg(test)]
+mod mode_union_tests;
 pub(crate) mod obligations;
 pub(crate) mod on_cursor;
 #[cfg(test)]
@@ -35,6 +37,7 @@ pub use input_specs::{
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
+pub use sidecar_hydration::compute_canonical_capture_sha256;
 pub use slot_mount::{MountTarget, SlotRange, SlotSpan};
 pub use sources::ObligationSource;
 
