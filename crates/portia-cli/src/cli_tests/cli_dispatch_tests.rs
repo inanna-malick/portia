@@ -162,33 +162,49 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
         other => panic!("expected Session Open, got {other:?}"),
     }
 
-    let c_sess_resume = Cli::try_parse_from([
+    let c_sess_query = Cli::try_parse_from([
         "portia-cli",
         "session",
-        "resume",
+        "query",
         "s-1",
-        "--approve",
-        "--max-turns",
-        "12",
+        "SELECT COUNT(*) FROM alpine_levain_batches",
     ])
     .unwrap();
-    match c_sess_resume.command {
+    match c_sess_query.command {
         Commands::Session {
-            action:
-                SessionSubcommand::Resume {
-                    session_id,
-                    approve,
-                    max_turns,
-                    ..
-                },
+            action: SessionSubcommand::Query { session_id, sql },
             ..
         } => {
             assert_eq!(session_id, "s-1");
-            assert!(approve);
-            assert_eq!(max_turns, Some(12));
+            assert_eq!(sql, "SELECT COUNT(*) FROM alpine_levain_batches");
         }
-        other => panic!("expected Session Resume, got {other:?}"),
+        other => panic!("expected Session Query, got {other:?}"),
     }
+
+    // `G_Trust`: `ooda_format` strips ESC (`\x1b`), C0 `< 0x20` (except `\n`/`\t`), `\x7f`, and C1 `\u{0080}..=\u{009f}`:
+    let mut hostile_ev = super::make_test_session_event(
+        portia_core::Mode::Read,
+        "SELECT name FROM evil;\x1b]52;c;cHdu\x07",
+        portia_core::relay::TypedTurnAction::ReadQuery {
+            sql: "SELECT name FROM evil;".to_string(),
+        },
+        true,
+        0,
+    );
+    hostile_ev.plan = "Inspect\x1b[31m\x7f\u{009b}2J\tok\nnext".to_string();
+    hostile_ev.observation.columns = vec!["col\x1b[2J".to_string()];
+    hostile_ev.observation.rows = vec![vec![serde_json::json!(
+        "row\x1b]52;c;evil\x07\u{009d}osc\u{009c}\x7f\tclean"
+    )]];
+    let rendered =
+        crate::cli_commands::ooda_format::format_human_readable_session_events(&[hostile_ev]);
+    assert!(!rendered.contains('\x1b'));
+    assert!(!rendered.contains('\x07'));
+    assert!(!rendered.contains('\x7f'));
+    assert!(!rendered.contains('\u{009b}'));
+    assert!(!rendered.contains('\u{009d}'));
+    assert!(rendered.contains("Inspect\tok"));
+    assert!(rendered.contains("\"row\\tclean\""));
 }
 
 #[cfg(not(feature = "tui"))]

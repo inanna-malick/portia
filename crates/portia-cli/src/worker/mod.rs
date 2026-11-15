@@ -19,11 +19,47 @@ pub use crate::model_identity::normalize_model_identifier;
 pub use portia_runtime::{
     attach_session_error, build_lotl_followup_prompt, build_lotl_initial_prompt,
     emit_session_outcome_stderr, format_lotl_user_prompt_envelope, resolve_default_cartridge_label,
-    resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
-    resolve_default_worker_command, spawn_configured_worker, CachedTurnGrammar,
+    resolve_default_cartridge_label_for_model, spawn_configured_worker, CachedTurnGrammar,
     SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
     TurnCycleDetector,
 };
+
+/// Resolve default Python worker `(python_bin, argv)` with `.venv/bin/python` auto-discovery
+/// relative to both `scripts/portia_qwen_stdio_worker.py`'s repo root and `current_dir()`.
+pub fn resolve_default_worker_argv(
+    model: &str,
+    cartridge: Option<&std::path::Path>,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let (python_bin, args) = portia_runtime::resolve_default_worker_argv(model, cartridge)?;
+    let env_py_set = std::env::var("PORTIA_PYTHON")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let resolved_py = if !env_py_set
+        && (python_bin == "python3"
+            || !portia_compiler::model_identity::is_executable_python_candidate(
+                std::path::Path::new(&python_bin),
+            ))
+    {
+        portia_compiler::model_identity::resolve_default_worker_python(
+            args.first().map(std::path::Path::new),
+        )
+    } else {
+        python_bin
+    };
+    Ok((resolved_py, args))
+}
+
+pub fn resolve_default_worker_command(
+    model: &str,
+    cartridge: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
+    let (python_bin, args) = resolve_default_worker_argv(model, cartridge)?;
+    let mut parts = vec![python_bin];
+    for a in args {
+        parts.push(if a.starts_with("--") { a } else { format!("{a:?}") });
+    }
+    Ok(parts.join(" "))
+}
 pub use protocol::{
     format_driver_observation_for_worker, format_live_schema_summary,
     format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,

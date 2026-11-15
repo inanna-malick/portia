@@ -4,17 +4,25 @@
 mod common;
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
+use portia_compiler::model_identity::{
+    default_cartridge_filename, normalize_model_identifier, resolve_worker_python_bin,
+};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
-use portia_core::{CartridgeBank, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner};
+use portia_core::{
+    CartridgeBank, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner,
+};
+use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
-    drive_episode_with_worker, CapturedLayerState, CartridgeSelection, EpisodeConfig,
-    EpisodeMachine, EpisodeYield, MountedCartridgeState, RunCompletionState, SessionOutcomeStatus,
-    SessionResetPolicy, SessionRunError, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+    drive_episode_with_worker, CaptureRequest, CapturedLayerState, CartridgeSelection,
+    EpisodeConfig, EpisodeMachine, EpisodeYield, MountedCartridgeState, RunCompletionState,
+    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
+    WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases() {
@@ -261,4 +269,76 @@ fn stdio_client_drop_reaps_child_and_writes_jsonl_trace() {
         CartridgeSelection::DefaultForModel
     );
     let _ = RelayPhase::ModeLabel;
+}
+
+#[test]
+fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cartridge() {
+    assert_eq!(normalize_model_identifier("9b-base"), "Qwen/Qwen3.5-9B-Base");
+    assert_eq!(
+        default_cartridge_filename(Some("Qwen/Qwen3.5-9B-Base")),
+        Some("portia_v3_unified_cartridge_9b_base.json")
+    );
+    assert_eq!(
+        default_cartridge_filename(Some("9b-base")),
+        Some("portia_v3_unified_cartridge_9b_base.json")
+    );
+
+    let fake_repo = tempfile::tempdir().expect("tempdir");
+    let venv_bin = fake_repo.path().join(".venv/bin");
+    let scripts_dir = fake_repo.path().join("scripts");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let py_path = venv_bin.join("python");
+    std::fs::write(&py_path, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script_path = scripts_dir.join("portia_qwen_stdio_worker.py");
+    std::fs::write(&script_path, "").unwrap();
+    assert_eq!(
+        resolve_worker_python_bin(None, Some(&script_path), None, None, None),
+        py_path.display().to_string()
+    );
+    assert_eq!(
+        resolve_worker_python_bin(Some("/custom/py"), Some(&script_path), None, None, None),
+        "/custom/py"
+    );
+
+    let log_file = fake_repo.path().join("ops.jsonl");
+    let worker_py = fake_repo.path().join("mock_slot_worker.py");
+    std::fs::write(
+        &worker_py,
+        format!(
+            "import json, pathlib, sys\nlog_p = pathlib.Path({:?})\nslots = {{}}\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n    slot, op = req.get('kv_slot') or 'default', req.get('op')\n    if op == 'drop_kv_slot':\n        resp = {{'status':'kv_slot_dropped','kv_slot':slot,'existed':slots.pop(slot, None) is not None}}\n    elif op == 'reset_session':\n        slots[slot] = []; resp = {{'status':'prefilled','token_ids':[]}}\n    elif op == 'prefill':\n        tid = 100 + len(slots.setdefault(slot, [])); slots[slot].append(tid)\n        layers = {{'22':{{'pre_mlp':[float(tid)]}}}} if req.get('capture_layers') else {{}}\n        resp = {{'status':'prefilled','token_ids':[tid],'captured_layers':layers}}\n    else:\n        resp = {{'status':'prefilled','token_ids':[]}}\n    print(json.dumps(resp), flush=True)\n",
+            log_file.display().to_string()
+        ),
+    ).unwrap();
+
+    let client = Arc::new(Mutex::new(
+        StdioQwenWorkerClient::spawn_shell(&format!("python3 {}", worker_py.display())).unwrap(),
+    ));
+    let mut s1 = SharedStdioWorkerHandle::new(Arc::clone(&client), "s-1");
+    let mut s2 = SharedStdioWorkerHandle::new(client, "s-2");
+    s1.set_capture_layer(Some(22));
+    assert_eq!(s1.shared_session_count(), 2);
+    s1.reset_session().unwrap();
+    s2.reset_session().unwrap();
+    let out1 = s1.prefill(
+        CartridgeBank::Base, PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize("alpha", None),
+        KvPrefillDisposition::AppendIntraTurnKv, &CaptureRequest::none(),
+    ).unwrap();
+    assert_eq!(out1.token_ids, vec![100]);
+    assert_eq!(s1.take_captured_layer_trace().len(), 1);
+    assert!(s2.take_captured_layer_trace().is_empty());
+    drop(s1);
+    assert_eq!(s2.shared_session_count(), 1);
+    drop(s2);
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
+        .unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(logged.iter().any(|r| r["op"] == "drop_kv_slot" && r["kv_slot"] == "s-1"));
+    assert!(!logged.iter().any(|r| r["op"] == "drop_kv_slot" && r["kv_slot"] == "s-2"));
 }

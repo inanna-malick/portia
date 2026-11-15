@@ -1,34 +1,32 @@
 //! Live OS-pipe dumb-tensor client (`StdioQwenWorkerClient`) implementing [`WorkerTransport`].
 
-pub use crate::stdio_pipes::{DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES};
-
-use crate::mount_state::{
-    is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, MountedCartridgeState,
-    RuntimeProvenance,
+pub use crate::stdio_pipes::{
+    SharedStdioWorkerHandle, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
+
+use crate::mount_state::{MountedCartridgeState, RuntimeProvenance};
 use crate::protocol::{
     CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome,
     WorkerRequest, WorkerResponse, WorkerTransport,
 };
-use crate::relay_driver::drive_single_relay_turn;
 use crate::stdio_pipes::{
-    apply_runtime_ld_library_path, default_worker_rpc_timeout,
-    load_manifest_mode_grammars_and_banks, merge_legacy_capture, spawn_stderr_drain,
-    spawn_stdout_line_reader,
+    apply_runtime_ld_library_path, default_worker_rpc_timeout, merge_legacy_capture,
+    spawn_stderr_drain, spawn_stdout_line_reader,
 };
-use crate::wire_chunks::ObservationWireChunk;
 use anyhow::{bail, Context, Result};
+use portia_compiler::model_identity::{
+    is_executable_python_candidate, resolve_default_worker_python,
+};
 use portia_compiler::wire_layer::LayerMap;
-use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
+use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
-    PayloadGrammarAutomaton, PenOwner, PrefillSegmentKind,
+    PenOwner,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,12 +39,13 @@ pub struct StdioQwenWorkerClient {
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_log: Arc<Mutex<Vec<String>>>,
     rpc_timeout: Duration,
-    default_capture: CaptureRequest,
-    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
-    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    mounted_cartridge: MountedCartridgeState,
-    trace_file: Option<std::fs::File>,
-    trace_task_id: u64,
+    pub(crate) default_capture: CaptureRequest,
+    pub(crate) captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
+    pub(crate) manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    pub(crate) mounted_cartridge: MountedCartridgeState,
+    pub(crate) trace_file: Option<std::fs::File>,
+    pub(crate) trace_task_id: u64,
+    broken_pipe: bool,
     pub provenance: RuntimeProvenance,
 }
 
@@ -79,6 +78,7 @@ impl StdioQwenWorkerClient {
             mounted_cartridge,
             trace_file: None,
             trace_task_id: 0,
+            broken_pipe: false,
             provenance,
         })
     }
@@ -98,67 +98,21 @@ impl StdioQwenWorkerClient {
         manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
         provenance: RuntimeProvenance,
     ) -> Result<Self> {
-        let mut cmd = Command::new(program);
+        let env_py_set = std::env::var("PORTIA_PYTHON").ok().is_some_and(|s| !s.trim().is_empty());
+        let resolved_program = if !env_py_set
+            && (program == "python3" || !is_executable_python_candidate(Path::new(program)))
+        {
+            resolve_default_worker_python(args.first().map(Path::new))
+        } else {
+            program.to_string()
+        };
+        let mut cmd = Command::new(&resolved_program);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         apply_runtime_ld_library_path(&mut cmd);
-        let child = cmd.spawn().with_context(|| format!("failed to spawn stdio worker {program:?} with args {args:?}"))?;
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn stdio worker {resolved_program:?} with args {args:?}"))?;
         Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)
-    }
-
-    fn apply_handshake_metadata(
-        &mut self,
-        requested_model: &str,
-        mut provenance: RuntimeProvenance,
-        available_banks: std::collections::BTreeSet<CartridgeBank>,
-    ) -> Result<()> {
-        if self.provenance.cartridge_sha256.is_some()
-            && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
-        {
-            bail!("cartridge changed between preflight validation and worker mounting");
-        }
-        provenance.requested_model = requested_model.to_string();
-        self.provenance = provenance;
-        if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
-            self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-        }
-        Ok(())
-    }
-
-    pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
-        match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
-            WorkerResponse::RuntimeMetadata { provenance, available_banks } => {
-                self.apply_handshake_metadata(requested_model, provenance, available_banks)
-            }
-            other => bail!("expected runtime_metadata handshake, got {other:?}"),
-        }
-    }
-
-    /// Best-effort `runtime_metadata` handshake for custom `--worker-cmd` (`spawn_shell`) bridges:
-    /// adopts `provenance` + `available_banks` when supported (still failing closed on TOCTOU
-    /// `cartridge_sha256` drift) and falls back cleanly on `UnknownOp` / minimal test stubs.
-    pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
-        match self.send_raw_rpc(&WorkerRequest::RuntimeMetadata) {
-            Ok(WorkerResponse::RuntimeMetadata { provenance, available_banks }) => {
-                self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
-                Ok(true)
-            }
-            Ok(WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } | WorkerResponse::Prefilled { .. } | WorkerResponse::SampledToken { .. } | WorkerResponse::ConsumedToken { .. })
-            | Err(_) => Ok(false),
-        }
-    }
-
-    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
-            self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-            self.manifest_mode_grammars.clear();
-            return Ok(());
-        }
-        let resolved = crate::worker_launch::resolve_explicit_cartridge_against_roots(cartridge_path);
-        validate_explicit_cartridge_path(&resolved)?;
-        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
-        self.manifest_mode_grammars = grammars;
-        self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks: banks };
-        Ok(())
     }
 
     #[must_use]
@@ -183,43 +137,45 @@ impl StdioQwenWorkerClient {
         self.stderr_log.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn set_trace_jsonl(&mut self, path: &Path) -> Result<()> {
-        self.trace_file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .with_context(|| format!("opening session trace {}", path.display()))?,
-        );
-        Ok(())
-    }
-    pub fn clear_trace_jsonl(&mut self) { self.trace_file = None; }
-    pub fn advance_trace_task_id(&mut self) { self.trace_task_id += 1; }
-
-    pub fn trace_record(&mut self, mut record: serde_json::Value) -> Result<()> {
-        if let Some(file) = &mut self.trace_file {
-            record["task_id"] = self.trace_task_id.into();
-            record["provenance"] = serde_json::to_value(&self.provenance)?;
-            serde_json::to_writer(&mut *file, &record)?;
-            file.write_all(b"\n")?;
-            file.flush()?;
+    /// Return `true` when the child worker OS process is still running and its stdio pipes are intact.
+    pub fn is_healthy(&mut self) -> bool {
+        if self.broken_pipe {
+            return false;
         }
-        Ok(())
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.broken_pipe = true;
+                false
+            }
+        }
     }
 
-    fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
-        let mut line = serde_json::to_string(req)?;
+    pub(crate) fn send_raw_rpc_on_slot(
+        &mut self,
+        kv_slot: Option<&str>,
+        req: &WorkerRequest,
+    ) -> Result<WorkerResponse> {
+        let mut line = req.to_wire_json_with_slot(kv_slot)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
+        if let Err(err) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
+            self.broken_pipe = true;
+            let _ = self.child.kill();
+            bail!("Qwen stdio worker pipe write error: {err}");
+        }
         let resp_line = match self.stdout_rx.recv_timeout(self.rpc_timeout) {
             Ok(Ok(s)) => s,
-            Ok(Err(io_err)) => bail!("Qwen stdio worker stdout read error: {io_err}"),
+            Ok(Err(io_err)) => {
+                self.broken_pipe = true;
+                bail!("Qwen stdio worker stdout read error: {io_err}");
+            }
             Err(RecvTimeoutError::Timeout) => {
+                self.broken_pipe = true;
                 let _ = self.child.kill();
                 bail!("Qwen stdio worker timed out after {:?} waiting for RPC response", self.rpc_timeout);
             }
             Err(RecvTimeoutError::Disconnected) => {
+                self.broken_pipe = true;
                 let tail = self.stderr_tail().join("\n");
                 if tail.is_empty() { bail!("Qwen stdio worker closed stdout unexpectedly"); }
                 bail!("Qwen stdio worker closed stdout unexpectedly:\n{tail}");
@@ -228,30 +184,39 @@ impl StdioQwenWorkerClient {
         serde_json::from_str(resp_line.trim()).with_context(|| format!("invalid JSON from worker: {resp_line:?}"))
     }
 
-    pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
-        let resp = self.send_raw_rpc(req)?;
+    pub(crate) fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
+        self.send_raw_rpc_on_slot(None, req)
+    }
+
+    pub fn query_stdio_worker_on_slot(
+        &mut self,
+        kv_slot: Option<&str>,
+        req: &WorkerRequest,
+    ) -> Result<WorkerResponse> {
+        let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
         if let WorkerResponse::Error { message } = &resp { bail!("Qwen stdio worker error: {message}"); }
         if let WorkerResponse::UnknownOp { op } = &resp { bail!("Qwen stdio worker reported unknown op: {op:?}"); }
         Ok(resp)
     }
 
-    pub fn prefill_observation_chunk(&mut self, obs_chunk: ObservationWireChunk) -> Result<(CartridgeBank, Vec<u32>)> {
-        let bank = self.resolve_runtime_bank(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-        let capture = self.default_capture.clone();
-        let out = self.prefill(bank, PenOwner::HarnessPen, obs_chunk.into_lotl(), KvPrefillDisposition::AppendIntraTurnKv, &capture)?;
-        Ok((bank, out.token_ids))
+    pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
+        self.query_stdio_worker_on_slot(None, req)
     }
 
-    pub fn generate_turn_streaming_with_grammar_cancellable<G: PayloadGrammarAutomaton + ?Sized>(
-        &mut self,
-        max_tokens_per_turn: usize,
-        grammar: &G,
-        cancel_requested: Option<&AtomicBool>,
-        on_event: impl FnMut(&RelayStreamEvent),
-    ) -> Result<CompletedRelayTurn> {
-        let capture = self.default_capture.clone();
-        let (completed, _) = drive_single_relay_turn(self, 0, max_tokens_per_turn, grammar, &capture, cancel_requested, on_event)?;
-        Ok(completed)
+    /// Release per-session KV/DeltaNet cache tensors for `kv_slot` on a shared worker process.
+    /// Tolerates `UnknownOp` / `Error` from minimal `--worker-cmd` shell stubs while preserving pipe framing.
+    pub fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        if !self.is_healthy() {
+            return Ok(false);
+        }
+        let req = WorkerRequest::DropKvSlot {
+            kv_slot: kv_slot.to_string(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
+            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(false),
+            other => bail!("unexpected response to drop_kv_slot: {other:?}"),
+        }
     }
 
     fn effective_capture<'a>(&'a self, explicit: &'a CaptureRequest) -> &'a CaptureRequest {

@@ -173,7 +173,42 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
         .unwrap();
     assert_eq!(disk_bal, 125);
 
-    // 4. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
+    // 4. `session query s-1 "<SQL>"` verifies live ground-truth rows without touching KV, plus isolated sandbox verification:
+    let queried = run_session_cli(
+        &sock,
+        &["query", "s-1", "SELECT id, owner, balance FROM accounts WHERE id = 1"],
+    );
+    assert_eq!(queried["session_id"], json!("s-1"));
+    assert_eq!(queried["columns"], json!(["id", "owner", "balance"]));
+    assert_eq!(queried["row_count"], json!(1));
+    assert_eq!(queried["rows"], json!([[1, "Inanna", 125]]));
+
+    let mutating_out = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+        .args(["session", "--socket", sock.to_str().unwrap(), "query", "s-1", "DELETE FROM accounts"])
+        .output()
+        .expect("invoke mutating session query");
+    assert!(!mutating_out.status.success(), "session query must reject mutating SQL");
+
+    let s2_open = run_session_cli(
+        &sock,
+        &[
+            "open",
+            "--db",
+            &td.path().join("accounts.sqlite").display().to_string(),
+            "--isolate-copy",
+            "--model",
+            "0.8b-base",
+            "--worker-cmd",
+            &worker_cmd,
+        ],
+    );
+    assert_eq!(s2_open["session_id"], json!("s-2"));
+    assert_eq!(s2_open["shared_worker_sessions"], json!(2));
+    let s2_q = run_session_cli(&sock, &["query", "s-2", "SELECT balance FROM accounts WHERE id = 1"]);
+    assert_eq!(s2_q["rows"], json!([[125]]));
+    assert_eq!(run_session_cli(&sock, &["close", "s-2"])["status"], json!("closed"));
+
+    // 5. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
     let inspected = run_session_cli(&sock, &["inspect", "s-1", "--tokens", "--norms"]);
     assert_eq!(inspected["session_id"], json!("s-1"));
     assert_eq!(inspected["spans"][0]["captured_pre_mlp_l2_norms"], json!([10.0]));

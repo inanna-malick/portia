@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 struct SocketCleanupGuard {
     path: PathBuf,
@@ -23,7 +23,7 @@ impl Drop for SocketCleanupGuard {
 
 fn handle_client_stream(
     stream: UnixStream,
-    server: &Arc<Mutex<SessionFleetServer>>,
+    server: &Arc<SessionFleetServer>,
     shutdown_flag: &Arc<AtomicBool>,
     socket_path: &Path,
 ) {
@@ -34,13 +34,8 @@ fn handle_client_stream(
     let mut writer = BufWriter::new(write_half);
 
     while let Ok(Some(raw_json)) = read_jsonl_rpc_message(&mut reader) {
-        let (maybe_resp, should_shutdown) = {
-            let mut guard = server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let resp = guard.handle_raw_line(&raw_json);
-            (resp, guard.shutdown_requested())
-        };
+        let maybe_resp = server.handle_raw_line(&raw_json);
+        let should_shutdown = server.shutdown_requested();
         if let Some(resp) = maybe_resp {
             if write_jsonl_rpc_response(&mut writer, &resp).is_err() {
                 break;
@@ -84,7 +79,7 @@ pub fn serve_unix_socket(socket_path: &Path, defaults: RpcServerCliArgs) -> Resu
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed setting 0600 permissions on {:?}", socket_path))?;
 
-    let server = Arc::new(Mutex::new(SessionFleetServer::new(defaults)));
+    let server = Arc::new(SessionFleetServer::new(defaults));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let sock_buf = socket_path.to_path_buf();
 
@@ -112,10 +107,7 @@ pub fn serve_unix_socket(socket_path: &Path, defaults: RpcServerCliArgs) -> Resu
         Ok(())
     })?;
 
-    server
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .shutdown_all();
+    server.shutdown_all();
     Ok(())
 }
 

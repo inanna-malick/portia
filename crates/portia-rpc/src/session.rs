@@ -5,22 +5,22 @@ use super::types::{
     CartridgeSelection, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
     SessionRunState, SessionRunStatus,
 };
+use super::worker_pool::SharedWorkerPool;
 use super::workspace::open_rpc_session_driver;
 use anyhow::Result;
-use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_runtime::{
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, StdioQwenWorkerClient,
-};
-use portia_sql::{DbAccessMode, LiveSqlSessionDriver};
+use portia_compiler::model_identity::normalize_model_identifier;
+use portia_runtime::resolve_default_cartridge_label_for_model;
+use portia_runtime::stdio_client::SharedStdioWorkerHandle;
+use portia_sql::{DbAccessMode, LiveSqlSessionDriver, SqlQueryBudget};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// One stateful Portia SQL session owned by [`super::server::SessionFleetServer`].
 pub struct ManagedSqlSession {
     pub session_id: SessionId,
     pub label: String,
     pub driver: LiveSqlSessionDriver,
-    pub worker: StdioQwenWorkerClient,
+    pub worker: SharedStdioWorkerHandle,
     pub ledger: SessionContextLedger,
     pub state: SessionRunState,
     pub default_max_turns: usize,
@@ -30,11 +30,22 @@ pub struct ManagedSqlSession {
 }
 
 impl ManagedSqlSession {
-    /// Open a warm worker + `LiveSqlSessionDriver` across local SQLite, `:memory:`, or URL targets.
+    /// Open a standalone session with its own `SharedWorkerPool`.
     pub fn open(
         session_id: SessionId,
         args: OpenSessionArgs,
         defaults: &RpcServerCliArgs,
+    ) -> Result<(Self, SessionOpenReceipt)> {
+        let pool = SharedWorkerPool::new();
+        Self::open_pooled(session_id, args, defaults, &pool)
+    }
+
+    /// Open a warm pooled worker slot + `LiveSqlSessionDriver` across SQLite, `:memory:`, or URL targets.
+    pub fn open_pooled(
+        session_id: SessionId,
+        args: OpenSessionArgs,
+        defaults: &RpcServerCliArgs,
+        worker_pool: &SharedWorkerPool,
     ) -> Result<(Self, SessionOpenReceipt)> {
         let read_only = args.read_only.unwrap_or(false);
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
@@ -83,30 +94,14 @@ impl ManagedSqlSession {
             disambiguate,
         );
 
-        let launch_opts = WorkerLaunchOptions {
-            model_family: defaults.model_family.clone(),
-            allow_cartridge_model_mismatch: defaults.allow_cartridge_model_mismatch,
-            trace_jsonl: None,
-        };
-        let mut worker = spawn_configured_worker(
+        let mut worker = worker_pool.acquire_session_worker(
+            &session_id,
             &normalized_model,
-            cartridge_selection.as_optional_path(),
-            defaults.worker_cmd.as_deref(),
+            &cartridge_selection,
             &ledger.cartridge_label,
             read_only,
-            &launch_opts,
+            defaults,
         )?;
-        if defaults.worker_cmd.is_some() {
-            match &cartridge_selection {
-                CartridgeSelection::UnpatchedBase => {
-                    worker.load_manifest_from_cartridge_path(Path::new("none"))?;
-                }
-                CartridgeSelection::ExplicitManifest(cart_path) => {
-                    worker.load_manifest_from_cartridge_path(cart_path)?;
-                }
-                CartridgeSelection::DefaultForModel => {}
-            }
-        }
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer));
         }
@@ -116,6 +111,7 @@ impl ManagedSqlSession {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| session_id.as_str().to_string());
+        let shared_worker_sessions = worker.shared_session_count();
 
         let receipt = SessionOpenReceipt {
             session_id: session_id.clone(),
@@ -127,6 +123,7 @@ impl ManagedSqlSession {
             model: normalized_model,
             cartridge: cart_label,
             read_only,
+            shared_worker_sessions,
             tables,
             state: SessionRunStatus::Idle,
         };
@@ -158,11 +155,32 @@ impl ManagedSqlSession {
             "working_db_path": self.driver.backend().working_db_display(),
             "isolated_db_copy": self.driver.backend().is_isolated_copy(),
             "read_only": self.driver.is_read_only(),
+            "shared_worker_sessions": self.worker.shared_session_count(),
             "state": self.state.status(),
             "total_tokens_in_kv": self.ledger.total_context_tokens,
             "task_count": self.task_count,
             "db_version": self.driver.db_version(),
         })
+    }
+
+    /// Execute a direct read-only ground-truth verification SQL query (`session.query`) against
+    /// this session's live DB / isolated sandbox without touching `EpisodeMachine` or worker KV.
+    pub fn query_ground_truth(&self, sql: &str) -> Result<Value> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("'sql' must be non-empty");
+        }
+        let out = self
+            .driver
+            .backend()
+            .query_readonly(trimmed, SqlQueryBudget::default(), None)?;
+        Ok(json!({
+            "session_id": self.session_id,
+            "columns": out.columns,
+            "row_count": out.rows.len(),
+            "rows": out.rows,
+            "db_version": self.driver.db_version(),
+        }))
     }
 
     /// Clear KV/DeltaNet conversation memory while keeping the worker warm and committed DB intact.
@@ -186,8 +204,9 @@ impl ManagedSqlSession {
         }))
     }
 
-    /// Clear in-flight state prior to dropping the worker process and SQLite handle.
+    /// Clear in-flight state and release per-session KV slot prior to dropping the session handle.
     pub fn shutdown(&mut self) {
         let _ = std::mem::take(&mut self.state);
+        self.worker.close_slot();
     }
 }

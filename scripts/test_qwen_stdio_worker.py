@@ -482,6 +482,185 @@ class QwenStdioWorkerDumbTensorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             worker_mod._load_causal_lm_checked(MockCheckedAutoModel, "broken")
 
+    def test_interleaved_multi_kv_slots_preserve_isolated_caches_grammars_utf8_and_drop_kv_slot(self) -> None:
+        import torch
+
+        classSlotModel: object
+
+        class SlotAwareModel:
+            def __init__(self) -> None:
+                self.model = type("Inner", (), {"layers": []})()
+                self.forward_log: list[tuple[list[int], object]] = []
+
+            def __call__(
+                self,
+                input_ids: torch.Tensor,
+                past_key_values: object = None,
+                use_cache: bool = True,
+                logits_to_keep: int = 1,
+            ) -> object:
+                ids = [int(t) for t in input_ids[0].tolist()]
+                prior = list(past_key_values["history"]) if isinstance(past_key_values, dict) else []
+                merged = prior + ids
+                self.forward_log.append((ids, prior))
+                logits = torch.full((1, 1, 16), -8.0, dtype=torch.float32)
+                # Dominant token depends on slot history so cross-slot KV bleed would flip sampled token!
+                favored = 5 if (merged and merged[0] == 1) else 9
+                logits[0, 0, favored] = 20.0
+                return type("Out", (), {"past_key_values": {"history": merged} if use_cache else None, "logits": logits})()
+
+        class ByteMapTok:
+            _map = {
+                1: b"S1_PROMPT",
+                2: b"S2_PROMPT",
+                5: b"\xf0\x9f",
+                6: b"\xa6\x91",
+                9: b"S2_OUT",
+            }
+
+            def __len__(self) -> int:
+                return 16
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                if text == "p1":
+                    return [1]
+                if text == "p2":
+                    return [2]
+                return [3]
+
+            def decode(self, tids: list[int], skip_special_tokens: bool = False) -> str:
+                return b"".join(self._map.get(int(t), b"?") for t in tids).decode("utf-8", errors="replace")
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.model = SlotAwareModel()
+        eng.tokenizer = ByteMapTok()
+        eng.ll_tokenizer = None
+        eng.base_intermediate_size, eng.d_model, eng.reserved_slots, eng.extended_intermediate_size = 4, 4, 0, 4
+        eng.modified_layers, eng.cartridges, eng.permanent_static_layers, eng.manifest_mode_grammars = set(), {}, {}, {}
+        eng.active_bank = "Uninitialized"
+        eng.runtime_provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base"}
+
+        # 1. Prefill slot s-1 and step midway into a 4-byte UTF-8 emoji (`\xf0\x9f`), then pause s-1:
+        r_pre1 = worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "s-1", "bank": "Base", "text": "p1", "reset_kv": True}
+        )
+        self.assertEqual(r_pre1["token_ids"], [1])
+        r_samp1a = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "s-1", "bank": "Base", "phase": "PayloadBody"}
+        )
+        self.assertEqual((r_samp1a["token_id"], r_samp1a["token_piece"]), (5, ""))
+        worker_mod.handle_worker_request(eng, {"op": "consume_token", "kv_slot": "s-1", "bank": "Base", "token_id": 5})
+
+        # 2. While s-1 is paused mid-sequence, run s-2 from scratch (including reset_session) on the SAME engine!
+        worker_mod.handle_worker_request(eng, {"op": "reset_session", "kv_slot": "s-2"})
+        r_pre2 = worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "s-2", "bank": "Base", "text": "p2", "reset_kv": True}
+        )
+        self.assertEqual(r_pre2["token_ids"], [2])
+        r_samp2 = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "s-2", "bank": "Base", "phase": "PayloadBody"}
+        )
+        self.assertEqual((r_samp2["token_id"], r_samp2["token_piece"]), (9, "S2_OUT"))
+        worker_mod.handle_worker_request(eng, {"op": "consume_token", "kv_slot": "s-2", "bank": "Base", "token_id": 9})
+
+        # 3. Resume s-1: warm `past_key_values`, `session_token_ids`, `last_logits`, and pending UTF-8 bytes are untouched!
+        eng.select_kv_slot("s-1")
+        self.assertEqual(eng.session_token_ids, [1, 5])
+        self.assertEqual(eng.past_key_values, {"history": [1, 5]})
+        r_samp1b = worker_mod.handle_worker_request(
+            eng,
+            {"op": "sample_token", "kv_slot": "s-1", "bank": "Base", "phase": "PayloadBody", "allowed_token_ids": [6]},
+        )
+        self.assertEqual((r_samp1b["token_id"], r_samp1b["token_piece"]), (6, "🦑"))
+        worker_mod.handle_worker_request(eng, {"op": "consume_token", "kv_slot": "s-1", "bank": "Base", "token_id": 6})
+        self.assertEqual(eng.session_token_ids, [1, 5, 6])
+        self.assertEqual(eng.past_key_values, {"history": [1, 5, 6]})
+
+        # Verify s-2 stayed isolated too, then drop s-1 and verify s-2 remains warm:
+        eng.select_kv_slot("s-2")
+        self.assertEqual(eng.session_token_ids, [2, 9])
+        dropped_1 = worker_mod.handle_worker_request(eng, {"op": "drop_kv_slot", "kv_slot": "s-1"})
+        self.assertEqual(dropped_1, {"status": "kv_slot_dropped", "kv_slot": "s-1", "existed": True})
+        dropped_1_again = worker_mod.handle_worker_request(eng, {"op": "drop_kv_slot", "kv_slot": "s-1"})
+        self.assertEqual(dropped_1_again, {"status": "kv_slot_dropped", "kv_slot": "s-1", "existed": False})
+        self.assertNotIn("s-1", eng._kv_slots)
+        eng.select_kv_slot("s-2")
+        self.assertEqual(eng.past_key_values, {"history": [2, 9]})
+
+    def test_cpu_default_bfloat16_dtype_and_first_run_download_progress_visibility(self) -> None:
+        import torch
+
+        with patch.dict(os.environ, {"PORTIA_DTYPE": ""}, clear=False):
+            self.assertEqual(worker_mod._resolve_startup_load_dtype(torch), torch.bfloat16)
+        self.assertEqual(worker_mod._resolve_startup_load_dtype(torch, "fp32"), torch.float32)
+        self.assertEqual(worker_mod._resolve_startup_load_dtype(torch, "float16"), torch.float16)
+
+        progress_events: list[bool] = []
+
+        class FakeLogging:
+            @staticmethod
+            def enable_progress_bar() -> None:
+                progress_events.append(True)
+
+            @staticmethod
+            def disable_progress_bar() -> None:
+                progress_events.append(False)
+
+        fake_tf = type("TF", (), {"utils": type("U", (), {"logging": FakeLogging})()})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = Path(tmp) / "snapshots" / "deadbeef"
+            snap_dir.mkdir(parents=True)
+            cfg_file = snap_dir / "config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+
+            def fake_cached_file(target_id: str, filename: str, *, local_files_only: bool) -> str:
+                if local_files_only:
+                    raise FileNotFoundError("not cached locally yet")
+                # During network download (`local_files_only=False`), progress bar MUST be enabled!
+                self.assertIs(progress_events[-1], True)
+                return str(cfg_file)
+
+            class FakeAutoCfg:
+                @staticmethod
+                def from_pretrained(_p: object, local_files_only: bool = True) -> object:
+                    return type("Cfg", (), {"tie_word_embeddings": True})()
+
+            class FakeAutoTok:
+                @staticmethod
+                def from_pretrained(target: str, **_kw: object) -> str:
+                    return f"tok:{target}"
+
+            class FakeAutoModel:
+                @staticmethod
+                def from_pretrained(target: str, **kw: object) -> tuple[object, dict[str, object]]:
+                    mdl = type("M", (), {"config": type("C", (), {"tie_word_embeddings": True})(), "dtype": kw.get("dtype")})()
+                    return mdl, {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}
+
+            stderr_buf = io.StringIO()
+            with patch.object(sys, "stderr", stderr_buf):
+                tok, mdl, rev, resolved = worker_mod._load_checkpoint_local_first(
+                    requested_model="Qwen/Qwen3.5-4B-Base",
+                    resolved_model="Qwen/Qwen3.5-4B-Base",
+                    load_dtype=torch.bfloat16,
+                    transformers_mod=fake_tf,
+                    cached_file_fn=fake_cached_file,
+                    auto_config_cls=FakeAutoCfg,
+                    auto_tokenizer_cls=FakeAutoTok,
+                    auto_model_cls=FakeAutoModel,
+                )
+            self.assertEqual(tok, "tok:Qwen/Qwen3.5-4B-Base")
+            self.assertEqual(getattr(mdl, "dtype"), torch.bfloat16)
+            self.assertEqual(rev, "deadbeef")
+            self.assertEqual(resolved, str(snap_dir))
+            self.assertIn(
+                "[portia-worker] Downloading Qwen/Qwen3.5-4B-Base to HuggingFace cache (first-time setup)...",
+                stderr_buf.getvalue(),
+            )
+            self.assertEqual(progress_events, [False, True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

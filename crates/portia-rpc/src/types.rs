@@ -219,6 +219,13 @@ pub struct InspectSessionArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct QuerySessionArgs {
+    pub session_id: SessionId,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionIdArgs {
     pub session_id: SessionId,
 }
@@ -293,6 +300,7 @@ pub struct SessionOpenReceipt {
     pub model: String,
     pub cartridge: String,
     pub read_only: bool,
+    pub shared_worker_sessions: usize,
     pub tables: Vec<TableSchemaInfo>,
     pub state: SessionRunStatus,
 }
