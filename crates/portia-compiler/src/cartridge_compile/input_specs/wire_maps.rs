@@ -1,18 +1,17 @@
 //! Serde adapters for `Option<LayerMap<V>>` and case-flexible `Option<BTreeMap<Mode, Vec<f64>>>`
 //! (`cartridge_compile::input_specs::wire_maps`).
 
-use crate::wire_layer::{keyed_by_layer, LayerMap};
-use portia_core::{LayerIndex, Mode};
+use crate::wire_layer::{keyed_by_layer, CanonicalLayerMapWire, LayerMap};
+use portia_core::Mode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
 /// Serde adapter for `Option<LayerMap<V>>` (`{"22": ...}` or `null` on the wire).
 pub mod opt_keyed_by_layer {
     use super::{
-        keyed_by_layer, BTreeMap, Deserialize, Deserializer, LayerIndex, LayerMap, Serialize,
+        keyed_by_layer, CanonicalLayerMapWire, Deserialize, Deserializer, LayerMap, Serialize,
         Serializer,
     };
-    use serde::de::Error as _;
 
     pub fn serialize<V: Serialize, S: Serializer>(
         opt: &Option<LayerMap<V>>,
@@ -27,18 +26,7 @@ pub mod opt_keyed_by_layer {
     pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<LayerMap<V>>, D::Error> {
-        let Some(raw) = Option::<BTreeMap<String, V>>::deserialize(deserializer)? else {
-            return Ok(None);
-        };
-        let parsed = raw
-            .into_iter()
-            .map(|(k, v)| {
-                k.parse::<usize>()
-                    .map(|idx| (LayerIndex::new(idx), v))
-                    .map_err(|_| D::Error::custom(format!("non-numeric layer key {k:?}")))
-            })
-            .collect::<Result<LayerMap<V>, _>>()?;
-        Ok(Some(parsed))
+        Ok(Option::<CanonicalLayerMapWire<V>>::deserialize(deserializer)?.map(|w| w.0))
     }
 }
 

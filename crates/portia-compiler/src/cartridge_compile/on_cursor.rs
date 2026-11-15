@@ -1,19 +1,20 @@
-//! Class-balanced on-cursor (positive) row selection & row->stratum labelling
-//! (`cartridge_compile::on_cursor`).
+//! Class-balanced on-cursor (positive) row selection, row->stratum labelling, and `OrientTrunk`
+//! same-mode union vs. cross-mode suppression partitioning (`cartridge_compile::on_cursor`).
 
+use super::input_specs::PipeSlotObligationSpec;
 use super::obligations::PreparedV2CompileSpec;
 use crate::solvers::scale::class_balanced_quotas;
-use portia_core::{Mode, MountPolicy};
-use std::collections::BTreeMap;
+use portia_core::{CartridgeBank, Mode, MountPolicy};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Stratum label for a positive row with no rule/mode identity available.
 pub(crate) const STRATUM_POS_SELF: usize = 0;
 /// Offset applied to `row_states` rule-binding indices when labelling positive sub-strata.
 pub(crate) const STRATUM_POS_RULE_BASE: usize = 200;
-/// Offset applied to `Mode` indices when labelling sibling-obligation strata.
+/// Offset applied to `Mode` indices when labelling sibling-obligation strata (`100` = `None`, `101..=106` = `Some(Mode)`).
 pub(crate) const STRATUM_SIBLING_MODE_BASE: usize = 100;
 
-/// Exhaustive `Mode -> stratum index` map.
+/// Exhaustive `Mode -> stratum index` map (`0..6`).
 #[must_use]
 pub(crate) const fn mode_stratum_index(mode: Mode) -> usize {
     match mode {
@@ -26,6 +27,134 @@ pub(crate) const fn mode_stratum_index(mode: Mode) -> usize {
     }
 }
 
+#[must_use]
+const fn optional_mode_stratum_class(mode: Option<Mode>) -> usize {
+    match mode {
+        Some(m) => STRATUM_SIBLING_MODE_BASE + 1 + mode_stratum_index(m),
+        None => STRATUM_SIBLING_MODE_BASE,
+    }
+}
+
+/// Partition of `OrientTrunk` positive rows by `(layer, Mode)` so co-mounted obligations sharing
+/// `Some(my_mode)` form a convex union without carving `-8.5` friendly-fire trenches at midpoints,
+/// while preserving `-8.5` suppression on all `expected_mode != Some(my_mode)` and background rows.
+pub(crate) struct OrientTrunkModeSets {
+    by_layer_mode: BTreeMap<(usize, Mode), BTreeSet<usize>>,
+    by_layer_untyped: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl OrientTrunkModeSets {
+    #[must_use]
+    pub(crate) fn from_obligations(obligations: &[PipeSlotObligationSpec]) -> Self {
+        let mut by_layer_mode: BTreeMap<(usize, Mode), BTreeSet<usize>> = BTreeMap::new();
+        let mut by_layer_untyped: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for ob in obligations {
+            if ob.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+                match ob.expected_mode {
+                    Some(mode) => {
+                        by_layer_mode
+                            .entry((ob.layer, mode))
+                            .or_default()
+                            .extend(ob.positive_prompt_indices.iter().copied());
+                    }
+                    None => {
+                        by_layer_untyped
+                            .entry(ob.layer)
+                            .or_default()
+                            .extend(ob.positive_prompt_indices.iter().copied());
+                    }
+                }
+            }
+        }
+        Self {
+            by_layer_mode,
+            by_layer_untyped,
+        }
+    }
+
+    /// Union of positive rows for `(OrientTrunk, layer, Some(my_mode))`, if applicable.
+    #[must_use]
+    pub(crate) fn same_mode_positive_rows(
+        &self,
+        mount_policy: MountPolicy,
+        layer: usize,
+        expected_mode: Option<Mode>,
+    ) -> Option<&BTreeSet<usize>> {
+        if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+            expected_mode.and_then(|m| self.by_layer_mode.get(&(layer, m)))
+        } else {
+            None
+        }
+    }
+
+    /// Cross-mode (`expected_mode != Some(my_mode)`) sibling positive rows and stratum classes on
+    /// `(OrientTrunk, layer)`, excluding any row in `(layer, my_mode)`'s same-mode union.
+    #[must_use]
+    pub(crate) fn cross_mode_positive_rows(
+        &self,
+        layer: usize,
+        my_mode: Mode,
+    ) -> Vec<(usize, usize)> {
+        let same_mode = self.by_layer_mode.get(&(layer, my_mode));
+        let mut out = Vec::new();
+        for (&(ob_layer, mode), rows) in &self.by_layer_mode {
+            if ob_layer == layer && mode != my_mode {
+                let class = optional_mode_stratum_class(Some(mode));
+                for &r in rows {
+                    if !same_mode.is_some_and(|s| s.contains(&r)) {
+                        out.push((r, class));
+                    }
+                }
+            }
+        }
+        if let Some(untyped) = self.by_layer_untyped.get(&layer) {
+            let class = optional_mode_stratum_class(None);
+            for &r in untyped {
+                if !same_mode.is_some_and(|s| s.contains(&r)) {
+                    out.push((r, class));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve off-cursor negative + background row indices for `verify_wire_cartridge_bisimulation`.
+    #[must_use]
+    pub(crate) fn resolve_bisim_neg_indices(&self, spec: &PipeSlotObligationSpec) -> Vec<usize> {
+        let mount_policy = spec.mount.policy();
+        if let Some(same_mode) =
+            self.same_mode_positive_rows(mount_policy, spec.layer, spec.expected_mode)
+        {
+            let my_mode = spec.expected_mode.expect("checked Some(mode)");
+            let mut all_neg: Vec<usize> = spec
+                .negative_prompt_indices
+                .iter()
+                .copied()
+                .filter(|r| !same_mode.contains(r))
+                .collect();
+            for (cross_idx, _) in self.cross_mode_positive_rows(spec.layer, my_mode) {
+                if !all_neg.contains(&cross_idx) {
+                    all_neg.push(cross_idx);
+                }
+            }
+            for &bg_idx in &spec.background_prompt_indices {
+                if !same_mode.contains(&bg_idx) && !all_neg.contains(&bg_idx) {
+                    all_neg.push(bg_idx);
+                }
+            }
+            all_neg
+        } else {
+            let mut all_neg = spec.negative_prompt_indices.clone();
+            for &bg_idx in &spec.background_prompt_indices {
+                if !all_neg.contains(&bg_idx) {
+                    all_neg.push(bg_idx);
+                }
+            }
+            all_neg
+        }
+    }
+}
+
 /// `(MountPolicy, layer)`-scoped index of sibling positive rows mapped to their obligation stratum.
 pub(crate) fn sibling_strata_by_mount_layer(
     prep: &PreparedV2CompileSpec,
@@ -33,10 +162,7 @@ pub(crate) fn sibling_strata_by_mount_layer(
     let mut out: BTreeMap<(MountPolicy, usize), BTreeMap<usize, usize>> = BTreeMap::new();
     for ob in &prep.obligations {
         let mp = ob.mount.policy();
-        let class = match ob.expected_mode {
-            Some(mode) => STRATUM_SIBLING_MODE_BASE + mode_stratum_index(mode),
-            None => STRATUM_SIBLING_MODE_BASE,
-        };
+        let class = optional_mode_stratum_class(ob.expected_mode);
         let slot = out.entry((mp, ob.layer)).or_default();
         for &idx in &ob.positive_prompt_indices {
             slot.entry(idx).or_insert(class);

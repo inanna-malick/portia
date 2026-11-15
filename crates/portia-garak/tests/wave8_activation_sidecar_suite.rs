@@ -297,7 +297,22 @@ fn garak_sidecar_fails_closed_on_missing_path_unknown_key_and_dim_mismatch() {
 
     let (dim_sc, bad_h) = (dir.path().join("dim_mismatch.safetensors"), vec![vec![1.0; d + 4]; 2]);
     write_f64_row_matrices_sidecar(&dim_sc, &BTreeMap::from([("splits.0.x".into(), rows_ok.as_slice()), ("splits.0.h".into(), bad_h.as_slice())])).unwrap();
-    let mut mis = base_json;
+    let mut mis = base_json.clone();
     mis["activations_safetensors"] = serde_json::Value::String(dim_sc.to_string_lossy().into_owned());
     assert!(serde_json::from_value::<GarakCompileInputSpec>(mis).is_err());
+
+    // Non-canonical split key (`splits.00.x`) fails closed, and inline `-0.0` canonicalizes to `+0.0`:
+    let lead_zero_sc = dir.path().join("lead_zero_key.safetensors");
+    write_f64_row_matrices_sidecar(&lead_zero_sc, &BTreeMap::from([("splits.00.x".into(), rows_ok.as_slice())])).unwrap();
+    let mut lz = base_json;
+    lz["activations_safetensors"] = serde_json::Value::String(lead_zero_sc.to_string_lossy().into_owned());
+    assert!(serde_json::from_value::<GarakCompileInputSpec>(lz).is_err());
+
+    let inline_neg_zero = format!(
+        r#"{{"model_id":"Qwen/Qwen3.5-0.8B","target_layer_idx":4,"base_intermediate_size":64,"splits":[{{"name":"train_gc","partition":"fit","family":"gc_disconnected","row_ids":["a:0"],"x":[[-0.0,1.0,{}]]}}],"readout":{{"kind":"precomputed","v_no":{v:?},"v_act":{v:?}}}}}"#,
+        vec!["0.0"; d - 2].join(","),
+        v = vec![0.25_f64; d]
+    );
+    let parsed_nz: GarakCompileInputSpec = serde_json::from_str(&inline_neg_zero).unwrap();
+    assert_eq!(parsed_nz.stage.stance().splits[0].x[0][0].to_bits(), 0);
 }

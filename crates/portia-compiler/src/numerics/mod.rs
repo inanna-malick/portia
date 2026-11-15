@@ -19,7 +19,8 @@ pub mod wu_svd;
 
 use crate::error::V2CompilerError;
 pub use crate::numerics::activation_sidecar::{
-    read_activation_sidecar, write_f64_activation_sidecar, write_f64_row_matrices_sidecar,
+    canonicalize_zero_f64, read_activation_sidecar, write_f64_activation_sidecar,
+    write_f64_row_matrices_sidecar,
 };
 use crate::numerics::subspace::OrthonormalSubspace;
 use faer::Mat;

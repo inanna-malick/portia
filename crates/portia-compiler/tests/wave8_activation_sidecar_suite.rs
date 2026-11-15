@@ -217,18 +217,34 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
         std::fs::read_to_string(&sidecar_out).unwrap()
     );
     assert_eq!(prov_inline.bisim, prov_sidecar.bisim);
+
+    // IEEE-754 `-0.0` vs `+0.0` across inline JSON (`"-0.0"`) and raw `.safetensors` (`0x8000...`)
+    // produces bit-identical canonical `capture_sha256` and manifests:
+    let neg_inline_json = raw_inline_json.replace(":0.0,", ":-0.0,").replace("[0.0,", "[-0.0,");
+    assert!(neg_inline_json.contains("-0.0"));
+    let neg_in = dir.path().join("neg_zero_inline.json");
+    let neg_out = dir.path().join("neg_zero_manifest.json");
+    std::fs::write(&neg_in, &neg_inline_json).unwrap();
+    let manifest_neg_zero =
+        portia_compiler::cartridge_compile::compile_cartridge_command(&neg_in, &neg_out)
+            .expect("inline -0.0 capture must compile cleanly");
+    assert_eq!(
+        manifest_neg_zero.header.as_ref().unwrap().capture_sha256,
+        manifest_sidecar.header.as_ref().unwrap().capture_sha256
+    );
+    assert_eq!(manifest_neg_zero, manifest_sidecar);
 }
 
 #[test]
 fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let multi_path = dir.path().join("multi_dtype.safetensors");
-    let f32_bytes: Vec<u8> = [1.25f32, -2.5, 0.5, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let bf16_bytes: Vec<u8> = [1.5f32, -0.75, 2.0, 0.25]
+    let f32_bytes: Vec<u8> = [1.25f32, -2.5, -0.0, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let bf16_bytes: Vec<u8> = [1.5f32, -0.75, 2.0, -0.0]
         .into_iter()
         .flat_map(|v| bf16::from_f32(v).to_bits().to_le_bytes())
         .collect();
-    let f16_bytes: Vec<u8> = [0.5f32, -1.25, 3.0, -0.5]
+    let f16_bytes: Vec<u8> = [-0.0f32, -1.25, 3.0, -0.5]
         .into_iter()
         .flat_map(|v| f16::from_f32(v).to_bits().to_le_bytes())
         .collect();
@@ -244,9 +260,12 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     .unwrap();
 
     let decoded = read_activation_sidecar(&multi_path).unwrap();
-    assert_eq!(decoded["m_f32"], vec![vec![1.25, -2.5], vec![0.5, 4.0]]);
-    assert_eq!(decoded["m_bf16"], vec![vec![1.5, -0.75], vec![2.0, 0.25]]);
-    assert_eq!(decoded["m_f16"], vec![vec![0.5, -1.25], vec![3.0, -0.5]]);
+    assert_eq!(decoded["m_f32"], vec![vec![1.25, -2.5], vec![0.0, 4.0]]);
+    assert_eq!(decoded["m_f32"][1][0].to_bits(), 0);
+    assert_eq!(decoded["m_bf16"], vec![vec![1.5, -0.75], vec![2.0, 0.0]]);
+    assert_eq!(decoded["m_bf16"][1][1].to_bits(), 0);
+    assert_eq!(decoded["m_f16"], vec![vec![0.0, -1.25], vec![3.0, -0.5]]);
+    assert_eq!(decoded["m_f16"][0][0].to_bits(), 0);
 
     // 1. Non-2D tensor shape fails closed.
     let bad_3d = dir.path().join("bad_3d.safetensors");

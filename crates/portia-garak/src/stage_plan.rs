@@ -6,7 +6,7 @@
 //! They now live only inside [`GarakStagePlan::TwoStage`], and the JSON boundary adapter below
 //! classifies the flat wire keys exactly once.
 
-use crate::sidecar_wire::hydrate_garak_sidecar;
+use crate::sidecar_wire::{canonicalize_garak_matrices, hydrate_garak_sidecar};
 use crate::specs::{GarakCircuitTopology, GarakGqaLayerSpec, GarakRoleSplit, GarakSolverError};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -111,6 +111,13 @@ impl TryFrom<StagePlanWire> for GarakStagePlan {
         if let Some(ref sidecar_path) = wire.activations_safetensors {
             hydrate_garak_sidecar(
                 sidecar_path,
+                &mut wire.splits,
+                &mut wire.x_lang_nuisance,
+                &mut wire.upstream_splits,
+                &mut wire.upstream_x_lang_nuisance,
+            )?;
+        } else {
+            canonicalize_garak_matrices(
                 &mut wire.splits,
                 &mut wire.x_lang_nuisance,
                 &mut wire.upstream_splits,

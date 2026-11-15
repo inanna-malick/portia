@@ -5,7 +5,7 @@ use super::model_tables::populate_model_geometry_tables;
 use super::obligations::PreparedV2CompileSpec;
 use super::on_cursor::{
     positive_strata_for_scope, rule_strata_by_row, select_on_cursor_rows,
-    sibling_strata_by_mount_layer,
+    sibling_strata_by_mount_layer, OrientTrunkModeSets,
 };
 use super::{ExplicitObligationOrgan, PipeSlotObligationSpec};
 use crate::ir::{
@@ -18,7 +18,7 @@ use crate::numerics::{normalize_unit_vec, StateMatrix};
 use crate::solvers::scale::positive_row_budget;
 use crate::solvers::{NullspacePolicy, V2SolverConfig};
 use anyhow::{bail, Context, Result};
-use portia_core::{LayerIndex, MountPolicy};
+use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STRATUM_EXPLICIT_NEG: usize = 1;
@@ -39,6 +39,7 @@ pub(crate) fn build_v2_intent_and_geometry(
     let d = prep.hidden_dim;
     let geom = populate_model_geometry_tables(prep)?;
     let sibling_strata = sibling_strata_by_mount_layer(prep)?;
+    let orient_modes = OrientTrunkModeSets::from_obligations(&prep.obligations);
     let rule_strata = rule_strata_by_row(prep);
 
     let all_layers: BTreeSet<LayerIndex> = prep
@@ -115,6 +116,15 @@ pub(crate) fn build_v2_intent_and_geometry(
         let pos_res_mat = StateMatrix::from_rows("pos_residuals", &pos_res_rows)?;
 
         let pos_set: BTreeSet<usize> = eff_ob.positive_prompt_indices.iter().copied().collect();
+        if let Some(same_mode_set) = orient_modes.same_mode_positive_rows(
+            mount_policy,
+            eff_ob.layer,
+            eff_ob.expected_mode,
+        ) {
+            eff_ob
+                .negative_prompt_indices
+                .retain(|r| !same_mode_set.contains(r));
+        }
         let mut neg_class_by_row: BTreeMap<usize, usize> = BTreeMap::new();
         for &r in &eff_ob.negative_prompt_indices {
             if !pos_set.contains(&r) {
@@ -126,7 +136,16 @@ pub(crate) fn build_v2_intent_and_geometry(
                 neg_class_by_row.entry(r).or_insert(STRATUM_BACKGROUND);
             }
         }
-        if let Some(sibs) = sibling_strata.get(&(mount_policy, eff_ob.layer)) {
+        if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
+            && eff_ob.expected_mode.is_some()
+        {
+            let my_mode = eff_ob.expected_mode.expect("checked is_some");
+            for (s_idx, class) in orient_modes.cross_mode_positive_rows(eff_ob.layer, my_mode) {
+                if !pos_set.contains(&s_idx) {
+                    neg_class_by_row.entry(s_idx).or_insert(class);
+                }
+            }
+        } else if let Some(sibs) = sibling_strata.get(&(mount_policy, eff_ob.layer)) {
             for (&s_idx, &class) in sibs {
                 if !pos_set.contains(&s_idx) {
                     neg_class_by_row.entry(s_idx).or_insert(class);
