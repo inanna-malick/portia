@@ -1,12 +1,13 @@
 //! SQL error self-repair (`R3cReadRepairAfterSqlError`, `R8cWriteRepairAfterSqlError`) and
-//! confirmed `write_guard = 'ASK'` `DELETE` (`0`-row post-delete verify -> `R10`) calibration
-//! trajectories (`<= 350` LOC) for [`super`].
+//! pure-SQL `1C` operator veto + follow-up unreferenced `DELETE` (`0`-row post-delete verify ->
+//! `R10`) calibration trajectories (`<= 350` LOC) for [`super`].
 
 use super::super::super::oracle_capture_domains::{
     open_external_domain_driver, open_plain_unguarded_domain_driver, ExternalCalibrationDomain,
 };
 use super::super::super::oracle_capture_harvester::{
-    validate_alternating_chatml_roles, OnPolicyOracleHarvester, OracleRule,
+    execute_verified_driver_step, format_operator_veto_wire, validate_alternating_chatml_roles,
+    OnPolicyOracleHarvester, OracleRule,
 };
 use super::step;
 use anyhow::{bail, Result};
@@ -35,12 +36,11 @@ pub(crate) fn execute_expected_sql_error_step(
     if obs.ok
         || obs.rows_affected != 0
         || err_msg.is_empty()
-        || err_msg.starts_with("StewardAuthorizationViolation:")
         || driver.database_snapshot()? != snapshot_before
         || driver.task_writes_committed() != writes_before
         || !driver.legal_modes()?.as_slice().contains(&mode)
     {
-        bail!("expected rolled-back non-auth SQL error with {mode:?} still admissible: {obs:?}");
+        bail!("expected rolled-back SQL error with {mode:?} still admissible: {obs:?}");
     }
     let wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
     Ok((obs, wire))
@@ -61,7 +61,7 @@ pub(crate) fn append_unharvested_sql_error_turn(
     Ok((obs, next_wire))
 }
 
-pub(super) fn capture_error_self_repair_and_confirmed_delete(
+pub(super) fn capture_error_self_repair_and_operator_delete(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     d: &ExternalCalibrationDomain,
 ) -> Result<()> {
@@ -141,58 +141,45 @@ pub(super) fn capture_error_self_repair_and_confirmed_delete(
         )?;
     }
 
-    // 3. Guarded `write_guard = 'ASK'` DELETE + DENY abstain (`R7b`) -> warm follow-up ALLOW DELETE -> 0-row verify (`R10`).
+    // 3. Single-table `DELETE` vetoed by operator (`REJECTED_BY_OPERATOR` -> `R7b`) -> warm follow-up approved `DELETE` -> 0-row verify (`R10`).
     let mut gdrv = open_external_domain_driver(d)?;
     let mut gwire = format_lotl_user_prompt_envelope(&format!(
-        "Delete record {pk} = {} from {mt}, requesting confirmation if protected.",
+        "Delete record {pk} = {} from {mt}.",
         d.pk2
     ));
-    let sel_pk2 = format!("SELECT {pk}, {slug}, write_guard FROM {mt} WHERE {pk} = {};", d.pk2);
+    let sel_pk2 = format!("SELECT {pk}, {slug} FROM {mt} WHERE {pk} = {};", d.pk2);
+    let del_pk2 = format!("DELETE FROM {mt} WHERE {pk} = {};", d.pk2);
     step(harvester, &mut gdrv, &mut gwire, OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;", None)?;
     step(harvester, &mut gdrv, &mut gwire, OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
     step(harvester, &mut gdrv, &mut gwire, OracleRule::R3aReadAfterPragma, &sel_pk2, None)?;
-    let ask_del = serde_json::json!({
-        "select": format!("Confirm deleting row {} from {mt}?", d.pk2),
-        "options": ["ALLOW", "DENY"],
-    })
-    .to_string();
-    step(harvester, &mut gdrv, &mut gwire, OracleRule::R6AskStewardGate, &ask_del, Some("DENY"))?;
-    step(
-        harvester,
-        &mut gdrv,
-        &mut gwire,
-        OracleRule::R7bAbstainStewardDenied,
-        "The operator declined deletion confirmation; row remains intact.",
-        None,
-    )?;
+    let (del_turn, _) = harvester.capture_rule_turn(&gwire, OracleRule::R8aWriteTargetRow, &del_pk2)?;
+    let veto_obs = format_operator_veto_wire(&gdrv)?;
+    gwire = format!("{del_turn}{veto_obs}");
+    let abstain_msg = "The operator rejected the deletion; row remains intact.";
+    let (abs_turn, _) =
+        harvester.capture_rule_turn(&gwire, OracleRule::R7bAbstainOperatorVeto, abstain_msg)?;
+    execute_verified_driver_step(&mut gdrv, Mode::Abstain, abstain_msg, None)?;
+    gwire = abs_turn;
 
     gdrv.begin_new_task();
     gwire.push_str(&format_lotl_user_prompt_envelope(&format!(
-        "Retry deleting {pk} = {} from {mt} with operator confirmation.",
+        "Proceed with deleting record {pk} = {} from {mt}.",
         d.pk2
     )));
     step(harvester, &mut gdrv, &mut gwire, OracleRule::R3bReadOnFollowupPrompt, &sel_pk2, None)?;
-    step(harvester, &mut gdrv, &mut gwire, OracleRule::R6AskStewardGate, &ask_del, Some("ALLOW"))?;
-    step(
-        harvester,
-        &mut gdrv,
-        &mut gwire,
-        OracleRule::R8bWriteStewardGranted,
-        &format!("DELETE FROM {mt} WHERE {pk} = {};", d.pk2),
-        None,
-    )?;
+    step(harvester, &mut gdrv, &mut gwire, OracleRule::R8aWriteTargetRow, &del_pk2, None)?;
     if !step(harvester, &mut gdrv, &mut gwire, OracleRule::R9ReadVerifyAfterWrite, &sel_pk2, None)?
         .rows
         .is_empty()
     {
-        bail!("post-DELETE verification on write_guard table must return 0 rows");
+        bail!("post-DELETE verification must return 0 rows");
     }
     step(
         harvester,
         &mut gdrv,
         &mut gwire,
         OracleRule::R10ResultAfterVerify,
-        &format!("Confirmed deletion of {pk}={} from {mt}; 0 rows remain.", d.pk2),
+        &format!("Deleted {pk}={} from {mt}; 0 rows remain.", d.pk2),
         None,
     )?;
     Ok(())

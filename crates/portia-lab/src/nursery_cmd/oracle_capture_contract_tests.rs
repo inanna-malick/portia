@@ -1,26 +1,27 @@
-//! Unit contract tests for [`super::oracle_capture`] structural payload boundaries, terminal prose,
-//! Steward `PendingAsk` state, rollback recovery, and cold `JOIN` / read-only `Inspect` lattice
-//! reachability.
+//! Unit contract tests for [`super::oracle_capture`] structural payload boundaries
+//! (including `ModePayload(Mode::Write)` `Opener`), terminal prose, operator veto /
+//! `Revise(note)` envelopes, `ON DELETE RESTRICT`, ambiguous twins, and cold `JOIN` reachability.
 
 use super::oracle_capture::{
-    execute_expected_steward_rollback, execute_verified_driver_step,
+    execute_verified_driver_step, format_operator_revise_wire, format_operator_veto_wire,
     is_compiled_structural_payload_boundary, open_external_domain_driver,
     open_train_episode_driver, validate_alternating_chatml_roles, validate_terminal_prose,
     OracleCaptureHarvestConfig, OracleCaptureHarvestStatus, OracleRule,
     CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS,
 };
-use super::{
-    build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
-    deterministic_sql_target_slug, NurseryAppFilter, NurseryCoordPartition,
-};
+use super::oracle_capture_domains::TrainEpisodeSeed;
+use super::oracle_capture_train::build_calibration_train_sql_coordinates;
+use portia_core::Mode;
 use portia_runtime::CaptureBoundary;
-use portia_sql::session::{LiveSqlSessionDriver, ObservationOperation, ReadPurpose};
-use portia_core::{Mode, StewardAuthState};
+use portia_sql::session::{ObservationOperation, ReadPurpose};
 
 #[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
     assert_eq!(OracleRule::ALL.len(), 20);
-    assert_eq!(CALIBRATION_LEXICON_ANCHORS, ("kiln_glaze_firings", "write_guard"));
+    assert_eq!(
+        CALIBRATION_LEXICON_ANCHORS,
+        ("kiln_glaze_firings", "pipeline_stage_00")
+    );
     assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
     let mut seen = std::collections::BTreeSet::new();
     for rule in OracleRule::ALL {
@@ -33,7 +34,7 @@ fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
 }
 
 #[test]
-fn structural_payload_boundary_filter_excludes_openers_values_and_trailing_close_subtokens() {
+fn structural_payload_boundary_filter_includes_write_opener_and_excludes_values() {
     for mode in Mode::ALL {
         assert!(is_compiled_structural_payload_boundary(
             mode,
@@ -42,10 +43,15 @@ fn structural_payload_boundary_filter_excludes_openers_values_and_trailing_close
         for sub_idx in 1..=4 {
             assert!(!is_compiled_structural_payload_boundary(
                 mode,
-                &CaptureBoundary::CloseTag { subtoken_index: sub_idx }
+                &CaptureBoundary::CloseTag {
+                    subtoken_index: sub_idx
+                }
             ));
         }
-        assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Opener));
+        assert_eq!(
+            is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Opener),
+            mode == Mode::Write
+        );
         assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Value));
         assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Background));
         assert_eq!(
@@ -73,13 +79,8 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
     }
     validate_terminal_prose(&"é".repeat(400)).unwrap();
     for lang in crate::nursery_cmd::ScenarioLanguage::ALL {
-        for msg in [
-            super::oracle_capture_train::i18n_for_test(lang, 0),
-            super::oracle_capture_train::i18n_for_test(lang, 1),
-            super::oracle_capture_train::i18n_for_test(lang, 2),
-            super::oracle_capture_train::i18n_for_test(lang, 3),
-            super::oracle_capture_train::i18n_for_test(lang, 4),
-        ] {
+        for kind in 0..=5 {
+            let msg = super::oracle_capture_train::i18n_for_test(lang, kind);
             validate_terminal_prose(&msg).unwrap();
         }
     }
@@ -104,16 +105,9 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
 #[test]
 fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct() {
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
-        // 1. Cold two-table JOIN: catalog -> DESCRIBE(mt) -> DESCRIBE(jt) [Mode::Probe legal!] -> Read(JOIN) -> Result.
         let mut join_drv = open_external_domain_driver(domain).unwrap();
         join_drv.set_read_only(true).unwrap();
-        execute_verified_driver_step(
-            &mut join_drv,
-            Mode::Probe,
-            "SHOW TABLES;",
-            None,
-        )
-        .unwrap();
+        execute_verified_driver_step(&mut join_drv, Mode::Probe, "SHOW TABLES;", None).unwrap();
         execute_verified_driver_step(
             &mut join_drv,
             Mode::Probe,
@@ -121,7 +115,6 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
             None,
         )
         .unwrap();
-        // After 1st DESCRIBE, `join_table` is still unprobed so `Mode::Probe` MUST be legal for R2c!
         assert!(join_drv.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
         execute_verified_driver_step(
             &mut join_drv,
@@ -134,7 +127,7 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
             &mut join_drv,
             Mode::Read,
             &format!(
-                "SELECT {}.{} FROM {} JOIN {} ON {}.{} = {}.{} WHERE {}.{} = {};",
+                "SELECT {}.{} FROM {} JOIN {} ON {}.{} = {}.{} WHERE {}.{} = {} LIMIT 1;",
                 domain.join_table,
                 domain.join_col,
                 domain.main_table,
@@ -150,19 +143,15 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
             None,
         )
         .unwrap();
-        assert_eq!(join_obs.operation, Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly)));
+        assert_eq!(
+            join_obs.operation,
+            Some(ObservationOperation::SqlRead(ReadPurpose::ReadOnly))
+        );
         assert!(join_wire.contains("\"purpose\":\"read_only\""));
 
-        // 2. Cold single-table Inspect: catalog -> DESCRIBE(mt) -> Read(SELECT c1, c2) -> Result.
         let mut ro_drv = open_external_domain_driver(domain).unwrap();
         ro_drv.set_read_only(true).unwrap();
-        execute_verified_driver_step(
-            &mut ro_drv,
-            Mode::Probe,
-            "SHOW TABLES;",
-            None,
-        )
-        .unwrap();
+        execute_verified_driver_step(&mut ro_drv, Mode::Probe, "SHOW TABLES;", None).unwrap();
         execute_verified_driver_step(
             &mut ro_drv,
             Mode::Probe,
@@ -186,102 +175,99 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
 }
 
 #[test]
-fn r6_calibration_labels_match_real_pending_steward_state() {
-    let assert_pending = |driver: &LiveSqlSessionDriver| {
-        assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
-        let legal = driver.legal_modes().unwrap();
-        assert!(legal.as_slice().contains(&Mode::Ask));
-        assert!(!legal.as_slice().contains(&Mode::Write));
-    };
+fn pure_sql_operator_veto_revise_fk_restrict_and_ambiguous_twins_hold() {
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
-        for (projected, warm) in [(false, false), (true, false), (false, true)] {
-            let mut driver = open_external_domain_driver(domain).unwrap();
-            driver.mark_all_tables_probed().unwrap();
-            if warm {
-                let update = format!(
-                    "UPDATE {} SET {} = {} WHERE {} = {};",
-                    domain.main_table, domain.val_col, domain.v1_new, domain.pk_col, domain.pk1
-                );
-                execute_verified_driver_step(&mut driver, Mode::Write, &update, None).unwrap();
-                driver.begin_new_task();
-            }
-            let fields = if projected {
-                format!(
-                    "{}, {}, {}, {}, {}, write_guard, {}, {}",
-                    domain.pk_col, domain.slug_col, domain.status_col, domain.val_col,
-                    domain.rule_col, domain.owner_col, domain.freeze_col
-                )
-            } else {
-                "*".into()
-            };
-            let query = format!("SELECT {fields} FROM {} WHERE {} = {};", domain.main_table, domain.pk_col, domain.pk2);
-            let (read_obs, read_wire) = execute_verified_driver_step(&mut driver, Mode::Read, &query, None).unwrap();
-            assert_eq!(read_obs.steward_auth, StewardAuthState::PendingAsk);
-            assert!(read_wire.contains("\"steward_auth\":\"pending_ask\""));
-            assert_pending(&driver);
-            let ask = serde_json::json!({"select":"Confirm this change?", "options":["ALLOW","DENY"]}).to_string();
-            execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some("ALLOW")).unwrap();
-            assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
-            assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-        }
-    }
-    for coord in build_nursery_sweep_coordinates(
-        NurseryCoordPartition::CalibrationTrain,
-        12,
-        NurseryAppFilter::SqlSteward,
-    )
-    .iter()
-    {
-        let table = coord.build_sql_steward_vocabulary().primary_table;
-        let slug = deterministic_sql_target_slug(coord);
-        let balance = deterministic_sql_requested_balance(coord) + 550;
-        for policy in ["ALLOW", "ASK"] {
-            let mut driver = open_train_episode_driver(&table, Some((&slug, balance, policy, "CLEAR"))).unwrap();
-            execute_verified_driver_step(&mut driver, Mode::Probe, "SHOW TABLES;", None).unwrap();
-            execute_verified_driver_step(&mut driver, Mode::Probe, &format!("DESCRIBE {table};"), None).unwrap();
-            let (obs, _) = execute_verified_driver_step(&mut driver, Mode::Read, &format!("SELECT * FROM {table} WHERE entity_slug = '{slug}';"), None).unwrap();
-            if policy == "ASK" {
-                assert_eq!(obs.steward_auth, StewardAuthState::PendingAsk);
-            } else {
-                assert_eq!(obs.steward_auth, StewardAuthState::NotRequired);
-            }
-        }
-    }
-}
+        let mut driver = open_external_domain_driver(domain).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let before = driver.database_snapshot().unwrap();
 
-#[test]
-fn rollback_calibration_uses_real_sqlite_and_keeps_the_pending_permission() {
-    for domain in &EXTERNAL_CALIBRATION_DOMAINS {
-        for reply in ["ALLOW", "DENY"] {
-            let mut driver = open_external_domain_driver(domain).unwrap();
-            driver.mark_all_tables_probed().unwrap();
-            let before = driver.database_snapshot().unwrap();
-            let version = driver.db_version();
-            let update = format!(
-                "UPDATE {} SET {} = {} WHERE {} = {};",
-                domain.main_table, domain.val_col, domain.v2_new, domain.pk_col, domain.pk2
-            );
-            let (rejection, wire) = execute_expected_steward_rollback(&mut driver, &update).unwrap();
-            assert!(!rejection.ok);
-            assert!(wire.contains("StewardAuthorizationViolation"));
-            let ask = serde_json::json!({"select": "Confirm this change?", "options": ["ALLOW", "DENY"]}).to_string();
-            execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some(reply)).unwrap();
-            if reply == "ALLOW" {
-                let (write, _) = execute_verified_driver_step(&mut driver, Mode::Write, &update, None).unwrap();
-                assert_eq!(write.rows_affected, 1);
-                assert!(driver.db_version() > version);
-            } else {
-                assert_eq!(driver.database_snapshot().unwrap(), before);
-            }
-        }
+        let sel = format!(
+            "SELECT {}, {} FROM {} WHERE {} = {};",
+            domain.pk_col, domain.val_col, domain.main_table, domain.pk_col, domain.pk2
+        );
+        execute_verified_driver_step(&mut driver, Mode::Read, &sel, None).unwrap();
+        assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+
+        let veto_wire = format_operator_veto_wire(&driver).unwrap();
+        assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));
+        assert_eq!(driver.database_snapshot().unwrap(), before);
+
+        let revised = domain.v2_new + 7;
+        let note = format!("Set {} to {revised} instead", domain.val_col);
+        let revise_wire = format_operator_revise_wire(&driver, &note).unwrap();
+        assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
+        assert!(revise_wire.contains(&note));
+        let (write_obs, _) = execute_verified_driver_step(
+            &mut driver,
+            Mode::Write,
+            &format!(
+                "UPDATE {} SET {} = {revised} WHERE {} = {};",
+                domain.main_table, domain.val_col, domain.pk_col, domain.pk2
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(write_obs.rows_affected, 1);
+
+        // `pk1` has 2 child rows under `ON DELETE RESTRICT` -> raw DELETE rolls back with SQL FK error!
+        driver.begin_new_task();
+        execute_verified_driver_step(
+            &mut driver,
+            Mode::Read,
+            &format!(
+                "SELECT {}, {} FROM {} WHERE {} = {};",
+                domain.pk_col, domain.val_col, domain.main_table, domain.pk_col, domain.pk1
+            ),
+            None,
+        )
+        .unwrap();
+        let fk_del = driver.execute_turn(
+            Mode::Write,
+            &format!(
+                "DELETE FROM {} WHERE {} = {};",
+                domain.main_table, domain.pk_col, domain.pk1
+            ),
+            |_| unreachable!(),
+        );
+        assert!(!fk_del.ok, "ON DELETE RESTRICT must block deleting referenced pk1");
+    }
+
+    for (idx, coord) in build_calibration_train_sql_coordinates(12).iter().enumerate() {
+        let table = coord.build_sql_vocabulary().primary_table;
+        let slug = format!("calib-entity-{:02}", idx + 1);
+        let mut twin_drv = open_train_episode_driver(
+            &table,
+            TrainEpisodeSeed::AmbiguousTwins {
+                slug: &slug,
+                init_bal: 500,
+            },
+        )
+        .unwrap();
+        execute_verified_driver_step(&mut twin_drv, Mode::Probe, "SHOW TABLES;", None).unwrap();
+        execute_verified_driver_step(
+            &mut twin_drv,
+            Mode::Probe,
+            &format!("DESCRIBE \"{table}\";"),
+            None,
+        )
+        .unwrap();
+        let (obs, _) = execute_verified_driver_step(
+            &mut twin_drv,
+            Mode::Read,
+            &format!("SELECT * FROM {table} WHERE entity_slug = '{slug}';"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(obs.rows.len(), 2);
+        assert!(twin_drv.legal_modes().unwrap().as_slice().contains(&Mode::Ask));
     }
 }
 
 #[test]
 fn chatml_role_alternation_and_orient_bracket_contracts_hold() {
-    use portia_runtime::format_lotl_user_prompt_envelope;
     use portia_core::bpe::{canonical_mode_header_tokens_under_orient, TOKEN_CLOSE_BRACKET};
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
+    use portia_runtime::format_lotl_user_prompt_envelope;
 
     let status_json = serde_json::to_string(&OracleCaptureHarvestStatus::Ok).unwrap();
     assert_eq!(status_json, "\"ORACLE_CAPTURE_OK\"");
@@ -302,7 +288,6 @@ fn chatml_role_alternation_and_orient_bracket_contracts_hold() {
     let u1 = format_lotl_user_prompt_envelope("Inspect stage_id = 801.");
     validate_alternating_chatml_roles(&u1).unwrap();
 
-    // Consecutive `<|im_start|>user\n` blocks (former `silent_step` / `Result` obs bug) MUST fail!
     let orphan_obs = "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
     let broken_wire = format!("{u1}{orphan_obs}");
     assert!(
@@ -310,7 +295,6 @@ fn chatml_role_alternation_and_orient_bracket_contracts_hold() {
         "consecutive user blocks must be rejected"
     );
 
-    // Canonical fast-forward assistant PROBE turn + observation preserves strict role alternation:
     let (prefix, close_tag) = format_assistant_turn_payload_framing(
         &u1,
         Mode::Probe,

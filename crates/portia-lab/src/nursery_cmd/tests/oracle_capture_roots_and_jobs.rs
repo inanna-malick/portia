@@ -1,6 +1,6 @@
-//! Real-world OODA roots (`#1–#4`), `AfterSelect` aggregate starter token guard, and
-//! `--jobs = 3` vs `--jobs = 1` byte-exact parallel harvest + compiled manifest parity tests
-//! (`<= 350` LOC).
+//! Real-world OODA roots (`#1–#4`), `AfterSelect` aggregate starter token guard,
+//! `ModePayload(Mode::Write)` DML verb-starter (`UPDATE` vs `INSERT` vs `DELETE`) contrast,
+//! and `--jobs = 3` vs `--jobs = 1` byte-exact parallel harvest parity tests (`<= 350` LOC).
 
 use super::super::oracle_capture_fixture::{
     write_synthetic_oracle_checkpoint_dir, DUMB_TENSOR_ORACLE_CAPTURE_MOCK_PY,
@@ -17,7 +17,7 @@ use crate::nursery_cmd::{OracleCaptureHarvestConfig, OracleRule};
 use portia_compiler::cartridge_compile::{
     compile_cartridge_for_tables, CompileSessionMutability, TargetReadoutPolicy,
 };
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
 use portia_runtime::{format_lotl_user_prompt_envelope, StdioQwenWorkerClient};
 use portia_sql::session::{ObservationOperation, ReadPurpose};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,14 +80,12 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         assert!(receipt_j3.rule_positive_counts[&rule] > 0, "missing rule {rule}");
     }
 
-    // Sidecar `.activations.safetensors` bytes MUST be byte-for-byte identical!
     let sidecar_j1 =
         std::fs::read(temp_dir.path().join("captures_j1.json.activations.safetensors")).unwrap();
     let sidecar_j3 =
         std::fs::read(temp_dir.path().join("captures_j3.json.activations.safetensors")).unwrap();
     assert_eq!(sidecar_j1, sidecar_j3, "safetensors sidecar bytes must match across jobs=1 vs 3");
 
-    // Capture JSON (modulo sidecar filename) MUST be identical!
     let mut val_j1: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&out_j1).unwrap()).unwrap();
     let mut val_j3: serde_json::Value =
@@ -96,8 +94,6 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
     val_j3["activations_safetensors"] = serde_json::json!("normalized.safetensors");
     assert_eq!(val_j1, val_j3, "CompileCartridgeInputSpec JSON must match identically");
 
-    // Verify `payload_read_explicit_proj` NEVER places `COUNT` / `SUM` / `DISTINCT` starter tokens
-    // into `suppress_token_ids`, even when the mock worker offers `23241` (" COUNT") as competitor!
     let explicit_proj_ob = val_j3["obligations"]
         .as_array()
         .unwrap()
@@ -121,7 +117,6 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         "wildcard competitor token 219 must still be suppressed: {suppress_ids:?}"
     );
 
-    // Both compiled `WireCartridgeManifestJson` files MUST be identical and pass bisimulation!
     let (_, prov_j1) = compile_cartridge_for_tables(
         &out_j1,
         None,
@@ -150,15 +145,13 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
 }
 
 #[test]
-fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contracts_hold() {
+fn plain_crud_zero_row_delete_verify_and_sql_error_self_repair_contracts_hold() {
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
         let mut drv = open_plain_unguarded_domain_driver(domain).expect("open plain driver");
         let tables = drv.inspect_schema_metadata().expect("inspect plain schema");
         assert_eq!(tables.len(), 3);
         for tbl in &tables {
             for col in &tbl.columns {
-                assert_ne!(col.name, "write_guard");
-                assert_ne!(col.name, "policy_decision");
                 assert_ne!(col.name, domain.freeze_col);
             }
         }
@@ -173,7 +166,6 @@ fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contrac
             domain.owner_col,
         );
 
-        // 1. Read SQL error leaves `Mode::Read` legal and DB untouched; ChatML alternation holds.
         let init_wire = format_lotl_user_prompt_envelope("Inspect row.");
         let (r_err, next_wire) = append_unharvested_sql_error_turn(
             &mut drv,
@@ -187,7 +179,6 @@ fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contrac
         validate_alternating_chatml_roles(&next_wire).unwrap();
         assert!(drv.legal_modes().unwrap().as_slice().contains(&Mode::Read));
 
-        // 2. Write SQL `CHECK` error rolls back cleanly with `StewardAuthState::NotRequired` & `Mode::Write` legal.
         let (w_err, err_chunk) = execute_expected_sql_error_step(
             &mut drv,
             Mode::Write,
@@ -195,11 +186,9 @@ fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contrac
         )
         .expect("write CHECK error turn");
         assert!(!w_err.ok);
-        assert_eq!(w_err.steward_auth, StewardAuthState::NotRequired);
         assert!(err_chunk.contains("\"status\":\"ERROR\""));
         assert!(drv.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 
-        // 3. `INSERT` + `DELETE` + `0`-row `ReadPurpose::Verification` lifecycle on plain schema.
         let ins_obs = drv.execute_turn(
             Mode::Write,
             &format!(
@@ -215,7 +204,10 @@ fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contrac
             &format!("SELECT {pk}, {val} FROM {mt} WHERE {pk} = 990;"),
             |_| unreachable!(),
         );
-        assert_eq!(ver_ins.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+        assert_eq!(
+            ver_ins.operation,
+            Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+        );
         assert_eq!(ver_ins.rows.len(), 1);
 
         drv.begin_new_task();
@@ -230,7 +222,10 @@ fn plain_unguarded_crud_zero_row_delete_verify_and_sql_error_self_repair_contrac
             &format!("SELECT {pk}, {val} FROM {mt} WHERE {pk} = 990;"),
             |_| unreachable!(),
         );
-        assert_eq!(ver_del.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+        assert_eq!(
+            ver_del.operation,
+            Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+        );
         assert!(ver_del.rows.is_empty());
     }
 }

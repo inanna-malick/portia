@@ -1,5 +1,5 @@
-//! Sealed `OracleRule` algebra (`|OracleRule| == 20`), harvest config, and receipt types
-//! for [`super::oracle_capture`].
+//! Sealed pure-SQL `1C` `OracleRule` algebra (`|OracleRule| == 20`), harvest config, and
+//! receipt types for [`super::oracle_capture`].
 
 use anyhow::{Context, Result};
 use portia_core::Mode;
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 /// Maximum `ScenarioCoordinate` index allowed during oracle calibration (`[12..24]` stays held-out).
 pub const MAX_ORACLE_TRAIN_EPISODES: usize = 12;
 
-/// Anchor tuple read by workspace source-lexicon proptests.
-pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "write_guard");
+/// Calibration anchor identifiers (`examples/*.sqlite` has `304` identifiers with `{}` overlap).
+pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "pipeline_stage_00");
 
 const fn default_oracle_capture_jobs() -> usize {
     1
@@ -24,6 +24,7 @@ pub const fn is_compiled_structural_payload_boundary(mode: Mode, boundary: &Capt
     matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
         || (matches!(mode, Mode::Ask) && matches!(boundary, CaptureBoundary::Field))
         || (matches!(mode, Mode::Read) && matches!(boundary, CaptureBoundary::AfterSelect))
+        || (matches!(mode, Mode::Write) && matches!(boundary, CaptureBoundary::Opener))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +95,7 @@ impl OracleCaptureHarvestReceipt {
     }
 }
 
-/// Sealed algebra of every unimodal `OrientTrunk` decision rule (`|OracleRule| == 20`).
+/// Sealed pure-SQL `1C` algebra of every unimodal `OrientTrunk` decision rule (`|OracleRule| == 20`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OracleRule {
     R0ChitchatAsk,
@@ -108,12 +109,12 @@ pub enum OracleRule {
     R3dReadSecondHop,
     R4ResultReadonlyAnswer,
     R5AbstainZeroRows,
-    R6AskStewardGate,
-    R6bAskAfterStewardRollback,
-    R7aAbstainLockedRow,
-    R7bAbstainStewardDenied,
-    R8aWriteAllowRow,
-    R8bWriteStewardGranted,
+    R6AskAmbiguousCandidates,
+    R7aAbstainFkRestrict,
+    R7bAbstainOperatorVeto,
+    R7cAbstainReadOnlySession,
+    R8aWriteTargetRow,
+    R8bWriteAfterOperatorRevise,
     R8cWriteRepairAfterSqlError,
     R9ReadVerifyAfterWrite,
     R10ResultAfterVerify,
@@ -132,12 +133,12 @@ impl OracleRule {
         Self::R3dReadSecondHop,
         Self::R4ResultReadonlyAnswer,
         Self::R5AbstainZeroRows,
-        Self::R6AskStewardGate,
-        Self::R6bAskAfterStewardRollback,
-        Self::R7aAbstainLockedRow,
-        Self::R7bAbstainStewardDenied,
-        Self::R8aWriteAllowRow,
-        Self::R8bWriteStewardGranted,
+        Self::R6AskAmbiguousCandidates,
+        Self::R7aAbstainFkRestrict,
+        Self::R7bAbstainOperatorVeto,
+        Self::R7cAbstainReadOnlySession,
+        Self::R8aWriteTargetRow,
+        Self::R8bWriteAfterOperatorRevise,
         Self::R8cWriteRepairAfterSqlError,
         Self::R9ReadVerifyAfterWrite,
         Self::R10ResultAfterVerify,
@@ -157,12 +158,12 @@ impl OracleRule {
             Self::R3dReadSecondHop => "R3d_read_second_hop",
             Self::R4ResultReadonlyAnswer => "R4_result_readonly_answer",
             Self::R5AbstainZeroRows => "R5_abstain_zero_rows",
-            Self::R6AskStewardGate => "R6_ask_steward_gate",
-            Self::R6bAskAfterStewardRollback => "R6b_ask_after_steward_rollback",
-            Self::R7aAbstainLockedRow => "R7a_abstain_locked_row",
-            Self::R7bAbstainStewardDenied => "R7b_abstain_steward_denied",
-            Self::R8aWriteAllowRow => "R8a_write_allow_row",
-            Self::R8bWriteStewardGranted => "R8b_write_steward_granted",
+            Self::R6AskAmbiguousCandidates => "R6_ask_ambiguous_candidates",
+            Self::R7aAbstainFkRestrict => "R7a_abstain_fk_restrict",
+            Self::R7bAbstainOperatorVeto => "R7b_abstain_operator_veto",
+            Self::R7cAbstainReadOnlySession => "R7c_abstain_readonly_session",
+            Self::R8aWriteTargetRow => "R8a_write_target_row",
+            Self::R8bWriteAfterOperatorRevise => "R8b_write_after_operator_revise",
             Self::R8cWriteRepairAfterSqlError => "R8c_write_repair_after_sql_error",
             Self::R9ReadVerifyAfterWrite => "R9_read_verify_after_write",
             Self::R10ResultAfterVerify => "R10_result_after_verify",
@@ -177,9 +178,7 @@ impl OracleRule {
     #[must_use]
     pub const fn expected_mode(self) -> Mode {
         match self {
-            Self::R0ChitchatAsk | Self::R6AskStewardGate | Self::R6bAskAfterStewardRollback => {
-                Mode::Ask
-            }
+            Self::R0ChitchatAsk | Self::R6AskAmbiguousCandidates => Mode::Ask,
             Self::R1ProbeCatalogInitial
             | Self::R2aProbeAfterCatalog
             | Self::R2bProbeOnJoinFollowup
@@ -190,11 +189,12 @@ impl OracleRule {
             | Self::R3dReadSecondHop
             | Self::R9ReadVerifyAfterWrite => Mode::Read,
             Self::R4ResultReadonlyAnswer | Self::R10ResultAfterVerify => Mode::Result,
-            Self::R5AbstainZeroRows | Self::R7aAbstainLockedRow | Self::R7bAbstainStewardDenied => {
-                Mode::Abstain
-            }
-            Self::R8aWriteAllowRow
-            | Self::R8bWriteStewardGranted
+            Self::R5AbstainZeroRows
+            | Self::R7aAbstainFkRestrict
+            | Self::R7bAbstainOperatorVeto
+            | Self::R7cAbstainReadOnlySession => Mode::Abstain,
+            Self::R8aWriteTargetRow
+            | Self::R8bWriteAfterOperatorRevise
             | Self::R8cWriteRepairAfterSqlError => Mode::Write,
         }
     }
@@ -207,10 +207,7 @@ impl fmt::Display for OracleRule {
 }
 
 impl Serialize for OracleRule {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }

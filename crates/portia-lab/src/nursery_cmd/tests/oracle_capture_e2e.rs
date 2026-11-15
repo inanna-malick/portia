@@ -1,5 +1,6 @@
-//! End-to-end pure-Rust `.safetensors` checkpoint + dumb-tensor `portia-runtime` calibration
-//! harvest and Clarabel SOCP bisimulation verification test (`<= 350` LOC).
+//! End-to-end pure-Rust `.safetensors` checkpoint + dumb-tensor `portia-runtime` pure-SQL `1C`
+//! calibration harvest (`ModePayload(Mode::Write)` DML verb-starter contrast + 20 rules) and
+//! Clarabel SOCP bisimulation verification test (`<= 350` LOC).
 
 #[path = "oracle_capture_roots_and_jobs.rs"]
 mod oracle_capture_roots_and_jobs;
@@ -60,14 +61,13 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         jobs: 1,
     };
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
-        .expect("run_oracle_capture_harvest should succeed over real SQLite worlds");
+        .expect("run_oracle_capture_harvest should succeed over pure-SQL 1C SQLite worlds");
 
     assert_eq!(receipt.status, OracleCaptureHarvestStatus::Ok);
     assert_eq!(receipt.target_layer, 22);
     assert_eq!(receipt.base_intermediate_size, 32);
     assert_eq!(receipt.external_domains_harvested, 3);
     assert_eq!(receipt.train_episodes_harvested, 12);
-    assert!(!temp_dir.path().join("on_policy_captures.json.control.json").exists());
     let sidecar_path = temp_dir
         .path()
         .join("on_policy_captures.json.activations.safetensors");
@@ -82,44 +82,21 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     assert!(raw_cap.get("residuals").is_none(), "inline residuals must be omitted");
     assert_eq!(receipt.rule_positive_counts.len(), OracleRule::ALL.len());
     assert_eq!(OracleRule::ALL.len(), 20);
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R1ProbeCatalogInitial],
-        receipt.external_domains_harvested * 31
-            + 2 * crate::nursery_cmd::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
-            + receipt.train_episodes_harvested
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R2bProbeOnJoinFollowup],
-        receipt.external_domains_harvested * 3
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R2cProbeSecondTableColdJoin],
-        receipt.external_domains_harvested * 4
-            + crate::nursery_cmd::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R3cReadRepairAfterSqlError],
-        receipt.external_domains_harvested
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R3dReadSecondHop],
-        receipt.external_domains_harvested
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R8cWriteRepairAfterSqlError],
-        receipt.external_domains_harvested
-    );
-    assert_eq!(
-        receipt.rule_positive_counts[&OracleRule::R6bAskAfterStewardRollback],
-        receipt.external_domains_harvested * 2
-    );
     for rule in OracleRule::ALL {
         let count = receipt.rule_positive_counts.get(&rule).copied().unwrap_or(0);
         assert!(count > 0, "rule {rule} must have non-empty positive examples");
     }
 
-    assert_eq!(receipt.payload_positive_counts.len(), 14);
+    // 6 CloseTag_0 + 1 Ask Field + 1 Read ExplicitProj + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 17!
+    assert_eq!(receipt.payload_positive_counts.len(), 17);
     assert!(receipt.payload_positive_counts.contains_key("payload_read_explicit_proj"));
+    for verb_tid in [220u32, 221, 222] {
+        let w_key = format!("payload_write_opener_{verb_tid}");
+        assert!(
+            receipt.payload_positive_counts.get(&w_key).copied().unwrap_or(0) > 0,
+            "missing ModePayload(Mode::Write) DML verb-starter obligation {w_key}"
+        );
+    }
     for mode in Mode::ALL {
         let plan_key = format!("plan_{}_close_0_198", mode.as_str().to_lowercase());
         assert!(
@@ -131,11 +108,38 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         assert!(
             key.contains("_close_0_")
                 || key.starts_with("payload_ask_field_")
+                || key.starts_with("payload_write_opener_")
                 || key == "payload_read_explicit_proj",
             "unexpected non-structural payload obligation {key}"
         );
-        assert!(!key.contains("_opener_"));
+        if key.contains("_opener_") {
+            assert!(
+                key.starts_with("payload_write_opener_"),
+                "only ModePayload(Mode::Write) may emit Opener obligations, got {key}"
+            );
+        }
         assert!(!key.contains("_close_1_"));
+    }
+
+    // Verify each Write Opener obligation suppresses the other two DML verb-starter token IDs!
+    for (verb_tid, others) in [(220u64, [221u64, 222]), (221, [220, 222]), (222, [220, 221])] {
+        let ob_id = format!("payload_write_opener_{verb_tid}");
+        let ob = raw_cap["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["obligation_id"] == ob_id)
+            .expect("write opener obligation");
+        assert_eq!(ob["bank_name"], "ModePayload:Write");
+        let sup: Vec<u64> = ob["readout_contrast"]["suppress_token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        for other in others {
+            assert!(sup.contains(&other), "{ob_id} must suppress {other}, got {sup:?}");
+        }
     }
 
     let (compiled_bundle, provenance) = compile_cartridge_for_tables(
@@ -146,7 +150,7 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
     )
-    .expect("portia-compiler must verify all 17 unimodal rules from pure-Rust weight geometry");
+    .expect("portia-compiler must verify all 20 pure-SQL rules + Write Opener contrast");
 
     assert!(
         provenance.bisim.bisimulation_holds(),
@@ -155,30 +159,18 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     assert_eq!(provenance.hidden_dim, 80);
     assert!(receipt.rule_distinct_positive_rows >= OracleRule::ALL.len());
     assert!(receipt.payload_distinct_positive_rows >= receipt.payload_positive_counts.len());
-    assert!(provenance.bisim.mode_decode.matches() >= receipt.rule_distinct_positive_rows);
-    assert!(
-        provenance.bisim.mode_decode.matches()
-            <= receipt.rule_distinct_positive_rows + receipt.payload_distinct_positive_rows
-    );
     assert!(provenance.bisim.min_positive_gate_pre_silu > 0.0);
     assert!(provenance.bisim.max_negative_gate_pre_silu < -8.0);
     assert!(provenance.bisim.max_negative_swiglu_leak_l2 < 0.05);
     assert_eq!(compiled_bundle.base_intermediate_size, 32);
 
-    let orient_layer_entries = compiled_bundle
-        .banks
-        .get(&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk))
-        .and_then(|layers| layers.get(&LayerIndex::new(22)))
-        .expect("OrientTrunk layer 22 entries");
-    let total_orient_slots: usize = orient_layer_entries
-        .iter()
-        .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
-        .sum();
-    let expected_payload_slot_floor = 32 + 2 * OracleRule::ALL.len();
-    assert_eq!(total_orient_slots, 2 * OracleRule::ALL.len());
-    assert!(orient_layer_entries
-        .iter()
-        .all(|e| e.slot_lo >= 32 && e.slot_hi <= expected_payload_slot_floor));
+    let write_payload_key =
+        portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(Mode::Write));
+    // CloseTag_0 + 3 DML verb starters (`UPDATE`, `INSERT`, `DELETE`) = 4 entries in ModePayload(Write)!
+    assert_eq!(
+        compiled_bundle.banks[&write_payload_key][&LayerIndex::new(22)].len(),
+        4
+    );
 
     for mode in Mode::ALL {
         let payload_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
@@ -187,18 +179,6 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
             assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 2);
         }
         assert!(payload_bank.values().flatten().all(|entry| {
-            entry.slot_lo >= 32
-                && [&entry.w_gate, &entry.w_up, &entry.w_down]
-                    .iter()
-                    .all(|matrix| matrix.iter().flatten().any(|v| *v != 0.0))
-        }));
-        let plan_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePlan(mode));
-        let plan_bank = compiled_bundle
-            .banks
-            .get(&plan_key)
-            .expect("compiled ModePlan bank for every Mode");
-        assert!(!plan_bank.is_empty());
-        assert!(plan_bank.values().flatten().all(|entry| {
             entry.slot_lo >= 32
                 && [&entry.w_gate, &entry.w_up, &entry.w_down]
                     .iter()

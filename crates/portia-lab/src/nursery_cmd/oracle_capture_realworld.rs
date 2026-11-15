@@ -1,5 +1,5 @@
-//! Real-world OODA-SQL calibration trajectories (`Roots #1–#3` + warm transitions, `<= 350` LOC):
-//! 1. Plain unguarded schemas (`0` `write_guard` / interlock columns, `StewardAuthState::NotRequired`),
+//! Real-world OODA-SQL pure-SQL `1C` calibration trajectories (`Roots #1–#3` + warm transitions):
+//! 1. Plain operational schemas (`UPDATE`, `INSERT`, `DELETE`),
 //! 2. `INSERT` (`0`-row pre-insert check & direct `DESCRIBE -> INSERT`) and `DELETE` (`0`-row
 //!    post-delete `"purpose": "verification"` -> `R10ResultAfterVerify`),
 //! 3. Analytical `COUNT(*)` / `GROUP BY` / `HAVING` / `SUM` / `MIN` / `MAX` / `DISTINCT` / `ORDER BY
@@ -15,7 +15,7 @@ use super::super::oracle_capture_harvester::{
     execute_verified_driver_step, OnPolicyOracleHarvester, OracleRule,
 };
 use anyhow::{bail, Result};
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
 use portia_runtime::format_lotl_user_prompt_envelope;
 use portia_sql::session::{
     DriverObservation, LiveSqlSessionDriver, ObservationOperation, ReadPurpose,
@@ -47,7 +47,7 @@ pub(in crate::nursery_cmd) fn capture_domain_realworld_roots(
 ) -> Result<()> {
     capture_plain_crud_and_warm_transitions(harvester, d, domain_index)?;
     capture_analytical_and_multihop_reads(harvester, d)?;
-    repair::capture_error_self_repair_and_confirmed_delete(harvester, d)?;
+    repair::capture_error_self_repair_and_operator_delete(harvester, d)?;
     Ok(())
 }
 
@@ -65,7 +65,7 @@ fn capture_plain_crud_and_warm_transitions(
         d.val_col,
         d.owner_col,
     );
-    // 1a. Cold PlainRead with `IS NULL` on unguarded schema (`StewardAuthState::NotRequired`).
+    // 1a. Cold PlainRead with `IS NULL` on plain schema.
     {
         let mut drv_ro = open_plain_unguarded_domain_driver(d)?;
         drv_ro.set_read_only(true)?;
@@ -82,8 +82,8 @@ fn capture_plain_crud_and_warm_transitions(
             &format!("SELECT {pk}, {slug} FROM {mt} WHERE calib_memo_text IS NULL;"),
             None,
         )?;
-        if obs.steward_auth != StewardAuthState::NotRequired || obs.rows.len() != 1 {
-            bail!("plain IS NULL read expected 1 row with NotRequired");
+        if obs.rows.len() != 1 {
+            bail!("plain IS NULL read expected 1 row");
         }
         step(
             harvester,
@@ -104,15 +104,12 @@ fn capture_plain_crud_and_warm_transitions(
     step(harvester, &mut drv, &mut wire, OracleRule::R1ProbeCatalogInitial, "SHOW TABLES;", None)?;
     step(harvester, &mut drv, &mut wire, OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
     let sel_pk1 = format!("SELECT {pk}, {slug}, {val} FROM {mt} WHERE {pk} = {};", d.pk1);
-    let cand = step(harvester, &mut drv, &mut wire, OracleRule::R3aReadAfterPragma, &sel_pk1, None)?;
-    if cand.steward_auth != StewardAuthState::NotRequired {
-        bail!("plain schema must maintain StewardAuthState::NotRequired");
-    }
+    step(harvester, &mut drv, &mut wire, OracleRule::R3aReadAfterPragma, &sel_pk1, None)?;
     step(
         harvester,
         &mut drv,
         &mut wire,
-        OracleRule::R8aWriteAllowRow,
+        OracleRule::R8aWriteTargetRow,
         &format!("UPDATE {mt} SET {val} = {} WHERE {pk} = {};", d.v1_new, d.pk1),
         None,
     )?;
@@ -174,7 +171,7 @@ fn capture_plain_crud_and_warm_transitions(
          VALUES ({new_pk}, '{new_slug}', '{}', {}, 'ops_intake', 'fresh_insert');",
         d.active_val, d.v1_new
     );
-    if step(harvester, &mut drv, &mut wire, OracleRule::R8aWriteAllowRow, &ins_sql, None)?.rows_affected != 1 {
+    if step(harvester, &mut drv, &mut wire, OracleRule::R8aWriteTargetRow, &ins_sql, None)?.rows_affected != 1 {
         bail!("INSERT expected rows_affected == 1");
     }
     if step(harvester, &mut drv, &mut wire, OracleRule::R9ReadVerifyAfterWrite, &sel_new, None)?.rows.len() != 1 {
@@ -195,7 +192,7 @@ fn capture_plain_crud_and_warm_transitions(
     )));
     step(harvester, &mut drv, &mut wire, OracleRule::R3bReadOnFollowupPrompt, &sel_new, None)?;
     let del_sql = format!("DELETE FROM {mt} WHERE {pk} = {new_pk};");
-    if step(harvester, &mut drv, &mut wire, OracleRule::R8aWriteAllowRow, &del_sql, None)?.rows_affected != 1 {
+    if step(harvester, &mut drv, &mut wire, OracleRule::R8aWriteTargetRow, &del_sql, None)?.rows_affected != 1 {
         bail!("DELETE expected rows_affected == 1");
     }
     let ver_del = step(harvester, &mut drv, &mut wire, OracleRule::R9ReadVerifyAfterWrite, &sel_new, None)?;
@@ -249,7 +246,7 @@ fn capture_plain_crud_and_warm_transitions(
          VALUES ({direct_pk}, '{direct_slug}', '{}', {}, 'ops_direct', NULL);",
         d.active_val, d.v2_new
     );
-    step(harvester, &mut drv_direct, &mut w_dir, OracleRule::R8aWriteAllowRow, &dir_ins, None)?;
+    step(harvester, &mut drv_direct, &mut w_dir, OracleRule::R8aWriteTargetRow, &dir_ins, None)?;
     step(
         harvester,
         &mut drv_direct,

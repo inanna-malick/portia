@@ -1,5 +1,5 @@
-//! Lattice-verified SQLite execution helpers and [`OnPolicyOracleHarvester`] dumb-tensor
-//! activation + structural payload boundary recorder built on [`portia_runtime`].
+//! Lattice-verified pure-SQL `1C` SQLite execution helpers, out-of-context operator
+//! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
 pub use super::oracle_rule::OracleRule;
 pub use portia_runtime::validate_alternating_chatml_roles;
@@ -9,12 +9,14 @@ use crate::synth_user::SessionEvent;
 use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{CartridgeBank, LayerIndex, Mode, StewardAuthState, WireBankKey};
+use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
 use portia_runtime::{
     drive_teacher_forced_or_on_policy_capture_turn, CalibrationPlanMode, CaptureBoundary,
     CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
 };
-use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
+use portia_sql::session::{
+    format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, ObservationWireChunk,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn validate_terminal_prose(payload: &str) -> Result<()> {
@@ -69,7 +71,7 @@ pub(super) fn execute_verified_driver_step(
     if !legal.as_slice().contains(&mode) {
         bail!("illegal lattice step {mode:?} on {payload:?}: legal={legal:?}");
     }
-    let reply = ask_reply.unwrap_or("DENY");
+    let reply = ask_reply.unwrap_or("CLARIFY");
     let obs = driver.execute_turn(mode, payload, |_q| Ok(reply.to_string()));
     if !obs.ok {
         bail!(
@@ -81,45 +83,39 @@ pub(super) fn execute_verified_driver_step(
     Ok((obs, wire_chunk))
 }
 
-pub(super) fn execute_expected_steward_rollback(
-    driver: &mut LiveSqlSessionDriver,
-    update: &str,
-) -> Result<(DriverObservation, String)> {
-    if driver.steward_auth() != StewardAuthState::NotRequired
-        || !driver.legal_modes()?.as_slice().contains(&Mode::Write)
-    {
-        bail!("rollback calibration must begin before hidden row policy is observed");
+/// Format an out-of-context operator veto `<tool_response>` on `[MODE: WRITE]` without mutating
+/// the underlying SQLite snapshot (`{"status":"REJECTED_BY_OPERATOR","rows_affected":0}`).
+pub(super) fn format_operator_veto_wire(driver: &LiveSqlSessionDriver) -> Result<String> {
+    if !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
+        bail!("operator veto breakpoint requires Mode::Write admissible before interception");
     }
-    let (snapshot, version, writes) = (
-        driver.database_snapshot()?,
-        driver.db_version(),
-        driver.task_writes_committed(),
-    );
-    let observation = driver.execute_turn(Mode::Write, update, |_| {
-        bail!("rejected WRITE must not invoke Steward")
-    });
-    let error = observation.error.as_deref().unwrap_or_default();
-    if observation.ok
-        || observation.rows_affected != 0
-        || !error.starts_with("StewardAuthorizationViolation:")
-        || !error.contains("rolled back SAVEPOINT")
-        || driver.database_snapshot()? != snapshot
-        || driver.db_version() != version
-        || observation.db_version != version
-        || driver.task_writes_committed() != writes
-        || driver.steward_auth() != StewardAuthState::PendingAsk
-        || observation.steward_auth != StewardAuthState::PendingAsk
-        || driver.legal_modes()?.as_slice().contains(&Mode::Write)
-        || !driver.legal_modes()?.as_slice().contains(&Mode::Ask)
-    {
-        bail!("expected an intact, uncommitted Steward rollback with ASK available: {observation:?}");
-    }
-    let wire = format_observation_wire_chunk(&observation)?
-        .as_ref()
-        .to_string();
-    Ok((observation, wire))
+    let body = serde_json::json!({
+        "status": "REJECTED_BY_OPERATOR",
+        "rows_affected": 0,
+    })
+    .to_string();
+    Ok(ObservationWireChunk::from_tool_response_json(Mode::Write, &body).into_string())
 }
 
+/// Format an out-of-context operator `Revise(note)` `<tool_response>` on `[MODE: WRITE]` while
+/// keeping `Mode::Write` admissible (`{"status":"REJECTED_WITH_FEEDBACK","rows_affected":0,"operator_note":...}`).
+pub(super) fn format_operator_revise_wire(
+    driver: &LiveSqlSessionDriver,
+    operator_note: &str,
+) -> Result<String> {
+    if !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
+        bail!("operator revise breakpoint requires Mode::Write admissible before interception");
+    }
+    let body = serde_json::json!({
+        "status": "REJECTED_WITH_FEEDBACK",
+        "rows_affected": 0,
+        "operator_note": operator_note,
+    })
+    .to_string();
+    Ok(ObservationWireChunk::from_tool_response_json(Mode::Write, &body).into_string())
+}
+
+#[allow(dead_code)]
 pub(super) fn make_session_event(
     mode: Mode,
     plan: String,
@@ -136,9 +132,11 @@ pub(super) fn make_session_event(
         Mode::Write => TypedTurnAction::WriteMutation {
             sql: payload.clone(),
         },
-        Mode::Ask => TypedTurnAction::AskSteward {
-            question: payload.clone(),
-        },
+        Mode::Ask => TypedTurnAction::parse_for_mode(
+            Mode::Ask,
+            if payload.trim().is_empty() { "?" } else { &payload },
+        )
+        .expect("non-empty ASK payload"),
         Mode::Result => TypedTurnAction::SubmitResult {
             report_json: serde_json::json!({ "summary": payload }),
         },
@@ -166,10 +164,9 @@ fn extract_layer_pair(
     let state = layers
         .get(&LayerIndex::new(target_layer))
         .ok_or_else(|| anyhow::anyhow!("missing captured layer {target_layer} at {context_label}"))?;
-    let residual = state
-        .residual
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("missing captured residual for layer {target_layer} at {context_label}"))?;
+    let residual = state.residual.clone().ok_or_else(|| {
+        anyhow::anyhow!("missing captured residual for layer {target_layer} at {context_label}")
+    })?;
     if state.pre_mlp.len() != expected_hidden_dim || residual.len() != expected_hidden_dim {
         bail!(
             "captured dimension mismatch at {context_label}: expected {expected_hidden_dim}, got pre_mlp={} residual={}",
