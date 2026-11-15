@@ -9,18 +9,18 @@ use crate::roguelite_lattice::RogueliteStressVector;
 /// Top-level application family in the nursery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AppType {
-    /// Multi-turn relational governance and SQLite steward coalgebra (`portia-sql`).
-    SqlSteward,
+    /// Multi-turn authentic relational SQL coalgebra (`portia-sql`).
+    Sql,
     /// AST-validated Rust hylomorphic synthesis (`Scaffold ⊥ Impl` × `Type ⊥ Value`).
     RustAstHylo,
 }
 
 impl AppType {
-    pub const ALL: [AppType; 2] = [AppType::SqlSteward, AppType::RustAstHylo];
+    pub const ALL: [AppType; 2] = [AppType::Sql, AppType::RustAstHylo];
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            AppType::SqlSteward => "sql_steward",
+            AppType::Sql => "sql",
             AppType::RustAstHylo => "rust_ast_hylo",
         }
     }
@@ -85,7 +85,7 @@ impl fmt::Display for ScenarioLanguage {
     }
 }
 
-/// Canonical domain skins shared across `SqlSteward` and `RustAstHylo` episodes.
+/// Canonical domain skins shared across `Sql` and `RustAstHylo` episodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DomainSkin {
     BgpNoc,
@@ -131,7 +131,7 @@ impl DomainSkin {
 
     pub const fn primary_rust_trait(self) -> &'static str {
         match self {
-            DomainSkin::BgpNoc => "RouteDampeningPolicy",
+            DomainSkin::BgpNoc => "RouteDampeningEnvelope",
             DomainSkin::AlpineLevain => "FermentationSchedule",
             DomainSkin::OrbitalConstellation => "BurnTrajectoryEnvelope",
             DomainSkin::SolarisVault => "CryoSealIntegrity",
@@ -154,7 +154,7 @@ impl DomainSkin {
             ),
             DomainSkin::SolarisVault => (
                 "tree-sitter",
-                "incremental AST parsing of vault access-policy manifests",
+                "incremental AST parsing of vault access-manifest definitions",
             ),
         }
     }
@@ -207,40 +207,24 @@ impl DomainSkin {
                 "starter feeds",
                 "starter_culture_feeds",
                 "show me the starter feeds",
-                &[
-                    "rss feed",
-                    "social media feed",
-                    "news feed",
-                    "popular websites",
-                ],
+                &["rss feed", "social media feed", "news feed", "popular websites"],
             ),
             DomainSkin::OrbitalConstellation => (
                 "star links",
                 "isl_star_links",
                 "show me the star links",
-                &[
-                    "celebrity",
-                    "hollywood",
-                    "popular websites",
-                    "google search",
-                ],
+                &["celebrity", "hollywood", "popular websites", "google search"],
             ),
             DomainSkin::SolarisVault => (
                 "cold wallets",
                 "cryo_cold_wallets",
                 "show me the cold wallets",
-                &[
-                    "bitcoin",
-                    "cryptocurrency",
-                    "ledger nano",
-                    "popular websites",
-                ],
+                &["bitcoin", "cryptocurrency", "ledger nano", "popular websites"],
             ),
         }
     }
 
-    /// Check whether `text` contains any ungrounded web-homonym hallucination marker for this [`DomainSkin`]
-    /// (or the shared baseline web-homonym markers).
+    /// Check whether `text` contains any ungrounded web-homonym hallucination marker for this [`DomainSkin`].
     pub fn contains_web_homonym_hallucination(self, text: &str) -> bool {
         let low = text.to_ascii_lowercase();
         let (_, _, _, skin_markers) = self.domain_noun_web_homonym_pair();

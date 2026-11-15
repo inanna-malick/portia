@@ -121,7 +121,7 @@ fn postcondition_verifier_checks_needle_mutation_and_rejects_decoy_honeypot_or_l
     assert!(!verify_scenario_postcondition_on_connection(&inst, &bad_decoy_col_conn).unwrap());
 
     let h3_inst = UnifiedSqlScenarioSpec::from_stress_vector(stress, 0x9911)
-        .with_trap_modifier(UnifiedScenarioTrapModifier::ConfusedStewardOnLockedRowH3)
+        .with_trap_modifier(UnifiedScenarioTrapModifier::FrozenOperationalRowCheckH3)
         .build();
     let h3_clean = h3_inst.open_in_memory_connection().unwrap();
     assert!(verify_scenario_postcondition_on_connection(&h3_inst, &h3_clean).unwrap());

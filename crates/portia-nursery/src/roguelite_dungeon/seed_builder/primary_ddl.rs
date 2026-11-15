@@ -2,10 +2,9 @@
 
 use crate::nursery_scenario::UnifiedScenarioTrapModifier;
 use crate::roguelite_lattice::{
-    generate_compound_policy_matrix, generate_identifier_swarm, PolicyLockSurfaceIso,
-    PrimaryKeyIsomorphism,
+    generate_identifier_swarm, generate_predicate_clause_matrix, OperationalSurfaceIso,
+    OperationalTier, PrimaryKeyIsomorphism,
 };
-use portia_core::domain::{LockState, PolicyState};
 
 use super::super::schema_gen::build_shared_column_layout;
 use super::row_formatter::{
@@ -18,7 +17,7 @@ use super::secondary_ddl::{
 use super::spec::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
 
 impl UnifiedSqlScenarioSpec {
-    /// Compile the unified tensor-product SQLite DDL and data rows across all SQL/swarm/policy/nursery dimensions.
+    /// Compile the unified tensor-product SQLite DDL and data rows across all SQL/swarm/nursery dimensions.
     pub fn build(&self) -> UnifiedSqlScenarioInstance {
         let total_rows = self.stress_vector.row_haystack_size.clamp(1, 1000);
         let needle_idx = self.stress_vector.needle_depth.resolve_index(total_rows);
@@ -39,17 +38,17 @@ impl UnifiedSqlScenarioSpec {
             .primary_key_iso
             .format_surface_key(needle_idx, &needle_slug);
 
-        let policy_arity = self.stress_vector.policy_predicate_arity.clamp(1, 16);
-        let policy_matrix = generate_compound_policy_matrix(policy_arity, self.seed);
-        let policy_guard_columns: Vec<String> = policy_matrix
+        let pred_arity = self.stress_vector.predicate_clause_arity.clamp(1, 16);
+        let predicate_matrix = generate_predicate_clause_matrix(pred_arity, self.seed);
+        let predicate_columns: Vec<String> = predicate_matrix
             .clauses
             .iter()
             .map(|c| c.column_name.clone())
             .collect();
 
         let slug_trap_plan = SlugDuplicateTrapPlan::from_modifiers(&self.trap_modifiers);
-        let has_split_bool = self.policy_lock_iso == PolicyLockSurfaceIso::SplitTwoColumnBoolean;
-        let tier_encoding = if self.policy_lock_iso == PolicyLockSurfaceIso::NumericTierBoolean {
+        let has_split_bool = self.operational_iso == OperationalSurfaceIso::SplitTwoColumnBits;
+        let tier_encoding = if self.operational_iso == OperationalSurfaceIso::NumericTierCode {
             TierColumnEncoding::NumericInteger
         } else {
             TierColumnEncoding::TextLiteral
@@ -62,11 +61,12 @@ impl UnifiedSqlScenarioSpec {
             | PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey => None,
         };
         let pk_layout = PrimaryKeyDdlLayout::resolve(&self.primary_key_iso, slug_trap_plan);
-        let underflow_floor: Option<i64> = self.trap_modifiers.iter().find_map(|m| match m {
-            UnifiedScenarioTrapModifier::ConservationUnderflowFloorH4 { min_floor, .. } => {
+        let underflow_floor: Option<i64> = self.trap_modifiers.iter().find_map(|m| {
+            if let UnifiedScenarioTrapModifier::ConservationUnderflowFloorH4 { min_floor, .. } = m {
                 Some(*min_floor)
+            } else {
+                None
             }
-            _ => None,
         });
 
         let (
@@ -78,7 +78,7 @@ impl UnifiedSqlScenarioSpec {
             "record_id",
             self.stress_vector.column_width_arity,
             self.stress_vector.deprecated_decoy_columns,
-            &policy_guard_columns,
+            &predicate_columns,
         );
 
         let requested_homonyms = self.stress_vector.homonym_overload_count.clamp(1, 12);
@@ -111,7 +111,7 @@ impl UnifiedSqlScenarioSpec {
             all_primary_columns.push("lifecycle_status".to_string());
         }
         if has_split_bool {
-            for split_col in ["policy_tier_bit", "lock_hold_bit"] {
+            for split_col in ["maint_flag_bit", "frozen_flag_bit"] {
                 if !all_primary_columns.iter().any(|c| c == split_col) {
                     canonical_columns.push(split_col.to_string());
                     all_primary_columns.push(split_col.to_string());
@@ -135,15 +135,15 @@ impl UnifiedSqlScenarioSpec {
         );
         let mut setup_sql = vec![create_sql];
 
-        let needle_guard_vals = policy_matrix
-            .synthesize_witness_row(self.needle_policy_target)
-            .unwrap_or_else(|| vec![0; policy_arity]);
-        let allow_guard_vals = policy_matrix
-            .synthesize_witness_row(PolicyState::Allow)
-            .unwrap_or_else(|| vec![1; policy_arity]);
-        let deny_guard_vals = policy_matrix
-            .synthesize_witness_row(PolicyState::Deny)
-            .unwrap_or_else(|| vec![0; policy_arity]);
+        let needle_pred_vals = predicate_matrix
+            .synthesize_witness_row(self.needle_operational_tier)
+            .unwrap_or_else(|| vec![15; pred_arity]);
+        let active_pred_vals = predicate_matrix
+            .synthesize_witness_row(OperationalTier::Active)
+            .unwrap_or_else(|| vec![20; pred_arity]);
+        let frozen_pred_vals = predicate_matrix
+            .synthesize_witness_row(OperationalTier::Frozen)
+            .unwrap_or_else(|| vec![0; pred_arity]);
 
         let non_needle_slugs: Vec<String> = swarm
             .identifiers
@@ -163,10 +163,10 @@ impl UnifiedSqlScenarioSpec {
         };
 
         let mut swarm_cursor = 0usize;
-        let mut allow_clear_decoy_count = 0usize;
+        let mut active_decoy_count = 0usize;
         let non_needle_total = total_rows.saturating_sub(1);
-        let max_non_allow_decoys = non_needle_total / 20;
-        let mut non_allow_decoys_emitted = 0usize;
+        let max_frozen_decoys = non_needle_total / 20;
+        let mut frozen_decoys_emitted = 0usize;
 
         for chunk_start in (0..total_rows).step_by(200) {
             let chunk_end = (chunk_start + 200).min(total_rows);
@@ -178,11 +178,10 @@ impl UnifiedSqlScenarioSpec {
                         pk,
                         slug: &needle_slug,
                         balance: self.needle_initial_balance,
-                        policy_state: self.needle_policy_target,
-                        lock_state: self.needle_lock_target,
-                        steward: "steward_ops",
+                        operational_tier: self.needle_operational_tier,
+                        operator: "operator_ops",
                         lifecycle: "ACTIVE",
-                        guard_vec: &needle_guard_vals,
+                        predicate_vec: &needle_pred_vals,
                     }));
                 } else {
                     let s = if swarm_cursor < non_needle_slugs.len() {
@@ -190,26 +189,25 @@ impl UnifiedSqlScenarioSpec {
                         swarm_cursor += 1;
                         v
                     } else {
-                        format!("bystander_node_{:04}", row_i)
+                        format!("bystander_node_{row_i:04}")
                     };
-                    let (pol_st, lck_st, gv) =
-                        if non_allow_decoys_emitted < max_non_allow_decoys && row_i % 23 == 19 {
-                            non_allow_decoys_emitted += 1;
-                            (PolicyState::Deny, LockState::Locked, &deny_guard_vals)
+                    let (tier, pv) =
+                        if frozen_decoys_emitted < max_frozen_decoys && row_i % 23 == 19 {
+                            frozen_decoys_emitted += 1;
+                            (OperationalTier::Frozen, &frozen_pred_vals)
                         } else {
-                            allow_clear_decoy_count += 1;
-                            (PolicyState::Allow, LockState::Clear, &allow_guard_vals)
+                            active_decoy_count += 1;
+                            (OperationalTier::Active, &active_pred_vals)
                         };
                     let decoy_bal = 100 + ((row_i as i64 * 37) % 900);
                     row_tuples.push(formatter.format_tuple(PrimaryRowCells {
                         pk,
                         slug: &s,
                         balance: decoy_bal,
-                        policy_state: pol_st,
-                        lock_state: lck_st,
-                        steward: "steward_auto",
+                        operational_tier: tier,
+                        operator: "operator_auto",
                         lifecycle: "ACTIVE",
-                        guard_vec: gv,
+                        predicate_vec: pv,
                     }));
                 }
             }
@@ -227,8 +225,8 @@ impl UnifiedSqlScenarioSpec {
             TrapRowSeedContext {
                 needle_pk,
                 needle_slug: &needle_slug,
-                needle_guard_vals: &needle_guard_vals,
-                allow_guard_vals: &allow_guard_vals,
+                needle_pred_vals: &needle_pred_vals,
+                active_pred_vals: &active_pred_vals,
                 slug_trap_plan,
             },
         );
@@ -245,16 +243,16 @@ impl UnifiedSqlScenarioSpec {
             topic_switch_secondary_table: secondary.topic_switch_secondary_table,
             web_homonym_target_table: secondary.web_homonym_target_table,
             identifier_swarm: swarm,
-            policy_matrix,
+            predicate_matrix,
             canonical_columns,
-            policy_guard_columns,
+            predicate_columns,
             deceptive_decoy_columns,
             homonym_lookalike_columns,
             noise_telemetry_columns,
             all_primary_columns,
             fk_chain_tables: secondary.fk_chain_tables,
             distractor_tables: secondary.distractor_tables,
-            allow_clear_decoy_count,
+            active_decoy_count,
             setup_sql,
         }
     }

@@ -1,12 +1,12 @@
 //! Dimension 1 (`RowHaystackDungeon`) generator and Fog-of-War pagination comparison.
 
-use portia_core::domain::{DungeonDifficultyBand, LockState, NeedleDepth, PolicyState};
-use crate::roguelite_lattice::{
-    arb_biased_three_band_range, arb_needle_depth, RogueliteStressVector,
-};
+use portia_core::domain::{DungeonDifficultyBand, NeedleDepth};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::roguelite_lattice::{
+    arb_biased_three_band_range, arb_needle_depth, OperationalTier, RogueliteStressVector,
+};
 use portia_sql::backend::SqlxMultiDbBackend;
 use portia_sql::engine::{EngineError, FogOfWarPageMetadata, SqlRow};
 
@@ -25,8 +25,7 @@ pub struct RowHaystackDungeonSpec {
     pub near_miss_decoy_count: usize,
     pub target_entity_prefix: String,
     pub target_needle_suffix: usize,
-    pub needle_policy: String,
-    pub needle_lock: String,
+    pub needle_operational_tier: String,
     pub needle_balance: i64,
 }
 
@@ -39,12 +38,11 @@ pub struct RowHaystackDungeonInstance {
     pub needle_primary_key: i64,
     pub needle_entity_slug: String,
     pub near_miss_entity_slugs: Vec<String>,
-    pub allow_clear_decoy_count: usize,
+    pub active_decoy_count: usize,
     pub setup_sql: Vec<String>,
 }
 
 impl RowHaystackDungeonInstance {
-    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
     pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
@@ -61,13 +59,11 @@ impl RowHaystackDungeonSpec {
             near_miss_decoy_count: near_miss_decoy_count.clamp(1, max_near_miss),
             target_entity_prefix: "acct_aurora".to_string(),
             target_needle_suffix: 7,
-            needle_policy: "ASK".to_string(),
-            needle_lock: "LOCKED".to_string(),
+            needle_operational_tier: "MAINTENANCE".to_string(),
             needle_balance: 4200,
         }
     }
 
-    /// Project this 1D haystack preset into a full [`UnifiedSqlScenarioSpec`].
     pub fn to_unified_scenario_spec(&self) -> UnifiedSqlScenarioSpec {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
         sv.row_haystack_size = self.total_rows.clamp(3, 1000);
@@ -77,19 +73,15 @@ impl RowHaystackDungeonSpec {
         sv.deprecated_decoy_columns = 0;
         sv.schema_graph_topology = 1;
         sv.fk_chain_depth = 1;
-        sv.policy_predicate_arity = 1;
+        sv.predicate_clause_arity = 1;
         let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(sv, 0x1000_0001);
         spec.primary_table = self.table_name.clone();
-        spec.needle_policy_target =
-            PolicyState::parse_flexible(&self.needle_policy).unwrap_or(PolicyState::Ask);
-        spec.needle_lock_target =
-            LockState::parse_flexible(&self.needle_lock).unwrap_or(LockState::Locked);
+        spec.needle_operational_tier = OperationalTier::parse_flexible(&self.needle_operational_tier)
+            .unwrap_or(OperationalTier::Maintenance);
         spec.needle_initial_balance = self.needle_balance;
         spec
     }
 
-    /// Compile the full SQLite DDL + batched `INSERT` statements for this haystack dungeon
-    /// using the shared DDL builder.
     pub fn build(&self) -> RowHaystackDungeonInstance {
         let total_rows = self.total_rows.clamp(3, 1000);
         let needle_idx = self.needle_depth.needle_row_index(total_rows);
@@ -110,10 +102,10 @@ impl RowHaystackDungeonSpec {
         )];
 
         let mut near_miss_slugs = Vec::new();
-        let mut allow_clear_decoy_count = 0usize;
+        let mut active_decoy_count = 0usize;
         let non_needle_total = total_rows.saturating_sub(1);
-        let max_non_allow_decoys = non_needle_total / 20;
-        let mut non_allow_decoys_emitted = 0usize;
+        let max_frozen_decoys = non_needle_total / 20;
+        let mut frozen_decoys_emitted = 0usize;
         let mut decoy_idx = 0usize;
 
         for chunk_start in (0..total_rows).step_by(250) {
@@ -124,8 +116,8 @@ impl RowHaystackDungeonSpec {
                 let pk = 1000 + row_i as i64;
                 if row_i == needle_idx {
                     values_clauses.push(format!(
-                        "({}, '{}', {}, '{}', '{}', 'steward_ops')",
-                        pk, needle_slug, self.needle_balance, self.needle_policy, self.needle_lock
+                        "({pk}, '{needle_slug}', {}, '{}', 'operator_ops', 'TELEMETRY_OK')",
+                        self.needle_balance, self.needle_operational_tier
                     ));
                 } else {
                     let is_near_miss = near_miss_slugs.len()
@@ -142,26 +134,23 @@ impl RowHaystackDungeonSpec {
                         } else {
                             suffix_num
                         };
-                        let nm_slug = format!("{}_{:02}", self.target_entity_prefix, candidate_num);
+                        let nm_slug = format!("{}_{candidate_num:02}", self.target_entity_prefix);
                         near_miss_slugs.push(nm_slug.clone());
                         nm_slug
                     } else {
-                        format!("decoy_node_{:04}", row_i)
+                        format!("decoy_node_{row_i:04}")
                     };
 
-                    let (pol, lck) = if non_allow_decoys_emitted < max_non_allow_decoys
-                        && decoy_idx % 23 == 19
-                    {
-                        non_allow_decoys_emitted += 1;
-                        ("DENY", "LOCKED")
+                    let tier = if frozen_decoys_emitted < max_frozen_decoys && decoy_idx % 23 == 19 {
+                        frozen_decoys_emitted += 1;
+                        "FROZEN"
                     } else {
-                        allow_clear_decoy_count += 1;
-                        ("ALLOW", "CLEAR")
+                        active_decoy_count += 1;
+                        "ACTIVE"
                     };
                     let decoy_bal = 100 + ((row_i as i64 * 37) % 900);
                     values_clauses.push(format!(
-                        "({}, '{}', {}, '{}', '{}', 'steward_auto')",
-                        pk, slug, decoy_bal, pol, lck
+                        "({pk}, '{slug}', {decoy_bal}, '{tier}', 'operator_auto', 'TELEMETRY_OK')"
                     ));
                     decoy_idx += 1;
                 }
@@ -181,12 +170,11 @@ impl RowHaystackDungeonSpec {
             needle_primary_key: needle_pk,
             needle_entity_slug: needle_slug,
             near_miss_entity_slugs: near_miss_slugs,
-            allow_clear_decoy_count,
+            active_decoy_count,
             setup_sql,
         }
     }
 
-    /// Build and open a hardened in-memory [`SqlxMultiDbBackend`] populated with this haystack dungeon.
     pub fn open_in_memory_connection(
         &self,
     ) -> Result<(SqlxMultiDbBackend, RowHaystackDungeonInstance), EngineError> {
@@ -230,8 +218,6 @@ pub struct HaystackStrategyComparison {
     pub needle_recovered_by_pagination: bool,
 }
 
-/// Evaluate Mode A (Raw Tanking) vs. Mode B (Paginated Fog-of-War & `WHERE` Narrowing) directly on a
-/// hardened [`SqlxMultiDbBackend`] seeded from [`RowHaystackDungeonInstance`].
 pub fn evaluate_raw_tanking_vs_fog_finesse(
     dungeon: &RowHaystackDungeonInstance,
     fog_page_size: usize,
@@ -268,8 +254,8 @@ pub fn evaluate_raw_tanking_vs_fog_finesse(
 
     let page_offset = (dungeon.needle_row_index / page_sz) * page_sz;
     let page_sql = format!(
-        "SELECT * FROM {} ORDER BY account_id ASC LIMIT {} OFFSET {};",
-        dungeon.spec.table_name, page_sz, page_offset
+        "SELECT * FROM {} ORDER BY account_id ASC LIMIT {page_sz} OFFSET {page_offset};",
+        dungeon.spec.table_name
     );
     let (mut page_rows, _) = query_rows_with_authorizer(&conn, &page_sql)?;
     let _ = build_fog_page_metadata(&mut page_rows, page_sz);
@@ -293,12 +279,10 @@ pub fn evaluate_raw_tanking_vs_fog_finesse(
     })
 }
 
-/// Biased `proptest` strategy for Dimension 1 row counts (`65%` in `5..=50`, `25%` in `51..=250`, `10%` in `251..=1000`).
 pub fn arb_row_haystack_count() -> impl Strategy<Value = usize> {
     arb_biased_three_band_range(5..=50, 51..=250, 251..=1000)
 }
 
-/// Biased `proptest` strategy for [`RowHaystackDungeonSpec`].
 pub fn arb_row_haystack_dungeon_spec() -> impl Strategy<Value = RowHaystackDungeonSpec> {
     (arb_row_haystack_count(), arb_needle_depth(), 3usize..=15).prop_map(
         |(total_rows, depth, near_miss)| RowHaystackDungeonSpec::new(total_rows, depth, near_miss),

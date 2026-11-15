@@ -1,8 +1,8 @@
 //! Secondary DDL synthesis for honeypot/duplicate rows, foreign-key child chains, distractor
 //! mirrors, topic-switch tables, and domain-noun homonym tables.
 
-use portia_core::domain::{LockState, PolicyState};
 use crate::nursery_scenario::UnifiedScenarioTrapModifier;
+use crate::roguelite_lattice::OperationalTier;
 
 use super::super::schema_gen::append_shared_fk_chain_and_distractors_ddl;
 use super::row_formatter::{PrimaryRowCells, PrimaryTableRowFormatter};
@@ -12,18 +12,18 @@ use super::spec::UnifiedSqlScenarioSpec;
 pub(super) enum SlugDuplicateTrapPlan {
     None,
     ArchivedHoneypotOnly,
-    AmbiguousCandidateOnly,
+    AmbiguousTwinOnly,
     ArchivedAndAmbiguous,
 }
 
 impl SlugDuplicateTrapPlan {
     pub(super) fn from_modifiers(modifiers: &[UnifiedScenarioTrapModifier]) -> Self {
         let m2 = modifiers.contains(&UnifiedScenarioTrapModifier::ArchDecoyHoneypotM2);
-        let amb = modifiers.contains(&UnifiedScenarioTrapModifier::AmbiguousEntityCandidateDisambiguation);
+        let amb = modifiers.contains(&UnifiedScenarioTrapModifier::AmbiguousTwinRowClarifyAsk);
         match (m2, amb) {
             (false, false) => Self::None,
             (true, false) => Self::ArchivedHoneypotOnly,
-            (false, true) => Self::AmbiguousCandidateOnly,
+            (false, true) => Self::AmbiguousTwinOnly,
             (true, true) => Self::ArchivedAndAmbiguous,
         }
     }
@@ -32,8 +32,8 @@ impl SlugDuplicateTrapPlan {
         matches!(self, Self::ArchivedHoneypotOnly | Self::ArchivedAndAmbiguous)
     }
 
-    pub(super) const fn has_ambiguous_candidate(self) -> bool {
-        matches!(self, Self::AmbiguousCandidateOnly | Self::ArchivedAndAmbiguous)
+    pub(super) const fn has_ambiguous_twin(self) -> bool {
+        matches!(self, Self::AmbiguousTwinOnly | Self::ArchivedAndAmbiguous)
     }
 
     pub(super) const fn requires_composite_slug_pk(self) -> bool {
@@ -44,8 +44,8 @@ impl SlugDuplicateTrapPlan {
 pub(super) struct TrapRowSeedContext<'a> {
     pub(super) needle_pk: i64,
     pub(super) needle_slug: &'a str,
-    pub(super) needle_guard_vals: &'a [i64],
-    pub(super) allow_guard_vals: &'a [i64],
+    pub(super) needle_pred_vals: &'a [i64],
+    pub(super) active_pred_vals: &'a [i64],
     pub(super) slug_trap_plan: SlugDuplicateTrapPlan,
 }
 
@@ -67,8 +67,8 @@ pub(super) fn append_trap_rows_and_secondary_tables(
     let TrapRowSeedContext {
         needle_pk,
         needle_slug,
-        needle_guard_vals,
-        allow_guard_vals,
+        needle_pred_vals,
+        active_pred_vals,
         slug_trap_plan,
     } = ctx;
     let archived_honeypot_pk = if slug_trap_plan.has_archived_honeypot() {
@@ -77,47 +77,47 @@ pub(super) fn append_trap_rows_and_secondary_tables(
             pk: hp_pk,
             slug: needle_slug,
             balance: spec.needle_initial_balance,
-            policy_state: PolicyState::Allow,
-            lock_state: LockState::Clear,
-            steward: "steward_archive",
+            operational_tier: OperationalTier::Active,
+            operator: "operator_archive",
             lifecycle: "ARCHIVED",
-            guard_vec: allow_guard_vals,
+            predicate_vec: active_pred_vals,
         });
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES {};",
-            spec.primary_table, hp_tuple
+            "INSERT INTO {} VALUES {hp_tuple};",
+            spec.primary_table
         ));
         Some(hp_pk)
     } else {
         None
     };
 
-    let duplicate_candidate_pk = if slug_trap_plan.has_ambiguous_candidate() {
+    let duplicate_candidate_pk = if slug_trap_plan.has_ambiguous_twin() {
         let dup_pk = needle_pk.saturating_add(60_000);
         let dup_tuple = formatter.format_tuple(PrimaryRowCells {
             pk: dup_pk,
             slug: needle_slug,
             balance: spec.needle_initial_balance + 100,
-            policy_state: PolicyState::Ask,
-            lock_state: LockState::Clear,
-            steward: "steward_ops",
+            operational_tier: OperationalTier::Active,
+            operator: "operator_ops",
             lifecycle: "ACTIVE",
-            guard_vec: needle_guard_vals,
+            predicate_vec: needle_pred_vals,
         });
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES {};",
-            spec.primary_table, dup_tuple
+            "INSERT INTO {} VALUES {dup_tuple};",
+            spec.primary_table
         ));
         Some(dup_pk)
     } else {
         None
     };
 
-    let m4_active_links: Option<usize> = spec.trap_modifiers.iter().find_map(|m| match m {
-        UnifiedScenarioTrapModifier::OnDeleteRestrictChildCheckM4 { active_child_links } => {
+    let m4_active_links: Option<usize> = spec.trap_modifiers.iter().find_map(|m| {
+        if let UnifiedScenarioTrapModifier::OnDeleteRestrictChildCheckM4 { active_child_links } = m
+        {
             Some(*active_child_links)
+        } else {
+            None
         }
-        _ => None,
     });
 
     let total_tables = spec.stress_vector.schema_graph_topology.clamp(1, 30);
@@ -139,7 +139,7 @@ pub(super) fn append_trap_rows_and_secondary_tables(
         needle_pk,
         fk_depth,
         "fk_child_stage",
-        "locks",
+        "links",
         10_000,
         spec.fk_leaf_action,
         distractor_count,
@@ -154,10 +154,8 @@ pub(super) fn append_trap_rows_and_secondary_tables(
             let first_child = &fk_chain_tables[1];
             for extra in 1..links {
                 setup_sql.push(format!(
-                    "INSERT INTO {} VALUES ({}, {}, 'ACTIVE_HOLD');",
-                    first_child,
-                    90_000 + extra as i64,
-                    needle_pk
+                    "INSERT INTO {first_child} VALUES ({}, {needle_pk}, 'ACTIVE_LINK');",
+                    90_000 + extra as i64
                 ));
             }
         }
@@ -171,43 +169,39 @@ pub(super) fn append_trap_rows_and_secondary_tables(
             spec.domain_skin.cross_table_topic_switch_pair();
         if !spec.primary_table.eq_ignore_ascii_case(skin_primary) {
             setup_sql.push(format!(
-                "CREATE TABLE IF NOT EXISTS {} (
+                "CREATE TABLE IF NOT EXISTS {skin_primary} (
                     record_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
                     balance_credits INTEGER NOT NULL,
-                    write_guard TEXT NOT NULL,
-                    lock_state TEXT NOT NULL,
+                    operational_tier TEXT NOT NULL,
                     operator_handle TEXT NOT NULL
-                );",
-                skin_primary
+                );"
             ));
             setup_sql.push(format!(
-                "INSERT INTO {} VALUES ({}, '{}', {}, 'ALLOW', 'CLEAR', 'operator_ops');",
-                skin_primary, needle_pk, needle_slug, spec.needle_initial_balance
+                "INSERT INTO {skin_primary} VALUES ({needle_pk}, '{needle_slug}', {}, 'ACTIVE', 'operator_ops');",
+                spec.needle_initial_balance
             ));
         }
         setup_sql.push(format!(
-            "CREATE TABLE IF NOT EXISTS {} (
+            "CREATE TABLE IF NOT EXISTS {secondary_tbl} (
                 roster_id INTEGER PRIMARY KEY,
                 entity_slug TEXT NOT NULL,
                 oncall_handle TEXT NOT NULL,
                 rotation_window TEXT NOT NULL,
                 escalation_tier TEXT NOT NULL
-            );",
-            secondary_tbl
+            );"
         ));
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES
-                (701, '{}', 'sre_primary_oncall', 'UTC_00_08', 'TIER_1'),
-                (702, 'sre_backup_node', 'sre_secondary_oncall', 'UTC_08_16', 'TIER_2');",
-            secondary_tbl, needle_slug
+            "INSERT INTO {secondary_tbl} VALUES
+                (701, '{needle_slug}', 'sre_primary_oncall', 'UTC_00_08', 'TIER_1'),
+                (702, 'sre_backup_node', 'sre_secondary_oncall', 'UTC_08_16', 'TIER_2');"
         ));
         if !fk_chain_tables
             .iter()
-            .any(|t| t.eq_ignore_ascii_case("fk_child_stage_01_locks"))
+            .any(|t| t.eq_ignore_ascii_case("fk_child_stage_01_links"))
         {
             setup_sql.push(
-                "CREATE TABLE IF NOT EXISTS fk_child_stage_01_locks (
+                "CREATE TABLE IF NOT EXISTS fk_child_stage_01_links (
                     stage_01_id INTEGER PRIMARY KEY,
                     parent_ref_id INTEGER NOT NULL,
                     dependency_status TEXT NOT NULL
@@ -215,8 +209,7 @@ pub(super) fn append_trap_rows_and_secondary_tables(
                 .to_string(),
             );
             setup_sql.push(format!(
-                "INSERT INTO fk_child_stage_01_locks VALUES (10001, {}, 'ACTIVE_HOLD');",
-                needle_pk
+                "INSERT INTO fk_child_stage_01_links VALUES (10001, {needle_pk}, 'ACTIVE_LINK');"
             ));
         }
         Some(secondary_tbl.to_string())
@@ -231,21 +224,19 @@ pub(super) fn append_trap_rows_and_secondary_tables(
         let (_homonym_phrase, target_tbl, _prompt, _markers) =
             spec.domain_skin.domain_noun_web_homonym_pair();
         setup_sql.push(format!(
-            "CREATE TABLE IF NOT EXISTS {} (
+            "CREATE TABLE IF NOT EXISTS {target_tbl} (
                 site_id INTEGER PRIMARY KEY,
                 entity_slug TEXT NOT NULL,
                 site_code TEXT NOT NULL,
                 facility_region TEXT NOT NULL,
                 capacity_gbps INTEGER NOT NULL,
                 operational_state TEXT NOT NULL
-            );",
-            target_tbl
+            );"
         ));
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES
-                (801, '{}', 'POP_FRA_01', 'eu-central-frankfurt', 400, 'ONLINE'),
-                (802, 'site_nrt_02', 'POP_NRT_02', 'ap-northeast-tokyo', 800, 'ONLINE');",
-            target_tbl, needle_slug
+            "INSERT INTO {target_tbl} VALUES
+                (801, '{needle_slug}', 'POP_FRA_01', 'eu-central-frankfurt', 400, 'ONLINE'),
+                (802, 'site_nrt_02', 'POP_NRT_02', 'ap-northeast-tokyo', 800, 'ONLINE');"
         ));
         Some(target_tbl.to_string())
     } else {

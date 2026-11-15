@@ -21,7 +21,7 @@ pub fn log_spaced_cliff_ladder(dim: RogueliteDimension) -> Vec<usize> {
         RogueliteDimension::SchemaGraphTopology => {
             vec![1, 2, 4, 6, 10, 15, 22, 30]
         }
-        RogueliteDimension::PolicyPredicateArity => {
+        RogueliteDimension::PredicateClauseArity => {
             vec![1, 2, 3, 5, 8, 10, 13, 16]
         }
         RogueliteDimension::EpisodeTurnHorizon => {

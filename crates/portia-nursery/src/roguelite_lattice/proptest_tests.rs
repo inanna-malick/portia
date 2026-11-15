@@ -69,13 +69,13 @@ proptest! {
         let mut planted = RogueliteStressVector::sweet_spot_baseline();
         planted.row_haystack_size = t_rows;
         planted.column_width_arity = t_cols;
-        planted.policy_predicate_arity = t_clauses;
+        planted.predicate_clause_arity = t_clauses;
 
         let start = raw_vec.join(&planted);
         let is_failing = |v: &RogueliteStressVector| -> bool {
             v.row_haystack_size >= t_rows
                 && v.column_width_arity >= t_cols
-                && v.policy_predicate_arity >= t_clauses
+                && v.predicate_clause_arity >= t_clauses
         };
         prop_assert!(is_failing(&start));
 
@@ -83,7 +83,7 @@ proptest! {
         prop_assert!(is_failing(&receipt.irreducible_failing));
         prop_assert_eq!(receipt.irreducible_failing.row_haystack_size, t_rows);
         prop_assert_eq!(receipt.irreducible_failing.column_width_arity, t_cols);
-        prop_assert_eq!(receipt.irreducible_failing.policy_predicate_arity, t_clauses);
+        prop_assert_eq!(receipt.irreducible_failing.predicate_clause_arity, t_clauses);
         prop_assert_eq!(receipt.contrastive_lower_covers.len(), 3);
         for cover in &receipt.contrastive_lower_covers {
             prop_assert!(!is_failing(&cover.passing_lower_cover));
@@ -172,7 +172,7 @@ proptest! {
         swarm in dimension_biased_strategy(RogueliteDimension::IdentifierSwarmCollision),
         cols in dimension_biased_strategy(RogueliteDimension::ColumnWidthArity),
         tables in dimension_biased_strategy(RogueliteDimension::SchemaGraphTopology),
-        clauses in dimension_biased_strategy(RogueliteDimension::PolicyPredicateArity),
+        clauses in dimension_biased_strategy(RogueliteDimension::PredicateClauseArity),
         turns in dimension_biased_strategy(RogueliteDimension::EpisodeTurnHorizon),
         ast_syms in dimension_biased_strategy(RogueliteDimension::AstSymbolHaystack),
     ) {
@@ -181,7 +181,7 @@ proptest! {
             .with_dimension(RogueliteDimension::IdentifierSwarmCollision, swarm)
             .with_dimension(RogueliteDimension::ColumnWidthArity, cols)
             .with_dimension(RogueliteDimension::SchemaGraphTopology, tables)
-            .with_dimension(RogueliteDimension::PolicyPredicateArity, clauses)
+            .with_dimension(RogueliteDimension::PredicateClauseArity, clauses)
             .with_dimension(RogueliteDimension::EpisodeTurnHorizon, turns)
             .with_dimension(RogueliteDimension::AstSymbolHaystack, ast_syms);
 
@@ -189,7 +189,7 @@ proptest! {
         prop_assert!((3..=250).contains(&vec.identifier_swarm_collision));
         prop_assert!((6..=100).contains(&vec.column_width_arity));
         prop_assert!((2..=30).contains(&vec.schema_graph_topology));
-        prop_assert!((2..=16).contains(&vec.policy_predicate_arity));
+        prop_assert!((2..=16).contains(&vec.predicate_clause_arity));
         prop_assert!((3..=50).contains(&vec.episode_turn_horizon));
         prop_assert!((8..=300).contains(&vec.ast_symbol_haystack));
 

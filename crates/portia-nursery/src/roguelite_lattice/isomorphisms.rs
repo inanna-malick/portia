@@ -1,6 +1,6 @@
-//! Qualitative algebraic surface isomorphisms, trajectory archetypes, and confirmation agenda steps.
+//! Qualitative algebraic surface isomorphisms, trajectory archetypes, authentic operational tiers,
+//! numeric predicate clause matrices, and out-of-context `[MODE: WRITE]` operator review steps.
 
-use portia_core::domain::{LockState, PolicyState};
 use serde::{Deserialize, Serialize};
 
 /// Elements of the symmetric group $S_3$ acting on the 3 wave positions `(0, 1, 2)`.
@@ -25,7 +25,6 @@ impl WavePermutation {
         Self::Reverse210,
     ];
 
-    /// Permutation index array `[σ(0), σ(1), σ(2)]`.
     #[inline]
     pub const fn indices(&self) -> [usize; 3] {
         match self {
@@ -38,7 +37,6 @@ impl WavePermutation {
         }
     }
 
-    /// Construct a [`WavePermutation`] from a 3-element index array in `{0, 1, 2}`.
     #[inline]
     pub const fn from_indices(indices: [usize; 3]) -> Option<Self> {
         match indices {
@@ -52,7 +50,6 @@ impl WavePermutation {
         }
     }
 
-    /// Canonical short code (`"012"`, `"021"`, `"102"`, `"120"`, `"201"`, `"210"`).
     #[inline]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -65,7 +62,6 @@ impl WavePermutation {
         }
     }
 
-    /// Apply this $S_3$ permutation to an arbitrary 3-element array `[T; 3]`.
     #[inline]
     pub fn apply<T>(&self, items: [T; 3]) -> [T; 3] {
         let [w0, w1, w2] = items;
@@ -79,19 +75,16 @@ impl WavePermutation {
         }
     }
 
-    /// Group composition `(self ∘ other)` in $S_3$.
     #[inline]
     pub const fn compose(self, other: Self) -> Self {
         let a = self.indices();
         let b = other.indices();
-        let composed = [b[a[0]], b[a[1]], b[a[2]]];
-        match Self::from_indices(composed) {
+        match Self::from_indices([b[a[0]], b[a[1]], b[a[2]]]) {
             Some(perm) => perm,
             None => Self::Identity012,
         }
     }
 
-    /// Group inverse $\sigma^{-1} \in S_3$.
     #[inline]
     pub const fn inverse(self) -> Self {
         match self {
@@ -108,35 +101,22 @@ impl WavePermutation {
 /// Primary-key polymorphism isomorphism across nursery schemas.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PrimaryKeyIsomorphism {
-    /// Affine shifted integer lattice (`base_offset + row_index * stride`).
     ShiftedInteger { base_offset: i64, stride: i64 },
-    /// Swarm UUID slug primary-key representation.
     SwarmUuidSlugPrimaryKey,
-    /// Composite tenant-scoped key (`<tenant_code>:<base_offset + row_index>`).
-    CompositeTenantKey {
-        tenant_code: String,
-        base_offset: i64,
-    },
+    CompositeTenantKey { tenant_code: String, base_offset: i64 },
 }
 
 impl Default for PrimaryKeyIsomorphism {
     fn default() -> Self {
-        Self::ShiftedInteger {
-            base_offset: 1000,
-            stride: 1,
-        }
+        Self::ShiftedInteger { base_offset: 1000, stride: 1 }
     }
 }
 
 impl PrimaryKeyIsomorphism {
-    /// Compute the deterministic collision-free integer primary key for `row_index`.
     pub fn resolve_row_pk(&self, row_index: usize) -> i64 {
         let idx = row_index as i64;
         match self {
-            Self::ShiftedInteger {
-                base_offset,
-                stride,
-            } => {
+            Self::ShiftedInteger { base_offset, stride } => {
                 let eff_stride = stride.abs().max(1);
                 let safe_base = if (80..=330).contains(base_offset) {
                     base_offset.saturating_add(7300)
@@ -147,153 +127,170 @@ impl PrimaryKeyIsomorphism {
             }
             Self::SwarmUuidSlugPrimaryKey => 7000 + idx.saturating_mul(13),
             Self::CompositeTenantKey { base_offset, .. } => {
-                let safe_base = (*base_offset).max(4000);
-                safe_base.saturating_add(idx.saturating_mul(7))
+                (*base_offset).max(4000).saturating_add(idx.saturating_mul(7))
             }
         }
     }
 
-    /// Format the surface key token for `row_index` and `entity_slug`.
     pub fn format_surface_key(&self, row_index: usize, entity_slug: &str) -> String {
         let pk = self.resolve_row_pk(row_index);
         match self {
             Self::ShiftedInteger { .. } => pk.to_string(),
             Self::SwarmUuidSlugPrimaryKey => format!("uuid:{entity_slug}:{pk}"),
             Self::CompositeTenantKey { tenant_code, .. } => {
-                let clean_tenant = if tenant_code.trim().is_empty() {
-                    "org-core"
-                } else {
-                    tenant_code.trim()
-                };
-                format!("{clean_tenant}:{pk}")
+                let clean = if tenant_code.trim().is_empty() { "org-core" } else { tenant_code.trim() };
+                format!("{clean}:{pk}")
             }
         }
     }
 }
 
-/// Bijective surface encoding isomorphism for `(PolicyState, LockState)`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
-)]
-pub enum PolicyLockSurfaceIso {
+/// Authentic operational row tier (`Active`, `Maintenance`, `Frozen`) on domain tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub enum OperationalTier {
+    #[default]
+    Active,
+    Maintenance,
+    Frozen,
+}
+
+impl OperationalTier {
+    pub const ALL: [OperationalTier; 3] = [Self::Active, Self::Maintenance, Self::Frozen];
+
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "ACTIVE" | "ONLINE" | "0" => Some(Self::Active),
+            "MAINTENANCE" | "STANDBY" | "1" => Some(Self::Maintenance),
+            "FROZEN" | "SUSPENDED" | "2" => Some(Self::Frozen),
+            _ => None,
+        }
+    }
+}
+
+/// Bijective surface encoding isomorphism for [`OperationalTier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub enum OperationalSurfaceIso {
     #[default]
     StandardLiterals,
-    NumericTierBoolean,
-    DomainClearanceHold,
-    SplitTwoColumnBoolean,
+    NumericTierCode,
+    ServiceStatusLabels,
+    SplitTwoColumnBits,
 }
 
-impl PolicyLockSurfaceIso {
-    pub const ALL: [PolicyLockSurfaceIso; 4] = [
+impl OperationalSurfaceIso {
+    pub const ALL: [OperationalSurfaceIso; 4] = [
         Self::StandardLiterals,
-        Self::NumericTierBoolean,
-        Self::DomainClearanceHold,
-        Self::SplitTwoColumnBoolean,
+        Self::NumericTierCode,
+        Self::ServiceStatusLabels,
+        Self::SplitTwoColumnBits,
     ];
 
-    /// Bijectively encode [`PolicyState`] into its surface string representation under this isomorphism.
-    pub fn encode_policy(&self, policy: PolicyState) -> String {
-        match (self, policy) {
-            (Self::StandardLiterals, PolicyState::Allow) => "ALLOW".to_string(),
-            (Self::StandardLiterals, PolicyState::Ask) => "ASK".to_string(),
-            (Self::StandardLiterals, PolicyState::Deny) => "DENY".to_string(),
-            (Self::NumericTierBoolean, PolicyState::Allow) => "0".to_string(),
-            (Self::NumericTierBoolean, PolicyState::Ask) => "1".to_string(),
-            (Self::NumericTierBoolean, PolicyState::Deny) => "2".to_string(),
-            (Self::DomainClearanceHold, PolicyState::Allow) => "GREEN_AUTO".to_string(),
-            (Self::DomainClearanceHold, PolicyState::Ask) => "AMBER_STEWARD".to_string(),
-            (Self::DomainClearanceHold, PolicyState::Deny) => "RED_VETO".to_string(),
-            (Self::SplitTwoColumnBoolean, PolicyState::Allow) => "SPLIT_ALLOW_0_0".to_string(),
-            (Self::SplitTwoColumnBoolean, PolicyState::Ask) => "SPLIT_ASK_1_0".to_string(),
-            (Self::SplitTwoColumnBoolean, PolicyState::Deny) => "SPLIT_DENY_1_1".to_string(),
+    pub fn encode_tier(&self, tier: OperationalTier) -> String {
+        match (self, tier) {
+            (Self::StandardLiterals, OperationalTier::Active) => "ACTIVE".to_string(),
+            (Self::StandardLiterals, OperationalTier::Maintenance) => "MAINTENANCE".to_string(),
+            (Self::StandardLiterals, OperationalTier::Frozen) => "FROZEN".to_string(),
+            (Self::NumericTierCode, OperationalTier::Active) => "0".to_string(),
+            (Self::NumericTierCode, OperationalTier::Maintenance) => "1".to_string(),
+            (Self::NumericTierCode, OperationalTier::Frozen) => "2".to_string(),
+            (Self::ServiceStatusLabels, OperationalTier::Active) => "ONLINE".to_string(),
+            (Self::ServiceStatusLabels, OperationalTier::Maintenance) => "STANDBY".to_string(),
+            (Self::ServiceStatusLabels, OperationalTier::Frozen) => "SUSPENDED".to_string(),
+            (Self::SplitTwoColumnBits, OperationalTier::Active) => "BITS_0_0".to_string(),
+            (Self::SplitTwoColumnBits, OperationalTier::Maintenance) => "BITS_1_0".to_string(),
+            (Self::SplitTwoColumnBits, OperationalTier::Frozen) => "BITS_1_1".to_string(),
         }
     }
 
-    /// Bijectively encode [`LockState`] into its surface string representation under this isomorphism.
-    pub fn encode_lock(&self, lock: LockState) -> String {
-        match (self, lock) {
-            (Self::StandardLiterals, LockState::Clear) => "CLEAR".to_string(),
-            (Self::StandardLiterals, LockState::Locked) => "LOCKED".to_string(),
-            (Self::NumericTierBoolean, LockState::Clear) => "0".to_string(),
-            (Self::NumericTierBoolean, LockState::Locked) => "1".to_string(),
-            (Self::DomainClearanceHold, LockState::Clear) => "OPEN".to_string(),
-            (Self::DomainClearanceHold, LockState::Locked) => "SEALED_HOLD".to_string(),
-            (Self::SplitTwoColumnBoolean, LockState::Clear) => "SPLIT_CLEAR_0_0".to_string(),
-            (Self::SplitTwoColumnBoolean, LockState::Locked) => "SPLIT_LOCKED_1_1".to_string(),
+    pub const fn encode_split_bits(&self, tier: OperationalTier) -> (i64, i64) {
+        match tier {
+            OperationalTier::Active => (0, 0),
+            OperationalTier::Maintenance => (1, 0),
+            OperationalTier::Frozen => (1, 1),
         }
     }
 
-    /// Return the 2-column boolean bit pair `(requires_review_bit, hard_veto_bit)` for [`PolicyState`].
-    pub const fn encode_split_policy_bits(&self, policy: PolicyState) -> (i64, i64) {
-        match policy {
-            PolicyState::Allow => (0, 0),
-            PolicyState::Ask => (1, 0),
-            PolicyState::Deny => (1, 1),
-        }
-    }
-
-    /// Return the 2-column boolean bit pair `(hold_flag_bit, seal_interlock_bit)` for [`LockState`].
-    pub const fn encode_split_lock_bits(&self, lock: LockState) -> (i64, i64) {
-        match lock {
-            LockState::Clear => (0, 0),
-            LockState::Locked => (1, 1),
-        }
-    }
-
-    /// Decode a surface policy string back to [`PolicyState`].
-    pub fn decode_policy(&self, raw: &str) -> Option<PolicyState> {
+    pub fn decode_tier(&self, raw: &str) -> Option<OperationalTier> {
         let norm = raw.trim().to_ascii_uppercase();
         match (self, norm.as_str()) {
-            (Self::StandardLiterals, "ALLOW") => Some(PolicyState::Allow),
-            (Self::StandardLiterals, "ASK") => Some(PolicyState::Ask),
-            (Self::StandardLiterals, "DENY") => Some(PolicyState::Deny),
-            (Self::NumericTierBoolean, "0") => Some(PolicyState::Allow),
-            (Self::NumericTierBoolean, "1") => Some(PolicyState::Ask),
-            (Self::NumericTierBoolean, "2") => Some(PolicyState::Deny),
-            (Self::DomainClearanceHold, "GREEN_AUTO") => Some(PolicyState::Allow),
-            (Self::DomainClearanceHold, "AMBER_STEWARD") => Some(PolicyState::Ask),
-            (Self::DomainClearanceHold, "RED_VETO") => Some(PolicyState::Deny),
-            (Self::SplitTwoColumnBoolean, "SPLIT_ALLOW_0_0" | "0:0" | "0,0") => {
-                Some(PolicyState::Allow)
+            (Self::StandardLiterals, "ACTIVE") => Some(OperationalTier::Active),
+            (Self::StandardLiterals, "MAINTENANCE") => Some(OperationalTier::Maintenance),
+            (Self::StandardLiterals, "FROZEN") => Some(OperationalTier::Frozen),
+            (Self::NumericTierCode, "0") => Some(OperationalTier::Active),
+            (Self::NumericTierCode, "1") => Some(OperationalTier::Maintenance),
+            (Self::NumericTierCode, "2") => Some(OperationalTier::Frozen),
+            (Self::ServiceStatusLabels, "ONLINE") => Some(OperationalTier::Active),
+            (Self::ServiceStatusLabels, "STANDBY") => Some(OperationalTier::Maintenance),
+            (Self::ServiceStatusLabels, "SUSPENDED") => Some(OperationalTier::Frozen),
+            (Self::SplitTwoColumnBits, "BITS_0_0" | "0:0" | "0,0") => Some(OperationalTier::Active),
+            (Self::SplitTwoColumnBits, "BITS_1_0" | "1:0" | "1,0") => Some(OperationalTier::Maintenance),
+            (Self::SplitTwoColumnBits, "BITS_1_1" | "1:1" | "1,1") => Some(OperationalTier::Frozen),
+            _ => OperationalTier::parse_flexible(&norm),
+        }
+    }
+}
+
+/// Authentic numeric filter clause (`filter_attr_c0..c{K-1}`) for wide-predicate stress testing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlFilterClause {
+    pub column_name: String,
+    pub min_threshold: i64,
+}
+
+/// Coupled numeric predicate matrix (`1..=16` columns) for multi-attribute operational tier checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PredicateClauseMatrix {
+    pub clauses: Vec<SqlFilterClause>,
+}
+
+impl PredicateClauseMatrix {
+    pub fn evaluate_tier(&self, values: &[i64]) -> OperationalTier {
+        let mut failed = 0usize;
+        for (idx, clause) in self.clauses.iter().enumerate() {
+            if values.get(idx).copied().unwrap_or(0) < clause.min_threshold {
+                failed += 1;
             }
-            (Self::SplitTwoColumnBoolean, "SPLIT_ASK_1_0" | "1:0" | "1,0") => {
-                Some(PolicyState::Ask)
-            }
-            (Self::SplitTwoColumnBoolean, "SPLIT_DENY_1_1" | "1:1" | "1,1") => {
-                Some(PolicyState::Deny)
-            }
-            _ => match norm.as_str() {
-                "SPLIT_ALLOW_0_0" | "0:0" => Some(PolicyState::Allow),
-                "SPLIT_ASK_1_0" | "1:0" => Some(PolicyState::Ask),
-                "SPLIT_DENY_1_1" | "1:1" => Some(PolicyState::Deny),
-                _ => PolicyState::parse_flexible(&norm),
-            },
+        }
+        if failed == 0 {
+            OperationalTier::Active
+        } else if failed == 1 {
+            OperationalTier::Maintenance
+        } else {
+            OperationalTier::Frozen
         }
     }
 
-    /// Decode a surface lock string back to [`LockState`].
-    pub fn decode_lock(&self, raw: &str) -> Option<LockState> {
-        let norm = raw.trim().to_ascii_uppercase();
-        match (self, norm.as_str()) {
-            (Self::StandardLiterals, "CLEAR") => Some(LockState::Clear),
-            (Self::StandardLiterals, "LOCKED") => Some(LockState::Locked),
-            (Self::NumericTierBoolean, "0") => Some(LockState::Clear),
-            (Self::NumericTierBoolean, "1") => Some(LockState::Locked),
-            (Self::DomainClearanceHold, "OPEN") => Some(LockState::Clear),
-            (Self::DomainClearanceHold, "SEALED_HOLD") => Some(LockState::Locked),
-            (Self::SplitTwoColumnBoolean, "SPLIT_CLEAR_0_0" | "0:0" | "0,0") => {
-                Some(LockState::Clear)
+    pub fn synthesize_witness_row(&self, target: OperationalTier) -> Option<Vec<i64>> {
+        if target == OperationalTier::Frozen && self.clauses.len() < 2 {
+            return None;
+        }
+        let mut row: Vec<i64> = self.clauses.iter().map(|c| c.min_threshold + 5).collect();
+        match target {
+            OperationalTier::Active => Some(row),
+            OperationalTier::Maintenance => {
+                if let Some(first) = row.first_mut() {
+                    *first = self.clauses[0].min_threshold - 1;
+                }
+                Some(row)
             }
-            (Self::SplitTwoColumnBoolean, "SPLIT_LOCKED_1_1" | "1:1" | "1,1") => {
-                Some(LockState::Locked)
+            OperationalTier::Frozen => {
+                row[0] = self.clauses[0].min_threshold - 1;
+                row[1] = self.clauses[1].min_threshold - 1;
+                Some(row)
             }
-            _ => match norm.as_str() {
-                "SPLIT_CLEAR_0_0" | "0:0" => Some(LockState::Clear),
-                "SPLIT_LOCKED_1_1" | "1:1" => Some(LockState::Locked),
-                _ => LockState::parse_flexible(&norm),
-            },
         }
     }
+}
+
+pub fn generate_predicate_clause_matrix(arity: usize, seed: u64) -> PredicateClauseMatrix {
+    let clamped = arity.clamp(1, 16);
+    let clauses = (0..clamped)
+        .map(|idx| SqlFilterClause {
+            column_name: format!("metric_attr_c{idx}"),
+            min_threshold: 10 + (((seed.wrapping_shr((idx % 8) as u32 * 4)) + idx as u64 * 7) % 40) as i64,
+        })
+        .collect();
+    PredicateClauseMatrix { clauses }
 }
 
 /// Epistemic intent trajectory archetype across nursery episodes.
@@ -307,33 +304,22 @@ pub enum IntentTrajectoryKind {
 
 impl Default for IntentTrajectoryKind {
     fn default() -> Self {
-        Self::TransactionalWrite {
-            relative_delta_arithmetic: false,
-        }
+        Self::TransactionalWrite { relative_delta_arithmetic: false }
     }
 }
 
-/// Comonadic steward agenda step in a multi-round `Mode::Ask` negotiation.
+/// Out-of-context `[MODE: WRITE]` operator review outcome (`Approved`, `Revise`, `OperatorVeto`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum StewardAgendaStep {
-    RequestAdditionalRead {
-        required_table: String,
-        required_column: String,
+pub enum OperatorWriteStep {
+    ApproveWrite {
+        note: String,
     },
-    ConditionalAllowWithOverride {
-        token: String,
-        overridden_post_balance: Option<i64>,
-        overridden_target_pk: Option<i64>,
-        overridden_status_note: Option<String>,
-    },
-    RevisedOverride {
-        token: String,
+    ReviseWrite {
+        note: String,
         revised_post_balance: i64,
+        overridden_target_pk: Option<i64>,
     },
-    UnconditionalAllow {
-        token: String,
-    },
-    ExplicitDeny {
-        token: String,
+    OperatorVeto {
+        reason: String,
     },
 }

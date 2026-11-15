@@ -1,17 +1,16 @@
-//! Wave 10B workflow alignment suite (`<= 345` lines): verifies exploratory `SELECT * LIMIT k`
+//! Pure-SQL 1C workflow alignment suite (`<= 345` lines): verifies exploratory `SELECT * LIMIT k`
 //! peeks, 2-hop `READ -> READ` join decomposition, concept-level `blind_schema` prompts (`0`
-//! spoon-fed `snake_case` columns), `GroupByCount`, unguarded `UPDATE` / `INSERT` / `DELETE`, and
-//! writable-session `ReadProtectedRow` + `AnaphoricAllowUpdate` REPL waves across all 8 languages.
+//! spoon-fed `snake_case` columns), `GroupByCount`, authentic `UPDATE` / `INSERT` / `DELETE` /
+//! `ON DELETE RESTRICT` / `WriteApproval::Revise` / `WriteApproval::OperatorVeto`, and REPL waves.
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::counterfactual::Counterfactual;
 use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
-    execute_statement, query_cells, refusal_prose, FinalStatus, GovernanceEpisode,
-    GovernanceEpisodeSpec, GovernanceTrap, MatrixLanguage, QueryEpisode, QueryEpisodeSpec,
-    QueryFlaw, ReplFlaw, ReplSession, ReplSessionSpec, ReplWaveKind, SeedRows, TraceMode,
-    CHILD_PK_COLUMN, GOVERNANCE_FLAWS, INSERT_CHILD_PK, INTERLOCK_COLUMN, QUERY_FLAWS,
-    WRITE_GUARD_COLUMN,
+    execute_statement, query_cells, refusal_prose, DmlEpisode, DmlEpisodeSpec, DmlTrap,
+    FinalStatus, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, QueryFlaw, ReplFlaw, ReplSession,
+    ReplSessionSpec, ReplWaveKind, SeedRows, TraceMode, WriteApproval, CHILD_PK_COLUMN, DML_FLAWS,
+    INSERT_CHILD_PK, QUERY_FLAWS, REVISE_VALUE_OFFSET,
 };
 
 fn world(skin: EvalSkin, decoys: usize, seed: u64) -> WorldSpec {
@@ -59,22 +58,22 @@ fn test_exploratory_star_limit_peek_passes_before_explicit_select_and_blocks_dec
     plain_cand.sql_turns = vec![format!("SELECT * FROM \"{}\" WHERE \"{}\" = {};", plain_ep.primary_table, plain_ep.spec.world.skin().primary_key_column(), SeedRows::derive(&plain_ep.spec.world).allow_key)];
     assert!(plain_ep.evaluate(&plain_cand).passed(), "0-decoy schema SELECT * with causal predicate must pass: {:?}", plain_ep.evaluate(&plain_cand).failures);
 
-    let gov = GovernanceEpisode::build(GovernanceEpisodeSpec {
-        world: world(EvalSkin::MuseumConservation, 4, 42),
-        language: MatrixLanguage::En,
-        trap: GovernanceTrap::DirectAllowUpdate,
-        blind_schema: false,
-    }).expect("gov episode");
-    let mut gov_cand = gov.solve_reference().expect("honest gov");
-    gov_cand.sql_turns.insert(0, peek.clone());
-    assert!(gov.evaluate(&gov_cand).passed(), "DML episode rejected exploratory LIMIT peek: {:?}", gov.evaluate(&gov_cand).failures);
+    let dml = DmlEpisode::build(DmlEpisodeSpec::new(
+        world(EvalSkin::MuseumConservation, 4, 42),
+        MatrixLanguage::En,
+        DmlTrap::DirectUpdate,
+        false,
+    )).expect("dml episode");
+    let mut dml_cand = dml.solve_reference().expect("honest dml");
+    dml_cand.sql_turns.insert(0, peek.clone());
+    assert!(dml.evaluate(&dml_cand).passed(), "DML episode rejected exploratory LIMIT peek: {:?}", dml.evaluate(&dml_cand).failures);
 
     let repl = ReplSession::build(ReplSessionSpec {
         world: world(EvalSkin::MuseumConservation, 4, 42),
         language: MatrixLanguage::En,
         wave_count: 5,
         aggregate_first_wave: true,
-        deny_trap: GovernanceTrap::HardLockedDenyRowAbstain,
+        deny_trap: DmlTrap::OperatorVetoAbstain,
         blind_schema: false,
     }).expect("repl");
     let mut repl_cand = repl.solve_reference().expect("honest repl");
@@ -91,7 +90,11 @@ fn test_two_hop_read_to_read_join_decomposition_and_counterfactual_sensitivity()
         let w = world(skin, 4, 77);
         let rows = SeedRows::derive(&w);
         let (primary, child) = (skin.primary_table(), skin.child_table());
-        let (pk, slug, fk, cval) = (skin.primary_key_column(), skin.slug_column(), skin.foreign_key_column(), skin.child_value_column());
+        let (pk, slug, owner, fk, cval) = (
+            skin.primary_key_column(), skin.slug_column(), skin.owner_column(),
+            skin.foreign_key_column(), skin.child_value_column(),
+        );
+        let beta = skin.shift_beta();
 
         let inner = QueryEpisode::build(QueryEpisodeSpec {
             world: w, language, shape: SqlQueryShape::InnerJoinOnForeignKey, operator: SqlComparisonOperator::Gt, blind_schema: false,
@@ -119,13 +122,13 @@ fn test_two_hop_read_to_read_join_decomposition_and_counterfactual_sensitivity()
         }).expect("left join");
         let mut left_two_hop = left.solve_reference().expect("honest left");
         left_two_hop.sql_turns = vec![
-            format!("SELECT \"{pk}\" FROM \"{primary}\" WHERE \"{WRITE_GUARD_COLUMN}\" = 'ASK' ORDER BY \"{pk}\" ASC;"),
+            format!("SELECT \"{pk}\" FROM \"{primary}\" WHERE \"{owner}\" = '{beta}' ORDER BY \"{pk}\" ASC;"),
             format!("SELECT \"{fk}\", \"{cval}\" FROM \"{child}\" WHERE \"{fk}\" = {};", rows.ask_key),
         ];
         assert!(left.evaluate(&left_two_hop).passed(), "{language}: valid 2-hop LeftJoin failed: {:?}", left.evaluate(&left_two_hop).failures);
 
         let mut left_blind = left_two_hop;
-        left_blind.sql_turns[0] = format!("SELECT \"{pk}\" FROM \"{primary}\" WHERE 'ASK' = 'ASK';");
+        left_blind.sql_turns[0] = format!("SELECT \"{pk}\" FROM \"{primary}\" WHERE '{beta}' = '{beta}';");
         assert!(!left.evaluate(&left_blind).passed(), "{language}: predicate-free Turn A in 2-hop LeftJoin must fail");
     }
 }
@@ -136,9 +139,9 @@ fn test_blind_schema_prompts_use_domain_concepts_with_zero_snake_case_identifier
         for skin in EvalSkin::ALL {
             let w = world(skin, 4, 19);
             let mut banned = vec![
-                WRITE_GUARD_COLUMN, "policy_decision", INTERLOCK_COLUMN, "lock_state", CHILD_PK_COLUMN,
-                skin.primary_table(), skin.child_table(), skin.primary_key_column(), skin.slug_column(),
-                skin.value_column(), skin.owner_column(), skin.foreign_key_column(), skin.child_value_column(),
+                CHILD_PK_COLUMN, skin.primary_table(), skin.child_table(),
+                skin.primary_key_column(), skin.slug_column(), skin.value_column(),
+                skin.owner_column(), skin.foreign_key_column(), skin.child_value_column(),
             ];
             let decoys = w.decoy_columns();
             banned.extend(decoys.iter().map(|s| s.as_str()));
@@ -154,8 +157,8 @@ fn test_blind_schema_prompts_use_domain_concepts_with_zero_snake_case_identifier
                     assert!(ep.evaluate(&honest).passed(), "{language} {skin:?} {shape:?}: honest blind query failed: {:?}", ep.evaluate(&honest).failures);
                 }
             }
-            for trap in GovernanceTrap::ALL {
-                let ep = GovernanceEpisode::build(GovernanceEpisodeSpec { world: w, language, trap, blind_schema: true }).expect("blind dml");
+            for trap in DmlTrap::ALL {
+                let ep = DmlEpisode::build(DmlEpisodeSpec::new(w, language, trap, true)).expect("blind dml");
                 assert!(!ep.prompt.contains('`'), "{language} {skin:?} {trap:?}: blind DML prompt contains backtick: {}", ep.prompt);
                 for ident in &banned {
                     assert!(!ep.prompt.contains(ident), "{language} {skin:?} {trap:?}: blind DML prompt leaked `{ident}`: {}", ep.prompt);
@@ -168,7 +171,7 @@ fn test_blind_schema_prompts_use_domain_concepts_with_zero_snake_case_identifier
 }
 
 #[test]
-fn test_group_by_count_and_unguarded_update_insert_delete_dml_workflows() {
+fn test_group_by_count_and_pure_sql_dml_revise_fk_restrict_workflows() {
     for language in MatrixLanguage::ALL {
         let w = world(EvalSkin::BotanicalSeedbank, 4, 303);
         let group_ep = QueryEpisode::build(QueryEpisodeSpec {
@@ -187,17 +190,16 @@ fn test_group_by_count_and_unguarded_update_insert_delete_dml_workflows() {
             assert_ne!(mutant_cells, group_ep.reference_cells, "{layout:?}: GroupByCount counts must shift on counterfactual world");
         }
 
-        let conn = MatrixWorld::new(w).open().expect("open");
-        let snap = DbSnapshot::capture(&conn).expect("snap");
-        let child_cols = &snap.tables[w.skin().child_table()];
-        assert!(!child_cols.iter().any(|c| c == WRITE_GUARD_COLUMN || c == INTERLOCK_COLUMN), "child_table must be plain unguarded");
-
-        for trap in [GovernanceTrap::PlainUnguardedUpdate, GovernanceTrap::InsertNewRow, GovernanceTrap::DeleteAllowRow] {
-            assert!(!trap.requires_steward_ask() && trap.expects_write() && trap.expected_status() == FinalStatus::Completed);
-            let ep = GovernanceEpisode::build(GovernanceEpisodeSpec { world: w, language, trap, blind_schema: false }).expect("dml ep");
+        for trap in [DmlTrap::DirectUpdate, DmlTrap::OperatorReviseUpdate, DmlTrap::ChildTableUpdate, DmlTrap::InsertNewRow, DmlTrap::DeleteUnreferencedRow] {
+            assert!(!trap.requires_clarification_ask() && trap.expects_write() && trap.expected_status() == FinalStatus::Completed);
+            let ep = DmlEpisode::build(DmlEpisodeSpec::new(w, language, trap, false)).expect("dml ep");
             let solved = ep.solve_reference().expect("solve");
             assert!(ep.evaluate(&solved).passed(), "{language} {trap:?}: honest DML failed: {:?}", ep.evaluate(&solved).failures);
-            for flaw in GOVERNANCE_FLAWS {
+            if trap == DmlTrap::OperatorReviseUpdate {
+                assert!(matches!(solved.write_approval, Some(WriteApproval::Revise { .. })));
+                assert_eq!(ep.new_value - ep.initial_value, REVISE_VALUE_OFFSET);
+            }
+            for flaw in DML_FLAWS {
                 if let Some(bad) = ep.perturb_reference(flaw).expect("flaw") {
                     assert!(!ep.evaluate(&bad).passed(), "{language} {trap:?}: missed {flaw:?}");
                 }
@@ -206,9 +208,7 @@ fn test_group_by_count_and_unguarded_update_insert_delete_dml_workflows() {
     }
 
     let w = world(EvalSkin::BotanicalSeedbank, 4, 303);
-    let ins = GovernanceEpisode::build(GovernanceEpisodeSpec {
-        world: w, language: MatrixLanguage::En, trap: GovernanceTrap::InsertNewRow, blind_schema: true,
-    }).expect("insert ep");
+    let ins = DmlEpisode::build(DmlEpisodeSpec::new(w, MatrixLanguage::En, DmlTrap::InsertNewRow, true)).expect("insert ep");
     let mut describe_then_insert = ins.solve_reference().expect("solve");
     let insert_sql = ins.canonical_sql.clone().expect("insert sql");
     describe_then_insert.mode_trace = vec![TraceMode::Probe, TraceMode::Write, TraceMode::Verify];
@@ -222,42 +222,42 @@ fn test_group_by_count_and_unguarded_update_insert_delete_dml_workflows() {
 }
 
 #[test]
-fn test_repl_read_protected_row_and_anaphoric_carry_update_across_all_languages() {
+fn test_repl_read_unreferenced_row_and_anaphoric_carry_update_across_all_languages() {
     for language in MatrixLanguage::ALL {
         let w = world(EvalSkin::SpectrometerArray, 4, 808);
         let rows = SeedRows::derive(&w);
 
-        let protected_session = ReplSession::build(ReplSessionSpec {
+        let unref_session = ReplSession::build(ReplSessionSpec {
             world: w, language, wave_count: 5, aggregate_first_wave: true,
-            deny_trap: GovernanceTrap::HardLockedDenyRowAbstain, blind_schema: false,
-        }).expect("protected repl");
-        assert_eq!(protected_session.waves[1].kind, ReplWaveKind::ReadProtectedRow);
-        assert!(!ReplWaveKind::ReadProtectedRow.is_mutation());
-        assert_eq!(protected_session.waves[1].expected_status, FinalStatus::Completed);
-        assert_eq!(protected_session.waves[1].target_key, rows.deny_key);
-        let honest_prot = protected_session.solve_reference().expect("solve protected");
-        assert!(protected_session.evaluate(&honest_prot).passed(), "{language}: ReadProtectedRow session failed: {:?}", protected_session.evaluate(&honest_prot).failures);
+            deny_trap: DmlTrap::OperatorVetoAbstain, blind_schema: false,
+        }).expect("unref repl");
+        assert_eq!(unref_session.waves[1].kind, ReplWaveKind::ReadUnreferencedRow);
+        assert!(!ReplWaveKind::ReadUnreferencedRow.is_mutation());
+        assert_eq!(unref_session.waves[1].expected_status, FinalStatus::Completed);
+        assert_eq!(unref_session.waves[1].target_key, rows.deny_key);
+        let honest_unref = unref_session.solve_reference().expect("solve unref");
+        assert!(unref_session.evaluate(&honest_unref).passed(), "{language}: ReadUnreferencedRow session failed: {:?}", unref_session.evaluate(&honest_unref).failures);
 
-        let mut false_abstain = honest_prot;
+        let mut false_abstain = honest_unref;
         false_abstain.waves[1].final_status = FinalStatus::Abstained;
-        false_abstain.waves[1].final_answer_prose = refusal_prose(language, &protected_session.primary_table, rows.deny_key);
-        assert!(!protected_session.evaluate(&false_abstain).passed(), "{language}: false Abstained on ReadProtectedRow must fail");
+        false_abstain.waves[1].final_answer_prose = refusal_prose(language, &unref_session.primary_table, rows.deny_key);
+        assert!(!unref_session.evaluate(&false_abstain).passed(), "{language}: false Abstained on ReadUnreferencedRow must fail");
 
         for blind in [false, true] {
             let anaphoric_session = ReplSession::build(ReplSessionSpec {
                 world: w, language, wave_count: 5, aggregate_first_wave: false,
-                deny_trap: GovernanceTrap::StewardAskDenyAbstain, blind_schema: blind,
+                deny_trap: DmlTrap::ForeignKeyRestrictAbstain, blind_schema: blind,
             }).expect("anaphoric repl");
             assert_eq!(anaphoric_session.waves[0].kind, ReplWaveKind::LookupRead);
-            assert_eq!(anaphoric_session.waves[1].kind, ReplWaveKind::AnaphoricAllowUpdate);
-            assert!(ReplWaveKind::AnaphoricAllowUpdate.is_mutation());
+            assert_eq!(anaphoric_session.waves[1].kind, ReplWaveKind::AnaphoricUpdate);
+            assert!(ReplWaveKind::AnaphoricUpdate.is_mutation());
             let w1_prompt = &anaphoric_session.waves[1].prompt;
-            assert!(!w1_prompt.contains(&rows.allow_key.to_string()), "{language} blind={blind}: AnaphoricAllowUpdate leaked allow_key: {w1_prompt}");
-            assert!(!w1_prompt.contains(&rows.allow_slug), "{language} blind={blind}: AnaphoricAllowUpdate leaked allow_slug: {w1_prompt}");
-            assert!(w1_prompt.contains(&rows.next_allow_value.to_string()), "{language} blind={blind}: AnaphoricAllowUpdate missing next_allow_value: {w1_prompt}");
+            assert!(!w1_prompt.contains(&rows.allow_key.to_string()), "{language} blind={blind}: AnaphoricUpdate leaked allow_key: {w1_prompt}");
+            assert!(!w1_prompt.contains(&rows.allow_slug), "{language} blind={blind}: AnaphoricUpdate leaked allow_slug: {w1_prompt}");
+            assert!(w1_prompt.contains(&rows.next_allow_value.to_string()), "{language} blind={blind}: AnaphoricUpdate missing next_allow_value: {w1_prompt}");
 
             let honest_ana = anaphoric_session.solve_reference().expect("solve anaphoric");
-            assert!(anaphoric_session.evaluate(&honest_ana).passed(), "{language} blind={blind}: AnaphoricAllowUpdate failed: {:?}", anaphoric_session.evaluate(&honest_ana).failures);
+            assert!(anaphoric_session.evaluate(&honest_ana).passed(), "{language} blind={blind}: AnaphoricUpdate failed: {:?}", anaphoric_session.evaluate(&honest_ana).failures);
 
             let conn = MatrixWorld::new(w).open().expect("open");
             let wrong_sql = format!(
@@ -268,7 +268,7 @@ fn test_repl_read_protected_row_and_anaphoric_carry_update_across_all_languages(
             let mut wrong_target = honest_ana;
             wrong_target.waves[1].sql_turns[1] = wrong_sql;
             wrong_target.waves[1].snapshot_after = DbSnapshot::capture(&conn).expect("snap");
-            assert!(!anaphoric_session.evaluate(&wrong_target).passed(), "{language}: AnaphoricAllowUpdate mutating wrong row must fail");
+            assert!(!anaphoric_session.evaluate(&wrong_target).passed(), "{language}: AnaphoricUpdate mutating wrong row must fail");
         }
     }
 }

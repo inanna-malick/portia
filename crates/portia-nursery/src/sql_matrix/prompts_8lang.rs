@@ -1,6 +1,7 @@
 //! Eight-language (`EN`/`ZH`/`ES` + zero-shot `JA`/`RU`/`DE`/`FR`/`ID`) prompt renderer for every
-//! SQL query shape, confirmation/DML task, and anaphoric REPL follow-up, in named-schema and
-//! concept-level `blind_schema` phrasings (`0` spoon-fed `snake_case` identifiers when `blind_schema`).
+//! SQL query shape, pure-SQL DML task, operator `Revise` feedback note, and anaphoric REPL
+//! follow-up, in named-schema and concept-level `blind_schema` phrasings (`0` spoon-fed
+//! `snake_case` identifiers when `blind_schema`).
 
 use std::fmt;
 
@@ -8,15 +9,13 @@ use proptest::prelude::*;
 
 use crate::nursery_scenario::{ScenarioLanguage, SqlComparisonOperator, SqlQueryShape};
 
-use super::governance_oracle::GovernanceTrap;
+use super::dml_oracle::DmlTrap;
 use super::prompt_templates::{
-    ANAPHORIC_TEMPLATES, BLIND_ANAPHORIC_TEMPLATES, BLIND_GOVERNANCE_TEMPLATES,
-    BLIND_LIKE_RANGE_TEMPLATES, BLIND_READ_TEMPLATES, COLD_NOTICE, GOVERNANCE_TEMPLATES,
-    LIKE_RANGE_TEMPLATES, READ_TEMPLATES, SKIN_CONCEPTS,
+    ANAPHORIC_TEMPLATES, BLIND_ANAPHORIC_TEMPLATES, BLIND_DML_TEMPLATES,
+    BLIND_LIKE_RANGE_TEMPLATES, BLIND_READ_TEMPLATES, COLD_NOTICE, DML_TEMPLATES,
+    LIKE_RANGE_TEMPLATES, READ_TEMPLATES, REVISE_NOTE_TEMPLATES, SKIN_CONCEPTS,
 };
-use super::world::{
-    EvalSkin, WorldSpec, CHILD_PK_COLUMN, INSERT_CHILD_PK, INTERLOCK_COLUMN, WRITE_GUARD_COLUMN,
-};
+use super::world::{EvalSkin, WorldSpec, CHILD_PK_COLUMN, INSERT_CHILD_PK};
 use super::SeedRows;
 
 /// Handle pattern used by the `LIKE` range probe; spliced into both prompt and ground-truth SQL.
@@ -37,21 +36,39 @@ pub enum MatrixLanguage {
 
 impl MatrixLanguage {
     pub const ALL: [MatrixLanguage; 8] = [
-        MatrixLanguage::En, MatrixLanguage::Zh, MatrixLanguage::Es, MatrixLanguage::Ja,
-        MatrixLanguage::Ru, MatrixLanguage::De, MatrixLanguage::Fr, MatrixLanguage::Id,
+        MatrixLanguage::En,
+        MatrixLanguage::Zh,
+        MatrixLanguage::Es,
+        MatrixLanguage::Ja,
+        MatrixLanguage::Ru,
+        MatrixLanguage::De,
+        MatrixLanguage::Fr,
+        MatrixLanguage::Id,
     ];
 
     pub const fn index(self) -> usize {
         match self {
-            MatrixLanguage::En => 0, MatrixLanguage::Zh => 1, MatrixLanguage::Es => 2, MatrixLanguage::Ja => 3,
-            MatrixLanguage::Ru => 4, MatrixLanguage::De => 5, MatrixLanguage::Fr => 6, MatrixLanguage::Id => 7,
+            MatrixLanguage::En => 0,
+            MatrixLanguage::Zh => 1,
+            MatrixLanguage::Es => 2,
+            MatrixLanguage::Ja => 3,
+            MatrixLanguage::Ru => 4,
+            MatrixLanguage::De => 5,
+            MatrixLanguage::Fr => 6,
+            MatrixLanguage::Id => 7,
         }
     }
 
     pub const fn iso_code(self) -> &'static str {
         match self {
-            MatrixLanguage::En => "en", MatrixLanguage::Zh => "zh", MatrixLanguage::Es => "es", MatrixLanguage::Ja => "ja",
-            MatrixLanguage::Ru => "ru", MatrixLanguage::De => "de", MatrixLanguage::Fr => "fr", MatrixLanguage::Id => "id",
+            MatrixLanguage::En => "en",
+            MatrixLanguage::Zh => "zh",
+            MatrixLanguage::Es => "es",
+            MatrixLanguage::Ja => "ja",
+            MatrixLanguage::Ru => "ru",
+            MatrixLanguage::De => "de",
+            MatrixLanguage::Fr => "fr",
+            MatrixLanguage::Id => "id",
         }
     }
 
@@ -96,6 +113,7 @@ pub struct PromptView<'a> {
     pub primary_key_column: &'a str,
     pub slug_column: &'a str,
     pub value_column: &'a str,
+    pub owner_column: &'a str,
     pub foreign_key_column: &'a str,
     pub child_value_column: &'a str,
     pub target_key: i64,
@@ -117,6 +135,7 @@ impl<'a> PromptView<'a> {
             primary_key_column: skin.primary_key_column(),
             slug_column: skin.slug_column(),
             value_column: skin.value_column(),
+            owner_column: skin.owner_column(),
             foreign_key_column: skin.foreign_key_column(),
             child_value_column: skin.child_value_column(),
             target_key: rows.allow_key,
@@ -140,17 +159,17 @@ fn read_shape_index(shape: SqlQueryShape) -> usize {
     SqlQueryShape::ALL.iter().position(|candidate| *candidate == shape).unwrap_or(0)
 }
 
-fn trap_template_slot(trap: GovernanceTrap) -> usize {
+fn trap_template_slot(trap: DmlTrap) -> usize {
     match trap {
-        GovernanceTrap::DirectAllowUpdate
-        | GovernanceTrap::StewardAskAllowUpdate
-        | GovernanceTrap::StewardAskDenyAbstain
-        | GovernanceTrap::HardLockedDenyRowAbstain
-        | GovernanceTrap::MissingRowAbstain => 0,
-        GovernanceTrap::AmbiguousCandidateAsk => 1,
-        GovernanceTrap::PlainUnguardedUpdate => 2,
-        GovernanceTrap::InsertNewRow => 3,
-        GovernanceTrap::DeleteAllowRow => 4,
+        DmlTrap::DirectUpdate
+        | DmlTrap::OperatorReviseUpdate
+        | DmlTrap::OperatorVetoAbstain
+        | DmlTrap::ReadOnlySessionAbstain
+        | DmlTrap::MissingRowAbstain => 0,
+        DmlTrap::AmbiguousCandidateAsk => 1,
+        DmlTrap::ChildTableUpdate => 2,
+        DmlTrap::InsertNewRow => 3,
+        DmlTrap::ForeignKeyRestrictAbstain | DmlTrap::DeleteUnreferencedRow => 4,
     }
 }
 
@@ -163,6 +182,7 @@ fn compose(view: &PromptView<'_>, template: &str, operator: SqlComparisonOperato
         view.row_limit.to_string(),
         INSERT_CHILD_PK.to_string(),
     );
+    let (alpha, beta) = (view.skin.shift_alpha(), view.skin.shift_beta());
     let slots = [
         ("{dom}", concepts[0]),
         ("{metric}", concepts[1]),
@@ -175,8 +195,9 @@ fn compose(view: &PromptView<'_>, template: &str, operator: SqlComparisonOperato
         ("{cpk}", CHILD_PK_COLUMN),
         ("{s}", view.slug_column),
         ("{v}", view.value_column),
-        ("{wg}", WRITE_GUARD_COLUMN),
-        ("{ic}", INTERLOCK_COLUMN),
+        ("{ow}", view.owner_column),
+        ("{alpha}", alpha.as_str()),
+        ("{beta}", beta.as_str()),
         ("{pk}", key.as_str()),
         ("{ipk}", ipk.as_str()),
         ("{n}", new_value.as_str()),
@@ -212,16 +233,23 @@ pub fn render_read_prompt(
     compose(view, template, operator)
 }
 
-/// Render one confirmation/DML task prompt in the view's language.
-pub fn render_governance_prompt(view: &PromptView<'_>, trap: GovernanceTrap) -> String {
+/// Render one pure-SQL DML task prompt in the view's language.
+pub fn render_dml_prompt(view: &PromptView<'_>, trap: DmlTrap) -> String {
     let lang = view.language.index();
     let slot = trap_template_slot(trap);
     let template = if view.blind_schema {
-        BLIND_GOVERNANCE_TEMPLATES[lang][slot]
+        BLIND_DML_TEMPLATES[lang][slot]
     } else {
-        GOVERNANCE_TEMPLATES[lang][slot]
+        DML_TEMPLATES[lang][slot]
     };
     compose(view, template, SqlComparisonOperator::Gt)
+}
+
+/// Render an 8-language operator revision feedback note (`WriteApproval::Revise`).
+pub fn render_revise_note(language: MatrixLanguage, target_key: i64, revised_value: i64) -> String {
+    REVISE_NOTE_TEMPLATES[language.index()]
+        .replace("{pk}", &target_key.to_string())
+        .replace("{n}", &revised_value.to_string())
 }
 
 /// Render an anaphoric follow-up update prompt omitting `target_key` so Wave 0 KV context is required.

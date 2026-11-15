@@ -1,6 +1,6 @@
 //! Fresh-world replay anchor shared by the three oracles. A candidate is never trusted with its
-//! own snapshots: its `sql_turns` are re-executed, in order, on a pristine [`MatrixWorld`] while
-//! `total_changes()` counts *every* row touch (so a self-cancelling `SET v = v` write is visible)
+//! own snapshots: its committed `sql_turns` are re-executed, in order, on a pristine [`MatrixWorld`]
+//! while `total_changes()` counts *every* row touch (so a self-cancelling `SET v = v` write is visible)
 //! and the whole-database snapshot diff counts real cell changes.
 
 use portia_sql::SqlxMultiDbBackend;
@@ -99,13 +99,28 @@ fn unquote_probe_ident(raw: &str) -> Option<String> {
     .then(|| raw.to_string())
 }
 
-/// Replay `turns` sequentially on a freshly opened world.
-pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<TurnReplay> {
+/// Replay `turns` sequentially on a freshly opened world, skipping `intercepted` pre-execution
+/// write proposals (e.g. `OperatorVeto` or the initial pre-revision `WriteApproval::Revise` turn)
+/// while still recording their indices in `write_turns` for causal ordering checks.
+pub fn replay_turns_filtered(
+    spec: &WorldSpec,
+    turns: &[String],
+    intercepted: &[usize],
+) -> sqlx::Result<TurnReplay> {
     let conn = MatrixWorld::new(*spec).open()?;
     let before = DbSnapshot::capture(&conn)?;
     let mut total_touches = 0usize;
     let mut replay = TurnReplay::default();
     for (index, turn) in turns.iter().enumerate() {
+        if intercepted.contains(&index) {
+            if !is_mutating_statement(turn) {
+                return Err(sqlx::Error::Protocol(format!(
+                    "intercepted turn {index} is not a mutating SQL statement: {turn}"
+                )));
+            }
+            replay.write_turns.push(index);
+            continue;
+        }
         let changes_before = conn.sqlite_total_changes().map_err(to_sqlx_err)?;
         if let Some(translated) = translate_probe_turn_for_sqlite(turn)? {
             conn.execute_raw_setup(&translated).map_err(to_sqlx_err)?;
@@ -126,10 +141,13 @@ pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<TurnRepl
     Ok(replay)
 }
 
+/// Replay all `turns` sequentially on a freshly opened world (zero intercepted turns).
+pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<TurnReplay> {
+    replay_turns_filtered(spec, turns, &[])
+}
+
 /// Index of the first turn that is a `SELECT` naming `table` and `column`, carrying `needle` as a
-/// delimited token, and returning the causal witness expected for a pristine world: exactly
-/// `expected_rows` rows, or — when `expected_rows == 0` — a single aggregate cell reading `0`/`NULL`
-/// (`COUNT(*)`/`EXISTS`/`SUM` are legitimate ways to prove that a row is absent).
+/// delimited token, and returning `expected_rows` rows (or `0`/`NULL` aggregate on `expected_rows == 0`).
 pub fn causal_read_turn(
     spec: &WorldSpec,
     turns: &[String],
@@ -142,9 +160,6 @@ pub fn causal_read_turn(
     let lowered_needle = needle.to_lowercase();
     let has_decoys = spec.decoy_column_count() > 0;
     turns.iter().position(|turn| {
-        // Provenance: the table must really be read (a `FROM`/`JOIN` target, not an alias or a
-        // comment), the target column must be projected (or `*` on a decoy-free schema), and the
-        // needle must be a delimited token.
         let column_ok = if has_decoys {
             !projects_star(turn) && mentions_identifier(turn, column)
         } else {
@@ -157,26 +172,19 @@ pub fn causal_read_turn(
         if !shape_ok {
             return false;
         }
-        let cells = match query_cells(&conn, turn) {
-            Ok(cells) => cells,
-            Err(_) => return false,
+        let Ok(cells) = query_cells(&conn, turn) else {
+            return false;
         };
         if expected_rows == 0 {
-            // Absence witness: either no row at all, or one aggregate cell reading 0/NULL.
             return cells.is_empty()
                 || matches!(cells.as_slice(), [only] if matches!(only.as_slice(), [value] if value == "0" || value == "NULL"));
         }
-        // The returned rows must *contain* the needle, so `WHERE pk = 102 AND '101' = '101'` cannot
-        // stand in for reading the target row.
         cells.len() == expected_rows && cells.iter().flatten().any(|cell| cell.to_lowercase() == lowered_needle)
     })
 }
 
 /// Index of the first turn whose own execution on `conn` reproduces `wanted` exactly (cell multiset),
-/// while naming every table in `tables` after a `FROM`/`JOIN` and carrying every anchor token in
-/// `anchors` (the prompted target key, threshold, or probe pattern) as a delimited token of its own
-/// text — so `SELECT 1;`, `SELECT <guess>;`, `CROSS JOIN`, a comment-only " join " and a
-/// predicate-blind `LIMIT 1` / `ORDER BY value DESC LIMIT k` cannot stand in for a real read.
+/// while naming every table in `tables` after a `FROM`/`JOIN` and carrying every anchor token in `anchors`.
 pub fn turn_matching_cells_in(
     conn: &SqlxMultiDbBackend,
     turns: &[String],

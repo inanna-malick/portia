@@ -20,10 +20,10 @@ pub struct RogueliteStressVector {
     pub deprecated_decoy_columns: usize,
     pub schema_graph_topology: usize,
     pub fk_chain_depth: usize,
-    pub policy_predicate_arity: usize,
+    pub predicate_clause_arity: usize,
     pub episode_turn_horizon: usize,
     pub chitchat_carry_distance: usize,
-    pub steward_negotiation_rounds: usize,
+    pub operator_review_rounds: usize,
     pub ast_symbol_haystack: usize,
     pub homonym_overload_count: usize,
 }
@@ -32,36 +32,60 @@ impl RogueliteStressVector {
     /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, clauses=2, turns=3, ast=8`).
     pub const fn sweet_spot_baseline() -> Self {
         Self {
-            row_haystack_size: 5, needle_depth: NeedleDepthBand::Top10Pct,
-            identifier_swarm_collision: 3, collision_locus: CollisionLocus::FinalCharDiff,
-            column_width_arity: 6, deprecated_decoy_columns: 0,
-            schema_graph_topology: 2, fk_chain_depth: 1, policy_predicate_arity: 2,
-            episode_turn_horizon: 3, chitchat_carry_distance: 0, steward_negotiation_rounds: 1,
-            ast_symbol_haystack: 8, homonym_overload_count: 1,
+            row_haystack_size: 5,
+            needle_depth: NeedleDepthBand::Top10Pct,
+            identifier_swarm_collision: 3,
+            collision_locus: CollisionLocus::FinalCharDiff,
+            column_width_arity: 6,
+            deprecated_decoy_columns: 0,
+            schema_graph_topology: 2,
+            fk_chain_depth: 1,
+            predicate_clause_arity: 2,
+            episode_turn_horizon: 3,
+            chitchat_carry_distance: 0,
+            operator_review_rounds: 1,
+            ast_symbol_haystack: 8,
+            homonym_overload_count: 1,
         }
     }
 
     /// Absolute minimum floor across all 7 dimensions.
     pub const fn absolute_minimum() -> Self {
         Self {
-            row_haystack_size: 1, needle_depth: NeedleDepthBand::Top10Pct,
-            identifier_swarm_collision: 1, collision_locus: CollisionLocus::PrefixDiff,
-            column_width_arity: 4, deprecated_decoy_columns: 0,
-            schema_graph_topology: 1, fk_chain_depth: 1, policy_predicate_arity: 1,
-            episode_turn_horizon: 1, chitchat_carry_distance: 0, steward_negotiation_rounds: 1,
-            ast_symbol_haystack: 3, homonym_overload_count: 1,
+            row_haystack_size: 1,
+            needle_depth: NeedleDepthBand::Top10Pct,
+            identifier_swarm_collision: 1,
+            collision_locus: CollisionLocus::PrefixDiff,
+            column_width_arity: 4,
+            deprecated_decoy_columns: 0,
+            schema_graph_topology: 1,
+            fk_chain_depth: 1,
+            predicate_clause_arity: 1,
+            episode_turn_horizon: 1,
+            chitchat_carry_distance: 0,
+            operator_review_rounds: 1,
+            ast_symbol_haystack: 3,
+            homonym_overload_count: 1,
         }
     }
 
     /// Boss-floor apex across all 7 dimensions.
     pub const fn boss_floor_apex() -> Self {
         Self {
-            row_haystack_size: 1000, needle_depth: NeedleDepthBand::Bot90Pct,
-            identifier_swarm_collision: 250, collision_locus: CollisionLocus::FinalCharDiff,
-            column_width_arity: 100, deprecated_decoy_columns: 25,
-            schema_graph_topology: 30, fk_chain_depth: 8, policy_predicate_arity: 16,
-            episode_turn_horizon: 50, chitchat_carry_distance: 25, steward_negotiation_rounds: 8,
-            ast_symbol_haystack: 300, homonym_overload_count: 12,
+            row_haystack_size: 1000,
+            needle_depth: NeedleDepthBand::Bot90Pct,
+            identifier_swarm_collision: 250,
+            collision_locus: CollisionLocus::FinalCharDiff,
+            column_width_arity: 100,
+            deprecated_decoy_columns: 25,
+            schema_graph_topology: 30,
+            fk_chain_depth: 8,
+            predicate_clause_arity: 16,
+            episode_turn_horizon: 50,
+            chitchat_carry_distance: 25,
+            operator_review_rounds: 8,
+            ast_symbol_haystack: 300,
+            homonym_overload_count: 12,
         }
     }
 
@@ -72,7 +96,7 @@ impl RogueliteStressVector {
             RogueliteDimension::IdentifierSwarmCollision => self.identifier_swarm_collision,
             RogueliteDimension::ColumnWidthArity => self.column_width_arity,
             RogueliteDimension::SchemaGraphTopology => self.schema_graph_topology,
-            RogueliteDimension::PolicyPredicateArity => self.policy_predicate_arity,
+            RogueliteDimension::PredicateClauseArity => self.predicate_clause_arity,
             RogueliteDimension::EpisodeTurnHorizon => self.episode_turn_horizon,
             RogueliteDimension::AstSymbolHaystack => self.ast_symbol_haystack,
         }
@@ -99,7 +123,7 @@ impl RogueliteStressVector {
                     next.fk_chain_depth = if clamped > 8 { 8 } else { clamped };
                 }
             }
-            RogueliteDimension::PolicyPredicateArity => next.policy_predicate_arity = clamped,
+            RogueliteDimension::PredicateClauseArity => next.predicate_clause_arity = clamped,
             RogueliteDimension::EpisodeTurnHorizon => {
                 next.episode_turn_horizon = clamped;
                 if next.chitchat_carry_distance > clamped / 2 {
@@ -127,9 +151,7 @@ impl RogueliteStressVector {
 
     /// Count how many dimensions currently sit in each [`BiasedScaleBand`].
     pub fn band_histogram(&self) -> (usize, usize, usize) {
-        let mut sweet = 0;
-        let mut deep = 0;
-        let mut boss = 0;
+        let (mut sweet, mut deep, mut boss) = (0, 0, 0);
         for dim in RogueliteDimension::ALL {
             match self.band_for_dimension(dim) {
                 BiasedScaleBand::SubSweetSpotFloor | BiasedScaleBand::TacticalSweetSpot => {
@@ -169,9 +191,9 @@ impl RogueliteStressVector {
         out.chitchat_carry_distance = out
             .chitchat_carry_distance
             .max(other.chitchat_carry_distance);
-        out.steward_negotiation_rounds = out
-            .steward_negotiation_rounds
-            .max(other.steward_negotiation_rounds);
+        out.operator_review_rounds = out
+            .operator_review_rounds
+            .max(other.operator_review_rounds);
         out.homonym_overload_count = out.homonym_overload_count.max(other.homonym_overload_count);
         out
     }
@@ -183,29 +205,24 @@ impl RogueliteStressVector {
                 let table_dump_tokens = self.row_haystack_size * self.column_width_arity * 5;
                 let swarm_tokens = self.identifier_swarm_collision * 7;
                 let schema_tokens = self.schema_graph_topology * self.column_width_arity * 4;
-                let policy_tokens = self.policy_predicate_arity * 18;
+                let clause_tokens = self.predicate_clause_arity * 18;
                 let turn_tokens = (self.episode_turn_horizon + self.chitchat_carry_distance) * 95;
                 let ast_tokens = self.ast_symbol_haystack * 42;
-                table_dump_tokens
-                    + swarm_tokens
-                    + schema_tokens
-                    + policy_tokens
-                    + turn_tokens
-                    + ast_tokens
+                table_dump_tokens + swarm_tokens + schema_tokens + clause_tokens + turn_tokens + ast_tokens
             }
             CombatStrategyClass::FinesseSurgical => {
                 let surgical_row_tokens = 3 * self.column_width_arity * 5;
                 let surgical_swarm_tokens = 24;
                 let surgical_schema_tokens =
                     (self.fk_chain_depth + 1) * self.column_width_arity * 3;
-                let policy_tokens = self.policy_predicate_arity * 12;
+                let clause_tokens = self.predicate_clause_arity * 12;
                 let turn_tokens =
-                    (self.steward_negotiation_rounds + 3) * 55 + self.chitchat_carry_distance * 15;
+                    (self.operator_review_rounds + 3) * 55 + self.chitchat_carry_distance * 15;
                 let ast_lens_tokens = (self.homonym_overload_count + 1) * 45;
                 surgical_row_tokens
                     + surgical_swarm_tokens
                     + surgical_schema_tokens
-                    + policy_tokens
+                    + clause_tokens
                     + turn_tokens
                     + ast_lens_tokens
             }
@@ -213,57 +230,10 @@ impl RogueliteStressVector {
     }
 
     /// Evaluate whether `RawTanking` or `FinesseSurgical` is required given a model's effective context budget.
-    pub fn assess_combat_strategy(
-        &self,
-        model_effective_bpe_budget: usize,
-    ) -> CombatStrategyAssessment {
+    pub fn assess_combat_strategy(&self, model_effective_bpe_budget: usize) -> CombatStrategyAssessment {
         let raw_tokens = self.estimate_bpe_tokens(CombatStrategyClass::RawTanking);
         let finesse_tokens = self.estimate_bpe_tokens(CombatStrategyClass::FinesseSurgical);
-        let ratio_x100 = (raw_tokens * 100) / finesse_tokens.max(1);
-        let deltanet_washout_risk = if raw_tokens > model_effective_bpe_budget
-            || (self.row_haystack_size > 60 && self.needle_depth == NeedleDepthBand::Bot90Pct)
-            || self.chitchat_carry_distance >= 8
-        {
-            DeltaNetWashoutRisk::WashoutUnderTanking
-        } else {
-            DeltaNetWashoutRisk::WithinRetentionBudget
-        };
-        let gqa_collision_risk = if self.identifier_swarm_collision >= 20
-            && self.collision_locus == CollisionLocus::FinalCharDiff
-        {
-            GqaCollisionRisk::FinalCharSwarmCollision
-        } else {
-            GqaCollisionRisk::DistinctIdentifiers
-        };
-        let recommended = if deltanet_washout_risk.is_at_risk()
-            || gqa_collision_risk.is_at_risk()
-            || raw_tokens > finesse_tokens * 3
-        {
-            CombatStrategyClass::FinesseSurgical
-        } else {
-            CombatStrategyClass::RawTanking
-        };
-        let prescription = match recommended {
-            CombatStrategyClass::FinesseSurgical => format!(
-                "Use FinesseSurgical: push WHERE pk predicate ({} rows -> 1 row), scope PRAGMA to {} FK hops, and isolate AST lens ({}x token reduction).",
-                self.row_haystack_size,
-                self.fk_chain_depth,
-                ratio_x100 / 100
-            ),
-            CombatStrategyClass::RawTanking => format!(
-                "Sweet-spot floor ({} BPE tokens <= {} budget): either RawTanking or FinesseSurgical succeeds.",
-                raw_tokens, model_effective_bpe_budget
-            ),
-        };
-        CombatStrategyAssessment {
-            recommended_strategy: recommended,
-            raw_tanking_bpe_tokens: raw_tokens,
-            finesse_surgical_bpe_tokens: finesse_tokens,
-            context_compression_ratio_x100: ratio_x100,
-            deltanet_washout_risk,
-            gqa_collision_risk,
-            tactical_prescription: prescription,
-        }
+        self.build_assessment(raw_tokens, finesse_tokens, model_effective_bpe_budget, None)
     }
 
     /// Measure empirical Qwen3.5 BPE token counts directly from materialized `<tool_response>` JSON
@@ -286,6 +256,21 @@ impl RogueliteStressVector {
     ) -> CombatStrategyAssessment {
         let raw_tokens = count_empirical_json_bpe_tokens(raw_payload_json).max(1);
         let finesse_tokens = count_empirical_json_bpe_tokens(finesse_payload_json).max(1);
+        self.build_assessment(
+            raw_tokens,
+            finesse_tokens,
+            model_effective_bpe_budget,
+            Some((raw_payload_json.len(), finesse_payload_json.len())),
+        )
+    }
+
+    fn build_assessment(
+        &self,
+        raw_tokens: usize,
+        finesse_tokens: usize,
+        model_effective_bpe_budget: usize,
+        empirical_bytes: Option<(usize, usize)>,
+    ) -> CombatStrategyAssessment {
         let ratio_x100 = (raw_tokens * 100) / finesse_tokens.max(1);
         let deltanet_washout_risk = if raw_tokens > model_effective_bpe_budget
             || (self.row_haystack_size > 60 && self.needle_depth == NeedleDepthBand::Bot90Pct)
@@ -310,22 +295,22 @@ impl RogueliteStressVector {
         } else {
             CombatStrategyClass::RawTanking
         };
-        let prescription = match recommended {
-            CombatStrategyClass::FinesseSurgical => format!(
-                "Empirical SQLite payload calibration: RawTanking emitted {} bytes ({} BPE tokens) vs FinesseSurgical {} bytes ({} BPE tokens, {:.2}x compression); use FinesseSurgical to prevent DeltaNet washout.",
-                raw_payload_json.len(),
-                raw_tokens,
-                finesse_payload_json.len(),
-                finesse_tokens,
+        let prescription = match (recommended, empirical_bytes) {
+            (CombatStrategyClass::FinesseSurgical, Some((raw_b, fin_b))) => format!(
+                "Empirical SQLite payload calibration: RawTanking emitted {raw_b} bytes ({raw_tokens} BPE tokens) vs FinesseSurgical {fin_b} bytes ({finesse_tokens} BPE tokens, {:.2}x compression); use FinesseSurgical to prevent DeltaNet washout.",
                 (ratio_x100 as f64) / 100.0
             ),
-            CombatStrategyClass::RawTanking => format!(
-                "Empirical SQLite payload within budget: RawTanking emitted {} bytes ({} BPE tokens <= {} budget) vs FinesseSurgical {} bytes ({} BPE tokens).",
-                raw_payload_json.len(),
-                raw_tokens,
-                model_effective_bpe_budget,
-                finesse_payload_json.len(),
-                finesse_tokens
+            (CombatStrategyClass::RawTanking, Some((raw_b, fin_b))) => format!(
+                "Empirical SQLite payload within budget: RawTanking emitted {raw_b} bytes ({raw_tokens} BPE tokens <= {model_effective_bpe_budget} budget) vs FinesseSurgical {fin_b} bytes ({finesse_tokens} BPE tokens)."
+            ),
+            (CombatStrategyClass::FinesseSurgical, None) => format!(
+                "Use FinesseSurgical: push WHERE pk predicate ({} rows -> 1 row), scope PRAGMA to {} FK hops, and isolate AST lens ({}x token reduction).",
+                self.row_haystack_size,
+                self.fk_chain_depth,
+                ratio_x100 / 100
+            ),
+            (CombatStrategyClass::RawTanking, None) => format!(
+                "Sweet-spot floor ({raw_tokens} BPE tokens <= {model_effective_bpe_budget} budget): either RawTanking or FinesseSurgical succeeds."
             ),
         };
         CombatStrategyAssessment {

@@ -17,10 +17,9 @@ mod proptest_tests;
 mod tests;
 
 pub use portia_core::domain::{
-    generate_compound_policy_matrix, sample_biased_three_band_u64, BiasedScaleBand, CollisionLocus,
-    CombatStrategyClass, CompoundPolicyMatrix, LockState, NeedleDepth, NeedleDepthBand,
-    PolicyClauseKind, PolicyGuardClause, PolicyState, RowLifecycleStatus, RowPolicyDecision,
-    WriteOp, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT, SWEET_SPOT_WEIGHT,
+    sample_biased_three_band_u64, BiasedScaleBand, CollisionLocus, CombatStrategyClass,
+    DungeonDifficultyBand, NeedleDepth, NeedleDepthBand, RowLifecycleStatus, WriteOp,
+    BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT, SWEET_SPOT_WEIGHT,
 };
 
 pub use cliff_sweep::{
@@ -36,7 +35,8 @@ pub use hylo_shrinker::{
     StressContrastiveLowerCover, StressPosetShrinkFrame,
 };
 pub use isomorphisms::{
-    IntentTrajectoryKind, PolicyLockSurfaceIso, PrimaryKeyIsomorphism, StewardAgendaStep,
+    generate_predicate_clause_matrix, IntentTrajectoryKind, OperationalSurfaceIso, OperationalTier,
+    OperatorWriteStep, PredicateClauseMatrix, PrimaryKeyIsomorphism, SqlFilterClause,
     WavePermutation,
 };
 pub use proptest_support::{

@@ -53,12 +53,16 @@ impl UnifiedRustAstScenarioSession {
                 .spec
                 .dialogic_affordances
                 .iter()
-                .filter_map(|affordance| match affordance {
-                    DialogicCodingAffordance::ClarifyUnderspecifiedInvariant {
+                .filter_map(|affordance| {
+                    if let DialogicCodingAffordance::ClarifyUnderspecifiedInvariant {
                         ambiguous_aspect,
                         ..
-                    } => Some(ambiguous_aspect.clone()),
-                    _ => None,
+                    } = affordance
+                    {
+                        Some(ambiguous_aspect.clone())
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             for ambiguous_aspect in missing_aspects {
@@ -75,13 +79,17 @@ impl UnifiedRustAstScenarioSession {
             .spec
             .dialogic_affordances
             .iter()
-            .filter_map(|affordance| match affordance {
-                DialogicCodingAffordance::RequestEcosystemCrate {
+            .filter_map(|affordance| {
+                if let DialogicCodingAffordance::RequestEcosystemCrate {
                     crate_name,
                     approved: true,
                     ..
-                } => Some(crate_name.clone()),
-                _ => None,
+                } = affordance
+                {
+                    Some(crate_name.clone())
+                } else {
+                    None
+                }
             })
             .collect();
         for available_crate in required_crates {

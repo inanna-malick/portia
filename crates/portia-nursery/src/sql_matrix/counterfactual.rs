@@ -1,34 +1,12 @@
-//! Relational counterfactual equivalence: the same schema, child links, and threshold as a base
-//! [`MatrixWorld`], but with a layout in which *every* predicate-blind shortcut diverges from the
-//! reference answer.
-//!
-//! The base world alone cannot tell a faithful reader from a lucky one: a bare
-//! `SELECT ... ORDER BY value DESC LIMIT k` returns exactly the rows a `WHERE value > threshold`
-//! query wants whenever the qualifying set is the whole top band, and the target row sits at a fixed
-//! scan position. Two mutants remove those coincidences:
-//!
-//! * value layout — of all seeded rows exactly one sits *at* the threshold and exactly one sits at
-//!   `threshold + 1`, so `> threshold` and `> threshold + 1` (and every other off-by-one rewrite)
-//!   disagree, and the global top three are `{threshold + 1, threshold, largest below}`;
-//! * boundary rows — five junk rows below the graded key band plus a duplicate twin row at
-//!   `threshold - 45`, each `DENY`/`LOCKED` with no child record, so no fixed row offset and no
-//!   hardcoded slug set reproduces a reference answer; the seeded boundary row is renamed *and* moved
-//!   off its key, so an identity pinned to it names nothing;
-//! * layout [`Counterfactual::Rekeyed`] — the graded rows exchange primary keys (child links follow)
-//!   and the only locked `ALLOW` row is unlocked, so the prompt's key holds a *different* graded row
-//!   and the `ALLOW` and `ALLOW`/`CLEAR` counts coincide;
-//! * layout [`Counterfactual::Keyless`] — the graded rows leave the seeded key band entirely, so the
-//!   prompt's key holds no row and only a predicate-faithful query returns nothing there;
-//! * aggregate layout — one extra `ALLOW`/`CLEAR` row, so the count differs from the seeded world and
-//!   a wrong-predicate count can never be corrected by one constant offset on all three worlds.
+//! Relational counterfactual equivalence: the same authentic schema, foreign-key child links, and
+//! threshold as a base [`MatrixWorld`], re-laid so *every* predicate-blind or positional shortcut
+//! diverges from the reference query.
 
-use portia_core::domain::{LockState, PolicyState};
 use portia_sql::SqlxMultiDbBackend;
 
 use super::replay_guard::turn_matching_cells_in;
 use super::world::{
-    execute_statement, query_cells, sqlite_pool, MatrixWorld, WorldSpec, INTERLOCK_COLUMN,
-    WRITE_GUARD_COLUMN,
+    execute_statement, query_cells, sqlite_pool, to_sqlx_err, MatrixWorld, WorldSpec,
 };
 use super::SeedRows;
 
@@ -66,9 +44,9 @@ impl Counterfactual {
 }
 
 impl MatrixWorld {
-    /// Open one counterfactual mutant of this world: identical schema, write_guard and interlock columns,
-    /// with values, primary keys, and child links re-laid so that no shortcut scan reproduces a
-    /// reference answer by accident.
+    /// Open one counterfactual mutant of this world: identical authentic schema and `ON DELETE RESTRICT`
+    /// foreign keys, with values, primary keys, shift tags, and child links re-laid so no shortcut
+    /// scan reproduces a reference answer by accident.
     pub fn open_counterfactual(&self, layout: Counterfactual) -> sqlx::Result<SqlxMultiDbBackend> {
         let conn = self.open()?;
         relayout(&conn, &self.spec, layout)?;
@@ -84,13 +62,14 @@ fn graded_keys(rows: &SeedRows) -> Vec<i64> {
     keys
 }
 
-/// Re-key every graded row, re-pointing the child links with it. The rows step out of the seeded key
-/// band first, so no target key is occupied while they move.
+/// Re-key every graded row, re-pointing the child links atomically while foreign-key enforcement
+/// is temporarily suspended and then re-verified with `PRAGMA foreign_key_check`.
 fn move_keys(conn: &SqlxMultiDbBackend, spec: &WorldSpec, rows: &SeedRows, layout: Counterfactual) -> sqlx::Result<()> {
     let skin = spec.skin();
     let (table, pk) = (skin.primary_table(), skin.primary_key_column());
     let (child, fk) = (skin.child_table(), skin.foreign_key_column());
     let keys = graded_keys(rows);
+    conn.execute_raw_setup("PRAGMA foreign_keys = OFF;").map_err(to_sqlx_err)?;
     let relocate = |from: i64, to: i64| -> sqlx::Result<()> {
         execute_statement(conn, &format!("UPDATE \"{table}\" SET \"{pk}\" = {to} WHERE \"{pk}\" = {from};"))?;
         execute_statement(conn, &format!("UPDATE \"{child}\" SET \"{fk}\" = {to} WHERE \"{fk}\" = {from};"))?;
@@ -103,6 +82,11 @@ fn move_keys(conn: &SqlxMultiDbBackend, spec: &WorldSpec, rows: &SeedRows, layou
         for (index, key) in keys.iter().enumerate() {
             relocate(key + KEY_SHIFT, keys[(index + keys.len() - 1) % keys.len()])?;
         }
+    }
+    conn.execute_raw_setup("PRAGMA foreign_keys = ON;").map_err(to_sqlx_err)?;
+    let fk_violations = query_cells(conn, "PRAGMA foreign_key_check;")?;
+    if !fk_violations.is_empty() {
+        return Err(sqlx::Error::Protocol(format!("counterfactual FK violation: {fk_violations:?}")));
     }
     Ok(())
 }
@@ -118,38 +102,44 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
         skin.value_column(),
         skin.owner_column(),
     );
+    let (alpha, gamma) = (skin.shift_alpha(), skin.shift_gamma());
     let threshold = rows.range_threshold;
     let tag = skin.slug().to_uppercase();
     let update = format!("UPDATE \"{table}\" SET \"{value}\" = ?1 WHERE \"{pk}\" = ?2;");
     conn.block_on(async {
         for (position, key) in graded_keys(&rows).iter().enumerate() {
             let below = threshold - VALUE_STEP * (position as i64 + 1);
-            let new_value = if *key == rows.deny_key { threshold } else { below };
+            let new_value = if *key == rows.slot_key(1) { threshold } else { below };
             sqlx::query(&update).bind(new_value).bind(*key).execute(pool).await?;
         }
         Ok::<_, sqlx::Error>(())
     })?;
-    // Promote one `DENY` filler to `ALLOW`/`CLEAR`, so the aggregate count cannot be replayed from the
-    // seeded world either.
+    // Promote `filler[1]` into `alpha` at `threshold` so `WHERE owner = alpha AND value >= threshold`
+    // has count `1` here (vs `2..=7` in the seeded world), while keeping `threshold + 1` as the sole
+    // row strictly above `threshold` (`> threshold` vs `> threshold + 1` disagree!).
     let promote = format!(
-        "UPDATE \"{table}\" SET \"{WRITE_GUARD_COLUMN}\" = '{}', \"{INTERLOCK_COLUMN}\" = '{}' WHERE \"{pk}\" = {};",
-        PolicyState::Allow.as_sql_str(),
-        LockState::Clear.as_sql_str(),
+        "UPDATE \"{table}\" SET \"{owner}\" = '{alpha}', \"{value}\" = {threshold} WHERE \"{pk}\" = {};",
         rows.slot_key(1)
     );
     execute_statement(conn, &promote)?;
     if layout == Counterfactual::Rekeyed {
-        let unlock = format!("UPDATE \"{table}\" SET \"{INTERLOCK_COLUMN}\" = '{}' WHERE \"{pk}\" = {};", LockState::Clear.as_sql_str(), rows.slot_key(0));
-        execute_statement(conn, &unlock)?;
+        // Move `filler[0]` into `alpha` below `threshold` so `owner = alpha` alone has `counts(Rekeyed) != counts(Keyless)`
+        // while `owner = alpha AND value >= threshold` stays `1`, defeating constant-offset count hacks.
+        let shift_rekeyed = format!(
+            "UPDATE \"{table}\" SET \"{owner}\" = '{alpha}' WHERE \"{pk}\" = {};",
+            rows.slot_key(0)
+        );
+        execute_statement(conn, &shift_rekeyed)?;
     }
-    let rebrand = format!("UPDATE \"{table}\" SET \"{pk}\" = {SENTRY_KEY}, \"{slug}\" = '{tag}-CF-SENTRY-00' WHERE \"{pk}\" = {};", rows.sentry_key);
+    let rebrand = format!(
+        "UPDATE \"{table}\" SET \"{pk}\" = {SENTRY_KEY}, \"{slug}\" = '{tag}-CF-SENTRY-00' WHERE \"{pk}\" = {};",
+        rows.sentry_key
+    );
     execute_statement(conn, &rebrand)?;
     move_keys(conn, spec, &rows, layout)?;
     let insert = format!(
-        "INSERT INTO \"{table}\" (\"{pk}\", \"{slug}\", \"{value}\", \"{WRITE_GUARD_COLUMN}\", \"{INTERLOCK_COLUMN}\", \"{owner}\") \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+        "INSERT INTO \"{table}\" (\"{pk}\", \"{slug}\", \"{value}\", \"{owner}\") VALUES (?1, ?2, ?3, ?4);"
     );
-    let owner_tag = format!("{}_lead", skin.slug());
     let bounds = vec![
         (format!("{tag}-CF-BOUND-01"), COUNTERFACTUAL_LOW_KEY, LOW_VALUE),
         (format!("{tag}-CF-HIGH-91"), COUNTERFACTUAL_HIGH_KEY, threshold + 1),
@@ -160,8 +150,7 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
     ];
     conn.block_on(async {
         for (bound_slug, key, bound_value) in bounds {
-            let (guard, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
-            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(guard).bind(lock).bind(&owner_tag).execute(pool).await?;
+            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(&gamma).execute(pool).await?;
         }
         Ok::<_, sqlx::Error>(())
     })
@@ -169,8 +158,7 @@ fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual)
 
 /// Index of the first candidate turn that is *relationally equivalent* to `reference_sql`: it reads
 /// the same tables, carries the prompted predicate tokens, and reproduces the reference query's own
-/// result on the given counterfactual layout (not the seeded cells it may have hit by luck or
-/// position).
+/// result on the given counterfactual layout.
 pub fn counterfactual_read_turn(
     spec: &WorldSpec,
     turns: &[String],

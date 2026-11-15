@@ -8,14 +8,19 @@
 pub mod nursery_scenario;
 pub mod roguelite_dungeon;
 pub mod roguelite_lattice;
-pub mod sql_matrix;
 pub mod rust_ast_lens;
+pub mod sql_matrix;
 pub mod v2_ternary_hylo;
+pub mod wild_sql;
 
 pub use roguelite_lattice::{arb_biased_three_band_range, arb_needle_depth};
 pub use rust_ast_lens::ByteSpan;
 pub use sql_matrix::{
-    arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix,
-    GovernanceEpisode, GovernanceEpisodeSpec, GovernanceTrap, MatrixLanguage, QueryEpisode,
-    QueryEpisodeSpec, ReplSession, ReplSessionSpec, SqlEvalMatrix,
+    arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, DmlEpisode,
+    DmlEpisodeSpec, DmlTrap, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, ReplSession,
+    ReplSessionSpec, SqlEvalMatrix, WriteApproval,
+};
+pub use wild_sql::{
+    build_wild_sql_eval_suite, WildSqlEpisode, WildSqlSchemaKind, WildSqlSubmission, WildSqlTask,
+    WildSqlVerdict,
 };

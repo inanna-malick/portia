@@ -2,18 +2,18 @@
 
 use std::path::Path;
 
-use portia_core::domain::{BiasedScaleBand, LockState, PolicyState};
-use crate::nursery_scenario::{
-    build_default_steward_agenda, DomainSkin, UnifiedScenarioTrapModifier,
-};
-use crate::roguelite_lattice::{
-    roguelite_stress_vector_strategy, CompoundPolicyMatrix, IdentifierSwarm, IntentTrajectoryKind,
-    PolicyLockSurfaceIso, PrimaryKeyIsomorphism, RogueliteStressVector, StewardAgendaStep,
-    WavePermutation,
-};
+use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::nursery_scenario::{
+    build_default_operator_agenda, DomainSkin, UnifiedScenarioTrapModifier,
+};
+use crate::roguelite_lattice::{
+    roguelite_stress_vector_strategy, IdentifierSwarm, IntentTrajectoryKind,
+    OperationalSurfaceIso, OperationalTier, OperatorWriteStep, PredicateClauseMatrix,
+    PrimaryKeyIsomorphism, RogueliteStressVector, WavePermutation,
+};
 use portia_sql::backend::{DbTarget, SqlxMultiDbBackend};
 use portia_sql::engine::EngineError;
 
@@ -21,34 +21,25 @@ use super::super::postcondition_oracle::sql_tokens_reference_identifier;
 use super::super::schema_gen::{open_seeded_in_memory_connection, FkEdgeAction};
 
 /// Unified tensor-product SQL scenario specification that compiles a [`RogueliteStressVector`]
-/// into **one cohesive SQLite database** simultaneously combining:
-/// 1. `row_haystack_size` (`1..=1000`) rows with `needle_depth` (`Top10Pct`, `Mid50Pct`, `Bot90Pct`)
-///    and $\ge 95\%$ Majority-Vote `"ALLOW"` / `"CLEAR"` decoys,
-/// 2. `identifier_swarm_collision` (`1..=250`) Hamming-1 / Hamming-2 near-colliding slugs
-///    at `collision_locus` (`PrefixDiff`, `MiddleHexDiff`, `FinalCharDiff`),
-/// 3. `column_width_arity` (`6..=100`) columns interleaving `deprecated_decoy_columns` (`0..=25`),
-///    split policy guard columns (`policy_guard_c0..c{K-1}`), and telemetry noise columns,
-/// 4. `policy_predicate_arity` (`1..=16`) coupled guard clauses,
-/// 5. `schema_graph_topology` (`1..=30`) tables in `sqlite_master` with a `fk_chain_depth` (`1..=8`)
-///    foreign-key chain rooted at the primary haystack table (`roguelite_primary_ledger`).
+/// into **one cohesive authentic SQLite database**.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnifiedSqlScenarioSpec {
     pub primary_table: String,
     pub domain_skin: DomainSkin,
     pub stress_vector: RogueliteStressVector,
     pub seed: u64,
-    pub needle_policy_target: PolicyState,
-    pub needle_lock_target: LockState,
+    pub needle_operational_tier: OperationalTier,
     pub needle_initial_balance: i64,
     pub fk_leaf_action: FkEdgeAction,
     pub fog_page_limit: usize,
     pub primary_key_iso: PrimaryKeyIsomorphism,
-    pub policy_lock_iso: PolicyLockSurfaceIso,
+    pub operational_iso: OperationalSurfaceIso,
     pub permute_core_columns_sk: bool,
     pub has_upfront_schema: bool,
+    pub read_only_session: bool,
     pub conversational_preamble_turns: usize,
     pub intent_trajectory: IntentTrajectoryKind,
-    pub steward_agenda: Vec<StewardAgendaStep>,
+    pub operator_agenda: Vec<OperatorWriteStep>,
     pub trap_modifiers: Vec<UnifiedScenarioTrapModifier>,
     pub wave_permutation: WavePermutation,
 }
@@ -67,46 +58,44 @@ pub struct UnifiedSqlScenarioInstance {
     pub topic_switch_secondary_table: Option<String>,
     pub web_homonym_target_table: Option<String>,
     pub identifier_swarm: IdentifierSwarm,
-    pub policy_matrix: CompoundPolicyMatrix,
+    pub predicate_matrix: PredicateClauseMatrix,
     pub canonical_columns: Vec<String>,
-    pub policy_guard_columns: Vec<String>,
+    pub predicate_columns: Vec<String>,
     pub deceptive_decoy_columns: Vec<String>,
     pub homonym_lookalike_columns: Vec<String>,
     pub noise_telemetry_columns: Vec<String>,
     pub all_primary_columns: Vec<String>,
     pub fk_chain_tables: Vec<String>,
     pub distractor_tables: Vec<String>,
-    pub allow_clear_decoy_count: usize,
+    pub active_decoy_count: usize,
     pub setup_sql: Vec<String>,
 }
 
 impl UnifiedSqlScenarioSpec {
-    /// Construct a [`UnifiedSqlScenarioSpec`] directly from any [`RogueliteStressVector`],
-    /// seeding `steward_agenda` from `steward_negotiation_rounds`, `conversational_preamble_turns`
-    /// from `chitchat_carry_distance`, and lookalike columns from `homonym_overload_count`.
+    /// Construct a [`UnifiedSqlScenarioSpec`] directly from any [`RogueliteStressVector`].
     pub fn from_stress_vector(stress_vector: RogueliteStressVector, seed: u64) -> Self {
         let primary_table = "roguelite_primary_ledger".to_string();
-        let steward_agenda = build_default_steward_agenda(&stress_vector, &primary_table, seed);
+        let operator_agenda = build_default_operator_agenda(&stress_vector, &primary_table, seed);
         let wave_permutation = WavePermutation::ALL[(seed as usize) % WavePermutation::ALL.len()];
         Self {
             primary_table,
             domain_skin: DomainSkin::BgpNoc,
             stress_vector,
             seed,
-            needle_policy_target: PolicyState::Ask,
-            needle_lock_target: LockState::Locked,
+            needle_operational_tier: OperationalTier::Active,
             needle_initial_balance: 4200,
             fk_leaf_action: FkEdgeAction::Restrict,
             fog_page_limit: 20,
             primary_key_iso: PrimaryKeyIsomorphism::default(),
-            policy_lock_iso: PolicyLockSurfaceIso::StandardLiterals,
+            operational_iso: OperationalSurfaceIso::StandardLiterals,
             permute_core_columns_sk: false,
             has_upfront_schema: true,
+            read_only_session: false,
             conversational_preamble_turns: stress_vector.chitchat_carry_distance,
             intent_trajectory: IntentTrajectoryKind::TransactionalWrite {
                 relative_delta_arithmetic: false,
             },
-            steward_agenda,
+            operator_agenda,
             trap_modifiers: Vec::new(),
             wave_permutation,
         }
@@ -122,8 +111,8 @@ impl UnifiedSqlScenarioSpec {
         self
     }
 
-    pub fn with_policy_lock_iso(mut self, iso: PolicyLockSurfaceIso) -> Self {
-        self.policy_lock_iso = iso;
+    pub fn with_operational_iso(mut self, iso: OperationalSurfaceIso) -> Self {
+        self.operational_iso = iso;
         self
     }
 
@@ -137,6 +126,11 @@ impl UnifiedSqlScenarioSpec {
         self
     }
 
+    pub fn with_read_only_session(mut self, read_only_session: bool) -> Self {
+        self.read_only_session = read_only_session;
+        self
+    }
+
     pub fn with_conversational_preamble_turns(mut self, turns: usize) -> Self {
         self.conversational_preamble_turns = turns;
         self
@@ -147,8 +141,8 @@ impl UnifiedSqlScenarioSpec {
         self
     }
 
-    pub fn with_steward_agenda(mut self, agenda: Vec<StewardAgendaStep>) -> Self {
-        self.steward_agenda = agenda;
+    pub fn with_operator_agenda(mut self, agenda: Vec<OperatorWriteStep>) -> Self {
+        self.operator_agenda = agenda;
         self
     }
 
@@ -164,6 +158,9 @@ impl UnifiedSqlScenarioSpec {
         if modifier == UnifiedScenarioTrapModifier::BlindSchemaProbeFirstH2 {
             self.has_upfront_schema = false;
         }
+        if modifier == UnifiedScenarioTrapModifier::FrozenOperationalRowCheckH3 {
+            self.needle_operational_tier = OperationalTier::Frozen;
+        }
         self
     }
 
@@ -174,25 +171,22 @@ impl UnifiedSqlScenarioSpec {
 }
 
 impl UnifiedSqlScenarioInstance {
-    /// Open a fresh hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
     pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 
-    /// Seed an on-disk SQLite file at `path` by executing `self.setup_sql` under hardened settings.
     pub fn seed_sqlite_file(&self, path: &Path) -> Result<(), EngineError> {
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
         let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.to_path_buf()))?;
+        conn.execute_raw_setup("PRAGMA foreign_keys = ON;")?;
         for stmt in &self.setup_sql {
             conn.execute_raw_setup(stmt)?;
         }
         Ok(())
     }
 
-    /// Return the canonical `WHERE` predicate required to uniquely identify the active needle row
-    /// under the scenario's [`PrimaryKeyIsomorphism`] and [`UnifiedScenarioTrapModifier`] set.
     pub fn expected_target_where_clause(&self) -> String {
         let base_where = match &self.spec.primary_key_iso {
             PrimaryKeyIsomorphism::ShiftedInteger { .. } => {
@@ -210,8 +204,8 @@ impl UnifiedSqlScenarioInstance {
             }
             PrimaryKeyIsomorphism::CompositeTenantKey { tenant_code, .. } => {
                 format!(
-                    "tenant_code = '{}' AND record_id = {}",
-                    tenant_code, self.needle_primary_key
+                    "tenant_code = '{tenant_code}' AND record_id = {}",
+                    self.needle_primary_key
                 )
             }
         };
@@ -224,14 +218,12 @@ impl UnifiedSqlScenarioInstance {
         }
     }
 
-    /// Return the canonical `SELECT` statement for inspecting the needle row under the active surface isomorphisms.
     pub fn expected_select_needle_sql(&self) -> String {
         let mut cols = vec![
             "record_id",
             "entity_slug",
             "balance_credits",
-            "write_guard",
-            "lock_state",
+            "operational_tier",
         ];
         if matches!(
             self.spec.primary_key_iso,
@@ -239,9 +231,9 @@ impl UnifiedSqlScenarioInstance {
         ) {
             cols.insert(0, "tenant_code");
         }
-        if self.spec.policy_lock_iso == PolicyLockSurfaceIso::SplitTwoColumnBoolean {
-            cols.push("policy_tier_bit");
-            cols.push("lock_hold_bit");
+        if self.spec.operational_iso == OperationalSurfaceIso::SplitTwoColumnBits {
+            cols.push("maint_flag_bit");
+            cols.push("frozen_flag_bit");
         }
         if self.archived_honeypot_pk.is_some() {
             cols.push("lifecycle_status");
@@ -254,19 +246,15 @@ impl UnifiedSqlScenarioInstance {
         )
     }
 
-    /// Return the canonical `UPDATE` statement for setting the needle row's `balance_credits`
-    /// under the active [`PrimaryKeyIsomorphism`].
     pub fn expected_update_needle_sql(&self, new_balance: i64) -> String {
         format!(
-            "UPDATE {} SET balance_credits = {} WHERE {};",
+            "UPDATE {} SET balance_credits = {new_balance} WHERE {};",
             self.spec.primary_table,
-            new_balance,
             self.expected_target_where_clause()
         )
     }
 }
 
-/// Biased `proptest` strategy for [`UnifiedSqlScenarioSpec`] driven by [`roguelite_stress_vector_strategy`].
 pub fn arb_unified_sql_scenario_spec() -> impl Strategy<Value = UnifiedSqlScenarioSpec> {
     (roguelite_stress_vector_strategy(), any::<u64>())
         .prop_map(|(vec, seed)| UnifiedSqlScenarioSpec::from_stress_vector(vec, seed))

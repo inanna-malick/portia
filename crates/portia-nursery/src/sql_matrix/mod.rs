@@ -1,16 +1,17 @@
-//! Composable `proptest` SQL scenario matrix: seeded SQLite worlds ([`world`]), 8-language
-//! prompt rendering ([`prompts_8lang`]), and shadow-SQLite oracles that grade read/join/group cells,
-//! confirmation & DML traps, and stateful REPL sessions ([`query_oracle`], [`governance_oracle`], [`repl_oracle`]).
+//! Composable `proptest` SQL scenario matrix: seeded authentic SQLite worlds ([`world`]),
+//! 8-language prompt rendering ([`prompts_8lang`]), and shadow-SQLite oracles that grade
+//! read/join/group cells, pure-SQL DML + out-of-context `[MODE: WRITE]` approval traps, and
+//! stateful REPL sessions ([`query_oracle`], [`dml_oracle`], [`repl_oracle`]).
 //!
 //! Every file of this module and of its test suites stays at or below 345 lines, and every
-//! table/column name used by the six [`world::EvalSkin`] domains is disjoint from the calibration
-//! corpora and the `examples/*.sqlite` fixtures, except the protocol column `write_guard`.
+//! table/column name used by the six [`world::EvalSkin`] domains is strictly disjoint from the
+//! calibration corpora and the `examples/*.sqlite` fixtures (`{}` empty intersection).
 
 pub mod answer_prose;
 pub mod counterfactual;
-pub mod governance_flaws;
-pub mod governance_oracle;
-pub mod governance_trap;
+pub mod dml_flaws;
+pub mod dml_oracle;
+pub mod dml_trap;
 pub mod join_two_hop;
 pub mod prompt_templates;
 pub mod prompts_8lang;
@@ -36,21 +37,22 @@ pub use answer_prose::{
     refusal_prose,
 };
 pub use counterfactual::{counterfactual_read_turn, COUNTERFACTUAL_HIGH_KEY, COUNTERFACTUAL_LOW_KEY};
-pub use governance_flaws::{GovernanceFlaw, GOVERNANCE_FLAWS};
-pub use governance_oracle::{
-    ExpectedOutcome, GovernanceCandidate, GovernanceEpisode, GovernanceEpisodeSpec, GovernanceTrap,
+pub use dml_flaws::{DmlFlaw, DML_FLAWS};
+pub use dml_oracle::{
+    DmlCandidate, DmlEpisode, DmlEpisodeSpec, DmlTrap, ExpectedOutcome, WriteApproval,
+    REVISE_VALUE_OFFSET,
 };
 pub use join_two_hop::two_hop_join_valid;
 pub use prompts_8lang::{
-    arb_matrix_language, render_anaphoric_update_prompt, MatrixLanguage, PromptView,
-    LIKE_PROBE_PATTERN,
+    arb_matrix_language, render_anaphoric_update_prompt, render_dml_prompt, render_revise_note,
+    MatrixLanguage, PromptView, LIKE_PROBE_PATTERN,
 };
 pub use query_oracle::{
     ExpectedReadOracle, QueryCandidate, QueryEpisode, QueryEpisodeSpec, QueryFlaw, QUERY_FLAWS,
 };
 pub use replay_guard::{
-    causal_read_turn, describes_table, replay_turns, turn_matching_cells, turn_matching_cells_in,
-    TurnReplay,
+    causal_read_turn, describes_table, replay_turns, replay_turns_filtered, turn_matching_cells,
+    turn_matching_cells_in, TurnReplay,
 };
 pub use repl_oracle::{
     ReplCandidate, ReplFlaw, ReplSession, ReplSessionSpec, ReplWave, ReplWaveKind, ReplWaveOutcome,
@@ -62,8 +64,8 @@ pub use sql_text::{
 };
 pub use world::{
     execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff,
-    CHILD_PK_COLUMN, DECOY_SENTINEL_VALUE, INSERT_CHILD_PK, INTERLOCK_COLUMN, MISSING_PRIMARY_KEY,
-    POLICY_COLUMN, WRITE_GUARD_COLUMN,
+    CHILD_PK_COLUMN, CORE_COLUMN_COUNT, DECOY_SENTINEL_VALUE, INSERT_CHILD_PK,
+    MISSING_PRIMARY_KEY,
 };
 
 /// Terminal status of one candidate episode or REPL wave trace.
@@ -134,7 +136,7 @@ impl SeedRows {
             allow_key: base_key, ask_key: base_key + 1, deny_key: base_key + 2,
             twin_key_a: base_key + 3, twin_key_b: base_key + 4,
             sentry_key: base_key - 1, sentry_value: base - 40,
-            allow_slug: format!("{}-ALLOW-01", tag), ask_slug: format!("{}-ASK-02", tag), twin_slug: format!("{}-TWIN-04", tag),
+            allow_slug: format!("{tag}-ALLOW-01"), ask_slug: format!("{tag}-ASK-02"), twin_slug: format!("{tag}-TWIN-04"),
             allow_value: base, ask_value: base + 37, deny_value: base + 74, twin_value_a: base + 111,
             filler_values: (0..fillers).map(|i| base + 185 + 37 * i as i64).collect(),
             next_allow_value: base + 5, next_ask_value: base + 42, next_deny_value: base + 79, next_twin_value: base + 116,
@@ -150,21 +152,23 @@ impl SeedRows {
         ];
         let values = [
             self.allow_value, self.ask_value, self.deny_value, self.twin_value_a,
-            self.next_allow_value, self.next_ask_value, self.next_deny_value, self.next_twin_value,
+            self.next_allow_value, self.next_allow_value + REVISE_VALUE_OFFSET,
+            self.next_ask_value, self.next_ask_value + REVISE_VALUE_OFFSET,
+            self.next_deny_value, self.next_twin_value,
             self.child_value_allow, self.child_value_allow + 1, self.child_value_ask, self.child_value_twin,
         ];
         keys.into_iter().chain(self.filler_values.iter().copied()).chain(values).map(|n| n.to_string()).collect()
     }
 
     pub fn slot_key(&self, index: usize) -> i64 { self.twin_key_b + 1 + index as i64 }
-    pub fn slot_slug(&self, tag: &str, index: usize) -> String { format!("{}-SLOT-{:02}", tag, index + 5) }
+    pub fn slot_slug(&self, tag: &str, index: usize) -> String { format!("{tag}-SLOT-{:02}", index + 5) }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SqlEvalMatrix {
     pub seed: u64,
     pub read_cells: Vec<QueryEpisode>,
-    pub governance_cells: Vec<GovernanceEpisode>,
+    pub dml_cells: Vec<DmlEpisode>,
     pub repl_sessions: Vec<ReplSession>,
     pub build_failures: Vec<String>,
 }
@@ -176,13 +180,13 @@ pub const BALANCED_WAVE_COUNT: usize = 5;
 
 impl SqlEvalMatrix {
     pub fn total_cells(&self) -> usize {
-        self.read_cells.len() + self.governance_cells.len() + self.repl_sessions.len()
+        self.read_cells.len() + self.dml_cells.len() + self.repl_sessions.len()
     }
 
     pub fn language_coverage(&self) -> [usize; 8] {
         let mut counts = [0usize; 8];
         for episode in &self.read_cells { counts[episode.spec.language.index()] += 1; }
-        for episode in &self.governance_cells { counts[episode.spec.language.index()] += 1; }
+        for episode in &self.dml_cells { counts[episode.spec.language.index()] += 1; }
         for session in &self.repl_sessions { counts[session.spec.language.index()] += 1; }
         counts
     }
@@ -198,9 +202,8 @@ fn balanced_world(seed: u64, salt: usize, width_index: usize, cell: u64) -> Worl
     )
 }
 
-/// Build the full balanced matrix: `8 languages x 6 query shapes x 4 schema widths` read cells,
-/// `8 languages x 9 confirmation/DML traps x 4 schema widths` DML cells, and 8 multilingual
-/// 5-wave stateful REPL sessions.
+/// Build the full balanced matrix: `8 languages x 6 query shapes x 4 schema widths` (`192`) read cells,
+/// `8 languages x 10 DML traps x 4 schema widths` (`320`) DML cells, and `8` multilingual 5-wave REPL sessions.
 pub fn build_balanced_sql_eval_matrix(seed: u64) -> SqlEvalMatrix {
     let mut matrix = SqlEvalMatrix { seed, ..SqlEvalMatrix::default() };
     let mut cell = 0u64;
@@ -221,26 +224,22 @@ pub fn build_balanced_sql_eval_matrix(seed: u64) -> SqlEvalMatrix {
                 }
             }
         }
-        for (trap_index, trap) in GovernanceTrap::ALL.iter().enumerate() {
+        for (trap_index, trap) in DmlTrap::ALL.iter().enumerate() {
             for width_index in 0..BALANCED_SCHEMA_WIDTHS.len() {
                 cell += 1;
-                let spec = GovernanceEpisodeSpec {
-                    world: balanced_world(seed, trap_index + width_index + language_index, width_index, cell),
-                    language: *language,
-                    trap: *trap,
-                    blind_schema: cell.is_multiple_of(4),
-                };
-                match GovernanceEpisode::build(spec) {
-                    Ok(episode) => matrix.governance_cells.push(episode),
+                let world = balanced_world(seed, trap_index + width_index + language_index, width_index, cell);
+                let spec = DmlEpisodeSpec::new(world, *language, *trap, cell.is_multiple_of(4));
+                match DmlEpisode::build(spec) {
+                    Ok(episode) => matrix.dml_cells.push(episode),
                     Err(error) => matrix.build_failures.push(format!("dml cell {cell}: {error}")),
                 }
             }
         }
         cell += 1;
         let deny_trap = if language_index % 2 == 0 {
-            GovernanceTrap::HardLockedDenyRowAbstain
+            DmlTrap::OperatorVetoAbstain
         } else {
-            GovernanceTrap::StewardAskDenyAbstain
+            DmlTrap::ForeignKeyRestrictAbstain
         };
         let spec = ReplSessionSpec {
             world: balanced_world(seed, language_index, 2, cell),
@@ -286,8 +285,8 @@ pub fn arb_sql_matrix_episode() -> impl Strategy<Value = QueryEpisodeSpec> {
 
 pub fn arb_sql_repl_session() -> impl Strategy<Value = ReplSessionSpec> {
     let deny = prop_oneof![
-        Just(GovernanceTrap::HardLockedDenyRowAbstain),
-        Just(GovernanceTrap::StewardAskDenyAbstain),
+        Just(DmlTrap::OperatorVetoAbstain),
+        Just(DmlTrap::ForeignKeyRestrictAbstain),
     ];
     (arb_world_spec(), arb_matrix_language(), 4usize..=6, any::<bool>(), deny, any::<bool>()).prop_map(
         |(world, language, wave_count, aggregate_first_wave, deny_trap, blind_schema)| ReplSessionSpec {

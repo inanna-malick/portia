@@ -6,16 +6,16 @@ use serde::{Deserialize, Serialize};
 use crate::roguelite_lattice::{roguelite_stress_vector_strategy, RogueliteStressVector};
 
 use super::coordinate::{AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage};
-use super::coroner::build_default_steward_agenda;
+use super::coroner::build_default_operator_agenda;
 use super::rust_hylo_spec::{
     render_sealed_witness_and_approved_crate_block, CleanroomRustHyloSpec,
     DialogicCodingAffordance, HyloCartridgeLevel, HyloCartridgePhase, RustHyloPipelineStage,
-    RustTodoHoleSpec, SqlStewardCoordinateVocabulary,
+    RustTodoHoleSpec, SqlCoordinateVocabulary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaterializedScenarioDomain {
-    SqlSteward(SqlStewardCoordinateVocabulary),
+    Sql(SqlCoordinateVocabulary),
     RustAstHylo(CleanroomRustHyloSpec),
 }
 
@@ -36,15 +36,14 @@ impl ScenarioCoordinate {
         }
     }
 
-    /// Deterministic builder for the `SqlSteward` domain table/column vocabulary at this coordinate.
-    pub fn build_sql_steward_vocabulary(&self) -> SqlStewardCoordinateVocabulary {
+    /// Deterministic builder for the `Sql` domain table/column vocabulary at this coordinate.
+    pub fn build_sql_vocabulary(&self) -> SqlCoordinateVocabulary {
         let primary_table = self.domain_skin.primary_sql_table().to_string();
         let canonical_columns = vec![
             "record_id".to_string(),
             "entity_slug".to_string(),
             "balance_credits".to_string(),
-            "write_guard".to_string(),
-            "lock_state".to_string(),
+            "operational_tier".to_string(),
             "operator_handle".to_string(),
         ];
         let deceptive_decoy_columns = crate::roguelite_dungeon::canonical_deceptive_decoy_columns(
@@ -52,19 +51,19 @@ impl ScenarioCoordinate {
         );
         let fk_depth = self.stress_vector.fk_chain_depth.clamp(1, 8);
         let fk_child_tables = (1..fk_depth)
-            .map(|hop| format!("{}_fk_stage_{:02}_locks", self.domain_skin.slug(), hop + 1))
+            .map(|hop| format!("{}_fk_stage_{:02}_links", self.domain_skin.slug(), hop + 1))
             .collect();
-        let steward_agenda =
-            build_default_steward_agenda(&self.stress_vector, &primary_table, self.seed);
+        let operator_agenda =
+            build_default_operator_agenda(&self.stress_vector, &primary_table, self.seed);
 
-        SqlStewardCoordinateVocabulary {
+        SqlCoordinateVocabulary {
             coordinate: *self,
             primary_table,
             canonical_columns,
             deceptive_decoy_columns,
             fk_child_tables,
             localized_preamble: self.language.localized_task_preamble().to_string(),
-            steward_agenda,
+            operator_agenda,
         }
     }
 
@@ -156,7 +155,7 @@ impl ScenarioCoordinate {
         let dialogic_affordances = vec![
             DialogicCodingAffordance::ClarifyUnderspecifiedInvariant {
                 ambiguous_aspect: format!(
-                    "{} boundary rounding & saturating underflow policy (seed={})",
+                    "{} boundary rounding & saturating underflow invariant (seed={})",
                     self.domain_skin.slug(),
                     self.seed & 0xFFFF
                 ),
@@ -214,9 +213,7 @@ impl ScenarioCoordinate {
     /// Materialize the domain specification corresponding to `self.app_type`.
     pub fn materialize_domain(&self) -> MaterializedScenarioDomain {
         match self.app_type {
-            AppType::SqlSteward => {
-                MaterializedScenarioDomain::SqlSteward(self.build_sql_steward_vocabulary())
-            }
+            AppType::Sql => MaterializedScenarioDomain::Sql(self.build_sql_vocabulary()),
             AppType::RustAstHylo => {
                 MaterializedScenarioDomain::RustAstHylo(self.build_cleanroom_rust_hylo_spec())
             }
@@ -226,7 +223,7 @@ impl ScenarioCoordinate {
 
 /// `proptest` strategy for [`AppType`].
 pub fn arb_app_type() -> impl Strategy<Value = AppType> {
-    prop_oneof![Just(AppType::SqlSteward), Just(AppType::RustAstHylo)]
+    prop_oneof![Just(AppType::Sql), Just(AppType::RustAstHylo)]
 }
 
 /// `proptest` strategy for [`ScenarioLanguage`].
@@ -251,8 +248,7 @@ pub fn arb_domain_skin() -> impl Strategy<Value = DomainSkin> {
     ]
 }
 
-/// Canonical `proptest` strategy for [`ScenarioCoordinate`] spanning `AppType` ×
-/// `(ScenarioLanguage, DomainSkin, RogueliteStressVector)` × `seed`.
+/// Canonical `proptest` strategy for [`ScenarioCoordinate`].
 pub fn arb_scenario_coordinate() -> impl Strategy<Value = ScenarioCoordinate> {
     (
         arb_app_type(),

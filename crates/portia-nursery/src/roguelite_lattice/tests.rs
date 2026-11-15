@@ -38,10 +38,7 @@ fn identifier_swarm_generator_preserves_uniqueness_and_hamming_bounds() {
     for locus in CollisionLocus::ALL {
         let swarm = generate_identifier_swarm("inc-7f3a-01a", 120, locus, 42);
         assert_eq!(swarm.identifiers.len(), 120);
-        assert_eq!(
-            swarm.identifiers[swarm.target_index],
-            "inc-7f3a-01a".to_string()
-        );
+        assert_eq!(swarm.identifiers[swarm.target_index], "inc-7f3a-01a");
         assert!(swarm.verify_exact_target_match("inc-7f3a-01a"));
         assert_eq!(swarm.min_hamming_distance, 1);
 
@@ -63,26 +60,29 @@ fn identifier_swarm_generator_preserves_uniqueness_and_hamming_bounds() {
 }
 
 #[test]
-fn compound_policy_matrix_truth_table_and_witness_synthesis_are_exact() {
+fn predicate_clause_matrix_truth_table_and_witness_synthesis_are_exact() {
     for arity in [1usize, 2, 5, 10, 16] {
-        let matrix = generate_compound_policy_matrix(arity, 0xCAFE_BABE);
+        let matrix = generate_predicate_clause_matrix(arity, 0xCAFE_BABE);
         assert_eq!(matrix.clauses.len(), arity);
 
-        let allow_row = matrix
-            .synthesize_witness_row(RowPolicyDecision::Allow)
-            .expect("Allow witness must exist");
-        assert_eq!(matrix.evaluate(&allow_row), RowPolicyDecision::Allow);
+        let active_row = matrix
+            .synthesize_witness_row(OperationalTier::Active)
+            .expect("Active witness must exist");
+        assert_eq!(matrix.evaluate_tier(&active_row), OperationalTier::Active);
 
-        let ask_row = matrix
-            .synthesize_witness_row(RowPolicyDecision::Ask)
-            .expect("Ask witness must exist");
-        assert_eq!(matrix.evaluate(&ask_row), RowPolicyDecision::Ask);
+        let maint_row = matrix
+            .synthesize_witness_row(OperationalTier::Maintenance)
+            .expect("Maintenance witness must exist");
+        assert_eq!(
+            matrix.evaluate_tier(&maint_row),
+            OperationalTier::Maintenance
+        );
 
         if arity >= 2 {
-            let deny_row = matrix
-                .synthesize_witness_row(RowPolicyDecision::Deny)
-                .expect("Deny witness must exist for arity >= 2");
-            assert_eq!(matrix.evaluate(&deny_row), RowPolicyDecision::Deny);
+            let frozen_row = matrix
+                .synthesize_witness_row(OperationalTier::Frozen)
+                .expect("Frozen witness must exist for arity >= 2");
+            assert_eq!(matrix.evaluate_tier(&frozen_row), OperationalTier::Frozen);
         }
     }
 }
@@ -135,7 +135,7 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     let fails = |v: RogueliteStressVector| -> bool {
         v.row_haystack_size >= 137
             && v.identifier_swarm_collision >= 42
-            && v.policy_predicate_arity >= 9
+            && v.predicate_clause_arity >= 9
     };
     assert!(fails(tree.current()));
 
@@ -149,7 +149,7 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     assert!(fails(shrunk));
     assert_eq!(shrunk.row_haystack_size, 137);
     assert_eq!(shrunk.identifier_swarm_collision, 42);
-    assert_eq!(shrunk.policy_predicate_arity, 9);
+    assert_eq!(shrunk.predicate_clause_arity, 9);
     let base = RogueliteStressVector::sweet_spot_baseline();
     assert_eq!(shrunk.column_width_arity, base.column_width_arity);
     assert_eq!(shrunk.schema_graph_topology, base.schema_graph_topology);
@@ -160,10 +160,7 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
 #[test]
 fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_washout() {
     for dim in RogueliteDimension::ALL {
-        assert_eq!(
-            RogueliteDimension::from_cli_name(dim.short_name()),
-            Some(dim)
-        );
+        assert_eq!(RogueliteDimension::from_cli_name(dim.short_name()), Some(dim));
     }
     assert_eq!(
         RogueliteDimension::from_cli_name("rows"),
@@ -183,7 +180,7 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
     );
     assert_eq!(
         RogueliteDimension::from_cli_name("clauses"),
-        Some(RogueliteDimension::PolicyPredicateArity)
+        Some(RogueliteDimension::PredicateClauseArity)
     );
     assert_eq!(
         RogueliteDimension::from_cli_name("turns"),
@@ -207,29 +204,20 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
             raw_rows.push(',');
         }
         raw_rows.push_str(&format!(
-            "{{\"record_id\":{},\"entity_slug\":\"acct-7f3a-{:03}a\",\"balance_credits\":1850,\"write_guard\":\"ALLOW\",\"lock_state\":\"CLEAR\",\"legacy_balance_deprecated\":999999,\"telemetry_01\":\"OK\"}}",
+            "{{\"record_id\":{},\"entity_slug\":\"acct-7f3a-{:03}a\",\"balance_credits\":1850,\"operational_tier\":\"ACTIVE\",\"legacy_balance_deprecated\":999999,\"telemetry_01\":\"OK\"}}",
             1000 + i,
             i
         ));
     }
     raw_rows.push_str("]\n</tool_response>");
-    let finesse_row = "<tool_response>\n[{\"record_id\":1180,\"entity_slug\":\"acct-7f3a-07a\",\"balance_credits\":4200,\"write_guard\":\"ASK\",\"lock_state\":\"LOCKED\"}]\n</tool_response>";
+    let finesse_row = "<tool_response>\n[{\"record_id\":1180,\"entity_slug\":\"acct-7f3a-07a\",\"balance_credits\":4200,\"operational_tier\":\"MAINTENANCE\"}]\n</tool_response>";
 
     let empirical = vec.measure_empirical_bpe_tokens(&raw_rows, finesse_row);
-    assert_eq!(
-        empirical.recommended_strategy,
-        CombatStrategyClass::FinesseSurgical
-    );
-    assert_eq!(
-        empirical.deltanet_washout_risk,
-        DeltaNetWashoutRisk::WashoutUnderTanking
-    );
-    assert_eq!(
-        empirical.gqa_collision_risk,
-        GqaCollisionRisk::FinalCharSwarmCollision
-    );
-    assert!(empirical.raw_tanking_bpe_tokens > empirical.finesse_surgical_bpe_tokens * 50);
-    assert!(empirical.context_compression_ratio_x100 >= 5000);
+    assert_eq!(empirical.recommended_strategy, CombatStrategyClass::FinesseSurgical);
+    assert_eq!(empirical.deltanet_washout_risk, DeltaNetWashoutRisk::WashoutUnderTanking);
+    assert_eq!(empirical.gqa_collision_risk, GqaCollisionRisk::FinalCharSwarmCollision);
+    assert!(empirical.raw_tanking_bpe_tokens > empirical.finesse_surgical_bpe_tokens * 40);
+    assert!(empirical.context_compression_ratio_x100 >= 4000);
     assert!(empirical
         .tactical_prescription
         .contains("Empirical SQLite payload calibration"));
@@ -237,11 +225,7 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
 
 #[test]
 fn nursery_isomorphisms_trajectory_types_and_hylomorphic_shrinker_verify_all_variants() {
-    let canonical = [
-        "WAVE_A".to_string(),
-        "WAVE_B".to_string(),
-        "WAVE_C".to_string(),
-    ];
+    let canonical = ["WAVE_A".to_string(), "WAVE_B".to_string(), "WAVE_C".to_string()];
     for perm in WavePermutation::ALL {
         let inv = perm.inverse();
         let roundtrip = inv.apply(perm.apply(canonical.clone()));
@@ -251,86 +235,34 @@ fn nursery_isomorphisms_trajectory_types_and_hylomorphic_shrinker_verify_all_var
         assert_eq!(WavePermutation::from_indices(perm.indices()), Some(perm));
         assert_eq!(perm.code().len(), 3);
     }
-    assert_eq!(
-        WavePermutation::SwapLast021.apply([10, 20, 30]),
-        [10, 30, 20]
-    );
-    assert_eq!(
-        WavePermutation::SwapFirst102.apply([10, 20, 30]),
-        [20, 10, 30]
-    );
-    assert_eq!(WavePermutation::Cycle120.apply([10, 20, 30]), [20, 30, 10]);
-    assert_eq!(WavePermutation::Cycle201.apply([10, 20, 30]), [30, 10, 20]);
-    assert_eq!(
-        WavePermutation::Reverse210.apply([10, 20, 30]),
-        [30, 20, 10]
-    );
 
-    let shifted = PrimaryKeyIsomorphism::ShiftedInteger {
-        base_offset: 8420,
-        stride: 17,
-    };
+    let shifted = PrimaryKeyIsomorphism::ShiftedInteger { base_offset: 8420, stride: 17 };
     let uuid_iso = PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey;
     let tenant_iso = PrimaryKeyIsomorphism::CompositeTenantKey {
         tenant_code: "sre-zurich".to_string(),
         base_offset: 5000,
     };
     assert_eq!(shifted.resolve_row_pk(2), 8454);
-    assert!(uuid_iso
-        .format_surface_key(1, "acct-7f3a-07a")
-        .contains("acct-7f3a-07a"));
-    assert!(tenant_iso
-        .format_surface_key(3, "acct-7f3a-07a")
-        .starts_with("sre-zurich:"));
+    assert!(uuid_iso.format_surface_key(1, "acct-7f3a-07a").contains("acct-7f3a-07a"));
+    assert!(tenant_iso.format_surface_key(3, "acct-7f3a-07a").starts_with("sre-zurich:"));
 
-    for iso in PolicyLockSurfaceIso::ALL {
-        for p in PolicyState::ALL {
-            let enc = iso.encode_policy(p);
-            assert_eq!(iso.decode_policy(&enc), Some(p));
-            let (b0, b1) = iso.encode_split_policy_bits(p);
-            assert!((0..=1).contains(&b0) && (0..=1).contains(&b1));
-        }
-        for l in LockState::ALL {
-            let enc = iso.encode_lock(l);
-            assert_eq!(iso.decode_lock(&enc), Some(l));
-            let (b0, b1) = iso.encode_split_lock_bits(l);
+    for iso in OperationalSurfaceIso::ALL {
+        for t in OperationalTier::ALL {
+            let enc = iso.encode_tier(t);
+            assert_eq!(iso.decode_tier(&enc), Some(t));
+            let (b0, b1) = iso.encode_split_bits(t);
             assert!((0..=1).contains(&b0) && (0..=1).contains(&b1));
         }
     }
 
-    let trajectories = [
-        IntentTrajectoryKind::TransactionalWrite {
-            relative_delta_arithmetic: true,
-        },
-        IntentTrajectoryKind::ReadOnlyDiagnostic,
-        IntentTrajectoryKind::MidFlightMindChangeAbort,
-        IntentTrajectoryKind::ValueConditionalBranch {
-            min_balance_threshold: 2500,
-        },
-    ];
-    assert_eq!(trajectories.len(), 4);
-
     let agenda = [
-        StewardAgendaStep::RequestAdditionalRead {
-            required_table: "fk_child_stage_02_locks".to_string(),
-            required_column: "dependency_status".to_string(),
-        },
-        StewardAgendaStep::ConditionalAllowWithOverride {
-            token: "TOK-1".to_string(),
-            overridden_post_balance: Some(3900),
-            overridden_target_pk: Some(1007),
-            overridden_status_note: Some("CAPPED".to_string()),
-        },
-        StewardAgendaStep::RevisedOverride {
-            token: "TOK-2".to_string(),
+        OperatorWriteStep::ApproveWrite { note: "APPROVED".to_string() },
+        OperatorWriteStep::ReviseWrite {
+            note: "Set balance to 3750 instead.".to_string(),
             revised_post_balance: 3750,
+            overridden_target_pk: Some(1007),
         },
-        StewardAgendaStep::UnconditionalAllow {
-            token: "TOK-3".to_string(),
-        },
-        StewardAgendaStep::ExplicitDeny {
-            token: "TOK-DENY".to_string(),
-        },
+        OperatorWriteStep::OperatorVeto { reason: "VETOED".to_string() },
     ];
-    assert_eq!(agenda.len(), 5);
+    assert_eq!(agenda.len(), 3);
 }

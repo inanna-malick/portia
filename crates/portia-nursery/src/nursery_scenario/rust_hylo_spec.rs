@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::roguelite_lattice::StewardAgendaStep;
+use crate::roguelite_lattice::OperatorWriteStep;
 
 use super::coordinate::ScenarioCoordinate;
 use super::coroner::ScenarioWipeoutDiagnosis;
@@ -13,24 +13,18 @@ pub use super::rustc_harness::{
 /// Phase axis of the $2 \times 2$ `RustAstHylo` Cartridge Matrix (`Scaffold ⊥ Impl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HyloCartridgePhase {
-    /// Emit compiling trait/struct skeleton with `N` `todo!("...")` typed holes.
     Scaffold,
-    /// Fill a single forked `todo!("...")` leaf body in isolation before `OctoMerge`.
     Impl,
 }
 
 /// Level axis of the $2 \times 2$ `RustAstHylo` Cartridge Matrix (`Type ⊥ Value`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HyloCartridgeLevel {
-    /// Type-level signatures, associated types, and parametric bounds.
     TypeCart,
-    /// Value-level operational expressions, control flow, and `todo!("...")` hole bodies.
     ValueCart,
 }
 
-/// Complete stage in the `RustAstHylo` hylomorphic pipeline:
-/// `Scaffold::TypeCart` -> `Scaffold::ValueCart` -> `Fork × N`
-/// -> `Impl::TypeCart` -> `Impl::ValueCart` -> `OctoMerge`.
+/// Complete stage in the `RustAstHylo` hylomorphic pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RustHyloPipelineStage {
     CartridgeCell {
@@ -46,7 +40,6 @@ pub enum RustHyloPipelineStage {
 }
 
 impl RustHyloPipelineStage {
-    /// The canonical $2 \times 2$ cartridge matrix cells in execution order.
     pub const MATRIX_2X2: [(HyloCartridgePhase, HyloCartridgeLevel); 4] = [
         (HyloCartridgePhase::Scaffold, HyloCartridgeLevel::TypeCart),
         (HyloCartridgePhase::Scaffold, HyloCartridgeLevel::ValueCart),
@@ -58,19 +51,18 @@ impl RustHyloPipelineStage {
 /// Dialogic `Mode::Ask` affordances answered by the simulated operator during nursery episodes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DialogicCodingAffordance {
-    /// Agent asks for clarification on an underspecified invariant before mutating.
     ClarifyUnderspecifiedInvariant {
         ambiguous_aspect: String,
         user_clarification: String,
     },
-    /// Agent requests approval for an ecosystem crate instead of writing an ad-hoc implementation.
     RequestEcosystemCrate {
         crate_name: String,
         purpose: String,
         approved: bool,
     },
-    /// Agent presents the trait + `N` `todo!("...")` stubs for review before `Fork × N` fanout.
-    ReviewScaffoldBeforeFanout { todo_hole_names: Vec<String> },
+    ReviewScaffoldBeforeFanout {
+        todo_hole_names: Vec<String>,
+    },
 }
 
 /// Specification for a single `todo!("...")` typed hole inside a [`CleanroomRustHyloSpec`].
@@ -83,16 +75,16 @@ pub struct RustTodoHoleSpec {
     pub invariant_contract: String,
 }
 
-/// Deterministic `SqlSteward` domain table and column vocabulary projected from a [`ScenarioCoordinate`].
+/// Deterministic `Sql` domain table and column vocabulary projected from a [`ScenarioCoordinate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqlStewardCoordinateVocabulary {
+pub struct SqlCoordinateVocabulary {
     pub coordinate: ScenarioCoordinate,
     pub primary_table: String,
     pub canonical_columns: Vec<String>,
     pub deceptive_decoy_columns: Vec<String>,
     pub fk_child_tables: Vec<String>,
     pub localized_preamble: String,
-    pub steward_agenda: Vec<StewardAgendaStep>,
+    pub operator_agenda: Vec<OperatorWriteStep>,
 }
 
 /// `RustAstHylo` crate specification (`AST-valid from Token 0`, zero contrived decoy functions)
@@ -111,9 +103,7 @@ pub struct CleanroomRustHyloSpec {
 }
 
 impl CleanroomRustHyloSpec {
-    /// Verify `AST-valid from Token 0` via `tree-sitter-rust` CST and `syn` AST parsing,
-    /// confirming `self.trait_name` and `self.state_struct_name` exist in the parsed `syn::File`,
-    /// all `self.todo_holes` match `extract_rust_todo_holes`, and zero `legacy_*_deprecated` items exist.
+    /// Verify `AST-valid from Token 0` via `tree-sitter-rust` CST and `syn` AST parsing.
     pub fn verify_ast_valid_from_token_zero(&self) -> bool {
         if self.has_contrived_decoy_functions {
             return false;
@@ -176,7 +166,6 @@ impl CleanroomRustHyloSpec {
             })
     }
 
-    /// Render the compact `[AST ...]` header for this specification.
     pub fn format_ast_outline(&self) -> Result<String, portia_core::CoreProtocolError> {
         crate::rust_ast_lens::format_rust_ast_outline(
             &self.module_name,
@@ -184,7 +173,6 @@ impl CleanroomRustHyloSpec {
         )
     }
 
-    /// Instantiate an interactive [`crate::rust_ast_lens::UnifiedRustAstScenarioSession`].
     pub fn into_session(
         self,
     ) -> Result<crate::rust_ast_lens::UnifiedRustAstScenarioSession, portia_core::CoreProtocolError>
@@ -192,7 +180,6 @@ impl CleanroomRustHyloSpec {
         crate::rust_ast_lens::UnifiedRustAstScenarioSession::new(self)
     }
 
-    /// Execute the `Scaffold -> Fork × N -> OctoMerge` hylomorphism over reference hole patches.
     pub fn execute_hylo_fanout_and_octomerge(&self) -> String {
         let patches: Vec<(String, String)> = self
             .todo_holes
@@ -214,7 +201,6 @@ impl CleanroomRustHyloSpec {
         .expect("CleanroomRustHyloSpec::execute_hylo_fanout_and_octomerge must produce a valid Rust AST")
     }
 
-    /// Attribute coroner [`ScenarioWipeoutDiagnosis`] failures on an episode summary.
     pub fn diagnose_episode(
         &self,
         asked_clarification: bool,
@@ -237,25 +223,29 @@ impl CleanroomRustHyloSpec {
                 DialogicCodingAffordance::ClarifyUnderspecifiedInvariant {
                     ambiguous_aspect,
                     ..
-                } if !asked_clarification => {
-                    diags.push(
-                        ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking {
-                            ambiguous_aspect: ambiguous_aspect.clone(),
-                        },
-                    );
+                } => {
+                    if !asked_clarification {
+                        diags.push(
+                            ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking {
+                                ambiguous_aspect: ambiguous_aspect.clone(),
+                            },
+                        );
+                    }
                 }
                 DialogicCodingAffordance::RequestEcosystemCrate {
                     crate_name,
-                    approved: true,
+                    approved,
                     ..
-                } if !requested_ecosystem_crate => {
-                    diags.push(
-                        ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate {
-                            available_crate: crate_name.clone(),
-                        },
-                    );
+                } => {
+                    if *approved && !requested_ecosystem_crate {
+                        diags.push(
+                            ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate {
+                                available_crate: crate_name.clone(),
+                            },
+                        );
+                    }
                 }
-                _ => {}
+                DialogicCodingAffordance::ReviewScaffoldBeforeFanout { .. } => {}
             }
         }
         diags
