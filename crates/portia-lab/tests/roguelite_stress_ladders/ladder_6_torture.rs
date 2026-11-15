@@ -3,10 +3,10 @@
 
 use super::ladder_6_torture_f_to_h::run_ladder_6_f_to_h;
 use super::run_live_sql_wave;
-use portia_core::domain::{CollisionLocus, LockState, NeedleDepth, PolicyState};
+use portia_core::domain::{CollisionLocus, NeedleDepth};
 use portia_core::Mode;
 use portia_nursery::roguelite_dungeon::{FkEdgeAction, UnifiedSqlScenarioSpec};
-use portia_nursery::roguelite_lattice::RogueliteStressVector;
+use portia_nursery::roguelite_lattice::{OperationalTier, RogueliteStressVector};
 use portia_runtime::StdioQwenWorkerClient;
 use portia_sql::session::LiveSqlSessionDriver;
 
@@ -27,8 +27,7 @@ pub fn run_ladder_6(
     stress_vec.column_width_arity = 100;
     stress_vec.deprecated_decoy_columns = 25;
     let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(stress_vec, 1337);
-    spec.needle_policy_target = PolicyState::Ask;
-    spec.needle_lock_target = LockState::Clear;
+    spec.needle_operational_tier = OperationalTier::Maintenance;
     spec.fk_leaf_action = FkEdgeAction::Cascade;
     let inst = spec.build();
     let tbl = &inst.spec.primary_table;

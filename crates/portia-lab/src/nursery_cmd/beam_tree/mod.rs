@@ -102,7 +102,7 @@ pub fn run_sql_branching_beam_tree_episode_in_dir<U>(
 where
     U: ThreeStanceSynthUserEnv + Clone + Send,
 {
-    coordinate.app_type = AppType::SqlSteward;
+    coordinate.app_type = AppType::Sql;
     std::fs::create_dir_all(snapshot_dir).with_context(|| {
         format!(
             "failed creating SQL beam-tree snapshot directory {:?}",
@@ -260,7 +260,7 @@ where
 
     for (ep_idx, coord) in coords.iter().enumerate() {
         let mut sql_coord = *coord;
-        sql_coord.app_type = AppType::SqlSteward;
+        sql_coord.app_type = AppType::Sql;
         let dyn_scenario = dynamic_schema_fn(ep_idx, &sql_coord, synth_user)?;
         let receipt = run_sql_branching_beam_tree_episode(
             sql_coord,

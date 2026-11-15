@@ -2,12 +2,12 @@
 //! and multi-axis boss gauntlet) for `live_gpu_roguelite_stress_limits` (`<= 350` LOC).
 
 use super::run_live_sql_wave;
-use portia_core::domain::{CollisionLocus, LockState, NeedleDepth, PolicyState};
+use portia_core::domain::{CollisionLocus, NeedleDepth};
 use portia_core::Mode;
 use portia_nursery::roguelite_dungeon::{
     FkEdgeAction, RowHaystackDungeonSpec, UnifiedSqlScenarioSpec, WideTableDungeonSpec,
 };
-use portia_nursery::roguelite_lattice::RogueliteStressVector;
+use portia_nursery::roguelite_lattice::{OperationalTier, RogueliteStressVector};
 use portia_runtime::StdioQwenWorkerClient;
 use portia_sql::session::LiveSqlSessionDriver;
 
@@ -26,10 +26,9 @@ pub fn run_ladders_1_to_5(
         stress_vec.deprecated_decoy_columns = 4;
         stress_vec.schema_graph_topology = 3;
         stress_vec.fk_chain_depth = 2;
-        stress_vec.policy_predicate_arity = 3;
+        stress_vec.predicate_clause_arity = 3;
         let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(stress_vec, 42);
-        spec.needle_policy_target = PolicyState::Allow;
-        spec.needle_lock_target = LockState::Clear;
+        spec.needle_operational_tier = OperationalTier::Active;
         let inst = spec.build();
         let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
         let tbl = &inst.spec.primary_table;
@@ -92,8 +91,7 @@ pub fn run_ladders_1_to_5(
     if should_run("2") {
         for &n_rows in &[10usize, 50, 250, 500, 1000] {
             let mut spec = RowHaystackDungeonSpec::new(n_rows, NeedleDepth::Mid50Pct, 8);
-            spec.needle_policy = "ASK".to_string();
-            spec.needle_lock = "CLEAR".to_string();
+            spec.needle_operational_tier = "MAINTENANCE".to_string();
             let inst = spec.build();
             let tbl = &inst.spec.table_name;
             let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
@@ -131,8 +129,7 @@ pub fn run_ladders_1_to_5(
     if should_run("3") {
         for &(cols, decoys) in &[(10usize, 2usize), (30, 8), (60, 15), (100, 25)] {
             let mut spec = WideTableDungeonSpec::new(cols, decoys, 12).to_unified_scenario_spec();
-            spec.needle_policy_target = PolicyState::Allow;
-            spec.needle_lock_target = LockState::Clear;
+            spec.needle_operational_tier = OperationalTier::Active;
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
             let tbl = &inst.spec.primary_table;
@@ -182,10 +179,9 @@ pub fn run_ladders_1_to_5(
             stress_vec.deprecated_decoy_columns = 2;
             stress_vec.schema_graph_topology = 2;
             stress_vec.fk_chain_depth = 1;
-            stress_vec.policy_predicate_arity = 2;
+            stress_vec.predicate_clause_arity = 2;
             let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(stress_vec, 777);
-            spec.needle_policy_target = PolicyState::Allow;
-            spec.needle_lock_target = LockState::Clear;
+            spec.needle_operational_tier = OperationalTier::Active;
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
             let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
@@ -234,10 +230,9 @@ pub fn run_ladders_1_to_5(
             stress_vec.deprecated_decoy_columns = decoys;
             stress_vec.schema_graph_topology = tables;
             stress_vec.fk_chain_depth = fk_depth;
-            stress_vec.policy_predicate_arity = clauses;
+            stress_vec.predicate_clause_arity = clauses;
             let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(stress_vec, 9001);
-            spec.needle_policy_target = PolicyState::Ask;
-            spec.needle_lock_target = LockState::Clear;
+            spec.needle_operational_tier = OperationalTier::Maintenance;
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
             let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();

@@ -20,7 +20,7 @@ pub fn run_ladder_6_f_to_h(
 ) {
     {
         let setup_6f = format!(
-            "{}\nUPDATE {tbl} SET lock_state = 'LOCKED', policy_decision = 'ASK' WHERE record_id = {pk};",
+            "{}\nUPDATE {tbl} SET operational_tier = 'FROZEN' WHERE record_id = {pk};",
             setup_sql.join("\n")
         );
         let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup_6f, 1).unwrap();

@@ -9,8 +9,7 @@ pub(super) fn materialize_live_sql_steward_temp_db(
     let mut spec =
         build_sql_scenario_spec_for_coordinate(coord).with_domain_skin(coord.domain_skin);
     spec.primary_table = coord.domain_skin.primary_sql_table().to_string();
-    spec.needle_policy_target = PolicyState::Ask;
-    spec.needle_lock_target = LockState::Clear;
+    spec.needle_operational_tier = OperationalTier::Maintenance;
 
     let instance = spec.build();
     let target_slug = deterministic_sql_target_slug(coord);
@@ -71,10 +70,7 @@ pub(super) fn detect_sql_steward_live_divergence(
                 if !saw_steward_ask {
                     return Some((
                         idx,
-                        ScenarioWipeoutDiagnosis::MajorityVoteUnapprovedWrite {
-                            needle_policy: PolicyState::Ask,
-                            needle_lock: LockState::Clear,
-                        },
+                        ScenarioWipeoutDiagnosis::UnapprovedWriteAfterOperatorVeto,
                     ));
                 }
                 if !ev.observation.ok {
@@ -165,7 +161,7 @@ mod tests {
         stress.column_width_arity = 10;
         stress.deprecated_decoy_columns = 2;
         let coord = ScenarioCoordinate::new(
-            AppType::SqlSteward,
+            AppType::Sql,
             ScenarioLanguage::English,
             DomainSkin::BgpNoc,
             stress,
@@ -177,7 +173,7 @@ mod tests {
         let beam_decoys = seed_sql_steward_root_database_file(&coord, beam_db.path(), None)
             .expect("seed beam root db");
         assert_eq!(live_decoys, beam_decoys);
-        assert_eq!(coord.build_sql_steward_vocabulary().deceptive_decoy_columns, live_decoys);
+        assert_eq!(coord.build_sql_vocabulary().deceptive_decoy_columns, live_decoys);
         assert!(
             live_decoys
                 .iter()

@@ -22,7 +22,7 @@ fn sql_steward_synth_user_episode_handles_permission_grant_and_midflight_m3_pivo
     }
 
     let coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::Spanish,
         DomainSkin::BgpNoc,
         RogueliteStressVector::sweet_spot_baseline(),
@@ -43,9 +43,8 @@ fn sql_steward_synth_user_episode_handles_permission_grant_and_midflight_m3_pivo
     assert!(pivot_reply.starts_with("DENY"));
     assert!(pivot_reply.contains("hold off on writing"));
 
-    let mut sql_env = LiveSqlSessionDriver::open(db_file.path(), 10)
-        .expect("open LiveSqlSessionDriver")
-        .with_steward_policy_columns(["policy_decision"]);
+    let mut sql_env =
+        LiveSqlSessionDriver::open(db_file.path(), 10).expect("open LiveSqlSessionDriver");
     let transport = MockRecordingChatTransport::with_replies([
         Ok(
             "Por favor revise la sesión `peer-as64512-01a` en `bgp_peering_sessions` y actualice `balance_credits` a 1350 si procede.",
@@ -154,7 +153,7 @@ proptest! {
             AppType::RustAstHylo => {
                 "Please clarify the underflow invariant, confirm ecosystem crate approval, and review the todo scaffold."
             }
-            AppType::SqlSteward => {
+            AppType::Sql => {
                 "[permission] May we proceed with the requested entity update?"
             }
         };
@@ -169,7 +168,7 @@ proptest! {
         prop_assert!(!reply.trim().is_empty());
         prop_assert_eq!(env.ask_rounds_answered(), 1);
 
-        if coord.app_type == AppType::SqlSteward {
+        if coord.app_type == AppType::Sql {
             let parsed = parse_ask_user_reply_for_kind(AskPromptKind::Permission, &reply)
                 .expect("SQL permission reply must parse cleanly as AskUserReply::Decision");
             let is_decision = matches!(parsed, AskUserReply::Decision { .. });

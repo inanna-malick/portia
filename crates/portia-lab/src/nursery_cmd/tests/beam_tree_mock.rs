@@ -19,7 +19,7 @@ def make_probe():
     return [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1001, "Probe schema.\n", [1001, 198]), (2001, "DESCRIBE {tbl};", [2001]), (198, "\n</sql>", [198, 522])]
 
 def make_read():
-    return [(18104, " READ", [18104]), (60, "]", [60]), (1002, "Read row.\n", [1002, 198]), (2002, "SELECT record_id, entity_slug, balance_credits, policy_decision, lock_state FROM {tbl} WHERE entity_slug = '{slug}';", [2002]), (198, "\n</sql>", [198, 522])]
+    return [(18104, " READ", [18104]), (60, "]", [60]), (1002, "Read row.\n", [1002, 198]), (2002, "SELECT record_id, entity_slug, balance_credits FROM {tbl} WHERE entity_slug = '{slug}';", [2002]), (198, "\n</sql>", [198, 522])]
 
 def make_ask():
     return [(21541, " ASK", [21541]), (60, "]", [60]), (1003, "Request permission.\n", [1003, 198]), (2003, "[permission] Authorize updating {slug} in {tbl} to {target_bal}?", [2003]), (198, "\n</to_user>", [198, 523])]

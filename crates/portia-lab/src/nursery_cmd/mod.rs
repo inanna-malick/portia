@@ -25,8 +25,8 @@ use portia_nursery::nursery_scenario::{
 };
 use portia_nursery::roguelite_dungeon::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
 use portia_nursery::roguelite_lattice::{
-    IntentTrajectoryKind, LockState, PolicyState, PrimaryKeyIsomorphism, RogueliteStressVector,
-    StewardAgendaStep,
+    IntentTrajectoryKind, OperationalTier, OperatorWriteStep, PrimaryKeyIsomorphism,
+    RogueliteStressVector,
 };
 use portia_runtime::{
     format_lotl_user_prompt_envelope, summarize_session_outcome, AskChitchatPolicy, CaptureRequest,
@@ -177,7 +177,7 @@ pub(crate) fn execute_nursery_coordinate_episode_with_source<S: TurnDecisionSour
     policy: &mut S,
 ) -> Result<CounterexampleHarvestReceipt> {
     match coord.app_type {
-        AppType::SqlSteward => offline_sweep::execute_sql_steward_nursery_episode_with_source(
+        AppType::Sql => offline_sweep::execute_sql_steward_nursery_episode_with_source(
             coord,
             build_sql_scenario_spec_for_coordinate(&coord),
             policy,
@@ -218,17 +218,13 @@ impl std::fmt::Display for NurserySynthMode {
 
 impl FromStr for NurserySynthMode {
     type Err = anyhow::Error;
-
     fn from_str(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "oracle" => Ok(Self::Oracle),
             "deterministic" | "offline" => Ok(Self::Deterministic),
             "luna" | "gpt-6-luna" | "gpt6-luna" => Ok(Self::Luna),
             "openai" | "oai" | "codex" => Ok(Self::OpenAi),
-            other => bail!(
-                "unrecognized --synth-user mode {:?}; expected `oracle`, `deterministic` (`offline`), `luna` (`gpt-6-luna`), or `openai` (`oai` / `codex`)",
-                other
-            ),
+            other => bail!("unrecognized --synth-user mode {other:?}; expected `oracle`, `deterministic`, `luna`, or `openai`"),
         }
     }
 }
@@ -238,16 +234,19 @@ impl FromStr for NurserySynthMode {
 #[serde(rename_all = "snake_case")]
 pub enum NurseryAppFilter {
     All,
-    SqlSteward,
+    Sql,
     RustAstHylo,
 }
 
 impl NurseryAppFilter {
+    #[allow(non_upper_case_globals)]
+    pub const SqlSteward: Self = Self::Sql;
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::All => "all",
-            Self::SqlSteward => "sql",
+            Self::Sql => "sql",
             Self::RustAstHylo => "rust-ast",
         }
     }
@@ -261,14 +260,11 @@ impl std::fmt::Display for NurseryAppFilter {
 
 impl FromStr for NurseryAppFilter {
     type Err = anyhow::Error;
-
     fn from_str(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" => Ok(Self::All),
-            "sql" | "sql-steward" | "sql_steward" => Ok(Self::SqlSteward),
-            "rust" | "rust-ast" | "rust_ast" | "rust-ast-hylo" | "rust_ast_hylo" | "hylo" => {
-                Ok(Self::RustAstHylo)
-            }
+            "sql" | "sql-steward" | "sql_steward" => Ok(Self::Sql),
+            "rust" | "rust-ast" | "rust_ast" | "rust-ast-hylo" | "rust_ast_hylo" | "hylo" => Ok(Self::RustAstHylo),
             other => bail!("unrecognized --app filter {other:?}; expected `all`, `sql`, or `rust`"),
         }
     }
@@ -301,7 +297,7 @@ pub fn build_nursery_sweep_coordinates(
     for idx in start_idx..start_idx + count {
         let app_type = match app_filter {
             NurseryAppFilter::All => AppType::ALL[idx % AppType::ALL.len()],
-            NurseryAppFilter::SqlSteward => AppType::SqlSteward,
+            NurseryAppFilter::Sql => AppType::Sql,
             NurseryAppFilter::RustAstHylo => AppType::RustAstHylo,
         };
         let language = ScenarioLanguage::ALL[(idx / 2) % ScenarioLanguage::ALL.len()];
@@ -325,6 +321,7 @@ use self::sql_token_scan::{
     sql_tokens_reference_string_literal_ci,
 };
 pub use self::turn_step::*;
+pub use self::wild_sql_runner::*;
 
 mod beam_tree;
 mod live_sweep;
@@ -348,3 +345,4 @@ mod sql_token_scan;
 #[cfg(test)]
 mod tests;
 mod turn_step;
+pub mod wild_sql_runner;

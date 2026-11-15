@@ -135,7 +135,7 @@ where
 
     for coord in coordinates {
         match coord.app_type {
-            AppType::SqlSteward => sql_steward_episodes += 1,
+            AppType::Sql => sql_steward_episodes += 1,
             AppType::RustAstHylo => rust_ast_hylo_episodes += 1,
         }
         let policy = policy_factory(coord);

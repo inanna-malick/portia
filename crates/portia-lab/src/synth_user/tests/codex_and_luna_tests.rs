@@ -238,7 +238,7 @@ with open(out_path, "w", encoding="utf-8") as out:
 
     let mut env = OpenAiChatSynthUserEnv::new(transport, DEFAULT_CODEX_LUNA_MODEL);
     let coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         RogueliteStressVector::sweet_spot_baseline(),
@@ -281,7 +281,7 @@ with open(out_path, "w", encoding="utf-8") as out:
 #[test]
 fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_fks() {
     let coord = ScenarioCoordinate::new(
-        AppType::SqlSteward,
+        AppType::Sql,
         ScenarioLanguage::English,
         DomainSkin::SolarisVault,
         RogueliteStressVector::sweet_spot_baseline(),

@@ -3,9 +3,9 @@
 use crate::lab_cli_runner::run_nursery_mode;
 use crate::nursery_cmd::{
     build_nursery_sweep_coordinates, run_oracle_capture_harvest_configured, run_sql_matrix,
-    BranchingBeamConfig, LiveGeneratorSweepConfig, NurseryAppFilter, NurseryCoordPartition,
-    NurserySynthMode, OracleCaptureHarvestConfig, SqlMatrixRunConfig,
-    DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
+    run_wild_sql, BranchingBeamConfig, LiveGeneratorSweepConfig, NurseryAppFilter,
+    NurseryCoordPartition, NurserySynthMode, OracleCaptureHarvestConfig, SqlMatrixRunConfig,
+    WildSqlRunConfig, DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -101,6 +101,29 @@ pub enum LabCommands {
         max_gov_cells: usize,
         #[arg(long, default_value_t = 0)]
         max_repl_sessions: usize,
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        #[arg(long, default_value_t = DEFAULT_SQL_MATRIX_MAX_TURNS)]
+        max_turns: usize,
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        #[arg(long)]
+        trace_jsonl: Option<PathBuf>,
+        #[arg(long)]
+        self_check: bool,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    /// Run the 24-episode `portia_nursery::wild_sql` messy-SQLite benchmark (`WITHOUT ROWID`, quoted keywords, `NULL` aggregates, 3-table FK joins) through `LiveSqlSessionDriver`.
+    #[command(
+        name = "wild-sql",
+        after_help = "Examples:\n  portia-lab wild-sql --self-check\n  portia-lab wild-sql --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/wild_sql_2b.json"
+    )]
+    WildSql {
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
+        model: String,
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         jobs: usize,
         #[arg(long, default_value_t = DEFAULT_SQL_MATRIX_MAX_TURNS)]
@@ -267,6 +290,32 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 trace_jsonl,
             };
             let report = run_sql_matrix(&config)?;
+            let json_txt = report.to_json_pretty()?;
+            if let Some(path) = out_json {
+                std::fs::write(path, &json_txt)?;
+            }
+            println!("{json_txt}");
+        }
+        LabCommands::WildSql {
+            model,
+            cartridge,
+            jobs,
+            max_turns,
+            worker_cmd,
+            trace_jsonl,
+            self_check,
+            out_json,
+        } => {
+            let config = WildSqlRunConfig {
+                model: normalize_model_identifier(&model),
+                cartridge,
+                jobs,
+                max_turns,
+                self_check,
+                worker_cmd,
+                trace_jsonl,
+            };
+            let report = run_wild_sql(&config)?;
             let json_txt = report.to_json_pretty()?;
             if let Some(path) = out_json {
                 std::fs::write(path, &json_txt)?;

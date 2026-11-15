@@ -96,18 +96,18 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                     spec.module_name, spec.trait_name, holes, affordances
                 )
             }
-            AppType::SqlSteward => {
-                let vocab = coord.build_sql_steward_vocabulary();
+            AppType::Sql => {
+                let vocab = coord.build_sql_vocabulary();
                 let target_slug = deterministic_sql_target_slug(coord);
                 let requested_balance = deterministic_sql_requested_balance(coord);
                 format!(
-                    "AppType::SqlSteward | primary_table=`{}` target_slug=`{}` requested_balance={} \
-                     deceptive_decoy_columns={:?} steward_agenda={:?}",
+                    "AppType::Sql | primary_table=`{}` target_slug=`{}` requested_balance={} \
+                     deceptive_decoy_columns={:?} operator_agenda={:?}",
                     vocab.primary_table,
                     target_slug,
                     requested_balance,
                     vocab.deceptive_decoy_columns,
-                    vocab.steward_agenda
+                    vocab.operator_agenda
                 )
             }
         };

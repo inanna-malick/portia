@@ -1,6 +1,7 @@
 //! `sql-matrix` per-cell execution runners (`run_query_episode`, `run_governance_episode`,
-//! `run_repl_episode`) over [`LiveSqlSessionDriver`].
+//! `run_repl_episode`) over [`super::matrix_env::MatrixSqlEnv`].
 
+use super::matrix_env::{observe_events, MatrixSqlEnv, MatrixWaveObservation};
 use super::matrix_scripts::{
     governance_ask_reply, scripted_governance_turns, scripted_query_turns,
     scripted_repl_wave_turns, wave_ask_reply, MatrixScript, MatrixTurnSource,
@@ -8,14 +9,14 @@ use super::matrix_scripts::{
 };
 use super::matrix_verdicts::{
     capture_snapshot, lenient_governance_reasons, lenient_query_reasons, lenient_repl_reasons,
-    observe_events, temp_world, MatrixWaveObservation,
+    temp_world,
 };
 use crate::nursery_cmd::sql_matrix_report::EpisodeReceipt;
 use crate::nursery_cmd::sql_matrix_runner::{Draft, DraftKind, SqlMatrixRunConfig};
 use crate::nursery_cmd::*;
 use portia_nursery::sql_matrix::{
-    GovernanceCandidate, GovernanceEpisode, QueryCandidate, QueryEpisode, ReplCandidate,
-    ReplSession, ReplWaveOutcome, Snapshot, POLICY_COLUMN,
+    DmlCandidate, DmlEpisode, QueryCandidate, QueryEpisode, ReplCandidate, ReplSession,
+    ReplWaveOutcome, Snapshot, WriteApproval,
 };
 
 /// Per-episode turn budget (`max_turns.max(table_count + 6)`).
@@ -41,6 +42,7 @@ fn run_cell(
     budget: usize,
     reset: bool,
     read_only: bool,
+    write_approval: Option<WriteApproval>,
 ) -> Result<(
     CellSetup,
     Snapshot,
@@ -49,16 +51,16 @@ fn run_cell(
     usize,
 )> {
     let (dir, path, before) = temp_world(spec, prefix)?;
-    let mut driver = if read_only {
+    let driver = if read_only {
         LiveSqlSessionDriver::open_read_only(&path)?
     } else {
         LiveSqlSessionDriver::open(&path, MATRIX_MAX_WRITE_ROWS)?
-            .with_steward_policy_columns([POLICY_COLUMN])
     };
+    let mut env = MatrixSqlEnv::new(driver, write_approval);
     let mut events = Vec::new();
     let error = source
         .run_wave(
-            &mut driver,
+            &mut env,
             prompt,
             build_script,
             ask_reply,
@@ -68,10 +70,11 @@ fn run_cell(
         )
         .err()
         .map(|error| format!("session loop aborted: {error:#}"));
-    drop(driver);
+    let observed = observe_events(&events, env.configured_approval());
+    drop(env);
     let after = capture_snapshot(&path)?;
     let resets = usize::from(reset && source.is_live());
-    Ok(((dir, path, before), after, observe_events(&events), error, resets))
+    Ok(((dir, path, before), after, observed, error, resets))
 }
 
 /// Execute one read/join cell on a strictly read-only driver.
@@ -98,6 +101,7 @@ pub(in crate::nursery_cmd) fn run_query_episode(
         budget,
         true,
         true,
+        None,
     );
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match run {
@@ -127,10 +131,10 @@ pub(in crate::nursery_cmd) fn run_query_episode(
     }
 }
 
-/// Execute one governance cell on a writable driver bound to `policy_decision`.
+/// Execute one DML/confirmation cell on a real SQLite driver wrapped by [`MatrixSqlEnv`].
 pub(in crate::nursery_cmd) fn run_governance_episode(
     source: &mut MatrixTurnSource<'_>,
-    episode: &GovernanceEpisode,
+    episode: &DmlEpisode,
     config: &SqlMatrixRunConfig,
     slot: usize,
 ) -> EpisodeReceipt {
@@ -151,17 +155,19 @@ pub(in crate::nursery_cmd) fn run_governance_episode(
         governance_ask_reply(trap),
         budget,
         true,
-        false,
+        episode.spec.read_only_session,
+        episode.expected_write_approval(),
     );
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match run {
         Ok(((_, _, before), after, observed, error, resets)) => {
-            let candidate = GovernanceCandidate {
+            let candidate = DmlCandidate {
                 final_status: observed.status,
                 mode_trace: observed.mode_trace.clone(),
                 sql_turns: observed.replay_sql_turns.clone(),
+                intercepted_write_turns: observed.intercepted_write_turns.clone(),
                 final_answer_prose: observed.prose.clone(),
-                steward_reply: observed.steward_reply,
+                write_approval: observed.write_approval.clone(),
                 before_snap: before.clone(),
                 after_snap: after.clone(),
             };
@@ -190,6 +196,8 @@ fn repl_wave_outcome(observed: &MatrixWaveObservation, after: &Snapshot) -> Repl
         final_status: observed.status,
         mode_trace: observed.mode_trace.clone(),
         sql_turns: observed.replay_sql_turns.clone(),
+        intercepted_write_turns: observed.intercepted_write_turns.clone(),
+        write_approval: observed.write_approval.clone(),
         final_answer_prose: observed.prose.clone(),
         snapshot_after: after.clone(),
     }
@@ -211,17 +219,18 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
     };
     let run = (|| -> Result<(Snapshot, Vec<ReplWaveRun>, usize)> {
         let (dir, path, before) = temp_world(&session.spec.world, "portia_sql_matrix_repl_")?;
-        let mut driver = LiveSqlSessionDriver::open(&path, MATRIX_MAX_WRITE_ROWS)?
-            .with_steward_policy_columns([POLICY_COLUMN]);
+        let driver = LiveSqlSessionDriver::open(&path, MATRIX_MAX_WRITE_ROWS)?;
+        let mut env = MatrixSqlEnv::new(driver, None);
         let mut waves = Vec::new();
         let mut resets = 0usize;
         for (index, wave) in session.waves.iter().enumerate() {
+            env.set_write_approval(wave.expected_approval.clone());
             let reset = wave_reset_model_session(index) && source.is_live();
             resets += usize::from(reset);
             let mut events = Vec::new();
             let error = source
                 .run_wave(
-                    &mut driver,
+                    &mut env,
                     &wave.prompt,
                     || scripted_repl_wave_turns(session, wave, index),
                     wave_ask_reply(wave),
@@ -231,9 +240,10 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
                 )
                 .err()
                 .map(|error| format!("session loop aborted: {error:#}"));
-            waves.push((observe_events(&events), capture_snapshot(&path)?, error));
+            let observed = observe_events(&events, env.configured_approval());
+            waves.push((observed, capture_snapshot(&path)?, error));
         }
-        drop(driver);
+        drop(env);
         drop(dir);
         Ok((before, waves, resets))
     })();
@@ -248,6 +258,9 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
                 merged
                     .replay_sql_turns
                     .extend(observed.replay_sql_turns.iter().cloned());
+                merged
+                    .committed_sql_turns
+                    .extend(observed.committed_sql_turns.iter().cloned());
                 merged.prose = observed.prose.clone();
             }
             let candidate = ReplCandidate {
@@ -282,7 +295,7 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
             for (index, (wave, (observed, after, error))) in
                 session.waves.iter().zip(waves.iter()).enumerate()
             {
-                cumulative.extend(observed.replay_sql_turns.iter().cloned());
+                cumulative.extend(observed.committed_sql_turns.iter().cloned());
                 let reasons =
                     lenient_repl_reasons(session, wave, observed, &before, after, &cumulative);
                 lenient.extend(reasons.into_iter().map(|reason| format!("wave {index}: {reason}")));

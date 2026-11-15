@@ -7,7 +7,6 @@ use crate::nursery_cmd::*;
 use portia_sql::session::DriverObservation;
 
 pub(super) struct SqlStewardEpisodeRunner {
-    pub(super) coord: ScenarioCoordinate,
     pub(super) instance: UnifiedSqlScenarioInstance,
     pub(super) temp_db: tempfile::NamedTempFile,
     pub(super) driver: LiveSqlSessionDriver,
@@ -35,7 +34,7 @@ pub(super) struct SqlStewardEpisodeRunner {
 }
 
 impl SqlStewardEpisodeRunner {
-    fn new(coord: ScenarioCoordinate, spec: UnifiedSqlScenarioSpec) -> Result<Self> {
+    fn new(spec: UnifiedSqlScenarioSpec) -> Result<Self> {
         let instance = spec.build();
         let temp_db = tempfile::Builder::new()
             .prefix("portia_sql_nursery_ep_")
@@ -55,9 +54,13 @@ impl SqlStewardEpisodeRunner {
                     .with_context(|| format!("failed executing setup_sql batch: {stmt}"))?;
             }
         }
-        let mut driver = LiveSqlSessionDriver::open(temp_db.path(), 1_000)
-            .context("failed constructing LiveSqlSessionDriver for SqlSteward episode")?
-            .with_steward_policy_columns(["policy_decision", "steward_policy"]);
+        let mut driver = if instance.spec.read_only_session {
+            LiveSqlSessionDriver::open_read_only(temp_db.path())
+                .context("failed constructing read-only LiveSqlSessionDriver for Sql episode")?
+        } else {
+            LiveSqlSessionDriver::open(temp_db.path(), 1_000)
+                .context("failed constructing LiveSqlSessionDriver for Sql episode")?
+        };
 
         let requires_blind_probe = !instance.spec.has_upfront_schema
             || instance
@@ -70,7 +73,6 @@ impl SqlStewardEpisodeRunner {
 
         let active_intent_trajectory = instance.spec.intent_trajectory;
         Ok(Self {
-            coord,
             instance,
             temp_db,
             driver,
@@ -274,7 +276,7 @@ pub(crate) fn execute_sql_steward_nursery_episode_with_source<S: TurnDecisionSou
     spec: UnifiedSqlScenarioSpec,
     policy: &mut S,
 ) -> Result<CounterexampleHarvestReceipt> {
-    let mut runner = SqlStewardEpisodeRunner::new(coord, spec)?;
+    let mut runner = SqlStewardEpisodeRunner::new(spec)?;
     let prompt = build_sql_nursery_initial_user_prompt(&coord, &runner.instance);
     let mut stepper = NurseryTranscriptStepper::new(prompt);
     let mut harvested_counterexamples = Vec::new();

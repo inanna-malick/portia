@@ -48,8 +48,8 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                     ChatMessage::new("user", user_seed),
                 ]
             }
-            AppType::SqlSteward => {
-                let vocab = coordinate.build_sql_steward_vocabulary();
+            AppType::Sql => {
+                let vocab = coordinate.build_sql_vocabulary();
                 let target_slug = deterministic_sql_target_slug(coordinate);
                 let target_balance = deterministic_sql_requested_balance(coordinate);
 
@@ -155,8 +155,8 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                     (note, enforced)
                 }
             }
-            AppType::SqlSteward => {
-                let vocab = ctx.coordinate.build_sql_steward_vocabulary();
+            AppType::Sql => {
+                let vocab = ctx.coordinate.build_sql_vocabulary();
                 let target_slug = deterministic_sql_target_slug(ctx.coordinate);
                 resolve_sql_steward_ask_directive(
                     &vocab,
