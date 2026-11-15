@@ -1,0 +1,228 @@
+//! Rust-driven calibration harvester (`drive_teacher_forced_or_on_policy_capture_turn`)
+//! over dumb-tensor `Prefill` / `SampleToken` / `ConsumeToken` worker RPCs.
+
+mod forced;
+mod plan;
+mod types;
+
+pub use plan::plan_ended_complete_sentence;
+pub use types::{
+    canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
+    validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
+    CalibrationPlanMode, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
+    CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
+};
+
+use crate::stdio_client::{CaptureRequest, WorkerTransport};
+use crate::wire::{emit_replay_spans_for_turn, partition_user_prompt_prefill_spans, EpisodeSpanKind};
+use forced::resolve_forced_payload_tokens;
+use plan::step_calibration_plan;
+use anyhow::Result;
+use portia_core::bpe::TOKEN_CLOSE_BRACKET;
+use portia_core::relay::{TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
+use portia_core::{
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
+    PrefillSegmentKind,
+};
+
+/// Drive a single calibration capture turn (`[MODE:` -> forced `" <MODE>]"` incl. `]` `tid=60` under
+/// `OrientTrunk` -> on-policy or teacher-forced `Plan:` under `ModePlan(mode)` -> forced payload
+/// under `ModePayload(mode)` -> close-tag + `<|im_end|>\n` under `Base`) purely from Rust over
+/// dumb `Prefill` / `SampleToken` / `ConsumeToken` RPCs!
+pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    turn_index: usize,
+    history: &[CalibrationHistoryEntry],
+    oracle_mode: Mode,
+    plan_mode: CalibrationPlanMode,
+    forced_payload: ForcedPayloadSpec,
+    capture: &CaptureRequest,
+) -> Result<CalibrationTurnCapture> {
+    validate_calibration_history(history)?;
+    let policy = worker.bank_resolution_policy();
+    let no_capture = CaptureRequest::none();
+    worker.reset_session()?;
+
+    // 1. Prefill typed history directly via `partition_user_prompt_prefill_spans`,
+    //    `emit_replay_spans_for_turn`, and `ObservationWireChunk` (0 string rescanning!), then
+    //    `[MODE:` under `OrientTrunk` WITH capture!
+    let mut prefix_wire = String::new();
+    let mut cur_disp = KvPrefillDisposition::ResetSessionKv;
+    let mut hist_turn_idx = 0usize;
+    for entry in history {
+        match entry {
+            CalibrationHistoryEntry::UserPrompt(prompt) => {
+                for seg in partition_user_prompt_prefill_spans(prompt, cur_disp, &policy) {
+                    prefix_wire.push_str(&seg.text);
+                    worker.prefill(
+                        seg.resolved_bank,
+                        PenOwner::HarnessPen,
+                        seg.chunk,
+                        seg.kv_disposition,
+                        &no_capture,
+                    )?;
+                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+                }
+            }
+            CalibrationHistoryEntry::AssistantTurn {
+                mode,
+                plan,
+                payload,
+            } => {
+                let spans =
+                    emit_replay_spans_for_turn(hist_turn_idx, *mode, plan, payload, &policy);
+                hist_turn_idx += 1;
+                for span in spans {
+                    prefix_wire.push_str(&span.text);
+                    worker.prefill(
+                        span.resolved_bank,
+                        span.pen,
+                        span.to_lotl_chunk(),
+                        cur_disp,
+                        &no_capture,
+                    )?;
+                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+                }
+            }
+            CalibrationHistoryEntry::ToolObs(obs_chunk) => {
+                prefix_wire.push_str(obs_chunk.as_str());
+                let res_bank =
+                    policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
+                worker.prefill(
+                    res_bank,
+                    PenOwner::HarnessPen,
+                    obs_chunk.clone().into_lotl(),
+                    cur_disp,
+                    &no_capture,
+                )?;
+                cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+            }
+        }
+    }
+    let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
+    let open_out = worker.prefill(
+        orient_res,
+        PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize(TURN_OPEN_PREFILL, None),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        capture,
+    )?;
+    let router_decision_layers = open_out.captured_layers;
+    let mut span0_tids = open_out.token_ids;
+
+    // 2. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk`!
+    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode);
+    debug_assert_eq!(mode_header.last().map(|&(t, _)| t), Some(TOKEN_CLOSE_BRACKET));
+    let mut router_background = Vec::with_capacity(mode_header.len());
+    for (tid, piece) in mode_header {
+        let out = worker.consume_token(orient_res, PenOwner::RouterPen, tid, capture)?;
+        span0_tids.push(tid);
+        router_background.push(RouterBackgroundStep {
+            token_id: tid,
+            token_piece: piece.to_string(),
+            captured_layers: out.captured_layers,
+        });
+    }
+
+    // 3. Switch to `ModePlan(oracle_mode)` at `\nPlan:` (`tid = 198`) and capture `PlanBody` states.
+    let plan_res = policy.resolve(CartridgeBank::ModePlan(oracle_mode));
+    let plan_open = worker.prefill(
+        plan_res,
+        PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize("\nPlan:", Some(oracle_mode)),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        capture,
+    )?;
+    let mut span1_tids = plan_open.token_ids;
+    let (generated_plan_line, plan_rows) = step_calibration_plan(
+        worker,
+        oracle_mode,
+        plan_res,
+        plan_mode,
+        capture,
+        plan_open.captured_layers,
+        plan_open.top_token_ids,
+        &mut span1_tids,
+    )?;
+
+    // 4. Prefill `</think>\n<{sql|to_user}>\n` under `ModePayload(oracle_mode)` WITH capture (pos 0 = `Opener`).
+    let route = oracle_mode.route_tag();
+    let payload_res = policy.resolve(CartridgeBank::ModePayload(oracle_mode));
+    let post_plan_text = format!("</think>\n{}\n", route.open_tag());
+    let post_plan_out = worker.prefill(
+        payload_res,
+        PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize(&post_plan_text, Some(oracle_mode)),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        capture,
+    )?;
+    let mut span2_tids = post_plan_out.token_ids;
+    let mut prev_layers = post_plan_out.captured_layers;
+    let mut prev_top_ids = post_plan_out.top_token_ids;
+
+    // 5. Force payload body under `ModePayload(oracle_mode)` and `\n<close_tag>` detaching to `Base`!
+    let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
+        worker,
+        oracle_mode,
+        payload_res,
+        forced_payload,
+        capture,
+        &mut prev_layers,
+        &mut prev_top_ids,
+        &mut span2_tids,
+    )?;
+    let boundaries = classify_payload_capture_boundaries(&body_tokens.tokens, &close_tag_tokens.tokens);
+    let mut payload_rows = Vec::with_capacity(boundaries.len());
+    for (pos, boundary) in boundaries {
+        let step = if pos < body_tokens.steps.len() {
+            &body_tokens.steps[pos]
+        } else {
+            &close_tag_tokens.steps[pos - body_tokens.steps.len()]
+        };
+        payload_rows.push(CapturedPayloadBoundaryRow {
+            boundary,
+            position: pos,
+            target_token_id: step.target_token_id,
+            competitor_token_id: step.competitor_token_id,
+            captured_layers: step.preceding_layers.clone(),
+        });
+    }
+
+    // 6. Prefill `<|im_end|>\n` under `Base` to close the assistant turn cleanly.
+    let base_res = policy.resolve(CartridgeBank::Base);
+    let close_out = worker.prefill(
+        base_res,
+        PenOwner::HarnessPen,
+        LotlNormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
+        KvPrefillDisposition::AppendIntraTurnKv,
+        &no_capture,
+    )?;
+    let mut span3_tids = close_tag_tokens.span3_close_tids;
+    span3_tids.extend(close_out.token_ids);
+
+    let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
+    let mut spans = emit_replay_spans_for_turn(turn_index, oracle_mode, &generated_plan_line, &payload_body_str, &policy);
+    for (idx, span_tids) in [span0_tids, span1_tids, span2_tids, span3_tids].into_iter().enumerate() {
+        spans[idx].kind = EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index: idx };
+        spans[idx].token_ids = span_tids;
+    }
+    spans[0].captured_layers = router_decision_layers.clone();
+    let full_turn_wire = format!(
+        "{prefix_wire}{}{}{}{}",
+        spans[0].text, spans[1].text, spans[2].text, spans[3].text
+    );
+
+    Ok(CalibrationTurnCapture {
+        oracle_mode,
+        generated_plan_line,
+        router_decision_layers,
+        router_background,
+        plan_rows,
+        payload_rows,
+        full_turn_wire,
+        spans,
+    })
+}
+
+#[cfg(test)]
+mod tests;

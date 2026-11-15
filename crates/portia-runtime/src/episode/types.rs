@@ -1,0 +1,111 @@
+//! Configuration, streaming observer events, and coroutine yield sum types for
+//! [`super::EpisodeMachine`].
+
+use super::cycle::{SessionEvent, SessionSummaryReceipt};
+use crate::env::{AskChitchatPolicy, AskWidgetKind};
+use crate::stdio_client::CaptureRequest;
+use crate::wire::EpisodeWireSpan;
+use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
+use portia_core::KvPrefillDisposition;
+use serde::{Deserialize, Serialize};
+
+/// Explicit KV + epistemic session reset policy at task entry (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionResetPolicy {
+    /// Batch / CLI / `--reset-session`: reset both PyTorch `past_key_values` and epistemic catalog state.
+    #[default]
+    ResetModelAndEnvSession,
+    /// Warm REPL / TUI / RPC follow-up task: preserve `past_key_values` & probed catalog, reset task counters.
+    PreserveWarmSessionKv,
+}
+
+impl SessionResetPolicy {
+    #[must_use]
+    pub const fn initial_kv_disposition(self) -> KvPrefillDisposition {
+        match self {
+            Self::ResetModelAndEnvSession => KvPrefillDisposition::ResetSessionKv,
+            Self::PreserveWarmSessionKv => KvPrefillDisposition::PreserveStatefulSessionKv,
+        }
+    }
+}
+
+/// Default per-turn token budget across [`EpisodeConfig`] and `portia-lab` live sweeps.
+pub const DEFAULT_MAX_TOKENS_PER_TURN: usize = 2048;
+
+/// Configuration for a single multi-turn [`crate::episode::EpisodeMachine`] task execution.
+#[derive(Debug, Clone)]
+pub struct EpisodeConfig {
+    pub max_turns: usize,
+    pub max_tokens_per_turn: usize,
+    pub base_ui_turn_index: usize,
+    pub reset_policy: SessionResetPolicy,
+    pub ask_chitchat_policy: AskChitchatPolicy,
+    pub capture: CaptureRequest,
+}
+
+impl Default for EpisodeConfig {
+    fn default() -> Self {
+        Self {
+            max_turns: 8,
+            max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
+            base_ui_turn_index: 0,
+            reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+            ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+            capture: CaptureRequest::none(),
+        }
+    }
+}
+
+/// Live streaming event emitted by [`crate::episode::EpisodeMachine`] for CLI/TUI/JSONL
+/// observers without coupling `portia-runtime` to `ratatui` or `portia-cli`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EpisodeStreamEvent<'a, Obs> {
+    UserPromptPrefilled {
+        ui_turn_index: usize,
+        spans: &'a [EpisodeWireSpan],
+    },
+    TurnStarted {
+        turn_index: usize,
+        ui_turn_index: usize,
+    },
+    RelayEvent {
+        turn_index: usize,
+        ui_turn_index: usize,
+        event: &'a RelayStreamEvent,
+    },
+    TurnGenerated {
+        turn_index: usize,
+        ui_turn_index: usize,
+        completed: &'a CompletedRelayTurn,
+    },
+    TurnExecuted {
+        turn_index: usize,
+        ui_turn_index: usize,
+        event: &'a SessionEvent<Obs>,
+        observation_span: Option<&'a EpisodeWireSpan>,
+    },
+}
+
+/// Resumable coroutine yield produced by [`crate::episode::EpisodeMachine::poll_step`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum EpisodeYield {
+    AwaitingAsk {
+        turn_index: usize,
+        ui_turn_index: usize,
+        plan: String,
+        ask_payload: String,
+        widget: AskWidgetKind,
+        completed_turn: Box<CompletedRelayTurn>,
+        spans_so_far: Vec<EpisodeWireSpan>,
+    },
+    Finished {
+        receipt: Box<SessionSummaryReceipt>,
+    },
+}
+
+/// Complete output bundle returned by [`crate::episode::drive_episode_with_worker`].
+pub type EpisodeRunOutput<Obs> = (
+    Vec<SessionEvent<Obs>>,
+    SessionSummaryReceipt,
+    Vec<EpisodeWireSpan>,
+);

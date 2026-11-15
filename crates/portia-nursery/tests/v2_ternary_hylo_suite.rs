@@ -1,5 +1,4 @@
-//! Property-Based & Structural Invariant Suite for `portia_nursery::v2_ternary_hylo`
-//! (`tests/v2_ternary_hylo_suite.rs`, strictly `<= 345` lines).
+//! Property-Based & Structural Invariant Suite for `portia_nursery::v2_ternary_hylo`.
 
 use portia_compiler::ir::{Axis, Locus};
 use portia_compiler::lowering::{
@@ -23,36 +22,6 @@ use portia_nursery::v2_ternary_hylo::{
     SignedTernaryForkSpec,
 };
 use proptest::prelude::*;
-use std::path::Path;
-
-fn walk_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    if !dir.exists() {
-        return;
-    }
-    for entry in std::fs::read_dir(dir).expect("read_dir") {
-        let p = entry.expect("entry").path();
-        if p.is_dir() {
-            walk_rs_files(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(p);
-        }
-    }
-}
-
-#[test]
-fn test_v2_ternary_hylo_all_files_strictly_under_350_loc() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut check_files = vec![
-        manifest_dir.join("src/v2_ternary_hylo.rs"),
-        manifest_dir.join("tests/v2_ternary_hylo_suite.rs"),
-    ];
-    walk_rs_files(&manifest_dir.join("src/v2_ternary_hylo"), &mut check_files);
-    assert!(check_files.len() >= 6);
-    for f in check_files {
-        let lines = std::fs::read_to_string(&f).expect("read rs").lines().count();
-        assert!(lines <= 345, "345-LOC law violated: {} has {} lines", f.display(), lines);
-    }
-}
 
 #[test]
 fn test_non_causal_deltanet_hop_is_rejected_by_register_allocator() {

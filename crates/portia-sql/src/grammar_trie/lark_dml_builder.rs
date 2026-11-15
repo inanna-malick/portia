@@ -1,5 +1,5 @@
 //! Programmatic ANSI SQL Lark assembler with per-table scoped `UPDATE`, arity- & type-matched
-//! `INSERT`, and `DELETE` rules (`<= 350` LOC; zero substring-patching calls).
+//! `INSERT`, and `DELETE` rules (zero substring-patching calls).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -11,9 +11,10 @@ use crate::grammar_trie::epistemic_cartridge::sealed_mode_empty_payload_spec;
 use crate::grammar_trie::lark_numeric::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
 };
+use crate::grammar_trie::lark_specialize::{
+    cast_type_rule_for_dialect, compile_schema_ident_terminal,
+};
 use crate::TableName;
-
-use super::{cast_type_rule_for_dialect, compile_schema_ident_terminal};
 
 const PORTABLE_SQL_EXPR_CORE_LARK: &str =
     include_str!("../../../../grammars/portable_sql_expr_core.lark");

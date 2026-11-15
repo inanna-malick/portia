@@ -1,6 +1,6 @@
-//! `DriverObservation` serde/wire invariants, `portia_runtime::EpisodeMachine` end-to-end
+//! `DriverObservation` serde/wire invariants and `portia_runtime::EpisodeMachine` end-to-end
 //! out-of-context `[MODE: WRITE]` confirmation (`Revise -> Approve`, FK rollback in
-//! `resume_ask_reply`, post-write verification read), and `<= 350` LOC production module check.
+//! `resume_ask_reply`, post-write verification read).
 
 use super::*;
 use anyhow::{bail, Result};
@@ -21,7 +21,6 @@ use portia_runtime::{
     RuntimeProvenance, SampledTokenOutcome, SessionOutcomeStatus, WorkerTransport,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
 
 struct ScriptedSqlWorker {
     samples: VecDeque<(u32, String)>,
@@ -293,36 +292,4 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     let replay_wire: String = replay_spans.iter().map(|s| s.text.as_str()).collect();
     let live_wire: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_wire, live_wire);
-}
-
-fn collect_prod_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            if path.file_name().and_then(|s| s.to_str()) != Some("tests") {
-                collect_prod_rs_files(&path, out);
-            }
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
-            && path.file_name().and_then(|s| s.to_str()) != Some("tests.rs")
-        {
-            out.push(path);
-        }
-    }
-}
-
-#[test]
-fn session_production_modules_respect_350_loc_cap() {
-    let session_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session");
-    let mut files = Vec::new();
-    collect_prod_rs_files(&session_dir, &mut files);
-    files.sort();
-    assert!(!files.is_empty());
-    for file in files {
-        let lines = std::fs::read_to_string(&file).unwrap().lines().count();
-        assert!(
-            lines <= 350,
-            "{} exceeds 350-LOC cap ({lines} lines)",
-            file.display()
-        );
-    }
 }

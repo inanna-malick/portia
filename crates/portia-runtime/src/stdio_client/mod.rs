@@ -1,0 +1,325 @@
+//! Live OS-pipe dumb-tensor client (`StdioQwenWorkerClient`), `kv_slot`-multiplexed
+//! [`SharedStdioWorkerHandle`], worker protocol, cartridge mount state, and launcher.
+
+mod launch;
+mod mount_state;
+mod pipes;
+mod protocol;
+mod session_ops;
+
+pub use launch::{
+    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
+    resolve_default_worker_argv, resolve_default_worker_command,
+    resolve_explicit_cartridge_against_roots, spawn_configured_worker,
+};
+pub use mount_state::{
+    is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, CartridgeSelection,
+    MountedCartridgeState, RuntimeProvenance,
+};
+pub use pipes::{
+    SharedStdioWorkerHandle, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
+};
+pub use protocol::{
+    CaptureRequest, CaptureValues, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome,
+    SampledTokenOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+};
+
+use pipes::{
+    apply_runtime_ld_library_path, default_worker_rpc_timeout, merge_legacy_capture,
+    spawn_stderr_drain, spawn_stdout_line_reader,
+};
+use anyhow::{bail, Context, Result};
+use portia_compiler::model_identity::{
+    is_executable_python_candidate, resolve_default_worker_python,
+};
+use portia_compiler::wire_layer::LayerMap;
+use portia_core::relay::{BankResolutionPolicy, RelayPhase};
+use portia_core::{
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    PenOwner,
+};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Live OS-pipe client that spawns `scripts/portia_qwen_stdio_worker.py` (or any compatible
+/// JSON-over-stdio dumb-tensor worker) and implements [`WorkerTransport`].
+pub struct StdioQwenWorkerClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: Receiver<std::io::Result<String>>,
+    stderr_log: Arc<Mutex<Vec<String>>>,
+    rpc_timeout: Duration,
+    default_capture: CaptureRequest,
+    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
+    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    mounted_cartridge: MountedCartridgeState,
+    trace_file: Option<std::fs::File>,
+    trace_task_id: u64,
+    broken_pipe: bool,
+    pub provenance: RuntimeProvenance,
+}
+
+impl Drop for StdioQwenWorkerClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl StdioQwenWorkerClient {
+    pub fn from_child(
+        mut child: Child,
+        mounted_cartridge: MountedCartridgeState,
+        manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+        provenance: RuntimeProvenance,
+    ) -> Result<Self> {
+        let stdin = child.stdin.take().context("missing child stdin")?;
+        let stdout = child.stdout.take().context("missing child stdout")?;
+        let stderr = child.stderr.take().context("missing child stderr")?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout_rx: spawn_stdout_line_reader(stdout),
+            stderr_log: spawn_stderr_drain(stderr),
+            rpc_timeout: default_worker_rpc_timeout(),
+            default_capture: CaptureRequest::none(),
+            captured_layer_trace: Vec::new(),
+            manifest_mode_grammars,
+            mounted_cartridge,
+            trace_file: None,
+            trace_task_id: 0,
+            broken_pipe: false,
+            provenance,
+        })
+    }
+
+    pub fn spawn_shell(cmd_line: &str) -> Result<Self> {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(cmd_line).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        apply_runtime_ld_library_path(&mut cmd);
+        let child = cmd.spawn().with_context(|| format!("failed to spawn stdio worker {cmd_line:?}"))?;
+        Self::from_child(child, MountedCartridgeState::ShellWorkerAllBanks, BTreeMap::new(), RuntimeProvenance::default())
+    }
+
+    pub fn spawn_argv(
+        program: &str,
+        args: &[String],
+        mounted_cartridge: MountedCartridgeState,
+        manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+        provenance: RuntimeProvenance,
+    ) -> Result<Self> {
+        let env_py_set = std::env::var("PORTIA_PYTHON").ok().is_some_and(|s| !s.trim().is_empty());
+        let resolved_program = if !env_py_set
+            && (program == "python3" || !is_executable_python_candidate(Path::new(program)))
+        {
+            resolve_default_worker_python(args.first().map(Path::new))
+        } else {
+            program.to_string()
+        };
+        let mut cmd = Command::new(&resolved_program);
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        apply_runtime_ld_library_path(&mut cmd);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn stdio worker {resolved_program:?} with args {args:?}"))?;
+        Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)
+    }
+
+    #[must_use]
+    pub const fn mounted_cartridge(&self) -> &MountedCartridgeState { &self.mounted_cartridge }
+    #[must_use]
+    pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool { self.mounted_cartridge.has_manifest_bank(bank) }
+    #[must_use]
+    pub fn resolve_runtime_bank(&self, preferred: CartridgeBank) -> CartridgeBank {
+        self.mounted_cartridge.bank_resolution_policy().resolve(preferred)
+    }
+    #[must_use]
+    pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> { &self.manifest_mode_grammars }
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) { self.rpc_timeout = timeout; }
+    pub fn set_default_capture(&mut self, capture: CaptureRequest) { self.default_capture = capture; }
+    #[must_use]
+    pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] { &self.captured_layer_trace }
+    pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> {
+        std::mem::take(&mut self.captured_layer_trace)
+    }
+    #[must_use]
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_log.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Return `true` when the child worker OS process is still running and its stdio pipes are intact.
+    pub fn is_healthy(&mut self) -> bool {
+        if self.broken_pipe {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.broken_pipe = true;
+                false
+            }
+        }
+    }
+
+    fn send_raw_rpc_on_slot(
+        &mut self,
+        kv_slot: Option<&str>,
+        req: &WorkerRequest,
+    ) -> Result<WorkerResponse> {
+        let mut line = req.to_wire_json_with_slot(kv_slot)?;
+        line.push('\n');
+        if let Err(err) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
+            self.broken_pipe = true;
+            let _ = self.child.kill();
+            bail!("Qwen stdio worker pipe write error: {err}");
+        }
+        let resp_line = match self.stdout_rx.recv_timeout(self.rpc_timeout) {
+            Ok(Ok(s)) => s,
+            Ok(Err(io_err)) => {
+                self.broken_pipe = true;
+                bail!("Qwen stdio worker stdout read error: {io_err}");
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.broken_pipe = true;
+                let _ = self.child.kill();
+                bail!("Qwen stdio worker timed out after {:?} waiting for RPC response", self.rpc_timeout);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.broken_pipe = true;
+                let tail = self.stderr_tail().join("\n");
+                if tail.is_empty() { bail!("Qwen stdio worker closed stdout unexpectedly"); }
+                bail!("Qwen stdio worker closed stdout unexpectedly:\n{tail}");
+            }
+        };
+        serde_json::from_str(resp_line.trim()).with_context(|| format!("invalid JSON from worker: {resp_line:?}"))
+    }
+
+    fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
+        self.send_raw_rpc_on_slot(None, req)
+    }
+
+    pub fn query_stdio_worker_on_slot(
+        &mut self,
+        kv_slot: Option<&str>,
+        req: &WorkerRequest,
+    ) -> Result<WorkerResponse> {
+        let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
+        if let WorkerResponse::Error { message } = &resp { bail!("Qwen stdio worker error: {message}"); }
+        if let WorkerResponse::UnknownOp { op } = &resp { bail!("Qwen stdio worker reported unknown op: {op:?}"); }
+        Ok(resp)
+    }
+
+    pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
+        self.query_stdio_worker_on_slot(None, req)
+    }
+
+    /// Release per-session KV/DeltaNet cache tensors for `kv_slot` on a shared worker process.
+    /// Tolerates `UnknownOp` / `Error` from minimal `--worker-cmd` shell stubs while preserving pipe framing.
+    pub fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        if !self.is_healthy() {
+            return Ok(false);
+        }
+        let req = WorkerRequest::DropKvSlot {
+            kv_slot: kv_slot.to_string(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
+            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(false),
+            other => bail!("unexpected response to drop_kv_slot: {other:?}"),
+        }
+    }
+
+    fn effective_capture<'a>(&'a self, explicit: &'a CaptureRequest) -> &'a CaptureRequest {
+        if explicit.is_empty() { &self.default_capture } else { explicit }
+    }
+}
+
+impl WorkerTransport for StdioQwenWorkerClient {
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy { self.mounted_cartridge.bank_resolution_policy() }
+    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> { self.manifest_mode_grammars.get(&mode).cloned() }
+    fn provenance(&self) -> RuntimeProvenance { self.provenance.clone() }
+
+    fn reset_session(&mut self) -> Result<()> {
+        let _ = self.query_stdio_worker(&WorkerRequest::ResetSession)?;
+        self.captured_layer_trace.clear();
+        Ok(())
+    }
+
+    fn reset_task_state(&mut self) -> Result<()> {
+        match self.send_raw_rpc(&WorkerRequest::ResetTaskState)? {
+            WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
+            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
+            other => bail!("unexpected response to reset_task_state: {other:?}"),
+        }
+    }
+
+    fn prefill(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        chunk: LotlNormalizedWireChunk,
+        kv_disposition: KvPrefillDisposition,
+        capture: &CaptureRequest,
+    ) -> Result<PrefillOutcome> {
+        let eff = self.effective_capture(capture);
+        let fb = eff.layers.first().copied();
+        let req = WorkerRequest::Prefill {
+            bank, pen, text: chunk, reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
+                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
+                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
+                Ok(PrefillOutcome { token_ids, captured_layers: merged, top_token_ids })
+            }
+            other => bail!("expected Prefilled response, got {other:?}"),
+        }
+    }
+
+    fn sample_token(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        phase: RelayPhase,
+        allowed_token_ids: Option<Vec<u32>>,
+        grammar_spec: Option<GrammarCartridgeSpec>,
+    ) -> Result<SampledTokenOutcome> {
+        let req = WorkerRequest::SampleToken { bank, pen, phase, allowed_token_ids, grammar_spec };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::SampledToken { token_id, token_piece, token_ids, top_token_ids } => {
+                let resolved_ids = if token_ids.is_empty() { vec![token_id] } else { token_ids };
+                Ok(SampledTokenOutcome { token_id, token_piece, token_ids: resolved_ids, top_token_ids })
+            }
+            other => bail!("expected SampledToken response, got {other:?}"),
+        }
+    }
+
+    fn consume_token(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        token_id: u32,
+        capture: &CaptureRequest,
+    ) -> Result<ConsumeTokenOutcome> {
+        let eff = self.effective_capture(capture);
+        let fb = eff.layers.first().copied();
+        let req = WorkerRequest::ConsumeToken {
+            bank, pen, token_id, capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::ConsumedToken { token_ids, captured_layers, captured_pre_mlp, top_token_ids }
+            | WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
+                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
+                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
+                Ok(ConsumeTokenOutcome { token_ids, captured_layers: merged, top_token_ids })
+            }
+            other => bail!("expected ConsumedToken response, got {other:?}"),
+        }
+    }
+}

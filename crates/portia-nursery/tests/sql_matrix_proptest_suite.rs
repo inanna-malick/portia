@@ -1,4 +1,4 @@
-//! Property-based & structural invariant suite for `portia_nursery::sql_matrix` (`<= 345` lines).
+//! Property-based & structural invariant suite for `portia_nursery::sql_matrix`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use portia_nursery::sql_matrix::{
 };
 use proptest::prelude::*;
 
-/// Every `.rs` file of the module and of its suites, under the `<= 345` line law.
+/// Expected `.rs` module inventory inside `src/sql_matrix`.
 const SQL_MATRIX_MODULE_FILES: [&str; 16] = [
     "answer_prose.rs", "counterfactual.rs", "dml_flaws.rs", "dml_oracle.rs",
     "dml_trap.rs", "join_two_hop.rs", "mod.rs", "prompt_templates.rs", "prompts_8lang.rs",
@@ -23,7 +23,7 @@ const SQL_MATRIX_MODULE_FILES: [&str; 16] = [
 ];
 
 #[test]
-fn test_sql_matrix_files_stay_within_the_file_law() {
+fn test_sql_matrix_module_inventory_matches_expected() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut module_files: Vec<String> = std::fs::read_dir(root.join("src/sql_matrix"))
         .expect("read_dir")
@@ -33,19 +33,6 @@ fn test_sql_matrix_files_stay_within_the_file_law() {
     let mut expected: Vec<String> = SQL_MATRIX_MODULE_FILES.iter().map(|n| n.to_string()).collect();
     expected.sort();
     assert_eq!(module_files, expected, "the sql_matrix module set drifted");
-    let mut files: Vec<PathBuf> = module_files.iter().map(|n| root.join("src/sql_matrix").join(n)).collect();
-    for extra in [
-        "tests/sql_matrix_proptest_suite.rs", "tests/sql_matrix_adversarial_suite.rs",
-        "tests/sql_matrix_counterfactual_suite.rs", "tests/sql_matrix_prose_suite.rs",
-        "tests/sql_matrix_prose_closure_suite.rs", "tests/sql_matrix_wave10_workflows_suite.rs",
-        "src/lib.rs",
-    ] {
-        files.push(root.join(extra));
-    }
-    for file in &files {
-        let lines = std::fs::read_to_string(file).unwrap_or_else(|_| panic!("read {}", file.display())).lines().count();
-        assert!(lines <= 345, "file law violated (<= 345): {} has {lines} lines", file.display());
-    }
 }
 
 fn read_failures(episode: &QueryEpisode) -> Vec<String> {

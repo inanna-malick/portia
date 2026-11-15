@@ -1,0 +1,307 @@
+//! Calibration capture boundary tags (`CaptureBoundary`), ChatML alternation invariants,
+//! canonical `OrientTrunk` mode-header tokens, and structural payload boundary classification.
+
+use crate::stdio_client::CapturedLayerState;
+use crate::wire::{EpisodeWireSpan, ObservationWireChunk};
+use anyhow::{bail, Result};
+use portia_compiler::wire_layer::LayerMap;
+use portia_core::bpe::{
+    TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
+    TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT,
+    TOKEN_SPACE_WRITE,
+};
+use portia_core::Mode;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Strongly-typed activation capture boundary tag (`"router_decision"`, `"router_background"`,
+/// `"opener"`, `"after_select"`, `"field"`, `"value"`, `"background"`, `"close_0"`, `"close_1"`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaptureBoundary {
+    RouterDecision,
+    RouterBackground,
+    Opener,
+    AfterSelect,
+    Field,
+    Value,
+    Background,
+    CloseTag { subtoken_index: usize },
+}
+
+impl CaptureBoundary {
+    #[must_use]
+    pub fn as_wire_str(&self) -> Cow<'static, str> {
+        match self {
+            Self::RouterDecision => Cow::Borrowed("router_decision"),
+            Self::RouterBackground => Cow::Borrowed("router_background"),
+            Self::Opener => Cow::Borrowed("opener"),
+            Self::AfterSelect => Cow::Borrowed("after_select"),
+            Self::Field => Cow::Borrowed("field"),
+            Self::Value => Cow::Borrowed("value"),
+            Self::Background => Cow::Borrowed("background"),
+            Self::CloseTag { subtoken_index: 0 } => Cow::Borrowed("close_0"),
+            Self::CloseTag { subtoken_index } => Cow::Owned(format!("close_{subtoken_index}")),
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "router_decision" => Some(Self::RouterDecision),
+            "router_background" => Some(Self::RouterBackground),
+            "opener" => Some(Self::Opener),
+            "after_select" => Some(Self::AfterSelect),
+            "field" => Some(Self::Field),
+            "value" => Some(Self::Value),
+            "background" => Some(Self::Background),
+            other => Some(Self::CloseTag {
+                subtoken_index: other.strip_prefix("close_")?.parse::<usize>().ok()?,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureBoundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_wire_str())
+    }
+}
+
+impl Serialize for CaptureBoundary {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.as_wire_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CaptureBoundary {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::from_wire_str(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown CaptureBoundary wire tag {raw:?}"))
+        })
+    }
+}
+
+/// Typed multi-turn calibration history entry replacing flatten-then-rescan ChatML prefix splitting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalibrationHistoryEntry {
+    UserPrompt(String),
+    AssistantTurn {
+        mode: Mode,
+        plan: String,
+        payload: String,
+    },
+    ToolObs(ObservationWireChunk),
+}
+
+impl CalibrationHistoryEntry {
+    #[must_use]
+    pub const fn is_user_role(&self) -> bool {
+        matches!(self, Self::UserPrompt(_) | Self::ToolObs(_))
+    }
+}
+
+/// Validate that `history` starts with `UserPrompt`, strictly alternates `user <-> assistant` roles,
+/// and ends on a `user`-role entry (`UserPrompt` or `ToolObs`) right before the captured assistant turn.
+pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Result<()> {
+    let Some(first) = history.first() else {
+        bail!("calibration history must not be empty");
+    };
+    if !matches!(first, CalibrationHistoryEntry::UserPrompt(_)) {
+        bail!("calibration history must open with `CalibrationHistoryEntry::UserPrompt`");
+    }
+    let mut prev_user = false;
+    for (idx, entry) in history.iter().enumerate() {
+        let is_user = entry.is_user_role();
+        if idx > 0 && is_user == prev_user {
+            let role = if is_user { "user" } else { "assistant" };
+            bail!("calibration history has consecutive {role} entries at index {idx}");
+        }
+        prev_user = is_user;
+    }
+    if !prev_user {
+        bail!("calibration history before assistant turn must end on `UserPrompt` or `ToolObs`");
+    }
+    Ok(())
+}
+
+/// Verify that `prefix_wire` consists exclusively of closed `<|im_start|>{user|assistant}\n...<|im_end|>\n`
+/// blocks with strict alternating `user -> assistant -> user` roles ending on `user`.
+pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
+    const OPEN_TAG: &str = "<|im_start|>";
+    const CLOSE_TAG: &str = "<|im_end|>\n";
+    if prefix_wire.is_empty() {
+        bail!("calibration wire prefix must not be empty");
+    }
+    let mut rest = prefix_wire;
+    let mut prev_role: Option<&str> = None;
+    let mut block_idx = 0usize;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix(OPEN_TAG) else {
+            bail!("calibration wire block {block_idx} does not open with {OPEN_TAG:?}");
+        };
+        let Some((role, after_role)) = after_open.split_once('\n') else {
+            bail!("calibration wire block {block_idx} missing newline after role header");
+        };
+        if !matches!(role, "user" | "assistant") {
+            bail!("calibration wire block {block_idx} has unexpected ChatML role {role:?}");
+        }
+        if block_idx == 0 && role != "user" {
+            bail!("calibration wire must open with a `user` block, got {role:?}");
+        }
+        if prev_role == Some(role) {
+            bail!("calibration wire has consecutive {role:?} ChatML blocks at block {block_idx}");
+        }
+        let Some((_, tail)) = after_role.split_once(CLOSE_TAG) else {
+            bail!("calibration wire block {block_idx} ({role}) missing closing {CLOSE_TAG:?}");
+        };
+        prev_role = Some(role);
+        rest = tail;
+        block_idx += 1;
+    }
+    if prev_role != Some("user") {
+        bail!("calibration wire prefix before assistant turn must end on a `user` block");
+    }
+    Ok(())
+}
+
+/// Exact Qwen3.5 `(token_id, piece)` pairs for `" <MODE>]"` (including closing `]` `tid = 60`!)
+/// consumed under [`portia_core::CartridgeBank::OrientTrunk`].
+#[must_use]
+pub fn canonical_mode_header_tokens_with_pieces(mode: Mode) -> Vec<(u32, &'static str)> {
+    let mut out = match mode {
+        Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
+        Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
+        Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
+        Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
+        Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
+        Mode::Abstain => vec![
+            (TOKEN_SPACE_AB, " AB"),
+            (TOKEN_CONT_ST, "ST"),
+            (TOKEN_CONT_AIN, "AIN"),
+        ],
+    };
+    out.push((TOKEN_CLOSE_BRACKET, "]"));
+    out
+}
+
+/// Whether `Plan:` is generated on-policy or teacher-forced during calibration capture (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalibrationPlanMode {
+    OnPolicy {
+        max_plan_tokens: usize,
+    },
+    TeacherForced {
+        plan_line: String,
+        plan_tokens: Vec<(u32, String)>,
+    },
+}
+
+/// Teacher-forced payload specification (`PreTokenized` token stream or `WireText` resolved via
+/// two separate `LiteralSet` spans so `payload_body` and `\n</close_tag>` never BPE-merge across `\n`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForcedPayloadSpec {
+    PreTokenized {
+        body_tokens: Vec<(u32, String)>,
+        close_tag_tokens: Vec<(u32, String)>,
+    },
+    WireText {
+        payload_body: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterBackgroundStep {
+    pub token_id: u32,
+    pub token_piece: String,
+    pub captured_layers: LayerMap<CapturedLayerState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedPlanStepRow {
+    pub step_index: usize,
+    pub is_close_boundary: bool,
+    pub sampled_token_id: u32,
+    pub target_token_id: u32,
+    pub competitor_token_id: u32,
+    pub top_token_ids: Vec<u32>,
+    pub token_piece: String,
+    pub preceding_layers: LayerMap<CapturedLayerState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedPayloadBoundaryRow {
+    pub boundary: CaptureBoundary,
+    pub position: usize,
+    pub target_token_id: u32,
+    pub competitor_token_id: u32,
+    pub captured_layers: LayerMap<CapturedLayerState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationTurnCapture {
+    pub oracle_mode: Mode,
+    pub generated_plan_line: String,
+    pub router_decision_layers: LayerMap<CapturedLayerState>,
+    pub router_background: Vec<RouterBackgroundStep>,
+    pub plan_rows: Vec<CapturedPlanStepRow>,
+    pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
+    pub full_turn_wire: String,
+    pub spans: [EpisodeWireSpan; 4],
+}
+
+/// Classify structural payload boundary positions across `body_tokens ++ close_tag_tokens`
+/// matching `capture_payload_activations` (`opener`, `after_select`, `field`, `value`, `background`, `close_0..`).
+#[must_use]
+pub fn classify_payload_capture_boundaries(
+    body_tokens: &[(u32, String)],
+    close_tag_tokens: &[(u32, String)],
+) -> BTreeMap<usize, CaptureBoundary> {
+    let mut positions = BTreeMap::new();
+    if body_tokens.is_empty() || close_tag_tokens.is_empty() {
+        return positions;
+    }
+    let full_body: String = body_tokens.iter().map(|(_, p)| p.as_str()).collect();
+    positions.insert(0, CaptureBoundary::Opener);
+    positions.insert(
+        body_tokens.len(),
+        CaptureBoundary::CloseTag { subtoken_index: 0 },
+    );
+    if full_body.trim_start().starts_with('{') && body_tokens.len() > 1 {
+        positions.insert(1, CaptureBoundary::Field);
+        let mut prefix = String::new();
+        for (index, (_, piece)) in body_tokens.iter().enumerate() {
+            if index >= 1 && (prefix.ends_with("\":\"") || prefix.ends_with(": \"")) {
+                positions.insert(index, CaptureBoundary::Value);
+            }
+            prefix.push_str(piece);
+        }
+    } else if body_tokens.len() >= 2 && body_tokens[0].1.trim().eq_ignore_ascii_case("SELECT") {
+        let second = body_tokens[1].1.trim_start();
+        let starts_ident = second
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"' || c == '`');
+        if starts_ident && !second.to_ascii_uppercase().starts_with("COUNT") {
+            positions.insert(1, CaptureBoundary::AfterSelect);
+        }
+        for interior_pos in 2..body_tokens.len() {
+            positions
+                .entry(interior_pos)
+                .or_insert(CaptureBoundary::Background);
+        }
+    }
+    if body_tokens.len() > 3 {
+        positions
+            .entry(body_tokens.len() / 2)
+            .or_insert(CaptureBoundary::Background);
+    }
+    for i in 1..close_tag_tokens.len() {
+        positions.insert(
+            body_tokens.len() + i,
+            CaptureBoundary::CloseTag { subtoken_index: i },
+        );
+    }
+    positions
+}
