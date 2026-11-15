@@ -275,6 +275,7 @@ class _KvSlotState:
     active_ll_matcher: Any = None
     active_grammar_span_key: tuple[str, str] | None = None
     utf8_decoder: codecs.IncrementalDecoder = dataclasses.field(default_factory=_new_utf8_decoder)
+    needs_kv_rebuild: bool = False
 
 
 def _normalize_kv_slot_id(raw_slot: Any) -> str:
@@ -382,20 +383,18 @@ class LiveQwen35Engine:
         use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available()) and env_dev not in ("cpu", "mps")
         use_mps = (env_dev == "mps" or (not use_cuda and env_dev != "cpu")) and bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
         self.device = torch.device("cuda" if use_cuda else ("mps" if use_mps else "cpu"))
-        load_dtype = _resolve_startup_load_dtype(torch)
+        self.load_dtype = _resolve_startup_load_dtype(torch)
 
         self.tokenizer, self.model, loaded_revision, resolved = _load_checkpoint_local_first(
             requested_model=requested_model,
             resolved_model=resolved,
-            load_dtype=load_dtype,
+            load_dtype=self.load_dtype,
             transformers_mod=transformers,
             cached_file_fn=cached_file,
             auto_config_cls=AutoConfig,
             auto_tokenizer_cls=AutoTokenizer,
             auto_model_cls=AutoModelForCausalLM,
         )
-        self.model.to(self.device).eval()
-
         first_mlp = self.model.model.layers[0].mlp
         self.base_intermediate_size, self.d_model = int(first_mlp.gate_proj.weight.shape[0]), int(first_mlp.gate_proj.weight.shape[1])
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
@@ -403,7 +402,17 @@ class LiveQwen35Engine:
         self.active_bank = "Uninitialized"
         self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
         self._active_kv_slot_id: str = "default"
+        self._cached_ll_bitmasks = None
         self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
+        self.runtime_provenance: dict[str, Any] = {}
+
+        try:
+            self.model.to(self.device).eval()
+        except (NotImplementedError, RuntimeError, TypeError):
+            if self.device.type != "mps":
+                raise
+            self._fallback_mps_to_cpu()
+            self.model.eval()
 
         if raw_bundle is not None:
             validate_bundle_tensors(raw_bundle, d_model=self.d_model, base_m=self.base_intermediate_size, num_layers=len(self.model.model.layers))
@@ -415,7 +424,7 @@ class LiveQwen35Engine:
             "cartridge_sha256": hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
             "cartridge_path": str(cpath.resolve()) if cpath else None, "model_mismatch_override": bool(allow_cartridge_model_mismatch),
             "cartridge_mounted": bool(self.cartridges or self.permanent_static_layers), "actual_model_loaded": True,
-            "checkpoint_revision": loaded_revision, "resolved_model_path": str(resolved), "device": str(self.device), "dtype": str(load_dtype),
+            "checkpoint_revision": loaded_revision, "resolved_model_path": str(resolved), "device": str(self.device), "dtype": str(self.load_dtype),
         }
 
     def _ensure_kv_slot_table(self) -> tuple[dict[str, _KvSlotState], str]:
@@ -522,7 +531,7 @@ class LiveQwen35Engine:
         banks = raw_bundle.get("banks", {})
         return [(b, str(l), e) for b, bs in banks.items() if isinstance(bs, dict) for l, e in bs.items() if str(l).isdigit()] if isinstance(banks, dict) else []
 
-    def _widen_mlp_layers(self, base_m: int, added_slots: int) -> None:
+    def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
         torch, nn = self.torch, self.torch.nn
         cur_m = int(self.model.model.layers[0].mlp.gate_proj.weight.shape[0])
         if cur_m >= base_m + added_slots:
@@ -545,6 +554,17 @@ class LiveQwen35Engine:
                     blk_mlp.intermediate_size = m_ext
                 blk_mlp.gate_proj, blk_mlp.up_proj, blk_mlp.down_proj = ng, nu, nd
         self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, m_ext - base_m, m_ext
+        if getattr(self.device, "type", "cpu") in ("mps", "cuda"):
+            self._release_accelerator_cache()
+
+    def _widen_mlp_layers(self, base_m: int, added_slots: int) -> None:
+        try:
+            self._widen_mlp_layers_once(base_m, added_slots)
+        except (NotImplementedError, RuntimeError):
+            if getattr(self.device, "type", "cpu") != "mps":
+                raise
+            self._fallback_mps_to_cpu()
+            self._widen_mlp_layers_once(base_m, added_slots)
 
     def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
         validate_bundle_tensors({**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)}, d_model=self.d_model, base_m=self.base_intermediate_size, num_layers=len(self.model.model.layers))
@@ -612,10 +632,10 @@ class LiveQwen35Engine:
         self.active_ll_matcher, self._active_grammar_span_key = None, None
 
     def reset_session(self) -> None:
-        self.past_key_values, self.last_logits = None, None
-        self.session_token_ids.clear()
-        if (last_cap := getattr(self, "_last_captured_layers", None)) is not None:
-            last_cap.clear()
+        slot = self._current_slot()
+        slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
+        slot.session_token_ids.clear()
+        slot.last_captured_layers.clear()
         self.reset_task_execution_state()
         self._mount_bank("Base")
         self._release_accelerator_cache()
@@ -623,34 +643,99 @@ class LiveQwen35Engine:
     def close(self) -> None:
         slots, _ = self._ensure_kv_slot_table()
         for slot in slots.values():
-            slot.past_key_values, slot.last_logits, slot.active_ll_matcher = None, None, None
+            slot.past_key_values, slot.last_logits, slot.active_ll_matcher, slot.needs_kv_rebuild = None, None, None, False
             slot.session_token_ids.clear()
             slot.last_step_token_ids.clear()
             slot.last_captured_layers.clear()
         slots.clear()
+        self._cached_ll_bitmasks = None
         try: self.model.to("cpu")
         except Exception: pass
-        gc.collect()
+        self._release_accelerator_cache()
+
+    def _infer_current_load_dtype(self) -> Any:
+        if (dt := getattr(self, "load_dtype", None)) is not None:
+            return dt
+        layers = getattr(getattr(getattr(self, "model", None), "model", None), "layers", None)
+        if layers:
+            gw = getattr(getattr(layers[0], "mlp", None), "gate_proj", None)
+            if gw is not None and hasattr(gw, "weight") and hasattr(gw.weight, "dtype"):
+                return gw.weight.dtype
+        return _resolve_startup_load_dtype(self.torch)
+
+    def _iter_all_slot_entry_dicts(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for entries in (getattr(self, "permanent_static_layers", None) or {}).values():
+            for s in (entries if isinstance(entries, list) else [entries]):
+                if isinstance(s, dict):
+                    out.append(s)
+        for layer_map in (getattr(self, "cartridges", None) or {}).values():
+            if not isinstance(layer_map, dict):
+                continue
+            for entries in layer_map.values():
+                for s in (entries if isinstance(entries, list) else [entries]):
+                    if isinstance(s, dict):
+                        out.append(s)
+        return out
+
+    def _sync_cached_cartridge_tensors(self, dev: Any, dtype: Any) -> None:
+        for s in self._iter_all_slot_entry_dicts():
+            for k in ("w_gate", "w_up", "w_down"):
+                v = s.get(k)
+                if isinstance(v, self.torch.Tensor) and (v.device != dev or v.dtype != dtype or not v.is_contiguous()):
+                    s[k] = v.detach().to(device=dev, dtype=dtype).contiguous()
+
+    def _fallback_mps_to_cpu(self) -> None:
+        cpu_dev = self.torch.device("cpu")
+        preferred_dtype = self._infer_current_load_dtype()
+        target_dtype = preferred_dtype
+        if hasattr(self.model, "to"):
+            try:
+                self.model.to(cpu_dev, dtype=target_dtype)
+            except (NotImplementedError, RuntimeError, TypeError):
+                target_dtype = self.torch.float32
+                self.model.to(cpu_dev, dtype=target_dtype)
+        self.device = cpu_dev
+        self.load_dtype = target_dtype
+        self.active_bank = "Uninitialized"
+        self._cached_ll_bitmasks = None
+        self._sync_cached_cartridge_tensors(cpu_dev, target_dtype)
+        slots, _ = self._ensure_kv_slot_table()
+        for st in slots.values():
+            had_kv_or_tokens = st.past_key_values is not None or bool(st.session_token_ids)
+            st.past_key_values = None
+            st.needs_kv_rebuild = bool(had_kv_or_tokens and st.session_token_ids)
+            if st.last_logits is not None and hasattr(st.last_logits, "detach"):
+                logit_dt = st.last_logits.dtype if getattr(st.last_logits, "dtype", None) in (target_dtype, self.torch.float32) else self.torch.float32
+                try:
+                    st.last_logits = st.last_logits.detach().to(cpu_dev, dtype=logit_dt)
+                except (NotImplementedError, RuntimeError, TypeError):
+                    st.last_logits = st.last_logits.detach().to(cpu_dev, dtype=self.torch.float32)
+        if isinstance(prov := getattr(self, "runtime_provenance", None), dict):
+            prov["device"] = str(cpu_dev)
+            prov["dtype"] = str(target_dtype)
+        self._release_accelerator_cache()
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
         mlp = self.model.model.layers[int(layer_idx)].mlp
-        dtype = mlp.gate_proj.weight.dtype
+        gw = mlp.gate_proj.weight
+        dtype, dev = gw.dtype, gw.device
         for s in (slot_entries if isinstance(slot_entries, list) else [slot_entries]):
             lo, hi = int(s["slot_lo"]), int(s["slot_hi"])
             for k in ("w_gate", "w_up", "w_down"):
-                if not isinstance(v := s[k], self.torch.Tensor) or v.device != self.device or v.dtype != dtype:
-                    s[k] = self.torch.as_tensor(v, dtype=dtype, device=self.device).contiguous()
+                v = s[k]
+                if isinstance(v, self.torch.Tensor):
+                    if v.device != dev or v.dtype != dtype or not v.is_contiguous():
+                        s[k] = v.detach().to(device=dev, dtype=dtype).contiguous()
+                else:
+                    s[k] = self.torch.tensor(v, dtype=self.torch.float32, device="cpu").to(dtype=dtype).to(device=dev).contiguous()
             mlp.gate_proj.weight[lo:hi].copy_(s["w_gate"])
             mlp.up_proj.weight[lo:hi].copy_(s["w_up"])
             mlp.down_proj.weight[:, lo:hi].copy_(s["w_down"])
 
     active_bank_name = property(lambda self: self.active_bank, lambda self, v: setattr(self, "active_bank", v))
 
-    def _mount_bank(self, bank: Any) -> None:
-        bank_key = resolve_fallback_bank_key(bank, self.cartridges)
-        if bank_key == self.active_bank:
-            return
-        self.active_bank = bank_key
+    def _apply_bank_weights(self, bank_key: str) -> None:
         lo, hi = self.base_intermediate_size, self.extended_intermediate_size
         with self.torch.no_grad():
             if hi > lo:
@@ -664,6 +749,19 @@ class LiveQwen35Engine:
             if bank_key != "Base":
                 for l_str, entries in self.cartridges.get(bank_key, {}).items():
                     self._copy_slot_entries(int(l_str), entries)
+
+    def _mount_bank(self, bank: Any) -> None:
+        bank_key = resolve_fallback_bank_key(bank, self.cartridges)
+        if bank_key == self.active_bank:
+            return
+        try:
+            self._apply_bank_weights(bank_key)
+        except (NotImplementedError, RuntimeError):
+            if getattr(self.device, "type", "cpu") != "mps":
+                raise
+            self._fallback_mps_to_cpu()
+            self._apply_bank_weights(bank_key)
+        self.active_bank = bank_key
 
     def capture_layers_during(self, layers: list[int], capture_residual: bool, fn_call: Any) -> tuple[Any, dict[str, dict[str, list[float]]]]:
         if (last_cap := getattr(self, "_last_captured_layers", None)) is not None:
@@ -702,26 +800,38 @@ class LiveQwen35Engine:
         tok = getattr(self, "tokenizer", None)
         limit = min(vocab_sz, tok_len) if (tok_len := len(tok) if tok is not None and hasattr(tok, "__len__") else vocab_sz) > 0 else vocab_sz
         k_eff = min(int(k), limit)
-        return [int(t) for t in self.torch.topk(logits[:limit].detach().float(), k_eff).indices.cpu().tolist()] if k_eff > 0 else []
+        if k_eff <= 0:
+            return []
+        vec = logits[:limit].detach()
+        vec = vec.float() if getattr(vec.device, "type", "cpu") == "cuda" else vec.to("cpu", dtype=self.torch.float32)
+        return [int(t) for t in self.torch.topk(vec, k_eff).indices.cpu().tolist()]
 
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
+        self._mount_bank(bank)
+        slot = self._current_slot()
+        step_ids = list(slot.session_token_ids) if (slot.needs_kv_rebuild and slot.past_key_values is None and slot.session_token_ids) else list(ids)
         with self.torch.no_grad():
             try:
-                out = self.model(input_ids=self.torch.tensor([ids], dtype=self.torch.long, device=self.device), past_key_values=self.past_key_values, use_cache=True, logits_to_keep=1)
+                out = self.model(
+                    input_ids=self.torch.tensor([step_ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=slot.past_key_values,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
             except (NotImplementedError, RuntimeError):
-                if self.device.type != "mps":
+                if getattr(self.device, "type", "cpu") != "mps":
                     raise
-                slots, _ = self._ensure_kv_slot_table()
-                for st in slots.values():
-                    st.past_key_values = None
-                    if st.last_logits is not None:
-                        st.last_logits = st.last_logits.detach().to("cpu", dtype=self.torch.float32)
-                self._cached_ll_bitmasks = None
-                self.model.to("cpu", dtype=self.torch.float32)
-                self.device, self.active_bank = self.torch.device("cpu"), "Uninitialized"
+                self._fallback_mps_to_cpu()
                 self._mount_bank(bank)
-                out = self.model(input_ids=self.torch.tensor([self.session_token_ids], dtype=self.torch.long, device=self.device), use_cache=True, logits_to_keep=1)
-        self.past_key_values, self.last_logits = out.past_key_values, out.logits[0, -1, :]
+                replay_ids = list(slot.session_token_ids) if slot.session_token_ids else list(ids)
+                out = self.model(
+                    input_ids=self.torch.tensor([replay_ids], dtype=self.torch.long, device=self.device),
+                    past_key_values=None,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+        slot.needs_kv_rebuild = False
+        slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
 
     def prefill(self, bank: Any, _pen: str = "HarnessPen", text: str = "", *, reset_kv: bool = False) -> list[int]:
         del _pen
@@ -729,8 +839,9 @@ class LiveQwen35Engine:
         self._utf8_incremental_decoder().reset()
         self._mount_bank(bank)
         if bool(reset_kv):
-            self.past_key_values = None
-            self.session_token_ids.clear()
+            slot = self._current_slot()
+            slot.past_key_values, slot.needs_kv_rebuild = None, False
+            slot.session_token_ids.clear()
         ids = [int(i) for i in self.tokenizer.encode(text, add_special_tokens=False)]
         if ids:
             self.session_token_ids.extend(ids)
@@ -738,14 +849,38 @@ class LiveQwen35Engine:
         return ids
 
     def _get_ll_bitmask_buffers(self, vocab_sz: int, dev: Any) -> tuple[Any, Any | None]:
-        if (cached := getattr(self, "_cached_ll_bitmasks", None)) is not None and cached[:2] == (vocab_sz, str(dev)):
+        dev_type = getattr(dev, "type", "cpu")
+        use_cuda = dev_type == "cuda" and bool(getattr(self.torch, "cuda", None) and self.torch.cuda.is_available())
+        cache_key = (int(vocab_sz), str(dev) if use_cuda else "cpu")
+        if (cached := getattr(self, "_cached_ll_bitmasks", None)) is not None and cached[:2] == cache_key:
             return cached[2], cached[3]
-        cpu_mask = llguidance.torch.allocate_token_bitmask(1, vocab_sz)
-        if getattr(dev, "type", "") == "cuda" and self.torch.cuda.is_available():
-            cpu_mask = cpu_mask.pin_memory()
-        gpu_mask = self.torch.empty_like(cpu_mask, device=dev) if getattr(dev, "type", "cpu") != "cpu" else None
-        self._cached_ll_bitmasks = (vocab_sz, str(dev), cpu_mask, gpu_mask)
+        cpu_mask = llguidance.torch.allocate_token_bitmask(1, int(vocab_sz))
+        if use_cuda and hasattr(cpu_mask, "is_pinned") and not cpu_mask.is_pinned():
+            try:
+                cpu_mask = cpu_mask.pin_memory()
+            except RuntimeError:
+                pass
+        gpu_mask = self.torch.empty_like(cpu_mask, device=dev) if use_cuda else None
+        self._cached_ll_bitmasks = (*cache_key, cpu_mask, gpu_mask)
         return cpu_mask, gpu_mask
+
+    def _apply_ll_bitmask(self, matcher: Any, logits: Any) -> Any:
+        if llguidance is None:
+            raise RuntimeError("llguidance is required when active_ll_matcher is mounted")
+        ll_tok = self._ensure_ll_tokenizer()
+        vocab_sz = int(getattr(ll_tok, "vocab_size", logits.shape[-1]))
+        cpu_mask, gpu_mask = self._get_ll_bitmask_buffers(vocab_sz, logits.device)
+        llguidance.torch.fill_next_token_bitmask(matcher, cpu_mask, 0)
+        if gpu_mask is not None and getattr(logits.device, "type", "cpu") == "cuda":
+            try:
+                gpu_mask.copy_(cpu_mask, non_blocking=True)
+                llguidance.torch.apply_token_bitmask_inplace(logits, gpu_mask)
+                return logits
+            except (NotImplementedError, RuntimeError):
+                pass
+        logits_cpu = logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        llguidance.torch.apply_token_bitmask_inplace(logits_cpu, cpu_mask)
+        return logits_cpu
 
     def sample_token(
         self, bank: Any, _pen: str = "PayloadPen", phase: str = "PayloadBody", allowed_token_ids: list[int] | None = None,
@@ -764,18 +899,13 @@ class LiveQwen35Engine:
         elif grammar_spec is not None:
             self.mount_grammar_cartridge(grammar_spec)
         self._mount_bank(bank)
-        logits = self.last_logits.clone() if self.last_logits.device.type == "cuda" else self.last_logits.detach().float().cpu()
+        logits = (
+            self.last_logits.detach().float().clone()
+            if getattr(self.last_logits.device, "type", "cpu") == "cuda"
+            else self.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+        )
         if (matcher := getattr(self, "active_ll_matcher", None)) is not None:
-            if llguidance is None:
-                raise RuntimeError("llguidance is required when active_ll_matcher is mounted")
-            ll_tok = self._ensure_ll_tokenizer()
-            cpu_mask, gpu_mask = self._get_ll_bitmask_buffers(int(getattr(ll_tok, "vocab_size", logits.shape[-1])), logits.device)
-            llguidance.torch.fill_next_token_bitmask(matcher, cpu_mask, 0)
-            if gpu_mask is not None:
-                gpu_mask.copy_(cpu_mask, non_blocking=True)
-                llguidance.torch.apply_token_bitmask_inplace(logits, gpu_mask)
-            else:
-                llguidance.torch.apply_token_bitmask_inplace(logits, cpu_mask)
+            logits = self._apply_ll_bitmask(matcher, logits)
         elif allowed_token_ids is not None:
             if not (valid_tids := [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]):
                 raise ValueError("Empty allowed token set after applying generation constraints")
