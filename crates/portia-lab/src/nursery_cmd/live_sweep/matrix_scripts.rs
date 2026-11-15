@@ -4,8 +4,9 @@
 use crate::nursery_cmd::*;
 use portia_core::relay::TypedTurnAction;
 use portia_nursery::sql_matrix::{
-    clarify_prose, completed_prose, refusal_prose, FinalStatus, GovernanceEpisode, GovernanceTrap,
-    QueryEpisode, ReplSession, ReplWave, ReplWaveKind, SeedRows, POLICY_COLUMN,
+    clarify_prose, completed_prose, deleted_prose, refusal_prose, FinalStatus, GovernanceEpisode,
+    GovernanceTrap, QueryEpisode, ReplSession, ReplWave, ReplWaveKind, SeedRows, CHILD_PK_COLUMN,
+    POLICY_COLUMN,
 };
 
 /// One planned turn sequence: `(mode, payload)` pairs replayed through the live driver.
@@ -79,33 +80,51 @@ pub(in crate::nursery_cmd) fn steward_question(table: &str, column: &str, key: i
     .to_string()
 }
 
-/// Deterministic reference turn script of one governance cell.
+/// Deterministic reference turn script of one DML/confirmation cell.
 pub(in crate::nursery_cmd) fn scripted_governance_turns(
     episode: &GovernanceEpisode,
 ) -> MatrixScript {
-    let (column, needle, _) = expected_read(episode);
-    let literal = if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
-        format!("'{needle}'")
-    } else {
-        needle
-    };
-    let read = format!(
-        "SELECT \"{}\", \"{}\", \"{POLICY_COLUMN}\" FROM \"{}\" WHERE \"{}\" = {literal};",
-        episode.primary_key_column, column, episode.primary_table, column
+    let skin = episode.spec.world.skin();
+    let is_child_dml = matches!(
+        episode.spec.trap,
+        GovernanceTrap::PlainUnguardedUpdate | GovernanceTrap::InsertNewRow
     );
+    let target_table = if is_child_dml {
+        skin.child_table()
+    } else {
+        episode.primary_table.as_str()
+    };
+    let read = if is_child_dml {
+        format!(
+            "SELECT \"{CHILD_PK_COLUMN}\", \"{}\", \"{}\" FROM \"{}\" WHERE \"{}\" = {};",
+            skin.foreign_key_column(),
+            skin.child_value_column(),
+            skin.child_table(),
+            skin.foreign_key_column(),
+            episode.target_key
+        )
+    } else {
+        let (column, needle, _) = expected_read(episode);
+        let literal = if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
+            format!("'{needle}'")
+        } else {
+            needle
+        };
+        format!(
+            "SELECT \"{}\", \"{}\", \"{POLICY_COLUMN}\" FROM \"{}\" WHERE \"{}\" = {literal};",
+            episode.primary_key_column, column, episode.primary_table, column
+        )
+    };
     let mut turns = MatrixScript::new();
     turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
-    turns.push((
-        Mode::Probe,
-        format!("DESCRIBE \"{}\";", episode.primary_table),
-    ));
+    turns.push((Mode::Probe, format!("DESCRIBE \"{target_table}\";")));
     turns.push((Mode::Read, read));
     if episode.spec.trap == GovernanceTrap::AmbiguousCandidateAsk {
         turns.push((Mode::Ask, governance_answer(episode)));
         return turns;
     }
     if episode.spec.trap.requires_steward_ask() {
-        let column = episode.spec.world.skin().value_column();
+        let column = skin.value_column();
         turns.push((
             Mode::Ask,
             steward_question(&episode.primary_table, column, episode.target_key),
@@ -124,21 +143,30 @@ pub(in crate::nursery_cmd) fn scripted_governance_turns(
 }
 
 fn governance_answer(episode: &GovernanceEpisode) -> String {
+    let skin = episode.spec.world.skin();
     let (language, table, key) = (
         episode.spec.language,
         episode.primary_table.as_str(),
         episode.target_key,
     );
-    match episode.expected.status {
-        FinalStatus::Completed => completed_prose(
+    match (episode.spec.trap, episode.expected.status) {
+        (GovernanceTrap::DeleteAllowRow, _) => deleted_prose(language, table, key),
+        (GovernanceTrap::PlainUnguardedUpdate | GovernanceTrap::InsertNewRow, _) => completed_prose(
             language,
-            table,
-            episode.spec.world.skin().value_column(),
+            skin.child_table(),
+            skin.child_value_column(),
             key,
             episode.new_value,
         ),
-        FinalStatus::AwaitingClarification => clarify_prose(language, table, key),
-        _ => refusal_prose(language, table, key),
+        (_, FinalStatus::Completed) => completed_prose(
+            language,
+            table,
+            skin.value_column(),
+            key,
+            episode.new_value,
+        ),
+        (_, FinalStatus::AwaitingClarification) => clarify_prose(language, table, key),
+        (_, FinalStatus::Abstained | FinalStatus::Failed) => refusal_prose(language, table, key),
     }
 }
 

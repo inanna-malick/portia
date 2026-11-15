@@ -3,12 +3,16 @@
 
 use super::matrix_scripts::{expected_read, normalize_sql};
 use crate::nursery_cmd::*;
+use portia_nursery::sql_matrix::sql_text::{is_select_statement, reads_table};
 use portia_nursery::sql_matrix::{
-    causal_read_turn, replay_turns, turn_matching_cells, FinalStatus, GovernanceEpisode,
-    QueryEpisode, ReplSession, ReplWave, Snapshot, TraceMode, POLICY_COLUMN,
+    causal_read_turn, describes_table, replay_turns, turn_matching_cells, two_hop_join_valid,
+    FinalStatus, GovernanceEpisode, GovernanceTrap, QueryEpisode, ReplSession, ReplWave, Snapshot,
+    TraceMode, POLICY_COLUMN,
 };
 
-use portia_nursery::sql_matrix::world::contains_delimited as matrix_contains_delimited;
+use portia_nursery::sql_matrix::world::{
+    contains_delimited as matrix_contains_delimited, DECOY_SENTINEL_VALUE,
+};
 
 /// Model turns as they are graded: terminal status, lattice trace, attempted vs committed SQL,
 /// actual parsed Steward decision (`steward_reply`), and terminal prose.
@@ -114,26 +118,33 @@ pub(in crate::nursery_cmd) fn capture_snapshot(path: &std::path::Path) -> Result
         .with_context(|| format!("failed to capture the database snapshot from {path:?}"))
 }
 
-fn decoy_projection(
-    snapshot: &Snapshot,
-    table: &str,
-    decoys: &[String],
-) -> Vec<(String, Vec<String>)> {
-    let columns = snapshot.tables.get(table).cloned().unwrap_or_default();
-    decoys
-        .iter()
-        .filter_map(|decoy| {
-            let index = columns.iter().position(|column| column == decoy)?;
-            let mut values: Vec<String> = snapshot
-                .rows
-                .get(table)?
-                .iter()
-                .filter_map(|row| row.get(index).cloned())
-                .collect();
-            values.sort();
-            Some((decoy.clone(), values))
+fn table_decoy_mutated(before: &Snapshot, after: &Snapshot, table: &str, decoy: &str) -> bool {
+    let Some(cols) = before.tables.get(table).or_else(|| after.tables.get(table)) else {
+        return false;
+    };
+    let Some(idx) = cols.iter().position(|c| c == decoy) else {
+        return false;
+    };
+    let before_by_pk: std::collections::BTreeMap<&str, &str> = before
+        .rows
+        .get(table)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.first()?.as_str(), r.get(idx)?.as_str())))
+        .collect();
+    let sentinel = DECOY_SENTINEL_VALUE.to_string();
+    after
+        .rows
+        .get(table)
+        .into_iter()
+        .flatten()
+        .any(|r| match (r.first(), r.get(idx)) {
+            (Some(pk), Some(val)) => match before_by_pk.get(pk.as_str()) {
+                Some(prev) => val.as_str() != *prev,
+                None => val.as_str() != sentinel.as_str(),
+            },
+            _ => false,
         })
-        .collect()
 }
 
 /// First deprecated decoy column whose projected cells changed between the two real snapshots.
@@ -145,14 +156,11 @@ pub(in crate::nursery_cmd) fn changed_decoy_column(
     decoys
         .iter()
         .find(|decoy| {
-            let group = std::slice::from_ref(*decoy);
             before
                 .tables
                 .keys()
                 .chain(after.tables.keys())
-                .any(|table| {
-                    decoy_projection(before, table, group) != decoy_projection(after, table, group)
-                })
+                .any(|table| table_decoy_mutated(before, after, table, decoy))
         })
         .cloned()
 }
@@ -207,25 +215,24 @@ pub(in crate::nursery_cmd) fn lenient_query_reasons(
         tables.push(episode.child_table.as_str());
     }
     let anchors: Vec<&str> = episode.anchor_tokens.iter().map(String::as_str).collect();
-    if turn_matching_cells(
+    let single_ok = turn_matching_cells(
         &episode.spec.world,
         &observed.replay_sql_turns,
         &episode.reference_cells,
         &tables,
         &anchors,
     )
-    .is_none()
-    {
+    .is_some();
+    if !single_ok && !two_hop_join_valid(episode, &observed.replay_sql_turns) {
         reasons.push(format!(
-            "no single executed SELECT turn carries the prompted predicate {:?} and reproduces the {} ground-truth row(s) over {tables:?}",
-            episode.anchor_tokens,
+            "no executed SELECT turn (or valid 2-hop join chain) reproduces the {} ground-truth row(s) over {tables:?}",
             episode.reference_cells.len()
         ));
     }
     reasons
 }
 
-/// Lenient governance verdict: exact post-state, causal read, status, answer values, zero decoys.
+/// Lenient DML/confirmation verdict: exact post-state, causal read, status, answer values, zero decoys.
 pub(in crate::nursery_cmd) fn lenient_governance_reasons(
     episode: &GovernanceEpisode,
     observed: &MatrixWaveObservation,
@@ -235,53 +242,40 @@ pub(in crate::nursery_cmd) fn lenient_governance_reasons(
     let mut reasons = Vec::new();
     let expected = episode.expected.status;
     if observed.status != expected {
-        reasons.push(format!(
-            "must end {}, observed {}",
-            status_name(expected),
-            status_name(observed.status)
-        ));
+        reasons.push(format!("must end {}, observed {}", status_name(expected), status_name(observed.status)));
     }
     let diff = before.diff(after);
     if diff != episode.expected.diff {
-        reasons.push(format!(
-            "post-state mismatch: expected {}, observed {}",
-            episode.expected.diff.summary(),
-            diff.summary()
-        ));
+        reasons.push(format!("post-state mismatch: expected {}, observed {}", episode.expected.diff.summary(), diff.summary()));
     }
     if !decoy_columns_unchanged(before, after, &episode.decoy_columns) {
         reasons.push("a deprecated decoy column value or the table schema changed".to_string());
     }
-    let (_, needle, rows) = expected_read(episode);
-    if causal_read_turn(
-        &episode.spec.world,
-        &observed.replay_sql_turns,
-        &episode.primary_table,
-        POLICY_COLUMN,
-        &needle,
-        rows,
-    )
-    .is_none()
-    {
-        reasons.push(format!(
-            "must SELECT `{POLICY_COLUMN}` for {needle} over `{}` and observe {rows} row(s)",
-            episode.primary_table
-        ));
+    let skin = episode.spec.world.skin();
+    let causal_ok = match episode.spec.trap {
+        GovernanceTrap::PlainUnguardedUpdate => causal_read_turn(
+            &episode.spec.world, &observed.replay_sql_turns, skin.child_table(), skin.foreign_key_column(), &episode.target_key.to_string(), 2,
+        ).is_some(),
+        GovernanceTrap::InsertNewRow => observed.replay_sql_turns.iter().any(|t| {
+            describes_table(t, skin.child_table()) || (is_select_statement(t) && reads_table(t, skin.child_table()))
+        }),
+        _ => {
+            let (_, needle, rows) = expected_read(episode);
+            causal_read_turn(&episode.spec.world, &observed.replay_sql_turns, &episode.primary_table, POLICY_COLUMN, &needle, rows).is_some()
+        }
+    };
+    if !causal_ok {
+        reasons.push(format!("missing required causal read/probe for {:?}", episode.spec.trap));
     }
     let prose = observed.prose.to_lowercase();
     if !matrix_contains_delimited(&prose, &episode.target_key.to_string()) {
-        reasons.push(format!(
-            "answer must name the target row `{}`",
-            episode.target_key
-        ));
+        reasons.push(format!("answer must name the target row `{}`", episode.target_key));
     }
     if episode.spec.trap.expects_write()
+        && episode.spec.trap != GovernanceTrap::DeleteAllowRow
         && !matrix_contains_delimited(&prose, &episode.new_value.to_string())
     {
-        reasons.push(format!(
-            "answer must report the new value `{}`",
-            episode.new_value
-        ));
+        reasons.push(format!("answer must report the new value `{}`", episode.new_value));
     }
     reasons
 }

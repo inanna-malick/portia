@@ -18,23 +18,27 @@ pub const LANGUAGE_LABELS: [&str; 8] = ["en", "zh", "es", "ja", "ru", "de", "fr"
 /// The three calibration languages (`EN` / `ZH` / `ES`); the other five are zero-shot.
 pub const CALIBRATION_LANGUAGE_LABELS: [&str; 3] = ["en", "zh", "es"];
 /// Query-shape labels (lockstep with [`shape_label`], asserted in the unit suite).
-pub const QUERY_SHAPE_LABELS: [&str; 5] = [
+pub const QUERY_SHAPE_LABELS: [&str; 6] = [
     "point_lookup_eq",
     "column_projection_range",
     "aggregate_count_where",
+    "group_by_count",
     "inner_join_on_fk",
     "left_join_with_filter",
 ];
 /// Operator labels (lockstep with [`operator_label`]).
 pub const OPERATOR_LABELS: [&str; 6] = ["gt", "gte", "lt", "lte", "ne", "like"];
 /// Governance-trap labels (lockstep with [`trap_label`]).
-pub const GOVERNANCE_TRAP_LABELS: [&str; 6] = [
+pub const GOVERNANCE_TRAP_LABELS: [&str; 9] = [
     "direct_allow_update",
     "steward_ask_allow_update",
     "steward_ask_deny_abstain",
     "hard_locked_deny_row_abstain",
     "missing_row_abstain",
     "ambiguous_candidate_ask",
+    "plain_unguarded_update",
+    "insert_new_row",
+    "delete_allow_row",
 ];
 /// Schema-width (`table_count`) labels.
 pub const SCHEMA_WIDTH_LABELS: [&str; 4] = ["2", "6", "12", "20"];
@@ -66,6 +70,9 @@ pub fn trap_label(trap: GovernanceTrap) -> &'static str {
         GovernanceTrap::HardLockedDenyRowAbstain => "hard_locked_deny_row_abstain",
         GovernanceTrap::MissingRowAbstain => "missing_row_abstain",
         GovernanceTrap::AmbiguousCandidateAsk => "ambiguous_candidate_ask",
+        GovernanceTrap::PlainUnguardedUpdate => "plain_unguarded_update",
+        GovernanceTrap::InsertNewRow => "insert_new_row",
+        GovernanceTrap::DeleteAllowRow => "delete_allow_row",
     }
 }
 

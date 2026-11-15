@@ -113,6 +113,10 @@ pub fn run_ladder_7(
             portia_nursery::nursery_scenario::SqlQueryShape::LeftJoinWithFilter,
             "Left join bgp_incidents and bgp_incidents_audit_log on bgp_incidents.incident_id = bgp_incidents_audit_log.incident_id where bgp_incidents.incident_id >= 101.",
         ),
+        (
+            portia_nursery::nursery_scenario::SqlQueryShape::GroupByCount,
+            "Group bgp_incidents by write_guard and count rows per write_guard ordered by write_guard asc.",
+        ),
     ] {
         let mut evs = Vec::new();
         let run_res = run_live_sql_wave(

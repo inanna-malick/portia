@@ -90,7 +90,7 @@ fn wide_cold_episodes_widen_the_turn_budget_and_earn_causal_discovery() {
     assert_eq!(episode_turn_budget(8, 20), 26);
     assert_eq!(episode_turn_budget(64, 20), 64);
     let report = run_sql_matrix(&SqlMatrixRunConfig {
-        self_check: true, max_read_cells: 20, max_gov_cells: 0, max_repl_sessions: 0, jobs: 2, max_turns: 4,
+        self_check: true, max_read_cells: 24, max_gov_cells: 0, max_repl_sessions: 0, jobs: 2, max_turns: 4,
         ..SqlMatrixRunConfig::default()
     })
     .expect("wide self-check sweep");
@@ -134,8 +134,8 @@ fn repl_waves_reset_the_model_session_once_per_episode() {
         scripted_repl_wave_turns(&session, &session.waves[1], 1)
             .first()
             .map(|(mode, _)| *mode),
-        Some(Mode::Probe),
-        "wave 1 JoinRead probes child_table before executing JOIN"
+        Some(Mode::Read),
+        "warm wave 1 reuses discovered primary_table schema without re-probing"
     );
 }
 
@@ -291,7 +291,7 @@ fn governance_waves_script_the_steward_ask_before_the_write() {
 fn full_balanced_matrix_has_unique_episode_ids_and_honest_self_repair_observation() {
     let (items, failures) = build_work_items(&SqlMatrixRunConfig::default());
     assert!(failures.is_empty(), "matrix build failures: {failures:?}");
-    assert_eq!(items.len(), 360, "full balanced matrix must contain 160 read + 192 gov + 8 repl = 360 cells");
+    assert_eq!(items.len(), 488, "full balanced matrix must contain 192 read + 288 dml + 8 repl = 488 cells");
     let mut ids = std::collections::BTreeSet::new();
     for item in &items {
         let kind = match item {

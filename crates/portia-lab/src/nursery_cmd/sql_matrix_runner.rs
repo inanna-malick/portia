@@ -40,9 +40,9 @@ use std::time::Instant;
 pub const DEFAULT_SQL_MATRIX_SEED: u64 = 20_261_113;
 /// Default per-episode turn horizon (widened to `table_count + 6` on wide cold schemas).
 pub const DEFAULT_SQL_MATRIX_MAX_TURNS: usize = 8;
-/// `--self-check` CPU smoke footprint: a stratified `20 read + 24 governance + 2 REPL` slice, i.e.
+/// `--self-check` CPU smoke footprint: a stratified `24 read + 36 DML/confirm + 2 REPL` slice, i.e.
 /// every `(shape | trap) × schema width` stratum with a rotating prompt language on CPU only.
-pub const SELF_CHECK_LIMITS: (usize, usize, usize) = (20, 24, 2);
+pub const SELF_CHECK_LIMITS: (usize, usize, usize) = (24, 36, 2);
 
 /// One `portia-lab sql-matrix` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
