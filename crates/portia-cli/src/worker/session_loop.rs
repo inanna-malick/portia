@@ -1,5 +1,5 @@
 //! Prompt-blind (`∀prompt`) OODA coroutine loops driving [`EpistemicDomainEnv`] and
-//! [`LiveSqliteDailyDriver`] over OS pipes against [`StdioQwenWorkerClient`].
+//! [`LiveSqlSessionDriver`] over OS pipes against [`StdioQwenWorkerClient`].
 
 use super::protocol::format_observation_wire_chunk;
 use super::spawn::StdioQwenWorkerClient;
@@ -9,7 +9,7 @@ use super::summary::{
 };
 use crate::driver::{
     AskInteractionMode, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
-    LiveSqliteDailyDriver,
+    LiveSqlSessionDriver,
 };
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use anyhow::{bail, Result};
@@ -19,9 +19,9 @@ use portia_core::{
 };
 use std::collections::BTreeMap;
 
-/// Run a complete multi-turn session connecting [`StdioQwenWorkerClient`] and [`LiveSqliteDailyDriver`].
+/// Run a complete multi-turn session connecting [`StdioQwenWorkerClient`] and [`LiveSqlSessionDriver`].
 pub fn run_live_worker_session(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -33,7 +33,7 @@ pub fn run_live_worker_session(
 /// Run a complete multi-turn session while optionally populating a [`TwoPaneTuiState`]
 /// with every prefill envelope, `PenSpanRecord`, cartridge switch, and `<tool_response>`.
 pub fn run_live_worker_session_with_tui(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -56,7 +56,7 @@ pub fn run_live_worker_session_with_tui(
 /// Run a multi-turn session appending each completed turn to `transcript_events` immediately,
 /// resetting the worker's `past_key_values` session at the start of the prompt.
 pub fn run_live_worker_session_into(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -78,7 +78,7 @@ pub fn run_live_worker_session_into(
 
 /// Run a multi-turn sequence for `user_prompt` returning the collected [`SessionEvent`] vector.
 pub fn run_live_worker_turn_sequence(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -100,7 +100,7 @@ pub fn run_live_worker_turn_sequence(
     Ok(transcript_events)
 }
 
-/// Run a multi-turn sequence for `user_prompt` against [`StdioQwenWorkerClient`] and [`LiveSqliteDailyDriver`].
+/// Run a multi-turn sequence for `user_prompt` against [`StdioQwenWorkerClient`] and [`LiveSqlSessionDriver`].
 ///
 /// - When `reset_model_session == true` (single-shot `run`, first prompt of `repl` / `tui`, or
 ///   immediately after `reset` / `/reset`), calls `worker.reset_session()` and prefills
@@ -110,7 +110,7 @@ pub fn run_live_worker_turn_sequence(
 ///   user turn `<|im_start|>user\n{effective_prompt}<|im_end|>\n`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_live_worker_turn_sequence_into(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -174,7 +174,7 @@ impl portia_core::PayloadGrammarAutomaton for CachedTurnGrammar {
 }
 
 /// Generic prompt-blind (`∀prompt`) OODA coroutine loop driving any [`EpistemicDomainEnv`]
-/// ([`LiveSqliteDailyDriver`] or `LiveRustAstDailyDriver`) over OS pipes
+/// ([`LiveSqlSessionDriver`] or `LiveRustAstDailyDriver`) over OS pipes
 /// against [`StdioQwenWorkerClient`], invoking `on_tui_frame` on every prefill, stepped token,
 /// and domain observation.
 #[allow(clippy::too_many_arguments)]
@@ -566,7 +566,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
 /// stepped token, and SQLite observation so live TUI frontends redraw token-by-token.
 #[allow(clippy::too_many_arguments)]
 pub fn run_live_worker_turn_sequence_streaming_into(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
@@ -593,7 +593,7 @@ pub fn run_live_worker_turn_sequence_streaming_into(
 /// background TUI session actor (`Esc` / `Ctrl+C` sets `cancel_requested`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,

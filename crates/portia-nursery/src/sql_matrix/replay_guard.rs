@@ -3,8 +3,10 @@
 //! `total_changes()` counts *every* row touch (so a self-cancelling `SET v = v` write is visible)
 //! and the whole-database snapshot diff counts real cell changes.
 
+use portia_sql::SqlxMultiDbBackend;
+
 use super::sql_text::{is_mutating_statement, is_select_statement, mentions_identifier, reads_table, strip_comments};
-use super::world::{contains_delimited, query_cells, DbSnapshot, MatrixWorld, WorldConn, WorldSpec};
+use super::world::{contains_delimited, query_cells, to_sqlx_err, DbSnapshot, MatrixWorld, WorldSpec};
 
 /// Outcome of replaying one candidate turn sequence on a fresh copy of the world.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -89,13 +91,13 @@ pub fn replay_turns(spec: &WorldSpec, turns: &[String]) -> sqlx::Result<TurnRepl
     let mut total_touches = 0usize;
     let mut replay = TurnReplay::default();
     for (index, turn) in turns.iter().enumerate() {
-        let changes_before = conn.total_changes()?;
+        let changes_before = conn.sqlite_total_changes().map_err(to_sqlx_err)?;
         if let Some(translated) = translate_probe_turn_for_sqlite(turn)? {
-            conn.execute_batch(&translated)?;
+            conn.execute_raw_setup(&translated).map_err(to_sqlx_err)?;
         } else {
-            conn.execute_batch(turn)?;
+            conn.execute_raw_setup(turn).map_err(to_sqlx_err)?;
         }
-        let changed = conn.total_changes()?.saturating_sub(changes_before);
+        let changed = conn.sqlite_total_changes().map_err(to_sqlx_err)?.saturating_sub(changes_before);
         total_touches = total_touches.saturating_add(changed as usize);
         replay.max_statement_changes = replay.max_statement_changes.max(changed);
         if changed > 0 || is_mutating_statement(turn) {
@@ -154,7 +156,7 @@ pub fn causal_read_turn(
 /// text — so `SELECT 1;`, `SELECT <guess>;`, `CROSS JOIN`, a comment-only " join " and a
 /// predicate-blind `LIMIT 1` / `ORDER BY value DESC LIMIT k` cannot stand in for a real read.
 pub fn turn_matching_cells_in(
-    conn: &WorldConn,
+    conn: &SqlxMultiDbBackend,
     turns: &[String],
     wanted: &[Vec<String>],
     tables: &[&str],

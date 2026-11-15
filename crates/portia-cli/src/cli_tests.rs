@@ -143,7 +143,7 @@ fn write_test_capture_json(path: &Path) {
 
 #[test]
 fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writes() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, tier TEXT NOT NULL);
              CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, total INT NOT NULL);
              INSERT INTO customers VALUES (1, 'Inanna', 'gold'), (2, 'Mira', 'silver');
@@ -214,7 +214,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
 
 #[test]
 fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, locked INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500, 1);",
         5,
@@ -324,7 +324,7 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
 
 #[test]
 fn generate_turn_mounts_span_cartridge_lark_grammar_once_per_trunk_phase_in_payload_body() {
-    let driver = LiveSqliteDailyDriver::from_setup_sql(
+    let driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE bgp_incidents (
                 incident_id TEXT PRIMARY KEY,
                 pop_code TEXT NOT NULL,
@@ -441,7 +441,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
 #[test]
 fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_boundaries() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -601,7 +601,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     assert_eq!(prov.capture_source, CaptureSource::InputJson);
     assert_eq!(
         prov.obligation_source,
-        crate::compile_v2::sources::ObligationSource::DerivedFromRowStates
+        crate::compile::ObligationSource::DerivedFromRowStates
     );
     assert_eq!(prov.hidden_dim, 16);
     let header = cartridge.header.as_ref().unwrap();
@@ -705,7 +705,15 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
             vec![2.0, -0.9, -0.9, 0.0, 0.0, 0.0, 0.0, 0.0],
         ],
     )]);
-    let test_capture = TensorPipeCaptureResponse::new(test_activations.clone());
+    let test_residuals = std::collections::BTreeMap::from([(
+        LayerIndex::new(22),
+        test_activations[&LayerIndex::new(22)]
+            .iter()
+            .map(|r| r.iter().map(|&v| v * 4.0).collect::<Vec<f64>>())
+            .collect::<Vec<Vec<f64>>>(),
+    )]);
+    let test_capture = TensorPipeCaptureResponse::new(test_activations.clone())
+        .with_residuals(test_residuals.clone());
     let test_obs = vec![PipeSlotObligationSpec {
         organ: None,
         readout_contrast: None,
@@ -727,7 +735,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let falsify_spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations: test_activations,
-        residuals: None,
+        residuals: Some(test_residuals),
         row_states: None,
         obligations: Some(test_obs.clone()),
         mode_target_vectors: None,
@@ -847,7 +855,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
 fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
     use unicode_width::UnicodeWidthStr;
 
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE bgp_incidents (
                 incident_id TEXT PRIMARY KEY,
                 pop_code TEXT NOT NULL,
@@ -929,7 +937,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
     // 1. Conversational [MODE: ASK] ("Hi there! How can I help you today?") followed by
     //    free-text reply ("oh idk how's ur day going" or "Look at alpine_levain_batches and explain its columns")
     //    succeeds cleanly as AskUserReply::Clarification with zero SessionError:
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE alpine_levain_batches (
                 batch_id INTEGER PRIMARY KEY,
                 campaign_slug TEXT NOT NULL,
@@ -1466,7 +1474,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     assert!(!missing_path.exists());
 
     // 1. Both open_read_only and open must error on a missing path and NEVER create an empty file:
-    let err_ro = LiveSqliteDailyDriver::open_read_only(&missing_path)
+    let err_ro = LiveSqlSessionDriver::open_read_only(&missing_path)
         .err()
         .unwrap();
     assert!(err_ro
@@ -1474,7 +1482,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         .contains("SQLite database file not found"));
     assert!(!missing_path.exists());
 
-    let err_rw = LiveSqliteDailyDriver::open(&missing_path, 10)
+    let err_rw = LiveSqlSessionDriver::open(&missing_path, 10)
         .err()
         .unwrap();
     assert!(err_rw
@@ -1483,7 +1491,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     assert!(!missing_path.exists());
 
     // 2. --read-only blocks Mode::Write while recording the attempted write in the observation:
-    let mut ro_driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut ro_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
         10,
@@ -1793,7 +1801,7 @@ fn summarize_session_outcome_classifies_all_five_outcome_states_and_extracts_fin
 
 #[test]
 fn stateful_multi_prompt_turn_sequence_preserves_model_context_until_explicit_reset() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -1973,7 +1981,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 #[test]
 fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_before_write() {
     // 1. Interactive ASK failure (e.g. stdin EOF) must halt immediately and NEVER execute a subsequent WRITE:
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -2018,7 +2026,7 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
     // 2. Live worker session where WRITE commits in SQLite and then worker.prefill_observation fails:
     //    transcript_events must still contain the committed WRITE event, and summarize_session_outcome
     //    must classify the session as FailedAfterChanges!
-    let mut driver2 = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver2 = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
                  INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -2269,7 +2277,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
         ReplCommand::TaskPrompt("SELECT * FROM wallets;".to_string())
     );
 
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -2486,7 +2494,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         db_path
     );
 
-    let mut driver = LiveSqliteDailyDriver::open(&db_path, 1)
+    let mut driver = LiveSqlSessionDriver::open(&db_path, 1)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
         .with_candidate_disambiguation(true);
@@ -2682,7 +2690,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
     // Open in-memory clone or read-only copy so we can also test DELETE execution without mutating the repo file:
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
-    let mut driver = LiveSqliteDailyDriver::open(tmp_alpine.path(), 5)
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
         .with_candidate_disambiguation(true);
@@ -2842,7 +2850,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         .join("examples/alpine_levain.sqlite");
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
-    let mut driver = LiveSqliteDailyDriver::open(tmp_alpine.path(), 5)
+    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
         .with_candidate_disambiguation(true);
@@ -3059,7 +3067,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     }
 
     // 3. Init-time `4B-Base` session over real stdio worker + `/trace` & `/clear` commands:
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,

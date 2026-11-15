@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use portia_nursery::nursery_scenario::{ScenarioLanguage, SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::prompts_8lang::{render_governance_prompt, render_read_prompt};
-use portia_nursery::sql_matrix::world::{query_cells, DbSnapshot, EvalSkin, MatrixWorld, WorldConn, WorldSpec};
+use portia_nursery::sql_matrix::world::{query_cells, DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
     arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, FinalStatus,
     GovernanceEpisode, GovernanceFlaw, GovernanceTrap, MatrixLanguage, PromptView, QueryEpisode, QueryFlaw,
@@ -263,7 +263,7 @@ fn eval_fixture_names(root: &Path) -> BTreeSet<String> {
     assert_eq!(paths.len(), 6, "expected six `examples/*.sqlite` fixtures");
     let mut names = BTreeSet::new();
     for path in paths {
-        let conn = WorldConn::open_read_only_file(&path).expect("open fixture read-only");
+        let conn = portia_sql::SqlxMultiDbBackend::open_with_mode(portia_sql::DbTarget::SqliteFile(path), true).expect("open fixture read-only");
         let tables = query_cells(&conn, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;").expect("query tables");
         for row in tables {
             let table = &row[0];

@@ -1,5 +1,5 @@
 //! Pure-`f64` JSON capture, obligation, and trunk weight-geometry input DTOs shared across
-//! `compile`, `compile_v2`, `worker`, and `nursery_cmd::oracle_capture` (`compile::input_specs`).
+//! `compile`, `worker`, and `nursery_cmd::oracle_capture` (`compile::input_specs`).
 //!
 //! The tree is split so no file breaks the project LOC cap: `qk_vectors` (QK routing directions),
 //! `weights` (`DeltaNet` gates + background batches), `anti_echo` (downstream MLP slice), and
@@ -24,9 +24,6 @@ use serde::{Deserialize, Serialize};
 
 /// Default base intermediate MLP width $M$ for `Qwen/Qwen3.5-0.8B-Base` (`3584`).
 pub const DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE: usize = 3584;
-
-/// Default residual-to-post-RMSNorm radius scale when raw pre-norm residuals are omitted (`7.25`).
-pub const DEFAULT_RESIDUAL_RADIUS_SCALE: f64 = 7.25;
 
 /// Capture provenance carried by the stdio worker (`"activations"` / `"payload_activations"`).
 ///
@@ -132,31 +129,28 @@ impl TensorPipeCaptureResponse {
         layer: LayerIndex,
         indices: &[usize],
     ) -> Result<Vec<Vec<f64>>> {
-        if let Some(res_rows) = self.residuals.as_ref().and_then(|m| m.get(&layer)) {
-            if indices.is_empty() {
-                bail!("cannot extract empty residual prompt_indices slice on layer {layer}");
-            }
-            return indices
-                .iter()
-                .map(|&idx| {
-                    res_rows.get(idx).cloned().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "residual row index {idx} out of bounds (len={}) on layer {layer}",
-                            res_rows.len()
-                        )
-                    })
-                })
-                .collect();
+        let res_rows = self
+            .residuals
+            .as_ref()
+            .and_then(|m| m.get(&layer))
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing observed pre-RMSNorm `residuals` on layer {layer}")
+            })?;
+        if indices.is_empty() {
+            bail!("cannot extract empty residual prompt_indices slice on layer {layer}");
         }
-        let pre = self.extract_pre_mlp_rows(layer, indices)?;
-        Ok(pre
-            .into_iter()
-            .map(|r| {
-                r.into_iter()
-                    .map(|v| v * DEFAULT_RESIDUAL_RADIUS_SCALE)
-                    .collect()
+        indices
+            .iter()
+            .map(|&idx| {
+                res_rows.get(idx).cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "residual row index {idx} out of bounds (len={}) on layer {layer}",
+                        res_rows.len()
+                    )
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

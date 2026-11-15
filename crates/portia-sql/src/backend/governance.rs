@@ -256,7 +256,24 @@ pub(crate) async fn run_sqlite_write(conn: &mut SqliteConnection, args: &WriteTx
     finish_write_checks(affected, args, scoped_pre, before.as_ref(), after.as_ref())
 }
 
-pub(crate) async fn run_postgres_write(conn: &mut PgConnection, args: &WriteTxArgs<'_>) -> std::result::Result<usize, GuardedWriteError> {
+pub(crate) fn summarize_pg_xact_table_deltas(
+    active_schema: &str, stmt_ref: &QualifiedTableRef, before_rows: &[(String, String, i64)], after_rows: &[(String, String, i64)], driver_rows_affected: u64,
+) -> (usize, BTreeSet<String>) {
+    let before_map: BTreeMap<(&str, &str), i64> = before_rows.iter().map(|(s, t, n)| ((s.as_str(), t.as_str()), *n)).collect();
+    let (mut xact_delta_sum, mut mutated) = (0u64, BTreeSet::new());
+    for (sch, rel, after_n) in after_rows {
+        let delta = after_n.saturating_sub(before_map.get(&(sch.as_str(), rel.as_str())).copied().unwrap_or(0));
+        if delta > 0 {
+            xact_delta_sum = xact_delta_sum.saturating_add(delta as u64);
+            mutated.insert(QualifiedTableRef { schema: (sch != active_schema).then(|| sch.clone()), table: rel.clone() }.to_wire_target());
+        }
+    }
+    let affected = usize::try_from(driver_rows_affected).unwrap_or(usize::MAX).max(usize::try_from(xact_delta_sum).unwrap_or(usize::MAX));
+    if affected > 0 { mutated.insert(stmt_ref.to_wire_target()); }
+    (affected, mutated)
+}
+
+pub(crate) async fn run_postgres_write(conn: &mut PgConnection, args: &WriteTxArgs<'_>) -> std::result::Result<(usize, BTreeSet<String>), GuardedWriteError> {
     let active: String = sqlx::query_scalar("SELECT COALESCE(current_schema(), 'public')").fetch_one(&mut *conn).await?;
     let resolved = verify_resolved_target_and_scope(SqlDialectKind::Postgres, &active, args)?;
     let (mut scoped_pre, mut before) = (None, None);
@@ -268,13 +285,14 @@ pub(crate) async fn run_postgres_write(conn: &mut PgConnection, args: &WriteTxAr
         }
         before = Some(snaps);
     }
-    const PG_TUP_SQL: &str = "SELECT COALESCE(SUM(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint FROM pg_stat_xact_user_tables";
-    let pg0: i64 = sqlx::query_scalar(PG_TUP_SQL).fetch_one(&mut *conn).await.unwrap_or(0);
+    const PG_XACT_TUP_SQL: &str = "SELECT schemaname, relname, (n_tup_ins + n_tup_upd + n_tup_del)::bigint FROM pg_stat_xact_user_tables WHERE (n_tup_ins + n_tup_upd + n_tup_del) > 0";
+    let pg0: Vec<(String, String, i64)> = sqlx::query_as(PG_XACT_TUP_SQL).fetch_all(&mut *conn).await.unwrap_or_default();
     let done = sqlx::query(args.sql).execute(&mut *conn).await?;
-    let pg1: i64 = sqlx::query_scalar(PG_TUP_SQL).fetch_one(&mut *conn).await.unwrap_or(pg0);
-    let affected = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX).max(pg1.saturating_sub(pg0) as usize);
+    let pg1: Vec<(String, String, i64)> = sqlx::query_as(PG_XACT_TUP_SQL).fetch_all(&mut *conn).await.unwrap_or_default();
+    let (affected, mutated_tables) = summarize_pg_xact_table_deltas(&active, args.stmt_ref, &pg0, &pg1, done.rows_affected());
     let after = if before.is_some() && affected <= args.max_write_rows { Some(snapshot_postgres(conn, args.policy_cols).await?.1) } else { None };
-    finish_write_checks(affected, args, scoped_pre, before.as_ref(), after.as_ref())
+    finish_write_checks(affected, args, scoped_pre, before.as_ref(), after.as_ref())?;
+    Ok((affected, mutated_tables))
 }
 
 pub(crate) async fn run_mysql_write(conn: &mut MySqlConnection, args: &WriteTxArgs<'_>) -> std::result::Result<usize, GuardedWriteError> {

@@ -244,7 +244,9 @@ pub fn evaluate_raw_tanking_vs_fog_finesse(
         dungeon.spec.table_name
     );
     let (raw_rows, _) = query_rows_with_authorizer(&conn, &select_all_sql)?;
-    let raw_bytes = serde_json::to_string(&raw_rows).unwrap_or_default().len();
+    let raw_bytes = serde_json::to_string(&raw_rows)
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+        .len();
     let raw_returned_rows = raw_rows.len();
 
     let mut fog_rows = raw_rows;
@@ -257,7 +259,9 @@ pub fn evaluate_raw_tanking_vs_fog_finesse(
     );
     let (mut where_rows, _) = query_rows_with_authorizer(&conn, &where_sql)?;
     let where_meta = build_fog_page_metadata(&mut where_rows, page_sz);
-    let where_bytes = serde_json::to_string(&where_rows).unwrap_or_default().len();
+    let where_bytes = serde_json::to_string(&where_rows)
+        .map_err(|e| EngineError::Backend(e.to_string()))?
+        .len();
     let needle_recovered_by_where = where_rows.len() == 1
         && where_rows[0].get("account_id").and_then(|v| v.as_i64())
             == Some(dungeon.needle_primary_key);

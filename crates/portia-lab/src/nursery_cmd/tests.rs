@@ -1708,7 +1708,7 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
     let mut eval_names: BTreeSet<String> = BTreeSet::new();
     for path in &fixture_paths {
         let eval_drv =
-            LiveSqliteDailyDriver::open_read_only(path).expect("open eval fixture read-only");
+            LiveSqlSessionDriver::open_read_only(path).expect("open eval fixture read-only");
         for table in eval_drv
             .inspect_schema_metadata()
             .expect("eval fixture schema")
@@ -1728,7 +1728,7 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
 
     // ---- Calibration name set (from the real databases the harvester builds) ----
     let mut calibration_names: BTreeSet<String> = BTreeSet::new();
-    let mut collect_driver_schema = |driver: &LiveSqliteDailyDriver| {
+    let mut collect_driver_schema = |driver: &LiveSqlSessionDriver| {
         for table in driver.inspect_schema_metadata().expect("calibration schema") {
             calibration_names.insert(table.table_name.to_lowercase());
             for col in &table.columns {

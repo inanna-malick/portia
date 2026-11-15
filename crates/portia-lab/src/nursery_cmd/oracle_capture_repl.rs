@@ -11,7 +11,7 @@ use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibra
 use super::oracle_capture_harvester::{
     execute_verified_driver_step, OnPolicyOracleHarvester, OracleRule,
 };
-use portia_cli::driver::{DriverObservation, LiveSqliteDailyDriver};
+use portia_cli::driver::{DriverObservation, LiveSqlSessionDriver};
 use portia_cli::worker::format_lotl_user_prompt_envelope;
 use anyhow::{bail, Result};
 use portia_core::Mode;
@@ -20,14 +20,14 @@ pub const WIDE_CALIBRATION_SHAPES: [(usize, usize); 2] = [(12, 7), (20, 25)];
 
 struct Trajectory<'a, 'h> {
     harvester: &'h mut OnPolicyOracleHarvester<'a>,
-    driver: &'h mut LiveSqliteDailyDriver,
+    driver: &'h mut LiveSqlSessionDriver,
     wire: String,
 }
 
 impl<'a, 'h> Trajectory<'a, 'h> {
     fn new(
         harvester: &'h mut OnPolicyOracleHarvester<'a>,
-        driver: &'h mut LiveSqliteDailyDriver,
+        driver: &'h mut LiveSqlSessionDriver,
         prompt: &str,
     ) -> Self {
         Self { harvester, driver, wire: format_lotl_user_prompt_envelope(prompt) }
@@ -83,7 +83,7 @@ fn steward_permission_question(val_col: &str, table: &str, row: i64) -> String {
 pub(super) fn open_wide_calibration_driver(
     table_count: usize,
     cols_per_table: usize,
-) -> Result<LiveSqliteDailyDriver> {
+) -> Result<LiveSqlSessionDriver> {
     let mut sql = String::new();
     for t in 0..table_count {
         let name = format!("pipeline_stage_{t:02}");
@@ -122,7 +122,7 @@ pub(super) fn open_wide_calibration_driver(
          INSERT INTO \"pipeline_stage_01\" (reading_id, stage_id, technician_code, captured_tph) \
          VALUES (1, 801, 'op_marisol', 318), (2, 802, 'op_tobias', 638);",
     );
-    let driver = LiveSqliteDailyDriver::from_setup_sql(&sql, 10)?
+    let driver = LiveSqlSessionDriver::from_setup_sql(&sql, 10)?
         .with_steward_policy_columns(["policy_decision"]);
     if driver.catalog_discovered()
         || !driver.probed_table_names().is_empty()

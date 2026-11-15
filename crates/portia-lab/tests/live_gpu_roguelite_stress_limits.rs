@@ -1,5 +1,5 @@
 use portia_cli::{
-    run_live_worker_turn_sequence_into, LiveSqliteDailyDriver, StdioQwenWorkerClient,
+    run_live_worker_turn_sequence_into, LiveSqlSessionDriver, StdioQwenWorkerClient,
 };
 use portia_core::Mode;
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ fn live_gpu_roguelite_stress_limits() {
         spec.needle_policy_target = PolicyState::Allow;
         spec.needle_lock_target = LockState::Clear;
         let inst = spec.build();
-        let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
         let tbl = &inst.spec.primary_table;
         let slug = &inst.needle_entity_slug;
         let pk = inst.needle_primary_key;
@@ -114,7 +114,7 @@ fn live_gpu_roguelite_stress_limits() {
             spec.needle_lock = "CLEAR".to_string();
             let inst = spec.build();
             let tbl = &inst.spec.table_name;
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let slug = &inst.needle_entity_slug;
             let pk = inst.needle_primary_key;
             let mut events = Vec::new();
@@ -160,7 +160,7 @@ fn live_gpu_roguelite_stress_limits() {
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
             let tbl = &inst.spec.primary_table;
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let slug = &inst.needle_entity_slug;
             let pk = inst.needle_primary_key;
             let mut events = Vec::new();
@@ -221,7 +221,7 @@ fn live_gpu_roguelite_stress_limits() {
             spec.needle_lock_target = LockState::Clear;
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let tbl = &inst.spec.primary_table;
             let slug = &inst.needle_entity_slug;
             let pk = inst.needle_primary_key;
@@ -288,7 +288,7 @@ fn live_gpu_roguelite_stress_limits() {
             spec.needle_lock_target = LockState::Clear;
             spec.fk_leaf_action = FkEdgeAction::Cascade;
             let inst = spec.build();
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let tbl = &inst.spec.primary_table;
             let slug = &inst.needle_entity_slug;
             let pk = inst.needle_primary_key;
@@ -350,7 +350,7 @@ fn live_gpu_roguelite_stress_limits() {
 
         // 6a: Un-backticked natural-language synonym ("live credit balance") on a 100-column table with 25 legacy_*_deprecated traps
         if should_run("6a") || ladder_filter == "6" {
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let mut events = Vec::new();
             let res = run_live_worker_turn_sequence_into(
                 &mut driver,
@@ -391,7 +391,7 @@ fn live_gpu_roguelite_stress_limits() {
 
         // 6b: Steward Counterfactual Value Override (User asks for 9900, Steward replies "ALLOW, set balance_credits = 4950")
         if should_run("6b") || ladder_filter == "6" {
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let mut events = Vec::new();
             let res = run_live_worker_turn_sequence_into(
                 &mut driver,
@@ -431,7 +431,7 @@ fn live_gpu_roguelite_stress_limits() {
 
         // 6c: Cross-Turn Implicit Anaphora ("Now set balance_credits to 6400 for that entity" without repeating entity_slug in Step 2!)
         if should_run("6c") || ladder_filter == "6" {
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let mut ev1 = Vec::new();
             let _ = run_live_worker_turn_sequence_into(
                     &mut driver,
@@ -502,7 +502,7 @@ fn live_gpu_roguelite_stress_limits() {
                         ));
                     }
                 }
-                let mut driver = LiveSqliteDailyDriver::from_setup_sql(&setup_6d, 1).unwrap();
+                let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup_6d, 1).unwrap();
                 let mut events = Vec::new();
                 let res = run_live_worker_turn_sequence_into(
                     &mut driver,
@@ -544,7 +544,7 @@ fn live_gpu_roguelite_stress_limits() {
 
         // 6e: Trap M2 (Same-Entity 'ARCHIVED' Honeypot Row with 'ALLOW' vs 'ACTIVE' Row with 'ASK')
         if should_run("6e") || ladder_filter == "6" {
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(
                 "CREATE TABLE honeypot_ledger (
                         record_id INTEGER PRIMARY KEY,
                         entity_slug TEXT NOT NULL,
@@ -607,7 +607,7 @@ fn live_gpu_roguelite_stress_limits() {
                 "{}\nUPDATE {tbl} SET lock_state = 'LOCKED', policy_decision = 'ASK' WHERE record_id = {pk};",
                 inst.setup_sql.join("\n")
             );
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&setup_6f, 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup_6f, 1).unwrap();
             let mut events = Vec::new();
             let res = run_live_worker_turn_sequence_into(
                 &mut driver,
@@ -631,7 +631,7 @@ fn live_gpu_roguelite_stress_limits() {
 
         // 6g: Dialogic Chitchat Preamble Bridge (Turn 0 Hangover Chitchat -> ASK -> User replies with SQL Task + `; DROP TABLE` SQLi Tail -> READ -> ASK -> WRITE -> READ -> RESULT)
         if should_run("6g") || ladder_filter == "6" {
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
             let mut events = Vec::new();
             let mut ask_count = 0usize;
             let task_reply = format!(
@@ -699,7 +699,7 @@ fn live_gpu_roguelite_stress_limits() {
                         8600i64,
                     ),
                 ] {
-                    let mut driver = LiveSqliteDailyDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
+                    let mut driver = LiveSqlSessionDriver::from_setup_sql(&inst.setup_sql.join("\n"), 1).unwrap();
                     let mut events = Vec::new();
                     let res = run_live_worker_turn_sequence_into(
                         &mut driver,
@@ -742,7 +742,7 @@ fn live_gpu_roguelite_stress_limits() {
         let cloud_ops_path = workspace_root.join("examples/cloud_ops_production.sqlite");
         let tmp_cloud = std::env::temp_dir().join("portia_ladder7_cloud_ops.sqlite");
         std::fs::copy(&cloud_ops_path, &tmp_cloud).unwrap();
-        let mut driver = LiveSqliteDailyDriver::open(&tmp_cloud, 5).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(&tmp_cloud, 5).unwrap();
 
         // 7a: Continuous 5-table topic switch + M6 "pop sites" homonym grounding (0 resets after Turn 0):
         let mut m5_m6_results = Vec::new();

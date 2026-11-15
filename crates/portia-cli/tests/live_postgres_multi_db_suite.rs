@@ -311,9 +311,44 @@ fn live_postgres_17_discovery_ooda_steward_write_and_rollback_end_to_end() {
     let (veto_note, hosts): (String, Vec<String>) = rt.block_on(async {
         let note = sqlx::query_scalar("SELECT mitigation_note FROM bgp_flap_events WHERE flap_id = 20").fetch_one(&ext_pool).await.unwrap();
         let hosts = sqlx::query_scalar("SELECT hostname FROM bgp_routers ORDER BY router_id").fetch_all(&ext_pool).await.unwrap();
-        ext_pool.close().await;
         (note, hosts)
     });
     assert_eq!(veto_note, "immutable-veto");
     assert_eq!(hosts, vec!["edge-nrt-01".to_string(), "edge-fra-02".to_string()]);
+
+    // 5. Direct `LiveSqlSessionDriver` PostgreSQL `ON DELETE CASCADE` advances BOTH parent & child `table_versions`
+    //    and marks child `bgp_flap_events` as a `ReadPurpose::Verification` table via `outcome.mutated_tables`:
+    let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_session(
+        &pg_url,
+        false,
+        portia_sql::DbAccessMode::ReadWrite { max_write_rows: 5 },
+    )
+    .expect("open direct LiveSqlSessionDriver on PostgreSQL");
+    let routers_key = portia_cli::TableName::for_dialect("bgp_routers", portia_sql::SqlDialectKind::Postgres);
+    let flaps_key = portia_cli::TableName::for_dialect("bgp_flap_events", portia_sql::SqlDialectKind::Postgres);
+    let cascade_obs = direct_pg.execute_turn(
+        portia_core::Mode::Write,
+        "DELETE FROM bgp_routers WHERE router_id = 1;",
+        |_| unreachable!("DELETE on bgp_routers requires no Steward ASK"),
+    );
+    assert!(cascade_obs.ok, "expected cascade DELETE to commit: {:?}", cascade_obs.error);
+    assert_eq!(cascade_obs.rows_affected, 2);
+    assert_eq!(cascade_obs.table_versions.get(&routers_key), Some(&1));
+    assert_eq!(cascade_obs.table_versions.get(&flaps_key), Some(&1));
+    let child_verify = direct_pg.execute_turn(
+        portia_core::Mode::Read,
+        "SELECT flap_id FROM bgp_flap_events WHERE router_id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(child_verify.ok, "verification read failed: {:?}", child_verify.error);
+    assert_eq!(
+        child_verify.operation,
+        Some(portia_cli::driver::ObservationOperation::SqlRead(
+            portia_cli::driver::ReadPurpose::Verification,
+        ))
+    );
+
+    rt.block_on(async {
+        ext_pool.close().await;
+    });
 }

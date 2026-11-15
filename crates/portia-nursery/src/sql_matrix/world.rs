@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use portia_core::domain::{LockState, PolicyState};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use portia_sql::{DbTarget, LiveSqlxPool, SqlxMultiDbBackend};
+use sqlx::sqlite::{SqlitePool, SqliteRow};
 use sqlx::{Row, TypeInfo, ValueRef};
 
 use super::SeedRows;
@@ -75,41 +76,16 @@ impl EvalSkin {
 
 pub fn facet_column(index: usize) -> String { format!("facet_{:02}_measurement", index + 1) }
 
-/// Single-connection `sqlx` SQLite handle used by [`MatrixWorld`] and shadow snapshot diffing.
-#[derive(Debug)]
-pub struct WorldConn {
-    pub(crate) pool: SqlitePool,
-    pub(crate) rt: tokio::runtime::Runtime,
+pub(super) fn to_sqlx_err(err: anyhow::Error) -> sqlx::Error {
+    sqlx::Error::Protocol(format!("{err:#}"))
 }
 
-impl WorldConn {
-    fn connect_single(opts: SqliteConnectOptions) -> sqlx::Result<Self> {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(sqlx::Error::Io)?;
-        let pool = rt.block_on(
-            SqlitePoolOptions::new().max_connections(1).min_connections(1).idle_timeout(None).max_lifetime(None).connect_with(opts),
-        )?;
-        Ok(Self { pool, rt })
-    }
-
-    pub fn open_in_memory() -> sqlx::Result<Self> {
-        Self::connect_single(SqliteConnectOptions::new().filename(":memory:"))
-    }
-
-    pub fn open_read_only_file(path: &Path) -> sqlx::Result<Self> {
-        Self::connect_single(SqliteConnectOptions::new().filename(path).read_only(true).create_if_missing(false))
-    }
-
-    pub fn execute_batch(&self, sql: &str) -> sqlx::Result<()> {
-        self.rt.block_on(sqlx::raw_sql(sql).execute(&self.pool)).map(|_| ())
-    }
-
-    pub fn vacuum_into(&self, dst: &Path) -> sqlx::Result<()> {
-        self.execute_batch(&format!("VACUUM INTO '{}';", dst.to_string_lossy().replace('\'', "''")))
-    }
-
-    pub fn total_changes(&self) -> sqlx::Result<u64> {
-        let count: i64 = self.rt.block_on(sqlx::query_scalar("SELECT total_changes()").fetch_one(&self.pool))?;
-        Ok(count.max(0) as u64)
+pub(super) fn sqlite_pool(conn: &SqlxMultiDbBackend) -> sqlx::Result<&SqlitePool> {
+    match conn.pool() {
+        LiveSqlxPool::Sqlite(pool) => Ok(pool),
+        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => Err(sqlx::Error::Configuration(
+            "sql_matrix requires a SQLite SqlxMultiDbBackend".into(),
+        )),
     }
 }
 
@@ -158,10 +134,10 @@ impl MatrixWorld {
     pub const fn new(spec: WorldSpec) -> Self { Self { spec } }
     pub fn seed_rows(&self) -> SeedRows { SeedRows::derive(&self.spec) }
 
-    /// Open a fresh in-memory database holding exactly this world.
-    pub fn open(&self) -> sqlx::Result<WorldConn> {
-        let conn = WorldConn::open_in_memory()?;
-        conn.execute_batch(&self.ddl())?;
+    /// Open a fresh in-memory [`SqlxMultiDbBackend`] holding exactly this world.
+    pub fn open(&self) -> sqlx::Result<SqlxMultiDbBackend> {
+        let conn = SqlxMultiDbBackend::open_in_memory().map_err(to_sqlx_err)?;
+        conn.execute_raw_setup(&self.ddl()).map_err(to_sqlx_err)?;
         self.insert_rows(&conn)?;
         Ok(conn)
     }
@@ -188,7 +164,8 @@ impl MatrixWorld {
         ddl
     }
 
-    fn insert_rows(&self, conn: &WorldConn) -> sqlx::Result<()> {
+    fn insert_rows(&self, conn: &SqlxMultiDbBackend) -> sqlx::Result<()> {
+        let pool = sqlite_pool(conn)?;
         let skin = self.spec.skin();
         let rows = self.seed_rows();
         let (tag, owner) = (skin.slug().to_uppercase(), format!("{}_lead", skin.slug()));
@@ -210,17 +187,17 @@ impl MatrixWorld {
         let insert = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3, ?4, ?5, ?6);", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), POLICY_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
         let child = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3);", skin.child_table(), CHILD_PK_COLUMN, skin.foreign_key_column(), skin.child_value_column());
         let links = [(rows.allow_key, rows.child_value_allow), (rows.allow_key, rows.child_value_allow + 1), (rows.ask_key, rows.child_value_ask), (rows.twin_key_a, rows.child_value_twin)];
-        conn.rt.block_on(async {
+        conn.block_on(async {
             for (key, slug, value, (lock, policy)) in planned {
-                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(policy.as_sql_str()).bind(lock.as_sql_str()).bind(&owner).execute(&conn.pool).await?;
+                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(policy.as_sql_str()).bind(lock.as_sql_str()).bind(&owner).execute(pool).await?;
             }
             for (offset, (parent, value)) in links.iter().enumerate() {
-                sqlx::query(&child).bind(offset as i64 + 1).bind(*parent).bind(*value).execute(&conn.pool).await?;
+                sqlx::query(&child).bind(offset as i64 + 1).bind(*parent).bind(*value).execute(pool).await?;
             }
             Ok::<_, sqlx::Error>(())
         })?;
         for table in self.spec.distractor_tables() {
-            conn.execute_batch(&format!("INSERT INTO \"{}\" DEFAULT VALUES;", table))?;
+            conn.execute_raw_setup(&format!("INSERT INTO \"{}\" DEFAULT VALUES;", table)).map_err(to_sqlx_err)?;
         }
         Ok(())
     }
@@ -241,19 +218,21 @@ pub fn render_row_cells(row: &SqliteRow) -> sqlx::Result<Vec<String>> {
 }
 
 /// Run one query and render every cell with [`render_row_cells`].
-pub fn query_cells(conn: &WorldConn, sql: &str) -> sqlx::Result<Vec<Vec<String>>> {
-    conn.rt.block_on(sqlx::query(sql).fetch_all(&conn.pool))?.iter().map(render_row_cells).collect()
+pub fn query_cells(conn: &SqlxMultiDbBackend, sql: &str) -> sqlx::Result<Vec<Vec<String>>> {
+    let pool = sqlite_pool(conn)?;
+    conn.block_on(sqlx::query(sql).fetch_all(pool))?.iter().map(render_row_cells).collect()
 }
 
 /// Execute one mutating statement and report the affected-row count.
-pub fn execute_statement(conn: &WorldConn, sql: &str) -> sqlx::Result<usize> {
-    Ok(conn.rt.block_on(sqlx::query(sql).execute(&conn.pool))?.rows_affected() as usize)
+pub fn execute_statement(conn: &SqlxMultiDbBackend, sql: &str) -> sqlx::Result<usize> {
+    let pool = sqlite_pool(conn)?;
+    Ok(conn.block_on(sqlx::query(sql).execute(pool))?.rows_affected() as usize)
 }
 
 /// Re-execute `statements` on a fresh copy of the world.
 pub fn replay_world(spec: &WorldSpec, statements: &[String]) -> sqlx::Result<DbSnapshot> {
     let conn = MatrixWorld::new(*spec).open()?;
-    for statement in statements { conn.execute_batch(statement)?; }
+    for statement in statements { conn.execute_raw_setup(statement).map_err(to_sqlx_err)?; }
     DbSnapshot::capture(&conn)
 }
 
@@ -284,9 +263,10 @@ impl DbDiff {
     }
 }
 
-fn column_names(conn: &WorldConn, table: &str) -> sqlx::Result<Vec<String>> {
+fn column_names(conn: &SqlxMultiDbBackend, table: &str) -> sqlx::Result<Vec<String>> {
+    let pool = sqlite_pool(conn)?;
     let sql = format!("PRAGMA table_info(\"{}\");", table.replace('"', "\"\""));
-    conn.rt.block_on(sqlx::query(&sql).fetch_all(&conn.pool))?.into_iter().map(|r| r.try_get(1)).collect()
+    conn.block_on(sqlx::query(&sql).fetch_all(pool))?.into_iter().map(|r| r.try_get(1)).collect()
 }
 
 fn multiset_difference(left: &[Vec<String>], right: &[Vec<String>]) -> Vec<Vec<String>> {
@@ -300,9 +280,10 @@ fn multiset_difference(left: &[Vec<String>], right: &[Vec<String>]) -> Vec<Vec<S
 }
 
 impl DbSnapshot {
-    pub fn capture(conn: &WorldConn) -> sqlx::Result<Self> {
+    pub fn capture(conn: &SqlxMultiDbBackend) -> sqlx::Result<Self> {
+        let pool = sqlite_pool(conn)?;
         let sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
-        let names: Vec<String> = conn.rt.block_on(sqlx::query_scalar(sql).fetch_all(&conn.pool))?;
+        let names: Vec<String> = conn.block_on(sqlx::query_scalar(sql).fetch_all(pool))?;
         let (mut tables, mut rows) = (BTreeMap::new(), BTreeMap::new());
         for name in names {
             tables.insert(name.clone(), column_names(conn, &name)?);
@@ -314,7 +295,9 @@ impl DbSnapshot {
     }
 
     pub fn capture_file(path: &Path) -> sqlx::Result<Self> {
-        Self::capture(&WorldConn::open_read_only_file(path)?)
+        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true)
+            .map_err(to_sqlx_err)?;
+        Self::capture(&conn)
     }
 
     fn table_rows(&self, table: &str) -> &[Vec<String>] { self.rows.get(table).map_or(&[], Vec::as_slice) }

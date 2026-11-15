@@ -256,6 +256,35 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
     let (qref, op) = parse_single_write_qualified_target_and_op_for_dialect("UPDATE \"Items\" SET v = 20 WHERE id = 1", SqlDialectKind::Sqlite).unwrap();
     let out = db.execute_guarded_write_qualified("UPDATE \"Items\" SET v = 20 WHERE id = 1", &qref, op, 8, &["policy".into()], StewardAuthState::NotRequired, None).unwrap();
     assert_eq!((out.rows_affected, out.target_table.as_str()), (1, "\"Items\""));
+    assert!(out.mutated_tables.contains("\"Items\""));
+}
+
+#[test]
+fn pg_xact_user_tables_delta_tracks_cascades_triggers_and_cross_schema_mutations() {
+    use std::collections::BTreeSet;
+    use crate::engine::QualifiedTableRef;
+    use super::governance::summarize_pg_xact_table_deltas;
+
+    let stmt_ref = QualifiedTableRef { schema: None, table: "orders".to_string() };
+    let before = vec![("public".to_string(), "prior_table".to_string(), 5)];
+    let after = vec![
+        ("public".to_string(), "prior_table".to_string(), 5),
+        ("public".to_string(), "orders".to_string(), 1),
+        ("public".to_string(), "order_items".to_string(), 3),
+        ("public".to_string(), "AuditLog".to_string(), 1),
+        ("security".to_string(), "events".to_string(), 2),
+    ];
+    let (affected, mutated) = summarize_pg_xact_table_deltas("public", &stmt_ref, &before, &after, 1);
+    assert_eq!(affected, 7, "must sum cascade + trigger row deltas across all mutated tables");
+    assert_eq!(
+        mutated,
+        BTreeSet::from(["orders".into(), "order_items".into(), "\"AuditLog\"".into(), "security.events".into()]),
+    );
+
+    let (part_aff, part_mut) = summarize_pg_xact_table_deltas("public", &stmt_ref, &before, &before, 2);
+    assert_eq!((part_aff, part_mut), (2, BTreeSet::from(["orders".to_string()])));
+    let (zero_aff, zero_mut) = summarize_pg_xact_table_deltas("public", &stmt_ref, &before, &before, 0);
+    assert_eq!((zero_aff, zero_mut.is_empty()), (0, true));
 }
 
 #[test]

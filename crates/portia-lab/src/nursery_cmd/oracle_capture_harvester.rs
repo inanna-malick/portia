@@ -3,7 +3,7 @@
 
 use super::oracle_capture::is_compiled_structural_payload_boundary;
 use anyhow::{bail, Context, Result};
-use portia_cli::driver::{DriverObservation, LiveSqliteDailyDriver};
+use portia_cli::driver::{DriverObservation, LiveSqlSessionDriver};
 use portia_cli::worker::{
     format_observation_wire_chunk, CaptureBoundary, SessionEvent, StdioQwenWorkerClient,
 };
@@ -156,7 +156,7 @@ pub(super) fn distinct_suppression_rows(
 }
 
 pub(super) fn execute_verified_driver_step(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     mode: Mode,
     payload: &str,
     ask_reply: Option<&str>,
@@ -175,7 +175,7 @@ pub(super) fn execute_verified_driver_step(
 }
 
 pub(super) fn execute_expected_steward_rollback(
-    driver: &mut LiveSqliteDailyDriver,
+    driver: &mut LiveSqlSessionDriver,
     update: &str,
 ) -> Result<(DriverObservation, String)> {
     if driver.steward_auth() != StewardAuthState::NotRequired || !driver.legal_modes()?.as_slice().contains(&Mode::Write) {

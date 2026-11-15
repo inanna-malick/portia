@@ -2,7 +2,7 @@
 //! geometry extraction (`compile::tests`).
 
 use super::*;
-use crate::compile_v2::derive_bindings::derive_obligations_from_bindings;
+use crate::compile::derive_bindings::derive_obligations_from_bindings;
 use portia_core::pocket_dsl::{
     candidate_count_eq, canonical_compile_fixture_row_states, emit_mode,
 };

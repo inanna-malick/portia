@@ -11,7 +11,7 @@ use super::{
 };
 use crate::driver::ObservationOperation;
 use crate::{
-    parse_repl_command, AskInteractionMode, DriverObservation, LiveSqliteDailyDriver, ReplCommand,
+    parse_repl_command, AskInteractionMode, DriverObservation, LiveSqlSessionDriver, ReplCommand,
     StdioQwenWorkerClient, TableSchemaInfo,
 };
 use futures::stream::{self, StreamExt};
@@ -404,7 +404,7 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqliteDailyDriver::open(&db_path, 100).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path, 100).unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
     assert_eq!(initial_schema[0].row_count, 1);
 
@@ -520,7 +520,7 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqliteDailyDriver::open(&db_path, 100).unwrap();
+    let driver = LiveSqlSessionDriver::open(&db_path, 100).unwrap();
     let schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),

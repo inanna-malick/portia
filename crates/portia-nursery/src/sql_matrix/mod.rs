@@ -47,7 +47,7 @@ pub use repl_oracle::{
 };
 pub use sql_text::{any_projects_star, is_select_statement, projects_star, strip_sql_literals};
 pub use world::{
-    execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff, WorldConn,
+    execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff,
     DECOY_SENTINEL_VALUE, INTERLOCK_COLUMN, MISSING_PRIMARY_KEY, POLICY_COLUMN,
 };
 

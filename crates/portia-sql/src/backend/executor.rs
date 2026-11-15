@@ -287,22 +287,25 @@ impl SqlxMultiDbBackend {
         let (stmt_ref, parsed_op, scope_probe) = validate_write_sql_qualified(self.dialect(), sql, write_op)?;
         let args = WriteTxArgs { sql, stmt_ref: &stmt_ref, expected_ref, scope_probe: &scope_probe, max_write_rows, policy_cols: steward_policy_cols, auth: steward_auth, cancel_flag };
         self.runtime.block_on(async {
-            let rows_affected = match &self.pool {
+            let target_wire = stmt_ref.to_wire_target();
+            let (rows_affected, mutated_tables) = match &self.pool {
                 LiveSqlxPool::Sqlite(p) => {
                     let mut tx = p.begin().await?;
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;").execute(&mut *tx).await?;
-                    match run_sqlite_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
+                    let n = match run_sqlite_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } };
+                    (n, (n > 0).then(|| target_wire.clone()).into_iter().collect())
                 }
                 LiveSqlxPool::Postgres(p) => {
                     let mut tx = p.begin().await?;
-                    match run_postgres_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
+                    match run_postgres_write(&mut tx, &args).await { Ok(res) => { tx.commit().await?; res } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
                 LiveSqlxPool::MySql(p) => {
                     let mut tx = p.begin().await?;
-                    match run_mysql_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
+                    let n = match run_mysql_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } };
+                    (n, (n > 0).then(|| target_wire.clone()).into_iter().collect())
                 }
             };
-            Ok(GuardedWriteOutcome { target_table: stmt_ref.to_wire_target(), write_op: parsed_op, rows_affected, mutated_tables: std::collections::BTreeSet::new() })
+            Ok(GuardedWriteOutcome { target_table: target_wire, write_op: parsed_op, rows_affected, mutated_tables })
         })
     }
 }

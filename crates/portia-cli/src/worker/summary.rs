@@ -1,7 +1,7 @@
 //! Session outcome accounting (`SessionSummaryReceipt`, `SessionOutcomeStatus`,
 //! `SessionRunError`), cycle detection (`TurnCycleDetector`), and Pretrain-LOTL envelopes.
 
-use crate::driver::{AskInteractionMode, DriverObservation, LiveSqliteDailyDriver};
+use crate::driver::{AskInteractionMode, DriverObservation, LiveSqlSessionDriver};
 use crate::model_identity::RuntimeProvenance;
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
@@ -232,7 +232,7 @@ pub fn format_lotl_user_prompt_envelope(user_prompt: &str) -> String {
 /// Build the initial Pretrain-LOTL ChatML prompt (`<|im_start|>user\n{user_prompt}<|im_end|>\n`),
 /// with zero `<|im_start|>system` turn, zero upfront `[Table ...]` schema dump, and zero English behavioral rules!
 pub fn build_lotl_initial_prompt(
-    _driver: &LiveSqliteDailyDriver,
+    _driver: &LiveSqlSessionDriver,
     user_prompt: &str,
 ) -> Result<String> {
     Ok(format_lotl_user_prompt_envelope(user_prompt))
@@ -241,7 +241,7 @@ pub fn build_lotl_initial_prompt(
 /// Build a follow-up ChatML user prompt (`<|im_start|>user\n{user_prompt}<|im_end|>\n`)
 /// for subsequent turns in a stateful multi-prompt REPL or TUI session.
 pub fn build_lotl_followup_prompt(
-    _driver: &LiveSqliteDailyDriver,
+    _driver: &LiveSqlSessionDriver,
     user_prompt: &str,
 ) -> Result<String> {
     Ok(format_lotl_user_prompt_envelope(user_prompt))

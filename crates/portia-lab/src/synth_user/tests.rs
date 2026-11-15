@@ -1,5 +1,5 @@
 use super::*;
-use portia_cli::driver::LiveSqliteDailyDriver;
+use portia_cli::driver::LiveSqlSessionDriver;
 use crate::rust_driver::LiveRustAstDailyDriver;
 use portia_cli::worker::SessionOutcomeStatus;
 use portia_nursery::nursery_scenario::{
@@ -506,8 +506,8 @@ fn sql_steward_synth_user_episode_handles_permission_grant_and_midflight_m3_pivo
     assert!(pivot_reply.contains("hold off on writing"));
 
     // Run a full 5-turn SqlSteward episode (`Probe -> Read -> Ask(Permission) -> Write -> Result`):
-    let mut sql_env = LiveSqliteDailyDriver::open(db_file.path(), 10)
-        .expect("open LiveSqliteDailyDriver")
+    let mut sql_env = LiveSqlSessionDriver::open(db_file.path(), 10)
+        .expect("open LiveSqlSessionDriver")
         .with_steward_policy_columns(["policy_decision"]);
     let transport = MockRecordingChatTransport::with_replies([
             Ok(
@@ -863,7 +863,7 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
         0x5174_0202,
     );
 
-    let mut sql_env = LiveSqliteDailyDriver::open(db_file.path(), 10)
+    let mut sql_env = LiveSqlSessionDriver::open(db_file.path(), 10)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"]);
     let transport = MockRecordingChatTransport::with_replies([

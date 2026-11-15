@@ -1,8 +1,10 @@
 //! Builder, provenance fingerprint, and MCP server subcommands.
 
-use crate::compile::{SchemaGovernanceColumns, TargetReadoutPolicy};
+use crate::compile::{
+    compile_cartridge_for_target_with_governance, SchemaGovernanceColumns, TargetReadoutPolicy,
+};
 use crate::model_identity::compute_snapshot_compatibility_key;
-use crate::{compile_garak, compile_v2, export_safetensors, mcp_cmd};
+use crate::{compile_garak, export_safetensors, mcp_cmd};
 use anyhow::{bail, Result};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::ComputeDtype;
@@ -45,7 +47,7 @@ pub fn compile_subcommand(
     };
     let target_policy =
         TargetReadoutPolicy::from_allow_synthetic(allow_synthetic_fixture_targets);
-    let (cartridge, provenance) = compile_v2::compile_cartridge_v2_with_governance(
+    let (cartridge, provenance) = compile_cartridge_for_target_with_governance(
         input_json,
         db,
         regime_json,

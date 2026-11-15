@@ -238,7 +238,7 @@ pub struct SynthUserTurnContext<'a> {
 
 /// Simulated-user coalgebra (`Cofree EnvResponseF`) pairing opening task generation, stateful
 /// `[MODE: ASK]` replies, and multi-wave REPL follow-up prompts across coding-agent
-/// (`LiveRustAstDailyDriver`) and SQL (`LiveSqliteDailyDriver`) runs.
+/// (`LiveRustAstDailyDriver`) and SQL (`LiveSqlSessionDriver`) runs.
 pub trait SynthUserEnv {
     /// Synthesize the initial user request for `coordinate` (without leaking hidden ground-truth rows or Rust bodies).
     fn opening_prompt(&mut self, coordinate: &ScenarioCoordinate) -> Result<String>;

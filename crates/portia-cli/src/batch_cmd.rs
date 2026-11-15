@@ -1,8 +1,8 @@
 //! Warm-worker multi-task JSONL batch runner (`portia-cli batch`) that spawns a single
-//! [`StdioQwenWorkerClient`], opens a fresh [`LiveSqliteDailyDriver`] per task, resets session
+//! [`StdioQwenWorkerClient`], opens a fresh [`LiveSqlSessionDriver`] per task, resets session
 //! KV/DeltaNet state between tasks, and streams one [`BatchTaskReceipt`] JSON line per task.
 
-use crate::driver::{AskDecision, LiveSqliteDailyDriver};
+use crate::driver::{AskDecision, LiveSqlSessionDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{
     attach_session_error, resolve_default_cartridge_label_for_model, run_live_worker_session_into,
@@ -172,7 +172,7 @@ pub fn run_batch_command(
         } else {
             spec.db.clone()
         };
-        let mut driver = LiveSqliteDailyDriver::open_with_mode(&spec.db, max_write_rows, read_only)
+        let mut driver = LiveSqlSessionDriver::open_with_mode(&spec.db, max_write_rows, read_only)
             .with_context(|| format!("failed opening database {:?}", display_db))
             .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db_str))?;
         if !steward_cols.is_empty() {

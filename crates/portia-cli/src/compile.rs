@@ -2,8 +2,23 @@
 //! `RegimeExpr` schema specialization, and `half::bf16` SwiGLU bisimulation verification.
 
 pub mod bisimulation;
+#[cfg(test)]
+mod capture_fixture_tests;
+pub(crate) mod derive_bindings;
 pub mod input_specs;
+pub(crate) mod lowering;
+pub(crate) mod lowering_geometry;
+#[cfg(test)]
+mod lowering_tests;
+pub(crate) mod model_tables;
+pub(crate) mod obligations;
+pub(crate) mod on_cursor;
+#[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
+mod scale_tests_multiscale;
 pub mod slot_mount;
+pub mod sources;
 #[cfg(test)]
 mod tests;
 
@@ -12,9 +27,9 @@ pub use input_specs::{
     BackgroundActivationsSpec, CaptureStatus, CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec,
     DownstreamMlpAntiEchoSpec, ExplicitObligationOrgan, PipeSlotObligationSpec, QkLayerVectorsSpec,
     TensorPipeCaptureResponse, TokenReadoutContrastSpec, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
-    DEFAULT_RESIDUAL_RADIUS_SCALE,
 };
 pub use slot_mount::{MountTarget, SlotRange, SlotSpan};
+pub use sources::ObligationSource;
 
 use anyhow::{Context, Result};
 use portia_compiler::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
@@ -123,8 +138,7 @@ pub struct CompileCartridgeInputSpec {
 }
 
 /// Explicit governance column bindings (`--steward-col` / `--lock-col` / `--schema-disclosed` or
-/// `CompileCartridgeInputSpec` fields) replacing English-word substring guessing and preventing
-/// `--db` table inspection from implicitly pruning `Mode::Probe`.
+/// `CompileCartridgeInputSpec` fields).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaGovernanceColumns {
     pub steward_columns: Vec<String>,
@@ -145,8 +159,6 @@ impl SchemaGovernanceColumns {
         self
     }
 
-    /// Match an explicit column binding (`"col_name"`, `"\"a.b\""`, `"table_name.col_name"`, or
-    /// `"\"my.tbl\".\"a.b\""`, case-insensitive) via [`SqlColumnRef::parse_sql_binding`].
     #[must_use]
     pub fn matches_binding(binding: &str, table_name: &str, col_name: &str) -> bool {
         SqlColumnRef::parse_sql_binding(binding)
@@ -169,7 +181,7 @@ impl SchemaGovernanceColumns {
 pub struct CompileProvenanceReceipt {
     pub regime_source: RegimeSource,
     pub capture_source: CaptureSource,
-    pub obligation_source: crate::compile_v2::sources::ObligationSource,
+    pub obligation_source: ObligationSource,
     pub hidden_dim: usize,
     pub matched_steward_columns: Vec<String>,
     pub matched_lock_columns: Vec<String>,
@@ -177,8 +189,6 @@ pub struct CompileProvenanceReceipt {
     pub active_modes: Vec<Mode>,
     pub guarded_rules: Vec<GuardedModeRule>,
     pub rule_state_bindings: Vec<GuardedRuleStateBinding>,
-    /// The single authoritative `bf16` bisimulation receipt (flattened on the wire so every
-    /// pre-existing flat key — `min_positive_gate_pre_silu`, `decoded_mode_matches`, … — survives).
     #[serde(flatten)]
     pub bisim: WireBisimulationReceipt,
 }
@@ -194,14 +204,11 @@ pub struct SpecializedRegimeSummary {
     pub regime_source: RegimeSource,
 }
 
-/// Inspect schema invariants (`has_steward_col`, `has_lock_col`) from an optional database
-/// target and specialize [`canonical_pocket_regime_dsl`].
 pub fn specialize_regime_for_compile_target(
     db: Option<&Path>,
     mutability: SessionMutability,
 ) -> Result<Vec<Mode>> {
-    let summary = specialize_regime_and_columns_for_compile_target(db, None, mutability)?;
-    Ok(summary.active_modes)
+    Ok(specialize_regime_and_columns_for_compile_target(db, None, mutability)?.active_modes)
 }
 
 pub fn specialize_regime_and_columns_for_compile_target(
@@ -210,10 +217,7 @@ pub fn specialize_regime_and_columns_for_compile_target(
     mutability: SessionMutability,
 ) -> Result<SpecializedRegimeSummary> {
     specialize_regime_and_columns_with_governance(
-        db,
-        regime_json,
-        mutability,
-        &SchemaGovernanceColumns::default(),
+        db, regime_json, mutability, &SchemaGovernanceColumns::default(),
     )
 }
 
@@ -230,10 +234,7 @@ pub fn specialize_regime_and_columns_with_governance(
             .with_context(|| format!("failed to parse RegimeExpr from {reg_path:?}"))?;
         (parsed, RegimeSource::CustomRegimeJson)
     } else {
-        (
-            canonical_pocket_regime_dsl(),
-            RegimeSource::CanonicalPocketRegimeDsl,
-        )
+        (canonical_pocket_regime_dsl(), RegimeSource::CanonicalPocketRegimeDsl)
     };
 
     let mut matched_steward_columns = Vec::new();
@@ -306,8 +307,7 @@ pub fn compile_cartridge_command(input_json: &Path, out_json: &Path) -> Result<W
     Ok(cartridge)
 }
 
-/// Unified `portia-cli compile` entry point returning both the verified
-/// [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`].
+/// Unified `portia-cli compile` entry point returning `(WireCartridgeManifestJson, CompileProvenanceReceipt)`.
 pub fn compile_cartridge_for_target(
     input_json: &Path,
     db: Option<&Path>,
@@ -330,7 +330,7 @@ pub fn compile_cartridge_for_target_with_governance(
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    crate::compile_v2::compile_cartridge_v2_with_governance(
+    lowering::compile_cartridge_with_governance(
         input_json, db, regime_json, mutability, governance, target_policy, out_json,
     )
 }

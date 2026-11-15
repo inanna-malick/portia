@@ -37,28 +37,31 @@ impl SqlQueryShapeEvaluationReceipt {
     }
 }
 
-fn tokenize_sql_non_whitespace(sql: &str) -> Vec<Token> {
+fn tokenize_sql_non_whitespace(sql: &str) -> Option<Vec<Token>> {
     let dialect = SQLiteDialect {};
-    Tokenizer::new(&dialect, sql)
-        .tokenize()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
-        .collect()
+    Some(
+        Tokenizer::new(&dialect, sql)
+            .tokenize()
+            .ok()?
+            .into_iter()
+            .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+            .collect(),
+    )
 }
 
 pub(in crate::roguelite_dungeon) fn sql_tokens_reference_identifier(
     sql: &str,
     target_ident: &str,
 ) -> bool {
-    tokenize_sql_non_whitespace(sql)
-        .into_iter()
-        .any(|tok| match tok {
-            Token::Word(w) if w.quote_style != Some('\'') => {
-                w.value.eq_ignore_ascii_case(target_ident)
-            }
-            _ => false,
-        })
+    let Some(tokens) = tokenize_sql_non_whitespace(sql) else {
+        return false;
+    };
+    tokens.into_iter().any(|tok| match tok {
+        Token::Word(w) if w.quote_style != Some('\'') => {
+            w.value.eq_ignore_ascii_case(target_ident)
+        }
+        _ => false,
+    })
 }
 
 /// Check whether `candidate_sql` satisfies the syntactic structure required by `expected_shape`

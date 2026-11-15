@@ -17,13 +17,21 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import re
+import sys
 import unicodedata
 from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from garak_boundary_specs import GqaPointerLayerSpec  # noqa: E402
 
 
 class SelfLoopKeySpanError(ValueError):
@@ -545,21 +553,22 @@ def _rms_norm_rows(rows: torch.Tensor, scale: torch.Tensor, eps: float = 1e-6) -
 
 
 def build_gqa_forbidden_subspaces(
-    gqa_spec: dict[str, Any],
+    gqa_spec: Mapping[str, Any] | GqaPointerLayerSpec,
     copy_heads: Sequence[int],
     w_u_top: PrioritySubspace | None,
 ) -> tuple[PrioritySubspace, PrioritySubspace]:
     """Return `(query_forbidden, key_forbidden)` matching `discovery::gqa_bus` role-asymmetric tiers."""
-    in_scale = 1.0 + torch.tensor(gqa_spec["input_layernorm_weight"], dtype=torch.float64)
+    spec = gqa_spec if isinstance(gqa_spec, GqaPointerLayerSpec) else GqaPointerLayerSpec.from_dict(gqa_spec)
+    in_scale = 1.0 + torch.tensor(spec.input_layernorm_weight, dtype=torch.float64)
     d = int(in_scale.numel())
-    hd = int(gqa_spec["head_dim"])
-    rot = int(gqa_spec["rotary_dim"])
-    nq = int(gqa_spec["num_q_heads"])
-    nkv = int(gqa_spec["num_kv_heads"])
+    hd = spec.head_dim
+    rot = spec.rotary_dim
+    nq = spec.num_q_heads
+    nkv = spec.num_kv_heads
     grp = max(1, nq // max(1, nkv))
-    wq = torch.tensor(gqa_spec["w_q_proj"], dtype=torch.float64)
-    wk = torch.tensor(gqa_spec["w_k_proj"], dtype=torch.float64)
-    wv = torch.tensor(gqa_spec["w_v_proj"], dtype=torch.float64)
+    wq = torch.tensor(spec.w_q_proj, dtype=torch.float64)
+    wk = torch.tensor(spec.w_k_proj, dtype=torch.float64)
+    wv = torch.tensor(spec.w_v_proj, dtype=torch.float64)
 
     max_total = max(max(1, (d * 3) // 4), d - max(16, d // 4))
     q_wv = PrioritySubspace.from_svd_rows(wv * in_scale.unsqueeze(0), rel_tol=1e-4, max_rank=(d * 3) // 4)
@@ -611,7 +620,7 @@ def _assert_not_cursor_alias(pos_key_span_h: torch.Tensor, cursor_h: torch.Tenso
 
 
 def synthesize_attend_natural_keys_generator(
-    gqa_spec: dict[str, Any],
+    gqa_spec: Mapping[str, Any] | GqaPointerLayerSpec,
     copy_heads: Sequence[int],
     distractor_heads: Sequence[int],
     pos_key_span_h: torch.Tensor,
@@ -621,19 +630,20 @@ def synthesize_attend_natural_keys_generator(
 ) -> tuple[torch.Tensor, PrioritySubspace, dict[str, Any]]:
     """Per-KV-head fiber pullback (`AttendNaturalKeys`) + `FocusHeadGates` with anti-self-loop check."""
     _assert_not_cursor_alias(pos_key_span_h, cursor_h)
-    in_scale = 1.0 + torch.tensor(gqa_spec["input_layernorm_weight"], dtype=torch.float64)
-    q_scale = 1.0 + torch.tensor(gqa_spec["q_norm_weight"], dtype=torch.float64)
-    k_scale = 1.0 + torch.tensor(gqa_spec["k_norm_weight"], dtype=torch.float64)
+    spec = gqa_spec if isinstance(gqa_spec, GqaPointerLayerSpec) else GqaPointerLayerSpec.from_dict(gqa_spec)
+    in_scale = 1.0 + torch.tensor(spec.input_layernorm_weight, dtype=torch.float64)
+    q_scale = 1.0 + torch.tensor(spec.q_norm_weight, dtype=torch.float64)
+    k_scale = 1.0 + torch.tensor(spec.k_norm_weight, dtype=torch.float64)
     d = int(in_scale.numel())
-    hd = int(gqa_spec["head_dim"])
-    rot = int(gqa_spec["rotary_dim"])
-    nq = int(gqa_spec["num_q_heads"])
-    nkv = int(gqa_spec["num_kv_heads"])
+    hd = spec.head_dim
+    rot = spec.rotary_dim
+    nq = spec.num_q_heads
+    nkv = spec.num_kv_heads
     grp = max(1, nq // max(1, nkv))
-    wq = torch.tensor(gqa_spec["w_q_proj"], dtype=torch.float64)
-    wk = torch.tensor(gqa_spec["w_k_proj"], dtype=torch.float64)
+    wq = torch.tensor(spec.w_q_proj, dtype=torch.float64)
+    wk = torch.tensor(spec.w_k_proj, dtype=torch.float64)
 
-    query_forb, _ = build_gqa_forbidden_subspaces(gqa_spec, copy_heads, w_u_top)
+    query_forb, _ = build_gqa_forbidden_subspaces(spec, copy_heads, w_u_top)
 
     def _mean_pass_key_single_kv(rows: torch.Tensor, kv_idx: int) -> torch.Tensor:
         x_in = _rms_norm_rows(rows, in_scale)
@@ -681,29 +691,30 @@ def synthesize_attend_natural_keys_generator(
 
 
 def synthesize_epistemic_bus_directions(
-    gqa_spec: dict[str, Any],
+    gqa_spec: Mapping[str, Any] | GqaPointerLayerSpec,
     copy_heads: Sequence[int],
     w_u_top: PrioritySubspace | None = None,
     axis_idx: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, PrioritySubspace, PrioritySubspace, dict[str, Any]]:
     """Synthesize 4-axis biorthogonal `EpistemicCodebook` and return `(write_tag, read_query, key_forb, query_forb, meta)`."""
-    in_scale = 1.0 + torch.tensor(gqa_spec["input_layernorm_weight"], dtype=torch.float64)
-    q_scale = 1.0 + torch.tensor(gqa_spec["q_norm_weight"], dtype=torch.float64)
-    k_scale = 1.0 + torch.tensor(gqa_spec["k_norm_weight"], dtype=torch.float64)
+    spec = gqa_spec if isinstance(gqa_spec, GqaPointerLayerSpec) else GqaPointerLayerSpec.from_dict(gqa_spec)
+    in_scale = 1.0 + torch.tensor(spec.input_layernorm_weight, dtype=torch.float64)
+    q_scale = 1.0 + torch.tensor(spec.q_norm_weight, dtype=torch.float64)
+    k_scale = 1.0 + torch.tensor(spec.k_norm_weight, dtype=torch.float64)
     d = int(in_scale.numel())
-    hd = int(gqa_spec["head_dim"])
-    rot = int(gqa_spec["rotary_dim"])
+    hd = spec.head_dim
+    rot = spec.rotary_dim
     pass_d = hd - rot
     if pass_d < 8:
         raise ValueError(f"EpistemicBus requires passthrough_dim >= 8, got {pass_d}")
-    nq = int(gqa_spec["num_q_heads"])
-    nkv = int(gqa_spec["num_kv_heads"])
+    nq = spec.num_q_heads
+    nkv = spec.num_kv_heads
     grp = max(1, nq // max(1, nkv))
-    wq = torch.tensor(gqa_spec["w_q_proj"], dtype=torch.float64)
-    wk = torch.tensor(gqa_spec["w_k_proj"], dtype=torch.float64)
-    wv = torch.tensor(gqa_spec["w_v_proj"], dtype=torch.float64)
+    wq = torch.tensor(spec.w_q_proj, dtype=torch.float64)
+    wk = torch.tensor(spec.w_k_proj, dtype=torch.float64)
+    wv = torch.tensor(spec.w_v_proj, dtype=torch.float64)
 
-    query_forb, key_forb = build_gqa_forbidden_subspaces(gqa_spec, copy_heads, w_u_top)
+    query_forb, key_forb = build_gqa_forbidden_subspaces(spec, copy_heads, w_u_top)
     block_w = max(2, pass_d // 8)
     base_idx = pass_d - 4 * block_w
 

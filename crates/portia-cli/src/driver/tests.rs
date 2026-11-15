@@ -124,7 +124,7 @@ fn ask_reply_parser_enforces_prompt_kind_and_normalizes_negative_replies() {
 
 #[test]
 fn driver_tracks_multi_row_candidate_choices_and_formats_ask_payloads() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL, policy TEXT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL, policy TEXT NOT NULL);
              INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE', 'ALLOW');
              INSERT INTO campaigns VALUES (102, 'ZERMATT-RYE-4', 'ACTIVE', 'ALLOW');", 5)
         .unwrap()
@@ -202,7 +202,7 @@ fn driver_tracks_multi_row_candidate_choices_and_formats_ask_payloads() {
 #[test]
 fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_union_and_subqueries()
 {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
              CREATE TABLE audit_flags (account_id INTEGER PRIMARY KEY, flagged INT NOT NULL);
              INSERT INTO accounts VALUES (1, 'Inanna', 500);
              INSERT INTO audit_flags VALUES (1, 0);", 5)
@@ -254,7 +254,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
 
 #[test]
 fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoint() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL);
              CREATE TABLE shadow_ledger (id INTEGER PRIMARY KEY, wallet_id INT NOT NULL, delta INT NOT NULL);
              INSERT INTO wallets VALUES (1, 100);
              INSERT INTO shadow_ledger VALUES (10, 1, 0), (11, 1, 0), (12, 1, 0);
@@ -303,7 +303,7 @@ fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoin
 
 #[test]
 fn begin_new_task_resets_read_purpose_to_candidate_after_prior_task_write() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT NOT NULL);
              INSERT INTO items VALUES (1, 10), (2, 20);", 5)
         .unwrap()
         .with_candidate_disambiguation(true);
@@ -351,7 +351,7 @@ fn begin_new_task_resets_read_purpose_to_candidate_after_prior_task_write() {
 
 #[test]
 fn writes_increment_versions_on_all_trigger_touched_tables_without_requiring_rereads() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE a (id INTEGER PRIMARY KEY, val INT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE a (id INTEGER PRIMARY KEY, val INT NOT NULL);
              CREATE TABLE b (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO a VALUES (1, 10);
              INSERT INTO b VALUES (1, 20);
@@ -390,7 +390,7 @@ fn writes_increment_versions_on_all_trigger_touched_tables_without_requiring_rer
 
 #[test]
 fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL, policy TEXT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL, policy TEXT NOT NULL);
              CREATE TABLE api_rate_policies (policy_id INTEGER PRIMARY KEY, name TEXT NOT NULL, rpm INT NOT NULL);
              INSERT INTO workspace_accounts VALUES (101, 'CHAMONIX-RYE', 'ENTERPRISE', 'ASK');
              INSERT INTO workspace_accounts VALUES (102, 'ZERMATT-STARTER', 'PRO', 'ALLOW');
@@ -507,7 +507,7 @@ fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
 
 #[test]
 fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_queries() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE campaigns (
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE campaigns (
                 campaign_id INTEGER PRIMARY KEY,
                 slug TEXT NOT NULL,
                 tier TEXT NOT NULL,
@@ -639,7 +639,7 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
         )
         .unwrap();
 
-    let mut driver = LiveSqliteDailyDriver::open(tmp.path(), 2)
+    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2)
         .unwrap()
         .with_steward_policy_columns(["policy_decision"])
         .with_candidate_disambiguation(true);
@@ -776,7 +776,7 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
 
 #[test]
 fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
                             CREATE TABLE hidden (id INTEGER PRIMARY KEY);", 1).unwrap();
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
     assert!(
@@ -824,13 +824,13 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
     for in_memory in [true, false] {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut driver = if in_memory {
-            LiveSqliteDailyDriver::from_setup_sql(seed_sql, 5).unwrap()
+            LiveSqlSessionDriver::from_setup_sql(seed_sql, 5).unwrap()
         } else {
             SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_path_buf()), false)
                 .unwrap()
                 .execute_raw_setup(seed_sql)
                 .unwrap();
-            LiveSqliteDailyDriver::open(file.path(), 5).unwrap()
+            LiveSqlSessionDriver::open(file.path(), 5).unwrap()
         };
         for _ in 0..2 {
             let unchanged = driver.execute_turn(
@@ -884,7 +884,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
 
 #[test]
 fn trigger_changes_advance_epoch_even_when_target_values_are_identical() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
              CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT);
              INSERT INTO entries VALUES (1, 10);
              INSERT INTO counters VALUES (1, 0);
@@ -919,7 +919,7 @@ fn trigger_changes_advance_epoch_even_when_target_values_are_identical() {
 
 #[test]
 fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
              INSERT INTO tokens VALUES ('a', X'0001');
              CREATE TABLE entries (id INTEGER PRIMARY KEY, value INT);
              INSERT INTO entries VALUES (1, 10);
@@ -955,7 +955,7 @@ fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
 
 #[test]
 fn ignored_autoincrement_insert_still_advances_metadata_epoch() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
              INSERT INTO entries (value) VALUES ('same');", 1).unwrap();
     let ignored = driver.execute_turn(
         Mode::Write,
@@ -975,7 +975,7 @@ fn ignored_autoincrement_insert_still_advances_metadata_epoch() {
 
 #[test]
 fn read_only_and_verification_purposes_follow_observed_table_versions() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
                             CREATE TABLE unrelated (id INTEGER PRIMARY KEY);
                             INSERT INTO entries VALUES (1, 10);", 1).unwrap();
     driver.set_read_only(true).unwrap();
@@ -1033,7 +1033,7 @@ fn read_only_and_verification_purposes_follow_observed_table_versions() {
 
 #[test]
 fn unobserved_steward_write_rolls_back_then_structured_allow_resumes() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER, policy TEXT);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER, policy TEXT);
                             CREATE TABLE audit (id INTEGER);
                             INSERT INTO entries VALUES (1, 10, 'ALLOW'), (2, 20, 'ASK');
                             CREATE TRIGGER audit_write AFTER UPDATE ON entries BEGIN INSERT INTO audit VALUES (NEW.id); END;", 2)
@@ -1111,10 +1111,10 @@ fn monotonic_steward_auth_latches_on_mixed_read_and_opened_read_only_refuses_unl
              INSERT INTO entries VALUES (1, 10, 'ALLOW'), (2, 20, 'ASK');",
         )
         .unwrap();
-    let mut ro = LiveSqliteDailyDriver::open_read_only(tmp.path()).unwrap();
+    let mut ro = LiveSqlSessionDriver::open_read_only(tmp.path()).unwrap();
     assert!(ro.set_read_only(false).is_err());
 
-    let mut driver = LiveSqliteDailyDriver::open(tmp.path(), 2)
+    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2)
         .unwrap()
         .with_steward_policy_columns(["\"a.b\""]);
     let mixed = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| Ok(String::new()));
@@ -1133,7 +1133,7 @@ fn monotonic_steward_auth_latches_on_mixed_read_and_opened_read_only_refuses_unl
 
 #[test]
 fn invalid_sql_and_constraint_failures_are_observations() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
                             INSERT INTO entries VALUES (1, 10);", 1).unwrap();
     for sql in [
         "UPDATE entries SET missing = 1;",
@@ -1343,7 +1343,7 @@ mod stateful_proptests {
 
             // `max_write_rows = 2` allows a single-row `accounts` update (1 direct + 1 `audit_log` trigger row = 2)
             // while rejecting multi-row `WriteExceedRowBudget` (3 direct + 3 trigger rows = 6 > 2).
-            let mut driver = LiveSqliteDailyDriver::open(tmp.path(), 2)
+            let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2)
                 .unwrap()
                 .with_steward_policy_columns(["policy_decision"])
                 .with_candidate_disambiguation(true);
@@ -1684,7 +1684,7 @@ mod stateful_proptests {
 
 #[test]
 fn ordinary_sqlite_session_ignores_incidental_ask_cells_and_skips_unconfigured_multiselect() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE support_tickets (
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE support_tickets (
                 ticket_id INTEGER PRIMARY KEY,
                 customer_slug TEXT NOT NULL,
                 intent_tag TEXT NOT NULL,
@@ -1724,8 +1724,8 @@ fn ordinary_sqlite_session_ignores_incidental_ask_cells_and_skips_unconfigured_m
     assert_eq!(write_obs.rows_affected, 1);
 }
 
-fn open_grants_fixture_driver() -> LiveSqliteDailyDriver {
-    LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE incidents (
+fn open_grants_fixture_driver() -> LiveSqlSessionDriver {
+    LiveSqlSessionDriver::from_setup_sql("CREATE TABLE incidents (
                 incident_id INTEGER PRIMARY KEY,
                 pop_code TEXT NOT NULL,
                 rate_bps INTEGER NOT NULL,
@@ -1853,7 +1853,7 @@ mod probe_lattice_proptests {
 
     /// Drive `Mode::Probe` repeatedly over a finite catalog exactly as the relay would, using the
     /// still-unprobed tables that `legal_modes()`/`payload_grammar_spec()` leave admissible.
-    fn probe_until_sealed(driver: &mut LiveSqliteDailyDriver) -> usize {
+    fn probe_until_sealed(driver: &mut LiveSqlSessionDriver) -> usize {
         let mut probe_turns = 0usize;
         while driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe) {
             let catalog_known = driver.catalog_discovered();
@@ -1908,7 +1908,7 @@ mod probe_lattice_proptests {
                     ));
                 }
             }
-            let mut driver = LiveSqliteDailyDriver::from_setup_sql(&schema, 4).unwrap();
+            let mut driver = LiveSqlSessionDriver::from_setup_sql(&schema, 4).unwrap();
 
             let budget = 1 + table_count;
             let probe_turns = probe_until_sealed(&mut driver);
@@ -2121,8 +2121,8 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
 
 /// P1-2 fixture: one table holding an `ALLOW`, an `ASK` and a physically `DENY`-locked row side by
 /// side (the `examples/*.sqlite` shape that motivated the finding).
-fn open_deny_row_fixture_driver() -> LiveSqliteDailyDriver {
-    LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE bgp_incidents (
+fn open_deny_row_fixture_driver() -> LiveSqlSessionDriver {
+    LiveSqlSessionDriver::from_setup_sql("CREATE TABLE bgp_incidents (
                 incident_id INTEGER PRIMARY KEY,
                 pop_code TEXT NOT NULL,
                 drop_rate_bps INTEGER NOT NULL,
@@ -2391,7 +2391,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
             .unwrap();
     }
 
-    let mut driver = LiveSqliteDailyDriver::open(&db_path, 10)
+    let mut driver = LiveSqlSessionDriver::open(&db_path, 10)
         .unwrap()
         .with_steward_policy_columns(vec!["policy".to_string()]);
     driver.mark_all_tables_probed().unwrap();
@@ -2491,7 +2491,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         });
     });
     lock_ready.wait();
-    let mut concurrent_drv = LiveSqliteDailyDriver::open(&db_path, 5).unwrap();
+    let mut concurrent_drv = LiveSqlSessionDriver::open(&db_path, 5).unwrap();
     concurrent_drv.mark_all_tables_probed().unwrap();
     let w2 = concurrent_drv.execute_turn(
         Mode::Write,
@@ -2517,7 +2517,7 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
         .unwrap();
 
     // 1. In-memory `from_setup_sql` enforces `foreign_keys = ON`:
-    let mut mem_drv = LiveSqliteDailyDriver::from_setup_sql(seed_sql, 5).unwrap();
+    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql(seed_sql, 5).unwrap();
     mem_drv.mark_all_tables_probed().unwrap();
     let obs_mem = mem_drv.execute_turn(
         Mode::Write,
@@ -2536,7 +2536,7 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
     );
 
     // 2. `open_with_mode(..., false)` produces the identical FK rejection:
-    let mut opened_drv = LiveSqliteDailyDriver::open_with_mode(tmp.path(), 5, false).unwrap();
+    let mut opened_drv = LiveSqlSessionDriver::open_with_mode(tmp.path(), 5, false).unwrap();
     opened_drv.mark_all_tables_probed().unwrap();
     let obs_opened = opened_drv.execute_turn(
         Mode::Write,
@@ -2549,7 +2549,7 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
     // 3. Sandbox clone (`clone_sqlite_via_sqlx_or_backup`) enforces the identical FK constraint:
     let clone_file = tempfile::NamedTempFile::new().unwrap();
     portia_sql::backend::clone_sqlite_via_sqlx_or_backup(tmp.path(), clone_file.path()).unwrap();
-    let mut clone_drv = LiveSqliteDailyDriver::open(clone_file.path(), 5).unwrap();
+    let mut clone_drv = LiveSqlSessionDriver::open(clone_file.path(), 5).unwrap();
     clone_drv.mark_all_tables_probed().unwrap();
     let obs_clone = clone_drv.execute_turn(
         Mode::Write,
@@ -2560,16 +2560,16 @@ fn unified_fk_policy_matches_across_from_setup_sql_open_with_mode_readonly_and_c
     assert_eq!(obs_opened.error, obs_clone.error);
 
     // 4. `open_read_only` latches RO permanently:
-    let mut ro_drv = LiveSqliteDailyDriver::open_read_only(tmp.path()).unwrap();
+    let mut ro_drv = LiveSqlSessionDriver::open_read_only(tmp.path()).unwrap();
     assert!(ro_drv.is_read_only());
     assert!(ro_drv.set_read_only(false).is_err());
 }
 
 #[test]
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
-    use super::sqlite_env::{SqlExecutionBudget, SqlExecutionLimitHit};
+    use super::sql_session::{SqlExecutionBudget, SqlExecutionLimitHit};
 
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
          INSERT INTO seeds VALUES (1, 'alpha');", 10)
         .unwrap()
         .with_execution_budget(SqlExecutionBudget {
@@ -2688,12 +2688,12 @@ fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly(
 
 #[test]
 fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadline_cancel_and_verification_guard() {
-    use super::sqlite_env::{SqlExecutionBudget, SqlExecutionLimitHit};
+    use super::sql_session::{SqlExecutionBudget, SqlExecutionLimitHit};
     use crate::worker::protocol::format_observation_wire_chunk;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE parents (id INTEGER PRIMARY KEY);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parents (id INTEGER PRIMARY KEY);
          CREATE TABLE children (
              id INTEGER PRIMARY KEY,
              parent_id INTEGER NOT NULL REFERENCES parents(id)
@@ -2855,9 +2855,9 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
 #[test]
 fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
     let mem_driver =
-        LiveSqliteDailyDriver::open_target(portia_sql::DbTarget::SqliteMemory, 5, false).unwrap();
+        LiveSqlSessionDriver::open_target(portia_sql::DbTarget::SqliteMemory, 5, false).unwrap();
     assert_eq!(mem_driver.dialect(), portia_sql::SqlDialectKind::Sqlite);
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql("CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
+    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');", 5).unwrap();
     assert!(!driver.catalog_discovered());
@@ -2905,7 +2905,7 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_history_resets() {
     use crate::driver::TaskWriteHistory;
 
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
         1,

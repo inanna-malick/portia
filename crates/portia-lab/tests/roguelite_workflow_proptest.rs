@@ -1,5 +1,5 @@
 use portia_cli::{
-    run_live_worker_turn_sequence_into, LiveSqliteDailyDriver, StdioQwenWorkerClient,
+    run_live_worker_turn_sequence_into, LiveSqlSessionDriver, StdioQwenWorkerClient,
 };
 use portia_core::Mode;
 
@@ -89,7 +89,7 @@ proptest! {
         );
         let instance = spec.build();
         let mut driver =
-            LiveSqliteDailyDriver::from_setup_sql(&instance.setup_sql.join("\n"), 1).unwrap();
+            LiveSqlSessionDriver::from_setup_sql(&instance.setup_sql.join("\n"), 1).unwrap();
         let primary_table = &instance.spec.primary_table;
         let needle_pk = instance.needle_primary_key;
         let needle_slug = &instance.needle_entity_slug;

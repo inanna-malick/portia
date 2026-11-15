@@ -1,6 +1,6 @@
 use super::summary::TurnCycleDetector;
 use super::*;
-use crate::driver::{DriverObservation, LiveSqliteDailyDriver};
+use crate::driver::{DriverObservation, LiveSqlSessionDriver};
 use crate::model_identity::ModelIdentityError;
 use crate::tui::{InteractionItem, TwoPaneTuiState};
 use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
@@ -346,7 +346,7 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
         ),
     ];
     for (turns, expected_first, expected_repeat, expected_status) in scenarios {
-        let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT); INSERT INTO counters VALUES (1, 0);",
             10,
         )
@@ -621,7 +621,7 @@ fn explicit_cartridge_validation_and_stdio_worker_rpc_timeout_fail_cleanly() {
 
 #[test]
 fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_monotonically() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -1045,7 +1045,7 @@ fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
     //
     // A fresh session has discovered nothing, so `Mode::Read` is sealed; this scripted worker
     // emits ` READ]` anyway (a sampler that ignores its grammar).
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna');",
         5,
@@ -1110,7 +1110,7 @@ for line in sys.stdin:
 
 #[test]
 fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
         5,
@@ -1311,7 +1311,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 #[test]
 fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolve_when_unconstrained(
 ) {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
         5,
     )
@@ -1472,7 +1472,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
 #[test]
 fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallback() {
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
         5,
     )

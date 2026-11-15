@@ -13,7 +13,7 @@ use super::sql_matrix_report::{
     LANGUAGE_LABELS, OPERATOR_LABELS, QUERY_SHAPE_LABELS, SCHEMA_WIDTH_LABELS,
 };
 use super::sql_matrix_runner::{run_sql_matrix, SqlMatrixRunConfig};
-use portia_cli::driver::LiveSqliteDailyDriver;
+use portia_cli::driver::LiveSqlSessionDriver;
 use portia_core::Mode;
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::world::{EvalSkin, MatrixWorld, WorldSpec};
@@ -106,7 +106,7 @@ fn wide_cold_episodes_widen_the_turn_budget_and_earn_causal_discovery() {
 fn scripted_wave_stops_at_the_turn_budget() {
     let spec = WorldSpec::new(EvalSkin::BotanicalSeedbank, 2, 8, 2, 0xA11CE);
     let (_dir, path, _before) = temp_world(&spec, "portia_sql_matrix_budget_").expect("temp world");
-    let mut driver = LiveSqliteDailyDriver::open(&path, 100).expect("open driver");
+    let mut driver = LiveSqlSessionDriver::open(&path, 100).expect("open driver");
     let wide: Vec<(Mode, String)> = (0..26).map(|index| (Mode::Probe, format!("DESCRIBE \"t{index:02}\";"))).collect();
     let mut events = Vec::new();
     run_scripted_wave(&mut driver, &wide, "ALLOW", 8, &mut events).expect("budgeted wave");

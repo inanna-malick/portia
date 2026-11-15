@@ -12,13 +12,13 @@
 | **[`src/backend/`](src/backend/mod.rs)** & **[`src/engine/`](src/engine/mod.rs)** | Hardened [`SqlxMultiDbBackend`](src/backend/executor.rs) (`trusted_schema = OFF`, `VACUUM INTO` sandboxing, `RedactedDbDisplay` URL scrubbing, `DbAccessMode`), VDBE `EXPLAIN` read-table provenance ([`collect_read_tables_via_sqlite_authorizer`](src/engine/authorizer.rs)), and primary-key-aware shadow relational diffing ([`diff_shadow_databases`](src/engine/shadow_diff.rs)). |
 | **[`src/relational_ast/`](src/relational_ast/mod.rs)** | Quoted-identifier [`SqlIdent`](src/relational_ast/ident.rs) & [`SqlColumnRef`](src/relational_ast/ident.rs) (`96`-case `render_sql -> from_sql_str` roundtrip `proptest`s), Kleene 3-valued (`True`, `False`, `Unknown` on `NULL`) [`SqlPredicateAst`](src/relational_ast/predicate.rs), and fail-closed `CHECK` evaluation. |
 | **[`src/v2_pointer_bridge.rs`](src/v2_pointer_bridge.rs)** | Bridges `RelationalSchemaGraph` foreign-key graphs and `OrientTrunk` / `ModePayload` spans into `portia-compiler`'s 6-organ [`Circuit`](../portia-compiler/src/ir/mod.rs) ISA (`EpistemicBus` `Organ::EpistemicStamp` + `Organ::EpistemicRead` and `Organ::SubmergedPointer` over `GqaWindow`). |
-| **[`src/roguelite_dungeon/`](src/roguelite_dungeon/mod.rs)** | Procedural multi-table SQLite world generation, Steward governance invariants, gibberish-schema pointer dungeons, and postcondition oracles used by `portia-cli nursery`. |
+| **[`../portia-nursery/src/roguelite_dungeon/`](../portia-nursery/src/roguelite_dungeon/mod.rs)** | Procedural multi-table SQLite world generation, Steward governance invariants, gibberish-schema pointer dungeons, and postcondition oracles used by `portia-lab nursery`. |
 
 ---
 
 ## 2. Dynamic `SpanCartridge` Co-Mounting & Prompt-Blind Architectural Rails
 
-Across each OODA turn (`[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<to_user> ... </to_user>`), [`RelayMachine`](../portia-core/src/relay/mod.rs) and [`LiveSqliteDailyDriver`](../portia-cli/src/driver/mod.rs) hot-swap weights and grammars on exact syntax boundaries:
+Across each OODA turn (`[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<to_user> ... </to_user>`), [`RelayMachine`](../portia-core/src/relay/mod.rs) and [`LiveSqlSessionDriver`](../portia-cli/src/driver/mod.rs) hot-swap weights and grammars on exact syntax boundaries:
 
 1. **`ModeLabel` (`[MODE:`):** Mounts `CartridgeBank::OrientTrunk` alongside a canonical BPE `LiteralSet` of legal mode labels (`" PROBE]"`, `" READ]"`, `" ASK]"`, `" WRITE]"`, `" RESULT]"`, `" ABSTAIN]"`).
 2. **`PlanBody` (`Plan: ... </think>`):** Detaches to `CartridgeBank::Base` (or `CartridgeBank::ModePlan(mode)`) so single-line reasoning runs cleanly on the pretrain.
@@ -54,7 +54,7 @@ Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside 
 
 ### B. Submerged `EpistemicBus` / `ASID` Pointer Tagging on 40 Gibberish Schemas (`0/40` $\to$ `39/40`)
 
-On 40 unseen gibberish SQLite schemas (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`opaque_gibberish.rs`](src/roguelite_dungeon/opaque_gibberish.rs)). Tagging `<schema>` vs. `<think>` inside $\ker(\mathbf{W}_V)$ via [`EpistemicBus`](../portia-compiler/src/ir/epistemic_bus.rs) & [`phase_mmu.rs`](../portia-compiler/src/phase_mmu.rs) (`18 KB`, `2–3` slots, `4.7e-7` value-bus bleed) lifts live `sqlite3` `SUM` execution to **`39/40` (`97.5%`)** with SQLite grammar—and **`37/40` (`92.5%`) with zero grammar constraints** (vs. `8/40` matched-norm sham; `13/40` on inline `c_fk INT REFERENCES` lookahead schemas, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](src/schema_normalizer.rs)).
+On 40 unseen gibberish SQLite schemas (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`opaque_gibberish.rs`](../portia-nursery/src/roguelite_dungeon/opaque_gibberish.rs)). Tagging `<schema>` vs. `<think>` inside $\ker(\mathbf{W}_V)$ via [`EpistemicBus`](../portia-compiler/src/ir/epistemic_bus.rs) & [`phase_mmu.rs`](../portia-compiler/src/phase_mmu.rs) (`18 KB`, `2–3` slots, `4.7e-7` value-bus bleed) lifts live `sqlite3` `SUM` execution to **`39/40` (`97.5%`)** with SQLite grammar—and **`37/40` (`92.5%`) with zero grammar constraints** (vs. `8/40` matched-norm sham; `13/40` on inline `c_fk INT REFERENCES` lookahead schemas, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](src/schema_normalizer.rs)).
 
 ### C. Multi-Scale Base Pretrain Failure Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`, `0` SFT / `0` RL)
 

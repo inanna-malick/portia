@@ -11,7 +11,7 @@ use crate::worker::{
 };
 use crate::{
     format_human_readable_session_events, parse_ask_user_reply_for_kind, parse_repl_command,
-    AskInteractionMode, AskPromptKind, LiveSqliteDailyDriver, ReplCommand,
+    AskInteractionMode, AskPromptKind, LiveSqlSessionDriver, ReplCommand,
 };
 use anyhow::bail;
 use smol::channel::{self, Receiver as SmolReceiver, Sender as SmolSender, TryRecvError};
@@ -101,7 +101,7 @@ fn format_status_detail(state: &TwoPaneTuiState) -> String {
 }
 
 fn build_ask_context_hint(
-    driver: &LiveSqliteDailyDriver,
+    driver: &LiveSqlSessionDriver,
     state: &TwoPaneTuiState,
 ) -> Option<String> {
     crate::driver::format_ask_context_hint(
@@ -112,7 +112,7 @@ fn build_ask_context_hint(
 
 /// Spawn the dedicated background SQLite + Qwen worker session actor thread.
 pub fn spawn_session_actor(
-    mut driver: LiveSqliteDailyDriver,
+    mut driver: LiveSqlSessionDriver,
     mut worker: StdioQwenWorkerClient,
     mut tui_state: TwoPaneTuiState,
     max_turns: usize,

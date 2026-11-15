@@ -1,6 +1,6 @@
 //! Non-blocking, resumable OODA SQL coroutine engine for `ManagedSqlSubagent`.
 //!
-//! Steps Qwen + `RelayMachine` + `LiveSqliteDailyDriver` across `PROBE -> READ -> ASK -> WRITE -> RESULT`,
+//! Steps Qwen + `RelayMachine` + `LiveSqlSessionDriver` across `PROBE -> READ -> ASK -> WRITE -> RESULT`,
 //! suspending immediately on `[MODE: ASK]` without touching `stdin`, resuming (or `Esc`-cancelling)
 //! from the exact warm KV/DeltaNet state, and autocommitting approved `WRITE` statements durably to
 //! SQLite with zero outer-session transaction locks.

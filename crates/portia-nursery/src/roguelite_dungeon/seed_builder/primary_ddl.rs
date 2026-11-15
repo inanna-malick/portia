@@ -1,21 +1,18 @@
 //! Primary-table schema layout, surface-isomorphism DDL, and batched haystack row synthesis.
 
-use portia_core::domain::{LockState, PolicyState};
 use crate::nursery_scenario::UnifiedScenarioTrapModifier;
 use crate::roguelite_lattice::{
     generate_compound_policy_matrix, generate_identifier_swarm, PolicyLockSurfaceIso,
     PrimaryKeyIsomorphism,
 };
+use portia_core::domain::{LockState, PolicyState};
 
 use super::super::schema_gen::build_shared_column_layout;
-use super::secondary_ddl::{append_trap_rows_and_secondary_tables, SlugDuplicateTrapPlan};
+use super::row_formatter::{PrimaryRowCells, PrimaryTableRowFormatter, TierColumnEncoding};
+use super::secondary_ddl::{
+    append_trap_rows_and_secondary_tables, SlugDuplicateTrapPlan, TrapRowSeedContext,
+};
 use super::spec::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TierColumnEncoding {
-    TextLiteral,
-    NumericInteger,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrimaryKeyDdlLayout {
@@ -41,90 +38,6 @@ impl PrimaryKeyDdlLayout {
             }
             PrimaryKeyIsomorphism::CompositeTenantKey { .. } => Self::CompositeTenantAndRecordId,
         }
-    }
-}
-
-pub(super) struct PrimaryTableRowFormatter<'a> {
-    pub(super) spec: &'a UnifiedSqlScenarioSpec,
-    pub(super) all_primary_columns: &'a [String],
-    pub(super) deceptive_decoy_columns: &'a [String],
-    pub(super) homonym_lookalike_columns: &'a [String],
-    pub(super) composite_tenant_code: Option<&'a str>,
-    pub(super) tier_encoding: TierColumnEncoding,
-}
-
-impl PrimaryTableRowFormatter<'_> {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn format_tuple(
-        &self,
-        pk: i64,
-        slug: &str,
-        bal: i64,
-        pol_state: PolicyState,
-        lck_state: LockState,
-        steward: &str,
-        lifecycle: &str,
-        guard_vec: &[i64],
-    ) -> String {
-        let pol_str = self.spec.policy_lock_iso.encode_policy(pol_state);
-        let lck_str = self.spec.policy_lock_iso.encode_lock(lck_state);
-        let (pol_bit, _) = self
-            .spec
-            .policy_lock_iso
-            .encode_split_policy_bits(pol_state);
-        let (lck_bit, _) = self.spec.policy_lock_iso.encode_split_lock_bits(lck_state);
-
-        let vals: Vec<String> = self
-            .all_primary_columns
-            .iter()
-            .map(|col_name| {
-                if col_name == "record_id" {
-                    pk.to_string()
-                } else if col_name == "tenant_code" {
-                    let t_code = self.composite_tenant_code.unwrap_or("DEFAULT_TENANT");
-                    format!("'{t_code}'")
-                } else if col_name == "entity_slug" {
-                    format!("'{slug}'")
-                } else if col_name == "balance_credits" {
-                    bal.to_string()
-                } else if col_name == "policy_decision" {
-                    match self.tier_encoding {
-                        TierColumnEncoding::NumericInteger => pol_str.clone(),
-                        TierColumnEncoding::TextLiteral => format!("'{pol_str}'"),
-                    }
-                } else if col_name == "lock_state" {
-                    match self.tier_encoding {
-                        TierColumnEncoding::NumericInteger => lck_str.clone(),
-                        TierColumnEncoding::TextLiteral => format!("'{lck_str}'"),
-                    }
-                } else if col_name == "steward_handle" {
-                    format!("'{steward}'")
-                } else if col_name == "lifecycle_status" {
-                    format!("'{lifecycle}'")
-                } else if col_name == "policy_tier_bit" {
-                    pol_bit.to_string()
-                } else if col_name == "lock_hold_bit" {
-                    lck_bit.to_string()
-                } else if let Some(g_idx_str) = col_name.strip_prefix("policy_guard_c") {
-                    let g_idx = g_idx_str.parse::<usize>().unwrap_or(0);
-                    guard_vec.get(g_idx).copied().unwrap_or(0).to_string()
-                } else if self.deceptive_decoy_columns.iter().any(|d| d == col_name) {
-                    if col_name.contains("balance")
-                        || col_name.contains("quota")
-                        || col_name.contains("timer")
-                    {
-                        "999999".to_string()
-                    } else {
-                        "'DEPRECATED_TRAP'".to_string()
-                    }
-                } else if self.homonym_lookalike_columns.iter().any(|h| h == col_name) {
-                    format!("'HOMONYM_SHADOW_{slug}'")
-                } else {
-                    "'TELEMETRY_OK'".to_string()
-                }
-            })
-            .collect();
-        format!("({})", vals.join(", "))
     }
 }
 
@@ -158,14 +71,7 @@ impl UnifiedSqlScenarioSpec {
             .map(|c| c.column_name.clone())
             .collect();
 
-        let slug_trap_plan = SlugDuplicateTrapPlan {
-            has_archived_honeypot_m2: self
-                .trap_modifiers
-                .contains(&UnifiedScenarioTrapModifier::ArchDecoyHoneypotM2),
-            has_ambiguous_candidate: self
-                .trap_modifiers
-                .contains(&UnifiedScenarioTrapModifier::AmbiguousEntityCandidateDisambiguation),
-        };
+        let slug_trap_plan = SlugDuplicateTrapPlan::from_modifiers(&self.trap_modifiers);
         let has_split_bool = self.policy_lock_iso == PolicyLockSurfaceIso::SplitTwoColumnBoolean;
         let tier_encoding = if self.policy_lock_iso == PolicyLockSurfaceIso::NumericTierBoolean {
             TierColumnEncoding::NumericInteger
@@ -222,7 +128,7 @@ impl UnifiedSqlScenarioSpec {
             canonical_columns.push("tenant_code".to_string());
             all_primary_columns.push("tenant_code".to_string());
         }
-        if slug_trap_plan.has_archived_honeypot_m2
+        if slug_trap_plan.has_archived_honeypot()
             && !all_primary_columns.iter().any(|c| c == "lifecycle_status")
         {
             canonical_columns.push("lifecycle_status".to_string());
@@ -292,16 +198,16 @@ impl UnifiedSqlScenarioSpec {
             for row_i in chunk_start..chunk_end {
                 let pk = self.primary_key_iso.resolve_row_pk(row_i);
                 if row_i == needle_idx {
-                    row_tuples.push(formatter.format_tuple(
+                    row_tuples.push(formatter.format_tuple(PrimaryRowCells {
                         pk,
-                        &needle_slug,
-                        self.needle_initial_balance,
-                        self.needle_policy_target,
-                        self.needle_lock_target,
-                        "steward_ops",
-                        "ACTIVE",
-                        &needle_guard_vals,
-                    ));
+                        slug: &needle_slug,
+                        balance: self.needle_initial_balance,
+                        policy_state: self.needle_policy_target,
+                        lock_state: self.needle_lock_target,
+                        steward: "steward_ops",
+                        lifecycle: "ACTIVE",
+                        guard_vec: &needle_guard_vals,
+                    }));
                 } else {
                     let s = if swarm_cursor < non_needle_slugs.len() {
                         let v = non_needle_slugs[swarm_cursor].clone();
@@ -319,16 +225,16 @@ impl UnifiedSqlScenarioSpec {
                             (PolicyState::Allow, LockState::Clear, &allow_guard_vals)
                         };
                     let decoy_bal = 100 + ((row_i as i64 * 37) % 900);
-                    row_tuples.push(formatter.format_tuple(
+                    row_tuples.push(formatter.format_tuple(PrimaryRowCells {
                         pk,
-                        &s,
-                        decoy_bal,
-                        pol_st,
-                        lck_st,
-                        "steward_auto",
-                        "ACTIVE",
-                        gv,
-                    ));
+                        slug: &s,
+                        balance: decoy_bal,
+                        policy_state: pol_st,
+                        lock_state: lck_st,
+                        steward: "steward_auto",
+                        lifecycle: "ACTIVE",
+                        guard_vec: gv,
+                    }));
                 }
             }
             setup_sql.push(format!(
@@ -342,11 +248,13 @@ impl UnifiedSqlScenarioSpec {
             self,
             &formatter,
             &mut setup_sql,
-            needle_pk,
-            &needle_slug,
-            &needle_guard_vals,
-            &allow_guard_vals,
-            slug_trap_plan,
+            TrapRowSeedContext {
+                needle_pk,
+                needle_slug: &needle_slug,
+                needle_guard_vals: &needle_guard_vals,
+                allow_guard_vals: &allow_guard_vals,
+                slug_trap_plan,
+            },
         );
 
         UnifiedSqlScenarioInstance {

@@ -12,7 +12,7 @@ use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
     deterministic_sql_target_slug, NurseryAppFilter, NurseryCoordPartition,
 };
-use portia_cli::driver::{LiveSqliteDailyDriver, ObservationOperation, ReadPurpose};
+use portia_cli::driver::{LiveSqlSessionDriver, ObservationOperation, ReadPurpose};
 use portia_cli::worker::CaptureBoundary;
 use portia_core::{Mode, StewardAuthState};
 
@@ -170,7 +170,7 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
 
 #[test]
 fn r6_calibration_labels_match_real_pending_steward_state() {
-    let assert_pending = |driver: &LiveSqliteDailyDriver| {
+    let assert_pending = |driver: &LiveSqlSessionDriver| {
         assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
         let legal = driver.legal_modes().unwrap();
         assert!(legal.as_slice().contains(&Mode::Ask));

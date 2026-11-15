@@ -1,7 +1,9 @@
 //! Internal SQLite table-content & `sqlite_sequence` epoch fingerprinting over [`SqlxMultiDbBackend`].
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection as _, Row};
 
@@ -106,5 +108,26 @@ impl SqlxMultiDbBackend {
             }
             out
         })
+    }
+
+    /// Snapshot this SQLite backend to `dst` via `VACUUM INTO` (convenience alias for [`Self::clone_sqlite_to_path`]).
+    pub fn vacuum_into(&self, dst: &Path) -> Result<()> {
+        self.clone_sqlite_to_path(dst)
+    }
+
+    /// Execute a multi-statement SQL batch on a writable handle (convenience alias for [`Self::execute_raw_setup`]).
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        self.execute_raw_setup(sql)
+    }
+
+    /// Return SQLite `SELECT total_changes()` cumulative row-touch count on this handle.
+    pub fn sqlite_total_changes(&self) -> Result<u64> {
+        let LiveSqlxPool::Sqlite(pool) = &self.pool else {
+            anyhow::bail!("SQLiteTotalChangesUnsupported: sqlite_total_changes requires a SQLite backend");
+        };
+        let count: i64 = self
+            .runtime
+            .block_on(sqlx::query_scalar("SELECT total_changes()").fetch_one(pool))?;
+        Ok(count.max(0) as u64)
     }
 }

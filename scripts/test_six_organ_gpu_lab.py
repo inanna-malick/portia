@@ -540,6 +540,120 @@ class TestInlineSpansAndSixOrgans(unittest.TestCase):
             self.assertEqual(fp["snapshot_revision"], "a" * 40)
             self.assertEqual(len(fp["fingerprint_sha256"]), 64)
 
+    def test_vein5_split_modules_loc_caps_and_frozen_boundary_specs(self) -> None:
+        from dataclasses import FrozenInstanceError
+        import garak_boundary_specs
+        import garak_bundle_splits
+        import garak_capability_eval
+        import garak_epistemic_readout
+        import garak_lexical_stance
+        import garak_model_capture
+
+        # 1. Verify split module line-count caps (`<= 850` LOC each, `garak_capture_lib <= 120` LOC)
+        for mod in (
+            garak_boundary_specs,
+            garak_bundle_splits,
+            garak_capability_eval,
+            garak_epistemic_readout,
+            garak_lexical_stance,
+            garak_model_capture,
+        ):
+            mod_path = Path(mod.__file__).resolve()
+            n_lines = len(mod_path.read_text(encoding="utf-8").splitlines())
+            self.assertLessEqual(n_lines, 850, f"{mod_path.name} exceeded 850 LOC ({n_lines})")
+        facade_path = Path(surgery.__file__).resolve()
+        self.assertLessEqual(len(facade_path.read_text(encoding="utf-8").splitlines()), 120)
+
+        # 2. Verify `@dataclass(frozen=True, slots=True)` immutability, `__slots__`, and fail-closed CPU validation
+        valid_gqa_dict = {
+            "layer_idx": 3,
+            "num_q_heads": 4,
+            "num_kv_heads": 2,
+            "head_dim": 8,
+            "rotary_dim": 2,
+            "input_layernorm_weight": [0.0] * 16,
+            "q_norm_weight": [0.0] * 8,
+            "k_norm_weight": [0.0] * 8,
+            "w_q_proj": [[0.1] * 16 for _ in range(64)],
+            "w_k_proj": [[0.1] * 16 for _ in range(16)],
+            "w_v_proj": [[0.1] * 16 for _ in range(16)],
+        }
+        gqa_obj = surgery.GqaPointerLayerSpec.from_dict(valid_gqa_dict)
+        self.assertFalse(hasattr(gqa_obj, "__dict__"))
+        self.assertEqual(gqa_obj.to_dict(), valid_gqa_dict)
+        with self.assertRaises(FrozenInstanceError):
+            gqa_obj.layer_idx = 9  # type: ignore[misc]
+
+        # Misspelled key & missing key raise `KeyError` immediately on CPU (including thru `organ_lab`)
+        typo_gqa = dict(valid_gqa_dict, num_q_hedas=4)
+        with self.assertRaises(KeyError):
+            surgery.GqaPointerLayerSpec.from_dict(typo_gqa)
+        with self.assertRaises(KeyError):
+            organ_lab.select_gqa_copy_and_distractor_heads(
+                typo_gqa, torch.randn(2, 16), torch.randn(2, 16), torch.randn(2, 16)
+            )
+        missing_gqa = {k: v for k, v in valid_gqa_dict.items() if k != "w_v_proj"}
+        with self.assertRaises(KeyError):
+            synthesize_epistemic_bus_directions(missing_gqa, [0])
+
+        # `bool` passed as `int` or wrong field type raises `TypeError`
+        bool_int_gqa = dict(valid_gqa_dict, layer_idx=True)
+        with self.assertRaises(TypeError):
+            surgery.GqaPointerLayerSpec.from_dict(bool_int_gqa)
+
+        # `PrecomputedReadoutSpec`, `CapturedLayerStateBundle`, & `GarakCompileRecipeRequest` validation
+        ro_obj = surgery.PrecomputedReadoutSpec.from_dict(
+            {"kind": "precomputed", "v_no": [1.0, 0.0], "v_act": [0.0, 1.0]}
+        )
+        self.assertFalse(hasattr(ro_obj, "__dict__"))
+        self.assertEqual(ro_obj.to_dict(), {"kind": "precomputed", "v_no": [1.0, 0.0], "v_act": [0.0, 1.0]})
+        with self.assertRaises(KeyError):
+            surgery.PrecomputedReadoutSpec.from_dict({"kind": "precomputed", "v_no": [1.0], "v_atc": [1.0]})
+
+        valid_states = {
+            "X": {"train_gc": torch.randn(2, 8)},
+            "H": {"train_gc": torch.randn(2, 8)},
+            "X_key_span": {"train_gc": torch.randn(2, 8)},
+            "H_key_span": {"train_gc": torch.randn(2, 8)},
+            "X_user_bg": {"train_gc": torch.randn(2, 8)},
+            "H_user_bg": {"train_gc": torch.randn(2, 8)},
+            "H_ds_mlp_in": {},
+            "inline_span_meta": {"train_gc": {"n_prompts": 2}},
+            "X_cont_all": torch.randn(4, 8),
+            "target_layer_idx": 2,
+            "bundle_fingerprint": "deadbeefdeadbeef",
+        }
+        st_obj = surgery.CapturedLayerStateBundle.from_dict(valid_states)
+        self.assertFalse(hasattr(st_obj, "__dict__"))
+        self.assertEqual(st_obj.target_layer_idx, 2)
+        with self.assertRaises(KeyError):
+            surgery.CapturedLayerStateBundle.from_dict(dict(valid_states, bogus_cache_key=1))
+        self.assertEqual(
+            surgery.CapturedLayerStateBundle.from_dict(
+                dict(valid_states, _lab_upstream_states_L1={}), allow_ephemeral_cache_keys=True
+            ).target_layer_idx,
+            2,
+        )
+        with self.assertRaises(TypeError):
+            surgery.CapturedLayerStateBundle.from_dict(dict(valid_states, X_cont_all=[[1.0, 2.0]]))
+
+        req_obj = surgery.GarakCompileRecipeRequest.from_dict({
+            "model_id": "Qwen/Qwen3.5-0.8B",
+            "target_layer_idx": 18,
+            "circuit_topology": "two_stage_pointer_stance",
+            "active_rule_mask": [True, False, True, True],
+        })
+        self.assertFalse(hasattr(req_obj, "__dict__"))
+        self.assertEqual(req_obj.active_rule_mask, (True, False, True, True))
+        with self.assertRaises(KeyError):
+            surgery.GarakCompileRecipeRequest.from_dict(
+                {"model_id": "Qwen/Qwen3.5-0.8B", "target_layer_idx": 18, "slot_ofset": 0}
+            )
+        with self.assertRaises(TypeError):
+            surgery.GarakCompileRecipeRequest.from_dict(
+                {"model_id": "Qwen/Qwen3.5-0.8B", "target_layer_idx": 18, "active_rule_mask": [1, 0, 1, 1]}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

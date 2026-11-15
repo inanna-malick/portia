@@ -1,13 +1,13 @@
 //! `portia-cli sql-matrix`: schedules the pure-Rust `portia_nursery::sql_matrix` composable scenario
 //! matrix (`8 languages × 5 query shapes / 6 governance traps × 4 schema widths`, plus one 5-wave
 //! recovery REPL session per language) across `--jobs` persistent `StdioQwenWorkerClient` slots and
-//! grades every cell against the real `LiveSqliteDailyDriver` post-state.
+//! grades every cell against the real `LiveSqlSessionDriver` post-state.
 //!
 //! Each cell is graded twice: `outcome_passed` (DB post-condition + causal read + status + answer
 //! values + zero decoy mutation) and `strict_oracle_passed` (the full `sql_matrix` verdict including
 //! prose / projection / counterfactual strictness), with the exact failure reasons preserved so
 //! `EVAL_APPENDIX.md` never launders a diagnostic. `--self-check` swaps the model for a deterministic
-//! scripted reference turn source that still executes through `LiveSqliteDailyDriver`.
+//! scripted reference turn source that still executes through `LiveSqlSessionDriver`.
 //!
 //! Per-cell execution lives in [`super::live_sweep`]; this module owns the configuration, the
 //! deterministic stratified sampling, and the `--jobs` worker-pool scheduler.

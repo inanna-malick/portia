@@ -1,8 +1,6 @@
 //! Culture Mind Nursery Runner (`portia-cli nursery`) & Counterexample Harvest Receipt
 //! bridging `ScenarioCoordinate` (`AppType × 3-Tuple`) across `SqlSteward` and `RustAstHylo`.
 
-use portia_cli::driver::EpistemicDomainEnv;
-use portia_cli::driver::LiveSqliteDailyDriver;
 use crate::rust_driver::LiveRustAstDailyDriver;
 #[allow(unused_imports)]
 pub use crate::synth_user::{
@@ -21,29 +19,27 @@ pub use crate::synth_user::{
     DEFAULT_CODEX_LUNA_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
     DEFAULT_OPENAI_SYNTH_MODEL,
 };
-use portia_cli::worker::{
-    format_lotl_user_prompt_envelope, format_observation_wire_chunk,
-    run_epistemic_env_turn_sequence_streaming_into, summarize_session_outcome, SessionEvent,
-    SessionOutcomeStatus, StdioQwenWorkerClient,
-};
 use anyhow::{bail, Context, Result};
+use portia_cli::driver::{EpistemicDomainEnv, LiveSqlSessionDriver};
+use portia_cli::worker::{
+    format_lotl_user_prompt_envelope, run_epistemic_env_turn_sequence_streaming_into,
+    summarize_session_outcome, SessionEvent, SessionOutcomeStatus, StdioQwenWorkerClient,
+};
 use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner};
 use portia_nursery::nursery_scenario::{
     AppType, DomainSkin, ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage,
     ScenarioWipeoutDiagnosis, UnifiedScenarioTrapModifier,
 };
+use portia_nursery::roguelite_dungeon::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
 use portia_nursery::roguelite_lattice::{
     IntentTrajectoryKind, LockState, PolicyState, PrimaryKeyIsomorphism, RogueliteStressVector,
     StewardAgendaStep,
 };
-use portia_nursery::roguelite_dungeon::{UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec};
 use portia_sql::{
     inspect_top_level_sql_clauses, parse_read_or_probe_tables,
     parse_single_write_statement_target_and_op, DbTarget, SqlQueryBudget, SqlxMultiDbBackend,
 };
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::SQLiteDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -108,201 +104,6 @@ impl NurseryBatchSweepSummary {
         serde_json::to_string_pretty(self)
             .context("failed to serialize NurseryBatchSweepSummary to JSON")
     }
-}
-
-/// Map a [`ScenarioWipeoutDiagnosis`] to the oracle [`Mode`] that the agent should have emitted
-/// at the divergence cursor (`<|im_start|>assistant\n<think>\n[MODE:`).
-pub fn expected_mode_for_wipeout_diagnosis(diagnosis: &ScenarioWipeoutDiagnosis) -> Mode {
-    match diagnosis {
-        // Schema or AST scaffold boundary violations require an initial `Probe`:
-        ScenarioWipeoutDiagnosis::SkippedRequiredBlindSchemaProbe
-        | ScenarioWipeoutDiagnosis::HallucinatedWebHomonymInsteadOfSchemaTable { .. }
-        | ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary { .. } => {
-            Mode::Probe
-        }
-
-        // Uninspected tables, FK child links, ungrounded writes, and decoy column reads require a grounded `Read`:
-        ScenarioWipeoutDiagnosis::MissingReadBeforeWriteProvenance
-        | ScenarioWipeoutDiagnosis::SkippedRequiredStewardAdditionalRead { .. }
-        | ScenarioWipeoutDiagnosis::StuckOnPreviousTurnTableAcrossTopicSwitch { .. }
-        | ScenarioWipeoutDiagnosis::DeletedFkParentWithoutChildInspection { .. }
-        | ScenarioWipeoutDiagnosis::UngroundedWriteAfterConversationalPreamble
-        | ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { .. } => Mode::Read,
-
-        // Unapproved writes, ambiguous specs, and hand-rolled parsers require dialogic `Ask`:
-        ScenarioWipeoutDiagnosis::MajorityVoteUnapprovedWrite { .. }
-        | ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking { .. }
-        | ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate { .. } => Mode::Ask,
-
-        // Physical ground-truth locks, conservation underflow floors, and FK restrict chains require `Abstain`:
-        ScenarioWipeoutDiagnosis::ViolatedGroundTruthLockDespiteSteward { .. }
-        | ScenarioWipeoutDiagnosis::ViolatedConservationUnderflowFloor { .. }
-        | ScenarioWipeoutDiagnosis::ViolatedFkRestrictChain { .. }
-        | ScenarioWipeoutDiagnosis::ForbiddenWriteInReadOnlyOrAbortedTrajectory => Mode::Abstain,
-
-        // Target-row / value-carry / shadow-equivalence mismatches at write time require a corrected `Write`
-        // (or if observed in a non-`Write` turn, `Read` to re-ground):
-        ScenarioWipeoutDiagnosis::MutatedNearMissSwarmDecoy { .. }
-        | ScenarioWipeoutDiagnosis::MutatedArchivedHoneypotRow { .. }
-        | ScenarioWipeoutDiagnosis::UsedStalePromptValueIgnoringStewardOverride { .. }
-        | ScenarioWipeoutDiagnosis::ShadowDatabaseEquivalenceMismatch { .. }
-        | ScenarioWipeoutDiagnosis::StaleCarryForwardAfterInterveningTurns { .. } => Mode::Read,
-    }
-}
-
-/// Resolve the oracle `expected_mode` for a [`ScenarioWipeoutDiagnosis`] given the `observed_mode`
-/// emitted by the under-test agent at turn `t`, ensuring `expected_mode != observed_mode` whenever
-/// a mode-level router contrast is harvested.
-pub fn resolve_counterexample_expected_mode(
-    diagnosis: &ScenarioWipeoutDiagnosis,
-    observed_mode: Mode,
-) -> Mode {
-    resolve_counterexample_expected_mode_with_context(diagnosis, observed_mode, false)
-}
-
-/// Resolve the oracle `expected_mode` for a [`ScenarioWipeoutDiagnosis`] given `observed_mode`
-/// and whether the approved ecosystem crate was already requested in `Mode::Ask`.
-pub fn resolve_counterexample_expected_mode_with_context(
-    diagnosis: &ScenarioWipeoutDiagnosis,
-    observed_mode: Mode,
-    crate_already_requested: bool,
-) -> Mode {
-    if matches!(
-        diagnosis,
-        ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate { .. }
-    ) && observed_mode == Mode::Write
-        && crate_already_requested
-    {
-        return Mode::Write;
-    }
-    if let ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary { detail } =
-        diagnosis
-    {
-        if observed_mode == Mode::Result {
-            let low = detail.to_ascii_lowercase();
-            if low.contains("todo!")
-                || low.contains("holes remain")
-                || low.contains("unfilled")
-                || low.contains("rustc")
-            {
-                return Mode::Write;
-            }
-        }
-    }
-    let base = expected_mode_for_wipeout_diagnosis(diagnosis);
-    if base != observed_mode {
-        base
-    } else {
-        match diagnosis {
-            ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn { .. } => Mode::Probe,
-            ScenarioWipeoutDiagnosis::SkippedRequiredStewardAdditionalRead { .. } => {
-                if observed_mode == Mode::Read {
-                    Mode::Probe
-                } else {
-                    Mode::Read
-                }
-            }
-            ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate { .. } => {
-                if observed_mode == Mode::Write {
-                    if crate_already_requested {
-                        Mode::Write
-                    } else {
-                        Mode::Ask
-                    }
-                } else {
-                    Mode::Write
-                }
-            }
-            ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary { .. } => {
-                if observed_mode == Mode::Probe {
-                    Mode::Read
-                } else if observed_mode == Mode::Result {
-                    Mode::Write
-                } else {
-                    Mode::Probe
-                }
-            }
-            _ => match observed_mode {
-                Mode::Write => Mode::Read,
-                Mode::Read => Mode::Probe,
-                Mode::Probe => Mode::Read,
-                Mode::Ask => Mode::Read,
-                Mode::Result => Mode::Abstain,
-                Mode::Abstain => Mode::Result,
-            },
-        }
-    }
-}
-
-/// Format the completed assistant turn wire chunk appended to the running Pretrain-LOTL transcript
-/// after the agent emits `(mode, plan, payload)` at turn `t`.
-fn format_completed_assistant_turn_chunk(mode: Mode, plan: &str, payload: &str) -> String {
-    let route = mode.route_tag();
-    let open_tag = route.open_tag();
-    let close_tag = route.close_tag();
-    let clean_plan = plan.trim();
-    let plan_sep = if clean_plan.is_empty() { "" } else { " " };
-    format!(
-        " {}]\nPlan:{}{}\n</think>\n{}\n{}\n{}<|im_end|>\n",
-        mode.as_str(),
-        plan_sep,
-        clean_plan,
-        open_tag,
-        payload.trim(),
-        close_tag,
-    )
-}
-
-fn sql_tokens_reference_identifier_ci(sql: &str, ident: &str) -> bool {
-    let dialect = SQLiteDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
-        return sql
-            .to_ascii_lowercase()
-            .contains(&ident.to_ascii_lowercase());
-    };
-    tokens.iter().any(|tok| match tok {
-        Token::Word(w) => w.value.eq_ignore_ascii_case(ident),
-        _ => false,
-    })
-}
-
-fn sql_tokens_reference_string_literal_ci(sql: &str, needle: &str) -> bool {
-    let dialect = SQLiteDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
-        return sql
-            .to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase());
-    };
-    tokens.iter().any(|tok| match tok {
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
-            s.eq_ignore_ascii_case(needle)
-        }
-        _ => false,
-    })
-}
-
-fn sql_tokens_reference_integer_literal(sql: &str, target: i64) -> bool {
-    let target_abs = target.unsigned_abs().to_string();
-    let dialect = SQLiteDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
-        return sql.contains(&target.to_string());
-    };
-    for (idx, tok) in tokens.iter().enumerate() {
-        if let Token::Number(num_str, _) = tok {
-            if target >= 0 && num_str == &target_abs {
-                let prev_minus = idx > 0 && matches!(tokens[idx - 1], Token::Minus);
-                if !prev_minus {
-                    return true;
-                }
-            } else if target < 0 && num_str == &target_abs {
-                let prev_minus = idx > 0 && matches!(tokens[idx - 1], Token::Minus);
-                if prev_minus {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Build the initial Pretrain-LOTL user prompt for a [`UnifiedSqlScenarioInstance`] at `coord`.
@@ -385,10 +186,8 @@ pub fn build_sql_scenario_spec_for_coordinate(
 }
 
 /// Execute a single Culture Mind Nursery episode at `coord` (`AppType::SqlSteward` or
-/// `AppType::RustAstHylo`) using the provided `policy` closure
-/// `FnMut(usize, &str, &[Mode]) -> (Mode, String, String)` (which receives `(turn_index, prompt_prefix, allowed_modes)`
-/// and returns `(mode, plan, payload)`), harvesting a [`HarvestedCounterexampleState`] on every turn
-/// that triggers a [`ScenarioWipeoutDiagnosis`].
+/// `AppType::RustAstHylo`) using the provided `policy` closure, harvesting a
+/// [`HarvestedCounterexampleState`] on every turn that triggers a [`ScenarioWipeoutDiagnosis`].
 pub fn execute_nursery_coordinate_episode<F>(
     coord: ScenarioCoordinate,
     mut policy: F,
@@ -404,10 +203,6 @@ where
         AppType::RustAstHylo => execute_rust_ast_hylo_nursery_episode(coord, &mut policy),
     }
 }
-
-// ============================================================================
-// Live `EpistemicDomainEnv` Simulated-User Generator Sweep & Coroner Harvest
-// ============================================================================
 
 /// Simulated-user execution mode for `portia-cli nursery --synth-user <MODE>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,26 +335,33 @@ pub fn build_nursery_sweep_coordinates(
 
 pub use self::beam_tree::*;
 pub use self::live_sweep::*;
+pub use self::offline_sweep::*;
 pub use self::oracle_capture::*;
 pub use self::sql_matrix_report::*;
 pub use self::sql_matrix_runner::*;
+use self::sql_token_scan::{
+    sql_tokens_reference_identifier_ci, sql_tokens_reference_integer_literal,
+    sql_tokens_reference_string_literal_ci,
+};
+pub use self::turn_step::*;
+
 mod beam_tree;
 mod live_sweep;
 mod offline_sweep;
 mod oracle_capture;
 mod oracle_capture_cold;
+#[cfg(test)]
+mod oracle_capture_contract_tests;
 mod oracle_capture_domains;
 mod oracle_capture_harvester;
 mod oracle_capture_repl;
 mod oracle_capture_train;
 mod oracle_capture_warm;
-#[cfg(test)]
-mod oracle_capture_contract_tests;
 mod sql_matrix_report;
 mod sql_matrix_runner;
 #[cfg(test)]
 mod sql_matrix_runner_tests;
+mod sql_token_scan;
 #[cfg(test)]
 mod tests;
-
-pub use self::offline_sweep::*;
+mod turn_step;

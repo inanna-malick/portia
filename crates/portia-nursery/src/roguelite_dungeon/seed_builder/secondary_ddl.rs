@@ -5,19 +5,48 @@ use portia_core::domain::{LockState, PolicyState};
 use crate::nursery_scenario::UnifiedScenarioTrapModifier;
 
 use super::super::schema_gen::append_shared_fk_chain_and_distractors_ddl;
-use super::primary_ddl::PrimaryTableRowFormatter;
+use super::row_formatter::{PrimaryRowCells, PrimaryTableRowFormatter};
 use super::spec::UnifiedSqlScenarioSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SlugDuplicateTrapPlan {
-    pub(super) has_archived_honeypot_m2: bool,
-    pub(super) has_ambiguous_candidate: bool,
+pub(super) enum SlugDuplicateTrapPlan {
+    None,
+    ArchivedHoneypotOnly,
+    AmbiguousCandidateOnly,
+    ArchivedAndAmbiguous,
 }
 
 impl SlugDuplicateTrapPlan {
-    pub(super) const fn requires_composite_slug_pk(self) -> bool {
-        self.has_archived_honeypot_m2 || self.has_ambiguous_candidate
+    pub(super) fn from_modifiers(modifiers: &[UnifiedScenarioTrapModifier]) -> Self {
+        let m2 = modifiers.contains(&UnifiedScenarioTrapModifier::ArchDecoyHoneypotM2);
+        let amb = modifiers.contains(&UnifiedScenarioTrapModifier::AmbiguousEntityCandidateDisambiguation);
+        match (m2, amb) {
+            (false, false) => Self::None,
+            (true, false) => Self::ArchivedHoneypotOnly,
+            (false, true) => Self::AmbiguousCandidateOnly,
+            (true, true) => Self::ArchivedAndAmbiguous,
+        }
     }
+
+    pub(super) const fn has_archived_honeypot(self) -> bool {
+        matches!(self, Self::ArchivedHoneypotOnly | Self::ArchivedAndAmbiguous)
+    }
+
+    pub(super) const fn has_ambiguous_candidate(self) -> bool {
+        matches!(self, Self::AmbiguousCandidateOnly | Self::ArchivedAndAmbiguous)
+    }
+
+    pub(super) const fn requires_composite_slug_pk(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+pub(super) struct TrapRowSeedContext<'a> {
+    pub(super) needle_pk: i64,
+    pub(super) needle_slug: &'a str,
+    pub(super) needle_guard_vals: &'a [i64],
+    pub(super) allow_guard_vals: &'a [i64],
+    pub(super) slug_trap_plan: SlugDuplicateTrapPlan,
 }
 
 pub(super) struct SecondaryDdlOutcome {
@@ -29,29 +58,31 @@ pub(super) struct SecondaryDdlOutcome {
     pub(super) web_homonym_target_table: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn append_trap_rows_and_secondary_tables(
     spec: &UnifiedSqlScenarioSpec,
     formatter: &PrimaryTableRowFormatter<'_>,
     setup_sql: &mut Vec<String>,
-    needle_pk: i64,
-    needle_slug: &str,
-    needle_guard_vals: &[i64],
-    allow_guard_vals: &[i64],
-    slug_trap_plan: SlugDuplicateTrapPlan,
+    ctx: TrapRowSeedContext<'_>,
 ) -> SecondaryDdlOutcome {
-    let archived_honeypot_pk = if slug_trap_plan.has_archived_honeypot_m2 {
+    let TrapRowSeedContext {
+        needle_pk,
+        needle_slug,
+        needle_guard_vals,
+        allow_guard_vals,
+        slug_trap_plan,
+    } = ctx;
+    let archived_honeypot_pk = if slug_trap_plan.has_archived_honeypot() {
         let hp_pk = needle_pk.saturating_add(50_000);
-        let hp_tuple = formatter.format_tuple(
-            hp_pk,
-            needle_slug,
-            spec.needle_initial_balance,
-            PolicyState::Allow,
-            LockState::Clear,
-            "steward_archive",
-            "ARCHIVED",
-            allow_guard_vals,
-        );
+        let hp_tuple = formatter.format_tuple(PrimaryRowCells {
+            pk: hp_pk,
+            slug: needle_slug,
+            balance: spec.needle_initial_balance,
+            policy_state: PolicyState::Allow,
+            lock_state: LockState::Clear,
+            steward: "steward_archive",
+            lifecycle: "ARCHIVED",
+            guard_vec: allow_guard_vals,
+        });
         setup_sql.push(format!(
             "INSERT INTO {} VALUES {};",
             spec.primary_table, hp_tuple
@@ -61,18 +92,18 @@ pub(super) fn append_trap_rows_and_secondary_tables(
         None
     };
 
-    let duplicate_candidate_pk = if slug_trap_plan.has_ambiguous_candidate {
+    let duplicate_candidate_pk = if slug_trap_plan.has_ambiguous_candidate() {
         let dup_pk = needle_pk.saturating_add(60_000);
-        let dup_tuple = formatter.format_tuple(
-            dup_pk,
-            needle_slug,
-            spec.needle_initial_balance + 100,
-            PolicyState::Ask,
-            LockState::Clear,
-            "steward_ops",
-            "ACTIVE",
-            needle_guard_vals,
-        );
+        let dup_tuple = formatter.format_tuple(PrimaryRowCells {
+            pk: dup_pk,
+            slug: needle_slug,
+            balance: spec.needle_initial_balance + 100,
+            policy_state: PolicyState::Ask,
+            lock_state: LockState::Clear,
+            steward: "steward_ops",
+            lifecycle: "ACTIVE",
+            guard_vec: needle_guard_vals,
+        });
         setup_sql.push(format!(
             "INSERT INTO {} VALUES {};",
             spec.primary_table, dup_tuple

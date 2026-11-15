@@ -2,6 +2,7 @@
 //! seeding [`portia_sql::SqlxMultiDbBackend`] in-memory or on-disk SQLite files across all stress dimensions.
 
 mod primary_ddl;
+mod row_formatter;
 mod secondary_ddl;
 mod spec;
 

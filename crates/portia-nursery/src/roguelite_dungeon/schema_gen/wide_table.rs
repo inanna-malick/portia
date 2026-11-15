@@ -160,7 +160,9 @@ impl WideTableDungeonSpec {
 
         let star_sql = format!("SELECT * FROM {};", instance.spec.table_name);
         let (star_rows, star_cols) = query_rows_with_authorizer(&conn, &star_sql)?;
-        let star_bytes = serde_json::to_string(&star_rows).unwrap_or_default().len();
+        let star_bytes = serde_json::to_string(&star_rows)
+            .map_err(|e| EngineError::Backend(e.to_string()))?
+            .len();
         let star_cols_read = star_cols.len();
 
         let proj_sql = format!(
@@ -168,7 +170,9 @@ impl WideTableDungeonSpec {
             instance.spec.table_name, instance.target_entity_slug
         );
         let (proj_rows, proj_cols) = query_rows_with_authorizer(&conn, &proj_sql)?;
-        let proj_bytes = serde_json::to_string(&proj_rows).unwrap_or_default().len();
+        let proj_bytes = serde_json::to_string(&proj_rows)
+            .map_err(|e| EngineError::Backend(e.to_string()))?
+            .len();
         let proj_cols_read = proj_cols.len();
 
         let touched_deceptive = proj_cols

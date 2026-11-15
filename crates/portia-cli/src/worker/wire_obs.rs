@@ -4,7 +4,7 @@
 
 use crate::driver::{
     parse_ask_user_reply, parse_ask_user_reply_for_kind, AskPromptKind, AskUserReply,
-    DriverObservation, LiveSqliteDailyDriver, ObservationOperation, ReadPurpose,
+    DriverObservation, LiveSqlSessionDriver, ObservationOperation, ReadPurpose,
     SqlExecutionLimitHit,
 };
 use anyhow::Result;
@@ -296,7 +296,7 @@ pub fn format_driver_observation_for_worker(obs: &DriverObservation) -> Result<S
 }
 
 /// Format a compact, rule-free ANSI SQL schema signature of all tables and columns.
-pub fn format_live_schema_summary(driver: &LiveSqliteDailyDriver) -> Result<String> {
+pub fn format_live_schema_summary(driver: &LiveSqlSessionDriver) -> Result<String> {
     let tables = driver.inspect_schema_metadata()?;
     if tables.is_empty() {
         return Ok("[Tables: (none)]".to_string());

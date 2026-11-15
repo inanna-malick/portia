@@ -1,5 +1,5 @@
 use super::*;
-use crate::driver::LiveSqliteDailyDriver;
+use crate::driver::LiveSqlSessionDriver;
 use portia_core::{Mode, StewardAuthState};
 use serde_json::json;
 
@@ -65,9 +65,9 @@ fn policy_cells_latch_ask_and_deny_across_clearance_aliases_and_numeric_tiers() 
         );
     }
 
-    // End-to-end `Mode::Read` Steward latching in `LiveSqliteDailyDriver` agrees with `governance.rs`
+    // End-to-end `Mode::Read` Steward latching in `LiveSqlSessionDriver` agrees with `governance.rs`
     // for `'AMBER_STEWARD'`, `'RED_VETO'`, and numeric `1` / `2` cells:
-    let mut driver = LiveSqliteDailyDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE clearance_vault (
              vault_id INTEGER PRIMARY KEY,
              clearance TEXT NOT NULL,

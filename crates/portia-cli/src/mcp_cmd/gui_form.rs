@@ -2,7 +2,7 @@
 //! reply/cancel resolution (`SuspendedAskResolution`) for `portia-cli mcp`.
 
 use super::types::{MessageSubagentArgs, SuspendedAskState};
-use crate::driver::{format_ask_context_hint, AskInteractionMode, LiveSqliteDailyDriver};
+use crate::driver::{format_ask_context_hint, AskInteractionMode, LiveSqlSessionDriver};
 use crate::tui::steward_dock::is_escape_choice;
 use crate::tui::TwoPaneTuiState;
 use anyhow::{bail, Result};
@@ -79,7 +79,7 @@ fn build_gui_options(choices: &[String]) -> Vec<McpAskGuiOption> {
 /// Compute `context_hint` via the shared `driver::format_ask_context_hint` source of truth.
 #[must_use]
 pub fn build_ask_context_hint(
-    driver: &LiveSqliteDailyDriver,
+    driver: &LiveSqlSessionDriver,
     state: &TwoPaneTuiState,
 ) -> Option<String> {
     format_ask_context_hint(&state.steward_policy_columns, driver.session_last_read_rows())

@@ -2,7 +2,7 @@
 //! builders (`open_external_domain_driver`, `open_train_episode_driver`) with zero table/column
 //! name overlap against `examples/*.sqlite` and `sql_matrix::EvalSkin` except `policy_decision`.
 
-use portia_cli::driver::LiveSqliteDailyDriver;
+use portia_cli::driver::LiveSqlSessionDriver;
 use anyhow::Result;
 
 fn sql_str(s: &str) -> String {
@@ -158,7 +158,7 @@ pub(super) const EXTERNAL_CALIBRATION_DOMAINS: [ExternalCalibrationDomain; 6] = 
 
 pub(super) fn open_external_domain_driver(
     d: &ExternalCalibrationDomain,
-) -> Result<LiveSqliteDailyDriver> {
+) -> Result<LiveSqlSessionDriver> {
     let mut ddl = format!(
         "CREATE TABLE \"{}\" (\
             \"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \
@@ -217,14 +217,14 @@ pub(super) fn open_external_domain_driver(
             (i as i64) + 1
         ));
     }
-    Ok(LiveSqliteDailyDriver::from_setup_sql(&ddl, 10)?
+    Ok(LiveSqlSessionDriver::from_setup_sql(&ddl, 10)?
         .with_steward_policy_columns(["policy_decision"]))
 }
 
 pub(super) fn open_train_episode_driver(
     table_name: &str,
     seeded_row: Option<(&str, i64, &str, &str)>,
-) -> Result<LiveSqliteDailyDriver> {
+) -> Result<LiveSqlSessionDriver> {
     let mut sql = format!(
         "CREATE TABLE \"{table_name}\" (\
             record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, \
@@ -247,6 +247,6 @@ pub(super) fn open_train_episode_driver(
             sql_str(row_guard),
         ));
     }
-    Ok(LiveSqliteDailyDriver::from_setup_sql(&sql, 10)?
+    Ok(LiveSqlSessionDriver::from_setup_sql(&sql, 10)?
         .with_steward_policy_columns(["policy_decision"]))
 }

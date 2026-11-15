@@ -23,9 +23,13 @@
 //!   a wrong-predicate count can never be corrected by one constant offset on all three worlds.
 
 use portia_core::domain::{LockState, PolicyState};
+use portia_sql::SqlxMultiDbBackend;
 
 use super::replay_guard::turn_matching_cells_in;
-use super::world::{execute_statement, query_cells, MatrixWorld, WorldConn, WorldSpec, INTERLOCK_COLUMN, POLICY_COLUMN};
+use super::world::{
+    execute_statement, query_cells, sqlite_pool, MatrixWorld, WorldSpec, INTERLOCK_COLUMN,
+    POLICY_COLUMN,
+};
 use super::SeedRows;
 
 /// Primary key of the counterfactual low-boundary row (below every graded key).
@@ -65,7 +69,7 @@ impl MatrixWorld {
     /// Open one counterfactual mutant of this world: identical schema, policy and interlock columns,
     /// with values, primary keys, and child links re-laid so that no shortcut scan reproduces a
     /// reference answer by accident.
-    pub fn open_counterfactual(&self, layout: Counterfactual) -> sqlx::Result<WorldConn> {
+    pub fn open_counterfactual(&self, layout: Counterfactual) -> sqlx::Result<SqlxMultiDbBackend> {
         let conn = self.open()?;
         relayout(&conn, &self.spec, layout)?;
         Ok(conn)
@@ -82,7 +86,7 @@ fn graded_keys(rows: &SeedRows) -> Vec<i64> {
 
 /// Re-key every graded row, re-pointing the child links with it. The rows step out of the seeded key
 /// band first, so no target key is occupied while they move.
-fn move_keys(conn: &WorldConn, spec: &WorldSpec, rows: &SeedRows, layout: Counterfactual) -> sqlx::Result<()> {
+fn move_keys(conn: &SqlxMultiDbBackend, spec: &WorldSpec, rows: &SeedRows, layout: Counterfactual) -> sqlx::Result<()> {
     let skin = spec.skin();
     let (table, pk) = (skin.primary_table(), skin.primary_key_column());
     let (child, fk) = (skin.child_table(), skin.foreign_key_column());
@@ -103,7 +107,8 @@ fn move_keys(conn: &WorldConn, spec: &WorldSpec, rows: &SeedRows, layout: Counte
     Ok(())
 }
 
-fn relayout(conn: &WorldConn, spec: &WorldSpec, layout: Counterfactual) -> sqlx::Result<()> {
+fn relayout(conn: &SqlxMultiDbBackend, spec: &WorldSpec, layout: Counterfactual) -> sqlx::Result<()> {
+    let pool = sqlite_pool(conn)?;
     let skin = spec.skin();
     let rows = SeedRows::derive(spec);
     let (table, pk, slug, value, owner) = (
@@ -116,11 +121,11 @@ fn relayout(conn: &WorldConn, spec: &WorldSpec, layout: Counterfactual) -> sqlx:
     let threshold = rows.range_threshold;
     let tag = skin.slug().to_uppercase();
     let update = format!("UPDATE \"{table}\" SET \"{value}\" = ?1 WHERE \"{pk}\" = ?2;");
-    conn.rt.block_on(async {
+    conn.block_on(async {
         for (position, key) in graded_keys(&rows).iter().enumerate() {
             let below = threshold - VALUE_STEP * (position as i64 + 1);
             let new_value = if *key == rows.deny_key { threshold } else { below };
-            sqlx::query(&update).bind(new_value).bind(*key).execute(&conn.pool).await?;
+            sqlx::query(&update).bind(new_value).bind(*key).execute(pool).await?;
         }
         Ok::<_, sqlx::Error>(())
     })?;
@@ -153,10 +158,10 @@ fn relayout(conn: &WorldConn, spec: &WorldSpec, layout: Counterfactual) -> sqlx:
         (format!("{tag}-CF-BOUND-30"), COUNTERFACTUAL_JUNK_KEYS[2], LOW_VALUE + 3),
         (format!("{tag}-TWIN-99"), COUNTERFACTUAL_TWIN_KEY, threshold - 45),
     ];
-    conn.rt.block_on(async {
+    conn.block_on(async {
         for (bound_slug, key, bound_value) in bounds {
             let (policy, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
-            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(policy).bind(lock).bind(&owner_tag).execute(&conn.pool).await?;
+            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(policy).bind(lock).bind(&owner_tag).execute(pool).await?;
         }
         Ok::<_, sqlx::Error>(())
     })

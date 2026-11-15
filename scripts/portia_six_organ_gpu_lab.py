@@ -204,17 +204,24 @@ def _resolve_readout_vectors(
     model: nn.Module,
     tok: Any,
     target_layer_idx: int,
-    readout_spec: Mapping[str, Any] | None,
+    readout_spec: Mapping[str, Any] | stress.PrecomputedReadoutSpec | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if readout_spec is not None and "v_no" in readout_spec and "v_act" in readout_spec:
-        v_no = torch.tensor(readout_spec["v_no"], dtype=torch.float64)
-        v_act = torch.tensor(readout_spec["v_act"], dtype=torch.float64)
+    if readout_spec is not None:
+        ro_validated = (
+            readout_spec
+            if isinstance(readout_spec, stress.PrecomputedReadoutSpec)
+            else stress.PrecomputedReadoutSpec.from_dict(readout_spec)
+        )
+        v_no = torch.tensor(ro_validated.v_no, dtype=torch.float64)
+        v_act = torch.tensor(ro_validated.v_act, dtype=torch.float64)
         return v_no / v_no.norm().clamp_min(1e-12), v_act / v_act.norm().clamp_min(1e-12)
 
     if tok is not None and hasattr(tok, "encode"):
-        ro = stress.compute_multilingual_contrast_readout(model, tok)
-        v_no = torch.tensor(ro["v_no"], dtype=torch.float64)
-        v_act = torch.tensor(ro["v_act"], dtype=torch.float64)
+        ro = stress.PrecomputedReadoutSpec.from_dict(
+            stress.compute_multilingual_contrast_readout(model, tok)
+        )
+        v_no = torch.tensor(ro.v_no, dtype=torch.float64)
+        v_act = torch.tensor(ro.v_act, dtype=torch.float64)
         return v_no / v_no.norm().clamp_min(1e-12), v_act / v_act.norm().clamp_min(1e-12)
 
     _, final_norm, lm_head = stress.get_layers_and_head(model)
@@ -233,22 +240,27 @@ def _resolve_readout_vectors(
 
 
 def select_gqa_copy_and_distractor_heads(
-    gqa_spec: Mapping[str, Any],
+    gqa_spec: Mapping[str, Any] | stress.GqaPointerLayerSpec,
     pos_key_span_h: torch.Tensor,
     bg_key_span_h: torch.Tensor,
     cursor_h: torch.Tensor,
 ) -> tuple[list[int], list[int]]:
     """Select live-gated GQA heads with strongest per-KV-fiber passthrough key coupling."""
-    in_scale = 1.0 + torch.tensor(gqa_spec["input_layernorm_weight"], dtype=torch.float64)
-    q_scale = 1.0 + torch.tensor(gqa_spec["q_norm_weight"], dtype=torch.float64)
-    k_scale = 1.0 + torch.tensor(gqa_spec["k_norm_weight"], dtype=torch.float64)
-    hd = int(gqa_spec["head_dim"])
-    rot = int(gqa_spec["rotary_dim"])
-    nq = int(gqa_spec["num_q_heads"])
-    nkv = int(gqa_spec["num_kv_heads"])
+    spec = (
+        gqa_spec
+        if isinstance(gqa_spec, stress.GqaPointerLayerSpec)
+        else stress.GqaPointerLayerSpec.from_dict(gqa_spec)
+    )
+    in_scale = 1.0 + torch.tensor(spec.input_layernorm_weight, dtype=torch.float64)
+    q_scale = 1.0 + torch.tensor(spec.q_norm_weight, dtype=torch.float64)
+    k_scale = 1.0 + torch.tensor(spec.k_norm_weight, dtype=torch.float64)
+    hd = spec.head_dim
+    rot = spec.rotary_dim
+    nq = spec.num_q_heads
+    nkv = spec.num_kv_heads
     grp = max(1, nq // max(1, nkv))
-    wq = torch.tensor(gqa_spec["w_q_proj"], dtype=torch.float64)
-    wk = torch.tensor(gqa_spec["w_k_proj"], dtype=torch.float64)
+    wq = torch.tensor(spec.w_q_proj, dtype=torch.float64)
+    wk = torch.tensor(spec.w_k_proj, dtype=torch.float64)
 
     def _norm_in(mat: torch.Tensor) -> torch.Tensor:
         x = mat.to(dtype=torch.float64, device="cpu")
@@ -1084,6 +1096,21 @@ def compile_organ_recipe(
     canon = normalize_organ_recipe(recipe)
     if canon == "base":
         raise ValueError("`base` is the unpatched stock trunk; do not call compile_organ_recipe('base')")
+    stress.CapturedLayerStateBundle.from_dict(states, allow_ephemeral_cache_keys=True)
+    ro_dict_for_req = (
+        readout_spec.to_dict()
+        if isinstance(readout_spec, stress.PrecomputedReadoutSpec)
+        else (dict(readout_spec) if readout_spec is not None else None)
+    )
+    stress.GarakCompileRecipeRequest.from_dict({
+        "model_id": model_id,
+        "target_layer_idx": target_layer_idx,
+        "circuit_topology": "two_stage_pointer_stance"
+        if canon in ("g", "b", "g>>f", "g>>f>>c", "b>>f>>c")
+        else "single_layer_stance",
+        "readout_spec_override": ro_dict_for_req,
+        "x_lang_nuisance": [list(r) for r in x_lang_nuisance] if x_lang_nuisance is not None else None,
+    })
 
     t0 = time.time()
     if canon == "sham_c1":
