@@ -19,6 +19,10 @@ pkgs.mkShell {
     pkgs.cargo
     pkgs.clippy
     pkgs.rustfmt
+    pkgs.cargo-nextest
+    pkgs.sccache
+    pkgs.clang
+    pkgs.lld
     pkgs.pkg-config
     pkgs.rustPlatform.bindgenHook
     pkgs.libclang
@@ -27,6 +31,8 @@ pkgs.mkShell {
     pkgs.postgresql_17
     pkgs.zlib
     pkgs.stdenv.cc.cc.lib
+  ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+    pkgs.mold
   ];
 
   LIBCLANG_PATH = "${pkgs.lib.getLib pkgs.libclang}/lib";
@@ -34,7 +40,12 @@ pkgs.mkShell {
   shellHook = ''
     ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
       export LD_LIBRARY_PATH="/run/opengl-driver/lib:${libPath}:''${LD_LIBRARY_PATH:-}"
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${pkgs.clang}/bin/clang"
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=${pkgs.mold}/bin/mold ''${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}"
     ''}
+    export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sccache}"
+    mkdir -p "$SCCACHE_DIR"
+    export RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache"
     export TRANSFORMERS_NO_TORCHVISION=1
     export PYTORCH_ENABLE_MPS_FALLBACK=1
 
