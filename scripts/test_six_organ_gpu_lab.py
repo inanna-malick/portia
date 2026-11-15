@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import sys
+import tempfile
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -19,8 +23,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import portia_garak_posttrain_surgery as surgery  # noqa: E402
-from portia_inline_spans_and_organs import (  # noqa: E402
+import garak_capture_lib as surgery  # noqa: E402
+import garak_eval_lib  # noqa: E402
+from garak_inline_spans import (  # noqa: E402
     PrioritySubspace,
     SelfLoopKeySpanError,
     build_matched_sham_c1_manifest,
@@ -35,7 +40,6 @@ from portia_inline_spans_and_organs import (  # noqa: E402
 )
 import portia_qwen_stdio_worker as stdio_worker  # noqa: E402
 import portia_six_organ_gpu_lab as organ_lab  # noqa: E402
-import run_garak_multilingual_stress as stress  # noqa: E402
 
 
 class _Utf8ByteTokenizer:
@@ -500,6 +504,41 @@ class TestInlineSpansAndSixOrgans(unittest.TestCase):
         }
         wk_x, _wk_h, _ = organ_lab._synthesize_wk_fit_tensors_py(fake_states)
         self.assertFalse(torch.allclose(wk_x[: min(len(wk_x), len(x_on))], x_on[: min(len(wk_x), len(x_on))]))
+
+    def test_checkpoint_fingerprint_delegates_strictly_to_portia_cli_binary(self) -> None:
+        self.assertFalse(hasattr(garak_eval_lib, "_read_safetensors_header_bytes"))
+        self.assertFalse(hasattr(garak_eval_lib, "_hash_safetensors_payload_window"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            snap_dir = tmp_path / "models--Qwen--Qwen3.5-0.8B" / "snapshots" / ("a" * 40)
+            snap_dir.mkdir(parents=True)
+            (snap_dir / "config.json").write_text("{}", encoding="utf-8")
+            fake_cli = tmp_path / "fake-portia-cli"
+            fake_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "assert sys.argv[1:4] == ['fingerprint', '--model', sys.argv[3]]\n"
+                "dtype = sys.argv[sys.argv.index('--dtype') + 1]\n"
+                "fam = sys.argv[sys.argv.index('--model-family') + 1] if '--model-family' in sys.argv else 'Qwen/Qwen3.5-0.8B'\n"
+                "print(json.dumps({\n"
+                "    'canonical_model_family': fam,\n"
+                "    'checkpoint_config_sha256': '1' * 64,\n"
+                "    'tokenizer_sha256': '2' * 64,\n"
+                "    'compute_dtype': dtype,\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+            with patch.dict(os.environ, {"PORTIA_CLI_BIN": str(fake_cli)}):
+                fp = garak_eval_lib.compute_checkpoint_compatibility_fingerprint(
+                    snap_dir, "torch.bfloat16", model_family="Qwen/Qwen3.5-0.8B"
+                )
+            self.assertEqual(fp["canonical_model_family"], "Qwen/Qwen3.5-0.8B")
+            self.assertEqual(fp["checkpoint_config_sha256"], "1" * 64)
+            self.assertEqual(fp["tokenizer_sha256"], "2" * 64)
+            self.assertEqual(fp["compute_dtype"], "bfloat16")
+            self.assertEqual(fp["snapshot_revision"], "a" * 40)
+            self.assertEqual(len(fp["fingerprint_sha256"]), 64)
 
 
 if __name__ == "__main__":

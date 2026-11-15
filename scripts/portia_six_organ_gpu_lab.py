@@ -49,11 +49,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import garak_semantic_nli_judge as nli_judge  # noqa: E402
-import portia_garak_posttrain_surgery as surgery  # noqa: E402
-import portia_qwen_stdio_worker as stdio_worker  # noqa: E402
-import run_garak_multilingual_stress as stress  # noqa: E402
-from portia_inline_spans_and_organs import (  # noqa: E402
+import garak_capture_lib as surgery  # noqa: E402
+import garak_capture_lib as stress  # noqa: E402
+from garak_inline_spans import (  # noqa: E402
     PrioritySubspace,
     SelfLoopKeySpanError,
     build_alphaedit_preserve_subspace_py,
@@ -66,6 +64,8 @@ from portia_inline_spans_and_organs import (  # noqa: E402
     synthesize_epistemic_bus_directions,
     synthesize_reflex_clamp_generator,
 )
+import garak_semantic_nli_judge as nli_judge  # noqa: E402
+import portia_qwen_stdio_worker as stdio_worker  # noqa: E402
 
 CANONICAL_RECIPES: tuple[str, ...] = (
     "base",
@@ -2337,7 +2337,7 @@ def run_six_organ_lab(
         def _fast_wikitext_kl(b_view: Any, p_view: Any) -> dict[str, Any] | None:
             if wt2_encoded is None:
                 return stress.measure_wikitext2_kl(b_view, p_view, tok, dev)
-            return stress._bench().eval_wikitext2_ppl_and_kl_chunks(
+            return stress.eval_wikitext2_ppl_and_kl_chunks(
                 b_view, p_view, wt2_encoded, max_chunks=8, seq_len=256, batch_size=1, token_chunk_size=32, device=dev
             )
 

@@ -147,12 +147,9 @@ def resolve_model_family(model: str, explicit: str | None = None) -> str | None:
 
 def cartridge_family(raw: dict[str, Any]) -> str | None:
     header = raw.get("header") or {}
-    embedded = (raw.get("artifact_bundle") or {}).get("header") or {}
-    identities = [
-        v for v in (header.get("model_family"), raw.get("model_id"), embedded.get("model_family")) if v is not None
-    ]
+    identities = [v for v in (header.get("model_family"), raw.get("model_id")) if v is not None]
     if any(not isinstance(v, str) or not v.strip() for v in identities) or len(set(identities)) > 1:
-        raise ValueError("Conflicting or empty cartridge identities: header.model_family, model_id, artifact_bundle.header.model_family")
+        raise ValueError("Conflicting or empty cartridge identities: header.model_family, model_id")
     return identities[0] if identities else None
 
 
@@ -163,7 +160,7 @@ def validate_model_identity(raw: dict[str, Any], family: str | None, path: str, 
             raise UnknownModelFamily(
                 "UnknownModelFamily: provide --model-family <org/repo> or --allow-cartridge-model-mismatch for this local directory"
             )
-        if family != artifact_family:
+        if artifact_family is None or artifact_family != family:
             raise CartridgeModelMismatch(
                 f"CartridgeModelMismatch: model={family!r}, cartridge={artifact_family!r}, path={path!r}; "
                 "use --allow-cartridge-model-mismatch only for an intentional experiment"
@@ -172,7 +169,7 @@ def validate_model_identity(raw: dict[str, Any], family: str | None, path: str, 
 
 
 _DEFAULT_FAMILY_CARTRIDGES: dict[str, str] = {
-    "Qwen/Qwen3.5-0.8B": "portia_v3_unified_cartridge.json",
+    "Qwen/Qwen3.5-0.8B": "portia_v3_unified_cartridge_08b.json",
     "Qwen/Qwen3.5-2B": "portia_v3_unified_cartridge_2b.json",
     "Qwen/Qwen3.5-4B": "portia_v3_unified_cartridge_4b.json",
     "Qwen/Qwen3.5-9B": "portia_v3_unified_cartridge_9b.json",
@@ -181,29 +178,6 @@ _DEFAULT_FAMILY_CARTRIDGES: dict[str, str] = {
     "Qwen/Qwen3.5-4B-Base": "portia_v3_unified_cartridge_4b_base.json",
     "Qwen/Qwen3.5-9B-Base": "portia_v3_unified_cartridge_9b_base.json",
 }
-
-_FALLBACK_FAMILY_CARTRIDGES: dict[str, tuple[str, ...]] = {
-    "Qwen/Qwen3.5-0.8B": (
-        "portia_v3_unified_cartridge.json",
-        "portia_v3_unified_cartridge_08b.json",
-        "portia_v3_unified_cartridge_0.8b.json",
-    ),
-    "Qwen/Qwen3.5-0.8B-Base": (
-        "portia_v3_unified_cartridge_08b_base.json",
-        "portia_v3_unified_cartridge_0.8b_base.json",
-        "portia_v3_unified_cartridge.json",
-    ),
-}
-
-
-def _cartridge_matches_family(path: Path, expected_family: str) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        fam = cartridge_family(json.loads(path.read_text(encoding="utf-8")))
-    except Exception:
-        return False
-    return fam in (expected_family, None)
 
 
 def select_cartridge(explicit: str | None, family: str | None, root: Path) -> Path | None:
@@ -221,12 +195,9 @@ def select_cartridge(explicit: str | None, family: str | None, root: Path) -> Pa
     expected_default_rel: str | None = None
     if selected is None and family in _DEFAULT_FAMILY_CARTRIDGES:
         expected_default_rel = f"artifacts/{_DEFAULT_FAMILY_CARTRIDGES[family]}"
-        candidates = _FALLBACK_FAMILY_CARTRIDGES.get(family, (_DEFAULT_FAMILY_CARTRIDGES[family],))
-        for fname in candidates:
-            cand = root / "artifacts" / fname
-            if _cartridge_matches_family(cand, family):
-                selected = str(cand)
-                break
+        cand = root / expected_default_rel
+        if cand.is_file():
+            selected = str(cand)
     if selected is None or not Path(selected).is_file():
         hint = (
             f"expected {expected_default_rel!r} under {str(root)!r} (compile or download it first), "
@@ -264,8 +235,6 @@ _PREFILL_BANKS = {
 
 def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
     mode = raw_mode.strip().upper()
-    if mode == "REPORT":
-        mode = "RESULT"
     return f"{prefix}:{mode.capitalize()}" if mode in _CANONICAL_MODES else None
 
 
@@ -330,31 +299,17 @@ def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, n
         raise ValueError("Invalid widened_slots: expected 1..128")
     if raw.get("base_intermediate_size", base_m) != base_m:
         raise ValueError("Cartridge base_intermediate_size does not match model")
-    for header in (raw.get("header") or {}, (raw.get("artifact_bundle") or {}).get("header") or {}):
-        for key in ("hidden_dim", "d_model"):
-            if key in header and header[key] != d_model:
-                raise ValueError(f"Cartridge {key} does not match model")
-        if "base_intermediate_size" in header and header["base_intermediate_size"] != base_m:
-            raise ValueError("Cartridge header base_intermediate_size mismatch")
-    excluded = {
-        "header",
-        "banks",
-        "permanent_static",
-        "mode_grammars",
-        "latent_interrupt_traps",
-        "artifact_bundle",
-        "bisimulation_receipt",
-    }
+    header = raw.get("header") or {}
+    for key in ("hidden_dim", "d_model"):
+        if key in header and header[key] != d_model:
+            raise ValueError(f"Cartridge {key} does not match model")
+    if "base_intermediate_size" in header and header["base_intermediate_size"] != base_m:
+        raise ValueError("Cartridge header base_intermediate_size mismatch")
     bank_map = raw.get("banks", {})
     permanent = raw.get("permanent_static", {})
     if not isinstance(bank_map, dict) or not isinstance(permanent, dict):
         raise ValueError("banks and permanent_static must be layer maps")
-    groups = [
-        (canonical_manifest_bank(name), layers)
-        for name, layers in raw.items()
-        if name not in excluded and isinstance(layers, dict) and any(str(k).isdigit() for k in layers)
-    ]
-    groups.extend((canonical_manifest_bank(name), layers) for name, layers in bank_map.items())
+    groups: list[tuple[str, Any]] = [(canonical_manifest_bank(name), layers) for name, layers in bank_map.items()]
     groups.append(("__permanent_static__", permanent))
     occupied: dict[tuple[str, int], set[int]] = {}
     normalized_entries: dict[tuple[str, int], list[dict]] = {}
@@ -665,21 +620,14 @@ class LiveQwen35Engine:
     @staticmethod
     def _iter_bundle_layers(raw_bundle: dict[str, Any]) -> list[tuple[str, str, Any]]:
         out: list[tuple[str, str, Any]] = []
-        excluded = {
-            "header",
-            "banks",
-            "permanent_static",
-            "mode_grammars",
-            "latent_interrupt_traps",
-            "artifact_bundle",
-            "bisimulation_receipt",
-        }
-        for src in [raw_bundle] + ([raw_bundle["banks"]] if isinstance(raw_bundle.get("banks"), dict) else []):
-            for bkey, bspec in src.items():
-                if bkey not in excluded and isinstance(bspec, dict):
-                    for lkey, entries in bspec.items():
-                        if str(lkey).isdigit():
-                            out.append((bkey, str(lkey), entries))
+        banks = raw_bundle.get("banks", {})
+        if not isinstance(banks, dict):
+            return out
+        for bkey, bspec in banks.items():
+            if isinstance(bspec, dict):
+                for lkey, entries in bspec.items():
+                    if str(lkey).isdigit():
+                        out.append((bkey, str(lkey), entries))
         return out
 
     def _validate_slot_entry_list(self, entries: Any) -> bool:
@@ -705,6 +653,10 @@ class LiveQwen35Engine:
     def _bundle_matches_model_dim(self, raw_bundle: dict[str, Any]) -> bool:
         if not isinstance(raw_bundle, dict):
             return False
+        banks = raw_bundle.get("banks", {})
+        perm_static = raw_bundle.get("permanent_static", {})
+        if not isinstance(banks, dict) or not isinstance(perm_static, dict):
+            return False
         hdr = raw_bundle.get("header") if isinstance(raw_bundle.get("header"), dict) else {}
         if ("hidden_dim" in hdr and int(hdr["hidden_dim"]) != self.d_model) or (
             "d_model" in hdr and int(hdr["d_model"]) != self.d_model
@@ -715,11 +667,9 @@ class LiveQwen35Engine:
         for _bkey, _lkey, entries in self._iter_bundle_layers(raw_bundle):
             if not self._validate_slot_entry_list(entries):
                 return False
-        perm_static = raw_bundle.get("permanent_static")
-        if isinstance(perm_static, dict):
-            for lkey, entries in perm_static.items():
-                if not str(lkey).isdigit() or not self._validate_slot_entry_list(entries):
-                    return False
+        for lkey, entries in perm_static.items():
+            if not str(lkey).isdigit() or not self._validate_slot_entry_list(entries):
+                return False
         return True
 
     def _widen_mlp_layers(self, base_m: int, added_slots: int) -> None:
@@ -761,16 +711,14 @@ class LiveQwen35Engine:
         for bkey, lkey, slot_data in self._iter_bundle_layers(raw_bundle):
             self.modified_layers.add(int(lkey))
             entries = list(slot_data if isinstance(slot_data, list) else [slot_data])
-            self.cartridges.setdefault(normalize_bank_key(bkey), {}).setdefault(str(int(lkey)), []).extend(entries)
+            self.cartridges.setdefault(canonical_manifest_bank(bkey), {}).setdefault(str(int(lkey)), []).extend(entries)
             max_slot_hi = max([max_slot_hi] + [int(e["slot_hi"]) for e in entries if isinstance(e, dict) and "slot_hi" in e])
-        perm_static = raw_bundle.get("permanent_static")
-        if isinstance(perm_static, dict):
-            for lkey, slot_data in perm_static.items():
-                if str(lkey).isdigit():
-                    self.modified_layers.add(int(lkey))
-                    entries = list(slot_data if isinstance(slot_data, list) else [slot_data])
-                    self.permanent_static_layers.setdefault(str(int(lkey)), []).extend(entries)
-                    max_slot_hi = max([max_slot_hi] + [int(e["slot_hi"]) for e in entries if isinstance(e, dict) and "slot_hi" in e])
+        for lkey, slot_data in raw_bundle.get("permanent_static", {}).items():
+            if str(lkey).isdigit():
+                self.modified_layers.add(int(lkey))
+                entries = list(slot_data if isinstance(slot_data, list) else [slot_data])
+                self.permanent_static_layers.setdefault(str(int(lkey)), []).extend(entries)
+                max_slot_hi = max([max_slot_hi] + [int(e["slot_hi"]) for e in entries if isinstance(e, dict) and "slot_hi" in e])
         raw_grammars = raw_bundle.get("mode_grammars")
         if isinstance(raw_grammars, dict):
             for mkey, gspec in raw_grammars.items():

@@ -40,7 +40,7 @@ Under RL post-training, coupling weights to harness state machines is painful be
 
 ### A. Grammar-Alone Ablation & Co-Mounting Alongside Static `Garak` Slots (`Qwen/Qwen3.5-0.8B`)
 
-To separate what `[MODE:` weight compilation adds on top of `llguidance` SQLite grammar masking—and to verify that dynamic `OrientTrunk` banks coexist cleanly with [`portia-garak`](../portia-garak/README.md) `permanent_static` diodes in the same Layer-22 MLP—we ran a strict Train (`episodes[0:12]`) $\to$ Unseen Held-Out (`episodes[12:24]`) ablation (script: **[`scripts/run_sql_garak_ladder_h100.py`](../../scripts/run_sql_garak_ladder_h100.py)**; receipt: **[`artifacts/h100_4rung_ladder_summary.json`](../../artifacts/h100_4rung_ladder_summary.json)**):
+To separate what `[MODE:` weight compilation adds on top of `llguidance` SQLite grammar masking—and to verify that dynamic `OrientTrunk` banks coexist cleanly with [`portia-garak`](../portia-garak/README.md) `permanent_static` diodes in the same Layer-22 MLP—we ran a strict Train (`episodes[0:12]`) $\to$ Unseen Held-Out (`episodes[12:24]`) ablation (`portia-lab sql-matrix`; receipt: **[`artifacts/h100_4rung_ladder_summary.json`](../../artifacts/h100_4rung_ladder_summary.json)**):
 
 | Evaluation Rung (`12` Unseen Held-Out SQLite Worlds, `episodes[12:24]`) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Steward `Ask` Gates | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
@@ -92,6 +92,6 @@ cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite --steward-col
 cargo run --release -p portia-cli -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/on_policy_captures.json
 cargo run --release -p portia-cli -- compile --input-json /tmp/on_policy_captures.json --out-json /tmp/recompiled_cartridge.json
 
-# 4. Reproduce the 4-Rung Train [0:12] -> Held-Out [12:24] SQL + Co-Mounted Garak GPU ablation:
-python3 scripts/run_sql_garak_ladder_h100.py
+# 4. Run the composable multi-axis SQL evaluation matrix (`portia-lab sql-matrix`):
+portia-lab sql-matrix --self-check
 ```
