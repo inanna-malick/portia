@@ -1,15 +1,16 @@
-//! Exact Pure-Rust `Qwen3_5GatedDeltaNet` Recurrent Layer (`v2_ternary_hylo::deltanet_eval`),
+//! Exact Pure-Rust `Qwen3_5GatedDeltaNet` Recurrent Layer Evaluator (`numerics::deltanet_eval`),
 //! verified to `2.38e-7` (`f32` parity) against PyTorch `Qwen3_5GatedDeltaNet`.
 
-use portia_compiler::numerics::safetensors_io::{
-    load_qwen35_rmsnorm_scale_1p, load_safetensor_f64, load_safetensor_matrix_2d,
+use crate::error::V2CompilerError;
+use crate::numerics::safetensors_io::{
+    compute_deltanet_wz_head_means, load_qwen35_rmsnorm_scale_1p, load_safetensor_f64,
+    load_safetensor_matrix_2d,
 };
-use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{
+use crate::numerics::subspace::OrthonormalSubspace;
+use crate::numerics::{
     dot_f64, l2_norm, normalize_unit_vec, rms_norm_slice, silu_f64, StateMatrix,
 };
-use portia_compiler::solvers::deltanet_scrub::DeltaNetGateLayer;
-use portia_compiler::V2CompilerError;
+use crate::solvers::deltanet_scrub::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};
 use std::path::Path;
 
 /// Full recurrent layer weights of a `Qwen3_5GatedDeltaNet` block.
@@ -59,6 +60,12 @@ impl Qwen35GatedDeltaNetLayer {
         )?;
         let (conv_shape, conv_raw) =
             load_safetensor_f64(snapshot_dir, &format!("{pfx}.linear_attn.conv1d.weight"))?;
+        if conv_shape.len() < 2 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35GatedDeltaNetLayer::conv1d",
+                reason: format!("expected >=2D conv1d.weight, got {conv_shape:?}"),
+            });
+        }
         let conv_dim = conv_shape[0];
         let conv_k = *conv_shape.last().unwrap_or(&4);
         let conv1d_weight = StateMatrix::try_new("conv1d", conv_dim, conv_k, conv_raw)?;
@@ -74,10 +81,11 @@ impl Qwen35GatedDeltaNetLayer {
             snapshot_dir,
             &format!("{pfx}.linear_attn.in_proj_b.weight"),
         )?;
-        let (_, a_log) = load_safetensor_f64(snapshot_dir, &format!("{pfx}.linear_attn.A_log"))?;
-        let (_, dt_bias) =
+        let (a_shape, a_log) =
+            load_safetensor_f64(snapshot_dir, &format!("{pfx}.linear_attn.A_log"))?;
+        let (dt_shape, dt_bias) =
             load_safetensor_f64(snapshot_dir, &format!("{pfx}.linear_attn.dt_bias"))?;
-        let (_, gated_norm_weight) =
+        let (gn_shape, gated_norm_weight) =
             load_safetensor_f64(snapshot_dir, &format!("{pfx}.linear_attn.norm.weight"))?;
         let out_proj =
             load_safetensor_matrix_2d(snapshot_dir, &format!("{pfx}.linear_attn.out_proj.weight"))?;
@@ -85,9 +93,33 @@ impl Qwen35GatedDeltaNetLayer {
         let hidden_dim = input_norm_scale.len();
         let num_heads = in_proj_a.nrows();
         let value_dim = in_proj_z.nrows();
+        if num_heads == 0
+            || value_dim == 0
+            || !value_dim.is_multiple_of(num_heads)
+            || conv_dim <= value_dim
+            || !(conv_dim - value_dim).is_multiple_of(2 * num_heads)
+        {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35GatedDeltaNetLayer::load_from_safetensors",
+                reason: format!(
+                    "incompatible DeltaNet head geometry at layer {layer_idx}: heads={num_heads}, conv={conv_dim}, val={value_dim}"
+                ),
+            });
+        }
         let head_v_dim = value_dim / num_heads;
-        let key_dim = (conv_dim - value_dim) / 2;
-        let head_k_dim = key_dim / num_heads;
+        let head_k_dim = (conv_dim - value_dim) / (2 * num_heads);
+        if a_shape != [num_heads]
+            || dt_shape != [num_heads]
+            || gn_shape != [head_v_dim]
+            || in_proj_b.nrows() != num_heads
+            || out_proj.nrows() != hidden_dim
+            || out_proj.hidden_dim() != value_dim
+        {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Qwen35GatedDeltaNetLayer::load_from_safetensors",
+                reason: format!("DeltaNet parameter shape mismatch at layer {layer_idx}"),
+            });
+        }
 
         Ok(Self {
             layer_idx,
@@ -109,26 +141,13 @@ impl Qwen35GatedDeltaNetLayer {
         })
     }
 
-    /// Extract the [`DeltaNetGateLayer`] view (with retention Jacobian & `in_proj_z` head guards) consumed by `portia-compiler`.
+    /// Extract the [`DeltaNetGateLayer`] view (with retention Jacobian & `in_proj_z` head guards).
     #[must_use]
     pub fn gate_layer_view(&self) -> DeltaNetGateLayer {
-        let mut wz_means = vec![0.0; self.num_heads * self.hidden_dim];
-        let inv_hv = 1.0 / (self.head_v_dim.max(1) as f64);
-        for h in 0..self.num_heads {
-            for vi in 0..self.head_v_dim {
-                let row = self.in_proj_z.row(h * self.head_v_dim + vi);
-                for (j, &val) in row.iter().enumerate() {
-                    wz_means[h * self.hidden_dim + j] += val * inv_hv;
-                }
-            }
-        }
-        let retention = portia_compiler::RetentionSchedule::PerHead(
-            portia_compiler::PerHeadDecay::new(
-                self.a_log.clone(),
-                self.dt_bias.clone(),
-                self.num_heads,
-            )
-            .expect("RealDeltaNetLayer validates a_log and dt_bias to num_heads"),
+        let wz_means = compute_deltanet_wz_head_means(&self.in_proj_z, self.num_heads).ok();
+        let retention = RetentionSchedule::PerHead(
+            PerHeadDecay::new(self.a_log.clone(), self.dt_bias.clone(), self.num_heads)
+                .expect("Qwen35GatedDeltaNetLayer validates a_log and dt_bias to num_heads"),
         );
         DeltaNetGateLayer::try_new(
             self.layer_idx,
@@ -138,15 +157,9 @@ impl Qwen35GatedDeltaNetLayer {
             self.in_proj_a.clone(),
             self.in_proj_b.clone(),
             retention,
-            StateMatrix::try_new(
-                "w_z_head_means",
-                self.num_heads,
-                self.hidden_dim,
-                wz_means,
-            )
-            .ok(),
+            wz_means,
         )
-        .expect("RealDeltaNetLayer invariants match DeltaNetGateLayer::try_new")
+        .expect("Qwen35GatedDeltaNetLayer invariants match DeltaNetGateLayer::try_new")
     }
 
     /// Allocate a zeroed recurrent + `conv1d` state snapshot.
@@ -183,7 +196,7 @@ impl Qwen35GatedDeltaNetLayer {
     }
 
     /// Synthesize the naive `OverwriteLatch` ($\beta_{t,h} \to 1$, $\Delta b > 0$, $\Delta a = 0$)
-    /// residual impulse vector on `target_heads`, illustrating coupled write-gate pollution on `DeltaNet-1`.
+    /// residual impulse vector on `target_heads`, illustrating coupled write-gate pollution.
     pub fn synthesize_naive_overwrite_latch_delta(
         &self,
         target_heads: &[usize],
@@ -230,6 +243,13 @@ impl Qwen35GatedDeltaNetLayer {
         state: &mut DeltaNetRecurrentSnapshot,
         h_in: &[f64],
     ) -> Result<Vec<f64>, V2CompilerError> {
+        if h_in.len() != self.hidden_dim {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "Qwen35GatedDeltaNetLayer::step_token",
+                expected: self.hidden_dim,
+                actual: h_in.len(),
+            });
+        }
         let x = rms_norm_slice(h_in, &self.input_norm_scale, 1e-6);
         let qkv_raw = self.in_proj_qkv.matvec(&x)?;
         let z_raw = self.in_proj_z.matvec(&x)?;

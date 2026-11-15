@@ -11,6 +11,7 @@ use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
 use portia_compiler::solvers::deltanet_scrub::compile_deltanet_head_partition_scrubber;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::CompiledSlotBf16;
+use portia_compiler::Qwen35GatedDeltaNetLayer;
 use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, MountPolicy};
 use portia_core::LayerIndex;
@@ -20,7 +21,7 @@ use portia_nursery::v2_ternary_hylo::{
     compose_hylo_scrub_then_ternary_fork, evaluate_compiled_ternary_slots,
     evaluate_rollback_arm_trajectory, partition_deltanet_heads_by_retention,
     synthesize_convex_midpoint_states, DeltaNetRollbackScrubSpec, HyloTernaryBranch,
-    Qwen35GatedDeltaNetLayer, SignedTernaryForkSpec,
+    SignedTernaryForkSpec,
 };
 use proptest::prelude::*;
 use std::path::Path;

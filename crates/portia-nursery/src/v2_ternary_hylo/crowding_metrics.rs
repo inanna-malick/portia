@@ -4,7 +4,7 @@
 use crate::v2_ternary_hylo::builders::evaluate_bank_collateral_and_l23_drift;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::safetensors_io::{
-    load_qwen35_rmsnorm_scale_1p, load_safetensor_matrix_2d,
+    load_qwen35_downstream_swiglu_block, load_qwen35_rmsnorm_scale_1p, load_safetensor_matrix_2d,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{
@@ -58,30 +58,7 @@ pub fn load_qwen35_readout_and_l23(
     let wu_probe = StateMatrix::from_rows("wu_probe", &wu_rows)?;
     let q_wu64 = OrthonormalSubspace::from_row_space_svd("wu64", &wu_probe, 1e-4, 64)?;
 
-    let wd23_raw = load_safetensor_matrix_2d(
-        snapshot_dir,
-        &format!("{pfx}layers.23.mlp.down_proj.weight"),
-    )?;
-    let mut wd23_cols = vec![0.0; 3584 * d];
-    for r in 0..d {
-        let row = wd23_raw.row(r);
-        for m in 0..3584 {
-            wd23_cols[m * d + r] = row[m];
-        }
-    }
-    let mlp23 = DownstreamSwigluBlock::try_new(
-        23,
-        load_qwen35_rmsnorm_scale_1p(
-            snapshot_dir,
-            &format!("{pfx}layers.23.post_attention_layernorm.weight"),
-        )?,
-        load_safetensor_matrix_2d(
-            snapshot_dir,
-            &format!("{pfx}layers.23.mlp.gate_proj.weight"),
-        )?,
-        load_safetensor_matrix_2d(snapshot_dir, &format!("{pfx}layers.23.mlp.up_proj.weight"))?,
-        StateMatrix::try_new("wd23_cols", 3584, d, wd23_cols)?,
-    )?;
+    let mlp23 = load_qwen35_downstream_swiglu_block(snapshot_dir, 23)?;
 
     Ok(Qwen35ReadoutAndL23Bundle {
         hidden_dim: d,

@@ -6,6 +6,7 @@ members = [
     "crates/portia-nursery",
     "crates/portia-garak",
     "crates/portia-sql",
+    "crates/portia-runtime",
     "crates/portia-cli",
     "crates/portia-lab",
     "crates/safetensors-surgeon",

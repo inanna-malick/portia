@@ -5,9 +5,10 @@ pub mod ast_seam;
 pub mod builders;
 pub mod capture_bridge;
 pub mod crowding_metrics;
-pub mod deltanet_eval;
 pub mod rollback_harness;
 pub mod worlds;
+
+pub use portia_compiler::numerics::deltanet_eval;
 
 pub use ast_seam::{
     classify_rust_todo_seam, AstSeamClassificationReceipt, HyloTernaryBranch, NeverTypeHoleSeam,

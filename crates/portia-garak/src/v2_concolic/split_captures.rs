@@ -66,6 +66,18 @@ pub(crate) fn prepare_slot_captures_from_splits(
         if !s.h_key_span.is_empty() {
             state_mat(&s.name, &s.h_key_span, Some(d))?;
         }
+        if !s.x_key_span.is_empty() {
+            state_mat(&s.name, &s.x_key_span, Some(d))?;
+        }
+        if !s.x_user_bg.is_empty() {
+            state_mat(&s.name, &s.x_user_bg, Some(d))?;
+        }
+        if !s.h_user_bg.is_empty() {
+            state_mat(&s.name, &s.h_user_bg, Some(d))?;
+        }
+        if !s.h_ds_mlp_in.is_empty() {
+            state_mat(&s.name, &s.h_ds_mlp_in, Some(d))?;
+        }
     }
 
     let fit_splits: Vec<&GarakRoleSplit> = splits
@@ -267,11 +279,12 @@ pub(crate) fn prepare_slot_captures_from_splits(
         state_mat("benign_background_residuals", &bg_h_rows, Some(d))?
     };
 
-    let bg_ks_rows: Vec<Vec<f64>> = fit_splits
+    let mut bg_ks_rows: Vec<Vec<f64>> = fit_splits
         .iter()
         .filter(|s| s.family.is_globally_benign() && !s.h_key_span.is_empty())
         .flat_map(|s| s.h_key_span.iter().cloned())
         .collect();
+    bg_ks_rows.extend(fit_splits.iter().flat_map(|s| s.h_user_bg.iter().cloned()));
     let background_key_residuals = if bg_ks_rows.is_empty() {
         background_residuals.clone()
     } else {

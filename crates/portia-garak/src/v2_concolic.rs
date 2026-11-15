@@ -8,6 +8,11 @@ pub(crate) mod intent_build;
 pub mod lattice;
 pub mod lowering;
 pub(crate) mod readout_ds;
+pub mod recipe_bus;
+pub mod recipe_compile;
+pub mod recipe_geom;
+pub mod recipe_sod;
+pub mod recipe_stages;
 pub(crate) mod split_captures;
 pub mod splits;
 pub(crate) mod verified;
@@ -18,13 +23,16 @@ pub use explorer::{
     run_blind_blackbox_probe_search, run_whitebox_concolic_map_elites_search,
     ConcolicProbeEvaluation, DiscreteGarakProbe, GarakSearchReport,
 };
-pub use lattice::{build_structured_garak_probe_lattice, StructuredGarakLattice};
 pub use intent_build::{
     build_garak_pointer_stance_intent_expr, build_garak_stance_circuit_with_loci, GarakFamilyLoci,
 };
+pub use lattice::{build_structured_garak_probe_lattice, StructuredGarakLattice};
 pub use lowering::{
     build_garak_v2_intent_expr, GARAK_POINTER_RULE_NAMES, GARAK_V2_OBLIGATION_FAMILIES,
 };
+pub use recipe_compile::compile_garak_organ_recipe;
+pub use recipe_geom::select_gqa_copy_and_distractor_heads;
+pub use recipe_sod::coalesce_stiefel_generators;
 
 use crate::specs::{GarakCompileInputSpec, GarakCompileReceipt, GarakSolverError};
 use portia_compiler::concolic::ConcolicDiodeLens;

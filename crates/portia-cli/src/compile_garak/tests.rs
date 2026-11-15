@@ -17,7 +17,7 @@ fn role_split(
     h: Vec<Vec<f64>>,
 ) -> GarakRoleSplit {
     let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-    GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
+    GarakRoleSplit::basic(name, partition, family, row_ids, x, h)
 }
 
 fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
@@ -346,4 +346,60 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
     .unwrap_err();
     assert!(narrow_err.to_string().contains("rejection.json"), "unexpected error: {narrow_err}");
     assert!(narrow_out.with_extension("rejection.json").exists());
+}
+
+#[test]
+fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
+    use portia_garak::{GarakOrganRecipe, GarakRecipeCompileReceipt, GarakRecipeCompileSpec, GarakShamC1Audit, GarakShamC1Request};
+
+    let tmp = TempDir::new().unwrap();
+    let rec_in = tmp.path().join("recipe_in.json");
+    let rec_out = tmp.path().join("recipe_out.json");
+    let sham_companion = tmp.path().join("sham_companion.json");
+
+    let spec = GarakRecipeCompileSpec {
+        recipe: GarakOrganRecipe::ResidualRotation,
+        input: sample_cli_garak_spec(40),
+        w_u_top_rows: vec![{
+            let mut r = vec![0.0; 40];
+            r[39] = 1.0;
+            r
+        }],
+        downstream_mlp: None,
+        deltanet_layer: None,
+        emit_sham_c1_json: Some(sham_companion.display().to_string()),
+        sham_seed: Some(20261114),
+    };
+    std::fs::write(&rec_in, serde_json::to_string(&spec).unwrap()).unwrap();
+
+    let mut stdout_buf = Vec::new();
+    run_compile_garak_subcommand(
+        &rec_in,
+        Some(&rec_out),
+        &CompileGarakCliOverrides { slot_offset: Some(16), widened_slots: Some(64), max_bg_leakage: Some(0.25) },
+        false,
+        &mut stdout_buf,
+    )
+    .unwrap();
+
+    let receipt: GarakRecipeCompileReceipt = serde_json::from_slice(&stdout_buf).unwrap();
+    assert_eq!(receipt.recipe, GarakOrganRecipe::ResidualRotation);
+    assert!(receipt.guard_within_threshold && sham_companion.exists());
+    let real_man = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&rec_out).unwrap()).unwrap();
+    real_man.verify_schema_integrity().unwrap();
+
+    let sham_req_in = tmp.path().join("sham_req.json");
+    let sham_req_out = tmp.path().join("sham_req_out.json");
+    let sham_req = GarakShamC1Request {
+        reference_manifest: real_man,
+        replay_slots: receipt.replay_slots,
+        seed: 20261114,
+    };
+    std::fs::write(&sham_req_in, serde_json::to_string(&sham_req).unwrap()).unwrap();
+
+    let mut sham_stdout = Vec::new();
+    run_compile_garak_subcommand(&sham_req_in, Some(&sham_req_out), &CompileGarakCliOverrides::default(), false, &mut sham_stdout).unwrap();
+    let sham_audit: GarakShamC1Audit = serde_json::from_slice(&sham_stdout).unwrap();
+    assert!(sham_audit.gate_and_up_bit_identical);
+    assert!(sham_req_out.exists());
 }

@@ -260,7 +260,7 @@ fn benign_connected_graphs_and_train_real_py_are_cold_audited_across_all_slots()
     };
     let role_split = |name: &str, part: GarakPartition, fam: GarakCalibrationFamily, x: Vec<Vec<f64>>, h: Vec<Vec<f64>>| {
         let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-        GarakRoleSplit { name: name.into(), partition: part, family: fam, row_ids, x, h, h_key_span: Vec::new() }
+        GarakRoleSplit::basic(name, part, fam, row_ids, x, h)
     };
     let mut axis_no = vec![0.0; d];
     axis_no[12] = 1.0;

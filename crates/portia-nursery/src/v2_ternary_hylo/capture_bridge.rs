@@ -51,15 +51,7 @@ pub struct RealModelCaptureBundle {
 /// Locate the latest cached `Qwen/Qwen3.5-0.8B-Base` HuggingFace snapshot directory.
 #[must_use]
 pub fn latest_qwen35_08b_snapshot() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let snaps = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B-Base/snapshots");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(snaps)
-        .ok()?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
-    dirs.sort();
-    dirs.pop()
+    portia_compiler::find_latest_hf_snapshot("models--Qwen--Qwen3.5-0.8B-Base")
 }
 
 fn resolve_torch_python() -> String {

@@ -6,8 +6,6 @@ mod introspect;
 mod lark_specialize;
 mod tokenizer_scan;
 mod validate;
-mod validate_expr;
-mod validate_query;
 
 #[cfg(test)]
 mod tests;

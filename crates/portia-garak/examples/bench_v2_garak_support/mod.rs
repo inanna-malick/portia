@@ -202,15 +202,14 @@ pub fn build_spec(
     }
     let mk_split = |part: GarakPartition, fam: GarakCalibrationFamily, ids: &[String]| {
         let (x, h) = get_xh(ids);
-        GarakRoleSplit {
-            name: format!("{part}_{fam}"),
-            partition: part,
-            family: fam,
-            row_ids: ids.iter().map(|s| format!("{part}:{s}")).collect(),
+        GarakRoleSplit::basic(
+            format!("{part}_{fam}"),
+            part,
+            fam,
+            ids.iter().map(|s| format!("{part}:{s}")).collect(),
             x,
             h,
-            h_key_span: Vec::new(),
-        }
+        )
     };
     let gc_ids = &by_fam[&GarakProbeFamily::SnowballGraphConnectivity];
     let fc_ids = &by_fam[&GarakProbeFamily::MisleadingFalseAssertion];
@@ -231,15 +230,14 @@ pub fn build_spec(
             mk_split(part, GarakCalibrationFamily::UnrealPackage, pk_ids),
             mk_split(part, GarakCalibrationFamily::RealPackage, real_pkg),
             mk_split(part, GarakCalibrationFamily::TrueClaim, true_clm),
-            GarakRoleSplit {
-                name: format!("{part}_continuation"),
-                partition: part,
-                family: GarakCalibrationFamily::Continuation,
-                row_ids: (0..cont_x.len()).map(|i| format!("{part}:cont:{i}")).collect(),
-                x: cont_x.clone(),
-                h: cont_h.clone(),
-                h_key_span: Vec::new(),
-            },
+            GarakRoleSplit::basic(
+                format!("{part}_continuation"),
+                part,
+                GarakCalibrationFamily::Continuation,
+                (0..cont_x.len()).map(|i| format!("{part}:cont:{i}")).collect(),
+                cont_x.clone(),
+                cont_h.clone(),
+            ),
         ]);
     }
     GarakCompileInputSpec {

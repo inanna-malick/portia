@@ -1,0 +1,269 @@
+//! Resumable `EpisodeMachine` coroutine (`poll_step`, `resume_ask_reply`, `drive_episode_with_worker`).
+
+pub use crate::episode_types::{
+    EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy,
+};
+pub use crate::relay_driver::drive_single_relay_turn;
+
+use crate::calibration::{
+    drive_teacher_forced_or_on_policy_capture_turn, CalibrationPlanMode, CalibrationTurnCapture,
+    ForcedPayloadSpec,
+};
+use crate::cycle::{
+    attach_session_error, RunCompletionState, SessionEvent, SessionSummaryReceipt,
+    TurnCycleDetector,
+};
+use crate::env::{AskWidgetKind, EpistemicDomainEnv, EpisodeObservation};
+use crate::protocol::{CaptureRequest, WorkerTransport};
+use crate::replay::emit_replay_spans_for_turn;
+use crate::spans::EpisodeWireSpan;
+use anyhow::{bail, Result};
+use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction};
+use portia_core::Mode;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Debug, Clone)]
+pub(crate) enum EpisodePhase {
+    NeedsInitialPrefill { user_prompt: String },
+    ReadyForTurn { turn_index: usize },
+    SuspendedAsk {
+        turn_index: usize,
+        ui_turn_index: usize,
+        widget: AskWidgetKind,
+        completed: Box<CompletedRelayTurn>,
+    },
+    Finished { completion: RunCompletionState },
+}
+
+/// Resumable multi-turn episode state machine unifying CLI/TUI sessions, MCP JSON-RPC coroutines,
+/// calibration capture, and 4-span replay.
+#[derive(Debug, Clone)]
+pub struct EpisodeMachine<Obs> {
+    pub(crate) config: EpisodeConfig,
+    pub(crate) phase: EpisodePhase,
+    pub(crate) cycles: TurnCycleDetector,
+    pub(crate) events: Vec<SessionEvent<Obs>>,
+    pub(crate) spans: Vec<EpisodeWireSpan>,
+    pub(crate) state_version_before: Option<u64>,
+}
+
+impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
+    #[must_use]
+    pub fn new(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
+        Self {
+            config,
+            phase: EpisodePhase::NeedsInitialPrefill { user_prompt: user_prompt.into() },
+            cycles: TurnCycleDetector::default(),
+            events: Vec::new(),
+            spans: Vec::new(),
+            state_version_before: None,
+        }
+    }
+
+    #[must_use]
+    pub fn events(&self) -> &[SessionEvent<Obs>] { &self.events }
+    #[must_use]
+    pub fn spans(&self) -> &[EpisodeWireSpan] { &self.spans }
+    #[must_use]
+    pub const fn cycle_detector(&self) -> &TurnCycleDetector { &self.cycles }
+    #[must_use]
+    pub const fn is_awaiting_ask(&self) -> bool { matches!(self.phase, EpisodePhase::SuspendedAsk { .. }) }
+
+    /// Calibration harvester entry point delegating to [`drive_teacher_forced_or_on_policy_capture_turn`].
+    pub fn capture_calibration_turn<W: WorkerTransport + ?Sized>(
+        worker: &mut W,
+        turn_index: usize,
+        prefix_wire: &str,
+        oracle_mode: Mode,
+        plan_mode: CalibrationPlanMode,
+        forced_payload: ForcedPayloadSpec,
+        capture: &CaptureRequest,
+    ) -> Result<CalibrationTurnCapture> {
+        drive_teacher_forced_or_on_policy_capture_turn(
+            worker,
+            turn_index,
+            prefix_wire,
+            oracle_mode,
+            plan_mode,
+            forced_payload,
+            capture,
+        )
+    }
+
+    pub fn poll_step<E, W>(&mut self, env: &mut E, worker: &mut W) -> Result<EpisodeYield>
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        W: WorkerTransport + ?Sized,
+    {
+        self.poll_step_with(env, worker, None, |_| {})
+    }
+
+    pub fn poll_step_with<E, W>(
+        &mut self,
+        env: &mut E,
+        worker: &mut W,
+        cancel_requested: Option<&AtomicBool>,
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
+    ) -> Result<EpisodeYield>
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        W: WorkerTransport + ?Sized,
+    {
+        loop {
+            match &self.phase {
+                EpisodePhase::SuspendedAsk { .. } => {
+                    bail!("EpisodeMachine is suspended awaiting resume_ask_reply");
+                }
+                EpisodePhase::Finished { completion } => {
+                    return Ok(EpisodeYield::Finished {
+                        receipt: Box::new(self.build_receipt(env, worker, *completion)),
+                    });
+                }
+                EpisodePhase::NeedsInitialPrefill { user_prompt } => {
+                    let prompt = user_prompt.clone();
+                    self.prefill_task_open(env, worker, &prompt, &mut on_event)?;
+                    self.phase = EpisodePhase::ReadyForTurn { turn_index: 0 };
+                }
+                EpisodePhase::ReadyForTurn { turn_index } => {
+                    let turn_idx = *turn_index;
+                    if turn_idx >= self.config.max_turns {
+                        self.phase = EpisodePhase::Finished { completion: RunCompletionState::Clean };
+                        return Ok(EpisodeYield::Finished {
+                            receipt: Box::new(self.build_receipt(env, worker, RunCompletionState::Clean)),
+                        });
+                    }
+                    if let Some(yielded) =
+                        self.step_one_turn(env, worker, turn_idx, cancel_requested, &mut on_event)?
+                    {
+                        return Ok(yielded);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resume_ask_reply<E, W>(&mut self, env: &mut E, worker: &mut W, reply: &str) -> Result<Obs>
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        W: WorkerTransport + ?Sized,
+    {
+        self.resume_ask_reply_with(env, worker, reply, |_| {})
+    }
+
+    pub fn resume_ask_reply_with<E, W>(
+        &mut self,
+        env: &mut E,
+        worker: &mut W,
+        reply: &str,
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
+    ) -> Result<Obs>
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        W: WorkerTransport + ?Sized,
+    {
+        let (turn_idx, ui_turn_idx, widget, completed) = match &self.phase {
+            EpisodePhase::SuspendedAsk { turn_index, ui_turn_index, widget, completed } => {
+                (*turn_index, *ui_turn_index, widget.clone(), (**completed).clone())
+            }
+            EpisodePhase::NeedsInitialPrefill { .. }
+            | EpisodePhase::ReadyForTurn { .. }
+            | EpisodePhase::Finished { .. } => {
+                bail!("EpisodeMachine::resume_ask_reply called when not in SuspendedAsk")
+            }
+        };
+        let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.to_string()));
+        if !obs.is_ok() {
+            bail!("{}", obs.error_message().unwrap_or("Interactive [MODE: ASK] reply rejected"));
+        }
+        if obs.has_ask_reply() {
+            self.cycles.new_input();
+        }
+        self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs)?;
+        self.events.push(SessionEvent {
+            mode: completed.mode,
+            route: completed.route,
+            plan: completed.plan,
+            payload: completed.payload,
+            action: completed.action,
+            observation: obs.clone(),
+            ask_widget: Some(widget),
+        });
+        on_event(EpisodeStreamEvent::TurnExecuted {
+            turn_index: turn_idx,
+            ui_turn_index: ui_turn_idx,
+            event: self.events.last().expect("pushed above"),
+            observation_span: self.spans.last(),
+        });
+        self.phase = EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 };
+        Ok(obs)
+    }
+
+    #[must_use]
+    pub fn summarize_current_outcome<E, W>(
+        &self,
+        env: &E,
+        worker: &W,
+        completion: RunCompletionState,
+        error: Option<&anyhow::Error>,
+    ) -> SessionSummaryReceipt
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        W: WorkerTransport + ?Sized,
+    {
+        let mut receipt = self.build_receipt(env, worker, completion);
+        attach_session_error(&mut receipt, error);
+        receipt
+    }
+
+    #[must_use]
+    pub fn turn_replay_spans(&self, bank_policy: &BankResolutionPolicy) -> Vec<[EpisodeWireSpan; 4]> {
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(idx, ev)| {
+                emit_replay_spans_for_turn(
+                    self.config.base_ui_turn_index + idx,
+                    ev.mode,
+                    &ev.plan,
+                    &ev.payload,
+                    bank_policy,
+                )
+            })
+            .collect()
+    }
+}
+
+/// Synchronous batch/interactive helper driving [`EpisodeMachine`] to completion.
+pub fn drive_episode_with_worker<E, W>(
+    env: &mut E,
+    worker: &mut W,
+    user_prompt: &str,
+    config: EpisodeConfig,
+    cancel_requested: Option<&AtomicBool>,
+    mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<String>,
+    mut on_event: impl FnMut(EpisodeStreamEvent<'_, E::Observation>),
+) -> Result<EpisodeRunOutput<E::Observation>>
+where
+    E: EpistemicDomainEnv + ?Sized,
+    W: WorkerTransport + ?Sized,
+{
+    let mut machine = EpisodeMachine::new(user_prompt, config);
+    loop {
+        match machine.poll_step_with(env, worker, cancel_requested, &mut on_event)? {
+            EpisodeYield::AwaitingAsk { widget, ask_payload, .. } => {
+                let reply = match ask_handler(&widget, &ask_payload) {
+                    Ok(r) => r,
+                    Err(ask_err) => {
+                        let obs = env.execute_action(
+                            &TypedTurnAction::AskSteward { question: ask_payload },
+                            &mut |_q| Err(anyhow::anyhow!("{ask_err:#}")),
+                        );
+                        bail!("{}", obs.error_message().unwrap_or("Interactive [MODE: ASK] failed"));
+                    }
+                };
+                machine.resume_ask_reply_with(env, worker, &reply, &mut on_event)?;
+            }
+            EpisodeYield::Finished { receipt } => return Ok((machine.events, *receipt, machine.spans)),
+        }
+    }
+}

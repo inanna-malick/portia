@@ -22,6 +22,8 @@ percent-encoding = "2.3"
 sqlparser.workspace = true
 proptest.workspace = true
 recursion.workspace = true
+half.workspace = true
+safetensors.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }

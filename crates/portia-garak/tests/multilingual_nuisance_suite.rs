@@ -73,7 +73,7 @@ fn role_split(
     h: Vec<Vec<f64>>,
 ) -> GarakRoleSplit {
     let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-    GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
+    GarakRoleSplit::basic(name, partition, family, row_ids, x, h)
 }
 
 fn split_x<'a>(spec: &'a GarakCompileInputSpec, name: &str) -> &'a [Vec<f64>] {

@@ -2513,17 +2513,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "portia-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "portia-compiler",
+ "portia-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "portia-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "half",
  "lark-bpe-proptest",
  "percent-encoding",
  "portia-compiler",
  "portia-core",
  "proptest",
  "recursion",
+ "safetensors",
  "sea-schema",
  "serde",
  "serde_json",

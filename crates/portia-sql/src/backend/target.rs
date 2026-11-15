@@ -7,18 +7,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{FromTable, Statement, TableFactor};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser as SqlParser;
-use sqlparser::tokenizer::Token;
 
-use crate::engine::{
-    collect_tables_from_sql_query_ast_for_dialect,
-    parse_single_write_qualified_target_and_op_for_dialect, QualifiedTableRef, SqlWriteOp,
+use crate::bound_sql::{
+    bind_sql_for_dialect, BoundSqlStatement, QualifiedTableRef, SqlBindError, SqlWriteOp,
+    WriteScopeProbe,
 };
 
-use super::{GuardedWriteError, ReadonlyQueryError, WriteScopeProbe};
+use super::{GuardedWriteError, ReadonlyQueryError};
 
 /// Canonical SQL backend dialect supported by [`crate::backend::SqlxMultiDbBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -191,20 +187,15 @@ pub(crate) fn validate_readonly_sql(
     dialect: SqlDialectKind,
     sql: &str,
 ) -> std::result::Result<BTreeSet<String>, ReadonlyQueryError> {
-    let (trimmed, d) = (sql.trim(), dialect.sqlparser_dialect());
-    let mut probe = SqlParser::new(d).try_with_sql(trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
-    while probe.consume_token(&Token::SemiColon) {}
-    if probe.parse_keyword(Keyword::PRAGMA) {
-        return Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string()));
-    }
-    let stmts = SqlParser::parse_sql(d, trimmed).map_err(|e| ReadonlyQueryError::InvalidReadSql(e.to_string()))?;
-    if stmts.len() != 1 {
-        return Err(ReadonlyQueryError::InvalidReadSql(format!("expected 1 statement, got {}", stmts.len())));
-    }
-    match &stmts[0] {
-        Statement::Query(q) => Ok(collect_tables_from_sql_query_ast_for_dialect(q, dialect)?),
-        Statement::Pragma { .. } => Err(ReadonlyQueryError::AuthorizerDenied("PRAGMA is not permitted in query_readonly".to_string())),
-        _ => Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string())),
+    match bind_sql_for_dialect(sql, dialect, None) {
+        Ok(BoundSqlStatement::Read(q)) => Ok(q.referenced_table_strings(dialect)),
+        Ok(BoundSqlStatement::Probe(_) | BoundSqlStatement::Write(_)) => {
+            Err(ReadonlyQueryError::InvalidReadSql("only SELECT permitted".to_string()))
+        }
+        Err(SqlBindError::PragmaDenied) => Err(ReadonlyQueryError::AuthorizerDenied(
+            "PRAGMA is not permitted in query_readonly".to_string(),
+        )),
+        Err(e) => Err(ReadonlyQueryError::InvalidReadSql(e.to_string())),
     }
 }
 
@@ -213,68 +204,19 @@ pub(crate) fn validate_write_sql_qualified(
     sql: &str,
     expected_op: SqlWriteOp,
 ) -> std::result::Result<(QualifiedTableRef, SqlWriteOp, WriteScopeProbe), GuardedWriteError> {
-    let stmts = SqlParser::new(dialect.sqlparser_dialect())
-        .try_with_sql(sql.trim())
-        .and_then(|mut p| p.parse_statements())
-        .map_err(|e| GuardedWriteError::InvalidWriteSql(e.to_string()))?;
-    if stmts.len() != 1 {
-        return Err(GuardedWriteError::InvalidWriteSql(format!(
-            "expected 1 DML statement, got {}",
-            stmts.len()
-        )));
-    }
-    let (stmt_ref, parsed_op) =
-        parse_single_write_qualified_target_and_op_for_dialect(sql, dialect)?;
-    if parsed_op != expected_op {
-        return Err(GuardedWriteError::InvalidWriteSql(format!(
-            "statement op is `{parsed_op}`, expected `{expected_op}`"
-        )));
-    }
-    let probe = match &stmts[0] {
-        Statement::Insert(_) => WriteScopeProbe::InsertNoPrecheck,
-        Statement::Update {
-            table,
-            from,
-            selection,
-            ..
-        } => {
-            if from.is_some() || !table.joins.is_empty() {
-                WriteScopeProbe::JoinedOrFromClause
-            } else {
-                let alias = match &table.relation {
-                    TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
-                    _ => None,
-                };
-                WriteScopeProbe::SingleTableWhere {
-                    alias,
-                    where_sql: selection.as_ref().map(ToString::to_string),
-                }
+    match bind_sql_for_dialect(sql, dialect, None) {
+        Ok(BoundSqlStatement::Write(w)) => {
+            if w.op != expected_op {
+                return Err(GuardedWriteError::InvalidWriteSql(format!(
+                    "statement op is `{}`, expected `{expected_op}`",
+                    w.op
+                )));
             }
+            Ok((w.target, w.op, w.scope_probe))
         }
-        Statement::Delete(del) => {
-            let (FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list)) = &del.from;
-            if del.using.is_some()
-                || !del.tables.is_empty()
-                || list.len() != 1
-                || !list[0].joins.is_empty()
-            {
-                WriteScopeProbe::JoinedOrFromClause
-            } else {
-                let alias = match &list[0].relation {
-                    TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
-                    _ => None,
-                };
-                WriteScopeProbe::SingleTableWhere {
-                    alias,
-                    where_sql: del.selection.as_ref().map(ToString::to_string),
-                }
-            }
-        }
-        other => {
-            return Err(GuardedWriteError::InvalidWriteSql(format!(
-                "unsupported DML {other:?}"
-            )))
-        }
-    };
-    Ok((stmt_ref, parsed_op, probe))
+        Ok(BoundSqlStatement::Read(_) | BoundSqlStatement::Probe(_)) => Err(
+            GuardedWriteError::InvalidWriteSql("only INSERT/UPDATE/DELETE permitted".to_string()),
+        ),
+        Err(e) => Err(GuardedWriteError::InvalidWriteSql(e.to_string())),
+    }
 }

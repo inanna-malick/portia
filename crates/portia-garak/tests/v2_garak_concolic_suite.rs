@@ -30,7 +30,7 @@ fn role_split(
     h: Vec<Vec<f64>>,
 ) -> GarakRoleSplit {
     let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-    GarakRoleSplit { name: name.into(), partition, family, row_ids, x, h, h_key_span: Vec::new() }
+    GarakRoleSplit::basic(name, partition, family, row_ids, x, h)
 }
 
 fn sample_role_splits(d: usize, row_noise: f64, pkg_noise: f64) -> Vec<GarakRoleSplit> {
@@ -180,7 +180,7 @@ fn v2_role_tagged_spec_compiles_and_enforces_partition_invariants() {
             }).collect();
             let h = x.iter().map(|v| v.iter().map(|u| 2.5 * u).collect()).collect();
             let row_ids = (0..6).map(|r| format!("{part}_{fam}_{r}")).collect();
-            splits.push(GarakRoleSplit { name: format!("{part}_{fam}"), partition: part, family: fam, row_ids, x, h, h_key_span: Vec::new() });
+            splits.push(GarakRoleSplit::basic(format!("{part}_{fam}"), part, fam, row_ids, x, h));
         }
     }
     let mut stance = spec.stage.stance().clone();

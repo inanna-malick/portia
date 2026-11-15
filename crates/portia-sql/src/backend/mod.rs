@@ -87,13 +87,7 @@ pub struct GuardedWriteOutcome {
     pub mutated_tables: BTreeSet<QualifiedTableRef>,
 }
 
-/// Algebraic classification of a validated `WRITE` statement's target scope (`Stụd #122`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WriteScopeProbe {
-    InsertNoPrecheck,
-    SingleTableWhere { alias: Option<String>, where_sql: Option<String> },
-    JoinedOrFromClause,
-}
+pub use crate::bound_sql::WriteScopeProbe;
 
 /// Order-independent `O(1)` multiset accumulator over lossless storage-typed `SHA-256` digests of protected row cells.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

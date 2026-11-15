@@ -3,12 +3,18 @@
 //! & `sqlparser::ast` Validation.
 
 pub mod backend;
+pub mod bound_sql;
 pub mod engine;
 pub mod grammar_trie;
 pub mod relational_ast;
 pub mod schema_normalizer;
 pub mod table_name;
 pub mod v2_pointer_bridge;
+
+pub use bound_sql::{
+    bind_query_ast, bind_sql_for_dialect, BoundReadQuery, BoundSqlStatement, BoundWriteStatement,
+    SqlBindError, WriteScopeProbe,
+};
 
 pub use grammar_trie::{
     compile_epistemic_span_grammar, compile_portable_lark_grammar_for_schemas,

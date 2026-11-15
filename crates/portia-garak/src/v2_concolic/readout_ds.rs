@@ -213,7 +213,7 @@ pub(crate) fn solver_cfg_for_scale(sx: f64) -> V2SolverConfig {
         g_pos_target: 3.20,
         g_pos_band: 0.20,
         g_neg_ceiling: -8.0,
-        bf16_neg_pad: 0.35,
+        bf16_neg_pad: (0.35 * sx.max(1.0).sqrt()).clamp(0.35, 0.85),
         neutral_up_tol: 0.06,
         trust_radius: (56.0 * sx).clamp(36.0, 2500.0),
         lambda_ridge: 0.05,

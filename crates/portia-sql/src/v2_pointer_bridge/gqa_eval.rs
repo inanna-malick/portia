@@ -2,7 +2,7 @@
 //! (`v2_pointer_bridge::gqa_eval`).
 
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
-use portia_compiler::numerics::{dot_f64, l2_norm, rms_norm_slice, StateMatrix};
+use portia_compiler::numerics::{dot_f64, rms_norm_slice, StateMatrix};
 use portia_compiler::V2CompilerError;
 
 /// Full single-layer Qwen3.5 GQA evaluation block (`GqaPointerLayer` + `o_proj` + `final_norm`).
@@ -181,17 +181,10 @@ impl Qwen35GqaEvalBlock {
     }
 
     /// Exact KV-value cache linear contamination norm `||W_V · diag(input_norm_scale) · delta_h||_2`.
+    #[inline]
     #[must_use]
     pub fn wv_cache_contamination_l2(&self, delta_h: &[f64]) -> f64 {
-        let scaled: Vec<f64> = delta_h
-            .iter()
-            .zip(&self.gqa.input_norm_scale)
-            .map(|(&x, &s)| x * s)
-            .collect();
-        let v_out: Vec<f64> = (0..self.gqa.w_v_proj.nrows())
-            .map(|r| dot_f64(self.gqa.w_v_proj.row(r), &scaled))
-            .collect();
-        l2_norm(&v_out)
+        self.gqa.wv_linear_leakage_norm(delta_h)
     }
 
     /// Evaluate the full Qwen3.5 GQA layer (`RMSNorm -> q_proj/k_proj/v_proj -> q_norm/k_norm ->

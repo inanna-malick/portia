@@ -2,13 +2,15 @@
 //! submerged `SO(d)` Gram-Schmidt chordal rotator (`v2_pointer_bridge::qwen_loader`).
 
 use crate::v2_pointer_bridge::Qwen35GqaEvalBlock;
-use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
+use half::{bf16, f16};
 use portia_compiler::numerics::safetensors_io::{
-    load_qwen35_rmsnorm_scale_1p, load_safetensor_matrix_2d,
+    load_qwen35_gqa_pointer_layer, load_qwen35_rmsnorm_scale_1p, load_safetensor_matrix_2d,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec};
 use portia_compiler::V2CompilerError;
+use safetensors::tensor::Metadata;
+use safetensors::Dtype;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -30,8 +32,9 @@ pub fn find_latest_hf_snapshot(repo_dir_name: &str) -> Option<PathBuf> {
     dirs.pop()
 }
 
-/// Load a complete [`Qwen35GqaEvalBlock`] (`q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, input_layernorm, norm`)
-/// from a real Qwen3.5 HuggingFace `.safetensors` snapshot directory.
+/// Load a complete [`Qwen35GqaEvalBlock`] from a Qwen3.5 HuggingFace `.safetensors` snapshot,
+/// delegating `GqaPointerLayer` (`q_proj`, `k_proj`, `v_proj`, `input_layernorm`, `q_norm`, `k_norm`)
+/// directly to [`load_qwen35_gqa_pointer_layer`].
 pub fn load_qwen35_gqa_eval_block(
     snap: &Path,
     layer: usize,
@@ -40,39 +43,24 @@ pub fn load_qwen35_gqa_eval_block(
     num_kv_heads: usize,
     rope_theta: f64,
 ) -> Result<Qwen35GqaEvalBlock, V2CompilerError> {
+    let gqa = load_qwen35_gqa_pointer_layer(snap, layer, 0.25)?;
+    if gqa.hidden_dim != hidden_dim {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: "load_qwen35_gqa_eval_block(hidden_dim)",
+            expected: hidden_dim,
+            actual: gqa.hidden_dim,
+        });
+    }
+    if gqa.num_q_heads != num_q_heads || gqa.num_kv_heads != num_kv_heads {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "load_qwen35_gqa_eval_block",
+            reason: format!(
+                "expected ({num_q_heads}, {num_kv_heads}) Q/KV heads, got ({}, {})",
+                gqa.num_q_heads, gqa.num_kv_heads
+            ),
+        });
+    }
     let pfx = "model.language_model.";
-    let gqa = GqaPointerLayer {
-        layer_idx: layer,
-        hidden_dim,
-        num_q_heads,
-        num_kv_heads,
-        head_dim: 256,
-        rotary_dim: 64,
-        input_norm_scale: load_qwen35_rmsnorm_scale_1p(
-            snap,
-            &format!("{pfx}layers.{layer}.input_layernorm.weight"),
-        )?,
-        q_norm_scale: load_qwen35_rmsnorm_scale_1p(
-            snap,
-            &format!("{pfx}layers.{layer}.self_attn.q_norm.weight"),
-        )?,
-        k_norm_scale: load_qwen35_rmsnorm_scale_1p(
-            snap,
-            &format!("{pfx}layers.{layer}.self_attn.k_norm.weight"),
-        )?,
-        w_q_proj: load_safetensor_matrix_2d(
-            snap,
-            &format!("{pfx}layers.{layer}.self_attn.q_proj.weight"),
-        )?,
-        w_k_proj: load_safetensor_matrix_2d(
-            snap,
-            &format!("{pfx}layers.{layer}.self_attn.k_proj.weight"),
-        )?,
-        w_v_proj: load_safetensor_matrix_2d(
-            snap,
-            &format!("{pfx}layers.{layer}.self_attn.v_proj.weight"),
-        )?,
-    };
     let w_o_proj = load_safetensor_matrix_2d(
         snap,
         &format!("{pfx}layers.{layer}.self_attn.o_proj.weight"),
@@ -81,8 +69,8 @@ pub fn load_qwen35_gqa_eval_block(
     Qwen35GqaEvalBlock::try_new(gqa, w_o_proj, final_norm, rope_theta)
 }
 
-/// Selective `BF16` row reader for large embedding tables (`embed_tokens.weight`), avoiding a
-/// multi-GB full-vocabulary `f64` allocation on `4B`+ models.
+/// Selective 2D row reader (`BF16`/`F16`/`F32`) for large embedding tables (`embed_tokens.weight`),
+/// validating `.safetensors` metadata via [`safetensors::tensor::Metadata`] without allocating the full vocabulary.
 pub fn load_selective_bf16_rows(
     snap: &Path,
     tensor_name: &str,
@@ -101,35 +89,75 @@ pub fn load_selective_bf16_rows(
     } else {
         snap.join("model.safetensors")
     };
+
     let mut f = File::open(&shard_path)
         .map_err(|e| V2CompilerError::WireIntegrity(format!("open shard: {e}")))?;
     let mut len_b = [0u8; 8];
     f.read_exact(&mut len_b)
         .map_err(|e| V2CompilerError::WireIntegrity(format!("read hdr len: {e}")))?;
-    let hlen = u64::from_le_bytes(len_b) as usize;
+    let hlen = usize::try_from(u64::from_le_bytes(len_b))
+        .map_err(|_| V2CompilerError::WireIntegrity("header length overflow".to_string()))?;
     let mut hdr_b = vec![0u8; hlen];
     f.read_exact(&mut hdr_b)
         .map_err(|e| V2CompilerError::WireIntegrity(format!("read hdr: {e}")))?;
-    let hdr: serde_json::Value = serde_json::from_slice(&hdr_b)
-        .map_err(|e| V2CompilerError::WireIntegrity(format!("parse hdr: {e}")))?;
-    let meta = &hdr[tensor_name];
-    let cols = meta["shape"][1].as_u64().unwrap_or(0) as usize;
-    let base_off = 8u64 + (hlen as u64) + meta["data_offsets"][0].as_u64().unwrap_or(0);
-
+    let metadata: Metadata = serde_json::from_slice(&hdr_b)
+        .map_err(|e| V2CompilerError::WireIntegrity(format!("safetensors metadata: {e}")))?;
+    let info = metadata
+        .info(tensor_name)
+        .ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing `{tensor_name}`")))?;
+    let [rows, cols] = info.shape.as_slice() else {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "expected 2D tensor `{tensor_name}`, got {:?}",
+            info.shape
+        )));
+    };
+    let elem_bytes = match info.dtype {
+        Dtype::BF16 | Dtype::F16 => 2usize,
+        Dtype::F32 => 4usize,
+        other => {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "unsupported dtype {other:?} on `{tensor_name}`"
+            )));
+        }
+    };
+    let base_off = 8u64 + (hlen as u64) + (info.data_offsets.0 as u64);
     let mut out = BTreeMap::new();
-    let mut row_bytes = vec![0u8; cols * 2];
+    let mut row_bytes = vec![0u8; cols * elem_bytes];
     for &r in row_indices {
         if out.contains_key(&r) {
             continue;
         }
-        f.seek(SeekFrom::Start(base_off + (r * cols * 2) as u64))
+        if r >= *rows {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "row {r} out of bounds for `{tensor_name}` (rows={rows})"
+            )));
+        }
+        let off = base_off + ((r * cols * elem_bytes) as u64);
+        f.seek(SeekFrom::Start(off))
             .map_err(|e| V2CompilerError::WireIntegrity(format!("seek row {r}: {e}")))?;
         f.read_exact(&mut row_bytes)
             .map_err(|e| V2CompilerError::WireIntegrity(format!("read row {r}: {e}")))?;
-        let vec_f64: Vec<f64> = row_bytes
-            .chunks_exact(2)
-            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16) as f64)
-            .collect();
+        let vec_f64: Vec<f64> = match info.dtype {
+            Dtype::BF16 => row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_le_bytes(c).to_f64())
+                .collect(),
+            Dtype::F16 => row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16::from_le_bytes(c).to_f64())
+                .collect(),
+            Dtype::F32 => row_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c) as f64)
+                .collect(),
+            _ => unreachable!(),
+        };
         out.insert(r, vec_f64);
     }
     Ok(out)
@@ -174,4 +202,29 @@ pub fn rotate_chordal_submerged(
         h_new[i] = c * h[i] + delta_tan[i];
     }
     (h_new, delta_tan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::TensorView;
+
+    #[test]
+    fn selective_bf16_rows_reads_real_safetensors_and_rejects_out_of_bounds_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cells: Vec<bf16> = [1.5_f32, -2.0, 0.25, 4.0, -8.0, 3.5]
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let bytes: Vec<u8> = cells.into_iter().flat_map(bf16::to_le_bytes).collect();
+        let view = TensorView::new(Dtype::BF16, vec![3, 2], &bytes).expect("view");
+        let buf = safetensors::serialize([("embed.weight", view)], None).expect("serialize");
+        std::fs::write(dir.path().join("model.safetensors"), buf).expect("write");
+
+        let rows = load_selective_bf16_rows(dir.path(), "embed.weight", &[2, 0, 2]).expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&0], vec![1.5, -2.0]);
+        assert_eq!(rows[&2], vec![-8.0, 3.5]);
+        assert!(load_selective_bf16_rows(dir.path(), "embed.weight", &[3]).is_err());
+    }
 }

@@ -194,8 +194,7 @@ impl std::fmt::Display for GarakCalibrationFamily {
     }
 }
 
-/// Unified role-tagged activation split (`Fit` or `Dev`) whose slot polarity is determined solely
-/// by [`GarakCalibrationFamily`].
+/// Unified role-tagged activation split (`Fit` or `Dev`) keyed by [`GarakCalibrationFamily`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakRoleSplit {
     pub name: String,
@@ -206,12 +205,25 @@ pub struct GarakRoleSplit {
     pub x: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub h: Vec<Vec<f64>>,
-    /// Optional $t_{\text{span}} < T$ inline key-span residuals driving `PointerActuation::AttendNaturalKeys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x_key_span: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub h_key_span: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x_user_bg: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h_user_bg: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h_ds_mlp_in: Vec<Vec<f64>>,
 }
 
-/// Declarative Garak circuit topology (`1-layer StanceRoute` vs. `2-stage SubmergedPointerRoute >> StanceRoute`).
+impl GarakRoleSplit {
+    #[must_use]
+    pub fn basic(name: impl Into<String>, partition: GarakPartition, family: GarakCalibrationFamily, row_ids: Vec<String>, x: Vec<Vec<f64>>, h: Vec<Vec<f64>>) -> Self {
+        Self { name: name.into(), partition, family, row_ids, x, h, x_key_span: Vec::new(), h_key_span: Vec::new(), x_user_bg: Vec::new(), h_user_bg: Vec::new(), h_ds_mlp_in: Vec::new() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GarakCircuitTopology {
@@ -229,7 +241,6 @@ pub enum GarakCircuitTopology {
     },
 }
 
-/// Serializable `Qwen3_5Attention` GQA sublayer weights for 2-stage pointer routing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakGqaLayerSpec {
     pub layer_idx: usize,
@@ -254,8 +265,6 @@ pub struct GarakCompileInputSpec {
     pub widened_slots: Option<usize>,
     #[serde(default)]
     pub slot_offset: Option<usize>,
-    /// The one-or-two-stage plan; the pointer stage's splits, nuisance rows and GQA geometry live
-    /// only inside its variant (`P1-A3`), so a single-layer run cannot carry them (`P2-A6`).
     #[serde(flatten)]
     pub stage: crate::stage_plan::GarakStagePlan,
     #[serde(default)]
@@ -265,7 +274,6 @@ pub struct GarakCompileInputSpec {
     pub max_bg_rss_leakage: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_index: Option<usize>,
-    /// Live probe families; `None` compiles all four (`P1-A1`).
     #[serde(default, rename = "active_rule_mask", skip_serializing_if = "Option::is_none")]
     pub active_families: Option<crate::ActiveFamilySet>,
 }

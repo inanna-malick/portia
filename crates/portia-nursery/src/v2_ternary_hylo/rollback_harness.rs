@@ -1,7 +1,7 @@
 //! 4-Arm `DeltaNet-1` Static Rollback Scrubber vs. `Host-RAM` Snapshot Trajectory Evaluator
 //! (`v2_ternary_hylo::rollback_harness`).
 
-use crate::v2_ternary_hylo::deltanet_eval::{DeltaNetRecurrentSnapshot, Qwen35GatedDeltaNetLayer};
+use portia_compiler::{DeltaNetRecurrentSnapshot, Qwen35GatedDeltaNetLayer};
 use portia_compiler::numerics::{dot_f64, l2_norm};
 use portia_compiler::solvers::clarabel_ternary::CompiledTernaryPair;
 use portia_compiler::V2CompilerError;

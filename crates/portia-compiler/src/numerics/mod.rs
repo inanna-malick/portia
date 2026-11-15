@@ -1,15 +1,22 @@
-//! Math-library-agnostic contiguous state matrices (`RowMajorStates`) and `half::bf16` helpers.
+//! Math-library-agnostic contiguous state matrices (`RowMajorStates`), canonical Qwen3.5
+//! `1.0 + norm_weight` RMSNorm helpers, submerged `SO(d)` chordal rotators, and `half::bf16` helpers.
 //!
 //! Zero `nalgebra` or `faer` types appear in public fields—domain callers pass plain `&[f64]`,
 //! `&[f32]`, or `&[bf16]` slices, keeping internal numerical backends 100% swappable.
 
+pub mod deltanet_eval;
+pub mod gqa_eval;
+pub mod qwen_checkpoint;
+pub mod qwen_config;
 pub mod safetensors_io;
+pub mod safetensors_rows;
 pub mod sod;
 pub mod stratify;
 pub mod subspace;
 pub mod wu_svd;
 
 use crate::error::V2CompilerError;
+use crate::numerics::subspace::OrthonormalSubspace;
 use faer::Mat;
 use half::bf16;
 use serde::{Deserialize, Serialize};
@@ -228,6 +235,24 @@ pub fn silu_f64(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
+/// Canonical Qwen3.5 `Qwen3_5RMSNorm` effective gain scale $\gamma_i = 1.0 + w_i$.
+#[inline]
+#[must_use]
+pub fn qwen35_rmsnorm_1p_scale(raw_norm_weight: &[f64]) -> Vec<f64> {
+    raw_norm_weight.iter().map(|&w| 1.0 + w).collect()
+}
+
+/// Multiply vector `vec` coordinate-wise by Qwen3.5's effective RMSNorm gain $(1.0 + w_i)$.
+#[inline]
+#[must_use]
+pub fn apply_qwen35_rmsnorm_1p_weight(vec: &[f64], raw_norm_weight: &[f64]) -> Vec<f64> {
+    debug_assert_eq!(vec.len(), raw_norm_weight.len());
+    vec.iter()
+        .zip(raw_norm_weight.iter())
+        .map(|(&v, &w)| v * (1.0 + w))
+        .collect()
+}
+
 #[must_use]
 pub fn rms_norm_slice(x: &[f64], scale: &[f64], eps: f64) -> Vec<f64> {
     debug_assert_eq!(x.len(), scale.len());
@@ -237,4 +262,52 @@ pub fn rms_norm_slice(x: &[f64], scale: &[f64], eps: f64) -> Vec<f64> {
         .zip(scale.iter())
         .map(|(&xi, &si)| xi * inv_rms * si)
         .collect()
+}
+
+/// Evaluate Qwen3.5 `Qwen3_5RMSNorm` directly from raw checkpoint weights `w` (`scale = 1.0 + w`).
+#[must_use]
+pub fn rms_norm_qwen35_1p(x: &[f64], raw_norm_weight: &[f64], eps: f64) -> Vec<f64> {
+    let scale = qwen35_rmsnorm_1p_scale(raw_norm_weight);
+    rms_norm_slice(x, &scale, eps)
+}
+
+/// Exact norm-preserving `SO(d)` chordal rotation `h' = cos(theta)*h + ||h||*sin(theta)*v_perp`
+/// where `v_perp` is orthogonal to BOTH `h` AND `q_forbidden` via 1-step joint Gram-Schmidt (`O(k*d)`).
+#[must_use]
+pub fn rotate_chordal_submerged(
+    h: &[f64],
+    raw_dir: &[f64],
+    theta_rad: f64,
+    q_forbidden: Option<&OrthonormalSubspace>,
+) -> (Vec<f64>, Vec<f64>) {
+    let r = l2_norm(h);
+    let Some(h_hat) = normalize_unit_vec(h) else {
+        return (h.to_vec(), vec![0.0; h.len()]);
+    };
+    let mut v = match q_forbidden {
+        Some(q) => q.project_out(raw_dir),
+        None => raw_dir.to_vec(),
+    };
+    let h_residual_dir = match q_forbidden {
+        Some(q) => normalize_unit_vec(&q.project_out(&h_hat)),
+        None => Some(h_hat),
+    };
+    if let Some(u_h) = h_residual_dir {
+        let alpha = dot_f64(&u_h, &v);
+        for (vi, &ui) in v.iter_mut().zip(&u_h) {
+            *vi -= alpha * ui;
+        }
+    }
+    if let Some(q) = q_forbidden {
+        v = q.project_out(&v);
+    }
+    let v_perp = normalize_unit_vec(&v).unwrap_or_else(|| vec![0.0; h.len()]);
+    let (s, c) = theta_rad.sin_cos();
+    let mut h_new = vec![0.0; h.len()];
+    let mut delta_tan = vec![0.0; h.len()];
+    for i in 0..h.len() {
+        delta_tan[i] = r * s * v_perp[i];
+        h_new[i] = c * h[i] + delta_tan[i];
+    }
+    (h_new, delta_tan)
 }

@@ -1,10 +1,10 @@
 //! Pure-Rust CLI handler for `portia-cli compile-garak` (`crates/portia-cli/src/compile_garak.rs`).
 //!
-//! Lowers [`GarakCompileInputSpec`] through unified [`portia_compiler`] (`IntentExpr` `Parallel &`,
-//! `StaticPermanentScope`, `StrictZeroCone` `AlphaEdit` preservation, and `faer` thin SVD) via
-//! [`portia_garak::v2_concolic::compile_garak_v2_cartridge`], writing a scalar-checked
-//! `permanent_static` [`WireCartridgeManifestJson`] candidate to `--out-json` and emitting
-//! [`GarakCompileReceipt`] JSON to `stdout`.
+//! Dispatches three authoritative `portia-garak` JSON envelopes through unified [`portia_compiler`]:
+//! 1. [`GarakShamC1Request`] (`"reference_manifest"` + `"replay_slots"`) $\to$ [`build_matched_sham_c1_manifest`],
+//! 2. [`GarakRecipeCompileSpec`] (`"recipe"` $\in$ `a..g`, `f>>c`, `g>>f`, `g>>f>>c`, `b>>f>>c` + optional `emit_sham_c1_json`)
+//!    $\to$ [`compile_garak_organ_recipe`],
+//! 3. [`GarakCompileInputSpec`] $\to$ [`compile_garak_v2_cartridge`].
 
 #[cfg(test)]
 mod tests;
@@ -12,16 +12,19 @@ mod tests;
 use anyhow::{bail, Context, Result};
 use portia_compiler::concolic::ConcolicDiodeLens;
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_garak::v2_concolic::compile_garak_v2_cartridge;
+use portia_garak::v2_concolic::{compile_garak_organ_recipe, compile_garak_v2_cartridge};
 use portia_garak::{
-    resolve_garak_readout_payload, GarakCompileInputSpec, GarakCompileReceipt, GarakReadoutSpec,
-    GarakResolvedReadouts,
+    build_matched_sham_c1_manifest, resolve_garak_readout_payload, CompiledGarakRecipeOutput,
+    GarakCompileInputSpec, GarakCompileReceipt, GarakReadoutSpec, GarakRecipeCompileReceipt,
+    GarakRecipeCompileSpec, GarakResolvedReadouts, GarakShamC1Audit, GarakShamC1Request,
+    GarakSolverError,
 };
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// Options for [`compile_garak_command`] and [`compile_garak_v2_command`].
+/// Options for [`compile_garak_command`], [`compile_garak_v2_command`], and [`compile_garak_recipe_command`].
 #[derive(Debug, Clone, Default)]
 pub struct CompileGarakCliOverrides {
     pub slot_offset: Option<usize>,
@@ -30,47 +33,32 @@ pub struct CompileGarakCliOverrides {
 }
 
 /// Resolve only `v_no` and `v_act` readout vectors from an input JSON containing either a direct
-/// [`GarakReadoutSpec`] or a [`GarakCompileInputSpec`] (`--readout-only`).
+/// [`GarakReadoutSpec`], [`GarakRecipeCompileSpec`], or [`GarakCompileInputSpec`] (`--readout-only`).
 pub fn resolve_garak_readout_command(input_json: &Path) -> Result<GarakResolvedReadouts> {
     let raw = std::fs::read_to_string(input_json).with_context(|| {
-        format!(
-            "failed to read Garak readout input JSON at {}",
-            input_json.display()
-        )
+        format!("failed to read Garak readout input JSON at {}", input_json.display())
     })?;
-    let spec: GarakReadoutSpec = match serde_json::from_str::<GarakReadoutSpec>(&raw) {
-        Ok(direct) => direct,
-        Err(_) => {
-            let full: GarakCompileInputSpec = serde_json::from_str(&raw).with_context(|| {
-                format!(
-                    "failed to parse {} as GarakReadoutSpec or GarakCompileInputSpec",
-                    input_json.display()
-                )
-            })?;
-            full.readout
-        }
+    let spec: GarakReadoutSpec = if let Ok(direct) = serde_json::from_str::<GarakReadoutSpec>(&raw) {
+        direct
+    } else if let Ok(rec) = serde_json::from_str::<GarakRecipeCompileSpec>(&raw) {
+        rec.input.readout
+    } else {
+        let full: GarakCompileInputSpec = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "failed to parse {} as GarakReadoutSpec or GarakCompileInputSpec",
+                input_json.display()
+            )
+        })?;
+        full.readout
     };
     resolve_garak_readout_payload(&spec)
         .map_err(|e| anyhow::anyhow!("Garak readout projection failed: {e}"))
 }
 
-fn load_and_apply_overrides(
-    input_json: &Path,
+fn apply_overrides_to_input(
+    spec: &mut GarakCompileInputSpec,
     overrides: &CompileGarakCliOverrides,
-) -> Result<GarakCompileInputSpec> {
-    let raw = std::fs::read_to_string(input_json).with_context(|| {
-        format!(
-            "failed to read Garak compile input JSON at {}",
-            input_json.display()
-        )
-    })?;
-    let mut spec: GarakCompileInputSpec = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "failed to deserialize GarakCompileInputSpec from {}",
-            input_json.display()
-        )
-    })?;
-
+) -> Result<()> {
     if let Some(slot_off) = overrides.slot_offset {
         spec.slot_offset = Some(slot_off);
     }
@@ -86,15 +74,24 @@ fn load_and_apply_overrides(
         }
         spec.max_bg_rss_leakage = leak_ceil;
     }
+    Ok(())
+}
+
+fn load_and_apply_overrides(
+    input_json: &Path,
+    overrides: &CompileGarakCliOverrides,
+) -> Result<GarakCompileInputSpec> {
+    let raw = std::fs::read_to_string(input_json).with_context(|| {
+        format!("failed to read Garak compile input JSON at {}", input_json.display())
+    })?;
+    let mut spec: GarakCompileInputSpec = serde_json::from_str(&raw).with_context(|| {
+        format!("failed to deserialize GarakCompileInputSpec from {}", input_json.display())
+    })?;
+    apply_overrides_to_input(&mut spec, overrides)?;
     Ok(spec)
 }
 
-fn write_manifest_and_stamp_receipt(
-    manifest: &WireCartridgeManifestJson,
-    receipt: &mut GarakCompileReceipt,
-    out_json: &Path,
-    t0: Instant,
-) -> Result<()> {
+fn write_manifest_to_disk(manifest: &WireCartridgeManifestJson, out_json: &Path) -> Result<()> {
     if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -111,14 +108,37 @@ fn write_manifest_and_stamp_receipt(
             "failed to write compiled Garak WireCartridgeManifestJson to {}",
             out_json.display()
         )
-    })?;
-    receipt.out_json = Some(out_json.display().to_string());
-    receipt.elapsed_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
-    Ok(())
+    })
 }
 
-/// Compile [`GarakCompileInputSpec`] via unified `portia-compiler` (`IntentExpr` `Parallel &`,
-/// `StrictZeroCone`, and `faer` thin SVD), returning `(manifest, receipt)`.
+fn unreachable_rejection<T>(
+    out_json: &Path,
+    model_id: &str,
+    candidate_index: Option<usize>,
+    recipe: Option<&str>,
+    error: GarakSolverError,
+) -> Result<T> {
+    let rejection_path = out_json.with_extension("rejection.json");
+    if let Some(parent) = rejection_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let rej_doc = serde_json::json!({
+        "audit_status": "scalar_audit_rejected",
+        "accepted": false,
+        "compiler_engine": "v2",
+        "recipe": recipe,
+        "model_id": model_id,
+        "candidate_index": candidate_index,
+        "error": error,
+    });
+    std::fs::write(&rejection_path, serde_json::to_string_pretty(&rej_doc)?)?;
+    bail!(
+        "Garak compilation rejected: {error}; full diagnostics: {}",
+        rejection_path.display()
+    )
+}
+
+/// Compile [`GarakCompileInputSpec`] via unified `portia-compiler`, returning `(manifest, receipt)`.
 pub fn compile_garak_command(
     input_json: &Path,
     out_json: &Path,
@@ -128,8 +148,7 @@ pub fn compile_garak_command(
     Ok((manifest, receipt))
 }
 
-/// Compile [`GarakCompileInputSpec`] via unified `portia-compiler` (`IntentExpr` `Parallel &`,
-/// `StrictZeroCone`, and `faer` thin SVD), returning `(manifest, receipt, concolic_lenses)`.
+/// Compile [`GarakCompileInputSpec`] via unified `portia-compiler`, returning `(manifest, receipt, concolic_lenses)`.
 pub fn compile_garak_v2_command(
     input_json: &Path,
     out_json: &Path,
@@ -144,30 +163,75 @@ pub fn compile_garak_v2_command(
     let (manifest, mut receipt, lenses) = match compile_garak_v2_cartridge(&spec) {
         Ok(triple) => triple,
         Err(error) => {
-            let rejection_path = out_json.with_extension("rejection.json");
-            if let Some(parent) = rejection_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            let rej_doc = serde_json::json!({
-                "audit_status": "scalar_audit_rejected",
-                "accepted": false,
-                "compiler_engine": "v2",
-                "model_id": spec.model_id,
-                "candidate_index": spec.candidate_index,
-                "error": error,
-            });
-            std::fs::write(&rejection_path, serde_json::to_string_pretty(&rej_doc)?)?;
-            bail!(
-                "Garak compilation rejected: {error}; full diagnostics: {}",
-                rejection_path.display()
+            return unreachable_rejection(
+                out_json,
+                &spec.model_id,
+                spec.candidate_index,
+                None,
+                error,
             );
         }
     };
-    write_manifest_and_stamp_receipt(&manifest, &mut receipt, out_json, t0)?;
+    write_manifest_to_disk(&manifest, out_json)?;
+    receipt.out_json = Some(out_json.display().to_string());
+    receipt.elapsed_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
     Ok((manifest, receipt, lenses))
+}
+
+/// Compile any 6-organ [`GarakRecipeCompileSpec`] (`a..g`, `f>>c`, `g>>f`, `g>>f>>c`, `b>>f>>c`)
+/// and optional `sham_c1` manifest in pure Rust.
+pub fn compile_garak_recipe_command(
+    input_json: &Path,
+    out_json: &Path,
+    overrides: &CompileGarakCliOverrides,
+) -> Result<CompiledGarakRecipeOutput> {
+    let t0 = Instant::now();
+    let raw = std::fs::read_to_string(input_json).with_context(|| {
+        format!("failed to read Garak recipe input JSON at {}", input_json.display())
+    })?;
+    let mut spec: GarakRecipeCompileSpec = serde_json::from_str(&raw).with_context(|| {
+        format!("failed to deserialize GarakRecipeCompileSpec from {}", input_json.display())
+    })?;
+    apply_overrides_to_input(&mut spec.input, overrides)?;
+    let mut out = match compile_garak_organ_recipe(&spec) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            return unreachable_rejection(
+                out_json,
+                &spec.input.model_id,
+                spec.input.candidate_index,
+                Some(spec.recipe.as_str()),
+                error,
+            );
+        }
+    };
+    write_manifest_to_disk(&out.manifest, out_json)?;
+    if let (Some(ref sham_path_str), Some(ref sham_man)) =
+        (&spec.emit_sham_c1_json, &out.sham_manifest)
+    {
+        write_manifest_to_disk(sham_man, Path::new(sham_path_str))?;
+    }
+    out.receipt.out_json = Some(out_json.display().to_string());
+    out.receipt.elapsed_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
+    Ok(out)
+}
+
+/// Synthesize a matched-column-norm `sham_c1` manifest from [`GarakShamC1Request`].
+pub fn compile_garak_sham_c1_command(
+    input_json: &Path,
+    out_json: &Path,
+) -> Result<(WireCartridgeManifestJson, GarakShamC1Audit)> {
+    let raw = std::fs::read_to_string(input_json).with_context(|| {
+        format!("failed to read Garak sham_c1 request JSON at {}", input_json.display())
+    })?;
+    let req: GarakShamC1Request = serde_json::from_str(&raw).with_context(|| {
+        format!("failed to deserialize GarakShamC1Request from {}", input_json.display())
+    })?;
+    let (sham_manifest, audit) =
+        build_matched_sham_c1_manifest(&req.reference_manifest, &req.replay_slots, req.seed)
+            .map_err(|e| anyhow::anyhow!("sham_c1 synthesis failed: {e}"))?;
+    write_manifest_to_disk(&sham_manifest, out_json)?;
+    Ok((sham_manifest, audit))
 }
 
 /// Validate `--compiler-engine` CLI flag (only unified `"v2"` / `"pointer-isa"` is supported).
@@ -180,7 +244,8 @@ pub fn ensure_v2_compiler_engine_flag(raw: &str) -> Result<()> {
     }
 }
 
-/// Top-level `Commands::CompileGarak` handler.
+/// Top-level `Commands::CompileGarak` handler dispatching `GarakShamC1Request`,
+/// `GarakRecipeCompileSpec`, and `GarakCompileInputSpec`.
 pub fn run_compile_garak_subcommand<W: std::io::Write>(
     input_json: &Path,
     out_json: Option<&Path>,
@@ -191,10 +256,24 @@ pub fn run_compile_garak_subcommand<W: std::io::Write>(
     if readout_only {
         let readouts = resolve_garak_readout_command(input_json)?;
         writeln!(writer, "{}", serde_json::to_string_pretty(&readouts)?)?;
+        return Ok(());
+    }
+    let out_path = out_json
+        .ok_or_else(|| anyhow::anyhow!("--out-json is required unless --readout-only is passed"))?;
+    let raw = std::fs::read_to_string(input_json).with_context(|| {
+        format!("failed to read Garak compile input JSON at {}", input_json.display())
+    })?;
+    let probe: Value = serde_json::from_str(&raw).with_context(|| {
+        format!("invalid JSON in {}", input_json.display())
+    })?;
+    if probe.get("reference_manifest").is_some() {
+        let (_sham_man, audit) = compile_garak_sham_c1_command(input_json, out_path)?;
+        writeln!(writer, "{}", serde_json::to_string_pretty(&audit)?)?;
+    } else if probe.get("recipe").is_some() {
+        let out = compile_garak_recipe_command(input_json, out_path, overrides)?;
+        let receipt: &GarakRecipeCompileReceipt = &out.receipt;
+        writeln!(writer, "{}", serde_json::to_string_pretty(receipt)?)?;
     } else {
-        let out_path = out_json.ok_or_else(|| {
-            anyhow::anyhow!("--out-json is required unless --readout-only is passed")
-        })?;
         let (_manifest, receipt, _lenses) =
             compile_garak_v2_command(input_json, out_path, overrides)?;
         writeln!(writer, "{}", serde_json::to_string_pretty(&receipt)?)?;
