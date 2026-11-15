@@ -9,17 +9,16 @@ use super::protocol::{
 use super::summary::SessionRunError;
 use crate::driver::DriverObservation;
 use crate::model_identity::{
-    candidate_cartridge_filenames, default_cartridge_filename, inspect_runtime_provenance,
-    normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance,
-    WorkerLaunchOptions,
+    default_cartridge_filename, inspect_runtime_provenance, normalize_model_identifier,
+    resolve_model_family, ModelIdentityError, RuntimeProvenance, WorkerLaunchOptions,
 };
 use anyhow::{bail, Context, Result};
 use portia_core::relay::{
     BankResolutionPolicy, CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent,
 };
 use portia_core::{
-    CartridgeBank, ColumnSchema, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
-    PrefillSegmentKind, RouteTag, TableSchema,
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
+    PrefillSegmentKind, RouteTag,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -101,10 +100,6 @@ pub struct StdioQwenWorkerClient {
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_log: Arc<Mutex<Vec<String>>>,
     rpc_timeout: Duration,
-    pub(super) active_table_name: Option<String>,
-    pub(super) active_columns: Vec<ColumnSchema>,
-    pub(super) active_tables: Vec<TableSchema>,
-    schema_context_synced: bool,
     capture_layer: Option<usize>,
     pub(super) captured_pre_mlp_trace: Vec<Vec<f32>>,
     manifest_mode_grammars: BTreeMap<Mode, portia_core::GrammarCartridgeSpec>,
@@ -299,10 +294,6 @@ impl StdioQwenWorkerClient {
             stdout_rx,
             stderr_log,
             rpc_timeout: default_worker_rpc_timeout(),
-            active_table_name: None,
-            active_columns: Vec::new(),
-            active_tables: Vec::new(),
-            schema_context_synced: false,
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars,
@@ -351,10 +342,6 @@ impl StdioQwenWorkerClient {
             stdout_rx,
             stderr_log,
             rpc_timeout: default_worker_rpc_timeout(),
-            active_table_name: None,
-            active_columns: Vec::new(),
-            active_tables: Vec::new(),
-            schema_context_synced: false,
             capture_layer: None,
             captured_pre_mlp_trace: Vec::new(),
             manifest_mode_grammars: BTreeMap::new(),
@@ -455,52 +442,6 @@ impl StdioQwenWorkerClient {
         std::mem::take(&mut self.captured_pre_mlp_trace)
     }
 
-    /// Attach live `DESCRIBE` schema metadata (`table_name`, `columns`, and `tables`)
-    /// so the worker's `SqlSchemaBpeTrieMasker` receives the finite schema set on `reset_session`
-    /// or the first subsequent request without re-sending it on every token step.
-    pub fn set_schema_context(&mut self, tables: Vec<TableSchema>, primary_table: Option<&str>) {
-        let selected = primary_table
-            .and_then(|pt| {
-                tables
-                    .iter()
-                    .find(|t| t.table_name.eq_ignore_ascii_case(pt))
-            })
-            .or_else(|| {
-                self.active_table_name.as_deref().and_then(|prev| {
-                    tables
-                        .iter()
-                        .find(|t| t.table_name.eq_ignore_ascii_case(prev))
-                })
-            })
-            .or_else(|| tables.first());
-        let next_table_name = selected.map(|sc| sc.table_name.clone());
-        let next_columns = selected.map(|sc| sc.columns.clone()).unwrap_or_default();
-        if self.active_table_name != next_table_name
-            || self.active_columns != next_columns
-            || self.active_tables != tables
-        {
-            self.active_table_name = next_table_name;
-            self.active_columns = next_columns;
-            self.active_tables = tables;
-            self.schema_context_synced = false;
-        }
-    }
-
-    fn take_unsynced_schema_payload(
-        &mut self,
-    ) -> (Option<String>, Vec<ColumnSchema>, Vec<TableSchema>) {
-        if self.schema_context_synced {
-            (None, Vec::new(), Vec::new())
-        } else {
-            self.schema_context_synced = true;
-            (
-                self.active_table_name.clone(),
-                self.active_columns.clone(),
-                self.active_tables.clone(),
-            )
-        }
-    }
-
     fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
         let mut line = serde_json::to_string(req)?;
         line.push('\n');
@@ -563,12 +504,7 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn reset_session(&mut self) -> Result<()> {
-        let _ = self.query_stdio_worker(&WorkerRequest::ResetSession {
-            table_name: self.active_table_name.clone(),
-            columns: self.active_columns.clone(),
-            tables: self.active_tables.clone(),
-        })?;
-        self.schema_context_synced = true;
+        let _ = self.query_stdio_worker(&WorkerRequest::ResetSession)?;
         self.captured_pre_mlp_trace.clear();
         Ok(())
     }
@@ -577,13 +513,7 @@ impl StdioQwenWorkerClient {
     /// `last_observed_row`, `write_applied_in_session`) at the start of a new user task in a
     /// multi-task REPL or TUI session while preserving `past_key_values`.
     pub fn begin_task(&mut self) -> Result<()> {
-        let (table_name, columns, tables) = self.take_unsynced_schema_payload();
-        let req = WorkerRequest::BeginTask {
-            table_name,
-            columns,
-            tables,
-        };
-        let resp = self.send_raw_rpc(&req)?;
+        let resp = self.send_raw_rpc(&WorkerRequest::BeginTask)?;
         if let WorkerResponse::Error { message } = &resp {
             if !message.to_ascii_lowercase().contains("unknown") {
                 bail!("Qwen stdio worker error: {}", message);
@@ -599,15 +529,11 @@ impl StdioQwenWorkerClient {
         chunk: LotlNormalizedWireChunk,
         kv_disposition: KvPrefillDisposition,
     ) -> Result<Vec<u32>> {
-        let (table_name, columns, tables) = self.take_unsynced_schema_payload();
         let capture_layer = self.capture_layer;
         match self.query_stdio_worker(&WorkerRequest::Prefill {
             bank,
             pen,
             text: chunk,
-            table_name,
-            columns,
-            tables,
             reset_kv: kv_disposition.should_reset_kv(),
             capture_layer,
         })? {
@@ -673,14 +599,10 @@ impl StdioQwenWorkerClient {
         allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<portia_core::GrammarCartridgeSpec>,
     ) -> Result<(u32, String, Vec<u32>)> {
-        let (table_name, columns, tables) = self.take_unsynced_schema_payload();
         let req = WorkerRequest::SampleToken {
             bank,
             pen,
             phase,
-            table_name,
-            columns,
-            tables,
             allowed_token_ids,
             grammar_spec,
         };
@@ -1193,7 +1115,7 @@ fn resolve_worker_cartridge_path_with_roots(
         .into());
     }
 
-    for name in candidate_cartridge_filenames(family.as_deref()) {
+    if let Some(name) = default_cartridge_filename(family.as_deref()) {
         if let Some(found) = roots
             .iter()
             .map(|r| r.join("artifacts").join(name))

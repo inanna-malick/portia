@@ -194,7 +194,7 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
 
 pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> {
     match family {
-        Some("Qwen/Qwen3.5-0.8B") => Some("portia_v3_unified_cartridge.json"),
+        Some("Qwen/Qwen3.5-0.8B") => Some("portia_v3_unified_cartridge_08b.json"),
         Some("Qwen/Qwen3.5-2B") => Some("portia_v3_unified_cartridge_2b.json"),
         Some("Qwen/Qwen3.5-4B") => Some("portia_v3_unified_cartridge_4b.json"),
         Some("Qwen/Qwen3.5-9B") => Some("portia_v3_unified_cartridge_9b.json"),
@@ -203,27 +203,6 @@ pub fn default_cartridge_filename(family: Option<&str>) -> Option<&'static str> 
         Some("Qwen/Qwen3.5-4B-Base") => Some("portia_v3_unified_cartridge_4b_base.json"),
         Some("Qwen/Qwen3.5-9B-Base") => Some("portia_v3_unified_cartridge_9b_base.json"),
         _ => None,
-    }
-}
-
-pub fn candidate_cartridge_filenames(family: Option<&str>) -> &'static [&'static str] {
-    match family {
-        Some("Qwen/Qwen3.5-0.8B") => &[
-            "portia_v3_unified_cartridge.json",
-            "portia_v3_unified_cartridge_08b.json",
-            "portia_v3_unified_cartridge_0.8b.json",
-        ],
-        Some("Qwen/Qwen3.5-2B") => &["portia_v3_unified_cartridge_2b.json"],
-        Some("Qwen/Qwen3.5-4B") => &["portia_v3_unified_cartridge_4b.json"],
-        Some("Qwen/Qwen3.5-9B") => &["portia_v3_unified_cartridge_9b.json"],
-        Some("Qwen/Qwen3.5-0.8B-Base") => &[
-            "portia_v3_unified_cartridge_08b_base.json",
-            "portia_v3_unified_cartridge_0.8b_base.json",
-        ],
-        Some("Qwen/Qwen3.5-2B-Base") => &["portia_v3_unified_cartridge_2b_base.json"],
-        Some("Qwen/Qwen3.5-4B-Base") => &["portia_v3_unified_cartridge_4b_base.json"],
-        Some("Qwen/Qwen3.5-9B-Base") => &["portia_v3_unified_cartridge_9b_base.json"],
-        _ => &[],
     }
 }
 

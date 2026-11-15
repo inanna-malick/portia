@@ -1,7 +1,8 @@
 //! Real captured `Qwen3.5-0.8B` fixture test for `compile_v2` (`compile_v2::capture_fixture_tests`).
 
 use super::*;
-use crate::compile::{CompileCartridgeInputSpec, SchemaGovernanceColumns};
+use crate::compile::{CompileCartridgeInputSpec, SchemaGovernanceColumns, TargetReadoutPolicy};
+use portia_sql::SessionMutability;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
@@ -78,9 +79,9 @@ fn compile_v2_compiles_real_captured_qwen35_08b_astra_verification_payload() {
         &in_path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )
     .expect("v2 compile on real Qwen3.5-0.8B captured activations must succeed");

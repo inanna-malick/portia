@@ -8,10 +8,11 @@
 
 use crate::compile::{
     CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,
+    TargetReadoutPolicy,
 };
 use anyhow::{bail, Context, Result};
 use portia_core::pocket_dsl::PocketObsState;
-use portia_core::MountPolicy;
+use portia_core::{Mode, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -87,14 +88,14 @@ pub enum TargetSource {
     /// Real checkpoint geometry, with any `mode_target_vectors` already merged into `mode_targets`.
     Geometry {
         geometry: Box<CompilerWeightGeometrySpec>,
-        mode_targets: BTreeMap<String, Vec<f64>>,
+        mode_targets: BTreeMap<Mode, Vec<f64>>,
         /// Whether the caller supplied `mode_target_vectors` overrides (they win over the derived
         /// readout directions).
         overrides_present: bool,
     },
     /// Caller-supplied per-mode vectors only (no checkpoint geometry).
-    ExplicitVectors(BTreeMap<String, Vec<f64>>),
-    /// Synthetic fixture coordinates; only reachable when `--allow-synthetic-fixture-targets` is on.
+    ExplicitVectors(BTreeMap<Mode, Vec<f64>>),
+    /// Synthetic fixture coordinates; only reachable under [`TargetReadoutPolicy::AllowSyntheticFixtures`].
     SyntheticFixture,
 }
 
@@ -102,13 +103,13 @@ impl TargetSource {
     /// Resolve once at the boundary; the illegal combination becomes an error here, not a later bail.
     pub fn resolve(
         spec: &CompileCartridgeInputSpec,
-        allow_synthetic: bool,
+        target_policy: TargetReadoutPolicy,
         input_json: &Path,
     ) -> Result<Self> {
         let Some(geometry) = spec.compiler_weight_geometry.clone() else {
             return match spec.mode_target_vectors.clone() {
                 Some(vectors) if !vectors.is_empty() => Ok(Self::ExplicitVectors(vectors)),
-                _ if allow_synthetic => Ok(Self::SyntheticFixture),
+                _ if target_policy.allows_synthetic() => Ok(Self::SyntheticFixture),
                 _ => bail!(
                     "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors` in {input_json:?}"
                 ),
@@ -118,17 +119,13 @@ impl TargetSource {
         // chordal-secant `DownstreamSwigluBlock` discovery operates directly on `pos_residuals`.
         let mut raw_geometry = geometry;
         raw_geometry.downstream_mlp_anti_echo = None;
-        let derived = raw_geometry
+        let mut mode_targets = raw_geometry
             .derive_mode_readout_targets()
             .context("failed to derive natural BPE mode readout targets")?;
-        let mut mode_targets: BTreeMap<String, Vec<f64>> = derived
-            .into_iter()
-            .map(|(m, v)| (m.as_str().to_string(), v))
-            .collect();
         let overrides_present = spec.mode_target_vectors.is_some();
         if let Some(ref ov) = spec.mode_target_vectors {
-            for (k, v) in ov {
-                mode_targets.insert(k.clone(), v.clone());
+            for (&mode, v) in ov {
+                mode_targets.insert(mode, v.clone());
             }
         }
         Ok(Self::Geometry {
@@ -149,7 +146,7 @@ impl TargetSource {
 
     /// The merged per-mode target vectors, when there are any.
     #[must_use]
-    pub const fn mode_targets(&self) -> Option<&BTreeMap<String, Vec<f64>>> {
+    pub const fn mode_targets(&self) -> Option<&BTreeMap<Mode, Vec<f64>>> {
         match self {
             Self::Geometry { mode_targets, .. } => Some(mode_targets),
             Self::ExplicitVectors(vectors) => Some(vectors),

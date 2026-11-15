@@ -4,7 +4,9 @@
 
 pub mod ask_protocol;
 pub mod observation;
+pub mod observation_ops;
 pub mod sqlite_env;
+pub mod table_name;
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +30,7 @@ pub use ask_protocol::{
 };
 pub use observation::{
     AstOperation, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv, ObservationOperation,
-    ReadPurpose, TableSchemaInfo,
+    ReadPurpose, TableName, TableSchemaInfo,
 };
 pub use sqlite_env::{
     DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, LiveSqliteDailyDriver,

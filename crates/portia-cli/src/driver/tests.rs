@@ -377,15 +377,15 @@ fn writes_increment_versions_on_all_trigger_touched_tables_without_requiring_rer
         Ok("ALLOW".into())
     });
     assert!(w_a.ok, "write on `a` failed: {:?}", w_a.error);
-    assert_eq!(w_a.table_versions.get("a"), Some(&1));
-    assert_eq!(w_a.table_versions.get("b"), Some(&1));
+    assert_eq!(w_a.table_versions.get(&TableName::from("a")), Some(&1));
+    assert_eq!(w_a.table_versions.get(&TableName::from("b")), Some(&1));
 
     // A subsequent write to the trigger-touched table needs no additional read.
     let w_b = driver.execute_turn(Mode::Write, "UPDATE b SET val = 100 WHERE id = 1", |_| {
         Ok("ALLOW".into())
     });
     assert!(w_b.ok, "write on `b` failed: {:?}", w_b.error);
-    assert_eq!(w_b.table_versions.get("b"), Some(&2));
+    assert_eq!(w_b.table_versions.get(&TableName::from("b")), Some(&2));
 }
 
 #[test]
@@ -438,7 +438,9 @@ fn causal_epistemic_schema_discovery_and_prompt_blind_ask_classification() {
         |_| Ok("ALLOW".into()),
     );
     assert!(pragma_obs.ok);
-    assert!(driver.probed_table_names().contains("workspace_accounts"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&TableName::from("workspace_accounts")));
     let (_, probed_1) = driver.inspect_epistemic_schema_state().unwrap();
     assert_eq!(probed_1.len(), 1);
     assert_eq!(probed_1[0].table_name, "workspace_accounts");
@@ -647,7 +649,9 @@ fn probe_steward_ask_external_mutation_and_session_reset_enforce_fail_closed_gua
         Ok("ALLOW".into())
     });
     assert!(probe_obs.ok);
-    assert!(driver.probed_table_names().contains("accounts"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&TableName::from("accounts")));
     let premature_write = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 550 WHERE account_id = 101;",
@@ -837,7 +841,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             assert!(unchanged.ok, "{:?}", unchanged.error);
             assert_eq!(unchanged.rows_affected, 1);
             assert_eq!(driver.db_version(), 0);
-            assert_eq!(unchanged.table_versions["entries"], 0);
+            assert_eq!(unchanged.table_versions[&TableName::from("entries")], 0);
         }
         assert_eq!(driver.task_writes_committed(), 2);
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| Ok(String::new()));
@@ -896,8 +900,8 @@ fn trigger_changes_advance_epoch_even_when_target_values_are_identical() {
         assert!(write.ok, "{:?}", write.error);
         assert_eq!(write.rows_affected, 2);
         assert_eq!(driver.db_version(), epoch);
-        assert_eq!(write.table_versions["entries"], 0);
-        assert_eq!(write.table_versions["counters"], epoch);
+        assert_eq!(write.table_versions[&TableName::from("entries")], 0);
+        assert_eq!(write.table_versions[&TableName::from("counters")], epoch);
     }
     driver.max_write_rows = 1;
     let rollback = driver.execute_turn(
@@ -945,8 +949,8 @@ fn mutation_epochs_cover_without_rowid_blobs_and_trigger_only_rowid_changes() {
     );
     assert!(rowid.ok);
     assert_eq!(driver.db_version(), 2);
-    assert_eq!(rowid.table_versions["labels"], 1);
-    assert_eq!(rowid.table_versions["entries"], 0);
+    assert_eq!(rowid.table_versions[&TableName::from("labels")], 1);
+    assert_eq!(rowid.table_versions[&TableName::from("entries")], 0);
 }
 
 #[test]
@@ -965,7 +969,7 @@ fn ignored_autoincrement_insert_still_advances_metadata_epoch() {
         1,
         "sqlite_sequence changed despite zero inserted rows"
     );
-    assert_eq!(ignored.table_versions["entries"], 0);
+    assert_eq!(ignored.table_versions[&TableName::from("entries")], 0);
     assert_eq!(driver.task_writes_committed(), 0);
 }
 
@@ -1222,7 +1226,7 @@ mod stateful_proptests {
     #[derive(Debug, Default, Clone)]
     struct ShadowSqliteEpistemicModel {
         catalog_discovered: bool,
-        probed_tables: BTreeSet<String>,
+        probed_tables: BTreeSet<TableName>,
         task_last_read_kind: Option<ShadowReadKind>,
         session_last_read_kind: Option<ShadowReadKind>,
         steward_auth: StewardAuthState,
@@ -1239,7 +1243,7 @@ mod stateful_proptests {
         /// from an enumeration of the catalog itself).
         fn observe_probed_table(&mut self, table: &str) {
             self.catalog_discovered = true;
-            self.probed_tables.insert(table.to_string());
+            self.probed_tables.insert(TableName::from(table));
         }
 
         /// Project the shadow's independently-tracked ground truth onto the **canonical**
@@ -1252,7 +1256,7 @@ mod stateful_proptests {
                 Self::ALL_TABLES.iter().map(|t| (*t).to_string()).collect();
             let probed_schemas: Vec<portia_core::TableSchema> = Self::ALL_TABLES
                 .iter()
-                .filter(|t| self.probed_tables.contains(**t))
+                .filter(|t| self.probed_tables.contains(&TableName::from(**t)))
                 .map(|t| portia_core::TableSchema::new(*t, Vec::new()))
                 .collect();
             let catalog = if self.catalog_discovered || !self.probed_tables.is_empty() {
@@ -1994,7 +1998,7 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
     );
 
     // ---- Task 2: warm read-only task using the already-probed schema, with ZERO probe turns.
-    let probed_before: Vec<String> = driver.probed_table_names().iter().cloned().collect();
+    let probed_before: Vec<TableName> = driver.probed_table_names().iter().cloned().collect();
     driver.begin_new_task();
     driver.set_read_only(true).unwrap();
     let readonly = driver.execute_turn(
@@ -2387,7 +2391,9 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         .unwrap()
         .with_steward_policy_columns(vec!["policy".to_string()]);
     driver.mark_all_tables_probed().unwrap();
-    assert!(driver.probed_table_names().contains("v_vip_orders"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&TableName::from("v_vip_orders")));
 
     // 1. Small result (`<= 50` rows) keeps exact legacy wire JSON shape (no `rows_truncated` key):
     let small_obs = driver.execute_turn(
@@ -2875,7 +2881,12 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE POP_FACILITIES;", |_| unreachable!());
     assert!(desc.ok, "{desc:?}");
-    assert!(driver.probed_table_names().contains("pop_facilities"));
+    assert!(driver
+        .probed_table_names()
+        .contains(&TableName::from("pop_facilities")));
+    assert!(driver
+        .probed_table_names()
+        .contains(&TableName::from("POP_FACILITIES")));
     assert_eq!(desc.columns, vec!["cid", "name", "type", "notnull", "pk"]);
     assert_eq!(desc.rows.len(), 2);
 

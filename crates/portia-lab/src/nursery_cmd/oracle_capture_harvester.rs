@@ -1,16 +1,18 @@
 //! Sealed `OracleRule` algebra, lattice-verified SQLite execution helpers, and
 //! [`OnPolicyOracleHarvester`] activation + structural payload boundary recorder.
 
-use super::oracle_capture::{is_compiled_structural_payload_boundary, UNIMODAL_ORACLE_RULES};
+use super::oracle_capture::is_compiled_structural_payload_boundary;
+use anyhow::{bail, Context, Result};
 use portia_cli::driver::{DriverObservation, LiveSqliteDailyDriver};
 use portia_cli::worker::{
     format_observation_wire_chunk, CaptureBoundary, SessionEvent, StdioQwenWorkerClient,
 };
-use anyhow::{bail, Context, Result};
 use portia_core::bpe::canonical_mode_header_tokens_under_orient;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{CartridgeBank, Mode, RouteTag, StewardAuthState, WireBankKey};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 /// Sealed algebra of every unimodal `OrientTrunk` decision rule (`|OracleRule| == 17`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,6 +70,11 @@ impl OracleRule {
     }
 
     #[must_use]
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|rule| rule.as_str() == raw.trim())
+    }
+
+    #[must_use]
     pub const fn expected_mode(self) -> Mode {
         match self {
             Self::R0ChitchatAsk | Self::R6AskStewardGate | Self::R6bAskAfterStewardRollback => Mode::Ask,
@@ -80,6 +87,32 @@ impl OracleRule {
             Self::R5AbstainZeroRows | Self::R7aAbstainLockedRow | Self::R7bAbstainStewardDenied => Mode::Abstain,
             Self::R8aWriteAllowRow | Self::R8bWriteStewardGranted => Mode::Write,
         }
+    }
+}
+
+impl fmt::Display for OracleRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for OracleRule {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for OracleRule {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire_str(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown OracleRule wire tag {raw:?}"))
+        })
     }
 }
 
@@ -192,7 +225,7 @@ pub(super) struct OnPolicyOracleHarvester<'a> {
     pub(super) max_plan_tokens: usize,
     pub(super) pre_rows: Vec<Vec<f64>>,
     pub(super) res_rows: Vec<Vec<f64>>,
-    pub(super) groups: BTreeMap<String, Vec<usize>>,
+    pub(super) groups: BTreeMap<OracleRule, Vec<usize>>,
     pub(super) payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
     pub(super) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(super) row_banks: Vec<WireBankKey>,
@@ -206,7 +239,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
     ) -> Self {
-        let groups = UNIMODAL_ORACLE_RULES.iter().map(|(id, _)| ((*id).to_string(), Vec::new())).collect();
+        let groups = OracleRule::ALL.into_iter().map(|r| (r, Vec::new())).collect();
         Self {
             worker, target_layer, expected_hidden_dim, max_plan_tokens: max_plan_tokens.max(1),
             pre_rows: Vec::new(), res_rows: Vec::new(), groups, payload_groups: BTreeMap::new(),
@@ -220,16 +253,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         rule: OracleRule,
         payload_body: &str,
     ) -> Result<(String, String)> {
-        self.capture_at_mode_and_generate_turn(prefix_wire, rule.as_str(), rule.expected_mode(), payload_body)
-    }
-
-    pub(super) fn capture_at_mode_and_generate_turn(
-        &mut self,
-        prefix_wire: &str,
-        rule_id: &str,
-        oracle_mode: Mode,
-        payload_body: &str,
-    ) -> Result<(String, String)> {
+        let oracle_mode = rule.expected_mode();
         if matches!(oracle_mode, Mode::Result | Mode::Abstain) {
             validate_terminal_prose(payload_body)?;
         }
@@ -239,21 +263,21 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             .capture_and_generate_on_policy_plan_with_background(
                 &wire_with_cursor, oracle_mode, self.target_layer, self.max_plan_tokens,
             )
-            .with_context(|| format!("failed capturing on-policy plan for {rule_id}"))?;
+            .with_context(|| format!("failed capturing on-policy plan for {rule}"))?;
         if pre_mlp.len() != self.expected_hidden_dim || residual.len() != self.expected_hidden_dim {
-            bail!("mismatched activation dimensions for {rule_id}");
+            bail!("mismatched activation dimensions for {rule}");
         }
         let row_idx = self.pre_rows.len();
         self.pre_rows.push(pre_mlp);
         self.res_rows.push(residual);
         self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
-        self.groups.get_mut(rule_id).with_context(|| format!("unknown rule {rule_id:?}"))?.push(row_idx);
+        self.groups.entry(rule).or_default().push(row_idx);
 
         let mode_label_tokens = canonical_mode_header_tokens_under_orient(oracle_mode).len();
         let bg_start = router_background.len().saturating_sub(mode_label_tokens);
         for state in router_background.into_iter().skip(bg_start) {
             if state.pre_mlp.len() != self.expected_hidden_dim || state.residual.len() != self.expected_hidden_dim {
-                bail!("router background dimension mismatch for {rule_id}");
+                bail!("router background dimension mismatch for {rule}");
             }
             self.router_background_rows.push(self.pre_rows.len());
             self.pre_rows.push(state.pre_mlp);
@@ -274,11 +298,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let rows = self
             .worker
             .capture_payload_activations(&payload_prefix, &payload_body, &closing_tag, self.target_layer)
-            .with_context(|| format!("failed capturing payload boundaries for {rule_id}"))?;
+            .with_context(|| format!("failed capturing payload boundaries for {rule}"))?;
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in rows {
             if row.pre_mlp.len() != self.expected_hidden_dim || row.residual.len() != self.expected_hidden_dim {
-                bail!("payload capture dimension mismatch for {rule_id}/{}", row.boundary);
+                bail!("payload capture dimension mismatch for {rule}/{}", row.boundary);
             }
             let idx = self.pre_rows.len();
             self.pre_rows.push(row.pre_mlp);

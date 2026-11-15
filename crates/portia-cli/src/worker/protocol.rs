@@ -9,9 +9,9 @@ use crate::model_identity::RuntimeProvenance;
 use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, ColumnSchema, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
-    StewardAuthState, TableSchema,
+    CartridgeBank, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind, StewardAuthState,
 };
+use portia_sql::SqlDialectKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -161,37 +161,17 @@ pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
 pub enum WorkerRequest {
     RuntimeMetadata,
     /// Reset the worker's incremental hybrid 18-DeltaNet + 6-GQA `past_key_values` cache.
-    ResetSession {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        table_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        columns: Vec<ColumnSchema>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tables: Vec<TableSchema>,
-    },
+    ResetSession,
     /// Reset per-task execution state (`db_observations_seen`, `last_tool_response_json`,
     /// `last_observed_row`, `write_applied_in_session`) at the start of a follow-up user prompt
     /// in a multi-task REPL or TUI session while preserving `past_key_values`.
-    BeginTask {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        table_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        columns: Vec<ColumnSchema>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tables: Vec<TableSchema>,
-    },
+    BeginTask,
     /// Mount `bank` (`Base`, `OrientTrunk`, or `ModePayload(mode)`) and consume `text` into the
     /// hybrid 18-DeltaNet + 6-GQA cache (`use_cache = True`).
     Prefill {
         bank: CartridgeBank,
         pen: PenOwner,
         text: LotlNormalizedWireChunk,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        table_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        columns: Vec<ColumnSchema>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tables: Vec<TableSchema>,
         #[serde(default)]
         reset_kv: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,12 +183,6 @@ pub enum WorkerRequest {
         bank: CartridgeBank,
         pen: PenOwner,
         phase: RelayPhase,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        table_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        columns: Vec<ColumnSchema>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tables: Vec<TableSchema>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_token_ids: Option<Vec<u32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,10 +240,11 @@ pub struct WorkerWeightGeometryPayload {
     pub norm_weight: Vec<f64>,
     #[serde(default = "default_worker_mean_natural_token_norm")]
     pub mean_natural_token_norm: f64,
-    #[serde(default)]
-    pub qk_layer_vectors: BTreeMap<String, crate::compile::QkLayerVectorsSpec>,
-    #[serde(default)]
-    pub deltanet_layer_weights: BTreeMap<String, crate::compile::DeltaNetLayerWeightSpec>,
+    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_layer")]
+    pub qk_layer_vectors: portia_compiler::wire_layer::LayerMap<crate::compile::QkLayerVectorsSpec>,
+    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_layer")]
+    pub deltanet_layer_weights:
+        portia_compiler::wire_layer::LayerMap<crate::compile::DeltaNetLayerWeightSpec>,
     #[serde(default)]
     pub named_token_unembeddings: BTreeMap<String, Vec<f64>>,
     #[serde(default)]
@@ -706,8 +681,8 @@ pub fn format_driver_observation_for_worker(obs: &DriverObservation) -> Result<S
     format_observation_wire_chunk(obs)
 }
 
-/// Format a compact, rule-free schema signature of all tables and columns in the connected
-/// SQLite database (e.g., ``[Table `wallets` (`wallet_id`, `holder`, `credits`, `locked`)]``)
+/// Format a compact, rule-free ANSI SQL schema signature of all tables and columns in the connected
+/// database (e.g., `[Table "wallets" ("wallet_id", "holder", "credits", "locked")]`)
 /// using metadata-only introspection (`inspect_schema_metadata`) without running `SELECT COUNT(*)`.
 pub fn format_live_schema_summary(driver: &LiveSqliteDailyDriver) -> Result<String> {
     let tables = driver.inspect_schema_metadata()?;
@@ -719,11 +694,11 @@ pub fn format_live_schema_summary(driver: &LiveSqliteDailyDriver) -> Result<Stri
         let col_specs: Vec<String> = tbl
             .columns
             .iter()
-            .map(|c| format!("`{}`", c.name))
+            .map(|c| SqlDialectKind::Sqlite.quote_ident(&c.name))
             .collect();
         lines.push(format!(
-            "[Table `{}` ({})]",
-            tbl.table_name,
+            "[Table {} ({})]",
+            SqlDialectKind::Sqlite.quote_ident(&tbl.table_name),
             col_specs.join(", ")
         ));
     }

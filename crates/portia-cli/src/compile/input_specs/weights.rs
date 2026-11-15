@@ -1,7 +1,8 @@
 //! `DeltaNet` decay-gate weights and background activation batches (`compile::input_specs`).
 
+use portia_compiler::wire_layer::LayerMap;
+use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Raw DeltaNet decay/update gate projection weights (`in_proj_a`, `in_proj_b`, `input_layernorm`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -39,15 +40,15 @@ pub struct DeltaNetLayerWeightSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BackgroundActivationsSpec {
-    ByLayer(BTreeMap<String, Vec<Vec<f64>>>),
+    ByLayer(#[serde(with = "portia_compiler::wire_layer::keyed_by_layer")] LayerMap<Vec<Vec<f64>>>),
     Flat(Vec<Vec<f64>>),
 }
 
 impl BackgroundActivationsSpec {
     #[must_use]
-    pub fn rows_for_layer(&self, layer: usize) -> Option<&[Vec<f64>]> {
+    pub fn rows_for_layer(&self, layer: LayerIndex) -> Option<&[Vec<f64>]> {
         match self {
-            Self::ByLayer(map) => map.get(&layer.to_string()).map(Vec::as_slice),
+            Self::ByLayer(map) => map.get(&layer).map(Vec::as_slice),
             Self::Flat(rows) => Some(rows.as_slice()),
         }
     }

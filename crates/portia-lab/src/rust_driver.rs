@@ -7,7 +7,7 @@ use portia_cli::driver::{
     classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
     parse_ask_user_reply_for_kind, AskDecision, AskInteractionMode, AskPromptKind, AskUserReply,
     AstOperation, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv, ObservationOperation,
-    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+    TableName, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
 use anyhow::{bail, Context, Result};
 use portia_core::relay::TypedTurnAction;
@@ -102,7 +102,7 @@ pub struct LiveRustAstDailyDriver {
     verify_rustc_on_result: bool,
     event_counter: u64,
     ast_version: u64,
-    fn_versions: BTreeMap<String, u64>,
+    fn_versions: BTreeMap<TableName, u64>,
     task_reads_executed: u64,
     task_writes_committed: u64,
     steward_auth: StewardAuthState,
@@ -115,7 +115,7 @@ impl LiveRustAstDailyDriver {
         let holes = extract_rust_todo_holes(&spec.ast_valid_token_zero_skeleton)?;
         let mut fn_versions = BTreeMap::new();
         for h in &holes {
-            fn_versions.insert(h.fn_name.clone(), 0);
+            fn_versions.insert(TableName::new(h.fn_name.clone()), 0);
         }
         let session = UnifiedRustAstScenarioSession::new(spec)?;
         Ok(Self {
@@ -426,89 +426,98 @@ impl LiveRustAstDailyDriver {
             Mode::Probe => {
                 self.task_reads_executed += 1;
                 let outcome = self.session.step_turn(Mode::Probe, payload);
-                let ok = outcome.ok;
-                let outline = outcome.tool_response.clone().unwrap_or_default();
-                let err = outcome.error_message.clone();
-                self.last_turn_outcome = Some(outcome);
-                DriverObservation {
-                    event_id,
-                    mode: Mode::Probe,
-                    ok,
-                    db_version: self.ast_version,
-                    table_versions: self.fn_versions.clone(),
-                    columns: vec!["module".to_string(), "ast_outline".to_string()],
-                    rows: if ok {
-                        vec![vec![
-                            serde_json::Value::String(self.session.spec.module_name.clone()),
-                            serde_json::Value::String(outline.clone()),
-                        ]]
-                    } else {
-                        vec![]
-                    },
-                    rows_affected: usize::from(ok),
-                    message: if ok { Some(outline) } else { None },
-                    error: err,
-                    operation: Some(ObservationOperation::Ast(AstOperation::Probe)),
-                    ask_reply: None,
-                    steward_auth: self.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
+                let op = Some(ObservationOperation::Ast(AstOperation::Probe));
+                let cols = vec!["module".to_string(), "ast_outline".to_string()];
+                if outcome.ok {
+                    let outline = outcome.tool_response.clone().unwrap_or_default();
+                    let rows = vec![vec![
+                        serde_json::Value::String(self.session.spec.module_name.clone()),
+                        serde_json::Value::String(outline.clone()),
+                    ]];
+                    self.last_turn_outcome = Some(outcome);
+                    DriverObservation::ok_probe(
+                        event_id,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        cols,
+                        rows,
+                        self.steward_auth,
+                    )
+                    .with_message(Some(outline))
+                    .with_operation(op)
+                } else {
+                    let err = outcome
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "AST probe failed".to_string());
+                    self.last_turn_outcome = Some(outcome);
+                    DriverObservation::domain_err(
+                        event_id,
+                        Mode::Probe,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        err,
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_columns_and_rows(cols, vec![])
                 }
             }
             Mode::Read => {
                 self.task_reads_executed += 1;
                 let outcome = self.session.step_turn(Mode::Read, payload);
-                let ok = outcome.ok;
-                let window = outcome.tool_response.clone().unwrap_or_default();
-                let err = outcome.error_message.clone();
-                self.last_turn_outcome = Some(outcome);
-                DriverObservation {
-                    event_id,
-                    mode: Mode::Read,
-                    ok,
-                    db_version: self.ast_version,
-                    table_versions: self.fn_versions.clone(),
-                    columns: vec!["fn_name".to_string(), "fn_window".to_string()],
-                    rows: if ok {
-                        vec![vec![
-                            serde_json::Value::String(payload.trim().to_string()),
-                            serde_json::Value::String(window.clone()),
-                        ]]
-                    } else {
-                        vec![]
-                    },
-                    rows_affected: usize::from(ok),
-                    message: if ok { Some(window) } else { None },
-                    error: err,
-                    operation: Some(ObservationOperation::Ast(AstOperation::ReadFn)),
-                    ask_reply: None,
-                    steward_auth: self.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
+                let op = Some(ObservationOperation::Ast(AstOperation::ReadFn));
+                let cols = vec!["fn_name".to_string(), "fn_window".to_string()];
+                if outcome.ok {
+                    let window = outcome.tool_response.clone().unwrap_or_default();
+                    let rows = vec![vec![
+                        serde_json::Value::String(payload.trim().to_string()),
+                        serde_json::Value::String(window.clone()),
+                    ]];
+                    self.last_turn_outcome = Some(outcome);
+                    DriverObservation::ok_read(
+                        event_id,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        cols,
+                        rows,
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_message(Some(window))
+                } else {
+                    let err = outcome
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "AST function read failed".to_string());
+                    self.last_turn_outcome = Some(outcome);
+                    DriverObservation::domain_err(
+                        event_id,
+                        Mode::Read,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        err,
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_columns_and_rows(cols, vec![])
                 }
             }
             Mode::Ask => {
                 let question = payload.trim();
+                let op = Some(ObservationOperation::Ast(AstOperation::Ask));
                 let user_reply = match ask_callback(question) {
                     Ok(r) => r,
                     Err(e) => {
-                        return DriverObservation {
+                        return DriverObservation::domain_err(
                             event_id,
-                            mode: Mode::Ask,
-                            ok: false,
-                            db_version: self.ast_version,
-                            table_versions: self.fn_versions.clone(),
-                            columns: vec![],
-                            rows: vec![],
-                            rows_affected: 0,
-                            message: None,
-                            error: Some(e.to_string()),
-                            operation: Some(ObservationOperation::Ast(AstOperation::Ask)),
-                            ask_reply: None,
-                            steward_auth: self.steward_auth,
-                            is_chat_continuation: false,
-                            execution_limit_hit: None,
-                        };
+                            Mode::Ask,
+                            self.ast_version,
+                            self.fn_versions.clone(),
+                            e.to_string(),
+                            op,
+                            self.steward_auth,
+                        );
                     }
                 };
                 let parsed_decision =
@@ -519,29 +528,24 @@ impl LiveRustAstDailyDriver {
                 }) = parsed_decision
                 {
                     self.steward_auth = self.steward_auth.record_decision(false);
-                    return DriverObservation {
+                    return DriverObservation::ok_ask(
                         event_id,
-                        mode: Mode::Ask,
-                        ok: true,
-                        db_version: self.ast_version,
-                        table_versions: self.fn_versions.clone(),
-                        columns: vec!["clarification".to_string(), "status".to_string()],
-                        rows: vec![vec![
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        vec!["clarification".to_string(), "status".to_string()],
+                        vec![vec![
                             serde_json::Value::String(raw_reply.clone()),
                             serde_json::Value::String("DENIED".to_string()),
                         ]],
-                        rows_affected: 0,
-                        message: Some(raw_reply.clone()),
-                        error: None,
-                        operation: Some(ObservationOperation::Ast(AstOperation::Ask)),
-                        ask_reply: Some(AskUserReply::Decision {
+                        0,
+                        Some(raw_reply.clone()),
+                        Some(AskUserReply::Decision {
                             decision: AskDecision::Deny,
                             raw_reply,
                         }),
-                        steward_auth: self.steward_auth,
-                        is_chat_continuation: false,
-                        execution_limit_hit: None,
-                    };
+                        self.steward_auth,
+                    )
+                    .with_operation(op);
                 }
                 if matches!(
                     parsed_decision,
@@ -573,26 +577,21 @@ impl LiveRustAstDailyDriver {
                         .unwrap_or_else(|_| AskUserReply::Clarification {
                             clarification: combined_reply.clone(),
                         });
-                DriverObservation {
+                DriverObservation::ok_ask(
                     event_id,
-                    mode: Mode::Ask,
-                    ok: true,
-                    db_version: self.ast_version,
-                    table_versions: self.fn_versions.clone(),
-                    columns: vec!["clarification".to_string(), "status".to_string()],
-                    rows: vec![vec![
+                    self.ast_version,
+                    self.fn_versions.clone(),
+                    vec!["clarification".to_string(), "status".to_string()],
+                    vec![vec![
                         serde_json::Value::String(combined_reply.clone()),
                         serde_json::Value::String("CLARIFIED".to_string()),
                     ]],
-                    rows_affected: 1,
-                    message: Some(combined_reply),
-                    error: None,
-                    operation: Some(ObservationOperation::Ast(AstOperation::Ask)),
-                    ask_reply: Some(parsed_ask),
-                    steward_auth: self.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
-                }
+                    1,
+                    Some(combined_reply),
+                    Some(parsed_ask),
+                    self.steward_auth,
+                )
+                .with_operation(op)
             }
             Mode::Write => {
                 let prev_source = self.session.current_source.clone();
@@ -601,33 +600,24 @@ impl LiveRustAstDailyDriver {
                 let msg = outcome.tool_response.clone();
                 let err = outcome.error_message.clone();
                 let remaining = outcome.remaining_todo_holes;
+                let op = Some(ObservationOperation::Ast(AstOperation::SpliceHole));
                 self.last_turn_outcome = Some(outcome);
                 if ok {
                     if let Some(path) = &self.file_path {
                         if let Err(io_err) = std::fs::write(path, &self.session.current_source) {
                             self.session.current_source = prev_source;
-                            return DriverObservation {
+                            return DriverObservation::domain_err(
                                 event_id,
-                                mode: Mode::Write,
-                                ok: false,
-                                db_version: self.ast_version,
-                                table_versions: self.fn_versions.clone(),
-                                columns: vec![],
-                                rows: vec![],
-                                rows_affected: 0,
-                                message: None,
-                                error: Some(format!(
+                                Mode::Write,
+                                self.ast_version,
+                                self.fn_versions.clone(),
+                                format!(
                                     "failed to sync spliced Rust AST to {:?}: {}",
                                     path, io_err
-                                )),
-                                operation: Some(ObservationOperation::Ast(
-                                    AstOperation::SpliceHole,
-                                )),
-                                ask_reply: None,
-                                steward_auth: self.steward_auth,
-                                is_chat_continuation: false,
-                                execution_limit_hit: None,
-                            };
+                                ),
+                                op,
+                                self.steward_auth,
+                            );
                         }
                     }
                     self.ast_version += 1;
@@ -635,33 +625,43 @@ impl LiveRustAstDailyDriver {
                     if let Some((clean_fn, _)) =
                         UnifiedRustAstScenarioSession::parse_write_payload(payload)
                     {
-                        let entry = self.fn_versions.entry(clean_fn).or_insert(0);
+                        let entry = self
+                            .fn_versions
+                            .entry(TableName::new(clean_fn))
+                            .or_insert(0);
                         *entry += 1;
                     }
                 }
-                DriverObservation {
-                    event_id,
-                    mode: Mode::Write,
-                    ok,
-                    db_version: self.ast_version,
-                    table_versions: self.fn_versions.clone(),
-                    columns: vec!["status".to_string(), "remaining_todo_holes".to_string()],
-                    rows: if ok {
+                let cols = vec!["status".to_string(), "remaining_todo_holes".to_string()];
+                if ok {
+                    DriverObservation::ok_write(
+                        event_id,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        1,
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_columns_and_rows(
+                        cols,
                         vec![vec![
                             serde_json::Value::String("SPLICED".to_string()),
                             serde_json::Value::from(remaining as u64),
-                        ]]
-                    } else {
-                        vec![]
-                    },
-                    rows_affected: usize::from(ok),
-                    message: msg,
-                    error: err,
-                    operation: Some(ObservationOperation::Ast(AstOperation::SpliceHole)),
-                    ask_reply: None,
-                    steward_auth: self.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
+                        ]],
+                    )
+                    .with_message(msg)
+                } else {
+                    DriverObservation::domain_err(
+                        event_id,
+                        Mode::Write,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        err.unwrap_or_else(|| "AST splice failed".to_string()),
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_columns_and_rows(cols, vec![])
+                    .with_message(msg)
                 }
             }
             Mode::Result | Mode::Abstain => {
@@ -681,22 +681,28 @@ impl LiveRustAstDailyDriver {
                 } else {
                     AstOperation::Abstain
                 };
-                DriverObservation {
-                    event_id,
-                    mode,
-                    ok,
-                    db_version: self.ast_version,
-                    table_versions: self.fn_versions.clone(),
-                    columns: vec![],
-                    rows: vec![],
-                    rows_affected: 0,
-                    message: msg,
-                    error: err,
-                    operation: Some(ObservationOperation::Ast(ast_op)),
-                    ask_reply: None,
-                    steward_auth: self.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
+                let op = Some(ObservationOperation::Ast(ast_op));
+                if ok {
+                    DriverObservation::ok_terminal(
+                        event_id,
+                        mode,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        msg,
+                        self.steward_auth,
+                    )
+                    .with_operation(op)
+                } else {
+                    DriverObservation::domain_err(
+                        event_id,
+                        mode,
+                        self.ast_version,
+                        self.fn_versions.clone(),
+                        err.unwrap_or_else(|| "AST terminal validation failed".to_string()),
+                        op,
+                        self.steward_auth,
+                    )
+                    .with_message(msg)
                 }
             }
         }
@@ -1019,7 +1025,10 @@ mod tests {
             let write_obs = drv.execute_turn(Mode::Write, &write_payload, |_| Ok("ALLOW".into()));
             assert!(write_obs.ok, "write failed: {:?}", write_obs.error);
             assert_eq!(
-                write_obs.table_versions.get(&h.fn_name).copied(),
+                write_obs
+                    .table_versions
+                    .get(&TableName::from(&h.fn_name))
+                    .copied(),
                 Some(1),
                 "fn_versions must increment for both `=>` and `fn ... {{ ... }}` formats"
             );

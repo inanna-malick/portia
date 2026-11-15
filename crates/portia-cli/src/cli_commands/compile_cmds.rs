@@ -1,11 +1,12 @@
 //! Builder, provenance fingerprint, and MCP server subcommands.
 
-use crate::compile::SchemaGovernanceColumns;
+use crate::compile::{SchemaGovernanceColumns, TargetReadoutPolicy};
 use crate::model_identity::compute_snapshot_compatibility_key;
 use crate::{compile_garak, compile_v2, export_safetensors, mcp_cmd};
 use anyhow::{bail, Result};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::ComputeDtype;
+use portia_sql::SessionMutability;
 use std::path::{Path, PathBuf};
 
 /// Parse `--dtype` CLI strings (`bfloat16`/`bf16`, `float16`/`fp16`, `float32`/`fp32`) into [`ComputeDtype`].
@@ -37,13 +38,20 @@ pub fn compile_subcommand(
     compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
     let governance = SchemaGovernanceColumns::new(steward_columns, lock_columns)
         .with_schema_disclosed(schema_disclosed);
+    let mutability = if read_only {
+        SessionMutability::ReadOnly
+    } else {
+        SessionMutability::ReadWrite
+    };
+    let target_policy =
+        TargetReadoutPolicy::from_allow_synthetic(allow_synthetic_fixture_targets);
     let (cartridge, provenance) = compile_v2::compile_cartridge_v2_with_governance(
         input_json,
         db,
         regime_json,
-        read_only,
+        mutability,
         &governance,
-        allow_synthetic_fixture_targets,
+        target_policy,
         out_json,
     )?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

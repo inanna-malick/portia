@@ -367,25 +367,15 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
     });
     state.interactions.push(InteractionItem::Observation {
         turn_index: 1,
-        observation: DriverObservation {
-            event_id: "ev-err".to_string(),
-            mode: Mode::Write,
-            ok: false,
-            db_version: 9,
-            table_versions: BTreeMap::new(),
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: 0,
-            message: None,
-            error: Some(
-                "SQLITE_CONSTRAINT_TRIGGER: locked ledger entry 7 rejected write until Steward override token OBS_ERROR_TAIL".to_string(),
-            ),
-            operation: ObservationOperation::from_wire_str("UPDATE"),
-            ask_reply: None,
-            steward_auth: StewardAuthState::NotRequired,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        },
+        observation: DriverObservation::domain_err(
+            "ev-err",
+            Mode::Write,
+            9,
+            BTreeMap::new(),
+            "SQLITE_CONSTRAINT_TRIGGER: locked ledger entry 7 rejected write until Steward override token OBS_ERROR_TAIL",
+            ObservationOperation::from_wire_str("UPDATE"),
+            StewardAuthState::NotRequired,
+        ),
     });
     state.interactions.push(InteractionItem::HarnessNote {
         title: "Session Status · 2B-Base".to_string(),

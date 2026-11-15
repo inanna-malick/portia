@@ -2,20 +2,18 @@
 //! `portia-cli compile` (`compile_v2::obligations`).
 
 use crate::compile::{
-    specialize_regime_and_columns_with_governance, BackgroundActivationsSpec,
-    CompileCartridgeInputSpec, PipeSlotObligationSpec, SchemaGovernanceColumns,
-    SpecializedRegimeSummary, TensorPipeCaptureResponse, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
+    specialize_regime_and_columns_with_governance, BackgroundActivationsSpec, CaptureSource,
+    CompileCartridgeInputSpec, PipeSlotObligationSpec, RegimeSource, SchemaGovernanceColumns,
+    SpecializedRegimeSummary, TargetReadoutPolicy, TensorPipeCaptureResponse,
+    DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-use crate::compile_v2::derive_bindings::{
-    derive_obligations_from_bindings, lookup_mode_target_override,
-};
-use crate::compile_v2::sources::{
-    is_orient_trunk, ObligationSource, TargetSource,
-};
+use crate::compile_v2::derive_bindings::{checked_mode_target, derive_obligations_from_bindings};
+use crate::compile_v2::sources::{is_orient_trunk, ObligationSource, TargetSource};
 use anyhow::{bail, Context, Result};
 use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
 use portia_core::pocket_dsl::{GuardedModeRule, GuardedRuleStateBinding, RegimeExpr};
 use portia_core::{CartridgeBank, Mode, MountPolicy, WireBankKey};
+use portia_sql::SessionMutability;
 use std::path::Path;
 
 /// Minimum trunk widening (`base_intermediate_size / hidden_dim`) of the shipped `Qwen3.5` MLP
@@ -25,7 +23,7 @@ const DEFAULT_TRUNK_WIDENING: usize = 2;
 pub(crate) struct PreparedV2CompileSpec {
     pub raw_json: String,
     pub capture: TensorPipeCaptureResponse,
-    pub allow_synthetic: bool,
+    pub target_policy: TargetReadoutPolicy,
     pub hidden_dim: usize,
     pub model_family: String,
     pub checkpoint_revision: Option<String>,
@@ -35,8 +33,8 @@ pub(crate) struct PreparedV2CompileSpec {
     pub background_activations: Option<BackgroundActivationsSpec>,
     pub required_payload_modes: Vec<Mode>,
     pub obligations: Vec<PipeSlotObligationSpec>,
-    pub regime_source: String,
-    pub capture_source: String,
+    pub regime_source: RegimeSource,
+    pub capture_source: CaptureSource,
     pub obligation_source: ObligationSource,
     pub matched_steward_columns: Vec<String>,
     pub matched_lock_columns: Vec<String>,
@@ -51,9 +49,9 @@ pub(crate) fn prepare_v2_compile_inputs(
     input_json: &Path,
     db: Option<&Path>,
     regime_json: Option<&Path>,
-    read_only: bool,
+    mutability: SessionMutability,
     governance: &SchemaGovernanceColumns,
-    allow_synthetic_cli: bool,
+    cli_target_policy: TargetReadoutPolicy,
 ) -> Result<PreparedV2CompileSpec> {
     let raw_json = std::fs::read_to_string(input_json)
         .with_context(|| format!("failed to read {input_json:?}"))?;
@@ -80,7 +78,7 @@ pub(crate) fn prepare_v2_compile_inputs(
         matched_steward_columns,
         matched_lock_columns,
         regime_source,
-    } = specialize_regime_and_columns_with_governance(db, regime_json, read_only, &eff_gov)?;
+    } = specialize_regime_and_columns_with_governance(db, regime_json, mutability, &eff_gov)?;
 
     let capture = TensorPipeCaptureResponse {
         status: spec.status,
@@ -100,26 +98,30 @@ pub(crate) fn prepare_v2_compile_inputs(
         );
     }
     let base_inter = spec.base_intermediate_size.unwrap_or(def);
-    // No `("22", 22)` fallback: an activation table with no numeric layer key is a malformed
-    // capture, not a `0.8B` calibration fixture.
-    let (first_layer_key, first_layer) = capture
+    let first_layer_idx = capture
         .activations
         .keys()
-        .filter_map(|k| k.parse::<usize>().ok().map(|l| (k.clone(), l)))
-        .max_by_key(|&(_, l)| l)
+        .copied()
+        .max()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "capture {input_json:?} carries no numeric layer key in `activations`; cannot infer the calibration layer"
+                "capture {input_json:?} carries no layer entry in `activations`; cannot infer the calibration layer"
             )
         })?;
+    let first_layer = first_layer_idx.get();
     let num_rows = capture
         .activations
-        .get(&first_layer_key)
+        .get(&first_layer_idx)
         .map_or(0, Vec::len);
 
-    let allow_synthetic = allow_synthetic_cli || spec.allow_synthetic_fixture_targets;
+    let target_policy =
+        if cli_target_policy.allows_synthetic() || spec.allow_synthetic_fixture_targets {
+            TargetReadoutPolicy::AllowSyntheticFixtures
+        } else {
+            TargetReadoutPolicy::ProductionCheckpointOnly
+        };
     let obligation_source = ObligationSource::classify(&spec, regime_json, input_json)?;
-    let targets = TargetSource::resolve(&spec, allow_synthetic, input_json)?;
+    let targets = TargetSource::resolve(&spec, target_policy, input_json)?;
 
     let rule_state_bindings = match spec.row_states {
         Some(states) => {
@@ -143,7 +145,7 @@ pub(crate) fn prepare_v2_compile_inputs(
                 &rule_state_bindings,
                 targets.mode_targets(),
                 spec.payload_target_vectors.as_ref(),
-                allow_synthetic,
+                target_policy,
             )?;
             // The rebound pass owns `OrientTrunk`; keep every other pre-baked obligation as-is.
             crate::compile_v2::sources::retain_non_orient_trunk(&mut rebound);
@@ -162,7 +164,7 @@ pub(crate) fn prepare_v2_compile_inputs(
             &rule_state_bindings,
             targets.mode_targets(),
             spec.payload_target_vectors.as_ref(),
-            allow_synthetic,
+            target_policy,
         )?,
     };
 
@@ -192,9 +194,7 @@ pub(crate) fn prepare_v2_compile_inputs(
         } else if is_orient_trunk(mp) {
             if let (Some(mode), Some(map)) = (ob.expected_mode, targets.mode_targets()) {
                 if ob.v_target.is_empty() || targets.overrides_present() {
-                    if let Some(v_ov) =
-                        lookup_mode_target_override(map, mode, d, "mode_target_vectors")?
-                    {
+                    if let Some(v_ov) = checked_mode_target(map, mode, d)? {
                         ob.v_target = v_ov.clone();
                     }
                 }
@@ -216,7 +216,7 @@ pub(crate) fn prepare_v2_compile_inputs(
     Ok(PreparedV2CompileSpec {
         raw_json,
         capture,
-        allow_synthetic,
+        target_policy,
         hidden_dim: d,
         model_family: spec
             .model_family
@@ -229,7 +229,7 @@ pub(crate) fn prepare_v2_compile_inputs(
         required_payload_modes: spec.required_payload_modes,
         obligations,
         regime_source,
-        capture_source: "input_json".to_string(),
+        capture_source: CaptureSource::InputJson,
         obligation_source,
         matched_steward_columns,
         matched_lock_columns,

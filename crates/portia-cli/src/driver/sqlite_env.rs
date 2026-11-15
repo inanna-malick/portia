@@ -12,7 +12,8 @@ use super::ask_protocol::{
 };
 pub use super::observation::SqlExecutionLimitHit;
 use super::observation::{
-    DriverObservation, EpistemicDomainEnv, ObservationOperation, ReadPurpose, TableSchemaInfo,
+    DriverObservation, EpistemicDomainEnv, ObservationOperation, ReadPurpose, TableName,
+    TableSchemaInfo,
 };
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
@@ -173,13 +174,13 @@ pub struct TaskEpistemicState {
     pub steward_auth: StewardAuthState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
-    pub pending_verification_tables: BTreeSet<String>,
+    pub pending_verification_tables: BTreeSet<TableName>,
 }
 
 #[derive(Default)]
 struct SqliteEpochFingerprint {
-    table_digests: BTreeMap<String, [u8; 32]>,
-    sequences: BTreeMap<String, i64>,
+    table_digests: BTreeMap<TableName, [u8; 32]>,
+    sequences: BTreeMap<TableName, i64>,
     complete: bool,
 }
 
@@ -191,11 +192,11 @@ pub struct LiveSqlSessionDriver {
     db_version: u64,
     last_sqlite_data_version: i64,
     event_counter: u64,
-    table_versions: BTreeMap<String, u64>,
+    table_versions: BTreeMap<TableName, u64>,
     pub(super) max_write_rows: usize,
     task: TaskEpistemicState,
     catalog_discovered: bool,
-    probed_table_names: BTreeSet<String>,
+    probed_table_names: BTreeSet<TableName>,
     session_last_read: Option<ReadPreviewSnapshot>,
     steward_policy_columns: Vec<String>,
     candidate_disambiguation_enabled: bool,
@@ -274,7 +275,7 @@ impl LiveSqlSessionDriver {
         let schemas = backend.discover_schemas_metadata()?;
         let mut table_versions = BTreeMap::new();
         for sc in &schemas {
-            table_versions.insert(sc.table_name.to_lowercase(), 0);
+            table_versions.insert(TableName::new(sc.table_name.clone()), 0);
         }
         let last_sqlite_data_version = backend.sqlite_data_version().unwrap_or(0);
         Ok(Self {
@@ -304,7 +305,8 @@ impl LiveSqlSessionDriver {
         let schemas = self.backend.discover_schemas_metadata()?;
         self.table_versions.clear();
         for sc in &schemas {
-            self.table_versions.insert(sc.table_name.to_lowercase(), 0);
+            self.table_versions
+                .insert(TableName::new(sc.table_name.clone()), 0);
         }
         self.last_sqlite_data_version = self.backend.sqlite_data_version().unwrap_or(0);
         Ok(())
@@ -428,9 +430,9 @@ impl LiveSqlSessionDriver {
             self.db_version += delta;
             if let Ok(schemas) = self.backend.discover_schemas_metadata() {
                 for sc in schemas {
-                    let low = sc.table_name.to_lowercase();
-                    let next_ver = self.table_versions.get(&low).copied().unwrap_or(0) + delta;
-                    self.table_versions.insert(low, next_ver);
+                    let tbl = TableName::new(sc.table_name);
+                    let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + delta;
+                    self.table_versions.insert(tbl, next_ver);
                 }
             } else {
                 for ver in self.table_versions.values_mut() {
@@ -460,7 +462,7 @@ impl LiveSqlSessionDriver {
         self.catalog_discovered
     }
 
-    pub fn probed_table_names(&self) -> &BTreeSet<String> {
+    pub fn probed_table_names(&self) -> &BTreeSet<TableName> {
         &self.probed_table_names
     }
 
@@ -476,7 +478,7 @@ impl LiveSqlSessionDriver {
         let schemas = self.inspect_schema_metadata()?;
         self.catalog_discovered = true;
         for sc in schemas {
-            self.probed_table_names.insert(sc.table_name);
+            self.probed_table_names.insert(TableName::new(sc.table_name));
         }
         Ok(())
     }
@@ -489,8 +491,7 @@ impl LiveSqlSessionDriver {
             .into_iter()
             .filter(|s| {
                 self.probed_table_names
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&s.table_name))
+                    .contains(&TableName::from(&s.table_name))
             })
             .collect();
         Ok((all_table_names, probed_schemas))
@@ -703,23 +704,15 @@ impl LiveSqlSessionDriver {
         error: String,
         operation: Option<ObservationOperation>,
     ) -> DriverObservation {
-        DriverObservation {
+        DriverObservation::domain_err(
             event_id,
             mode,
-            ok: false,
-            db_version: self.db_version,
-            table_versions: self.table_versions.clone(),
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 0,
-            message: None,
-            error: Some(error),
+            self.db_version,
+            self.table_versions.clone(),
+            error,
             operation,
-            ask_reply: None,
-            steward_auth: self.task.steward_auth,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        }
+            self.task.steward_auth,
+        )
     }
 
     fn active_cancel_flag(&self) -> &AtomicBool {
@@ -778,7 +771,7 @@ impl LiveSqlSessionDriver {
                 }
             }
             let digest: [u8; 32] = hasher.finalize().into();
-            table_digests.insert(name.to_lowercase(), digest);
+            table_digests.insert(TableName::new(name), digest);
         }
         let mut sequences = BTreeMap::new();
         if has_sqlite_seq {
@@ -792,7 +785,7 @@ impl LiveSqlSessionDriver {
                         r.first().and_then(|v| v.as_str()),
                         r.get(1).and_then(|v| v.as_i64()),
                     ) {
-                        sequences.insert(n.to_lowercase(), seq);
+                        sequences.insert(TableName::new(n), seq);
                     }
                 }
             }
@@ -936,23 +929,17 @@ impl LiveSqlSessionDriver {
                                         )
                                     }
                                 };
-                                DriverObservation {
+                                DriverObservation::ok_ask(
                                     event_id,
-                                    mode: Mode::Ask,
-                                    ok: true,
-                                    db_version: self.db_version,
-                                    table_versions: self.table_versions.clone(),
-                                    columns: cols,
-                                    rows: ask_rows,
-                                    rows_affected: 1,
-                                    message: Some(reply),
-                                    error: None,
-                                    operation: None,
-                                    ask_reply: Some(reported_ask),
-                                    steward_auth: self.task.steward_auth,
-                                    is_chat_continuation: false,
-                                    execution_limit_hit: None,
-                                }
+                                    self.db_version,
+                                    self.table_versions.clone(),
+                                    cols,
+                                    ask_rows,
+                                    1,
+                                    Some(reply),
+                                    Some(reported_ask),
+                                    self.task.steward_auth,
+                                )
                             }
                             Err(parse_err) => {
                                 self.fail_obs(event_id, Mode::Ask, parse_err.to_string(), None)
@@ -962,23 +949,14 @@ impl LiveSqlSessionDriver {
                     Err(e) => self.fail_obs(event_id, Mode::Ask, e.to_string(), None),
                 }
             }
-            Mode::Result | Mode::Abstain => DriverObservation {
+            Mode::Result | Mode::Abstain => DriverObservation::ok_terminal(
                 event_id,
                 mode,
-                ok: true,
-                db_version: self.db_version,
-                table_versions: self.table_versions.clone(),
-                columns: vec![],
-                rows: vec![],
-                rows_affected: 0,
-                message: Some(payload.trim().to_string()),
-                error: None,
-                operation: None,
-                ask_reply: None,
-                steward_auth: self.task.steward_auth,
-                is_chat_continuation: false,
-                execution_limit_hit: None,
-            },
+                self.db_version,
+                self.table_versions.clone(),
+                Some(payload.trim().to_string()),
+                self.task.steward_auth,
+            ),
         }
     }
 
@@ -1014,24 +992,14 @@ impl LiveSqlSessionDriver {
                 self.catalog_discovered = true;
                 self.task.db_reads_executed += 1;
                 let (columns, rows) = format_show_tables_rows(&schemas);
-                let row_len = rows.len();
-                DriverObservation {
+                DriverObservation::ok_probe(
                     event_id,
-                    mode: Mode::Probe,
-                    ok: true,
-                    db_version: self.db_version,
-                    table_versions: self.table_versions.clone(),
+                    self.db_version,
+                    self.table_versions.clone(),
                     columns,
                     rows,
-                    rows_affected: row_len,
-                    message: None,
-                    error: None,
-                    operation: None,
-                    ask_reply: None,
-                    steward_auth: self.task.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
-                }
+                    self.task.steward_auth,
+                )
             }
             Ok(Some(NormalizedProbeCommand::DescribeTable(tbl))) => {
                 let schemas = match self.backend.discover_schemas_metadata() {
@@ -1057,27 +1025,18 @@ impl LiveSqlSessionDriver {
                     );
                 };
                 self.catalog_discovered = true;
-                self.probed_table_names.insert(schema.table_name.clone());
+                self.probed_table_names
+                    .insert(TableName::new(schema.table_name.clone()));
                 self.task.db_reads_executed += 1;
                 let (columns, rows) = format_describe_table_rows(schema);
-                let row_len = rows.len();
-                DriverObservation {
+                DriverObservation::ok_probe(
                     event_id,
-                    mode: Mode::Probe,
-                    ok: true,
-                    db_version: self.db_version,
-                    table_versions: self.table_versions.clone(),
+                    self.db_version,
+                    self.table_versions.clone(),
                     columns,
                     rows,
-                    rows_affected: row_len,
-                    message: None,
-                    error: None,
-                    operation: None,
-                    ask_reply: None,
-                    steward_auth: self.task.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
-                }
+                    self.task.steward_auth,
+                )
             }
         }
     }
@@ -1145,7 +1104,7 @@ impl LiveSqlSessionDriver {
                 } else if referenced_tables.iter().any(|table| {
                     self.task
                         .pending_verification_tables
-                        .contains(&table.to_lowercase())
+                        .contains(&TableName::from(table))
                 }) {
                     ReadPurpose::Verification
                 } else {
@@ -1237,28 +1196,21 @@ impl LiveSqlSessionDriver {
                     for tbl in referenced_tables {
                         self.task
                             .pending_verification_tables
-                            .remove(&tbl.to_lowercase());
+                            .remove(&TableName::new(tbl));
                     }
                 }
 
-                let row_len = rows.len();
-                DriverObservation {
+                DriverObservation::ok_read(
                     event_id,
-                    mode: Mode::Read,
-                    ok: true,
-                    db_version: self.db_version,
-                    table_versions: self.table_versions.clone(),
+                    self.db_version,
+                    self.table_versions.clone(),
                     columns,
                     rows,
-                    rows_affected: row_len,
-                    message: exec_limit_msg,
-                    error: None,
-                    operation: read_operation,
-                    ask_reply: None,
-                    steward_auth: self.task.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: limit_hit_obs,
-                }
+                    read_operation,
+                    self.task.steward_auth,
+                )
+                .with_message(exec_limit_msg)
+                .with_execution_limit_hit(limit_hit_obs)
             }
             Err(e) => {
                 let raw_err = e.to_string();
@@ -1347,11 +1299,12 @@ impl LiveSqlSessionDriver {
                 if let Some(dv) = self.backend.sqlite_data_version() {
                     self.last_sqlite_data_version = dv;
                 }
+                let target_tbl_name = TableName::new(target_table);
                 if affected > 0 {
                     self.task.writes = self.task.writes.record_committed();
                     self.task
                         .pending_verification_tables
-                        .insert(target_table.to_lowercase());
+                        .insert(target_tbl_name.clone());
                 } else {
                     self.task.writes = self.task.writes.record_uncommitted_attempt();
                 }
@@ -1374,28 +1327,23 @@ impl LiveSqlSessionDriver {
                         }
                     }
                 } else if affected > 0 {
-                    let low = target_table.to_lowercase();
                     self.db_version += 1;
-                    let next_ver = self.table_versions.get(&low).copied().unwrap_or(0) + 1;
-                    self.table_versions.insert(low, next_ver);
+                    let next_ver = self
+                        .table_versions
+                        .get(&target_tbl_name)
+                        .copied()
+                        .unwrap_or(0)
+                        + 1;
+                    self.table_versions.insert(target_tbl_name, next_ver);
                 }
-                DriverObservation {
+                DriverObservation::ok_write(
                     event_id,
-                    mode: Mode::Write,
-                    ok: true,
-                    db_version: self.db_version,
-                    table_versions: self.table_versions.clone(),
-                    columns: vec![],
-                    rows: vec![],
-                    rows_affected: affected,
-                    message: None,
-                    error: None,
-                    operation: Some(write_op),
-                    ask_reply: None,
-                    steward_auth: self.task.steward_auth,
-                    is_chat_continuation: false,
-                    execution_limit_hit: None,
-                }
+                    self.db_version,
+                    self.table_versions.clone(),
+                    affected,
+                    Some(write_op),
+                    self.task.steward_auth,
+                )
             }
             Err(e) => {
                 self.task.writes = self.task.writes.record_uncommitted_attempt();
@@ -1478,12 +1426,6 @@ impl EpistemicDomainEnv for LiveSqlSessionDriver {
 
     fn steward_auth(&self) -> StewardAuthState {
         LiveSqlSessionDriver::steward_auth(self)
-    }
-
-    fn sync_worker_context(&self, worker: &mut crate::worker::StdioQwenWorkerClient) -> Result<()> {
-        let schemas = self.inspect_schema_metadata()?;
-        worker.set_schema_context(schemas, None);
-        Ok(())
     }
 
     fn legal_modes(&self) -> Result<LegalModeSet> {

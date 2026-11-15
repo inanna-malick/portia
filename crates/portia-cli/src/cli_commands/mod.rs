@@ -28,8 +28,8 @@ pub use session_init::spawn_configured_worker;
 #[command(
     name = "portia-cli",
     version,
-    about = "Run Qwen3.5 database tasks with compiled weight cartridges against SQL databases",
-    after_help = "Application Commands (run, inspect, repl, tui):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db examples/bgp_incidents.sqlite --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db examples/alpine_levain.sqlite\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
+    about = "Run Qwen3.5 database tasks with compiled weight cartridges against SQLite, PostgreSQL, and MySQL databases",
+    after_help = "Application Commands (run, inspect, repl, tui):\n  portia-cli inspect --db examples/bgp_incidents.sqlite\n  portia-cli run --db postgres://user:pass@localhost:5432/ops --read-only --prompt \"Inspect bgp_incidents for pop_code = 'NRT-TOKYO-04'.\"\n  portia-cli repl --db examples/alpine_levain.sqlite\n  portia-cli tui --db mysql://user:pass@localhost:3306/levain\n\nBuilder Commands (compile, fingerprint, verify-schedule):\n  portia-cli compile --input-json captures.json --db examples/bgp_incidents.sqlite --out-json /tmp/portia_cartridge.json\n  portia-cli fingerprint --model /models/Qwen3.5-0.8B-Base --dtype bfloat16\n  portia-cli verify-schedule --schedule-json schedule.json"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -80,10 +80,11 @@ pub struct WorkerRuntimeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run a single-prompt multi-turn session against a database and print the JSON turn transcript (or `--summary-only` receipt) to stdout.
+    /// Run a single-prompt multi-turn session against a SQLite, PostgreSQL, or MySQL target (`SHOW TABLES;` / `DESCRIBE` discovery) and print JSON to stdout.
     #[command(name = "run")]
     Run {
-        #[arg(long)]
+        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
+        #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[arg(long)]
         prompt: String,
@@ -104,20 +105,22 @@ pub enum Commands {
         #[command(flatten)]
         runtime: WorkerRuntimeArgs,
     },
-    /// Start an interactive multi-turn REPL against a database.
+    /// Start an interactive multi-turn REPL against a SQLite, PostgreSQL, or MySQL database (`SHOW TABLES;` / `DESCRIBE` discovery).
     #[command(name = "repl")]
     Repl {
-        #[arg(long)]
+        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
+        #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[command(flatten)]
         runtime: WorkerRuntimeArgs,
         #[arg(long)]
         tui: bool,
     },
-    /// Launch the interactive Agent Harness Terminal UI (`iocraft` split-drawer fullscreen or `--inline` scrollback).
+    /// Launch the interactive Agent Harness Terminal UI (`iocraft` split-drawer fullscreen or `--inline` scrollback) over SQLite, PostgreSQL, or MySQL.
     #[command(name = "tui")]
     Tui {
-        #[arg(long)]
+        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
+        #[arg(long, value_name = "DB_TARGET")]
         db: String,
         #[arg(long)]
         prompt: Option<String>,
@@ -130,18 +133,20 @@ pub enum Commands {
         #[arg(long)]
         height: Option<usize>,
     },
-    /// Inspect an existing database schema (`SQLite`, `PostgreSQL`, or `MySQL`) in read-only mode and print JSON to stdout.
+    /// Inspect an existing database schema (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`) in read-only mode and print JSON to stdout.
     #[command(name = "inspect")]
     Inspect {
-        #[arg(long)]
+        /// Target database (`<path.sqlite | :memory: | sqlite://... | postgres://... | mysql://...>`).
+        #[arg(long, value_name = "DB_TARGET")]
         db: String,
     },
-    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization.
+    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization (`SQLite`, `PostgreSQL`, or `MySQL` `--db`).
     #[command(name = "compile")]
     Compile {
         #[arg(long)]
         input_json: PathBuf,
-        #[arg(long)]
+        /// Optional compile-time database target (`<path.sqlite | sqlite://... | postgres://... | mysql://...>`) for schema specialization.
+        #[arg(long, value_name = "DB_TARGET")]
         db: Option<PathBuf>,
         #[arg(long)]
         regime_json: Option<PathBuf>,

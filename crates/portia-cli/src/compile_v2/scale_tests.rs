@@ -4,12 +4,13 @@
 use super::*;
 use crate::compile::{
     CaptureStatus, CompileCartridgeInputSpec, MountTarget, PipeSlotObligationSpec,
-    SchemaGovernanceColumns, SlotRange,
+    SchemaGovernanceColumns, SlotRange, TargetReadoutPolicy,
 };
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::solvers::scale::{negative_row_budget, positive_row_budget};
 use portia_compiler::wire::canonical_mode_readout_vector;
-use portia_core::{CartridgeBank, Mode, MountPolicy};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
+use portia_sql::SessionMutability;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -101,19 +102,20 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
     let probe_pos: Vec<usize> = (3..3 + n_probe).collect();
     let mode_target_vectors = BTreeMap::from([
         (
-            "Write".to_string(),
+            Mode::Write,
             canonical_mode_readout_vector(Mode::Write, d).unwrap(),
         ),
         (
-            "Probe".to_string(),
+            Mode::Probe,
             canonical_mode_readout_vector(Mode::Probe, d).unwrap(),
         ),
     ]);
     let residuals = rows.iter().map(|r| r.iter().map(|&v| v * 7.25).collect()).collect();
+    let layer_idx = LayerIndex::new(LAYER);
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
-        activations: BTreeMap::from([(LAYER.to_string(), rows)]),
-        residuals: Some(BTreeMap::from([(LAYER.to_string(), residuals)])),
+        activations: BTreeMap::from([(layer_idx, rows)]),
+        residuals: Some(BTreeMap::from([(layer_idx, residuals)])),
         row_states: None,
         obligations: Some(vec![
             obligation("read_then_write", Mode::Write, 0, write_pos, Vec::new(), bg.clone()),
@@ -154,9 +156,9 @@ fn compile_v2_geometry_preserves_imbalanced_negatives_for_exact_kkt_active_set()
         &path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
     let lowered = geometry::build_v2_intent_and_geometry(&prep).expect("lower geometry");
@@ -241,9 +243,9 @@ fn compile_v2_geometry_keeps_rare_on_cursor_sub_stratum_rows_verbatim() {
         &path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
     let lowered = geometry::build_v2_intent_and_geometry(&prep).expect("lower geometry");
@@ -258,7 +260,7 @@ fn compile_v2_geometry_keeps_rare_on_cursor_sub_stratum_rows_verbatim() {
     assert!(3 + n_probe > positive_row_budget(d), "pos_stride must be > 1");
 
     // Every rare `Write` on-cursor row survives compression row-for-row (identical activations).
-    let acts = &prep.capture.activations[&LAYER.to_string()];
+    let acts = &prep.capture.activations[&LayerIndex::new(LAYER)];
     let kept: Vec<Vec<f64>> = (0..merged.on_cursor_pre_mlp.nrows())
         .map(|r| merged.on_cursor_pre_mlp.row(r).to_vec())
         .collect();
@@ -310,9 +312,9 @@ fn compile_v2_end_to_end_imbalanced_episode_holds_diode_bisimulation() {
         &in_path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )
     .expect("imbalanced wide-schema episode must compile");

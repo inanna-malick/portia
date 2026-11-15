@@ -100,10 +100,8 @@ pub(crate) fn populate_model_geometry_tables(
             }
         }
 
-        for (l_str, qk) in &g_spec.qk_layer_vectors {
-            let Ok(upstream_l) = l_str.parse::<usize>() else {
-                continue;
-            };
+        for (layer_idx, qk) in &g_spec.qk_layer_vectors {
+            let upstream_l = layer_idx.get();
             if let (Some(wq), Some(wk), Some(wv)) = (&qk.w_q, &qk.w_k, &qk.w_v) {
                 if !wq.is_empty() && !wk.is_empty() && !wv.is_empty() {
                     let w_q_proj = StateMatrix::from_rows("gqa_w_q", wq)?;
@@ -168,39 +166,38 @@ pub(crate) fn populate_model_geometry_tables(
             }
         }
 
-        for (l_str, dn_spec) in &g_spec.deltanet_layer_weights {
-            if let Ok(upstream_l) = l_str.parse::<usize>() {
-                if !dn_spec.in_proj_a.is_empty() && !dn_spec.in_proj_b.is_empty() {
-                    let norm_src = if dn_spec.input_layernorm_weight.len() == d {
-                        &dn_spec.input_layernorm_weight
-                    } else {
-                        &g_spec.norm_weight
-                    };
-                    let input_norm_scale: Vec<f64> = norm_src.iter().map(|&w| 1.0 + w).collect();
-                    let w_a_proj = StateMatrix::from_rows("dn_w_a", &dn_spec.in_proj_a)?;
-                    let w_b_proj = StateMatrix::from_rows("dn_w_b", &dn_spec.in_proj_b)?;
-                    let num_heads = w_a_proj.nrows();
-                    let w_z_head_means = dn_spec
-                        .w_z_head_means
-                        .as_ref()
-                        .filter(|rows| !rows.is_empty())
-                        .map(|rows| StateMatrix::from_rows("dn_w_z_means", rows))
-                        .transpose()?;
-                    geom.deltanet_layers.insert(
-                        upstream_l + 1,
-                        DeltaNetGateLayer {
-                            layer_idx: upstream_l + 1,
-                            hidden_dim: d,
-                            num_heads,
-                            input_norm_scale,
-                            w_a_proj,
-                            w_b_proj,
-                            a_log: dn_spec.a_log.clone(),
-                            dt_bias: dn_spec.dt_bias.clone(),
-                            w_z_head_means,
-                        },
-                    );
-                }
+        for (layer_idx, dn_spec) in &g_spec.deltanet_layer_weights {
+            let upstream_l = layer_idx.get();
+            if !dn_spec.in_proj_a.is_empty() && !dn_spec.in_proj_b.is_empty() {
+                let norm_src = if dn_spec.input_layernorm_weight.len() == d {
+                    &dn_spec.input_layernorm_weight
+                } else {
+                    &g_spec.norm_weight
+                };
+                let input_norm_scale: Vec<f64> = norm_src.iter().map(|&w| 1.0 + w).collect();
+                let w_a_proj = StateMatrix::from_rows("dn_w_a", &dn_spec.in_proj_a)?;
+                let w_b_proj = StateMatrix::from_rows("dn_w_b", &dn_spec.in_proj_b)?;
+                let num_heads = w_a_proj.nrows();
+                let w_z_head_means = dn_spec
+                    .w_z_head_means
+                    .as_ref()
+                    .filter(|rows| !rows.is_empty())
+                    .map(|rows| StateMatrix::from_rows("dn_w_z_means", rows))
+                    .transpose()?;
+                geom.deltanet_layers.insert(
+                    upstream_l + 1,
+                    DeltaNetGateLayer {
+                        layer_idx: upstream_l + 1,
+                        hidden_dim: d,
+                        num_heads,
+                        input_norm_scale,
+                        w_a_proj,
+                        w_b_proj,
+                        a_log: dn_spec.a_log.clone(),
+                        dt_bias: dn_spec.dt_bias.clone(),
+                        w_z_head_means,
+                    },
+                );
             }
         }
     }

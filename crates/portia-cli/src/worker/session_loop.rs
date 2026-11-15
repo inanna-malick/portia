@@ -247,7 +247,6 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
             // the hybrid 18-DeltaNet + 6-GQA `past_key_values` recurrent state intact.
             worker.begin_task()?;
         }
-        env.sync_worker_context(worker)?;
 
         if reset_model_session {
             env.reset_epistemic_session();
@@ -434,23 +433,18 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<
                 }
                 CoroutineStepEffect::YieldToPrompt => {
                     if completed.mode == Mode::Ask {
-                        DriverObservation {
-                            event_id: format!("chitchat-{tui_turn_idx:04}"),
-                            mode: Mode::Ask,
-                            ok: true,
-                            db_version: env.state_version(),
-                            table_versions: BTreeMap::new(),
-                            columns: Vec::new(),
-                            rows: Vec::new(),
-                            rows_affected: 0,
-                            message: None,
-                            error: None,
-                            operation: None,
-                            ask_reply: None,
-                            steward_auth: env.steward_auth(),
-                            is_chat_continuation: true,
-                            execution_limit_hit: None,
-                        }
+                        DriverObservation::ok_ask(
+                            format!("chitchat-{tui_turn_idx:04}"),
+                            env.state_version(),
+                            BTreeMap::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            0,
+                            None,
+                            None,
+                            env.steward_auth(),
+                        )
+                        .with_chat_continuation(true)
                     } else {
                         env.execute_turn_action(&completed.action, &mut ask_callback)
                     }

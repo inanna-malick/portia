@@ -5,12 +5,13 @@ use super::*;
 use crate::compile::{
     CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec, DeltaNetLayerWeightSpec,
     DownstreamMlpAntiEchoSpec, ExplicitObligationOrgan, MountTarget, PipeSlotObligationSpec,
-    QkLayerVectorsSpec, SchemaGovernanceColumns, SlotRange,
+    QkLayerVectorsSpec, SchemaGovernanceColumns, SlotRange, TargetReadoutPolicy,
 };
-use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
-use portia_core::Mode;
 use portia_compiler::wire::ResidualSource;
-use portia_core::LayerIndex;
+use portia_compiler::wire_layer::LayerMap;
+use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
+use portia_core::{LayerIndex, Mode};
+use portia_sql::SessionMutability;
 use std::collections::BTreeMap;
 
 fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
@@ -20,7 +21,7 @@ fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
 }
 
 fn empty_input_spec(
-    activations: BTreeMap<String, Vec<Vec<f64>>>,
+    activations: LayerMap<Vec<Vec<f64>>>,
     allow_synthetic: bool,
 ) -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
@@ -72,7 +73,7 @@ fn compile_v2_enforces_production_geometry_residuals_and_governance_gates() {
         r[0] = 2.0;
         r[1 + (i % 6)] = if i % 2 == 0 { 2.4 } else { -1.2 };
     }
-    let activations = BTreeMap::from([("22".to_string(), rows)]);
+    let activations = BTreeMap::from([(LayerIndex::new(22), rows)]);
 
     let empty_spec = empty_input_spec(activations, true);
     let p_empty = tmp.path().join("empty.json");
@@ -82,9 +83,9 @@ fn compile_v2_enforces_production_geometry_residuals_and_governance_gates() {
         &p_empty,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        true,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         &out,
     )
     .is_err());
@@ -98,9 +99,9 @@ fn compile_v2_enforces_production_geometry_residuals_and_governance_gates() {
         &p_nogeom,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
     .unwrap_err();
@@ -112,7 +113,7 @@ fn compile_v2_enforces_production_geometry_residuals_and_governance_gates() {
         Mode::ALL
             .into_iter()
             .enumerate()
-            .map(|(i, m)| (m.as_str().to_string(), unit_vec(d, 4 + i)))
+            .map(|(i, m)| (m, unit_vec(d, 4 + i)))
             .collect(),
     );
     let p_nores = tmp.path().join("nores.json");
@@ -121,9 +122,9 @@ fn compile_v2_enforces_production_geometry_residuals_and_governance_gates() {
         &p_nores,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
     .unwrap_err();
@@ -137,7 +138,7 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     let row_states = canonical_compile_fixture_row_states();
     let mut activations = BTreeMap::new();
     let mut residuals = BTreeMap::new();
-    for l_key in ["14", "18", "20", "22"] {
+    for l_idx in [14, 18, 20, 22] {
         let mut rows = vec![vec![0.0; d]; row_states.len()];
         for (idx, row) in rows.iter_mut().enumerate() {
             row[0] = 2.0;
@@ -150,8 +151,8 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
             row[3 + (idx % 6)] = 0.05 * ((idx + 1) as f64);
         }
         let res: Vec<Vec<f64>> = rows.iter().map(|r| r.iter().map(|&v| v * 7.25).collect()).collect();
-        activations.insert(l_key.to_string(), rows);
-        residuals.insert(l_key.to_string(), res);
+        activations.insert(LayerIndex::new(l_idx), rows);
+        residuals.insert(LayerIndex::new(l_idx), res);
     }
 
     let mut vocab_top_k_eigvecs = vec![vec![0.0; 2]; d];
@@ -195,12 +196,15 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
         v_qk_where: Some(unit_vec(d, 8)),
         ..QkLayerVectorsSpec::default()
     };
-    let qk_layer_vectors = BTreeMap::from([("14".into(), gqa_qk_l14), ("18".into(), qk_l18)]);
+    let qk_layer_vectors = BTreeMap::from([
+        (LayerIndex::new(14), gqa_qk_l14),
+        (LayerIndex::new(18), qk_l18),
+    ]);
 
     let in_proj_a: Vec<Vec<f64>> = (0..4).map(|h| unit_vec(d, 9 + h)).collect();
     let in_proj_b: Vec<Vec<f64>> = (0..4).map(|h| unit_vec(d, 13 + h)).collect();
     let deltanet_layer_weights = BTreeMap::from([(
-        "20".to_string(),
+        LayerIndex::new(20),
         DeltaNetLayerWeightSpec {
             in_proj_a,
             in_proj_b,
@@ -293,7 +297,13 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     let unguessed_in = tmp.path().join("v2_no_organ_guess.json");
     std::fs::write(&unguessed_in, serde_json::to_string(&unguessed).unwrap()).unwrap();
     let err = compile_cartridge_v2_with_governance(
-        &unguessed_in, None, None, false, &SchemaGovernanceColumns::default(), false, &tmp.path().join("unused.json"),
+        &unguessed_in,
+        None,
+        None,
+        SessionMutability::ReadWrite,
+        &SchemaGovernanceColumns::default(),
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &tmp.path().join("unused.json"),
     )
     .expect_err("ResidualRotation without v_target must fail closed instead of guessing DeltaNetControl");
     assert!(err.to_string().contains("ResidualRotation obligation deltanet_mmu_l20"));
@@ -306,14 +316,15 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
         &in_path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &SchemaGovernanceColumns::default(),
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )
     .expect("2-stage SubmergedPointerRoute >> StanceRoute compilation should succeed");
 
     assert!(prov.bisim.bisimulation_holds);
+    assert!(cartridge.mode_grammars.is_empty());
     assert_eq!(prov.bisim.residual_source, ResidualSource::ObservedResiduals);
     assert!(cartridge.permanent_static.contains_key(&LayerIndex::new(14)));
     assert!(cartridge.permanent_static.contains_key(&LayerIndex::new(18)));

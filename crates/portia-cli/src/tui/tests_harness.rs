@@ -17,7 +17,7 @@ use crate::{
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_core::domain::ColumnSchema;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::StewardAuthState;
 use portia_sql::backend::SqlQueryBudget;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde_json::json;
@@ -95,7 +95,7 @@ fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
     let initial = TwoPaneTuiState::new(
         "/srv/data/campaigns.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         tables,
     )
     .with_sidebar_mode(SidebarMode::RawTokenTrace);
@@ -250,30 +250,23 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
     );
     let long_note =
         "BGP session flap on peer AS64512 with full untruncated diagnostic payload TAIL_MARKER_991";
-    let obs = DriverObservation {
-        event_id: "ev-1".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 1,
-        table_versions: BTreeMap::new(),
-        columns: vec![
+    let obs = DriverObservation::ok_read(
+        "ev-1",
+        1,
+        BTreeMap::new(),
+        vec![
             "incident_id".to_string(),
             "pop_code".to_string(),
             "notes".to_string(),
         ],
-        rows: vec![
+        vec![
             vec![json!(101), json!("NRT-TOKYO, \"East\""), json!(long_note)],
             vec![json!(102), json!("FRA-DECIX-02"), json!("Nominal")],
         ],
-        rows_affected: 0,
-        message: None,
-        error: None,
-        operation: ObservationOperation::from_wire_str("SELECT"),
-        ask_reply: None,
-        steward_auth: StewardAuthState::NotRequired,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+        ObservationOperation::from_wire_str("SELECT"),
+        StewardAuthState::NotRequired,
+    )
+    .with_rows_affected(0);
     state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
         observation: obs,
@@ -318,23 +311,16 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
     let _ = std::fs::remove_file(json_path);
 
     // Fallback `col_1..` headers & `Value::Null -> ""` policy via `csv::WriterBuilder`:
-    let anon_obs = DriverObservation {
-        event_id: "ev-anon".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 1,
-        table_versions: BTreeMap::new(),
-        columns: Vec::new(),
-        rows: vec![vec![serde_json::Value::Null, json!("a\nb")]],
-        rows_affected: 0,
-        message: None,
-        error: None,
-        operation: ObservationOperation::from_wire_str("read_only"),
-        ask_reply: None,
-        steward_auth: StewardAuthState::NotRequired,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+    let anon_obs = DriverObservation::ok_read(
+        "ev-anon",
+        1,
+        BTreeMap::new(),
+        Vec::new(),
+        vec![vec![serde_json::Value::Null, json!("a\nb")]],
+        ObservationOperation::from_wire_str("read_only"),
+        StewardAuthState::NotRequired,
+    )
+    .with_rows_affected(0);
     assert_eq!(
         format_observation_csv(&anon_obs),
         "col_1,col_2\n,\"a\nb\"\n"

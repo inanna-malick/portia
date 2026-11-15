@@ -1187,8 +1187,9 @@ fn unpruned_full_3_pow_d_tree_and_parallel_luna_concurrency_preserve_determinist
 
 #[test]
 fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulation_verified() {
-    use portia_cli::compile::compile_cartridge_for_target;
+    use portia_cli::compile::{compile_cartridge_for_target, TargetReadoutPolicy};
     use portia_cli::worker::{resolve_default_worker_argv, validate_explicit_cartridge_path};
+    use portia_sql::SessionMutability;
 
     // 1. Verify `"none"` sentinel passes explicit cartridge validation & forwards `--cartridge-json none`:
     validate_explicit_cartridge_path(Path::new("none"))
@@ -1465,38 +1466,38 @@ for raw_line in sys.stdin:
     );
     assert_eq!(
         receipt.rule_positive_counts.len(),
-        UNIMODAL_ORACLE_RULES.len()
+        OracleRule::ALL.len()
     );
     // The wide-schema calibration shapes each run 2 cold episodes (single-table Inspect + 2-table JOIN)
     // and external domains run 7 cold read-only + 8 cold mutating + 2 rollback + 1 warm-REPL + 1 warm-prompt = 19 cold catalog probes.
     assert_eq!(
-        receipt.rule_positive_counts["R1_probe_catalog_initial"],
+        receipt.rule_positive_counts[&OracleRule::R1ProbeCatalogInitial],
         receipt.external_domains_harvested * 19
             + 2 * super::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
             + receipt.train_episodes_harvested
     );
     assert_eq!(
-        receipt.rule_positive_counts["R2b_probe_on_join_followup"],
+        receipt.rule_positive_counts[&OracleRule::R2bProbeOnJoinFollowup],
         receipt.external_domains_harvested * 2
     );
     assert_eq!(
-        receipt.rule_positive_counts["R2c_probe_second_table_cold_join"],
+        receipt.rule_positive_counts[&OracleRule::R2cProbeSecondTableColdJoin],
         receipt.external_domains_harvested * 3
             + super::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
     );
     assert_eq!(
-        receipt.rule_positive_counts["R6b_ask_after_steward_rollback"],
+        receipt.rule_positive_counts[&OracleRule::R6bAskAfterStewardRollback],
         receipt.external_domains_harvested * 2
     );
-    for (rule_id, _) in UNIMODAL_ORACLE_RULES {
+    for rule in OracleRule::ALL {
         let count = receipt
             .rule_positive_counts
-            .get(rule_id)
+            .get(&rule)
             .copied()
             .unwrap_or(0);
         assert!(
             count > 0,
-            "rule {rule_id} must have non-empty positive examples"
+            "rule {rule} must have non-empty positive examples"
         );
     }
     // Verify payload obligations ONLY contain `close_0` across modes + `field` on `ask` (zero `opener` or `close_1`!):
@@ -1516,8 +1517,8 @@ for raw_line in sys.stdin:
         &capture_json_path,
         None,
         None,
-        false,
-        false,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
     )
     .expect("portia-cli compile must verify all 17 unimodal rules from weight geometry");
@@ -1534,7 +1535,7 @@ for raw_line in sys.stdin:
     // lands on a declared readout direction, so the total may exceed the router states but can never
     // exceed every distinct positive state.
     assert!(
-        receipt.rule_distinct_positive_rows >= UNIMODAL_ORACLE_RULES.len(),
+        receipt.rule_distinct_positive_rows >= OracleRule::ALL.len(),
         "every unimodal rule needs at least one distinct on-cursor state, got {}",
         receipt.rule_distinct_positive_rows
     );
@@ -1569,8 +1570,8 @@ for raw_line in sys.stdin:
         .iter()
         .map(|e| e.slot_hi.saturating_sub(e.slot_lo))
         .sum();
-    let expected_payload_slot_floor = 32 + 2 * UNIMODAL_ORACLE_RULES.len();
-    assert_eq!(total_orient_slots, 2 * UNIMODAL_ORACLE_RULES.len());
+    let expected_payload_slot_floor = 32 + 2 * OracleRule::ALL.len();
+    assert_eq!(total_orient_slots, 2 * OracleRule::ALL.len());
     assert!(
         orient_layer_entries
             .iter()
@@ -1610,8 +1611,8 @@ for raw_line in sys.stdin:
         &capture_json_path,
         None,
         None,
-        false,
-        false,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
     )
     .unwrap_err();
@@ -1628,8 +1629,8 @@ for raw_line in sys.stdin:
         &capture_json_path,
         None,
         None,
-        false,
-        false,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
     )
     .unwrap_err();

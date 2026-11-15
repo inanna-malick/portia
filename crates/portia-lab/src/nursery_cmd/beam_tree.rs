@@ -498,7 +498,6 @@ where
                 let reset_model_session = if parent.wire_history.is_empty() {
                     true
                 } else {
-                    sql_driver.sync_worker_context(worker)?;
                     worker.reset_session()?;
                     for chunk in &parent.wire_history {
                         let norm = if chunk.inferred_mode.is_none()

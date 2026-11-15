@@ -8,7 +8,7 @@ use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
 use portia_core::{CartridgeBank, Mode, MountPolicy};
 use portia_core::LayerIndex;
 use clap::Parser;
-use portia_sql::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::{DbTarget, SessionMutability, SqlQueryBudget, SqlxMultiDbBackend};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -294,7 +294,7 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
     let cmd_08b = resolve_default_worker_command("0.8b", None).unwrap();
     assert!(cmd_08b.contains("portia_qwen_stdio_worker.py"));
     assert!(cmd_08b.contains("--model-path \"Qwen/Qwen3.5-0.8B\""));
-    assert!(cmd_08b.contains("portia_v3_unified_cartridge.json"));
+    assert!(cmd_08b.contains("portia_v3_unified_cartridge_08b.json"));
     assert!(resolve_default_worker_command("4b", None)
         .unwrap_err()
         .downcast_ref::<model_identity::ModelIdentityError>()
@@ -303,7 +303,7 @@ fn resolve_default_worker_command_supports_08b_4b_and_27b_models_and_cartridge_o
         resolve_default_worker_command("Qwen/Qwen3.5-27B-Base", Some(Path::new("NONE"))).unwrap();
     assert!(cmd_27b.contains("portia_qwen_stdio_worker.py"));
     assert!(cmd_27b.contains("--model-path \"Qwen/Qwen3.5-27B-Base\""));
-    assert!(!cmd_27b.contains("portia_v3_unified_cartridge.json"));
+    assert!(!cmd_27b.contains("portia_v3_unified_cartridge_08b.json"));
 
     let custom_cart = tempfile::NamedTempFile::new().unwrap();
     let cmd_27b_cart =
@@ -376,11 +376,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         captured_reqs.path()
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
-    worker.set_schema_context(schemas.clone(), Some("bgp_incidents"));
 
     // 1. A schema-bound `generate_turn_streaming_with_grammar` mounts the `llguidance`
     //    `SpanCartridge` once per trunk phase (`ModeLabel`, `PlanBody`, `PayloadBody`), passing
-    //    `grammar_spec: null` on intra-phase steps:
+    //    `grammar_spec: null` on intra-phase steps without shipping unused schema JSON fields:
     let discovery = portia_sql::CatalogDiscovery::Discovered { probed: &schemas };
     let grammar = portia_sql::EpistemicSqlGrammarCartridge {
         all_table_names: &["bgp_incidents".to_string()],
@@ -405,18 +404,11 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
 
-    // Schema context must be transmitted once on the first RPC after `set_schema_context`
-    // and omitted on subsequent token steps until `set_schema_context` or `reset_session` marks it unsynced:
-    let schema_bearing_reqs: Vec<&serde_json::Value> = logged_reqs
-        .iter()
-        .filter(|r| !r["tables"].is_null())
-        .collect();
-    assert_eq!(schema_bearing_reqs.len(), 1);
-    assert_eq!(schema_bearing_reqs[0]["table_name"], "bgp_incidents");
-    assert_eq!(
-        schema_bearing_reqs[0]["tables"][0]["table_name"],
-        "bgp_incidents"
-    );
+    for req in &logged_reqs {
+        assert!(req.get("table_name").is_none());
+        assert!(req.get("columns").is_none());
+        assert!(req.get("tables").is_none());
+    }
 
     let payload_step_reqs: Vec<&serde_json::Value> = logged_reqs
         .iter()
@@ -425,9 +417,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         })
         .collect();
     assert_eq!(payload_step_reqs.len(), 7);
-    for req in &payload_step_reqs {
-        assert!(req["tables"].is_null());
-    }
     assert_eq!(payload_step_reqs[0]["grammar_spec"]["kind"], "lark_grammar");
     let lark_str = payload_step_reqs[0]["grammar_spec"]["spec"]
         .as_str()
@@ -453,7 +442,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
@@ -546,19 +535,31 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let in_file = tempfile::NamedTempFile::new().unwrap();
     write_test_capture_json(in_file.path());
     let out_file = tempfile::NamedTempFile::new().unwrap();
-    // Production geometry gate (`allow_synthetic_fixture_targets = false`) must reject synthetic captures:
-    let prod_gate_err =
-        compile_cartridge_for_target(in_file.path(), None, None, false, false, out_file.path())
-            .expect_err(
-                "synthetic capture must be rejected when allow_synthetic_fixture_targets is false",
-            );
+    // Production geometry gate (`TargetReadoutPolicy::ProductionCheckpointOnly`) must reject synthetic captures:
+    let prod_gate_err = compile_cartridge_for_target(
+        in_file.path(),
+        None,
+        None,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        out_file.path(),
+    )
+    .expect_err(
+        "synthetic capture must be rejected when allow_synthetic_fixture_targets is false",
+    );
     assert!(prod_gate_err.to_string().contains(
         "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors`"
     ));
 
-    let (cartridge, prov) =
-        compile_cartridge_for_target(in_file.path(), None, None, false, true, out_file.path())
-            .unwrap();
+    let (cartridge, prov) = compile_cartridge_for_target(
+        in_file.path(),
+        None,
+        None,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        out_file.path(),
+    )
+    .unwrap();
 
     cartridge.verify_schema_integrity().unwrap();
     assert!(prov.bisim.bisimulation_holds);
@@ -587,8 +588,8 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         ResidualSource::ScaledPreMlp725xFallback
     );
     assert_eq!(prov.active_modes.len(), 6);
-    assert_eq!(prov.regime_source, "canonical_pocket_regime_dsl");
-    assert_eq!(prov.capture_source, "input_json");
+    assert_eq!(prov.regime_source, RegimeSource::CanonicalPocketRegimeDsl);
+    assert_eq!(prov.capture_source, CaptureSource::InputJson);
     assert_eq!(
         prov.obligation_source,
         crate::compile_v2::sources::ObligationSource::DerivedFromRowStates
@@ -629,9 +630,9 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         in_file.path(),
         Some(tmp_db.path()),
         None,
-        true,
+        SessionMutability::ReadOnly,
         &undisposed_gov,
-        true,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         out_file.path(),
     )
     .unwrap();
@@ -645,9 +646,9 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         in_file.path(),
         Some(tmp_db.path()),
         None,
-        true,
+        SessionMutability::ReadOnly,
         &explicit_gov,
-        true,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         out_file.path(),
     )
     .unwrap();
@@ -683,7 +684,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     // Falsification test: zeroing `w_down` or negating `w_down` on a compiled cartridge must
     // be rejected by `verify_wire_cartridge_bisimulation`!
     let test_activations = std::collections::BTreeMap::from([(
-        "22".to_string(),
+        LayerIndex::new(22),
         vec![
             vec![2.0, 2.2, -0.8, 0.1, 0.0, 0.0, 0.0, 0.0],
             vec![2.0, 2.2, -0.8, -0.1, 0.0, 0.0, 0.0, 0.0],
@@ -740,8 +741,8 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         falsify_in_file.path(),
         None,
         None,
-        false,
-        true,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         falsify_out_file.path(),
     )
     .unwrap();
@@ -847,7 +848,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
@@ -931,7 +932,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_steward_ask() {
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
@@ -1186,7 +1187,7 @@ fn extract_ask_interaction_mode_and_multirow_multiselect_disambiguation() {
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(2)],
     )
     .with_candidate_disambiguation(true);
@@ -1197,18 +1198,16 @@ fn extract_ask_interaction_mode_and_multirow_multiselect_disambiguation() {
     });
     tui_state.interactions.push(InteractionItem::Observation {
         turn_index: 0,
-        observation: DriverObservation {
-            event_id: "ev-read-multi".to_string(),
-            mode: Mode::Read,
-            ok: true,
-            db_version: 0,
-            table_versions: std::collections::BTreeMap::new(),
-            columns: vec![
+        observation: DriverObservation::ok_read(
+            "ev-read-multi",
+            0,
+            std::collections::BTreeMap::new(),
+            vec![
                 "campaign_id".to_string(),
                 "starter_code".to_string(),
                 "lifecycle_state".to_string(),
             ],
-            rows: vec![
+            vec![
                 vec![
                     serde_json::json!(101),
                     serde_json::json!("MATTERHORN-STARTER-7"),
@@ -1220,15 +1219,9 @@ fn extract_ask_interaction_mode_and_multirow_multiselect_disambiguation() {
                     serde_json::json!("STAGED"),
                 ],
             ],
-            rows_affected: 2,
-            message: None,
-            error: None,
-            operation: None,
-            ask_reply: None,
-            steward_auth: portia_core::StewardAuthState::NotRequired,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        },
+            None,
+            portia_core::StewardAuthState::NotRequired,
+        ),
     });
 
     let disambig_mode = tui_state
@@ -1255,7 +1248,7 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
     let mut chitchat_tui = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![TableSchemaInfo::new("alpine_levain_campaigns", vec![]).with_row_count(2)],
     )
     .with_debug_sidebar(true);
@@ -1306,7 +1299,7 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
     let mut gui_tui = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![],
     )
     .with_debug_sidebar(true);
@@ -1317,29 +1310,21 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
     });
     gui_tui.interactions.push(InteractionItem::Observation {
         turn_index: 0,
-        observation: DriverObservation {
-            event_id: "ev-read-2".to_string(),
-            mode: Mode::Read,
-            ok: true,
-            db_version: 0,
-            table_versions: std::collections::BTreeMap::new(),
-            columns: vec!["campaign_id".to_string(), "starter_code".to_string()],
-            rows: vec![
+        observation: DriverObservation::ok_read(
+            "ev-read-2",
+            0,
+            std::collections::BTreeMap::new(),
+            vec!["campaign_id".to_string(), "starter_code".to_string()],
+            vec![
                 vec![
                     serde_json::json!(101),
                     serde_json::json!("MATTERHORN-STARTER-7"),
                 ],
                 vec![serde_json::json!(102), serde_json::json!("EIGER-STARTER-3")],
             ],
-            rows_affected: 2,
-            message: None,
-            error: None,
-            operation: None,
-            ask_reply: None,
-            steward_auth: portia_core::StewardAuthState::NotRequired,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        },
+            None,
+            portia_core::StewardAuthState::NotRequired,
+        ),
     });
     gui_tui.interactions.push(InteractionItem::AssistantTurn {
         turn_index: 1,
@@ -1598,22 +1583,54 @@ fn make_test_session_event(
         plan: "test plan".to_string(),
         payload: payload.to_string(),
         action,
-        observation: DriverObservation {
-            event_id: "ev-test".to_string(),
-            mode,
-            ok,
-            db_version: 0,
-            table_versions: std::collections::BTreeMap::new(),
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected,
-            message: None,
-            error: None,
-            operation: None,
-            ask_reply: None,
-            steward_auth: portia_core::StewardAuthState::NotRequired,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
+        observation: if ok {
+            let tv = std::collections::BTreeMap::new();
+            let auth = portia_core::StewardAuthState::NotRequired;
+            match mode {
+                Mode::Probe => {
+                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), auth)
+                        .with_rows_affected(rows_affected)
+                }
+                Mode::Read => DriverObservation::ok_read(
+                    "ev-test",
+                    0,
+                    tv,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    auth,
+                )
+                .with_rows_affected(rows_affected),
+                Mode::Write => {
+                    DriverObservation::ok_write("ev-test", 0, tv, rows_affected, None, auth)
+                }
+                Mode::Ask => DriverObservation::ok_ask(
+                    "ev-test",
+                    0,
+                    tv,
+                    Vec::new(),
+                    Vec::new(),
+                    rows_affected,
+                    None,
+                    None,
+                    auth,
+                ),
+                Mode::Result | Mode::Abstain => {
+                    DriverObservation::ok_terminal("ev-test", mode, 0, tv, None, auth)
+                        .with_rows_affected(rows_affected)
+                }
+            }
+        } else {
+            DriverObservation::domain_err(
+                "ev-test",
+                mode,
+                0,
+                std::collections::BTreeMap::new(),
+                "domain_error",
+                None,
+                portia_core::StewardAuthState::NotRequired,
+            )
+            .with_rows_affected(rows_affected)
         },
         ask_interaction_mode: None,
     }
@@ -1772,7 +1789,7 @@ fn stateful_multi_prompt_turn_sequence_preserves_model_context_until_explicit_re
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_steward_policy_columns(["policy_decision"]);
@@ -1924,6 +1941,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
     // Verify Prompt 1 prefilled a clean `<|im_start|>user\nInspect wallet 101.<|im_end|>\n` (zero upfront [Table ...] dump):
     let first_user_prefill = logged_reqs[reset_indices[0] + 1]["text"].as_str().unwrap();
+    assert!(!first_user_prefill.contains("[Table \"wallets\""));
     assert!(!first_user_prefill.contains("[Table `wallets`"));
     assert!(first_user_prefill.contains("Inspect wallet 101."));
 
@@ -2099,9 +2117,15 @@ for line in sys.stdin:
         serde_json::to_string_pretty(&bad_input).unwrap(),
     )
     .unwrap();
-    let compile_err =
-        compile_cartridge_for_target(tmp_in.path(), None, None, true, true, tmp_out.path())
-            .unwrap_err();
+    let compile_err = compile_cartridge_for_target(
+        tmp_in.path(),
+        None,
+        None,
+        SessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        tmp_out.path(),
+    )
+    .unwrap_err();
     assert!(compile_err
         .to_string()
         .contains("targets ModePayload:Write which is excluded by specialized active_modes"));
@@ -2133,8 +2157,8 @@ for line in sys.stdin:
         states_in.path(),
         None,
         Some(reg_file_a.path()),
-        true,
-        true,
+        SessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         out_a.path(),
     )
     .unwrap();
@@ -2142,8 +2166,8 @@ for line in sys.stdin:
         states_in.path(),
         None,
         Some(reg_file_b.path()),
-        true,
-        true,
+        SessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         out_b.path(),
     )
     .unwrap();
@@ -2201,8 +2225,8 @@ for line in sys.stdin:
         tmp_in.path(),
         None,
         Some(reg_file_a.path()),
-        false,
-        true,
+        SessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
         tmp_out.path(),
     )
     .unwrap_err();
@@ -2240,7 +2264,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_steward_policy_columns(["policy_decision"]);
@@ -2309,7 +2333,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
     let mut tui_state = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         vec![],
     )
     .with_steward_policy_columns(["policy_decision"])
@@ -2321,18 +2345,16 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         "update the campaign",
         vec![],
     );
-    let mixed_obs = DriverObservation {
-        event_id: "evt-0001".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 0,
-        table_versions: std::collections::BTreeMap::new(),
-        columns: vec![
+    let mixed_obs = DriverObservation::ok_read(
+        "evt-0001",
+        0,
+        std::collections::BTreeMap::new(),
+        vec![
             "campaign_id".to_string(),
             "bakery_house".to_string(),
             "policy_decision".to_string(),
         ],
-        rows: vec![
+        vec![
             vec![
                 serde_json::json!(101),
                 serde_json::json!("MATTERHORN-STARTER-7"),
@@ -2344,17 +2366,11 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
                 serde_json::json!("ASK"),
             ],
         ],
-        rows_affected: 2,
-        message: None,
-        error: None,
-        operation: Some(crate::driver::ObservationOperation::SqlRead(
+        Some(crate::driver::ObservationOperation::SqlRead(
             crate::driver::ReadPurpose::Candidate,
         )),
-        ask_reply: None,
-        steward_auth: portia_core::StewardAuthState::NotRequired,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+        portia_core::StewardAuthState::NotRequired,
+    );
     tui_state.record_observation(
         0,
         portia_core::RouteTag::ToDatabase,
@@ -2369,33 +2385,25 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
             "expected MultiSelect when multi-row scan has mixed ALLOW/ASK policies, got {mode_after_mixed:?}"
         );
 
-    let single_ask_obs = DriverObservation {
-        event_id: "evt-0002".to_string(),
-        mode: Mode::Read,
-        ok: true,
-        db_version: 0,
-        table_versions: std::collections::BTreeMap::new(),
-        columns: vec![
+    let single_ask_obs = DriverObservation::ok_read(
+        "evt-0002",
+        0,
+        std::collections::BTreeMap::new(),
+        vec![
             "campaign_id".to_string(),
             "bakery_house".to_string(),
             "policy_decision".to_string(),
         ],
-        rows: vec![vec![
+        vec![vec![
             serde_json::json!(102),
             serde_json::json!("MATTERHORN-STARTER-7"),
             serde_json::json!("ASK"),
         ]],
-        rows_affected: 1,
-        message: None,
-        error: None,
-        operation: Some(crate::driver::ObservationOperation::SqlRead(
+        Some(crate::driver::ObservationOperation::SqlRead(
             crate::driver::ReadPurpose::Candidate,
         )),
-        ask_reply: None,
-        steward_auth: portia_core::StewardAuthState::PendingAsk,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+        portia_core::StewardAuthState::PendingAsk,
+    );
     tui_state.record_observation(
         1,
         portia_core::RouteTag::ToDatabase,
@@ -2422,25 +2430,17 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         "update campaign 102 without reading first",
         vec![],
     );
-    let write_rollback_obs = DriverObservation {
-        event_id: "evt-0003".to_string(),
-        mode: Mode::Write,
-        ok: false,
-        db_version: 0,
-        table_versions: std::collections::BTreeMap::new(),
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 0,
-        message: None,
-        error: Some("StewardAuthorizationViolation: mutated ASK row without ALLOW".to_string()),
-        operation: Some(crate::driver::ObservationOperation::SqlWrite(
+    let write_rollback_obs = DriverObservation::domain_err(
+        "evt-0003",
+        Mode::Write,
+        0,
+        std::collections::BTreeMap::new(),
+        "StewardAuthorizationViolation: mutated ASK row without ALLOW",
+        Some(crate::driver::ObservationOperation::SqlWrite(
             portia_sql::SqlWriteOp::Update,
         )),
-        ask_reply: None,
-        steward_auth: portia_core::StewardAuthState::PendingAsk,
-        is_chat_continuation: false,
-        execution_limit_hit: None,
-    };
+        portia_core::StewardAuthState::PendingAsk,
+    );
     tui_state.record_observation(
         3,
         portia_core::RouteTag::ToDatabase,
@@ -2525,7 +2525,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     let mut tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_steward_policy_columns(["policy_decision"])
@@ -2679,7 +2679,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
     let mut tui_state = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_steward_policy_columns(["policy_decision"])
@@ -2865,7 +2865,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
     let mut tui_gui = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge.json",
+        "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
@@ -3000,7 +3000,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     // 1. Model-aware default cartridge labels across Qwen3.5 dense scale ladder (init-time `--model` / `--cartridge`):
     assert_eq!(
         resolve_default_cartridge_label_for_model("0.8b", None),
-        "portia_v3_unified_cartridge.json (default)"
+        "portia_v3_unified_cartridge_08b.json (default)"
     );
     assert_eq!(
         resolve_default_cartridge_label_for_model("0.8b-base", None),

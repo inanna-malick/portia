@@ -2,8 +2,11 @@
 //! re-verification (`compile_v2::scale_tests_multiscale`).
 
 use super::*;
-use crate::compile::{verify_wire_cartridge_bisimulation, SchemaGovernanceColumns};
+use crate::compile::{
+    verify_wire_cartridge_bisimulation, SchemaGovernanceColumns, TargetReadoutPolicy,
+};
 use portia_compiler::wire::WireCartridgeManifestJson;
+use portia_sql::SessionMutability;
 
 /// Target widths of the next (`80 GB` RunPod) compile milestone and their `Qwen3.5` trunk widths.
 const MULTISCALE_TRUNKS: [(usize, usize); 2] = [(2048, 6144), (2560, 9216)];
@@ -21,9 +24,9 @@ fn compile_v2_multiscale_episode_reverifies_from_the_written_manifest() {
             &in_path,
             None,
             None,
-            false,
+            SessionMutability::ReadWrite,
             &SchemaGovernanceColumns::default(),
-            false,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
             &out_path,
         )
         .unwrap_or_else(|e| panic!("d = {d} episode must compile: {e}"));
@@ -61,9 +64,9 @@ fn compile_v2_multiscale_episode_reverifies_from_the_written_manifest() {
             &in_path,
             None,
             None,
-            false,
+            SessionMutability::ReadWrite,
             &SchemaGovernanceColumns::default(),
-            false,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
         )
         .expect("prepare inputs");
         let mut lowered = geometry::build_v2_intent_and_geometry(&prep).expect("lower geometry");
@@ -107,9 +110,9 @@ fn compile_v2_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
         &wide_path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &gov,
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("wide_out.json"),
     )
     .expect_err("omitted base_intermediate_size at d = 2048 must fail closed");
@@ -126,9 +129,9 @@ fn compile_v2_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
         &narrow_path,
         None,
         None,
-        false,
+        SessionMutability::ReadWrite,
         &gov,
-        false,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("narrow_out.json"),
     )
     .expect("d = 1024 may use the 0.8B default tables");

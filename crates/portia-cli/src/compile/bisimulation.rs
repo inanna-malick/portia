@@ -77,7 +77,8 @@ pub fn verify_wire_cartridge_bisimulation(
     let mut all_layers_have_observed_residuals = true;
 
     for spec in obligations {
-        if !capture.has_observed_residuals(spec.layer) {
+        let layer_idx = LayerIndex::new(spec.layer);
+        if !capture.has_observed_residuals(layer_idx) {
             all_layers_have_observed_residuals = false;
         }
         if spec.v_target.len() != d {
@@ -90,7 +91,6 @@ pub fn verify_wire_cartridge_bisimulation(
         let norm_bank_key = spec.mount.wire_key().to_string();
         let mount_policy = spec.mount.policy();
         let (abs_lo, abs_hi) = spec.resolve_physical_slot_bounds(base_inter, cap)?;
-        let layer_idx = LayerIndex::new(spec.layer);
 
         let (source_key, target_entries) = match mount_policy {
             MountPolicy::PermanentStatic => {
@@ -155,12 +155,12 @@ pub fn verify_wire_cartridge_bisimulation(
 
         let pos_pre = StateMatrix::from_rows(
             "pos_pre",
-            &capture.extract_pre_mlp_rows(spec.layer, &spec.positive_prompt_indices)?,
+            &capture.extract_pre_mlp_rows(layer_idx, &spec.positive_prompt_indices)?,
         )?
         .quantize_bf16();
         let pos_res = StateMatrix::from_rows(
             "pos_res",
-            &capture.extract_residual_rows(spec.layer, &spec.positive_prompt_indices)?,
+            &capture.extract_residual_rows(layer_idx, &spec.positive_prompt_indices)?,
         )?;
 
         let mut all_neg_indices = spec.negative_prompt_indices.clone();
@@ -171,7 +171,7 @@ pub fn verify_wire_cartridge_bisimulation(
         }
         let neg_pre = StateMatrix::from_rows(
             "neg_pre",
-            &capture.extract_pre_mlp_rows(spec.layer, &all_neg_indices)?,
+            &capture.extract_pre_mlp_rows(layer_idx, &all_neg_indices)?,
         )?
         .quantize_bf16();
 

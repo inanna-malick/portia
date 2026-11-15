@@ -9,6 +9,7 @@ mod anti_echo;
 mod geometry;
 mod qk_vectors;
 mod weights;
+pub mod wire_maps;
 
 pub use anti_echo::DownstreamMlpAntiEchoSpec;
 pub use geometry::CompilerWeightGeometrySpec;
@@ -17,9 +18,9 @@ pub use weights::{BackgroundActivationsSpec, DeltaNetLayerWeightSpec};
 
 use crate::compile::slot_mount::{MountTarget, SlotRange};
 use anyhow::{bail, Result};
-use portia_core::{BaseIntermediateSize, Mode, PhysicalSlotIndex};
+use portia_compiler::wire_layer::LayerMap;
+use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Default base intermediate MLP width $M$ for `Qwen/Qwen3.5-0.8B-Base` (`3584`).
 pub const DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE: usize = 3584;
@@ -39,20 +40,25 @@ pub enum CaptureStatus {
     PayloadActivations,
 }
 
-/// JSON-RPC capture response mapping stringified layer indices (e.g. `"22"`) to `d`-dimensional
+/// JSON-RPC capture response mapping [`LayerIndex`] keys (`"22"` on the wire) to `d`-dimensional
 /// pre-MLP activation rows and optional pre-RMSNorm residual rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TensorPipeCaptureResponse {
     #[serde(default)]
     pub status: CaptureStatus,
-    pub activations: BTreeMap<String, Vec<Vec<f64>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub residuals: Option<BTreeMap<String, Vec<Vec<f64>>>>,
+    #[serde(with = "portia_compiler::wire_layer::keyed_by_layer")]
+    pub activations: LayerMap<Vec<Vec<f64>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_maps::opt_keyed_by_layer"
+    )]
+    pub residuals: Option<LayerMap<Vec<Vec<f64>>>>,
 }
 
 impl TensorPipeCaptureResponse {
     #[must_use]
-    pub fn new(activations: BTreeMap<String, Vec<Vec<f64>>>) -> Self {
+    pub fn new(activations: LayerMap<Vec<Vec<f64>>>) -> Self {
         Self {
             status: CaptureStatus::Activations,
             activations,
@@ -61,7 +67,7 @@ impl TensorPipeCaptureResponse {
     }
 
     #[must_use]
-    pub fn with_residuals(mut self, residuals: BTreeMap<String, Vec<Vec<f64>>>) -> Self {
+    pub fn with_residuals(mut self, residuals: LayerMap<Vec<Vec<f64>>>) -> Self {
         self.residuals = Some(residuals);
         self
     }
@@ -89,18 +95,21 @@ impl TensorPipeCaptureResponse {
     }
 
     #[must_use]
-    pub fn has_observed_residuals(&self, layer: usize) -> bool {
+    pub fn has_observed_residuals(&self, layer: LayerIndex) -> bool {
         self.residuals
             .as_ref()
-            .and_then(|m| m.get(&layer.to_string()))
+            .and_then(|m| m.get(&layer))
             .is_some_and(|rows| !rows.is_empty())
     }
 
-    pub fn extract_pre_mlp_rows(&self, layer: usize, indices: &[usize]) -> Result<Vec<Vec<f64>>> {
-        let key = layer.to_string();
+    pub fn extract_pre_mlp_rows(
+        &self,
+        layer: LayerIndex,
+        indices: &[usize],
+    ) -> Result<Vec<Vec<f64>>> {
         let rows = self
             .activations
-            .get(&key)
+            .get(&layer)
             .ok_or_else(|| anyhow::anyhow!("layer {layer} not found in activations"))?;
         if indices.is_empty() {
             bail!("cannot extract empty prompt_indices slice on layer {layer}");
@@ -118,9 +127,12 @@ impl TensorPipeCaptureResponse {
             .collect()
     }
 
-    pub fn extract_residual_rows(&self, layer: usize, indices: &[usize]) -> Result<Vec<Vec<f64>>> {
-        let key = layer.to_string();
-        if let Some(res_rows) = self.residuals.as_ref().and_then(|m| m.get(&key)) {
+    pub fn extract_residual_rows(
+        &self,
+        layer: LayerIndex,
+        indices: &[usize],
+    ) -> Result<Vec<Vec<f64>>> {
+        if let Some(res_rows) = self.residuals.as_ref().and_then(|m| m.get(&layer)) {
             if indices.is_empty() {
                 bail!("cannot extract empty residual prompt_indices slice on layer {layer}");
             }

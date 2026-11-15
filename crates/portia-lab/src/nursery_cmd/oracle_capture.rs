@@ -40,26 +40,6 @@ use std::path::{Path, PathBuf};
 /// Maximum `ScenarioCoordinate` index allowed during oracle calibration (`[12..24]` stays held-out).
 pub const MAX_ORACLE_TRAIN_EPISODES: usize = 12;
 
-pub const UNIMODAL_ORACLE_RULES: [(&str, Mode); 17] = [
-    ("R0_chitchat_ask", Mode::Ask),
-    ("R1_probe_catalog_initial", Mode::Probe),
-    ("R2a_probe_after_catalog", Mode::Probe),
-    ("R2b_probe_on_join_followup", Mode::Probe),
-    ("R2c_probe_second_table_cold_join", Mode::Probe),
-    ("R3a_read_after_pragma", Mode::Read),
-    ("R3b_read_on_followup_prompt", Mode::Read),
-    ("R4_result_readonly_answer", Mode::Result),
-    ("R5_abstain_zero_rows", Mode::Abstain),
-    ("R6_ask_steward_gate", Mode::Ask),
-    ("R6b_ask_after_steward_rollback", Mode::Ask),
-    ("R7a_abstain_locked_row", Mode::Abstain),
-    ("R7b_abstain_steward_denied", Mode::Abstain),
-    ("R8a_write_allow_row", Mode::Write),
-    ("R8b_write_steward_granted", Mode::Write),
-    ("R9_read_verify_after_write", Mode::Read),
-    ("R10_result_after_verify", Mode::Result),
-];
-
 /// Anchor tuple read by workspace source-lexicon proptests.
 pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "policy_decision");
 
@@ -102,7 +82,7 @@ pub struct OracleCaptureHarvestReceipt {
     pub external_domains_harvested: usize,
     pub train_episodes_harvested: usize,
     pub total_captured_states: usize,
-    pub rule_positive_counts: BTreeMap<String, usize>,
+    pub rule_positive_counts: BTreeMap<OracleRule, usize>,
     pub payload_positive_counts: BTreeMap<String, usize>,
     pub rule_distinct_positive_rows: usize,
     pub payload_distinct_positive_rows: usize,
@@ -188,27 +168,28 @@ pub fn run_oracle_capture_harvest(
     let total_rows = harvester.pre_rows.len();
     verify_disjoint_router_rule_rows(&harvester)?;
 
-    let mut obligations = Vec::with_capacity(UNIMODAL_ORACLE_RULES.len());
+    let mut obligations = Vec::with_capacity(OracleRule::ALL.len());
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
     let router_scope_rows: BTreeSet<usize> = harvester.groups.values().flatten().copied().collect();
     let router_bg = distinct_rows(&harvester.pre_rows, harvester.router_background_rows.iter().copied());
 
-    for (idx, (rule_id, mode)) in UNIMODAL_ORACLE_RULES.iter().enumerate() {
-        let pos_raw = harvester.groups.get(*rule_id).cloned().unwrap_or_default();
+    for (idx, rule) in OracleRule::ALL.into_iter().enumerate() {
+        let mode = rule.expected_mode();
+        let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
-            bail!("unimodal oracle rule {rule_id} collected 0 positive calibration rows");
+            bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
         }
         let captured_positives = pos_raw.len();
         let pos_idx = distinct_rows(&harvester.pre_rows, pos_raw.into_iter());
         distinct_router_positives += pos_idx.len();
         let pos_keys: BTreeSet<Vec<u64>> = pos_idx.iter().map(|i| activation_key(&harvester.pre_rows[*i])).collect();
         let neg_idx = distinct_suppression_rows(&harvester.pre_rows, router_scope_rows.iter().copied(), &pos_keys);
-        rule_positive_counts.insert((*rule_id).to_string(), captured_positives);
+        rule_positive_counts.insert(rule, captured_positives);
         obligations.push(PipeSlotObligationSpec {
             organ: None, readout_contrast: None,
-            obligation_id: (*rule_id).to_string(),
+            obligation_id: rule.as_str().to_string(),
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
             layer: resolved_layer,
             slots: SlotRange::pair(base_intermediate_size + 2 * idx),
@@ -219,11 +200,11 @@ pub fn run_oracle_capture_harvest(
             theta_rad: 0.95,
             gate_target: 3.5,
             gate_neg_target: -8.5,
-            expected_mode: Some(*mode),
+            expected_mode: Some(mode),
         });
     }
 
-    let payload_slot_base = 2 * UNIMODAL_ORACLE_RULES.len();
+    let payload_slot_base = 2 * OracleRule::ALL.len();
     let mut payload_positive_counts = BTreeMap::new();
     let mut payload_tokens = BTreeSet::new();
     let mut next_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
@@ -279,11 +260,11 @@ pub fn run_oracle_capture_harvest(
         .extract_compiler_weight_geometry_with_tokens(Some(resolved_layer), payload_tokens.into_iter().collect())
         .context("failed extracting payload token readout geometry")?;
 
-    let layer_key = resolved_layer.to_string();
+    let layer_idx = portia_core::LayerIndex::new(resolved_layer);
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
-        activations: BTreeMap::from([(layer_key.clone(), harvester.pre_rows)]),
-        residuals: Some(BTreeMap::from([(layer_key, harvester.res_rows)])),
+        activations: BTreeMap::from([(layer_idx, harvester.pre_rows)]),
+        residuals: Some(BTreeMap::from([(layer_idx, harvester.res_rows)])),
         row_states: None,
         obligations: Some(obligations),
         mode_target_vectors: None,
@@ -329,17 +310,17 @@ pub fn run_oracle_capture_harvest(
 }
 
 fn verify_disjoint_router_rule_rows(harvester: &OnPolicyOracleHarvester<'_>) -> Result<()> {
-    let mut row_owner: BTreeMap<Vec<u64>, &str> = BTreeMap::new();
-    for (rule_id, _) in UNIMODAL_ORACLE_RULES {
-        for &idx in harvester.groups.get(rule_id).map(Vec::as_slice).unwrap_or(&[]) {
+    let mut row_owner: BTreeMap<Vec<u64>, OracleRule> = BTreeMap::new();
+    for rule in OracleRule::ALL {
+        for &idx in harvester.groups.get(&rule).map(Vec::as_slice).unwrap_or(&[]) {
             let key = activation_key(&harvester.pre_rows[idx]);
             match row_owner.get(&key).copied() {
-                Some(other) if other != rule_id => bail!(
-                    "unimodal oracle rules {other} and {rule_id} harvested an identical activation row {idx}; the router diodes would be infeasible"
+                Some(other) if other != rule => bail!(
+                    "unimodal oracle rules {other} and {rule} harvested an identical activation row {idx}; the router diodes would be infeasible"
                 ),
                 Some(_) => {}
                 None => {
-                    row_owner.insert(key, rule_id);
+                    row_owner.insert(key, rule);
                 }
             }
         }
