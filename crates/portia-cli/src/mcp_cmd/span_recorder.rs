@@ -4,6 +4,7 @@
 //! `Prefill:ToolObs`, and `Base` spans alongside optional pre-MLP activation L2 norms.
 
 use super::subagent::ManagedSqlSubagent;
+use super::types::CapturedSpanSample;
 use crate::driver::DriverObservation;
 use crate::tui::state::ContextSpanKind;
 use crate::tui::InteractionItem;
@@ -25,14 +26,7 @@ pub(super) fn record_unique_bank(banks: &mut Vec<String>, bank: CartridgeBank) {
 impl ManagedSqlSubagent {
     #[must_use]
     pub fn resolve_prefill_bank(&self, seg: PrefillSegmentKind) -> CartridgeBank {
-        let preferred = CartridgeBank::PrefillSegment(seg);
-        if self.unpatched_trunk {
-            CartridgeBank::Base
-        } else if self.has_loaded_manifest_file {
-            self.worker.resolve_runtime_bank(preferred)
-        } else {
-            preferred
-        }
+        self.worker.mounted_cartridge().resolve_prefill_bank(seg)
     }
 
     pub fn drain_captured_l2_norms(&mut self) -> Vec<f64> {
@@ -68,14 +62,15 @@ impl ManagedSqlSubagent {
             raw_text,
             token_ids,
         );
-        self.span_phase_banks.push(phase_bank);
-        self.span_captured_norms.push(captured_norms);
+        self.captured_spans.push(CapturedSpanSample {
+            phase_bank,
+            captured_norms,
+        });
     }
 
     pub fn clear_kv_tracking(&mut self) {
         self.tui_state.reset_kv_window_tracking();
-        self.span_phase_banks.clear();
-        self.span_captured_norms.clear();
+        self.captured_spans.clear();
     }
 
     #[must_use]
@@ -242,19 +237,17 @@ impl ManagedSqlSubagent {
                 RelayPhase::PayloadBody => span.consumer_bank,
                 RelayPhase::TurnComplete => CartridgeBank::Base,
             };
-            let actual_mounted = if self.unpatched_trunk {
-                CartridgeBank::Base
-            } else {
-                match span.phase {
-                    RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => {
-                        CartridgeBank::OrientTrunk
-                    }
-                    RelayPhase::PostModePrefill | RelayPhase::PlanBody => self
-                        .worker
-                        .resolve_runtime_bank(CartridgeBank::ModePlan(turn.mode)),
-                    RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody => span.consumer_bank,
-                    RelayPhase::TurnComplete => CartridgeBank::Base,
+            let actual_mounted = match span.phase {
+                RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => {
+                    self.worker.resolve_runtime_bank(CartridgeBank::OrientTrunk)
                 }
+                RelayPhase::PostModePrefill | RelayPhase::PlanBody => self
+                    .worker
+                    .resolve_runtime_bank(CartridgeBank::ModePlan(turn.mode)),
+                RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody => {
+                    self.worker.resolve_runtime_bank(span.consumer_bank)
+                }
+                RelayPhase::TurnComplete => CartridgeBank::Base,
             };
             record_unique_bank(mounted_banks, actual_mounted);
             let norms = if idx == last_idx {

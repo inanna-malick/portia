@@ -43,12 +43,7 @@ where
                 .with_context(|| format!("failed executing setup_sql batch: {stmt}"))?;
         }
     }
-    let driver_conn = rusqlite::Connection::open(temp_db.path())
-        .context("failed opening LiveSqliteDailyDriver SQLite connection")?;
-    driver_conn
-        .execute_batch("PRAGMA foreign_keys = ON;")
-        .context("failed enabling PRAGMA foreign_keys on driver connection")?;
-    let mut driver = LiveSqliteDailyDriver::from_connection(driver_conn, 1_000)
+    let mut driver = LiveSqliteDailyDriver::open(temp_db.path(), 1_000)
         .context("failed constructing LiveSqliteDailyDriver for SqlSteward episode")?
         .with_steward_policy_columns(["policy_decision", "steward_policy"]);
 

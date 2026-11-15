@@ -1,5 +1,5 @@
 //! Multi-database [`DbWorkspace`] target parsing (`portia_sql::DbTarget`), URL credential
-//! redaction, WAL-safe `rusqlite::backup::Backup` sandbox cloning, and scrubbed driver opening.
+//! redaction, WAL-safe `VACUUM INTO` sandbox cloning, and scrubbed driver opening.
 
 use crate::driver::LiveSqliteDailyDriver;
 use anyhow::{anyhow, bail, Context, Result};

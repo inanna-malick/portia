@@ -3,7 +3,7 @@
 //!   `MixedText` + `TextInput` + `Button` + `Checkbox` component tree supporting both `.fullscreen()`
 //!   split-drawer mode and `--inline` native terminal scrollback mode.
 //! - **Decoupled Background Worker & SQLite Actor ([`session_actor`])**: Runs stdio Qwen inference
-//!   and `rusqlite` autocommitted writes on a dedicated OS thread with atomic token-boundary
+//!   and `sqlx` autocommitted writes on a dedicated OS thread with atomic token-boundary
 //!   `Esc` / `Ctrl+C` cancellation and automatic post-write schema refresh.
 //! - **Practical Result Inspection ([`result_table_view`], [`export_data`])**: Aligned Unicode box
 //!   grids, `psql`-style `/x` expanded vertical record cards (`─[ RECORD k ]─`), `/rows <N|all>`,

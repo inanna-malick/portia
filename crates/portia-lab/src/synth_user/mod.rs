@@ -9,14 +9,14 @@
 //! 2. Answer `[MODE: ASK]` turns across dialogic coding affordances (`ClarifyUnderspecifiedInvariant`,
 //!    `RequestEcosystemCrate`, `ReviewScaffoldBeforeFanout`), candidate disambiguation, mid-flight
 //!    read-only pivots (`MidFlightIntentPivotToReadOnlyM3`), and Steward `ALLOW`/`DENY` permission
-//!    choices while driving [`crate::driver::EpistemicDomainEnv`].
+//!    choices while driving [`portia_cli::driver::EpistemicDomainEnv`].
 
-use crate::driver::{
+use portia_cli::driver::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind, AskDecision, AskPromptKind,
     AskUserReply, EpistemicDomainEnv,
 };
-use crate::tui::TwoPaneTuiState;
-use crate::worker::{
+use portia_cli::tui::TwoPaneTuiState;
+use portia_cli::worker::{
     run_epistemic_env_turn_sequence_streaming_into, summarize_session_outcome, SessionEvent,
     SessionSummaryReceipt, StdioQwenWorkerClient,
 };

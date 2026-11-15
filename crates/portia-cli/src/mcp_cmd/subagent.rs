@@ -1,25 +1,22 @@
 //! Stateful `ManagedSqlSubagent` lifecycle, multi-DB [`DbWorkspace`] binding, and warm-KV reset.
 
 use super::types::{
-    DbWorkspace, McpServerCliArgs, SpawnSubagentArgs, SubagentRunState, SubagentSpawnReceipt,
+    CapturedSpanSample, CartridgeSelection, DbWorkspace, McpServerCliArgs, SpawnSubagentArgs,
+    SubagentId, SubagentRunState, SubagentSpawnReceipt,
 };
 use super::workspace::resolve_workspace_and_open_driver;
 use crate::driver::{EpistemicDomainEnv, LiveSqliteDailyDriver};
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::spawn_configured_worker;
 use crate::tui::TwoPaneTuiState;
-use crate::worker::{
-    is_unpatched_base_cartridge_sentinel, resolve_default_cartridge_label_for_model,
-    StdioQwenWorkerClient,
-};
+use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
-use portia_core::CartridgeBank;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One stateful Portia SQL subagent owned by the MCP server's fleet table.
 pub struct ManagedSqlSubagent {
-    pub agent_id: String,
+    pub agent_id: SubagentId,
     pub label: String,
     pub workspace: DbWorkspace,
     pub driver: LiveSqliteDailyDriver,
@@ -29,16 +26,14 @@ pub struct ManagedSqlSubagent {
     pub default_max_turns: usize,
     pub task_count: usize,
     pub needs_session_reset: bool,
-    pub unpatched_trunk: bool,
-    pub has_loaded_manifest_file: bool,
-    pub span_phase_banks: Vec<CartridgeBank>,
-    pub span_captured_norms: Vec<Vec<f64>>,
+    pub cartridge_selection: CartridgeSelection,
+    pub captured_spans: Vec<CapturedSpanSample>,
 }
 
 impl ManagedSqlSubagent {
     /// Spawn a warm worker + open `LiveSqliteDailyDriver` across local SQLite, `:memory:`, or URL targets.
     pub fn spawn(
-        agent_id: String,
+        agent_id: SubagentId,
         args: SpawnSubagentArgs,
         defaults: &McpServerCliArgs,
     ) -> Result<(Self, SubagentSpawnReceipt)> {
@@ -71,12 +66,11 @@ impl ManagedSqlSubagent {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| defaults.default_cartridge.clone());
-        let unpatched_trunk = cartridge_path_buf
-            .as_deref()
-            .is_some_and(is_unpatched_base_cartridge_sentinel);
+        let cartridge_selection =
+            CartridgeSelection::from_optional_path(cartridge_path_buf.as_deref());
         let cart_label = resolve_default_cartridge_label_for_model(
             &normalized_model,
-            cartridge_path_buf.as_deref(),
+            cartridge_selection.as_optional_path(),
         );
         let tables = driver.inspect_schema()?;
         let working_db_display = workspace.working_db_display();
@@ -98,18 +92,20 @@ impl ManagedSqlSubagent {
         };
         let mut worker = spawn_configured_worker(
             &normalized_model,
-            cartridge_path_buf.as_deref(),
+            cartridge_selection.as_optional_path(),
             defaults.worker_cmd.as_deref(),
             &tui_state.cartridge_label,
             read_only,
             &launch_opts,
         )?;
-        let mut has_loaded_manifest_file = defaults.worker_cmd.is_none() && !unpatched_trunk;
-        if let Some(ref cart_path) = cartridge_path_buf {
-            if !unpatched_trunk {
-                worker.load_manifest_from_cartridge_path(cart_path)?;
-                has_loaded_manifest_file = true;
+        match &cartridge_selection {
+            CartridgeSelection::UnpatchedBase => {
+                worker.load_manifest_from_cartridge_path(Path::new("none"))?;
             }
+            CartridgeSelection::ExplicitManifest(cart_path) => {
+                worker.load_manifest_from_cartridge_path(cart_path)?;
+            }
+            CartridgeSelection::DefaultForModel => {}
         }
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer));
@@ -119,7 +115,7 @@ impl ManagedSqlSubagent {
             .label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| agent_id.clone());
+            .unwrap_or_else(|| agent_id.as_str().to_string());
 
         let receipt = SubagentSpawnReceipt {
             agent_id: agent_id.clone(),
@@ -145,10 +141,8 @@ impl ManagedSqlSubagent {
             default_max_turns: max_turns,
             task_count: 0,
             needs_session_reset: true,
-            unpatched_trunk,
-            has_loaded_manifest_file,
-            span_phase_banks: Vec::new(),
-            span_captured_norms: Vec::new(),
+            cartridge_selection,
+            captured_spans: Vec::new(),
         };
         Ok((subagent, receipt))
     }

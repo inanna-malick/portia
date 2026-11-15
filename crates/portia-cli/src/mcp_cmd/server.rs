@@ -13,6 +13,7 @@ use super::protocol::{
 use super::subagent::ManagedSqlSubagent;
 use super::types::{
     AgentIdArgs, DumpContextWindowArgs, McpServerCliArgs, MessageSubagentArgs, SpawnSubagentArgs,
+    SubagentId,
 };
 use anyhow::Result;
 use serde::Deserialize;
@@ -79,7 +80,7 @@ impl McpToolInvocation {
 pub struct McpFleetServer {
     defaults: McpServerCliArgs,
     next_agent_seq: u64,
-    fleet: BTreeMap<String, ManagedSqlSubagent>,
+    fleet: BTreeMap<SubagentId, ManagedSqlSubagent>,
 }
 
 impl Drop for McpFleetServer {
@@ -99,7 +100,7 @@ impl McpFleetServer {
     }
 
     pub fn shutdown_all(&mut self) {
-        let keys: Vec<String> = self.fleet.keys().cloned().collect();
+        let keys: Vec<SubagentId> = self.fleet.keys().cloned().collect();
         for key in keys {
             if let Some(mut sub) = self.fleet.remove(&key) {
                 sub.shutdown();
@@ -200,7 +201,7 @@ impl McpFleetServer {
     fn execute_tool_invocation(&mut self, call: McpToolInvocation) -> Result<Value> {
         match call {
             McpToolInvocation::SpawnSubagent(args) => {
-                let agent_id = format!("agent-{}", self.next_agent_seq);
+                let agent_id = SubagentId::new(format!("agent-{}", self.next_agent_seq));
                 let (subagent, receipt) =
                     ManagedSqlSubagent::spawn(agent_id.clone(), args, &self.defaults)?;
                 self.next_agent_seq += 1;
@@ -209,13 +210,13 @@ impl McpFleetServer {
             }
             McpToolInvocation::MessageSubagent(args) => {
                 let subagent = self.fleet.get_mut(&args.agent_id).ok_or_else(|| {
-                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id)
+                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id.as_str())
                 })?;
                 subagent.send_message(args)
             }
             McpToolInvocation::DumpContextWindow(args) => {
                 let subagent = self.fleet.get(&args.agent_id).ok_or_else(|| {
-                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id)
+                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id.as_str())
                 })?;
                 subagent.dump_context_window(
                     args.include_token_ids.unwrap_or(false),
@@ -235,13 +236,13 @@ impl McpFleetServer {
             }
             McpToolInvocation::ResetSubagent(args) => {
                 let subagent = self.fleet.get_mut(&args.agent_id).ok_or_else(|| {
-                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id)
+                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id.as_str())
                 })?;
                 subagent.reset_session_context()
             }
             McpToolInvocation::KillSubagent(args) => {
                 let mut subagent = self.fleet.remove(&args.agent_id).ok_or_else(|| {
-                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id)
+                    anyhow::anyhow!("unknown subagent agent_id {:?}", args.agent_id.as_str())
                 })?;
                 subagent.shutdown();
                 let isolated_cleaned = subagent.workspace.is_isolated_copy();

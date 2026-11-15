@@ -1171,8 +1171,8 @@ fn unpruned_full_3_pow_d_tree_and_parallel_luna_concurrency_preserve_determinist
 
 #[test]
 fn oracle_capture_harvest_drives_real_rusqlite_over_stdio_and_compiles_bisimulation_verified() {
-    use crate::compile::compile_cartridge_for_target;
-    use crate::worker::{resolve_default_worker_argv, validate_explicit_cartridge_path};
+    use portia_cli::compile::compile_cartridge_for_target;
+    use portia_cli::worker::{resolve_default_worker_argv, validate_explicit_cartridge_path};
 
     // 1. Verify `"none"` sentinel passes explicit cartridge validation & forwards `--cartridge-json none`:
     validate_explicit_cartridge_path(Path::new("none"))
@@ -1631,7 +1631,7 @@ for raw_line in sys.stdin:
 /// name is collected. Calibration side: every calibration database the oracle harvester can build is
 /// opened for real (`open_external_domain_driver`, `open_train_episode_driver` for each of the 12
 /// training coordinates, `open_wide_calibration_driver` for each wide shape) and its live schema is
-/// dumped from `sqlite_master` / `PRAGMA table_info`.
+/// dumped via `inspect_schema_metadata()`.
 #[test]
 fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision() {
     use crate::nursery_cmd::oracle_capture::{
@@ -1660,34 +1660,15 @@ fn calibration_and_eval_fixture_name_lexicons_intersect_only_on_policy_decision(
 
     let mut eval_names: BTreeSet<String> = BTreeSet::new();
     for path in &fixture_paths {
-        let uri = format!("file:{}?mode=ro", path.display());
-        let conn = rusqlite::Connection::open_with_flags(
-            uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .expect("open eval fixture read-only");
-        let tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;")
-            .expect("prepare sqlite_master")
-            .query_map([], |r| r.get::<_, String>(0))
-            .expect("query sqlite_master")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("collect table names");
-        for table in tables {
-            eval_names.insert(table.to_lowercase());
-            let mut stmt = conn
-                .prepare(&format!(
-                    "PRAGMA table_info(\"{}\");",
-                    table.replace('"', "\"\"")
-                ))
-                .expect("prepare table_info");
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .expect("query table_info")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("collect column names");
-            for col in cols {
-                eval_names.insert(col.to_lowercase());
+        let eval_drv =
+            LiveSqliteDailyDriver::open_read_only(path).expect("open eval fixture read-only");
+        for table in eval_drv
+            .inspect_schema_metadata()
+            .expect("eval fixture schema")
+        {
+            eval_names.insert(table.table_name.to_lowercase());
+            for col in &table.columns {
+                eval_names.insert(col.name.to_lowercase());
             }
         }
     }

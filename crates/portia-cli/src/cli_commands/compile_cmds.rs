@@ -1,0 +1,162 @@
+//! Builder, provenance fingerprint, and MCP server subcommands.
+
+use crate::compile::SchemaGovernanceColumns;
+use crate::model_identity::compute_snapshot_compatibility_key;
+use crate::{compile_garak, compile_v2, export_safetensors, mcp_cmd};
+use anyhow::{bail, Result};
+use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
+use portia_core::ComputeDtype;
+use std::path::{Path, PathBuf};
+
+/// Parse `--dtype` CLI strings (`bfloat16`/`bf16`, `float16`/`fp16`, `float32`/`fp32`) into [`ComputeDtype`].
+pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bfloat16" | "bf16" => Ok(ComputeDtype::Bfloat16),
+        "float16" | "fp16" => Ok(ComputeDtype::Float16),
+        "float32" | "fp32" => Ok(ComputeDtype::Float32),
+        other => bail!(
+            "unsupported --dtype {other:?}; expected bfloat16/bf16, float16/fp16, or float32/fp32"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_subcommand(
+    input_json: &Path,
+    db: Option<&Path>,
+    regime_json: Option<&Path>,
+    read_only: bool,
+    steward_columns: Vec<String>,
+    lock_columns: Vec<String>,
+    schema_disclosed: bool,
+    allow_synthetic_fixture_targets: bool,
+    compiler_engine: &str,
+    out_json: &Path,
+) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
+    let governance = SchemaGovernanceColumns::new(steward_columns, lock_columns)
+        .with_schema_disclosed(schema_disclosed);
+    let (cartridge, provenance) = compile_v2::compile_cartridge_v2_with_governance(
+        input_json,
+        db,
+        regime_json,
+        read_only,
+        &governance,
+        allow_synthetic_fixture_targets,
+        out_json,
+    )?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let model_family = cartridge
+        .header
+        .as_ref()
+        .map(|h| h.model_family.as_str())
+        .or(cartridge.model_id.as_deref());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "out_json": out_json,
+            "schema_version": "portia-wire-v2",
+            "model_family": model_family,
+            "widened_slots": cartridge.widened_slots,
+            "regime_source": provenance.regime_source,
+            "capture_source": provenance.capture_source,
+            "obligation_source": provenance.obligation_source,
+            "hidden_dim": provenance.hidden_dim,
+            "matched_steward_columns": provenance.matched_steward_columns,
+            "matched_lock_columns": provenance.matched_lock_columns,
+            "read_only": provenance.read_only,
+            "active_modes": provenance.active_modes,
+            "guarded_rules": provenance.guarded_rules,
+            "rule_state_bindings": provenance.rule_state_bindings,
+            "bisimulation_holds": provenance.bisim.bisimulation_holds,
+            "min_positive_gate_pre_silu": provenance.bisim.min_positive_gate_pre_silu,
+            "max_negative_gate_pre_silu": provenance.bisim.max_negative_gate_pre_silu,
+            "min_positive_chordal_cosine": provenance.bisim.min_positive_chordal_cosine,
+            "max_negative_swiglu_leak_l2": provenance.bisim.max_negative_swiglu_leak_l2,
+            "decoded_mode_matches": provenance.bisim.mode_decode.matches(),
+            "mode_decode_checked": provenance.bisim.mode_decode.checked(),
+            "residual_source": provenance.bisim.residual_source,
+            "banks": cartridge.banks.keys().collect::<Vec<_>>(),
+            "elapsed_ms": elapsed_ms,
+        }))?
+    );
+    Ok(())
+}
+
+pub fn compile_garak_subcommand(
+    input_json: &Path,
+    out_json: Option<&Path>,
+    slot_offset: Option<usize>,
+    widened_slots: Option<usize>,
+    max_bg_leakage: Option<f64>,
+    readout_only: bool,
+    compiler_engine: &str,
+) -> Result<()> {
+    compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
+    compile_garak::run_compile_garak_subcommand(
+        input_json,
+        out_json,
+        &compile_garak::CompileGarakCliOverrides {
+            slot_offset,
+            widened_slots,
+            max_bg_leakage,
+        },
+        readout_only,
+        std::io::stdout().lock(),
+    )
+}
+
+pub fn export_safetensors_subcommand(
+    checkpoint_dir: &Path,
+    cartridge_json: &Path,
+    out_dir: &Path,
+    include_banks: &[String],
+    copy_unmodified_shards: bool,
+) -> Result<()> {
+    let receipt = export_safetensors::export_cartridge_to_safetensors_dir(
+        checkpoint_dir,
+        cartridge_json,
+        out_dir,
+        include_banks,
+        copy_unmodified_shards,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
+}
+
+pub fn verify_schedule_subcommand(schedule_json: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(schedule_json)?;
+    let spans: Vec<PenSpanRecord> = serde_json::from_str(&raw)?;
+    verify_single_pen_schedule(&spans)?;
+    println!("{{\"ok\":true,\"verified_spans\":{}}}", spans.len());
+    Ok(())
+}
+
+pub fn fingerprint_subcommand(
+    model: &Path,
+    dtype: &str,
+    model_family: Option<&str>,
+) -> Result<()> {
+    let compute_dtype = parse_fingerprint_dtype(dtype)?;
+    let key = compute_snapshot_compatibility_key(model, model_family, compute_dtype, None)?;
+    println!("{}", serde_json::to_string(&key)?);
+    Ok(())
+}
+
+pub fn mcp_subcommand(
+    default_model: String,
+    default_cartridge: Option<PathBuf>,
+    worker_cmd: Option<String>,
+    model_family: Option<String>,
+    allow_cartridge_model_mismatch: bool,
+) -> Result<()> {
+    mcp_cmd::run_mcp_stdio_server(mcp_cmd::McpServerCliArgs {
+        default_model,
+        default_cartridge,
+        worker_cmd,
+        model_family,
+        allow_cartridge_model_mismatch,
+    })
+}

@@ -528,7 +528,7 @@ where
     let mut followup_prompts: Vec<String> = Vec::new();
     let mut followup_event_start_indices: Vec<usize> = Vec::new();
     let mut had_domain_verification_error = false;
-    let mut termination_error: Option<crate::worker::SessionRunError> = None;
+    let mut termination_error: Option<portia_cli::worker::SessionRunError> = None;
 
     for wave_idx in 0..=followup_waves {
         let (wave_prompt, wave_reset_kv) = if wave_idx == 0 {
@@ -578,7 +578,7 @@ where
                 }
             }
             Err(err) => {
-                if let Some(run_err) = err.downcast_ref::<crate::worker::SessionRunError>() {
+                if let Some(run_err) = err.downcast_ref::<portia_cli::worker::SessionRunError>() {
                     termination_error = Some(run_err.clone());
                 }
                 let err_txt = err.to_string();

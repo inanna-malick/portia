@@ -26,11 +26,11 @@ use super::oracle_capture_repl::{
 };
 use super::oracle_capture_train::capture_train_episode_trajectories;
 use super::oracle_capture_warm::capture_external_warm_repl_prompts;
-use crate::compile::{
+use portia_cli::compile::{
     CaptureStatus, CompileCartridgeInputSpec, MountTarget, PipeSlotObligationSpec, SlotRange,
     TokenReadoutContrastSpec,
 };
-use crate::worker::{CaptureBoundary, StdioQwenWorkerClient};
+use portia_cli::worker::{CaptureBoundary, StdioQwenWorkerClient};
 use anyhow::{bail, Context, Result};
 use portia_core::{CartridgeBank, Mode, MountPolicy};
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,7 @@ pub fn run_oracle_capture_harvest(
         .provenance
         .resolved_model_family
         .clone()
-        .unwrap_or_else(|| crate::worker::normalize_model_identifier(&config.model_family));
+        .unwrap_or_else(|| portia_cli::worker::normalize_model_identifier(&config.model_family));
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     if config.episodes == 0 || config.episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(

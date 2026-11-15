@@ -1,6 +1,6 @@
 //! Real-World Gnarly SQLite Integration Suite (`workmanlike_real_sqlite_suite`, `<= 350` LOC).
 //!
-//! Exercises `portia-sql` (`compile_sqlite_lark_grammar_for_schemas`, `inspect_all_table_schemas`,
+//! Exercises `portia-sql` (`compile_sqlite_lark_grammar_for_schemas`, `discover_schemas_metadata`,
 //! `parse_read_or_probe_tables`, `parse_single_write_target_table`, `validate_completed_sql_against_schemas`)
 //! AND live `portia-cli` (`inspect` + `mcp` subagents + `dump_context_window` `<tool_response>` wire
 //! chunks) against real on-disk `.sqlite` files (`2,500` rows, `32 KB` UTF-8 cells, `8 KB` + `16 B`
@@ -8,15 +8,18 @@
 //! files, and concurrent WAL writer locks cleared via `busy_timeout(5000ms)`).
 
 use portia_core::{GrammarCartridgeSpec, Mode};
-use portia_sql::engine::collect_read_tables_via_sqlite_authorizer;
-use portia_sql::schema_normalizer::normalize_connection_schema_ddl;
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::schema_normalizer::render_canonical_table_ddl;
 use portia_sql::{
-    compile_sqlite_lark_grammar_for_schemas, inspect_all_table_schemas, parse_read_or_probe_tables,
-    parse_single_write_target_table, validate_completed_sql_against_schemas,
+    compile_sqlite_lark_grammar_for_schemas, parse_read_or_probe_tables,
+    parse_single_write_target_table, validate_completed_sql_against_schemas, DbTarget,
+    SqlxMultiDbBackend,
 };
-use rusqlite::Connection;
 use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection as _, Executor as _};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -32,26 +35,26 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
 
 SCRIPTS = {
     "RUN_BIG_SCAN": [
-        turn(5140, "PROBE", 1001, "Probe big_events.", 2001, "PRAGMA table_info(big_events)", "</sql>"),
+        turn(5140, "PROBE", 1001, "Probe big_events.", 2001, "DESCRIBE big_events;", "</sql>"),
         turn(18104, "READ", 1002, "Scan all 2500 rows.", 2002, "SELECT event_id, note_utf8, uuid_blob, raw_blob FROM big_events ORDER BY event_id", "</sql>"),
         turn(27604, "RESULT", 1003, "Report truncated scan.", 2003, "Observed 2500 events cleanly.", "</to_user>"),
     ],
     "RUN_GNARLY_SCHEMA": [
-        turn(5140, "PROBE", 1101, "Probe reserved order table.", 2101, 'PRAGMA table_info("order")', "</sql>"),
+        turn(5140, "PROBE", 1101, "Probe reserved order table.", 2101, 'DESCRIBE "order";', "</sql>"),
         turn(5140, "PROBE", 1109, "Attempt forbidden FK disable pragma.", 2109, "PRAGMA foreign_keys = OFF", "</sql>"),
-        turn(5140, "PROBE", 1102, "Probe untyped loose table.", 2102, "PRAGMA table_info(loose)", "</sql>"),
-        turn(5140, "PROBE", 1103, "Probe SQLite view.", 2103, "PRAGMA table_info(v_order_digest)", "</sql>"),
+        turn(5140, "PROBE", 1102, "Probe untyped loose table.", 2102, "DESCRIBE loose;", "</sql>"),
+        turn(5140, "PROBE", 1103, "Probe SQLite view.", 2103, "DESCRIBE v_order_digest;", "</sql>"),
         turn(18104, "READ", 1104, "Read view cols.", 2104, 'SELECT "index", "user-id", "first name", key FROM v_order_digest', "</sql>"),
         turn(18104, "READ", 1105, "Read 0-row untyped result.", 2105, "SELECT x, y FROM loose WHERE x = 'nonexistent'", "</sql>"),
         turn(37272, "WRITE", 1106, "Update reserved order table.", 2106, 'UPDATE "order" SET "transaction" = \'settled\' WHERE "user-id" = \'usr-7\'', "</sql>"),
         turn(27604, "RESULT", 1107, "Report gnarly schema result.", 2107, "Updated order usr-7.", "</to_user>"),
     ],
     "RUN_EMPTY_DB": [
-        turn(5140, "PROBE", 1201, "Discover empty catalog.", 2201, "SELECT name FROM sqlite_master WHERE type = 'table'", "</sql>"),
+        turn(5140, "PROBE", 1201, "Discover empty catalog.", 2201, "SHOW TABLES;", "</sql>"),
         turn(27604, "RESULT", 1202, "Report 0 tables.", 2202, "Database has zero tables.", "</to_user>"),
     ],
     "RUN_WAL_LOCK": [
-        turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "PRAGMA table_info(wal_ledger)", "</sql>"),
+        turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
         turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'subagent-write')", "</sql>"),
         turn(27604, "RESULT", 1303, "Report WAL write.", 2303, "Committed row 2.", "</to_user>"),
     ],
@@ -149,6 +152,16 @@ fn extract_tool_response_jsons(raw_ctx: &str) -> Vec<Value> {
         .collect()
 }
 
+fn hex_literal(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(3 + bytes.len() * 2);
+    s.push_str("X'");
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s.push('\'');
+    s
+}
+
 #[test]
 fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_mcp_context_window() {
     let tmp = tempfile::tempdir().unwrap();
@@ -157,23 +170,27 @@ fn big_2500_rows_32kb_utf8_and_8kb_blob_stay_bounded_in_mcp_context_window() {
     let db_path = tmp.path().join("big_events.sqlite");
 
     {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE big_events (event_id INTEGER PRIMARY KEY, note_utf8 TEXT, uuid_blob BLOB, raw_blob BLOB);",
-        )
-        .unwrap();
         let huge_note = format!("{}🦀{}", "x".repeat(511), "y".repeat(32_768));
-        let uuid_16: [u8; 16] = [0xca, 0xfe, 0xba, 0xbe, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let uuid_hex = hex_literal(&[0xca, 0xfe, 0xba, 0xbe, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let raw_8k: Vec<u8> = (0..8192).map(|i| ((i * 131 + 0xfe) & 0xff) as u8).collect();
-        let tx = conn.unchecked_transaction().unwrap();
-        {
-            let mut stmt = tx.prepare("INSERT INTO big_events VALUES (?1, ?2, ?3, ?4)").unwrap();
-            stmt.execute(rusqlite::params![1i64, &huge_note, &uuid_16[..], &raw_8k[..]]).unwrap();
-            for id in 2..=2500i64 {
-                stmt.execute(rusqlite::params![id, "steady-row", &uuid_16[..], &[][..]]).unwrap();
-            }
+        let raw_8k_hex = hex_literal(&raw_8k);
+        let mut setup = String::with_capacity(220_000);
+        setup.push_str("CREATE TABLE big_events (event_id INTEGER PRIMARY KEY, note_utf8 TEXT, uuid_blob BLOB, raw_blob BLOB); BEGIN; ");
+        let _ = write!(
+            setup,
+            "INSERT INTO big_events VALUES (1, '{huge_note}', {uuid_hex}, {raw_8k_hex}); "
+        );
+        for id in 2..=2500i64 {
+            let _ = write!(
+                setup,
+                "INSERT INTO big_events VALUES ({id}, 'steady-row', {uuid_hex}, X''); "
+            );
         }
-        tx.commit().unwrap();
+        setup.push_str("COMMIT;");
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+            .unwrap()
+            .execute_raw_setup(&setup)
+            .unwrap();
     }
 
     let mut mcp = McpHarness::spawn(&worker_py);
@@ -217,8 +234,10 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     // 1. Gnarly SQLite DB: reserved words, hyphens/spaces, WITHOUT ROWID, untyped `loose(x, y)`, and VIEW:
     let gnarly_db = tmp.path().join("gnarly_schema.sqlite");
     {
-        let conn = Connection::open(&gnarly_db).unwrap();
-        conn.execute_batch(
+        let db =
+            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), false)
+                .unwrap();
+        db.execute_raw_setup(
             "CREATE TABLE \"order\" (
                 \"index\" INTEGER PRIMARY KEY, \"group\" TEXT NOT NULL, key TEXT NOT NULL,
                 \"user\" TEXT NOT NULL, \"check\" INTEGER NOT NULL, \"select\" TEXT NOT NULL,
@@ -233,27 +252,27 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         )
         .unwrap();
 
-        let schemas = inspect_all_table_schemas(&conn).unwrap();
+        let schemas = db.discover_schemas_metadata().unwrap();
         assert_eq!(schemas.len(), 3);
         for mode in [Mode::Probe, Mode::Read, Mode::Write] {
             assert!(matches!(compile_sqlite_lark_grammar_for_schemas(&schemas, mode), GrammarCartridgeSpec::LarkGrammar(_)));
         }
-        assert!(normalize_connection_schema_ddl(&conn).unwrap().contains("CREATE TABLE \"order\""));
+        let order_schema = schemas.iter().find(|s| s.table_name == "order").unwrap();
+        assert!(render_canonical_table_ddl(order_schema, &[]).contains("CREATE TABLE \"order\""));
         assert_eq!(
             parse_read_or_probe_tables("SELECT \"user-id\", `first name` FROM v_order_digest;").unwrap(),
             BTreeSet::from(["v_order_digest".to_string()])
         );
         let fwd_cte = "WITH b AS (SELECT x FROM loose), loose AS (SELECT \"index\" AS x FROM \"order\")
                  SELECT ROW_NUMBER() OVER (PARTITION BY (SELECT max(x) FROM b)) FROM b;";
-        let _ = conn.prepare(fwd_cte).unwrap();
         assert_eq!(
             parse_read_or_probe_tables(fwd_cte).unwrap(),
             BTreeSet::from(["order".to_string()])
         );
-        assert_eq!(
-            collect_read_tables_via_sqlite_authorizer(&conn, fwd_cte).unwrap(),
-            BTreeSet::from(["order".to_string()])
-        );
+        let cte_out = db
+            .query_readonly(fwd_cte, SqlQueryBudget::default(), None)
+            .unwrap();
+        assert_eq!(cte_out.referenced_tables, BTreeSet::from(["order".to_string()]));
         assert_eq!(
             parse_single_write_target_table("UPDATE \"order\" SET \"transaction\" = 'ok' WHERE \"index\" = 7;").unwrap(),
             "order"
@@ -266,7 +285,10 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
 
     // 2. Empty `0`-table `.sqlite` file + `portia-cli inspect` + `portia-cli mcp`:
     let empty_db = tmp.path().join("empty.sqlite");
-    Connection::open(&empty_db).unwrap().execute_batch("PRAGMA user_version = 1;").unwrap();
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(empty_db.clone()), false)
+        .unwrap()
+        .execute_raw_setup("PRAGMA user_version = 1;")
+        .unwrap();
     let inspect_empty = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
         .args(["inspect", "--db", &empty_db.display().to_string()])
         .output()
@@ -281,12 +303,20 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     let g_dump = mcp.tool("dump_context_window", json!({ "agent_id": g_sub["agent_id"] }));
     let g_jsons = extract_tool_response_jsons(g_dump["concatenated_raw_context"].as_str().unwrap());
     assert_eq!(g_jsons[1]["status"], json!("ERROR"));
-    assert!(g_jsons[1]["error"].as_str().unwrap().starts_with("SQLReadAuthorizerDenied:"));
+    assert!(g_jsons[1]["error"].as_str().unwrap().starts_with("InvalidProbeSQL:"));
     let _ = mcp.tool("kill_subagent", json!({ "agent_id": g_sub["agent_id"] }));
-    let tx_state: String = Connection::open(&gnarly_db)
+    let tx_state = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(gnarly_db.clone()), true)
         .unwrap()
-        .query_row("SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7", [], |r| r.get(0))
-        .unwrap();
+        .query_readonly(
+            "SELECT \"transaction\" FROM \"order\" WHERE \"index\" = 7",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(tx_state, "settled");
 
     let e_sub = mcp.tool("spawn_subagent", json!({ "db": empty_db.display().to_string() }));
@@ -295,18 +325,31 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
 
     // 3. Concurrent WAL-mode writer holding `BEGIN IMMEDIATE` lock for 250ms while MCP subagent opens & writes:
     let wal_db = tmp.path().join("wal_busy.sqlite");
-    Connection::open(&wal_db)
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wal_db.clone()), false)
         .unwrap()
-        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE wal_ledger (id INT PRIMARY KEY, tag TEXT); INSERT INTO wal_ledger VALUES (1, 'seed');")
+        .execute_raw_setup(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE wal_ledger (id INT PRIMARY KEY, tag TEXT);
+             INSERT INTO wal_ledger VALUES (1, 'seed');",
+        )
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let (barrier_bg, wal_bg) = (Arc::clone(&barrier), wal_db.clone());
     let writer = std::thread::spawn(move || {
-        let c = Connection::open(&wal_bg).unwrap();
-        c.execute_batch("BEGIN IMMEDIATE; UPDATE wal_ledger SET tag = 'writer-held' WHERE id = 1;").unwrap();
-        barrier_bg.wait();
-        std::thread::sleep(Duration::from_millis(250));
-        c.execute_batch("COMMIT;").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let opts = SqliteConnectOptions::new().filename(&wal_bg);
+            let mut c = SqliteConnection::connect_with(&opts).await.unwrap();
+            c.execute("BEGIN IMMEDIATE; UPDATE wal_ledger SET tag = 'writer-held' WHERE id = 1;")
+                .await
+                .unwrap();
+            barrier_bg.wait();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            c.execute("COMMIT;").await.unwrap();
+        });
     });
     barrier.wait();
     let w_sub = mcp.tool("spawn_subagent", json!({ "db": wal_db.display().to_string() }));
@@ -315,6 +358,12 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
     assert_eq!(w_res["status"], json!("completed"));
     assert_eq!(w_res["writes_committed"], json!(1));
     let _ = mcp.tool("kill_subagent", json!({ "agent_id": w_sub["agent_id"] }));
-    let count: i64 = Connection::open(&wal_db).unwrap().query_row("SELECT COUNT(*) FROM wal_ledger", [], |r| r.get(0)).unwrap();
+    let count = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wal_db.clone()), true)
+        .unwrap()
+        .query_readonly("SELECT COUNT(*) FROM wal_ledger", SqlQueryBudget::default(), None)
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
     assert_eq!(count, 2);
 }

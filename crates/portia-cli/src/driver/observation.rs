@@ -170,7 +170,7 @@ impl SqlExecutionLimitHit {
     }
 }
 
-/// Observation envelope returned by [`LiveSqliteDailyDriver`] or [`crate::rust_driver::LiveRustAstDailyDriver`]
+/// Observation envelope returned by [`crate::driver::LiveSqlSessionDriver`] or `LiveRustAstDailyDriver`
 /// after executing a turn's action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverObservation {
@@ -197,9 +197,9 @@ pub struct DriverObservation {
 }
 
 /// Prompt-blind (`∀prompt` Free Theorem) coalgebra unifying external epistemic environments
-/// ([`LiveSqliteDailyDriver`] and [`crate::rust_driver::LiveRustAstDailyDriver`]) so the single
+/// (`LiveSqlSessionDriver` and `LiveRustAstDailyDriver`) so the single
 /// OODA coroutine loop in [`crate::worker::run_epistemic_env_turn_sequence_streaming_into`]
-/// drives SQLite databases and Rust AST typed-hole modules identically without `user_prompt` access.
+/// drives SQL databases and Rust AST typed-hole modules identically without `user_prompt` access.
 pub trait EpistemicDomainEnv {
     fn begin_new_task(&mut self);
     fn reset_epistemic_session(&mut self);
@@ -213,7 +213,7 @@ pub trait EpistemicDomainEnv {
     ) -> Result<()> {
         Ok(())
     }
-    fn legal_modes(&self) -> Result<Vec<portia_core::Mode>>;
+    fn legal_modes(&self) -> Result<portia_core::LegalModeSet>;
     fn payload_grammar_spec(
         &self,
         mode: portia_core::Mode,

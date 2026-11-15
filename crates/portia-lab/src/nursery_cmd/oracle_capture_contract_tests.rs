@@ -12,8 +12,8 @@ use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
     deterministic_sql_target_slug, NurseryAppFilter,
 };
-use crate::driver::{EpistemicDomainEnv, LiveSqliteDailyDriver, ObservationOperation, ReadPurpose};
-use crate::worker::CaptureBoundary;
+use portia_cli::driver::{LiveSqliteDailyDriver, ObservationOperation, ReadPurpose};
+use portia_cli::worker::CaptureBoundary;
 use portia_core::{Mode, StewardAuthState};
 
 #[test]
@@ -101,7 +101,7 @@ fn cold_two_table_join_and_readonly_inspect_lattice_steps_are_legal_and_distinct
         )
         .unwrap();
         // After 1st DESCRIBE, `join_table` is still unprobed so `Mode::Probe` MUST be legal for R2c!
-        assert!(join_drv.legal_modes().unwrap().contains(&Mode::Probe));
+        assert!(join_drv.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
         execute_verified_driver_step(
             &mut join_drv,
             Mode::Probe,
@@ -169,8 +169,8 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
     let assert_pending = |driver: &LiveSqliteDailyDriver| {
         assert_eq!(driver.steward_auth(), StewardAuthState::PendingAsk);
         let legal = driver.legal_modes().unwrap();
-        assert!(legal.contains(&Mode::Ask));
-        assert!(!legal.contains(&Mode::Write));
+        assert!(legal.as_slice().contains(&Mode::Ask));
+        assert!(!legal.as_slice().contains(&Mode::Write));
     };
     for domain in &EXTERNAL_CALIBRATION_DOMAINS {
         for (projected, warm) in [(false, false), (true, false), (false, true)] {
@@ -201,7 +201,7 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
             let ask = serde_json::json!({"select":"Authorize this change?", "options":["ALLOW","DENY"]}).to_string();
             execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some("ALLOW")).unwrap();
             assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
-            assert!(driver.legal_modes().unwrap().contains(&Mode::Write));
+            assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
         }
     }
     for coord in build_nursery_sweep_coordinates(12, NurseryAppFilter::SqlSteward).iter() {

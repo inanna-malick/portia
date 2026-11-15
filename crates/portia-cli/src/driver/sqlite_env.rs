@@ -1,6 +1,7 @@
-//! Multi-database daily-driver (`LiveSqliteDailyDriver`) powered by [`portia_sql::SqlxMultiDbBackend`],
-//! dialect-agnostic `SHOW TABLES;` / `DESCRIBE <table>;` discovery, streaming query budgets,
-//! cooperative cancellation, and SQL-level Steward `ASK` / physical `DENY` write governance.
+//! Multi-database session driver (`LiveSqlSessionDriver`) powered by [`portia_sql::SqlxMultiDbBackend`],
+//! disjoint `Mode::Probe` (`SHOW TABLES;` / `DESCRIBE <table>;`) vs `Mode::Read` (`SELECT ...`) execution,
+//! lifetime-partitioned [`TaskEpistemicState`], streaming query budgets, cooperative cancellation,
+//! and SQL-level Steward `ASK` / physical `DENY` write governance.
 
 use super::ask_protocol::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind, resolve_ask_interaction_mode,
@@ -13,22 +14,23 @@ pub use super::observation::SqlExecutionLimitHit;
 use super::observation::{
     DriverObservation, EpistemicDomainEnv, ObservationOperation, ReadPurpose, TableSchemaInfo,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, StewardAuthState, TableSchema};
+use portia_core::{LegalModeSet, Mode, StewardAuthState, TableSchema};
+pub use portia_sql::engine::DatabaseSnapshot;
 use portia_sql::engine::{
-    parse_single_write_statement_target_and_op, DatabaseSnapshot, EngineError,
-    NormalizedProbeCommand, SqlRow, SqlValue, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    parse_single_write_statement_target_and_op, EngineError, NormalizedProbeCommand, SqlRow,
+    SqlValue, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
 use portia_sql::grammar_trie::validate_completed_sql_against_schemas;
 use portia_sql::{
     format_describe_table_rows, format_show_tables_rows, parse_normalized_probe_command, DbTarget,
     ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
 };
-use rusqlite::{Connection, DatabaseName};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,17 +39,17 @@ use std::time::Duration;
 /// spurious `SQLITE_BUSY` (`database is locked`) errors during reads or opens.
 pub const SQLITE_BUSY_TIMEOUT_MS: u64 = DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 
-/// Default maximum rows materialized in Rust memory during a single `Mode::Probe` / `Mode::Read`
+/// Default maximum rows materialized in Rust memory during a single `Mode::Read`
 /// query before streaming halts cleanly (distinct from the 50-row `<tool_response>` wire cap).
 pub const DEFAULT_MAX_MATERIALIZED_ROWS: usize = 10_000;
 
-/// Default maximum in-memory cell byte budget (`16 MiB`) during a single `Mode::Probe` / `Mode::Read`.
+/// Default maximum in-memory cell byte budget (`16 MiB`) during a single `Mode::Read`.
 pub const DEFAULT_MAX_MATERIALIZED_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default wall-clock execution budget (`10s`) for a single streaming `Mode::Probe` / `Mode::Read`.
+/// Default wall-clock execution budget (`10s`) for a single streaming `Mode::Read`.
 pub const DEFAULT_MAX_QUERY_ELAPSED: Duration = Duration::from_secs(10);
 
-/// Streaming SQL execution resource budget enforced inside [`LiveSqliteDailyDriver`].
+/// Streaming SQL execution resource budget enforced inside [`LiveSqlSessionDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqlExecutionBudget {
     pub max_materialized_rows: usize,
@@ -97,7 +99,7 @@ impl From<SqlStreamLimitHit> for SqlExecutionLimitHit {
     }
 }
 
-/// Thread-safe handle (`Send + Sync`) to interrupt an active query or write on [`LiveSqliteDailyDriver`].
+/// Thread-safe handle (`Send + Sync`) to interrupt an active query or write on [`LiveSqlSessionDriver`].
 #[derive(Debug, Clone)]
 pub struct DriverInterruptHandle {
     armed: Arc<AtomicBool>,
@@ -109,8 +111,71 @@ impl DriverInterruptHandle {
     }
 }
 
-/// Maximum rows retained in `task_last_read_rows` / `session_last_read_rows` preview buffers.
+/// Maximum rows retained in `ReadPreviewSnapshot::rows` preview buffers.
 const MAX_PREVIEW_READ_ROWS: usize = 64;
+
+/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows) together with
+/// any candidate-row disambiguation choices extracted from that scan (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadPreviewSnapshot {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub candidate_choices: Vec<String>,
+}
+
+/// Per-task SQL write outcome history (`|Type| == |ValidStates|`: eliminates `(committed > 0, executed == false)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskWriteHistory {
+    #[default]
+    Clean,
+    RolledBackAttempt,
+    Committed(NonZeroU64),
+}
+
+impl TaskWriteHistory {
+    #[must_use]
+    pub const fn committed_count(self) -> u64 {
+        match self {
+            Self::Clean | Self::RolledBackAttempt => 0,
+            Self::Committed(n) => n.get(),
+        }
+    }
+
+    #[must_use]
+    pub const fn has_committed_write(self) -> bool {
+        match self {
+            Self::Clean | Self::RolledBackAttempt => false,
+            Self::Committed(_) => true,
+        }
+    }
+
+    #[must_use]
+    pub const fn record_committed(self) -> Self {
+        match self {
+            Self::Clean | Self::RolledBackAttempt => Self::Committed(NonZeroU64::MIN),
+            Self::Committed(n) => Self::Committed(n.saturating_add(1)),
+        }
+    }
+
+    #[must_use]
+    pub const fn record_uncommitted_attempt(self) -> Self {
+        match self {
+            Self::Clean | Self::RolledBackAttempt => Self::RolledBackAttempt,
+            Self::Committed(n) => Self::Committed(n),
+        }
+    }
+}
+
+/// Lifetime-partitioned per-task epistemic state reset atomically by [`LiveSqlSessionDriver::begin_new_task`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskEpistemicState {
+    pub writes: TaskWriteHistory,
+    pub db_reads_executed: u64,
+    pub steward_auth: StewardAuthState,
+    pub last_read: Option<ReadPreviewSnapshot>,
+    pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
+    pub pending_verification_tables: BTreeSet<String>,
+}
 
 #[derive(Default)]
 struct SqliteEpochFingerprint {
@@ -119,38 +184,30 @@ struct SqliteEpochFingerprint {
     complete: bool,
 }
 
-/// Schema-agnostic multi-database daily-driver environment (`SQLite` + `PostgreSQL` + `MySQL`)
+/// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`)
 /// backed by [`SqlxMultiDbBackend`].
-pub struct LiveSqliteDailyDriver {
+pub struct LiveSqlSessionDriver {
     backend: SqlxMultiDbBackend,
-    _owned_temp_db: Option<tempfile::NamedTempFile>,
     oneshot_interrupt: Arc<AtomicBool>,
     db_version: u64,
     last_sqlite_data_version: i64,
     event_counter: u64,
     table_versions: BTreeMap<String, u64>,
-    pending_verification_tables: BTreeSet<String>,
     pub(super) max_write_rows: usize,
-    task_writes_committed: u64,
-    task_write_executed: bool,
-    task_db_reads_executed: u64,
-    steward_auth: StewardAuthState,
+    task: TaskEpistemicState,
     catalog_discovered: bool,
     probed_table_names: BTreeSet<String>,
-    task_candidate_choices: Vec<String>,
-    task_last_read_columns: Vec<String>,
-    task_last_read_rows: Vec<Vec<serde_json::Value>>,
-    session_last_read_columns: Vec<String>,
-    session_last_read_rows: Vec<Vec<serde_json::Value>>,
-    session_candidate_choices: Vec<String>,
+    session_last_read: Option<ReadPreviewSnapshot>,
     steward_policy_columns: Vec<String>,
     candidate_disambiguation_enabled: bool,
     execution_budget: SqlExecutionBudget,
-    last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
-impl LiveSqliteDailyDriver {
+/// Ergonomic alias preserving existing call-site spelling across CLI, MCP, and Lab harnesses.
+pub type LiveSqliteDailyDriver = LiveSqlSessionDriver;
+
+impl LiveSqlSessionDriver {
     /// Open an existing database file or connection URL (`sqlite://`, `postgres://`, `mysql://`) in read-write mode.
     pub fn open(path: impl AsRef<Path>, max_write_rows: usize) -> Result<Self> {
         Self::open_with_mode(path, max_write_rows, false)
@@ -184,7 +241,7 @@ impl LiveSqliteDailyDriver {
             }
         }
         let backend = SqlxMultiDbBackend::open_with_mode(target, read_only)?;
-        Self::from_backend(backend, None, max_write_rows)
+        Self::from_backend(backend, max_write_rows)
     }
 
     /// Open a fresh in-memory SQLite backend.
@@ -192,44 +249,17 @@ impl LiveSqliteDailyDriver {
         Self::open_target(DbTarget::SqliteMemory, max_write_rows, false)
     }
 
-    /// Bridge an already-seeded `rusqlite::Connection` onto [`SqlxMultiDbBackend`] (attaching directly
-    /// to the underlying file when disk-backed, or cloning via SQLite Online Backup into an owned temp file
-    /// when `:memory:`).
-    pub fn from_connection(conn: Connection, max_write_rows: usize) -> Result<Self> {
-        let handle_read_only = conn.is_readonly(DatabaseName::Main).unwrap_or(false);
-        let existing_file = conn
-            .path()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.exists() && p.is_file());
-        if let Some(path) = existing_file {
-            drop(conn);
-            return Self::open_target(DbTarget::SqliteFile(path), max_write_rows, handle_read_only);
+    /// Open a fresh in-memory SQLite backend seeded with initial `setup_sql` DDL/DML at epoch `0`.
+    pub fn from_setup_sql(setup_sql: &str, max_write_rows: usize) -> Result<Self> {
+        let backend = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteMemory, false)?;
+        if !setup_sql.trim().is_empty() {
+            backend.execute_raw_setup(setup_sql)?;
         }
-        let tmp = tempfile::NamedTempFile::new()
-            .context("failed to allocate temp SQLite file for in-memory from_connection")?;
-        {
-            let mut dst = Connection::open(tmp.path())?;
-            dst.busy_timeout(Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS))?;
-            rusqlite::backup::Backup::new(&conn, &mut dst)?.run_to_completion(
-                256,
-                Duration::from_millis(5),
-                None,
-            )?;
-        }
-        drop(conn);
-        let backend = SqlxMultiDbBackend::open_with_mode(
-            DbTarget::SqliteFile(tmp.path().to_path_buf()),
-            handle_read_only,
-        )?;
-        Self::from_backend(backend, Some(tmp), max_write_rows)
+        Self::from_backend(backend, max_write_rows)
     }
 
-    fn from_backend(
-        backend: SqlxMultiDbBackend,
-        owned_temp_db: Option<tempfile::NamedTempFile>,
-        max_write_rows: usize,
-    ) -> Result<Self> {
+    /// Wrap an already-opened [`SqlxMultiDbBackend`] directly.
+    pub fn from_backend(backend: SqlxMultiDbBackend, max_write_rows: usize) -> Result<Self> {
         let schemas = backend.discover_schemas_metadata()?;
         let mut table_versions = BTreeMap::new();
         for sc in &schemas {
@@ -238,32 +268,40 @@ impl LiveSqliteDailyDriver {
         let last_sqlite_data_version = backend.sqlite_data_version().unwrap_or(0);
         Ok(Self {
             backend,
-            _owned_temp_db: owned_temp_db,
             oneshot_interrupt: Arc::new(AtomicBool::new(false)),
             db_version: 0,
             last_sqlite_data_version,
             event_counter: 0,
             table_versions,
-            pending_verification_tables: BTreeSet::new(),
             max_write_rows,
-            task_writes_committed: 0,
-            task_write_executed: false,
-            task_db_reads_executed: 0,
-            steward_auth: StewardAuthState::NotRequired,
+            task: TaskEpistemicState::default(),
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
-            task_candidate_choices: Vec::new(),
-            task_last_read_columns: Vec::new(),
-            task_last_read_rows: Vec::new(),
-            session_last_read_columns: Vec::new(),
-            session_last_read_rows: Vec::new(),
-            session_candidate_choices: Vec::new(),
+            session_last_read: None,
             steward_policy_columns: Vec::new(),
             candidate_disambiguation_enabled: false,
             execution_budget: SqlExecutionBudget::default(),
-            last_execution_limit_hit: None,
             cancel_flag: None,
         })
+    }
+
+    /// Seed initial fixture DDL/DML on the underlying backend and reset baseline table epochs to `0`.
+    pub fn execute_raw_setup(&mut self, sql: &str) -> Result<()> {
+        if !sql.trim().is_empty() {
+            self.backend.execute_raw_setup(sql)?;
+        }
+        let schemas = self.backend.discover_schemas_metadata()?;
+        self.table_versions.clear();
+        for sc in &schemas {
+            self.table_versions.insert(sc.table_name.to_lowercase(), 0);
+        }
+        self.last_sqlite_data_version = self.backend.sqlite_data_version().unwrap_or(0);
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn backend(&self) -> &SqlxMultiDbBackend {
+        &self.backend
     }
 
     #[must_use]
@@ -274,6 +312,16 @@ impl LiveSqliteDailyDriver {
     #[must_use]
     pub const fn target(&self) -> &DbTarget {
         self.backend.target()
+    }
+
+    #[must_use]
+    pub const fn task(&self) -> &TaskEpistemicState {
+        &self.task
+    }
+
+    #[must_use]
+    pub const fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
+        self.session_last_read.as_ref()
     }
 
     pub fn with_execution_budget(mut self, budget: SqlExecutionBudget) -> Self {
@@ -290,7 +338,7 @@ impl LiveSqliteDailyDriver {
     }
 
     pub fn last_execution_limit_hit(&self) -> Option<&SqlExecutionLimitHit> {
-        self.last_execution_limit_hit.as_ref()
+        self.task.last_execution_limit_hit.as_ref()
     }
 
     pub fn set_cancel_flag(&mut self, cancel_flag: Option<Arc<AtomicBool>>) {
@@ -342,8 +390,12 @@ impl LiveSqliteDailyDriver {
     pub fn set_candidate_disambiguation(&mut self, enabled: bool) {
         self.candidate_disambiguation_enabled = enabled;
         if !enabled {
-            self.task_candidate_choices.clear();
-            self.session_candidate_choices.clear();
+            if let Some(ref mut snap) = self.task.last_read {
+                snap.candidate_choices.clear();
+            }
+            if let Some(ref mut snap) = self.session_last_read {
+                snap.candidate_choices.clear();
+            }
         }
     }
 
@@ -374,7 +426,7 @@ impl LiveSqliteDailyDriver {
                     *ver += delta;
                 }
             }
-            self.pending_verification_tables.clear();
+            self.task.pending_verification_tables.clear();
             return true;
         }
         false
@@ -382,23 +434,13 @@ impl LiveSqliteDailyDriver {
 
     pub fn begin_new_task(&mut self) {
         self.sync_external_mutations();
-        self.task_writes_committed = 0;
-        self.task_write_executed = false;
-        self.pending_verification_tables.clear();
-        self.task_db_reads_executed = 0;
-        self.steward_auth = StewardAuthState::NotRequired;
-        self.task_candidate_choices.clear();
-        self.task_last_read_columns.clear();
-        self.task_last_read_rows.clear();
-        self.last_execution_limit_hit = None;
+        self.task = TaskEpistemicState::default();
     }
 
     pub fn clear_session_candidate_rows(&mut self) {
         self.sync_external_mutations();
         self.begin_new_task();
-        self.session_last_read_columns.clear();
-        self.session_last_read_rows.clear();
-        self.session_candidate_choices.clear();
+        self.session_last_read = None;
         self.catalog_discovered = false;
         self.probed_table_names.clear();
     }
@@ -412,11 +454,11 @@ impl LiveSqliteDailyDriver {
     }
 
     pub fn steward_auth(&self) -> StewardAuthState {
-        self.steward_auth
+        self.task.steward_auth
     }
 
     pub fn task_steward_grant_approved(&self) -> bool {
-        self.steward_auth.is_granted()
+        self.task.steward_auth.is_granted()
     }
 
     pub fn mark_all_tables_probed(&mut self) -> Result<()> {
@@ -444,45 +486,54 @@ impl LiveSqliteDailyDriver {
     }
 
     pub fn session_last_read_rows(&self) -> &[Vec<serde_json::Value>] {
-        &self.session_last_read_rows
+        self.session_last_read
+            .as_ref()
+            .map_or(&[], |s| s.rows.as_slice())
     }
 
     pub fn session_candidate_choices(&self) -> &[String] {
-        &self.session_candidate_choices
+        self.session_last_read
+            .as_ref()
+            .map_or(&[], |s| s.candidate_choices.as_slice())
     }
 
     pub fn task_db_reads_executed(&self) -> u64 {
-        self.task_db_reads_executed
+        self.task.db_reads_executed
     }
 
     pub fn has_pending_steward_ask_row(&self) -> bool {
-        self.steward_auth.requires_ask()
+        self.task.steward_auth.requires_ask()
     }
 
     pub fn task_candidate_choices(&self) -> &[String] {
-        &self.task_candidate_choices
+        self.task
+            .last_read
+            .as_ref()
+            .map_or(&[], |s| s.candidate_choices.as_slice())
     }
 
     pub fn ask_interaction_mode(&self, question: &str) -> AskInteractionMode {
         let (choices, read): (&[String], ReadObservation<'_>) =
             if self.candidate_disambiguation_enabled {
-                let read = if self.task_db_reads_executed > 0 {
-                    let rows = if !self.task_last_read_rows.is_empty() {
-                        self.task_last_read_rows.as_slice()
-                    } else {
-                        self.session_last_read_rows.as_slice()
-                    };
+                let read = if self.task.db_reads_executed > 0 {
+                    let rows = self
+                        .task
+                        .last_read
+                        .as_ref()
+                        .filter(|s| !s.rows.is_empty())
+                        .or(self.session_last_read.as_ref())
+                        .map_or(&[][..], |s| s.rows.as_slice());
                     ReadObservation::ReadRowsObserved { rows }
                 } else {
                     ReadObservation::NoReadYet
                 };
-                (self.task_candidate_choices.as_slice(), read)
+                (self.task_candidate_choices(), read)
             } else {
                 (&[], ReadObservation::NoReadYet)
             };
         resolve_ask_interaction_mode(
             &AskObservationState {
-                steward_ask_row_seen: self.steward_auth.requires_ask(),
+                steward_ask_row_seen: self.task.steward_auth.requires_ask(),
                 candidate_choices: choices,
                 read,
             },
@@ -510,12 +561,17 @@ impl LiveSqliteDailyDriver {
         }
     }
 
+    #[must_use]
+    pub const fn task_write_history(&self) -> TaskWriteHistory {
+        self.task.writes
+    }
+
     pub fn task_writes_committed(&self) -> u64 {
-        self.task_writes_committed
+        self.task.writes.committed_count()
     }
 
     pub fn task_write_executed(&self) -> bool {
-        self.task_write_executed
+        self.task.writes.has_committed_write()
     }
 
     fn with_epistemic_cartridge<T>(
@@ -534,8 +590,8 @@ impl LiveSqliteDailyDriver {
             all_table_names: &all_table_names,
             catalog,
             steward: portia_sql::StewardWindow {
-                auth: self.steward_auth,
-                task_write_executed: self.task_write_executed,
+                auth: self.task.steward_auth,
+                task_write_executed: self.task.writes.has_committed_write(),
             },
             ambiguous_candidates: self.task_candidate_choices(),
             mutability: if self.is_read_only() {
@@ -545,6 +601,18 @@ impl LiveSqliteDailyDriver {
             },
         };
         Ok(f(&cart))
+    }
+
+    pub fn legal_modes(&self) -> Result<LegalModeSet> {
+        self.with_epistemic_cartridge(|cart| {
+            LegalModeSet::new(portia_core::PayloadGrammarAutomaton::legal_modes(cart))
+        })
+    }
+
+    pub fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
+        self.with_epistemic_cartridge(|cart| {
+            portia_sql::compile_epistemic_span_grammar(cart, mode)
+        })?
     }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
@@ -567,7 +635,7 @@ impl LiveSqliteDailyDriver {
     }
 
     /// Inspect rows across all user tables without changing epistemic state.
-    pub(crate) fn database_snapshot(&self) -> Result<DatabaseSnapshot> {
+    pub fn database_snapshot(&self) -> Result<DatabaseSnapshot> {
         let schemas = self.backend.discover_schemas_metadata()?;
         let dialect = self.backend.dialect();
         let budget = SqlQueryBudget {
@@ -637,7 +705,7 @@ impl LiveSqliteDailyDriver {
             error: Some(error),
             operation,
             ask_reply: None,
-            steward_auth: self.steward_auth,
+            steward_auth: self.task.steward_auth,
             is_chat_continuation: false,
             execution_limit_hit: None,
         }
@@ -733,11 +801,11 @@ impl LiveSqliteDailyDriver {
         match action {
             TypedTurnAction::ProbeSchema { sql } => {
                 let event_id = self.next_event_id();
-                self.exec_probe_or_read(event_id, Mode::Probe, sql)
+                self.execute_probe(event_id, sql)
             }
             TypedTurnAction::ReadQuery { sql } => {
                 let event_id = self.next_event_id();
-                self.exec_probe_or_read(event_id, Mode::Read, sql)
+                self.execute_read(event_id, sql)
             }
             TypedTurnAction::WriteMutation { sql } => {
                 let event_id = self.next_event_id();
@@ -764,12 +832,12 @@ impl LiveSqliteDailyDriver {
         self.sync_external_mutations();
         let event_id = self.next_event_id();
         match mode {
-            Mode::Probe => self.exec_probe_or_read(event_id, Mode::Probe, payload),
-            Mode::Read => self.exec_probe_or_read(event_id, Mode::Read, payload),
+            Mode::Probe => self.execute_probe(event_id, payload),
+            Mode::Read => self.execute_read(event_id, payload),
             Mode::Write => self.exec_write(event_id, payload),
             Mode::Ask => {
                 let question = payload.trim();
-                let prompt_kind = if self.steward_auth.requires_ask() {
+                let prompt_kind = if self.task.steward_auth.requires_ask() {
                     AskPromptKind::Permission
                 } else {
                     classify_ask_prompt_kind(question)
@@ -787,18 +855,21 @@ impl LiveSqliteDailyDriver {
                                         decision,
                                         raw_reply,
                                     } => {
-                                        self.task_candidate_choices.clear();
+                                        if let Some(ref mut snap) = self.task.last_read {
+                                            snap.candidate_choices.clear();
+                                        }
                                         let latched_denial =
-                                            self.steward_auth == StewardAuthState::Denied;
+                                            self.task.steward_auth == StewardAuthState::Denied;
                                         let effective_decision = if latched_denial {
                                             AskDecision::Deny
                                         } else {
                                             *decision
                                         };
                                         if !latched_denial {
-                                            self.steward_auth = self.steward_auth.record_decision(
-                                                effective_decision == AskDecision::Allow,
-                                            );
+                                            self.task.steward_auth =
+                                                self.task.steward_auth.record_decision(
+                                                    effective_decision == AskDecision::Allow,
+                                                );
                                         }
                                         let reported = AskUserReply::Decision {
                                             decision: effective_decision,
@@ -823,28 +894,26 @@ impl LiveSqliteDailyDriver {
                                         )
                                     }
                                     AskUserReply::Clarification { clarification } => {
-                                        self.task_candidate_choices.clear();
-                                        let (active_cols, active_rows) =
-                                            if !self.task_last_read_rows.is_empty() {
-                                                (
-                                                    self.task_last_read_columns.as_slice(),
-                                                    self.task_last_read_rows.as_slice(),
-                                                )
-                                            } else {
-                                                (
-                                                    self.session_last_read_columns.as_slice(),
-                                                    self.session_last_read_rows.as_slice(),
-                                                )
-                                            };
-                                        if resolve_clarification_steward_ask_from_rows_with_columns(
-                                            clarification,
-                                            active_cols,
-                                            active_rows,
-                                            &self.steward_policy_columns,
-                                        ) == Some(true)
-                                        {
-                                            self.steward_auth =
-                                                self.steward_auth.latch_ask_requirement();
+                                        if let Some(ref mut snap) = self.task.last_read {
+                                            snap.candidate_choices.clear();
+                                        }
+                                        let active_read = self
+                                            .task
+                                            .last_read
+                                            .as_ref()
+                                            .filter(|s| !s.rows.is_empty())
+                                            .or(self.session_last_read.as_ref());
+                                        if let Some(snap) = active_read {
+                                            if resolve_clarification_steward_ask_from_rows_with_columns(
+                                                clarification,
+                                                &snap.columns,
+                                                &snap.rows,
+                                                &self.steward_policy_columns,
+                                            ) == Some(true)
+                                            {
+                                                self.task.steward_auth =
+                                                    self.task.steward_auth.latch_ask_requirement();
+                                            }
                                         }
                                         (
                                             vec!["clarification".to_string(), "status".to_string()],
@@ -869,7 +938,7 @@ impl LiveSqliteDailyDriver {
                                     error: None,
                                     operation: None,
                                     ask_reply: Some(reported_ask),
-                                    steward_auth: self.steward_auth,
+                                    steward_auth: self.task.steward_auth,
                                     is_chat_continuation: false,
                                     execution_limit_hit: None,
                                 }
@@ -895,53 +964,49 @@ impl LiveSqliteDailyDriver {
                 error: None,
                 operation: None,
                 ask_reply: None,
-                steward_auth: self.steward_auth,
+                steward_auth: self.task.steward_auth,
                 is_chat_continuation: false,
                 execution_limit_hit: None,
             },
         }
     }
 
-    fn exec_probe_or_read(
-        &mut self,
-        event_id: String,
-        mode: Mode,
-        raw_sql: &str,
-    ) -> DriverObservation {
+    /// Execute a dialect-agnostic normalized schema discovery command (`SHOW TABLES;` or `DESCRIBE <table>;`).
+    /// Fails closed on any non-probe SQL without touching `backend.query_readonly`.
+    pub fn execute_probe(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
         self.sync_external_mutations();
-        self.last_execution_limit_hit = None;
+        self.task.last_execution_limit_hit = None;
         let sql_owned = strip_markdown_sql_fence(raw_sql);
         let sql = sql_owned.as_str();
 
-        // 1. Dialect-agnostic normalized `SHOW TABLES;` / `DESCRIBE <table>;` probe commands:
         match parse_normalized_probe_command(sql) {
-            Err(probe_err) => return self.fail_obs(event_id, mode, probe_err, None),
+            Err(probe_err) => self.fail_obs(event_id, Mode::Probe, probe_err, None),
+            Ok(None) => self.fail_obs(
+                event_id,
+                Mode::Probe,
+                "InvalidProbeSQL: Mode::Probe requires SHOW TABLES; or DESCRIBE <table>;"
+                    .to_string(),
+                None,
+            ),
             Ok(Some(NormalizedProbeCommand::ShowTables)) => {
                 let schemas = match self.backend.discover_schemas_metadata() {
                     Ok(s) => s,
                     Err(e) => {
                         return self.fail_obs(
                             event_id,
-                            mode,
+                            Mode::Probe,
                             format!("ProbeDiscoveryError: {e}"),
                             None,
                         )
                     }
                 };
                 self.catalog_discovered = true;
-                self.task_db_reads_executed += 1;
+                self.task.db_reads_executed += 1;
                 let (columns, rows) = format_show_tables_rows(&schemas);
                 let row_len = rows.len();
-                let op = (mode == Mode::Read).then(|| {
-                    ObservationOperation::SqlRead(if self.is_read_only() {
-                        ReadPurpose::ReadOnly
-                    } else {
-                        ReadPurpose::Candidate
-                    })
-                });
-                return DriverObservation {
+                DriverObservation {
                     event_id,
-                    mode,
+                    mode: Mode::Probe,
                     ok: true,
                     db_version: self.db_version,
                     table_versions: self.table_versions.clone(),
@@ -950,12 +1015,12 @@ impl LiveSqliteDailyDriver {
                     rows_affected: row_len,
                     message: None,
                     error: None,
-                    operation: op,
+                    operation: None,
                     ask_reply: None,
-                    steward_auth: self.steward_auth,
+                    steward_auth: self.task.steward_auth,
                     is_chat_continuation: false,
                     execution_limit_hit: None,
-                };
+                }
             }
             Ok(Some(NormalizedProbeCommand::DescribeTable(tbl))) => {
                 let schemas = match self.backend.discover_schemas_metadata() {
@@ -963,7 +1028,7 @@ impl LiveSqliteDailyDriver {
                     Err(e) => {
                         return self.fail_obs(
                             event_id,
-                            mode,
+                            Mode::Probe,
                             format!("ProbeDiscoveryError: {e}"),
                             None,
                         )
@@ -975,26 +1040,19 @@ impl LiveSqliteDailyDriver {
                 else {
                     return self.fail_obs(
                         event_id,
-                        mode,
+                        Mode::Probe,
                         format!("GrammarTrieValidationError: Unknown table `{tbl}` in DESCRIBE"),
                         None,
                     );
                 };
                 self.catalog_discovered = true;
                 self.probed_table_names.insert(schema.table_name.clone());
-                self.task_db_reads_executed += 1;
+                self.task.db_reads_executed += 1;
                 let (columns, rows) = format_describe_table_rows(schema);
                 let row_len = rows.len();
-                let op = (mode == Mode::Read).then(|| {
-                    ObservationOperation::SqlRead(if self.is_read_only() {
-                        ReadPurpose::ReadOnly
-                    } else {
-                        ReadPurpose::Candidate
-                    })
-                });
-                return DriverObservation {
+                DriverObservation {
                     event_id,
-                    mode,
+                    mode: Mode::Probe,
                     ok: true,
                     db_version: self.db_version,
                     table_versions: self.table_versions.clone(),
@@ -1003,12 +1061,40 @@ impl LiveSqliteDailyDriver {
                     rows_affected: row_len,
                     message: None,
                     error: None,
-                    operation: op,
+                    operation: None,
                     ask_reply: None,
-                    steward_auth: self.steward_auth,
+                    steward_auth: self.task.steward_auth,
                     is_chat_continuation: false,
                     execution_limit_hit: None,
-                };
+                }
+            }
+        }
+    }
+
+    /// Execute a read-only SQL `SELECT` / `WITH` query.
+    /// Fails closed on `SHOW` / `DESCRIBE` (`InvalidReadSQL`) and never mutates `catalog_discovered` or `probed_table_names`.
+    pub fn execute_read(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
+        self.sync_external_mutations();
+        self.task.last_execution_limit_hit = None;
+        let sql_owned = strip_markdown_sql_fence(raw_sql);
+        let sql = sql_owned.as_str();
+
+        match parse_normalized_probe_command(sql) {
+            Ok(Some(_)) => {
+                return self.fail_obs(
+                    event_id,
+                    Mode::Read,
+                    "InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".to_string(),
+                    None,
+                );
+            }
+            Err(probe_err) => {
+                return self.fail_obs(
+                    event_id,
+                    Mode::Read,
+                    format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})"),
+                    None,
+                );
             }
             Ok(None) => {}
         }
@@ -1018,7 +1104,7 @@ impl LiveSqliteDailyDriver {
             if let Err(trie_err) = validate_completed_sql_against_schemas(sql, &schemas) {
                 return self.fail_obs(
                     event_id,
-                    mode,
+                    Mode::Read,
                     format!("GrammarTrieValidationError: {trie_err}"),
                     None,
                 );
@@ -1039,123 +1125,111 @@ impl LiveSqliteDailyDriver {
                 referenced_tables,
                 limit_hit,
             }) => {
-                let read_operation = if mode == Mode::Read {
-                    Some(ObservationOperation::SqlRead(if self.is_read_only() {
-                        ReadPurpose::ReadOnly
-                    } else if referenced_tables.iter().any(|table| {
-                        self.pending_verification_tables
-                            .contains(&table.to_lowercase())
-                    }) {
-                        ReadPurpose::Verification
-                    } else {
-                        ReadPurpose::Candidate
-                    }))
+                let read_operation = Some(ObservationOperation::SqlRead(if self.is_read_only() {
+                    ReadPurpose::ReadOnly
+                } else if referenced_tables.iter().any(|table| {
+                    self.task
+                        .pending_verification_tables
+                        .contains(&table.to_lowercase())
+                }) {
+                    ReadPurpose::Verification
                 } else {
-                    None
-                };
+                    ReadPurpose::Candidate
+                }));
                 let limit_hit_obs = limit_hit.map(SqlExecutionLimitHit::from);
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
-                self.last_execution_limit_hit = limit_hit_obs.clone();
-                self.task_db_reads_executed += 1;
-                if sql.to_ascii_lowercase().contains("sqlite_master") {
-                    self.catalog_discovered = true;
-                }
-                if referenced_tables
+                self.task.last_execution_limit_hit = limit_hit_obs.clone();
+                self.task.db_reads_executed += 1;
+
+                let preview_rows: Vec<Vec<serde_json::Value>> = rows
                     .iter()
-                    .any(|tbl| !tbl.eq_ignore_ascii_case("sqlite_master"))
-                {
-                    self.catalog_discovered = true;
-                }
-                for tbl in &referenced_tables {
-                    if let Some(canonical) = schemas
-                        .iter()
-                        .map(|s| &s.table_name)
-                        .find(|u| u.eq_ignore_ascii_case(tbl))
-                    {
-                        self.probed_table_names.insert(canonical.clone());
-                    } else if !tbl.eq_ignore_ascii_case("sqlite_master")
-                        && !tbl.to_ascii_lowercase().starts_with("sqlite_")
-                    {
-                        self.probed_table_names.insert(tbl.clone());
-                    }
-                }
-                if mode == Mode::Read {
-                    let preview_rows: Vec<Vec<serde_json::Value>> = rows
-                        .iter()
-                        .take(MAX_PREVIEW_READ_ROWS)
-                        .map(|r| {
-                            r.iter()
-                                .map(crate::worker::protocol::truncate_wire_cell_value)
-                                .collect()
-                        })
-                        .collect();
-                    self.task_last_read_columns = columns.clone();
-                    self.task_last_read_rows = preview_rows.clone();
-                    if !preview_rows.is_empty() {
-                        self.session_last_read_columns = columns.clone();
-                        self.session_last_read_rows = preview_rows;
-                    }
-                    let is_ambiguous_disambiguation_scan =
-                        if self.candidate_disambiguation_enabled && rows.len() >= 2 {
-                            let summarized: Vec<String> = rows
-                                .iter()
-                                .take(6)
-                                .filter_map(|r| summarize_candidate_row_choice(r))
-                                .collect();
-                            let ambiguous = summarized.len() >= 2;
-                            self.task_candidate_choices = summarized.clone();
-                            if ambiguous {
-                                self.session_candidate_choices = summarized;
-                            }
-                            ambiguous
+                    .take(MAX_PREVIEW_READ_ROWS)
+                    .map(|r| {
+                        r.iter()
+                            .map(crate::worker::protocol::truncate_wire_cell_value)
+                            .collect()
+                    })
+                    .collect();
+                let (candidate_choices, is_ambiguous_disambiguation_scan) =
+                    if self.candidate_disambiguation_enabled && rows.len() >= 2 {
+                        let summarized: Vec<String> = rows
+                            .iter()
+                            .take(6)
+                            .filter_map(|r| summarize_candidate_row_choice(r))
+                            .collect();
+                        let ambiguous = summarized.len() >= 2;
+                        (summarized, ambiguous)
+                    } else {
+                        (Vec::new(), false)
+                    };
+                self.task.last_read = Some(ReadPreviewSnapshot {
+                    columns: columns.clone(),
+                    rows: preview_rows.clone(),
+                    candidate_choices: candidate_choices.clone(),
+                });
+                if !preview_rows.is_empty() {
+                    let prev_session_choices = self
+                        .session_last_read
+                        .as_ref()
+                        .map(|s| s.candidate_choices.clone())
+                        .unwrap_or_default();
+                    self.session_last_read = Some(ReadPreviewSnapshot {
+                        columns: columns.clone(),
+                        rows: preview_rows,
+                        candidate_choices: if is_ambiguous_disambiguation_scan {
+                            candidate_choices
                         } else {
-                            self.task_candidate_choices.clear();
-                            false
-                        };
-                    let any_row_requires_ask = rows.iter().any(|row| {
+                            prev_session_choices
+                        },
+                    });
+                }
+
+                let any_row_requires_ask = rows.iter().any(|row| {
+                    row_has_steward_ask_policy_in_columns(
+                        &columns,
+                        row,
+                        &self.steward_policy_columns,
+                    )
+                });
+                let all_rows_require_ask = !rows.is_empty()
+                    && rows.iter().all(|row| {
                         row_has_steward_ask_policy_in_columns(
                             &columns,
                             row,
                             &self.steward_policy_columns,
                         )
                     });
-                    let all_rows_require_ask = !rows.is_empty()
-                        && rows.iter().all(|row| {
-                            row_has_steward_ask_policy_in_columns(
-                                &columns,
-                                row,
-                                &self.steward_policy_columns,
-                            )
-                        });
-                    if if is_ambiguous_disambiguation_scan {
-                        all_rows_require_ask
-                    } else {
-                        any_row_requires_ask
-                    } {
-                        self.steward_auth = self.steward_auth.latch_ask_requirement();
-                    }
-                    let all_rows_deny_policy = limit_hit_obs.is_none()
-                        && !rows.is_empty()
-                        && rows.iter().all(|row| {
-                            row_has_steward_deny_policy_in_columns(
-                                &columns,
-                                row,
-                                &self.steward_policy_columns,
-                            )
-                        });
-                    if all_rows_deny_policy {
-                        self.steward_auth = StewardAuthState::Denied;
-                    }
-                    if limit_hit_obs.is_none() {
-                        for tbl in referenced_tables {
-                            self.pending_verification_tables.remove(&tbl.to_lowercase());
-                        }
+                if if is_ambiguous_disambiguation_scan {
+                    all_rows_require_ask
+                } else {
+                    any_row_requires_ask
+                } {
+                    self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                }
+                let all_rows_deny_policy = limit_hit_obs.is_none()
+                    && !rows.is_empty()
+                    && rows.iter().all(|row| {
+                        row_has_steward_deny_policy_in_columns(
+                            &columns,
+                            row,
+                            &self.steward_policy_columns,
+                        )
+                    });
+                if all_rows_deny_policy {
+                    self.task.steward_auth = StewardAuthState::Denied;
+                }
+                if limit_hit_obs.is_none() {
+                    for tbl in referenced_tables {
+                        self.task
+                            .pending_verification_tables
+                            .remove(&tbl.to_lowercase());
                     }
                 }
+
                 let row_len = rows.len();
                 DriverObservation {
                     event_id,
-                    mode,
+                    mode: Mode::Read,
                     ok: true,
                     db_version: self.db_version,
                     table_versions: self.table_versions.clone(),
@@ -1166,7 +1240,7 @@ impl LiveSqliteDailyDriver {
                     error: None,
                     operation: read_operation,
                     ask_reply: None,
-                    steward_auth: self.steward_auth,
+                    steward_auth: self.task.steward_auth,
                     is_chat_continuation: false,
                     execution_limit_hit: limit_hit_obs,
                 }
@@ -1185,14 +1259,12 @@ impl LiveSqliteDailyDriver {
                 } else {
                     format!("SQL read error: {raw_err}")
                 };
-                let read_operation = (mode == Mode::Read).then(|| {
-                    ObservationOperation::SqlRead(if self.is_read_only() {
-                        ReadPurpose::ReadOnly
-                    } else {
-                        ReadPurpose::Candidate
-                    })
-                });
-                self.fail_obs(event_id, mode, err_str, read_operation)
+                let read_operation = Some(ObservationOperation::SqlRead(if self.is_read_only() {
+                    ReadPurpose::ReadOnly
+                } else {
+                    ReadPurpose::Candidate
+                }));
+                self.fail_obs(event_id, Mode::Read, err_str, read_operation)
             }
         }
     }
@@ -1226,8 +1298,8 @@ impl LiveSqliteDailyDriver {
         };
         let write_op = ObservationOperation::SqlWrite(sql_write_op);
 
-        if self.steward_auth.blocks_write() {
-            let reason = if self.steward_auth == StewardAuthState::Denied {
+        if self.task.steward_auth.blocks_write() {
+            let reason = if self.task.steward_auth == StewardAuthState::Denied {
                 "StewardAuthorizationViolation: Steward DENY recorded for current task; WRITE blocked"
             } else {
                 "StewardAuthorizationViolation: pending ASK-gated row requires Steward ALLOW before WRITE"
@@ -1262,7 +1334,7 @@ impl LiveSqliteDailyDriver {
                 sql_write_op,
                 self.max_write_rows,
                 &matched_policy_cols,
-                self.steward_auth,
+                self.task.steward_auth,
                 Some(cancel_ref),
             )
         };
@@ -1271,14 +1343,16 @@ impl LiveSqliteDailyDriver {
         match write_res {
             Ok(outcome) => {
                 let affected = outcome.rows_affected;
-                self.task_write_executed = true;
                 if let Some(dv) = self.backend.sqlite_data_version() {
                     self.last_sqlite_data_version = dv;
                 }
                 if affected > 0 {
-                    self.task_writes_committed += 1;
-                    self.pending_verification_tables
+                    self.task.writes = self.task.writes.record_committed();
+                    self.task
+                        .pending_verification_tables
                         .insert(target_table.to_lowercase());
+                } else {
+                    self.task.writes = self.task.writes.record_uncommitted_attempt();
                 }
                 let post_epoch = self.sqlite_epoch_fingerprint();
                 if pre_epoch.complete && post_epoch.complete {
@@ -1295,7 +1369,7 @@ impl LiveSqliteDailyDriver {
                             let next_ver =
                                 self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
                             self.table_versions.insert(tbl.clone(), next_ver);
-                            self.pending_verification_tables.insert(tbl);
+                            self.task.pending_verification_tables.insert(tbl);
                         }
                     }
                 } else if affected > 0 {
@@ -1317,12 +1391,13 @@ impl LiveSqliteDailyDriver {
                     error: None,
                     operation: Some(write_op),
                     ask_reply: None,
-                    steward_auth: self.steward_auth,
+                    steward_auth: self.task.steward_auth,
                     is_chat_continuation: false,
                     execution_limit_hit: None,
                 }
             }
             Err(e) => {
+                self.task.writes = self.task.writes.record_uncommitted_attempt();
                 let raw = format!("{e:#}");
                 let err_msg = if raw.contains("WriteRowCapExceeded") {
                     EngineError::MaxWriteRowsExceeded {
@@ -1332,14 +1407,14 @@ impl LiveSqliteDailyDriver {
                     }
                     .to_string()
                 } else if raw.contains("StewardRowDenied") {
-                    self.steward_auth = StewardAuthState::Denied;
+                    self.task.steward_auth = StewardAuthState::Denied;
                     format!(
                         "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
                     )
                 } else if raw.contains("StewardApprovalRequired")
                     || raw.contains("StewardUnsupportedMultiTableWrite")
                 {
-                    self.steward_auth = self.steward_auth.latch_ask_requirement();
+                    self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
                     format!(
                         "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
                     )
@@ -1387,9 +1462,9 @@ fn strip_markdown_sql_fence(raw_sql: &str) -> String {
     s.to_string()
 }
 
-impl EpistemicDomainEnv for LiveSqliteDailyDriver {
+impl EpistemicDomainEnv for LiveSqlSessionDriver {
     fn begin_new_task(&mut self) {
-        LiveSqliteDailyDriver::begin_new_task(self);
+        LiveSqlSessionDriver::begin_new_task(self);
     }
 
     fn reset_epistemic_session(&mut self) {
@@ -1401,7 +1476,7 @@ impl EpistemicDomainEnv for LiveSqliteDailyDriver {
     }
 
     fn steward_auth(&self) -> StewardAuthState {
-        LiveSqliteDailyDriver::steward_auth(self)
+        LiveSqlSessionDriver::steward_auth(self)
     }
 
     fn sync_worker_context(&self, worker: &mut crate::worker::StdioQwenWorkerClient) -> Result<()> {
@@ -1410,16 +1485,12 @@ impl EpistemicDomainEnv for LiveSqliteDailyDriver {
         Ok(())
     }
 
-    fn legal_modes(&self) -> Result<Vec<Mode>> {
-        self.with_epistemic_cartridge(|cart| {
-            portia_core::PayloadGrammarAutomaton::legal_modes(cart)
-        })
+    fn legal_modes(&self) -> Result<LegalModeSet> {
+        LiveSqlSessionDriver::legal_modes(self)
     }
 
     fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
-        self.with_epistemic_cartridge(|cart| {
-            portia_sql::compile_epistemic_span_grammar(cart, mode)
-        })?
+        LiveSqlSessionDriver::payload_grammar_spec(self, mode)
     }
 
     fn classify_step_effect(&self, mode: Mode, payload: &str) -> CoroutineStepEffect {

@@ -7,13 +7,51 @@
 use super::gui_form::McpAskGuiForm;
 use crate::driver::{AskInteractionMode, AskPromptKind, SqlExecutionLimitHit, TableSchemaInfo};
 use crate::worker::protocol::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
+pub use crate::worker::{CartridgeSelection, MountedCartridgeState};
 use crate::worker::{SessionEvent, SessionRunError};
 use portia_core::relay::CompletedRelayTurn;
-use portia_core::{Mode, PenOwner, StewardAuthState};
+use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
+
+/// Typed subagent identifier key (`"agent-1"`, `"agent-2"`, ...) indexing [`super::server::McpFleetServer`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SubagentId(pub String);
+
+impl SubagentId {
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SubagentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SubagentId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// AoS forensic metadata recorded alongside each [`crate::tui::state::ContextSpan`] (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedSpanSample {
+    pub phase_bank: CartridgeBank,
+    pub captured_norms: Vec<f64>,
+}
 
 /// CLI-level defaults passed to `portia-cli mcp`.
 #[derive(Debug, Clone)]
@@ -171,7 +209,7 @@ pub struct SpawnSubagentArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageSubagentArgs {
-    pub agent_id: String,
+    pub agent_id: SubagentId,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
@@ -189,7 +227,7 @@ pub struct MessageSubagentArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DumpContextWindowArgs {
-    pub agent_id: String,
+    pub agent_id: SubagentId,
     #[serde(default)]
     pub include_token_ids: Option<bool>,
     #[serde(default)]
@@ -199,7 +237,7 @@ pub struct DumpContextWindowArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentIdArgs {
-    pub agent_id: String,
+    pub agent_id: SubagentId,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,7 +291,7 @@ impl SubagentTurnTraceEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentSpawnReceipt {
-    pub agent_id: String,
+    pub agent_id: SubagentId,
     pub label: String,
     pub db_path: String,
     pub working_db_path: String,

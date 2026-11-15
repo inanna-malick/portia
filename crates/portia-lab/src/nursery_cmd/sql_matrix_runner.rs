@@ -20,8 +20,8 @@ use super::sql_matrix_report::{
     language_label, mode_trace_labels, operator_label, shape_label, status_label, trap_label,
     EpisodeReceipt, MatrixSection, ReportMeta, SqlMatrixReport,
 };
-use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use crate::worker::StdioQwenWorkerClient;
+use portia_cli::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
+use portia_cli::worker::StdioQwenWorkerClient;
 use anyhow::{bail, Result};
 use portia_nursery::nursery_scenario::SqlQueryShape;
 use portia_nursery::sql_matrix::{FinalStatus, MatrixVerdict};
@@ -231,13 +231,13 @@ impl Draft<'_> {
 fn spawn_matrix_worker(config: &SqlMatrixRunConfig) -> Result<StdioQwenWorkerClient> {
     let model = normalize_model_identifier(&config.model);
     let cartridge = config.cartridge.clone().unwrap_or_else(|| PathBuf::from("none"));
-    let label = crate::resolve_default_cartridge_label_for_model(&model, config.cartridge.as_deref());
+    let label = portia_cli::resolve_default_cartridge_label_for_model(&model, config.cartridge.as_deref());
     let options = WorkerLaunchOptions {
         model_family: None,
         allow_cartridge_model_mismatch: false,
         trace_jsonl: config.trace_jsonl.clone(),
     };
-    crate::spawn_configured_worker(&model, Some(cartridge.as_path()), config.worker_cmd.as_deref(), &label, false, &options)
+    portia_cli::spawn_configured_worker(&model, Some(cartridge.as_path()), config.worker_cmd.as_deref(), &label, false, &options)
 }
 
 /// Run one `sql-matrix` sweep and return the aggregated JSON-ready report.

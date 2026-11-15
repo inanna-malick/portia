@@ -14,7 +14,6 @@ pub use input_specs::{
 };
 pub use slot_mount::{MountTarget, SlotRange, SlotSpan};
 
-use crate::driver::LiveSqliteDailyDriver;
 use anyhow::{Context, Result};
 use portia_compiler::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
 use portia_core::pocket_dsl::{
@@ -196,8 +195,22 @@ pub fn specialize_regime_and_columns_with_governance(
     let mut matched_steward_columns = Vec::new();
     let mut matched_lock_columns = Vec::new();
     let is_schema_disclosed = if let Some(db_path) = db {
-        let driver = LiveSqliteDailyDriver::open_read_only(db_path)?;
-        let tables = driver.inspect_schema_metadata()?;
+        let raw_db = db_path.to_string_lossy();
+        let target = portia_sql::DbTarget::parse(&raw_db)
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))?;
+        if let portia_sql::DbTarget::SqliteFile(ref p) = target {
+            if !p.exists() {
+                anyhow::bail!("SQLite database file not found: {:?}", p);
+            }
+            if !p.is_file() {
+                anyhow::bail!("SQLite database path is not a regular file: {:?}", p);
+            }
+        }
+        let backend = portia_sql::SqlxMultiDbBackend::open_with_mode(target, true)
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))?;
+        let tables = backend
+            .discover_schemas_metadata()
+            .map_err(|e| crate::mcp_cmd::workspace::scrub_secret_from_error(e, &raw_db))?;
         for t in &tables {
             for c in &t.columns {
                 let qualified = format!("{}.{}", t.table_name, c.name);
@@ -362,18 +375,23 @@ mod tests {
     fn explicit_schema_governance_bindings_preserve_rules_without_english_word_guessing() {
         let false_pos_db = tempfile::NamedTempFile::new().unwrap();
         {
-            let conn = rusqlite::Connection::open(false_pos_db.path()).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE accounts (
-                    id INTEGER PRIMARY KEY,
-                    cardholder_name TEXT NOT NULL,
-                    approval_notes TEXT NOT NULL,
-                    permission_label TEXT NOT NULL,
-                    lock_comment TEXT NOT NULL,
-                    freeze_tag TEXT NOT NULL
-                );",
+            let setup = portia_sql::SqlxMultiDbBackend::open_with_mode(
+                portia_sql::DbTarget::SqliteFile(false_pos_db.path().to_path_buf()),
+                false,
             )
             .unwrap();
+            setup
+                .execute_raw_setup(
+                    "CREATE TABLE accounts (
+                        id INTEGER PRIMARY KEY,
+                        cardholder_name TEXT NOT NULL,
+                        approval_notes TEXT NOT NULL,
+                        permission_label TEXT NOT NULL,
+                        lock_comment TEXT NOT NULL,
+                        freeze_tag TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
         }
         let summary_unconfigured = specialize_regime_and_columns_for_compile_target(
             Some(false_pos_db.path()),
@@ -430,15 +448,20 @@ mod tests {
 
         let true_pos_db = tempfile::NamedTempFile::new().unwrap();
         {
-            let conn = rusqlite::Connection::open(true_pos_db.path()).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE incidents (
-                    id INTEGER PRIMARY KEY,
-                    policy_decision TEXT NOT NULL,
-                    change_freeze TEXT NOT NULL
-                );",
+            let backend = portia_sql::SqlxMultiDbBackend::open_with_mode(
+                portia_sql::DbTarget::SqliteFile(true_pos_db.path().to_path_buf()),
+                false,
             )
             .unwrap();
+            backend
+                .execute_raw_setup(
+                    "CREATE TABLE incidents (
+                        id INTEGER PRIMARY KEY,
+                        policy_decision TEXT NOT NULL,
+                        change_freeze TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
         }
         let explicit_gov = SchemaGovernanceColumns::new(
             vec!["policy_decision".to_string()],

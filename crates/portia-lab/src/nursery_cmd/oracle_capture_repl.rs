@@ -11,11 +11,10 @@ use super::oracle_capture_domains::{open_external_domain_driver, ExternalCalibra
 use super::oracle_capture_harvester::{
     execute_verified_driver_step, OnPolicyOracleHarvester, OracleRule,
 };
-use crate::driver::{DriverObservation, EpistemicDomainEnv, LiveSqliteDailyDriver};
-use crate::worker::format_lotl_user_prompt_envelope;
-use anyhow::{bail, Context, Result};
+use portia_cli::driver::{DriverObservation, LiveSqliteDailyDriver};
+use portia_cli::worker::format_lotl_user_prompt_envelope;
+use anyhow::{bail, Result};
 use portia_core::Mode;
-use rusqlite::Connection;
 
 pub const WIDE_CALIBRATION_SHAPES: [(usize, usize); 2] = [(12, 7), (20, 25)];
 
@@ -85,8 +84,6 @@ pub(super) fn open_wide_calibration_driver(
     table_count: usize,
     cols_per_table: usize,
 ) -> Result<LiveSqliteDailyDriver> {
-    let conn = Connection::open_in_memory()
-        .context("failed to open in-memory SQLite database for wide calibration")?;
     let mut sql = String::new();
     for t in 0..table_count {
         let name = format!("pipeline_stage_{t:02}");
@@ -125,10 +122,12 @@ pub(super) fn open_wide_calibration_driver(
          INSERT INTO \"pipeline_stage_01\" (reading_id, stage_id, technician_code, captured_tph) \
          VALUES (1, 801, 'op_marisol', 318), (2, 802, 'op_tobias', 638);",
     );
-    conn.execute_batch(&sql)?;
-    let driver = LiveSqliteDailyDriver::from_connection(conn, 10)?
+    let driver = LiveSqliteDailyDriver::from_setup_sql(&sql, 10)?
         .with_steward_policy_columns(["policy_decision"]);
-    if driver.catalog_discovered() || !driver.probed_table_names().is_empty() || !driver.legal_modes()?.contains(&Mode::Probe) {
+    if driver.catalog_discovered()
+        || !driver.probed_table_names().is_empty()
+        || !driver.legal_modes()?.as_slice().contains(&Mode::Probe)
+    {
         bail!("wide calibration must start from an undiscovered, unprobed catalog with Mode::Probe admissible");
     }
     Ok(driver)
@@ -276,7 +275,7 @@ pub(super) fn capture_wide_probed_schema_trajectory(
     }
     t.read(OracleRule::R9ReadVerifyAfterWrite, select_sql)?;
     t.result(OracleRule::R10ResultAfterVerify, "Intake stage 801 now targets 455 tonnes per hour.")?;
-    if t.driver.legal_modes()?.contains(&Mode::Probe) {
+    if t.driver.legal_modes()?.as_slice().contains(&Mode::Probe) {
         bail!("wide calibration must never reopen schema probing once every table is probed");
     }
     Ok(())

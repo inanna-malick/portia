@@ -2497,10 +2497,8 @@ dependencies = [
  "portia-compiler",
  "portia-core",
  "portia-garak",
- "portia-nursery",
  "portia-sql",
  "proptest",
- "rusqlite",
  "rustyline",
  "safetensors",
  "safetensors-surgeon",
@@ -2560,6 +2558,28 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "portia-lab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "portia-cli",
+ "portia-compiler",
+ "portia-core",
+ "portia-nursery",
+ "portia-sql",
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
