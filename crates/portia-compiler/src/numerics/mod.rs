@@ -6,6 +6,7 @@
 
 pub mod deltanet_eval;
 pub mod gqa_eval;
+pub mod hf_cache;
 pub mod qwen_checkpoint;
 pub mod qwen_config;
 pub mod safetensors_io;

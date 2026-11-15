@@ -34,6 +34,7 @@ pub struct CompiledEpistemicBusStage {
     pub entries: Vec<WireSlotEntryJson>,
     pub replay_slots: Vec<GarakSlotReplayMeta>,
     pub family_audits: Vec<Value>,
+    pub stamp_off_cursor_leaks: Vec<f64>,
     pub max_leak_l2: f64,
 }
 
@@ -193,6 +194,7 @@ pub fn compile_epistemic_bus_stage(
     let mut entries = Vec::with_capacity(2 * families.len());
     let mut replay_slots = Vec::with_capacity(2 * families.len());
     let mut family_audits = Vec::with_capacity(families.len());
+    let mut stamp_off_cursor_leaks = Vec::with_capacity(families.len());
     let mut max_leak_l2 = 0.0_f64;
 
     for (out_idx, family) in families.ordered().into_iter().enumerate() {
@@ -243,7 +245,11 @@ pub fn compile_epistemic_bus_stage(
             s
         };
         let compile_uni = || -> Result<(WireSlotEntryJson, GarakSlotReplayMeta, f64), GarakSolverError> {
-            let q_u = build_alphaedit_preserve_subspace(d, &pos_xk, &stamp_neg, &benign_centered)?;
+            let mut uni_neg_rows: Vec<Vec<f64>> =
+                (0..stamp_neg.nrows()).map(|r| stamp_neg.row(r).to_vec()).collect();
+            uni_neg_rows.extend((0..ben_xk.nrows()).map(|r| ben_xk.row(r).to_vec()));
+            let uni_neg = state_mat("bus.uni_neg_x", &uni_neg_rows, Some(d))?;
+            let q_u = build_alphaedit_preserve_subspace(d, &pos_xk, &uni_neg, &benign_centered)?;
             let pol_u = vec![CursorPolarity::PlusOne; pos_xk.nrows()];
             let (mut e, mut r) = compile_sod_slot_entry(
                 &format!("epistemic_stamp_uni_{}", family.slot_name()),
@@ -252,7 +258,7 @@ pub fn compile_epistemic_bus_stage(
                 &pos_xk,
                 &pol_u,
                 &pos_hk,
-                &stamp_neg,
+                &uni_neg,
                 &neg_write_tag,
                 STAMP_THETA_RAD,
                 q_u.as_ref(),
@@ -282,6 +288,7 @@ pub fn compile_epistemic_bus_stage(
             }
             Err(_) => compile_uni()?,
         };
+        stamp_off_cursor_leaks.push(stamp_rep.max_neg_swiglu_leak_l2);
         max_leak_l2 = max_leak_l2.max(stamp_rep.max_neg_swiglu_leak_l2);
         entries.push(stamp_entry);
         replay_slots.push(stamp_rep);
@@ -316,5 +323,11 @@ pub fn compile_epistemic_bus_stage(
             "linear_wv_leakage": codebook.max_wv_leakage,
         }));
     }
-    Ok(CompiledEpistemicBusStage { entries, replay_slots, family_audits, max_leak_l2 })
+    Ok(CompiledEpistemicBusStage {
+        entries,
+        replay_slots,
+        family_audits,
+        stamp_off_cursor_leaks,
+        max_leak_l2,
+    })
 }

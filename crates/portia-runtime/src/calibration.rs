@@ -181,6 +181,7 @@ fn step_calibration_plan<W: WorkerTransport + ?Sized>(
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
             let mut raw_plan = String::new();
             let post_plan = format!("</think>\n{}\n", mode.route_tag().open_tag());
+            let mut terminated_with_newline = false;
             for step_i in 0..max_plan_tokens.max(1) {
                 let gspec = (step_i == 0)
                     .then(|| GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()));
@@ -197,6 +198,7 @@ fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     };
                     worker.consume_token(plan_res, PenOwner::PayloadPen, consume_tid, &no_capture)?;
                     span1_tids.push(consume_tid);
+                    terminated_with_newline = true;
                     break;
                 }
                 raw_plan.push_str(&sampled.token_piece);
@@ -207,7 +209,117 @@ fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             if trimmed.is_empty() {
                 bail!("on-policy Plan generation produced empty plan text");
             }
+            if !terminated_with_newline {
+                worker.consume_token(plan_res, PenOwner::PayloadPen, TOKEN_NEWLINE, &no_capture)?;
+                span1_tids.push(TOKEN_NEWLINE);
+            }
             Ok(trimmed)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome};
+    use portia_core::relay::BankResolutionPolicy;
+    use std::collections::VecDeque;
+
+    struct BudgetExhaustedPlanWorker {
+        sampled_plan: VecDeque<(u32, &'static str)>,
+        consumed_log: Vec<(CartridgeBank, u32)>,
+        prefill_chunks: Vec<String>,
+    }
+
+    impl WorkerTransport for BudgetExhaustedPlanWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::UnpatchedBaseTrunk
+        }
+        fn reset_session(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            chunk: LotlNormalizedWireChunk,
+            _kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            self.prefill_chunks.push(chunk.as_str().to_string());
+            Ok(PrefillOutcome {
+                token_ids: vec![10, 11],
+                top_token_ids: vec![77, 88],
+                ..PrefillOutcome::default()
+            })
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            phase: RelayPhase,
+            _allowed: Option<Vec<u32>>,
+            _grammar: Option<GrammarCartridgeSpec>,
+        ) -> Result<SampledTokenOutcome> {
+            assert_eq!(phase, RelayPhase::PlanBody, "unexpected sample phase");
+            let (tid, piece) = self.sampled_plan.pop_front().expect("queued plan token");
+            Ok(SampledTokenOutcome {
+                token_id: tid,
+                token_piece: piece.to_string(),
+                token_ids: vec![tid],
+                top_token_ids: vec![tid, 99],
+            })
+        }
+        fn consume_token(
+            &mut self,
+            bank: CartridgeBank,
+            _pen: PenOwner,
+            token_id: u32,
+            _cap: &CaptureRequest,
+        ) -> Result<ConsumeTokenOutcome> {
+            self.consumed_log.push((bank, token_id));
+            Ok(ConsumeTokenOutcome {
+                token_ids: vec![token_id],
+                top_token_ids: vec![77, 88],
+                ..ConsumeTokenOutcome::default()
+            })
+        }
+    }
+
+    #[test]
+    fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity() {
+        let mut worker = BudgetExhaustedPlanWorker {
+            sampled_plan: VecDeque::from([(501, " Inspect"), (502, " catalog")]),
+            consumed_log: Vec::new(),
+            prefill_chunks: Vec::new(),
+        };
+        let cap = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            "<|im_start|>user\nShow tables.<|im_end|>\n",
+            Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
+            ForcedPayloadSpec::PreTokenized {
+                body_tokens: vec![(700, "SHOW TABLES;".to_string())],
+                close_tag_tokens: vec![(198, "\n".to_string()), (701, "</sql>".to_string())],
+            },
+            &CaptureRequest::none(),
+        )
+        .expect("capture turn");
+
+        assert_eq!(cap.generated_plan_line, "Inspect catalog");
+        assert_eq!(cap.spans[1].text, "\nPlan: Inspect catalog\n");
+        assert_eq!(cap.spans[1].token_ids, vec![10, 11, 501, 502, TOKEN_NEWLINE]);
+        assert!(
+            worker
+                .consumed_log
+                .windows(3)
+                .any(|w| w == [(CartridgeBank::Base, 501), (CartridgeBank::Base, 502), (CartridgeBank::Base, TOKEN_NEWLINE)]),
+            "worker KV must consume TOKEN_NEWLINE right after budget-exhausted Plan tokens: {:?}",
+            worker.consumed_log
+        );
     }
 }

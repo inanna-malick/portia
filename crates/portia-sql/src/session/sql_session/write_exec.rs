@@ -189,11 +189,15 @@ impl LiveSqlSessionDriver {
                             "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
                         )
                     }
-                    GuardedWriteError::StewardApprovalRequired { .. }
-                    | GuardedWriteError::StewardUnsupportedMultiTableWrite { .. } => {
+                    GuardedWriteError::StewardApprovalRequired { .. } => {
                         self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
                         format!(
                             "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
+                        )
+                    }
+                    GuardedWriteError::StewardUnsupportedMultiTableWrite { table } => {
+                        format!(
+                            "StewardGovernanceError: multi-table or joined {sql_write_op} on `{table}` is not supported when Steward policy columns are active; rewrite as a single-table WHERE statement (rolled back SAVEPOINT)"
                         )
                     }
                     GuardedWriteError::QueryCancelled => {

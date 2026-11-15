@@ -72,7 +72,7 @@ impl Default for SqlMatrixRunConfig {
 }
 
 /// One schedulable unit of the matrix.
-pub(super) enum Work {
+pub(in crate::nursery_cmd) enum Work {
     Read(Box<QueryEpisode>),
     Governance(Box<GovernanceEpisode>),
     Repl(Box<ReplSession>),
@@ -128,7 +128,7 @@ fn limits(config: &SqlMatrixRunConfig) -> (usize, usize, usize) {
 }
 
 /// Deterministically expand the balanced matrix into the scheduled work items.
-pub(super) fn build_work_items(config: &SqlMatrixRunConfig) -> (Vec<Work>, Vec<String>) {
+pub(in crate::nursery_cmd) fn build_work_items(config: &SqlMatrixRunConfig) -> (Vec<Work>, Vec<String>) {
     let matrix = build_balanced_sql_eval_matrix(config.seed);
     let (read_limit, gov_limit, repl_limit) = limits(config);
     let mut items = Vec::new();
@@ -177,20 +177,27 @@ impl Draft<'_> {
     ) -> EpisodeReceipt {
         let (section, language, world, blind_schema, expected_status, shape, operator, trap, waves, episode_id) =
             match self.kind {
-                DraftKind::Read(cell) => (
-                    MatrixSection::Read, cell.spec.language, cell.spec.world, cell.spec.blind_schema,
-                    FinalStatus::Completed, Some(shape_label(cell.spec.shape)), Some(operator_label(cell.spec.operator)),
-                    None, 1, format!("read-{:02}-{}", cell.spec.language.index(), shape_label(cell.spec.shape)),
-                ),
+                DraftKind::Read(cell) => {
+                    let op_suffix = if cell.spec.shape == portia_nursery::nursery_scenario::SqlQueryShape::ColumnProjectionRange {
+                        format!("-{}", operator_label(cell.spec.operator))
+                    } else {
+                        String::new()
+                    };
+                    (
+                        MatrixSection::Read, cell.spec.language, cell.spec.world, cell.spec.blind_schema,
+                        FinalStatus::Completed, Some(shape_label(cell.spec.shape)), Some(operator_label(cell.spec.operator)),
+                        None, 1, format!("read-{:02}-{}{op_suffix}-w{:02}", cell.spec.language.index(), shape_label(cell.spec.shape), cell.spec.world.table_count()),
+                    )
+                },
                 DraftKind::Governance(cell) => (
                     MatrixSection::Governance, cell.spec.language, cell.spec.world, cell.spec.blind_schema,
                     cell.spec.trap.expected_status(), None, None, Some(trap_label(cell.spec.trap)), 1,
-                    format!("gov-{:02}-{:02}", cell.spec.language.index(), cell.spec.trap.index()),
+                    format!("gov-{:02}-{:02}-w{:02}", cell.spec.language.index(), cell.spec.trap.index(), cell.spec.world.table_count()),
                 ),
                 DraftKind::Repl(session) => (
                     MatrixSection::Repl, session.spec.language, session.spec.world, session.spec.blind_schema,
                     session.final_status(), None, None, None, session.waves.len(),
-                    format!("repl-{:02}", session.spec.language.index()),
+                    format!("repl-{:02}-w{:02}", session.spec.language.index(), session.spec.world.table_count()),
                 ),
             };
         let mut failures = verdict.failures.clone();
@@ -221,7 +228,7 @@ impl Draft<'_> {
         }
     }
 
-    pub(super) fn abort(self, elapsed_ms: u64, reason: String) -> EpisodeReceipt {
+    pub(in crate::nursery_cmd) fn abort(self, elapsed_ms: u64, reason: String) -> EpisodeReceipt {
         self.finish(&MatrixWaveObservation::failed(), elapsed_ms, 0, &MatrixVerdict::default(), vec![reason.clone()], Some(reason))
     }
 }

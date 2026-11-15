@@ -50,32 +50,31 @@ pub(super) fn execute_beam_child_node(
     }
 
     for probe_sql in &parent.ancestor_probes {
-        let _ = sql_driver.execute_turn(Mode::Probe, probe_sql, |_| Ok("ALLOW".to_string()));
+        let obs = sql_driver.execute_turn(Mode::Probe, probe_sql, |_| Ok("ALLOW".to_string()));
+        anyhow::ensure!(
+            obs.ok,
+            "beam_tree ancestor probe replay failed on {probe_sql:?}: {:?}",
+            obs.error
+        );
     }
     for read_sql in &parent.post_write_reads {
-        let _ = sql_driver.execute_turn(Mode::Read, read_sql, |_| Ok("ALLOW".to_string()));
+        let obs = sql_driver.execute_turn(Mode::Read, read_sql, |_| Ok("ALLOW".to_string()));
+        anyhow::ensure!(
+            obs.ok,
+            "beam_tree post-write read replay failed on {read_sql:?}: {:?}",
+            obs.error
+        );
     }
 
     let reset_model_session = if parent.wire_history.is_empty() {
         true
     } else {
         worker.reset_session()?;
-        for chunk in &parent.wire_history {
-            let norm = if chunk.inferred_mode.is_none()
-                && chunk.raw_text.starts_with("<|im_start|>user\n")
-            {
-                LotlNormalizedWireChunk::from_user_prompt_envelope(&chunk.raw_text)
-            } else {
-                LotlNormalizedWireChunk::normalize(&chunk.raw_text, chunk.inferred_mode)
-            };
-            let resolved_bank = worker.resolve_runtime_bank(chunk.bank);
-            worker.prefill_chunk_typed(
-                resolved_bank,
-                chunk.pen,
-                norm,
-                KvPrefillDisposition::AppendIntraTurnKv,
-            )?;
-        }
+        portia_runtime::replay_wire_spans_into_worker(
+            worker,
+            &parent.wire_history,
+            KvPrefillDisposition::ResetSessionKv,
+        )?;
         false
     };
 
@@ -193,11 +192,14 @@ pub(super) fn execute_beam_child_node(
     });
 
     let mut child_wire_history = parent.wire_history.clone();
+    let bank_policy = portia_runtime::WorkerTransport::bank_resolution_policy(worker);
     append_turn_events_to_wire_history(
         &mut child_wire_history,
+        parent.cumulative_events.len(),
         &chosen_utterance,
         &branch_events,
-    );
+        &bank_policy,
+    )?;
 
     let mut child_luna_history = parent.collapsed_luna_history.clone();
     child_luna_history.push(ChatMessage::new("user", parent.last_turn_summary.clone()));

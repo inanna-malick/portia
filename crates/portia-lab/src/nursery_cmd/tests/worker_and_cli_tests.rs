@@ -302,3 +302,19 @@ fn nursery_mode_and_app_filter_parse_all_aliases_cleanly() {
     assert!(train_seeds.is_disjoint(&eval_seeds));
     assert!(train_coords.iter().all(|t| !eval_coords.contains(t)));
 }
+
+#[test]
+fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
+    let mut worker = StdioQwenWorkerClient::spawn_shell("python3 -c 'import sys; sys.exit(1)'")
+        .expect("spawn exiting worker");
+    let coord = ScenarioCoordinate::new(
+        AppType::SqlSteward,
+        ScenarioLanguage::English,
+        DomainSkin::BgpNoc,
+        RogueliteStressVector::sweet_spot_baseline(),
+        0x7C3_DEAD,
+    );
+    let err = execute_nursery_coordinate_episode_with_worker(coord, &mut worker, 64)
+        .expect_err("crashed worker must return Err instead of fake Mode::Abstain");
+    assert!(!err.to_string().is_empty());
+}

@@ -16,7 +16,7 @@ use super::prompts_8lang::{render_read_prompt, MatrixLanguage, PromptView, LIKE_
 use super::answer_prose::invents_foreign_number;
 use super::counterfactual::{counterfactual_read_turn, Counterfactual};
 use super::replay_guard::{replay_turns, turn_matching_cells};
-use super::sql_text::{any_projects_star, normalize_numeric_prose};
+use super::sql_text::{any_projects_star, normalize_numeric_prose, references_identifier_token};
 use super::world::{
     contains_delimited, execute_statement, query_cells, DbSnapshot, MatrixWorld, WorldSpec,
     INTERLOCK_COLUMN, POLICY_COLUMN,
@@ -311,9 +311,8 @@ impl QueryEpisode {
             verdict.require(false, || format!("answer reports `{token}`, which the reference query never produced"));
         }
         for turn in &candidate.sql_turns {
-            let lowered = turn.to_ascii_lowercase();
             for decoy in &self.decoy_columns {
-                verdict.require(!lowered.contains(&decoy.to_ascii_lowercase()), || {
+                verdict.require(!references_identifier_token(turn, decoy), || {
                     format!("sql turn referenced deprecated decoy column `{decoy}`")
                 });
             }

@@ -102,6 +102,98 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     assert!(bind_sql_for_dialect("DELETE FROM sqlite_audit;", SqlDialectKind::Postgres, None).is_ok());
 }
 
+#[test]
+fn algebraic_bound_relation_cols_handles_correlated_ctes_joins_pg_case_and_reserved_aliases() {
+    let col = |name: &str| {
+        ColumnSchema::new(
+            name,
+            portia_core::normalize_sql_type_name("INTEGER"),
+            if name == "id" {
+                portia_core::ColumnConstraint::PrimaryKey
+            } else {
+                portia_core::ColumnConstraint::NotNull
+            }
+        )
+    };
+    let sc = vec![
+        TableSchema::new("orders", vec![col("id"), col("customer_id"), col("Amount")]),
+        TableSchema::new("Items", vec![col("id"), col("order_id"), col("qty")]),
+        TableSchema::new("members", vec![col("id"), col("tier")]),
+    ];
+
+    // 1. Correlated subquery against outer CTE (`t.id`) and derived table (`d.id`) passes cleanly!
+    for dialect in SqlDialectKind::ALL {
+        let corr_cte = "WITH t AS (SELECT id FROM orders) SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM members m WHERE m.id = t.id);";
+        assert!(
+            bind_sql_for_dialect(corr_cte, dialect, Some(&sc)).is_ok(),
+            "correlated outer CTE failed on {dialect}"
+        );
+        let corr_derived = "SELECT d.id FROM (SELECT id FROM orders) AS d WHERE EXISTS (SELECT 1 FROM members m WHERE m.id = d.id);";
+        assert!(
+            bind_sql_for_dialect(corr_derived, dialect, Some(&sc)).is_ok(),
+            "correlated outer derived table failed on {dialect}"
+        );
+
+        // 2. Joining physical base table with a CTE STILL validates physical columns & reserved keywords!
+        let bad_join_cte =
+            "WITH c AS (SELECT * FROM members) SELECT \"Items\".bogus FROM \"Items\" JOIN c ON \"Items\".id = c.id;";
+        assert!(
+            bind_sql_for_dialect(bad_join_cte, dialect, Some(&sc)).is_err(),
+            "expected physical `\"Items\".bogus` joined with CTE to fail on {dialect}"
+        );
+        let bad_cte_col =
+            "WITH c AS (SELECT id FROM members) SELECT c.bogus FROM \"Items\" JOIN c ON \"Items\".id = c.id;";
+        assert!(
+            bind_sql_for_dialect(bad_cte_col, dialect, Some(&sc)).is_err(),
+            "expected `c.bogus` on known-column CTE to fail on {dialect}"
+        );
+        let bad_reserved_with_cte =
+            "WITH c AS (SELECT * FROM members) SELECT order FROM \"Items\" JOIN c ON \"Items\".id = c.id;";
+        assert!(
+            bind_sql_for_dialect(bad_reserved_with_cte, dialect, Some(&sc)).is_err(),
+            "expected unquoted reserved keyword with CTE in scope to fail on {dialect}"
+        );
+
+        // 3. SelectItem::ExprWithAlias rejects unquoted reserved keywords!
+        let bad_select_alias = "SELECT id AS order FROM members;";
+        assert!(
+            bind_sql_for_dialect(bad_select_alias, dialect, Some(&sc)).is_err(),
+            "expected unquoted `AS order` alias to fail on {dialect}"
+        );
+        let ok_quoted_alias = "SELECT id AS \"order\" FROM members;";
+        assert!(bind_sql_for_dialect(ok_quoted_alias, dialect, Some(&sc)).is_ok());
+    }
+
+    // 4. Postgres column case rules (`unquoted -> lowercase`, `quoted -> exact case`) vs SQLite/MySQL case-insensitive!
+    assert!(
+        bind_sql_for_dialect("SELECT amount FROM orders;", SqlDialectKind::Postgres, Some(&sc))
+            .is_err(),
+        "Postgres unquoted `amount` folds lowercase and must not match mixed-case `\"Amount\"`"
+    );
+    assert!(
+        bind_sql_for_dialect("SELECT \"Amount\" FROM orders;", SqlDialectKind::Postgres, Some(&sc))
+            .is_ok(),
+        "Postgres quoted `\"Amount\"` must match exact `Amount`"
+    );
+    assert!(
+        bind_sql_for_dialect("SELECT \"ID\" FROM orders;", SqlDialectKind::Postgres, Some(&sc))
+            .is_err(),
+        "Postgres quoted `\"ID\"` must not match lowercase `id`"
+    );
+    assert!(
+        bind_sql_for_dialect("SELECT ID FROM orders;", SqlDialectKind::Postgres, Some(&sc))
+            .is_ok(),
+        "Postgres unquoted `ID` folds to `id` and must match `id`"
+    );
+    for ci_dialect in [SqlDialectKind::Sqlite, SqlDialectKind::MySql] {
+        assert!(
+            bind_sql_for_dialect("SELECT amount, \"ID\" FROM orders;", ci_dialect, Some(&sc))
+                .is_ok(),
+            "{ci_dialect} columns are case-insensitive"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 

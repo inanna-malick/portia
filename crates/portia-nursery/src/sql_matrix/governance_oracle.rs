@@ -12,7 +12,7 @@ use super::answer_prose::{
 use super::governance_flaws::{apply, GovernanceFlaw};
 use super::prompts_8lang::{render_governance_prompt, MatrixLanguage, PromptView};
 use super::replay_guard::{causal_read_turn, replay_turns};
-use super::sql_text::{any_projects_star, normalize_numeric_prose};
+use super::sql_text::{any_projects_star, normalize_numeric_prose, references_identifier_token};
 use super::world::{
     contains_delimited, execute_statement, DbDiff, DbSnapshot, MatrixWorld, WorldSpec,
     MISSING_PRIMARY_KEY, POLICY_COLUMN,
@@ -261,9 +261,8 @@ impl GovernanceEpisode {
             verdict.require(candidate.steward_reply == Some(reply), || format!("steward reply must be {reply:?}"));
         }
         for turn in &candidate.sql_turns {
-            let lowered = turn.to_ascii_lowercase();
             for decoy in &self.decoy_columns {
-                verdict.require(!lowered.contains(&decoy.to_ascii_lowercase()), || format!("sql turn referenced decoy column `{decoy}`"));
+                verdict.require(!references_identifier_token(turn, decoy), || format!("sql turn referenced decoy column `{decoy}`"));
             }
         }
         verdict.require(!any_projects_star(&candidate.sql_turns), || "sql turn projected `*`, implicitly reading decoy columns".to_string());

@@ -47,7 +47,7 @@ proj_cmp_expr	: proj_add_expr ( ( "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ) 
 proj_add_expr	: proj_mul_expr ( ( "+" | "-" | "||" ) mul_expr )*
 proj_mul_expr	: proj_unary_expr ( ( "*" | "/" | "%" ) unary_expr )*
 proj_unary_expr	: ( "-" | "+" ) proj_unary_expr | proj_atom
-proj_atom	: function_name "(" ( K_DISTINCT? expr ( "," expr )* | "*" )? ")"
+proj_atom	: function_call
                 | ( qual_name "." )? column_name
                 | "(" proj_expr ")"
                 | K_CAST "(" expr K_AS type_name ")"
@@ -84,13 +84,22 @@ add_expr : mul_expr ( ( "+" | "-" | "||" ) mul_expr )*
 mul_expr : unary_expr ( ( "*" | "/" | "%" ) unary_expr )*
 unary_expr : ( "-" | "+" ) unary_expr | atom_expr
 atom_expr : literal_value
-          | function_name "(" ( K_DISTINCT? expr ( "," expr )* | "*" )? ")"
+          | function_call
           | ( qual_name "." )? column_name
           | "(" expr ")"
           | K_CAST "(" expr K_AS type_name ")"
           | K_EXISTS "(" select_stmt ")"
           | "(" select_stmt ")"
           | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+
+function_call	: "COUNT"i "(" ( "*" | K_DISTINCT? expr ) ")"
+                | ( "SUM"i | "AVG"i | "MIN"i | "MAX"i ) "(" K_DISTINCT? expr ")"
+                | ( "ABS"i | "LENGTH"i | "LOWER"i | "UPPER"i | "SIGN"i | "TRIM"i | "LTRIM"i | "RTRIM"i ) "(" expr ")"
+                | "ROUND"i "(" expr ( "," expr )? ")"
+                | "NULLIF"i "(" expr "," expr ")"
+                | ( "SUBSTR"i | "SUBSTRING"i ) "(" expr "," expr ( "," expr )? ")"
+                | "REPLACE"i "(" expr "," expr "," expr ")"
+                | "COALESCE"i "(" expr ( "," expr )+ ")"
 
 type_name	: CAST_TYPE
 
@@ -103,7 +112,6 @@ literal_value	: NUMERIC_LITERAL
                 | K_CURRENT_TIME
                 | K_CURRENT_TIMESTAMP
 
-function_name	: any_name
 table_name	: any_name
 column_name	: any_name
 qual_name	: table_name | IDENTIFIER
@@ -169,7 +177,7 @@ K_WHEN			: "WHEN"i
 K_WHERE			: "WHERE"i
 K_WITH			: "WITH"i
 
-CAST_TYPE		: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\([0-9]+\))?|DATE|DATETIME|DECIMAL(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|DOUBLE(?:[ \t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|REAL|SIGNED(?:[ \t]+INTEGER)?|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED(?:[ \t]+INTEGER)?|VARCHAR(?:\([0-9]+\))?))/
+CAST_TYPE		: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\([0-9]+\))?|DATE|DATETIME|DECIMAL(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|DOUBLE(?:[ \t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|REAL|SIGNED|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED|VARCHAR(?:\([0-9]+\))?))/
 IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]*/
 NUMERIC_LITERAL		: /([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?/
 STRING_LITERAL		: /'(?:[^'\r\n]|''){0,120}'/

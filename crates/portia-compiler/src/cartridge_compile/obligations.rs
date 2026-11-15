@@ -167,17 +167,18 @@ pub(crate) fn prepare_v2_compile_inputs(
     let mut obligations = Vec::with_capacity(raw_obs.len());
     for mut ob in raw_obs {
         let mp = ob.mount.policy();
-        if let MountPolicy::DynamicBank(CartridgeBank::ModePayload(m)) = mp {
-            if !active_modes.contains(&m) {
-                if obligation_source.is_preexisting() {
-                    bail!(
-                        "Obligation {:?} targets {} which is excluded by specialized active_modes {active_modes:?}",
-                        ob.obligation_id,
-                        ob.mount.wire_key()
-                    );
-                }
+        match mp {
+            MountPolicy::DynamicBank(
+                CartridgeBank::ModePayload(m) | CartridgeBank::ModePlan(m),
+            ) if !active_modes.contains(&m) => {
                 continue;
             }
+            _ if is_orient_trunk(mp)
+                && ob.expected_mode.is_some_and(|m| !active_modes.contains(&m)) =>
+            {
+                continue;
+            }
+            _ => {}
         }
         if let Some(ref contrast) = ob.readout_contrast {
             let g = targets.geometry().ok_or_else(|| {
@@ -198,14 +199,24 @@ pub(crate) fn prepare_v2_compile_inputs(
         }
         obligations.push(ob);
     }
+    if obligations.is_empty() {
+        bail!(
+            "no active obligations remain after active_modes={active_modes:?} specialization"
+        );
+    }
+    let required_payload_modes: Vec<Mode> = spec
+        .required_payload_modes
+        .into_iter()
+        .filter(|m| active_modes.contains(m))
+        .collect();
 
     validate_mount_scopes_and_payload_coverage(
         &capture,
         &spec.capture_row_banks,
-        &spec.required_payload_modes,
+        &required_payload_modes,
         &obligations,
     )?;
-    if !spec.required_payload_modes.is_empty() && !targets.supports_readout_contrast() {
+    if !required_payload_modes.is_empty() && !targets.supports_readout_contrast() {
         bail!("required payload banks need compiler_weight_geometry");
     }
 
@@ -221,7 +232,7 @@ pub(crate) fn prepare_v2_compile_inputs(
         widened_slots: spec.widened_slots.unwrap_or(TOTAL_RESERVED_SLOTS),
         targets,
         background_activations: spec.background_activations,
-        required_payload_modes: spec.required_payload_modes,
+        required_payload_modes,
         obligations,
         regime_source,
         capture_source: CaptureSource::InputJson,

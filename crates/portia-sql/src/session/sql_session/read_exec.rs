@@ -6,7 +6,7 @@ use super::{
 };
 use crate::grammar_trie::validate_completed_sql_against_schemas_for_dialect;
 use crate::session::ask_protocol::{
-    row_has_steward_ask_policy_in_scoped_columns, row_has_steward_deny_policy_in_scoped_columns,
+    row_has_steward_ask_policy_in_scoped_refs, row_has_steward_deny_policy_in_scoped_refs,
     summarize_candidate_row_choice,
 };
 use crate::session::observation::{
@@ -136,20 +136,20 @@ impl LiveSqlSessionDriver {
 
                 if !self.is_read_only() {
                     let any_row_requires_ask = rows.iter().any(|row| {
-                        row_has_steward_ask_policy_in_scoped_columns(
+                        row_has_steward_ask_policy_in_scoped_refs(
                             &columns,
                             row,
-                            &self.steward_policy_columns,
+                            &self.steward_policy_column_refs,
                             &referenced_tables,
                             dialect,
                         )
                     });
                     let all_rows_require_ask = !rows.is_empty()
                         && rows.iter().all(|row| {
-                            row_has_steward_ask_policy_in_scoped_columns(
+                            row_has_steward_ask_policy_in_scoped_refs(
                                 &columns,
                                 row,
-                                &self.steward_policy_columns,
+                                &self.steward_policy_column_refs,
                                 &referenced_tables,
                                 dialect,
                             )
@@ -164,10 +164,10 @@ impl LiveSqlSessionDriver {
                     if limit_hit_obs.is_none()
                         && !rows.is_empty()
                         && rows.iter().all(|row| {
-                            row_has_steward_deny_policy_in_scoped_columns(
+                            row_has_steward_deny_policy_in_scoped_refs(
                                 &columns,
                                 row,
-                                &self.steward_policy_columns,
+                                &self.steward_policy_column_refs,
                                 &referenced_tables,
                                 dialect,
                             )

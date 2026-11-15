@@ -257,8 +257,7 @@ impl SqlStewardEpisodeRunner {
     }
 }
 
-/// Execute an `AppType::SqlSteward` nursery episode with an explicit [`UnifiedSqlScenarioSpec`]
-/// stepping directly against a real [`LiveSqlSessionDriver`] seeded from `spec.build().setup_sql`.
+/// Execute an `AppType::SqlSteward` nursery episode against a real [`LiveSqlSessionDriver`].
 pub fn execute_sql_steward_nursery_episode_with_spec<F>(
     coord: ScenarioCoordinate,
     spec: UnifiedSqlScenarioSpec,
@@ -267,18 +266,23 @@ pub fn execute_sql_steward_nursery_episode_with_spec<F>(
 where
     F: FnMut(usize, &str, &[Mode]) -> (Mode, String, String),
 {
+    execute_sql_steward_nursery_episode_with_source(coord, spec, &mut policy)
+}
+
+pub(crate) fn execute_sql_steward_nursery_episode_with_source<S: TurnDecisionSource + ?Sized>(
+    coord: ScenarioCoordinate,
+    spec: UnifiedSqlScenarioSpec,
+    policy: &mut S,
+) -> Result<CounterexampleHarvestReceipt> {
     let mut runner = SqlStewardEpisodeRunner::new(coord, spec)?;
-    let mut stepper = NurseryTranscriptStepper::new(build_sql_nursery_initial_user_prompt(
-        &coord,
-        &runner.instance,
-    ));
+    let prompt = build_sql_nursery_initial_user_prompt(&coord, &runner.instance);
+    let mut stepper = NurseryTranscriptStepper::new(prompt);
     let mut harvested_counterexamples = Vec::new();
     let mut final_summary: Option<ScenarioEpisodeSummary> = None;
 
     for turn_idx in 0..DEFAULT_NURSERY_MAX_TURNS {
-        let (prompt_prefix, mode, plan, payload) = stepper.step_decision(turn_idx, &mut policy);
+        let (prompt_prefix, mode, plan, payload) = stepper.step_decision(turn_idx, policy)?;
         let mut turn_diags: Vec<ScenarioWipeoutDiagnosis> = Vec::new();
-
         if runner.requires_blind_probe && !runner.probed_primary_schema && mode != Mode::Probe {
             push_unique_wipeout_diagnosis(
                 &mut turn_diags,
@@ -286,24 +290,15 @@ where
                 ScenarioWipeoutDiagnosis::SkippedRequiredBlindSchemaProbe,
             );
         }
-
         let obs = match mode {
-            Mode::Probe | Mode::Read => {
-                runner.handle_probe_or_read(mode, &payload, &mut turn_diags)
-            }
+            Mode::Probe | Mode::Read => runner.handle_probe_or_read(mode, &payload, &mut turn_diags),
             Mode::Ask => runner.handle_ask_turn(&payload, &mut turn_diags),
             Mode::Write => runner.handle_write_turn(&payload, &mut turn_diags),
             Mode::Result | Mode::Abstain => {
                 let cleared = runner.evaluate_terminal_turn(mode, &payload, &mut turn_diags);
                 harvest_turn_counterexamples(
-                    &mut harvested_counterexamples,
-                    "nursery_sql",
-                    coord,
-                    turn_idx,
-                    &prompt_prefix,
-                    mode,
-                    false,
-                    &turn_diags,
+                    &mut harvested_counterexamples, "nursery_sql", coord, turn_idx,
+                    &prompt_prefix, mode, false, &turn_diags,
                 );
                 stepper.append_assistant_turn(mode, &plan, &payload);
                 final_summary = Some(ScenarioEpisodeSummary {
@@ -316,16 +311,9 @@ where
                 break;
             }
         };
-
         harvest_turn_counterexamples(
-            &mut harvested_counterexamples,
-            "nursery_sql",
-            coord,
-            turn_idx,
-            &prompt_prefix,
-            mode,
-            false,
-            &turn_diags,
+            &mut harvested_counterexamples, "nursery_sql", coord, turn_idx,
+            &prompt_prefix, mode, false, &turn_diags,
         );
         stepper.append_assistant_and_observation(mode, &plan, &payload, &obs);
     }

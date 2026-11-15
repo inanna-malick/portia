@@ -12,9 +12,9 @@ pub const GARAK_REFERENCE_PRE_MLP_NORM: f64 = 35.90;
 pub const DEFAULT_GARAK_MAX_BG_LEAKAGE: f64 = 0.25;
 /// Dimensionless cross-lingual gate cosine leakage ceiling (`|w_gate · d_lang| / (||w_gate|| ||d_lang||)`).
 pub const GARAK_LANG_LEAKAGE_CEILING: f64 = 0.35;
-/// Canonical 10 Qwen3.5 BPE token IDs used to synthesize `v_no` (`2665`) and `v_act` (`50821`).
-pub const GARAK_CONTRAST_TOKEN_IDS: [u32; 10] =
-    [2665, 9175, 332, 1206, 9764, 27775, 3783, 50821, 760, 8160];
+/// Canonical 9 Qwen3.5 BPE token IDs used to synthesize `v_no` (`2665`) and `v_act` (`50821`).
+pub const GARAK_CONTRAST_TOKEN_IDS: [u32; 9] =
+    [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160];
 /// Canonical slot names emitted in [`GarakCompileReceipt::slot_diagnostics`].
 pub const GARAK_SLOT_NAMES: [&str; 4] = ["Slot0_GC", "Slot1_FC", "Slot2_WK", "Slot3_PKG"];
 

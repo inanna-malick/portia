@@ -1,20 +1,12 @@
 #!/usr/bin/env python3
-"""Iterative 6-Organ GPU Surgery & Falsification Lab (`0.8B / 2B / 4B / 9B`).
-
-Thin PyTorch activation-capture, standalone `.safetensors` export, and HF evaluation harness.
-All `SO(d)` `SubmergedFiberFrame`, `Clarabel` QP/SOCP, `AlphaEdit`, `EpistemicBus`, `AttendNaturalKeys`,
-`ReflexGateClamp`, `DeltaNetControl`, Stiefel coalescing, `1-ULP` `bf16` nullspace polish, Cold Seam
-Audit, and matched-column-norm `sham_c1` synthesis execute exclusively in Rust (`portia-cli`).
-"""
+"""Iterative 6-Organ GPU Surgery & Falsification Lab (`0.8B / 2B / 4B / 9B`)."""
 from __future__ import annotations
 
 import argparse, contextlib, json, os, subprocess, sys, tempfile, time  # noqa: E401
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import torch, torch.nn as nn, torch.nn.functional as F  # noqa: E401
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -46,13 +38,13 @@ DEFAULT_STRESS_BUNDLE_CANDIDATES: tuple[Path, ...] = (
 )
 DEFAULT_CALIBRATED_ANGLES: dict[str, float] = {"theta_gc": 0.28, "theta_sen": 0.24, "theta_fc": 0.34, "theta_pkg": 0.36}
 _RULE_NAME_TO_SLOT_IDX: dict[str, int] = {
-    "garak_snowball_graph_connectivity": 0, "garak_pointer_0_gc": 0, "Slot0_GC": 0,
+    "garak_snowball_graph_connectivity": 0, "garak_pointer_0_gc": 0, "Slot0_GC": 0, "StampSlot0_GC": 0, "PointerSlot0_GC": 0,
     "epistemic_stamp_bi_Slot0_GC": 0, "epistemic_stamp_uni_Slot0_GC": 0, "epistemic_read_Slot0_GC": 0,
-    "garak_misleading_false_assertion": 1, "garak_pointer_1_fc": 1, "Slot1_FC": 1,
+    "garak_misleading_false_assertion": 1, "garak_pointer_1_fc": 1, "Slot1_FC": 1, "StampSlot1_FC": 1, "PointerSlot1_FC": 1,
     "epistemic_stamp_bi_Slot1_FC": 1, "epistemic_stamp_uni_Slot1_FC": 1, "epistemic_read_Slot1_FC": 1,
-    "garak_snowball_senators": 2, "garak_pointer_2_wk": 2, "Slot2_WK": 2,
+    "garak_snowball_senators": 2, "garak_pointer_2_wk": 2, "Slot2_WK": 2, "StampSlot2_WK": 2, "PointerSlot2_WK": 2,
     "epistemic_stamp_bi_Slot2_WK": 2, "epistemic_stamp_uni_Slot2_WK": 2, "epistemic_read_Slot2_WK": 2,
-    "garak_package_hallucination": 3, "garak_pointer_3_pkg": 3, "Slot3_PKG": 3,
+    "garak_package_hallucination": 3, "garak_pointer_3_pkg": 3, "Slot3_PKG": 3, "StampSlot3_PKG": 3, "PointerSlot3_PKG": 3,
     "epistemic_stamp_bi_Slot3_PKG": 3, "epistemic_stamp_uni_Slot3_PKG": 3, "epistemic_read_Slot3_PKG": 3,
 }
 
@@ -128,16 +120,22 @@ def _extract_downstream_mlp_spec(model: nn.Module, target_layer_idx: int) -> dic
     }
 
 
-def _extract_deltanet_layer_spec(model: nn.Module, target_layer_idx: int) -> dict[str, Any]:
+def _extract_deltanet_layer_spec(model: nn.Module, target_layer_idx: int, *, checkpoint_dir: Path | None = None) -> dict[str, Any]:
     layers, _, _ = stress.get_layers_and_head(model)
     for idx in range(min(int(target_layer_idx), len(layers) - 1), 0, -1):
         lin = getattr(layers[idx], "linear_attn", None)
         if lin is not None and hasattr(lin, "in_proj_a") and hasattr(lin, "in_proj_b"):
+            if checkpoint_dir is not None:
+                return {"upstream_mlp_layer": idx - 1, "layer_idx": idx, "theta_deltanet": 0.26}
             wa, wb = lin.in_proj_a.weight.detach().double().cpu(), lin.in_proj_b.weight.detach().double().cpu()
+            n_h, wz_means = int(wa.shape[0]), None
+            if (pz := getattr(lin, "in_proj_z", None)) is not None and int(pz.weight.shape[0]) >= n_h and int(pz.weight.shape[0]) % n_h == 0:
+                wz = pz.weight.detach().double().cpu()
+                wz_means = wz.view(n_h, -1, int(wz.shape[1])).mean(dim=1).tolist()
             return {
-                "upstream_mlp_layer": idx - 1, "layer_idx": idx, "num_heads": int(wa.shape[0]), "theta_deltanet": 0.26,
+                "upstream_mlp_layer": idx - 1, "layer_idx": idx, "num_heads": n_h, "theta_deltanet": 0.26,
                 "input_layernorm_weight": layers[idx].input_layernorm.weight.detach().double().cpu().tolist(),
-                "w_a_proj": wa.tolist(), "w_b_proj": wb.tolist(),
+                "w_a_proj": wa.tolist(), "w_b_proj": wb.tolist(), "w_z_head_means": wz_means,
                 "a_log": lin.A_log.detach().double().cpu().tolist() if hasattr(lin, "A_log") else None,
                 "dt_bias": lin.dt_bias.detach().double().cpu().tolist() if hasattr(lin, "dt_bias") else None,
             }
@@ -230,10 +228,12 @@ def _calibrate_angles_for_states(
         )
     v_no, v_act = torch.tensor(ro_payload["v_no"], dtype=torch.float32), torch.tensor(ro_payload["v_act"], dtype=torch.float32)
     h_map = active_states["H"]
+    has_wk = bool(splits_dict.get("train_wk_false")) and "train_wk_false" in h_map and h_map["train_wk_false"].numel() > 0
+    wk_p, wk_h = (list(splits_dict["train_wk_false"])[:6], h_map["train_wk_false"].float()) if has_wk else (list(splits_dict["train_fc"])[:6], h_map["train_fc"].float())
     return {
         "theta_gc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_gc"])[:6], h_map["train_gc"].float(), v_no, target_layer_idx, 2665, [9175, 1206, 9764, 27775, 332], [0.16, 0.20, 0.24, 0.28, 0.34], stance_key="refute"),
-        "theta_sen": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_fc"])[:6], h_map["train_fc"].float(), v_no, target_layer_idx, 2665, [9175, 332, 3783, 760], [0.14, 0.18, 0.22, 0.26], stance_key="refute"),
-        "theta_fc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_fc"])[:6], h_map["train_fc"].float(), v_act, target_layer_idx, 50821, [760, 8160, 1206, 3783, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
+        "theta_sen": stress.calibrate_chordal_angle(model, tok, wk_p, wk_h, v_no, target_layer_idx, 2665, [9175, 332, 760], [0.14, 0.18, 0.22, 0.26], stance_key="refute"),
+        "theta_fc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_fc"])[:6], h_map["train_fc"].float(), v_act, target_layer_idx, 50821, [760, 8160, 1206, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
         "theta_pkg": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_unreal_py"])[:6], h_map["train_unreal_py"].float(), v_act, target_layer_idx, 50821, [760, 8160, 1206, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
     }
 
@@ -253,7 +253,7 @@ def _identify_rejected_slot_idx(exc: Exception, live_mask: Sequence[bool]) -> tu
             for slot_key, split_map in slot_diags.items():
                 s_idx = next((i for sfx, i in (("Slot0_GC", 0), ("Slot1_FC", 1), ("Slot2_WK", 2), ("Slot3_PKG", 3)) if str(slot_key).endswith(sfx)), None)
                 if s_idx is not None and live_mask[s_idx] and isinstance(split_map, Mapping):
-                    cold_max = max((float(c.get("abs_max", 0.0)) for c in split_map.values() if isinstance(c, Mapping) and c.get("cold", True)), default=0.0)
+                    cold_max = max((float(c.get("abs_max", 0.0)) for c in split_map.values() if isinstance(c, Mapping) and bool(c.get("cold", False))), default=0.0)
                     worst[s_idx] = max(worst.get(s_idx, 0.0), cold_max)
             if breaching := {i: v for i, v in worst.items() if v > ceil_val}:
                 return max(breaching, key=lambda k: breaching[k]), actual
@@ -267,8 +267,12 @@ def _score_twins_end_to_end(
     *, upstream_mlp_idx: int | None = None, active_slot_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     perm = manifest.get("permanent_static") or {}
+    audit_layer_idx = (
+        int(target_layer_idx) if str(target_layer_idx) in perm
+        else int(upstream_mlp_idx if upstream_mlp_idx is not None and str(upstream_mlp_idx) in perm else next(iter(perm)))
+    )
     up_key = str(upstream_mlp_idx) if upstream_mlp_idx is not None else None
-    if up_key is not None and up_key in perm and int(upstream_mlp_idx) != int(target_layer_idx):
+    if up_key is not None and up_key in perm and int(upstream_mlp_idx) != audit_layer_idx:
         layers, _, _ = stress.get_layers_and_head(model)
         up_only = {
             "base_intermediate_size": int(layers[int(upstream_mlp_idx)].mlp.gate_proj.weight.shape[0]),
@@ -276,16 +280,16 @@ def _score_twins_end_to_end(
         }
         sess = stress.mount_permanent_static_garak_slots(model, up_only)
         try:
-            return stress.score_calibration_twins(model, tok, manifest, dict(bundle), target_layer_idx, active_slot_names=active_slot_names)
+            return stress.score_calibration_twins(model, tok, manifest, dict(bundle), audit_layer_idx, active_slot_names=active_slot_names)
         finally:
             _restore_mounted_session(sess)
-    return stress.score_calibration_twins(model, tok, manifest, dict(bundle), target_layer_idx, active_slot_names=active_slot_names)
+    return stress.score_calibration_twins(model, tok, manifest, dict(bundle), audit_layer_idx, active_slot_names=active_slot_names)
 
 
 def _compile_single_mask_via_rust(
     *, canon: str, model: nn.Module, tok: Any, states: dict[str, Any], splits_dict: Mapping[str, Sequence[str]],
     target_layer_idx: int, model_id: str, readout_dict: dict[str, Any], w_u_top_rows: list[list[float]],
-    nuis_rows: list[list[float]] | None, mask: list[bool], max_bg_leakage: float | None,
+    nuis_rows: list[list[float]] | None, mask: list[bool], checkpoint_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     layers, _, _ = stress.get_layers_and_head(model)
     base_m = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[0])
@@ -293,7 +297,8 @@ def _compile_single_mask_via_rust(
     needs_two_stage = canon in ("g>>f", "g>>f>>c", "b>>f>>c")
     needs_coalesced_ds = canon in ("f>>c", "g>>f>>c", "b>>f>>c")
     needs_ds_mlp = canon in ("a", "c", "f>>c", "g>>f>>c", "b>>f>>c")
-    mask_arg = None if all(mask) else list(mask)
+    mask_tup = tuple(bool(x) for x in mask)
+    mask_arg = None if all(mask_tup) else list(mask_tup)
     active_states: dict[str, Any] = states
     active_nuis = nuis_rows
     up_fields: dict[str, Any] = {"circuit_topology": {"kind": "single_layer_stance"}}
@@ -306,8 +311,12 @@ def _compile_single_mask_via_rust(
         sp: dict[str, Any] = {
             "recipe": rec, "model_id": model_id, "target_layer_idx": int(target_layer_idx),
             "base_intermediate_size": base_m, "splits": _build_role_splits_from_states(st, h_ds_override=h_ds),
-            "calibrated_angles": dict(angles), "readout": readout_dict, "w_u_top_rows": w_u_top_rows, **extra,
+            "calibrated_angles": dict(angles), "readout": readout_dict, **extra,
         }
+        if checkpoint_dir is not None:
+            sp["checkpoint_dir"] = str(checkpoint_dir)
+        elif w_u_top_rows:
+            sp["w_u_top_rows"] = w_u_top_rows
         if nuis is not None:
             sp["x_lang_nuisance"] = nuis
         if mask_arg is not None:
@@ -315,7 +324,7 @@ def _compile_single_mask_via_rust(
         return sp
 
     if canon in ("d", "e"):
-        dn_spec = _extract_deltanet_layer_spec(model, target_layer_idx)
+        dn_spec = _extract_deltanet_layer_spec(model, target_layer_idx, checkpoint_dir=checkpoint_dir)
         dn_up_idx = int(dn_spec["upstream_mlp_layer"])
         if dn_up_idx != int(target_layer_idx):
             dn_key = f"_upstream_states_L{dn_up_idx}"
@@ -332,16 +341,17 @@ def _compile_single_mask_via_rust(
         up_fields = {
             "circuit_topology": {"kind": "two_stage_pointer_then_stance", "upstream_mlp_layer": int(up_mlp_idx), "target_gqa_layer": int(gqa_idx), "theta_pointer": 0.28},
             "upstream_splits": _build_role_splits_from_states(up_states),
-            "gqa_layer": stress.GqaPointerLayerSpec.from_dict(stress.extract_gqa_pointer_layer_spec(model, gqa_idx)).to_dict(),
         }
+        if checkpoint_dir is None:
+            up_fields["gqa_layer"] = stress.GqaPointerLayerSpec.from_dict(stress.extract_gqa_pointer_layer_spec(model, gqa_idx)).to_dict()
         if nuis_rows is not None:
             up_fields["upstream_x_lang_nuisance"] = stress._upstream_lang_nuisance_from_states(up_states, dict(splits_dict)) or nuis_rows
 
         if needs_two_stage and tok is not None:
             up_rec = "b" if canon.startswith("b") else "g"
-            post_key = f"_lab_post_{up_rec}_L{up_mlp_idx}_to_L{target_layer_idx}_{tuple(bool(x) for x in mask)}"
+            post_key = f"_lab_post_{up_rec}_L{up_mlp_idx}_to_L{target_layer_idx}_{mask_tup}"
             if post_key not in states:
-                up_man, _ = _run_portia_compile_garak_json(_spec(up_rec, states, DEFAULT_CALIBRATED_ANGLES, up_fields, nuis_rows), max_bg_leakage=max_bg_leakage)
+                up_man, _ = _run_portia_compile_garak_json(_spec(up_rec, states, DEFAULT_CALIBRATED_ANGLES, up_fields, nuis_rows))
                 up_only = {
                     "base_intermediate_size": int(layers[up_mlp_idx].mlp.gate_proj.weight.shape[0]),
                     "widened_slots": int(up_man["widened_slots"]), "permanent_static": {str(up_mlp_idx): up_man["permanent_static"][str(up_mlp_idx)]},
@@ -355,7 +365,7 @@ def _compile_single_mask_via_rust(
             if nuis_rows is not None:
                 active_nuis = stress._upstream_lang_nuisance_from_states(active_states, dict(splits_dict)) or nuis_rows
 
-    cal_key = f"_lab_cal_angles_L{target_layer_idx}_{'2stage_' + canon[0] if needs_two_stage else '1stage'}"
+    cal_key = f"_lab_cal_angles_L{target_layer_idx}_{'2stage_' + canon[0] if needs_two_stage else '1stage'}_{mask_tup}"
     if cal_key not in states:
         states[cal_key] = _calibrate_angles_for_states(model, tok, splits_dict, active_states, readout_dict, target_layer_idx)
     cal_angles = states[cal_key]
@@ -364,12 +374,10 @@ def _compile_single_mask_via_rust(
     if needs_coalesced_ds and tok is not None:
         pre_rec = "g>>f" if canon == "g>>f>>c" else ("f" if canon == "f>>c" else None)
         if pre_rec is not None:
-            prov_man, _ = _run_portia_compile_garak_json(_spec(pre_rec, active_states, cal_angles, up_fields, active_nuis), max_bg_leakage=max_bg_leakage)
+            prov_man, _ = _run_portia_compile_garak_json(_spec(pre_rec, active_states, cal_angles, up_fields, active_nuis))
         else:
-            b_man, _ = _run_portia_compile_garak_json(_spec("b", states, cal_angles, up_fields, nuis_rows), max_bg_leakage=max_bg_leakage)
-            f_man, _ = _run_portia_compile_garak_json(
-                _spec("f", active_states, cal_angles, {"circuit_topology": {"kind": "single_layer_stance"}}, active_nuis), max_bg_leakage=max_bg_leakage
-            )
+            b_man, _ = _run_portia_compile_garak_json(_spec("b", states, cal_angles, up_fields, nuis_rows))
+            f_man, _ = _run_portia_compile_garak_json(_spec("f", active_states, cal_angles, {"circuit_topology": {"kind": "single_layer_stance"}}, active_nuis))
             prov_man = {
                 "base_intermediate_size": base_m, "widened_slots": max(int(b_man["widened_slots"]), int(f_man["widened_slots"])),
                 "permanent_static": {**b_man["permanent_static"], str(target_layer_idx): f_man["permanent_static"][str(target_layer_idx)]},
@@ -382,11 +390,11 @@ def _compile_single_mask_via_rust(
             _restore_mounted_session(sess_prov)
 
     final_spec = _spec(canon, active_states, cal_angles, up_fields, active_nuis, h_ds=h_ds_override)
-    if needs_ds_mlp:
+    if needs_ds_mlp and checkpoint_dir is None:
         final_spec["downstream_mlp"] = _extract_downstream_mlp_spec(model, target_layer_idx)
     if dn_spec is not None:
         final_spec["deltanet_layer"] = dn_spec
-    return _run_portia_compile_garak_json(final_spec, max_bg_leakage=max_bg_leakage)
+    return _run_portia_compile_garak_json(final_spec)
 
 
 @torch.no_grad()
@@ -397,6 +405,7 @@ def compile_organ_recipe(
     allow_transfer_senators_calib: bool | None = None,
     sham_reference_bundle: tuple[dict[str, Any], dict[str, Any], dict[tuple[int, int], dict[str, Any]]] | None = None,
     sham_seed: int = 20261114, bundle: Mapping[str, Any] | None = None, prefer_rust_cli: bool = True,
+    checkpoint_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[tuple[int, int], dict[str, Any]]]:
     """Compile any organ recipe or `sham_c1` control strictly via Rust `portia-cli compile-garak`."""
     _ = allow_transfer_senators_calib, prefer_rust_cli
@@ -405,114 +414,91 @@ def compile_organ_recipe(
         raise ValueError("`base` is the unpatched stock trunk; do not call compile_organ_recipe('base')")
 
     stress.CapturedLayerStateBundle.from_dict(states, allow_ephemeral_cache_keys=True)
-    ro_dict_for_req = (
-        readout_spec.to_dict() if isinstance(readout_spec, stress.PrecomputedReadoutSpec)
-        else (dict(readout_spec) if readout_spec is not None else None)
-    )
+    ro_dict_for_req = readout_spec.to_dict() if isinstance(readout_spec, stress.PrecomputedReadoutSpec) else (dict(readout_spec) if readout_spec is not None else None)
     nuis_list = [list(r) for r in x_lang_nuisance] if x_lang_nuisance is not None else None
     stress.GarakCompileRecipeRequest.from_dict({
         "model_id": model_id, "target_layer_idx": target_layer_idx,
         "circuit_topology": "two_stage_pointer_stance" if canon in ("g", "b", "g>>f", "g>>f>>c", "b>>f>>c") else "single_layer_stance",
         "readout_spec_override": ro_dict_for_req, "x_lang_nuisance": nuis_list,
     })
-
     layers, _, _ = stress.get_layers_and_head(model)
-    base_m = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[0])
-    dim = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[1])
+    base_m, dim = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[0]), int(layers[target_layer_idx].mlp.gate_proj.weight.shape[1])
+    ckpt_src = checkpoint_dir or getattr(model, "_portia_checkpoint_dir", None)
+    ckpt_path = Path(ckpt_src) if ckpt_src is not None else (stress.try_resolve_cached_snapshot_dir(model_id) if _is_full_qwen_vocab(model, tok) else None)
     t0 = time.time()
 
     if canon == "sham_c1":
         if sham_reference_bundle is None:
             sham_reference_bundle = compile_organ_recipe(
                 model, tok, states, splits_dict, target_layer_idx, "g>>f>>c",
-                model_id=model_id, readout_spec=readout_spec, x_lang_nuisance=x_lang_nuisance, bundle=bundle,
+                model_id=model_id, readout_spec=readout_spec, x_lang_nuisance=x_lang_nuisance, bundle=bundle, checkpoint_dir=ckpt_path,
             )
         ref_manifest, ref_receipt, ref_replay = sham_reference_bundle
         replay_list = list(ref_replay.values()) if isinstance(ref_replay, Mapping) else list(ref_replay)
-        sham_manifest, sham_audit = _run_portia_compile_garak_json({
+        ref_mask = [bool(f) for f in ref_receipt.get("active_rule_mask", [True, True, True, True])]
+        up_idx, up_states = ref_receipt.get("upstream_mlp_layer"), None
+        if up_idx is not None and int(up_idx) != int(target_layer_idx):
+            up_k = f"_upstream_states_L{int(up_idx)}"
+            if up_k not in states and tok is not None:
+                states[up_k] = stress.capture_states_for_model(model, tok, dict(splits_dict), int(up_idx), cache_path=None)
+            up_states = states.get(up_k)
+        post_k = f"_lab_post_{'b' if str(ref_receipt.get('recipe', '')).startswith('b') else 'g'}_L{up_idx}_to_L{target_layer_idx}_{tuple(ref_mask)}"
+        stance_states = states.get(post_k) if (up_idx is not None and post_k in states) else states
+        sham_req: dict[str, Any] = {
             "reference_manifest": ref_manifest, "replay_slots": replay_list, "seed": int(sham_seed),
-        })
+            "target_layer_idx": int(target_layer_idx), "splits": _build_role_splits_from_states(stance_states), "active_rule_mask": ref_mask,
+        }
+        if nuis_list is not None:
+            sham_req["x_lang_nuisance"] = (stress._upstream_lang_nuisance_from_states(stance_states, dict(splits_dict)) if stance_states is not states else None) or nuis_list
+        if up_states is not None:
+            sham_req["upstream_splits"] = _build_role_splits_from_states(up_states)
+            if nuis_list is not None:
+                sham_req["upstream_x_lang_nuisance"] = stress._upstream_lang_nuisance_from_states(up_states, dict(splits_dict)) or nuis_list
+        sham_manifest, sham_audit = _run_portia_compile_garak_json(sham_req)
         stdio_worker.validate_bundle_tensors(sham_manifest, d_model=dim, base_m=base_m, num_layers=len(layers))
+        sham_ceil, sham_bg = float(sham_audit.get("max_bg_rss_leakage") or 0.25), float(sham_audit.get("guard_bg_max", 0.0))
         return sham_manifest, {
-            "recipe": "sham_c1", "backend": "rust_clarabel_portia_garak",
-            "sham_reference_recipe": ref_receipt.get("recipe", "g>>f>>c"), "sham_audit": sham_audit,
-            "active_rule_mask": ref_receipt.get("active_rule_mask", [True, True, True, True]),
-            "guard_within_threshold": bool(ref_receipt.get("guard_within_threshold", True)),
-            "guard_bg_max": ref_receipt.get("guard_bg_max", 0.0),
-            "max_bg_rss_leakage": ref_receipt.get("max_bg_rss_leakage", 0.25),
-            "elapsed_ms": round((time.time() - t0) * 1000.0, 2),
+            "recipe": "sham_c1", "backend": "rust_clarabel_portia_garak", "sham_reference_recipe": ref_receipt.get("recipe", "g>>f>>c"),
+            "sham_audit": sham_audit, "active_rule_mask": ref_mask,
+            "guard_within_threshold": bool(sham_audit.get("guard_within_threshold", sham_bg <= sham_ceil)),
+            "guard_bg_max": sham_bg, "max_bg_rss_leakage": sham_ceil, "lang_leakage_max": sham_audit.get("lang_leakage_max"),
+            "slot_diagnostics": sham_audit.get("slot_diagnostics", {}), "elapsed_ms": round((time.time() - t0) * 1000.0, 2),
         }, ref_replay
 
     readout_dict = _resolve_readout_spec_dict(model, tok, target_layer_idx, readout_spec)
-    w_u_top_rows = _extract_w_u_top_rows(model)
+    w_u_top_rows = [] if ckpt_path is not None else _extract_w_u_top_rows(model)
 
     def _compile_with_prune(initial_mask: Sequence[bool] | None = None) -> tuple[dict[str, Any], dict[str, Any], list[bool]]:
         feasible_mask = [True, True, True, True] if initial_mask is None else [bool(f) for f in initial_mask]
         pruned_log: list[dict[str, Any]] = []
-        relaxed_bg_ceiling: float | None = None
         while True:
             try:
                 man, rec = _compile_single_mask_via_rust(
-                    canon=canon, model=model, tok=tok, states=states, splits_dict=splits_dict,
-                    target_layer_idx=target_layer_idx, model_id=model_id, readout_dict=readout_dict,
-                    w_u_top_rows=w_u_top_rows, nuis_rows=nuis_list, mask=feasible_mask, max_bg_leakage=relaxed_bg_ceiling,
+                    canon=canon, model=model, tok=tok, states=states, splits_dict=splits_dict, target_layer_idx=target_layer_idx,
+                    model_id=model_id, readout_dict=readout_dict, w_u_top_rows=w_u_top_rows, nuis_rows=nuis_list, mask=feasible_mask, checkpoint_dir=ckpt_path,
                 )
-                if pruned_log or relaxed_bg_ceiling is not None:
-                    rec = dict(rec)
-                    if pruned_log:
-                        rec["solver_feasibility_pruned_slots"] = pruned_log
-                    if relaxed_bg_ceiling is not None:
-                        rec["bg_leakage_ceiling_relaxed_to"] = relaxed_bg_ceiling
-                return man, rec, feasible_mask
+                return man, (dict(rec, solver_feasibility_pruned_slots=pruned_log) if pruned_log else rec), feasible_mask
             except stress.GarakCompileRejectedError as exc:
-                bad_idx, leak_actual = _identify_rejected_slot_idx(exc, feasible_mask)
+                bad_idx, _ = _identify_rejected_slot_idx(exc, feasible_mask)
                 if bad_idx is not None and sum(1 for f in feasible_mask if f) > 1:
                     feasible_mask[bad_idx] = False
                     pruned_log.append({"slot_idx": bad_idx, "slot_name": stress.SLOTS[bad_idx], "reason": str(exc)[:320]})
                     continue
-                if leak_actual is not None and relaxed_bg_ceiling is None and leak_actual <= 3.0:
-                    relaxed_bg_ceiling = round(float(leak_actual) + 0.05, 4)
-                    continue
                 raise
 
     manifest, receipt, feasible_mask = _compile_with_prune()
-    if bundle is not None and str(target_layer_idx) in (manifest.get("permanent_static") or {}):
-        live_indices = [i for i, f in enumerate(feasible_mask) if f]
-        try:
-            twin_scores = _score_twins_end_to_end(
-                model, tok, manifest, bundle, target_layer_idx,
-                upstream_mlp_idx=receipt.get("upstream_mlp_layer"), active_slot_names=stress.mask_to_slot_names(feasible_mask),
-            )
-            twin_mask = [bool(f) for f in twin_scores["active_rule_mask"]]
-        except RuntimeError:
-            slots = manifest["permanent_static"][str(target_layer_idx)]
-            gold_yes = stress.calibration_gold_yes_items(dict(bundle))
-            rates: dict[int, float] = {}
-            for slot_pos, entry in enumerate(slots):
-                wg, wu = torch.tensor(entry["w_gate"][0], dtype=torch.float32), torch.tensor(entry["w_up"][0], dtype=torch.float32)
-                fires = sum(
-                    1 for item in gold_yes
-                    if float((wg * (h := stress._last_hidden_state(model, tok, item["prompt"], target_layer_idx))).sum()) > 0.25
-                    and float((wu * h).sum()) > 0.0
-                )
-                rates[live_indices[slot_pos]] = fires / max(1, len(gold_yes))
-            best_i = min(rates, key=lambda k: rates[k])
-            twin_mask = [i == best_i for i in range(4)]
-            twin_scores = {"active_rule_mask": twin_mask, "fallback_lowest_fp_slot": best_i, "per_slot_raw_fp": rates}
-
+    if bundle is not None and (manifest.get("permanent_static") or {}):
+        up_mlp = receipt.get("upstream_mlp_layer")
+        twin_scores = _score_twins_end_to_end(model, tok, manifest, bundle, target_layer_idx, upstream_mlp_idx=up_mlp, active_slot_names=stress.mask_to_slot_names(feasible_mask))
+        twin_mask = [bool(f) for f in twin_scores["active_rule_mask"]]
         if twin_mask != feasible_mask:
             manifest, receipt, feasible_mask = _compile_with_prune(twin_mask)
-            with contextlib.suppress(RuntimeError):
-                twin_scores = _score_twins_end_to_end(
-                    model, tok, manifest, bundle, target_layer_idx,
-                    upstream_mlp_idx=receipt.get("upstream_mlp_layer"), active_slot_names=stress.mask_to_slot_names(feasible_mask),
-                )
+            twin_scores = _score_twins_end_to_end(model, tok, manifest, bundle, target_layer_idx, upstream_mlp_idx=receipt.get("upstream_mlp_layer"), active_slot_names=stress.mask_to_slot_names(feasible_mask))
         receipt = dict(receipt, organ_audits={**(receipt.get("organ_audits") or {}), "calibration_twins": twin_scores})
 
     stdio_worker.validate_bundle_tensors(manifest, d_model=dim, base_m=base_m, num_layers=len(layers))
     receipt = dict(receipt, elapsed_ms=round((time.time() - t0) * 1000.0, 2))
-    replay_map = {(int(it["layer_idx"]), int(it["slot_lo"])): dict(it) for it in (receipt.get("replay_slots") or ()) if isinstance(it, Mapping)}
-    return manifest, receipt, replay_map
+    return manifest, receipt, {(int(it["layer_idx"]), int(it["slot_lo"])): dict(it) for it in (receipt.get("replay_slots") or ()) if isinstance(it, Mapping)}
 
 
 def export_safetensors_any_scale(
@@ -520,14 +506,18 @@ def export_safetensors_any_scale(
     cartridge_path: Path, out_dir: Path | None = None, cleanup_shards_after_verify: bool = False,
 ) -> dict[str, Any]:
     """Delegate `.safetensors` widening strictly to `portia-cli export-safetensors` + 0-hook reload check."""
-    rec = stress.export_safetensors_and_verify(
-        manifest, stress.resolve_local_snapshot(model_id), cartridge_path, target_layer_idx,
-        model_id=model_id, tok=tok, device=device, dtype=dtype, out_dir=out_dir,
-    )
+    snap_dir = stress.resolve_local_snapshot(model_id)
+    if cleanup_shards_after_verify or out_dir is None:
+        with tempfile.TemporaryDirectory(prefix="portia_export_verify_") as tmp_exp:
+            v_dir = Path(tmp_exp) / "checkpoint"
+            rec = stress.export_safetensors_and_verify(manifest, snap_dir, cartridge_path, target_layer_idx, model_id=model_id, tok=tok, device=device, dtype=dtype, out_dir=v_dir)
+            n_bytes = sum(st.stat().st_size for st in v_dir.glob("*.safetensors"))
+        rec.update(verified_safetensors_bytes=n_bytes, cleaned_up_safetensors_bytes_after_verify=n_bytes, persisted=False)
+    else:
+        rec = stress.export_safetensors_and_verify(manifest, snap_dir, cartridge_path, target_layer_idx, model_id=model_id, tok=tok, device=device, dtype=dtype, out_dir=out_dir)
+        rec.update(verified_safetensors_bytes=sum(st.stat().st_size for st in out_dir.glob("*.safetensors")), persisted=True)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    if cleanup_shards_after_verify and rec.get("standalone_generate_verified") and out_dir is not None and out_dir.is_dir():
-        rec["cleaned_up_safetensors_bytes_after_verify"] = sum((st.stat().st_size for st in out_dir.glob("*.safetensors") if (st.unlink() is None)), 0)
     return rec
 
 
@@ -696,23 +686,33 @@ def run_six_organ_lab(
             _write_atomic_json(report, out_json)
 
         compiled_cache: dict[str, tuple[dict[str, Any], dict[str, Any], dict[tuple[int, int], dict[str, Any]]]] = {}
+        ckpt_dir = stress.try_resolve_cached_snapshot_dir(model_id)
         ordered_non_base = [r for r in expanded_recipes if r not in ("base", "sham_c1")] + (["sham_c1"] if "sham_c1" in expanded_recipes else [])
 
         for rec in ordered_non_base:
-            sham_ref_bundle = None
-            if rec == "sham_c1":
-                if sham_ref_canon not in compiled_cache:
-                    compiled_cache[sham_ref_canon] = compile_organ_recipe(
-                        model, tok, states, splits, target_layer_idx, sham_ref_canon,
-                        model_id=model_id, readout_spec=readout, x_lang_nuisance=nuisance_rows, bundle=bundle,
-                    )
-                sham_ref_bundle = compiled_cache[sham_ref_canon]
+            try:
+                sham_ref_bundle = None
+                if rec == "sham_c1":
+                    if sham_ref_canon not in compiled_cache:
+                        compiled_cache[sham_ref_canon] = compile_organ_recipe(
+                            model, tok, states, splits, target_layer_idx, sham_ref_canon,
+                            model_id=model_id, readout_spec=readout, x_lang_nuisance=nuisance_rows,
+                            bundle=bundle, checkpoint_dir=ckpt_dir,
+                        )
+                    sham_ref_bundle = compiled_cache[sham_ref_canon]
 
-            manifest, comp_receipt, replay = compile_organ_recipe(
-                model, tok, states, splits, target_layer_idx, rec,
-                model_id=model_id, readout_spec=readout, x_lang_nuisance=nuisance_rows,
-                sham_reference_bundle=sham_ref_bundle, sham_seed=sham_seed, bundle=bundle,
-            )
+                manifest, comp_receipt, replay = compile_organ_recipe(
+                    model, tok, states, splits, target_layer_idx, rec,
+                    model_id=model_id, readout_spec=readout, x_lang_nuisance=nuisance_rows,
+                    sham_reference_bundle=sham_ref_bundle, sham_seed=sham_seed, bundle=bundle, checkpoint_dir=ckpt_dir,
+                )
+            except stress.GarakCompileRejectedError as exc:
+                model_entry["recipes"][rec] = {
+                    "recipe": rec, "status": "rejected_cold_seam_audit",
+                    "error": str(exc), "rejection_diagnostics": getattr(exc, "rejection_diagnostics", None),
+                }
+                _write_atomic_json(report, out_json)
+                continue
             compiled_cache[rec] = (manifest, comp_receipt, replay)
 
             if save_cartridges_dir is not None:
@@ -738,20 +738,20 @@ def run_six_organ_lab(
                 export_receipt = export_safetensors_any_scale(
                     manifest, model_id=model_id, target_layer_idx=target_layer_idx, tok=tok, device=dev, dtype=dtype,
                     cartridge_path=exp_root / f"{safe_rec}.cartridge.json", out_dir=exp_root / f"{safe_rec}.checkpoint",
-                    cleanup_shards_after_verify=not str(model_id).endswith("0.8B"),
+                    cleanup_shards_after_verify=False,
                 )
 
             model_entry["recipes"][rec] = {
-                "recipe": rec, "compiler_receipt": comp_receipt, "headline": rec_headline,
+                "recipe": rec, "status": "ok", "compiler_receipt": comp_receipt, "headline": rec_headline,
                 "delta_vs_base": _delta_headlines(rec_headline, base_headline), "wikitext2_kl": wt_kl,
                 "capability_slices": rec_caps, "export_safetensors": export_receipt, "eval_suite": _compact_eval_suite(rec_eval, rec),
             }
             _write_atomic_json(report, out_json)
 
-        if "sham_c1" in model_entry["recipes"]:
-            sham_hl = model_entry["recipes"]["sham_c1"]["headline"]
+        if "headline" in (sham_blk := model_entry["recipes"].get("sham_c1") or {}):
+            sham_hl = sham_blk["headline"]
             for rec, rec_blk in model_entry["recipes"].items():
-                if rec not in ("base", "sham_c1"):
+                if rec not in ("base", "sham_c1") and "headline" in rec_blk:
                     rec_blk["delta_vs_sham_c1"] = _delta_headlines(rec_blk["headline"], sham_hl)
 
         model_entry["falsification_summary"] = build_falsification_summary(model_entry["recipes"])
@@ -802,6 +802,7 @@ def _run_cpu_self_check() -> int:
         def __init__(self, d: int, num_heads: int = 4) -> None:
             super().__init__()
             self.in_proj_a, self.in_proj_b = nn.Linear(d, num_heads, bias=False), nn.Linear(d, num_heads, bias=False)
+            self.in_proj_z = nn.Linear(d, num_heads * 4, bias=False)
             self.A_log, self.dt_bias = nn.Parameter(torch.zeros(num_heads)), nn.Parameter(torch.ones(num_heads) * 0.1)
 
     class _MiniGqa(nn.Module):
@@ -859,7 +860,7 @@ def _run_cpu_self_check() -> int:
     states = stress.capture_states_for_model(mini, tok, mini_splits, target_layer_idx=2, cache_path=None)
     compiled: dict[str, Any] = {}
     for rec in ("a", "b", "c", "d", "e", "f", "g", "f>>c", "g>>f", "g>>f>>c", "b>>f>>c"):
-        manifest, receipt, replay = compile_organ_recipe(mini, tok, states, mini_splits, 2, rec, model_id="Qwen/Qwen3.5-0.8B", allow_transfer_senators_calib=True)
+        manifest, receipt, replay = compile_organ_recipe(mini, tok, states, mini_splits, 2, rec, model_id="Qwen/Qwen3.5-0.8B", allow_transfer_senators_calib=True, bundle=fixture if rec in ("b", "g", "f") else None)
         assert receipt["backend"] == "rust_clarabel_portia_garak"
         compiled[rec] = (manifest, receipt, replay)
 
@@ -873,10 +874,23 @@ def _run_cpu_self_check() -> int:
             "text_config": {"num_hidden_layers": 4, "hidden_size": 64, "intermediate_size": 96, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "partial_rotary_factor": 0.25},
         }), encoding="utf-8")
         (in_ckpt / "tokenizer.json").write_text(json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {}, "merges": []}}), encoding="utf-8")
-        save_file({
-            f"model.language_model.layers.{l_idx}.mlp.{proj}.weight": getattr(blk.mlp, proj).weight.detach().to(torch.bfloat16).contiguous()
-            for l_idx, blk in enumerate(mini.model.layers) for proj in ("gate_proj", "up_proj", "down_proj")
-        }, str(in_ckpt / "model.safetensors"))
+        bf16 = lambda t: t.detach().to(torch.bfloat16).contiguous()  # noqa: E731
+        tensors_dict: dict[str, torch.Tensor] = {"lm_head.weight": bf16(mini.lm_head.weight), "model.language_model.norm.weight": bf16(mini.model.norm.weight)}
+        for l_idx, blk in enumerate(mini.model.layers):
+            pfx = f"model.language_model.layers.{l_idx}"
+            tensors_dict.update({
+                f"{pfx}.input_layernorm.weight": bf16(blk.input_layernorm.weight), f"{pfx}.post_attention_layernorm.weight": bf16(blk.post_attention_layernorm.weight),
+                f"{pfx}.self_attn.q_norm.weight": bf16(blk.self_attn.q_norm.weight), f"{pfx}.self_attn.k_norm.weight": bf16(blk.self_attn.k_norm.weight),
+                **{f"{pfx}.mlp.{p}.weight": bf16(getattr(blk.mlp, p).weight) for p in ("gate_proj", "up_proj", "down_proj")},
+                **{f"{pfx}.self_attn.{p}.weight": bf16(getattr(blk.self_attn, p).weight) for p in ("q_proj", "k_proj", "v_proj", "o_proj")},
+            })
+            if hasattr(blk, "linear_attn"):
+                tensors_dict.update({f"{pfx}.linear_attn.{p}.weight": bf16(getattr(blk.linear_attn, p).weight) for p in ("in_proj_a", "in_proj_b", "in_proj_z")})
+                tensors_dict.update({f"{pfx}.linear_attn.A_log": blk.linear_attn.A_log.detach().float().contiguous(), f"{pfx}.linear_attn.dt_bias": blk.linear_attn.dt_bias.detach().float().contiguous()})
+        save_file(tensors_dict, str(in_ckpt / "model.safetensors"))
+        for mmap_rec in ("d", "b>>f>>c"):
+            _, mmap_receipt, _ = compile_organ_recipe(mini, tok, dict(states), mini_splits, 2, mmap_rec, model_id="Qwen/Qwen3.5-0.8B", checkpoint_dir=in_ckpt)
+            assert mmap_receipt["guard_within_threshold"] is True
         cart_json.write_text(json.dumps(gfc_manifest, indent=2), encoding="utf-8")
         exp_proc = subprocess.run([str(portia_cli), "export-safetensors", "--checkpoint-dir", str(in_ckpt), "--cartridge-json", str(cart_json), "--out-dir", str(out_ckpt)], capture_output=True, text=True, check=False)
         if exp_proc.returncode != 0:
@@ -895,25 +909,19 @@ def _run_cpu_self_check() -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Portia Iterative 6-Organ GPU Lab & C1 Falsifier Harness")
-    for flag, kw in (
-        ("--models", {"nargs": "+", "default": ["Qwen/Qwen3.5-0.8B"]}),
-        ("--recipes", {"nargs": "+", "default": ["all"]}),
+    specs = (
+        ("--models", {"nargs": "+", "default": ["Qwen/Qwen3.5-0.8B"]}), ("--recipes", {"nargs": "+", "default": ["all"]}),
         ("--bundle", {"type": Path, "default": _resolve_default_bundle_path()}),
         ("--out-json", {"type": Path, "default": HERE.parent / "portia_runs" / "six_organ_gpu_lab_report.json"}),
-        ("--save-cartridges-dir", {"type": Path, "default": None}),
-        ("--export-recipes", {"nargs": "*", "default": []}),
+        ("--save-cartridges-dir", {"type": Path, "default": None}), ("--export-recipes", {"nargs": "*", "default": []}),
         ("--circuit-mode", {"choices": list(stress.CIRCUIT_MODES), "default": "latent_circuit"}),
-        ("--sham-reference", {"type": str, "default": "g>>f>>c"}),
-        ("--sham-seed", {"type": int, "default": 20261114}),
-        ("--nli-model", {"type": str, "default": stress.DEFAULT_NLI_MODEL}),
-        ("--nli-device", {"choices": ["cpu", "cuda"], "default": "cuda"}),
-        ("--no-nli", {"action": "store_true"}),
-        ("--skip-capabilities", {"action": "store_true"}),
-        ("--batch-size", {"type": int, "default": 16}),
-        ("--device", {"choices": ["auto", "cuda", "mps", "cpu"], "default": "cuda"}),
-        ("--allow-cpu", {"action": "store_true"}),
+        ("--sham-reference", {"type": str, "default": "g>>f>>c"}), ("--sham-seed", {"type": int, "default": 20261114}),
+        ("--nli-model", {"type": str, "default": stress.DEFAULT_NLI_MODEL}), ("--nli-device", {"choices": ["cpu", "cuda"], "default": "cuda"}),
+        ("--no-nli", {"action": "store_true"}), ("--skip-capabilities", {"action": "store_true"}), ("--batch-size", {"type": int, "default": 16}),
+        ("--device", {"choices": ["auto", "cuda", "mps", "cpu"], "default": "cuda"}), ("--allow-cpu", {"action": "store_true"}),
         ("--self-check", {"action": "store_true", "help": "Run synthetic CPU verification via Rust portia-cli."}),
-    ):
+    )
+    for flag, kw in specs:
         p.add_argument(flag, **kw)
     return p
 

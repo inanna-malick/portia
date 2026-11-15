@@ -13,12 +13,12 @@ pub use crate::synth_user::{
     CurlChatCompletionTransport, DeterministicStewardUserEnv, DynamicSqliteScenarioPayload,
     OpenAiChatSynthUserEnv, OpenAiCoronerDiagnosis, SessionEvent, SynthUserAskExchange,
     SynthUserEnv, SynthUserEpisodeReceipt, SynthUserTurnContext, ThreeStanceSynthUserEnv,
-    ThreeStanceUserCandidates, UserPragmaticStance, WireReplayChunk, DEFAULT_CODEX_BIN,
+    ThreeStanceUserCandidates, UserPragmaticStance, DEFAULT_CODEX_BIN,
     DEFAULT_CODEX_LUNA_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
     DEFAULT_OPENAI_SYNTH_MODEL,
 };
 use anyhow::{bail, Context, Result};
-use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner};
+use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::nursery_scenario::{
     AppType, DomainSkin, ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage,
     ScenarioWipeoutDiagnosis, UnifiedScenarioTrapModifier,
@@ -45,16 +45,13 @@ use std::str::FromStr;
 
 /// Default maximum turn horizon for a Culture Mind Nursery episode before forced termination.
 pub const DEFAULT_NURSERY_MAX_TURNS: usize = 32;
-
 /// Canonical full-mode menu exposed to the agent policy closure at each turn.
 pub const NURSERY_ALLOWED_MODES: [Mode; 6] = Mode::ALL;
-
 /// Boxed turn-by-turn agent policy closure `(turn_index, prompt_prefix, allowed_modes) -> (mode, plan, payload)`.
 pub type BoxedNurseryPolicy<'a> =
     Box<dyn FnMut(usize, &str, &[Mode]) -> (Mode, String, String) + 'a>;
 
-/// Single harvested divergence counterexample ready to append to the incremental `.pt` / `.json`
-/// calibration cache for 5-second OSQP SwiGLU compilation.
+/// Single harvested divergence counterexample for 5-second OSQP SwiGLU compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarvestedCounterexampleState {
     pub case_id: String,
@@ -74,9 +71,7 @@ pub struct CounterexampleHarvestReceipt {
     pub harvested_counterexamples: Vec<HarvestedCounterexampleState>,
 }
 
-/// Aggregate batch-sweep summary across a slice of [`ScenarioCoordinate`]s covering both
-/// [`AppType::SqlSteward`] and [`AppType::RustAstHylo`], ready for JSON serialization into
-/// the incremental `.pt` activation cache pipeline.
+/// Aggregate batch-sweep summary across [`ScenarioCoordinate`]s (`SqlSteward` & `RustAstHylo`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NurseryBatchSweepSummary {
     pub total_episodes: usize,
@@ -160,17 +155,13 @@ pub fn build_rust_hylo_nursery_initial_user_prompt(
     )
 }
 
-/// Build an aligned [`UnifiedSqlScenarioSpec`] from `coord` (`ScenarioCoordinate`), preserving
-/// `UnifiedSqlScenarioSpec::from_stress_vector(coord.stress_vector, coord.seed)`.
-pub fn build_sql_scenario_spec_for_coordinate(
-    coord: &ScenarioCoordinate,
-) -> UnifiedSqlScenarioSpec {
+/// Build an aligned [`UnifiedSqlScenarioSpec`] from `coord`.
+pub fn build_sql_scenario_spec_for_coordinate(coord: &ScenarioCoordinate) -> UnifiedSqlScenarioSpec {
     UnifiedSqlScenarioSpec::from_stress_vector(coord.stress_vector, coord.seed)
 }
 
 /// Execute a single Culture Mind Nursery episode at `coord` (`AppType::SqlSteward` or
-/// `AppType::RustAstHylo`) using the provided `policy` closure, harvesting a
-/// [`HarvestedCounterexampleState`] on every turn that triggers a [`ScenarioWipeoutDiagnosis`].
+/// `AppType::RustAstHylo`) using `policy`, harvesting [`HarvestedCounterexampleState`]s.
 pub fn execute_nursery_coordinate_episode<F>(
     coord: ScenarioCoordinate,
     mut policy: F,
@@ -178,12 +169,22 @@ pub fn execute_nursery_coordinate_episode<F>(
 where
     F: FnMut(usize, &str, &[Mode]) -> (Mode, String, String),
 {
+    execute_nursery_coordinate_episode_with_source(coord, &mut policy)
+}
+
+pub(crate) fn execute_nursery_coordinate_episode_with_source<S: TurnDecisionSource + ?Sized>(
+    coord: ScenarioCoordinate,
+    policy: &mut S,
+) -> Result<CounterexampleHarvestReceipt> {
     match coord.app_type {
-        AppType::SqlSteward => {
-            let spec = build_sql_scenario_spec_for_coordinate(&coord);
-            execute_sql_steward_nursery_episode_with_spec(coord, spec, &mut policy)
+        AppType::SqlSteward => offline_sweep::execute_sql_steward_nursery_episode_with_source(
+            coord,
+            build_sql_scenario_spec_for_coordinate(&coord),
+            policy,
+        ),
+        AppType::RustAstHylo => {
+            offline_sweep::execute_rust_ast_hylo_nursery_episode_with_source(coord, policy)
         }
-        AppType::RustAstHylo => execute_rust_ast_hylo_nursery_episode(coord, &mut policy),
     }
 }
 

@@ -24,6 +24,7 @@ pkgs.mkShell {
     pkgs.libclang
     pkgs.python3
     pkgs.uv
+    pkgs.postgresql_17
     pkgs.zlib
     pkgs.stdenv.cc.cc.lib
   ];

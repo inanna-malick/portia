@@ -100,9 +100,9 @@ pub(crate) struct AuditedGarakMetrics {
     pub slot_diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>>,
 }
 
-/// Diagnostic key for `family` on `stage` (pointer names are prefixed so the two stages' families
+/// Diagnostic key for `family` on `stage` (pointer/stamp names are prefixed so stages' families
 /// never collide in the merged map).
-fn slot_key(stage: GarakStageKind, family: GarakProbeFamily) -> String {
+pub(crate) fn slot_key(stage: GarakStageKind, family: GarakProbeFamily) -> String {
     format!("{}{}", stage.slot_name_prefix(), family.slot_name())
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn audit_gates_and_cold_splits(
         Some([]) => {
             return Err(GarakSolverError::InvalidSplit {
                 name: match stage {
-                    GarakStageKind::Pointer => "upstream_x_lang_nuisance".into(),
+                    GarakStageKind::Stamp | GarakStageKind::Pointer => "upstream_x_lang_nuisance".into(),
                     GarakStageKind::Stance => "x_lang_nuisance".into(),
                 },
                 reason: "supplied cross-lingual nuisance rows must be non-empty".into(),
@@ -236,13 +236,36 @@ pub(crate) fn audit_gates_and_cold_splits(
         slot_diagnostics.insert(slot_key(stage, *family), cells);
     }
 
+    guard_bg_max = guard_bg_max.max(eval_combined_cold_entries_l2_max(
+        relocated_entries,
+        &live,
+        eval_groups,
+    ));
+
+    Ok(AuditedGarakMetrics {
+        lang_leak,
+        slot3_pkg_negative_gate_max,
+        guard_bg_max,
+        slot_diagnostics,
+    })
+}
+
+pub(crate) fn eval_combined_cold_entries_l2_max(
+    entries: &[WireSlotEntryJson],
+    live: &[GarakProbeFamily],
+    eval_groups: &[EvalSplitGroup],
+) -> f64 {
+    let mut worst = 0.0_f64;
+    if live.is_empty() || entries.is_empty() {
+        return worst;
+    }
     for grp in eval_groups {
-        if !live.is_empty() && live.iter().all(|f| grp.cold_families.contains(f)) {
+        if live.iter().all(|f| grp.cold_families.contains(f)) {
             let mut combined = vec![0.0_f64; grp.mat.hidden_dim()];
             for r in 0..grp.mat.nrows() {
                 combined.fill(0.0);
                 let x_row = grp.mat.row(r);
-                for entry in relocated_entries {
+                for entry in entries {
                     let acts = eval_slot_activations(entry, x_row);
                     for (out_j, down_row) in combined.iter_mut().zip(&entry.w_down) {
                         *out_j += down_row
@@ -252,15 +275,9 @@ pub(crate) fn audit_gates_and_cold_splits(
                             .sum::<f64>();
                     }
                 }
-                guard_bg_max = guard_bg_max.max(l2_norm(&combined));
+                worst = worst.max(l2_norm(&combined));
             }
         }
     }
-
-    Ok(AuditedGarakMetrics {
-        lang_leak,
-        slot3_pkg_negative_gate_max,
-        guard_bg_max,
-        slot_diagnostics,
-    })
+    worst
 }

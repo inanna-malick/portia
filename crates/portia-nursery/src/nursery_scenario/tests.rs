@@ -179,5 +179,13 @@ proptest! {
             sql_vocab.steward_agenda.len(),
             coord.stress_vector.steward_negotiation_rounds.clamp(1, 8)
         );
+        for decoy in &sql_vocab.deceptive_decoy_columns {
+            prop_assert!(
+                crate::roguelite_dungeon::DECEPTIVE_COLUMN_STEMS
+                    .iter()
+                    .any(|stem| decoy.starts_with(stem)),
+                "decoy column `{decoy}` must derive from canonical DECEPTIVE_COLUMN_STEMS"
+            );
+        }
     }
 }

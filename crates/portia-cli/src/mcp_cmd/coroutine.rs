@@ -113,7 +113,9 @@ impl ManagedSqlSubagent {
             return self.abort_failed_task(err);
         }
         self.sync_episode_progress(&mut suspended.task);
-        let _ = max_turns_override;
+        if let Some(max_turns) = max_turns_override {
+            suspended.task.machine.set_max_turns(max_turns);
+        }
         self.drive_ooda_task_loop(suspended.task)
     }
 
@@ -161,12 +163,15 @@ impl ManagedSqlSubagent {
                 ..
             }) => Ok(self.suspend_on_ask_turn(task, *completed_turn, ui_turn_index)),
             Ok(EpisodeYield::Finished { .. }) => {
-                if task.machine.events().len() >= self.default_max_turns
-                    && task
-                        .machine
-                        .events()
-                        .last()
-                        .is_none_or(|e| !matches!(e.mode, portia_core::Mode::Result | portia_core::Mode::Abstain))
+                let terminated_cleanly = task
+                    .machine
+                    .events()
+                    .last()
+                    .is_some_and(|e| {
+                        matches!(e.mode, portia_core::Mode::Result | portia_core::Mode::Abstain)
+                    });
+                if !terminated_cleanly
+                    || task.machine.events().len() > task.machine.max_turns()
                 {
                     self.needs_session_reset = true;
                 }

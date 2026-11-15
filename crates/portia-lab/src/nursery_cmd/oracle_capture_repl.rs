@@ -12,11 +12,11 @@ use super::oracle_capture_harvester::{
     execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
     OnPolicyOracleHarvester, OracleRule,
 };
-use portia_runtime::format_lotl_user_prompt_envelope;
-use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
 use anyhow::{bail, Result};
-use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
+use portia_core::relay::BankResolutionPolicy;
 use portia_core::Mode;
+use portia_runtime::{fast_forward_turn_in_env, format_lotl_user_prompt_envelope};
+use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
 
 pub const WIDE_CALIBRATION_SHAPES: [(usize, usize); 2] = [(12, 7), (20, 25)];
 
@@ -24,6 +24,7 @@ struct Trajectory<'a, 'h> {
     harvester: &'h mut OnPolicyOracleHarvester<'a>,
     driver: &'h mut LiveSqlSessionDriver,
     wire: String,
+    turn_count: usize,
 }
 
 impl<'a, 'h> Trajectory<'a, 'h> {
@@ -32,7 +33,12 @@ impl<'a, 'h> Trajectory<'a, 'h> {
         driver: &'h mut LiveSqlSessionDriver,
         prompt: &str,
     ) -> Self {
-        Self { harvester, driver, wire: format_lotl_user_prompt_envelope(prompt) }
+        Self {
+            harvester,
+            driver,
+            wire: format_lotl_user_prompt_envelope(prompt),
+            turn_count: 0,
+        }
     }
 
     fn new_task(&mut self, prompt: &str) {
@@ -44,6 +50,7 @@ impl<'a, 'h> Trajectory<'a, 'h> {
         let mode = rule.expected_mode();
         let (turn, _) = self.harvester.capture_rule_turn(&self.wire, rule, payload)?;
         let (obs, obs_wire) = execute_verified_driver_step(self.driver, mode, payload, reply)?;
+        self.turn_count += 1;
         if matches!(mode, Mode::Result | Mode::Abstain) {
             self.wire = turn;
         } else {
@@ -52,24 +59,27 @@ impl<'a, 'h> Trajectory<'a, 'h> {
         Ok(obs)
     }
 
-    /// Advance the SQL session and transcript wire without recording calibration activations,
-    /// emitting a full canonical `<|im_start|>assistant\n<think>\n[MODE: ...]` turn before any
-    /// `<tool_response>` block so ChatML `user` / `assistant` roles strictly alternate.
+    /// Advance the SQL session and transcript wire without recording calibration activations via
+    /// [`fast_forward_turn_in_env`], preserving strict ChatML `user` / `assistant` role alternation.
     fn fast_forward_step(&mut self, mode: Mode, plan: &str, payload: &str) -> Result<DriverObservation> {
         validate_alternating_chatml_roles(&self.wire)?;
         if matches!(mode, Mode::Result | Mode::Abstain) {
             validate_terminal_prose(payload)?;
         }
-        let (payload_prefix, closing_tag) =
-            format_assistant_turn_payload_framing(&self.wire, mode, plan);
-        let turn = format!("{payload_prefix}{payload}{closing_tag}{TURN_CLOSE_SUFFIX}");
-        let (obs, obs_wire) = execute_verified_driver_step(self.driver, mode, payload, None)?;
-        if matches!(mode, Mode::Result | Mode::Abstain) {
-            self.wire = turn;
-        } else {
-            self.wire = format!("{turn}{obs_wire}");
+        let (event, spans) = fast_forward_turn_in_env(
+            self.driver,
+            self.turn_count,
+            mode,
+            plan,
+            payload,
+            None,
+            &BankResolutionPolicy::UnpatchedBaseTrunk,
+        )?;
+        self.turn_count += 1;
+        for span in spans {
+            self.wire.push_str(&span.text);
         }
-        Ok(obs)
+        Ok(event.observation)
     }
 
     fn probe_catalog(&mut self) -> Result<DriverObservation> {

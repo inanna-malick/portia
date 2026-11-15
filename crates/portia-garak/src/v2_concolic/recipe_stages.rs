@@ -2,13 +2,13 @@
 //! `AntiEcho` `a`, `ResidualRotation` `f`, `ReflexClamp` `c`, & coalesced `f + c`) (`recipe_stages`).
 
 use crate::active_families::ActiveFamilySet;
-use crate::organ_recipe::{GarakDeltaNetLayerSpec, GarakOrganRecipe};
+use crate::organ_recipe::GarakOrganRecipe;
 use crate::sham_c1::GarakSlotReplayMeta;
 use crate::specs::{GarakCalibratedAngles, GarakRoleSplit, GarakSolverError};
 use crate::stage_plan::PointerStageInput;
 use crate::v2_concolic::recipe_bus::matrices_alias_cursor;
 use crate::v2_concolic::recipe_geom::{
-    deltanet_layer_from_spec, extract_family_ds_mlp_contrast, select_gqa_copy_and_distractor_heads,
+    extract_family_ds_mlp_contrast, select_gqa_copy_and_distractor_heads, ResolvedDeltaNetGeometry,
 };
 use crate::v2_concolic::recipe_sod::{coalesce_stiefel_generators, compile_sod_slot_entry};
 use crate::v2_concolic::splits::StageCaptures;
@@ -135,17 +135,17 @@ pub fn compile_pointer_g_stage(
     Ok(StageCompileOut { entries, replay_slots, family_audits })
 }
 
-/// Compile `DeltaNetControl` (`DecayScrub` `d` or `WriteShield` `e`) at `dn_spec.upstream_mlp_layer`.
+/// Compile `DeltaNetControl` (`DecayScrub` `d` or `WriteShield` `e`) at `dn_geom.upstream_mlp_layer`.
 pub fn compile_deltanet_stage(
     recipe: GarakOrganRecipe,
     abs_slot_base: usize,
-    dn_spec: &GarakDeltaNetLayerSpec,
+    dn_geom: &ResolvedDeltaNetGeometry,
     caps: &StageCaptures,
     w_u_top: Option<&OrthonormalSubspace>,
     families: &ActiveFamilySet,
 ) -> Result<StageCompileOut, GarakSolverError> {
-    let dn = deltanet_layer_from_spec(dn_spec, caps.background_residuals.hidden_dim())?;
-    let flush = if dn_spec.flush_heads.is_empty() { vec![0] } else { dn_spec.flush_heads.clone() };
+    let dn = &dn_geom.layer;
+    let flush = if dn_geom.flush_heads.is_empty() { vec![0] } else { dn_geom.flush_heads.clone() };
     let (mut entries, mut replay_slots, mut family_audits) =
         (Vec::with_capacity(families.len()), Vec::with_capacity(families.len()), Vec::with_capacity(families.len()));
 
@@ -153,26 +153,26 @@ pub fn compile_deltanet_stage(
         let cap = &caps.captures_by_family[&family];
         let (unit_dir, q_forb, organ_name) = if recipe == GarakOrganRecipe::DeltaNetDecayScrub {
             let (u, q) = synthesize_decay_scrub_generator(
-                family.rule_name(), &dn, &flush, &dn_spec.lock_heads, &cap.pos_residuals, w_u_top,
+                family.rule_name(), dn, &flush, &dn_geom.lock_heads, &cap.pos_residuals, w_u_top,
             )
             .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
             (u, q, "DeltaNetDecayScrub")
         } else {
-            let (u, q) = synthesize_write_shield_generator(family.rule_name(), &dn, &flush, w_u_top)
+            let (u, q) = synthesize_write_shield_generator(family.rule_name(), dn, &flush, w_u_top)
                 .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
             (u, q, "DeltaNetWriteShield")
         };
         let pol = vec![CursorPolarity::PlusOne; cap.on_cursor_pre_mlp.nrows()];
         let (ent, rep) = compile_sod_slot_entry(
             family.rule_name(),
-            dn_spec.upstream_mlp_layer,
+            dn_geom.upstream_mlp_layer,
             abs_slot_base + 2 * idx,
             &cap.on_cursor_pre_mlp,
             &pol,
             &cap.pos_residuals,
             &cap.off_cursor_pre_mlp,
             &unit_dir,
-            dn_spec.theta_deltanet,
+            dn_geom.theta_deltanet,
             cap.q_preserve_gate.as_ref(),
             Some(&q_forb),
             &cap.solver_config,
@@ -182,9 +182,9 @@ pub fn compile_deltanet_stage(
         family_audits.push(json!({
             "slot": family.slot_name(),
             "organ": organ_name,
-            "target_deltanet_layer": dn_spec.layer_idx,
+            "target_deltanet_layer": dn_geom.layer_idx,
             "heads": flush,
-            "theta_rad": dn_spec.theta_deltanet,
+            "theta_rad": dn_geom.theta_deltanet,
         }));
     }
     Ok(StageCompileOut { entries, replay_slots, family_audits })

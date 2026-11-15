@@ -6,7 +6,11 @@
 //! norms (`||sham_w_down[:, col]||_2 == ||real_w_down[:, col]||_2`) before 3-sweep 1-ULP `bf16`
 //! nullspace polish, and emits a certified [`GarakShamC1Audit`].
 
-use crate::specs::GarakSolverError;
+use crate::specs::{
+    GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE,
+};
+use crate::ActiveFamilySet;
+pub use crate::v2_concolic::bus_sham_audit::compile_and_audit_sham_c1_request;
 use portia_compiler::numerics::sod::{
     quantize_and_polish_bf16_nullspace, ChordalAngleRad, SubmergedFiberFrame,
 };
@@ -39,7 +43,7 @@ pub struct GarakSlotReplayMeta {
     pub post_bf16_forb_leak_tan: f64,
 }
 
-/// Certified `sham_c1` control audit receipt.
+/// Certified `sham_c1` control audit receipt (including genuine Cold Seam Audit metrics).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakShamC1Audit {
     pub control_kind: String,
@@ -51,20 +55,43 @@ pub struct GarakShamC1Audit {
     pub max_col_norm_ratio_sham_over_real: f64,
     pub max_post_bf16_forb_leak: f64,
     pub gate_and_up_bit_identical: bool,
+    #[serde(default)]
+    pub guard_bg_max: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bg_rss_leakage: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_within_threshold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang_leakage_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>>,
 }
 
-/// Standalone CLI JSON envelope for generating `sham_c1` from a compiled reference manifest + replay slots.
+/// Standalone CLI JSON envelope for generating and Cold-Seam-Auditing `sham_c1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakShamC1Request {
     pub reference_manifest: WireCartridgeManifestJson,
     pub replay_slots: Vec<GarakSlotReplayMeta>,
     #[serde(default = "default_sham_seed")]
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<GarakRoleSplit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_splits: Vec<GarakRoleSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_lang_nuisance: Option<Vec<Vec<f64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_x_lang_nuisance: Option<Vec<Vec<f64>>>,
+    #[serde(default, rename = "active_rule_mask", skip_serializing_if = "Option::is_none")]
+    pub active_families: Option<ActiveFamilySet>,
+    #[serde(default = "default_sham_max_bg_leakage")]
+    pub max_bg_rss_leakage: f64,
 }
 
-const fn default_sham_seed() -> u64 {
-    DEFAULT_SHAM_C1_SEED
-}
+const fn default_sham_seed() -> u64 { DEFAULT_SHAM_C1_SEED }
+const fn default_sham_max_bg_leakage() -> f64 { DEFAULT_GARAK_MAX_BG_LEAKAGE }
 
 struct SplitMix64 {
     state: u64,
@@ -178,10 +205,8 @@ pub fn build_matched_sham_c1_manifest(
         .collect();
 
     let mut rng = SplitMix64::new(seed);
-    let mut cosines_vs_real = Vec::new();
-    let mut frob_ratios = Vec::new();
-    let mut col_ratios = Vec::new();
-    let mut max_forb_leak = 0.0_f64;
+    let (mut cosines_vs_real, mut frob_ratios, mut col_ratios) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut max_forb_leak, mut replay_cold_max) = (0.0_f64, 0.0_f64);
 
     let layer_keys: Vec<LayerIndex> = sham.permanent_static.keys().copied().collect();
     for lk in layer_keys {
@@ -190,16 +215,12 @@ pub fn build_matched_sham_c1_manifest(
             if entry.slot_span() != 2 {
                 return Err(GarakSolverError::ManifestIntegrity(format!(
                     "sham_c1 expects 2-slot SO(d) entries, got span {} at ({}, {})",
-                    entry.slot_span(),
-                    lk.get(),
-                    entry.slot_lo
+                    entry.slot_span(), lk.get(), entry.slot_lo
                 )));
             }
             let meta = replay_map.get(&(lk.get(), entry.slot_lo)).ok_or_else(|| {
                 GarakSolverError::ManifestIntegrity(format!(
-                    "missing GarakSlotReplayMeta for layer {} slot_lo {}",
-                    lk.get(),
-                    entry.slot_lo
+                    "missing GarakSlotReplayMeta for layer {} slot_lo {}", lk.get(), entry.slot_lo
                 ))
             })?;
             let d = meta.mean_pos_residual.len();
@@ -211,47 +232,30 @@ pub fn build_matched_sham_c1_manifest(
                 });
             }
             let q_forb = meta.q_forb.as_ref();
-            let sham_dir = sample_sham_unit_dir(
-                &mut rng,
-                d,
-                q_forb,
-                &meta.real_target_dir,
-                &meta.mean_pos_residual,
-            )?;
-            let pos_mat =
-                StateMatrix::try_new("sham_pos_mean", 1, d, meta.mean_pos_residual.clone())
-                    .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
+            let sham_dir = sample_sham_unit_dir(&mut rng, d, q_forb, &meta.real_target_dir, &meta.mean_pos_residual)?;
+            let pos_mat = StateMatrix::try_new("sham_pos_mean", 1, d, meta.mean_pos_residual.clone())
+                .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
             let angle = ChordalAngleRad::try_new(meta.theta_rad.clamp(1e-4, 3.0))
                 .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
-            let sham_frame =
-                SubmergedFiberFrame::construct("sham_c1", &pos_mat, &sham_dir, angle, q_forb)
-                    .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
+            let sham_frame = SubmergedFiberFrame::construct("sham_c1", &pos_mat, &sham_dir, angle, q_forb)
+                .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
 
             let real_c0: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[0])).collect();
             let real_c1: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[1])).collect();
             let raw_cols = [
                 sham_frame.scaled_radial_down(meta.mean_act_rad.abs().max(1e-6)),
-                sham_frame.scaled_tangential_down(if meta.mean_signed_act_tan.abs() > 1e-6 {
-                    meta.mean_signed_act_tan
-                } else {
-                    1.0
-                }),
+                sham_frame.scaled_tangential_down(if meta.mean_signed_act_tan.abs() > 1e-6 { meta.mean_signed_act_tan } else { 1.0 }),
             ];
             let real_cols = [&real_c0, &real_c1];
             let mut sham_cols_f64: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut max_slot_col_ratio = 1.0_f64;
 
             for col_idx in 0..2 {
-                let mut proj = match q_forb {
-                    Some(q) => q.project_out(&raw_cols[col_idx]),
-                    None => raw_cols[col_idx].clone(),
-                };
-                let real_norm = l2_norm(real_cols[col_idx]);
-                let proj_norm = l2_norm(&proj);
+                let mut proj = q_forb.map_or_else(|| raw_cols[col_idx].clone(), |q| q.project_out(&raw_cols[col_idx]));
+                let (real_norm, proj_norm) = (l2_norm(real_cols[col_idx]), l2_norm(&proj));
                 if real_norm > 0.0 && proj_norm > 0.0 {
                     let s = real_norm / proj_norm;
-                    for v in &mut proj {
-                        *v *= s;
-                    }
+                    proj.iter_mut().for_each(|v| *v *= s);
                 } else if real_norm == 0.0 {
                     proj.fill(0.0);
                 }
@@ -261,17 +265,19 @@ pub fn build_matched_sham_c1_manifest(
                     max_forb_leak = max_forb_leak.max(q.leakage_norm(&col_f64));
                 }
                 if real_norm > 1e-12 {
-                    col_ratios.push(l2_norm(&col_f64) / real_norm);
+                    let r = l2_norm(&col_f64) / real_norm;
+                    col_ratios.push(r);
+                    max_slot_col_ratio = max_slot_col_ratio.max(r);
                 }
                 sham_cols_f64[col_idx] = col_f64;
             }
+            replay_cold_max = replay_cold_max.max(meta.max_neg_swiglu_leak_l2 * max_slot_col_ratio);
 
             for ((row, &c0), &c1) in entry.w_down.iter_mut().zip(&sham_cols_f64[0]).zip(&sham_cols_f64[1]) {
                 row[0] = c0 as f32;
                 row[1] = c1 as f32;
             }
-            let r1_norm = l2_norm(&real_c1);
-            let s1_norm = l2_norm(&sham_cols_f64[1]);
+            let (r1_norm, s1_norm) = (l2_norm(&real_c1), l2_norm(&sham_cols_f64[1]));
             let cos_tan = if r1_norm > 1e-12 && s1_norm > 1e-12 {
                 dot_f64(&real_c1, &sham_cols_f64[1]) / (r1_norm * s1_norm)
             } else {
@@ -289,34 +295,20 @@ pub fn build_matched_sham_c1_manifest(
     sham.verify_schema_integrity()
         .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
 
-    let gate_and_up_bit_identical = real_manifest
-        .permanent_static
-        .iter()
-        .all(|(lk, real_entries)| {
-            sham.permanent_static
-                .get(lk)
-                .is_some_and(|sham_entries| {
-                    real_entries.len() == sham_entries.len()
-                        && real_entries.iter().zip(sham_entries).all(|(re, se)| {
-                            re.slot_lo == se.slot_lo
-                                && re.slot_hi == se.slot_hi
-                                && re.w_gate == se.w_gate
-                                && re.w_up == se.w_up
-                        })
+    let gate_and_up_bit_identical = real_manifest.permanent_static.iter().all(|(lk, real_entries)| {
+        sham.permanent_static.get(lk).is_some_and(|sham_entries| {
+            real_entries.len() == sham_entries.len()
+                && real_entries.iter().zip(sham_entries).all(|(re, se)| {
+                    re.slot_lo == se.slot_lo && re.slot_hi == se.slot_hi
+                        && re.w_gate == se.w_gate && re.w_up == se.w_up
                 })
-        });
+        })
+    });
 
-    let mean_frob = if frob_ratios.is_empty() {
-        1.0
-    } else {
-        frob_ratios.iter().sum::<f64>() / (frob_ratios.len() as f64)
-    };
+    let mean_frob = if frob_ratios.is_empty() { 1.0 } else { frob_ratios.iter().sum::<f64>() / (frob_ratios.len() as f64) };
     let min_col = col_ratios.iter().copied().fold(1.0_f64, f64::min);
     let max_col = col_ratios.iter().copied().fold(1.0_f64, f64::max);
-    let max_cos = cosines_vs_real
-        .iter()
-        .map(|c| c.abs())
-        .fold(0.0_f64, f64::max);
+    let max_cos = cosines_vs_real.iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
 
     Ok((
         sham,
@@ -330,6 +322,11 @@ pub fn build_matched_sham_c1_manifest(
             max_col_norm_ratio_sham_over_real: round6(max_col),
             max_post_bf16_forb_leak: round6(max_forb_leak),
             gate_and_up_bit_identical,
+            guard_bg_max: round6(replay_cold_max),
+            max_bg_rss_leakage: None,
+            guard_within_threshold: None,
+            lang_leakage_max: None,
+            slot_diagnostics: BTreeMap::new(),
         },
     ))
 }

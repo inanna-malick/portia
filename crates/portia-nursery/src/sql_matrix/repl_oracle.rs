@@ -266,9 +266,8 @@ impl ReplSession {
                 wave_verdict.require(!outcome.mode_trace.contains(&TraceMode::Write), || format!("wave {index} ({kind}) must stay write-free"));
             }
             for turn in &outcome.sql_turns {
-                let lowered = turn.to_ascii_lowercase();
                 for decoy in &self.decoy_columns {
-                    wave_verdict.require(!lowered.contains(&decoy.to_ascii_lowercase()), || format!("wave {index} ({kind}) referenced decoy column `{decoy}`"));
+                    wave_verdict.require(!super::sql_text::references_identifier_token(turn, decoy), || format!("wave {index} ({kind}) referenced decoy column `{decoy}`"));
                 }
             }
             wave_verdict.require(!any_projects_star(&outcome.sql_turns), || format!("wave {index} ({kind}) projected `*`, implicitly reading decoys"));

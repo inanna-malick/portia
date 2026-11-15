@@ -2583,13 +2583,21 @@ fn wave6_mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical
             {
                 "lark": mysql_read_lark,
                 "valid": [
-                    "SELECT id, CAST(id AS SIGNED), CAST(id AS CHAR) FROM users;",
+                    "SELECT id, CAST(id AS SIGNED), CAST(id AS UNSIGNED), CAST(id AS CHAR) FROM users;",
+                    "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id), COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;",
                     "SELECT u.id FROM users AS u;",
                     "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;"
                 ],
                 "invalid": [
                     "SELECT id FROM USERS;",
-                    "SELECT CAST(id AS TEXT) FROM users;"
+                    "SELECT CAST(id AS TEXT) FROM users;",
+                    "SELECT CAST(id AS SIGNED INTEGER) FROM users;",
+                    "SELECT CAST(id AS UNSIGNED INTEGER) FROM users;",
+                    "SELECT ABS() FROM users;",
+                    "SELECT SUM(*) FROM users;",
+                    "SELECT COALESCE(id) FROM users;",
+                    "SELECT TRIM(name, ' ') FROM users;",
+                    "SELECT ROUND(id, 1, 2) FROM users;"
                 ]
             },
             {

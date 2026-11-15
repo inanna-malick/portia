@@ -231,7 +231,10 @@ impl SqlxMultiDbBackend {
                     sqlx::raw_sql("START TRANSACTION READ ONLY").execute(&mut *conn).await?;
                     let conn_id: u64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)").fetch_one(&mut *conn).await.unwrap_or(0);
                     let timeout_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
-                    let _ = sqlx::raw_sql(&format!("SET SESSION max_execution_time = {timeout_ms}")).execute(&mut *conn).await;
+                    let max_exec_supported = sqlx::raw_sql(&format!("SET SESSION max_execution_time = {timeout_ms}"))
+                        .execute(&mut *conn)
+                        .await
+                        .is_ok();
                     let started = Instant::now();
                     let step = match conn.prepare(sql).await {
                         Ok(stmt) => {
@@ -249,7 +252,11 @@ impl SqlxMultiDbBackend {
                         let _ = tokio::time::timeout(Duration::from_millis(25), sqlx::raw_sql(&format!("KILL QUERY {conn_id}")).execute(pool)).await;
                     }
                     let rb_ok = tokio::time::timeout(Duration::from_millis(50), sqlx::raw_sql("ROLLBACK").execute(&mut *conn)).await.is_ok_and(|r| r.is_ok());
-                    let rst_ok = tokio::time::timeout(Duration::from_millis(50), sqlx::raw_sql("SET SESSION max_execution_time = 0").execute(&mut *conn)).await.is_ok_and(|r| r.is_ok());
+                    let rst_ok = if max_exec_supported {
+                        tokio::time::timeout(Duration::from_millis(50), sqlx::raw_sql("SET SESSION max_execution_time = 0").execute(&mut *conn)).await.is_ok_and(|r| r.is_ok())
+                    } else {
+                        true
+                    };
                     if !(rb_ok && rst_ok) { let _ = conn.detach(); }
                     step?
                 }

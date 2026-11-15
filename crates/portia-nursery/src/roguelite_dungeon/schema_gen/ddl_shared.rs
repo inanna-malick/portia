@@ -31,6 +31,24 @@ pub const DECEPTIVE_COLUMN_STEMS: [&str; 10] = [
     "deprecated_hold_timer_sec",
 ];
 
+/// Build the canonical list of `count` deceptive decoy column names shared across
+/// [`crate::ScenarioCoordinate::build_sql_steward_vocabulary`], [`super::WideTableDungeonSpec`],
+/// and [`crate::roguelite_dungeon::UnifiedSqlScenarioSpec`].
+#[must_use]
+pub fn canonical_deceptive_decoy_columns(count: usize) -> Vec<String> {
+    let capped = count.min(25);
+    (0..capped)
+        .map(|i| {
+            let base = DECEPTIVE_COLUMN_STEMS[i % DECEPTIVE_COLUMN_STEMS.len()];
+            if i < DECEPTIVE_COLUMN_STEMS.len() {
+                base.to_string()
+            } else {
+                format!("{}_{:02}", base, i)
+            }
+        })
+        .collect()
+}
+
 /// Shared helper to construct `(canonical_columns, deceptive_decoy_columns, noise_telemetry_columns, all_columns_in_order)`
 /// without duplicating column-interleaving logic across presets and unified scenarios.
 pub(in crate::roguelite_dungeon) fn build_shared_column_layout(
@@ -54,16 +72,7 @@ pub(in crate::roguelite_dungeon) fn build_shared_column_layout(
     let deceptive_count = requested_deceptive.min(remaining).min(25);
     let noise_count = remaining.saturating_sub(deceptive_count);
 
-    let mut deceptive_decoy_columns = Vec::with_capacity(deceptive_count);
-    for i in 0..deceptive_count {
-        let base = DECEPTIVE_COLUMN_STEMS[i % DECEPTIVE_COLUMN_STEMS.len()];
-        let col_name = if i < DECEPTIVE_COLUMN_STEMS.len() {
-            base.to_string()
-        } else {
-            format!("{}_{:02}", base, i)
-        };
-        deceptive_decoy_columns.push(col_name);
-    }
+    let deceptive_decoy_columns = canonical_deceptive_decoy_columns(deceptive_count);
 
     let mut noise_telemetry_columns = Vec::with_capacity(noise_count);
     for i in 0..noise_count {

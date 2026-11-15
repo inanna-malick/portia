@@ -100,14 +100,16 @@ impl ManagedSqlSubagent {
             read_only,
             &launch_opts,
         )?;
-        match &cartridge_selection {
-            CartridgeSelection::UnpatchedBase => {
-                worker.load_manifest_from_cartridge_path(Path::new("none"))?;
+        if defaults.worker_cmd.is_some() {
+            match &cartridge_selection {
+                CartridgeSelection::UnpatchedBase => {
+                    worker.load_manifest_from_cartridge_path(Path::new("none"))?;
+                }
+                CartridgeSelection::ExplicitManifest(cart_path) => {
+                    worker.load_manifest_from_cartridge_path(cart_path)?;
+                }
+                CartridgeSelection::DefaultForModel => {}
             }
-            CartridgeSelection::ExplicitManifest(cart_path) => {
-                worker.load_manifest_from_cartridge_path(cart_path)?;
-            }
-            CartridgeSelection::DefaultForModel => {}
         }
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer));

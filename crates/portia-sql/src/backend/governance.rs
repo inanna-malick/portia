@@ -138,18 +138,22 @@ pub(crate) fn build_governed_specs(
     grouped: BTreeMap<(String, String), Vec<String>>,
     specs: &[String],
 ) -> Vec<GovernedTableSpec> {
+    let parsed_specs: Vec<SqlColumnRef> = specs
+        .iter()
+        .filter_map(|spec| SqlColumnRef::parse_policy_column_spec(spec))
+        .collect();
+    if parsed_specs.is_empty() {
+        return Vec::new();
+    }
     grouped
         .into_iter()
         .filter_map(|((schema, table), all_cols)| {
             let policy_cols: Vec<String> = all_cols
                 .iter()
                 .filter(|col| {
-                    specs.iter().any(|spec| {
-                        SqlColumnRef::parse_sql_binding(spec).map_or_else(
-                            || col.eq_ignore_ascii_case(spec.trim()),
-                            |cref| cref.matches_table_and_column_for_dialect(&table, col, dialect),
-                        )
-                    })
+                    parsed_specs
+                        .iter()
+                        .any(|cref| cref.matches_table_and_column_for_dialect(&table, col, dialect))
                 })
                 .cloned()
                 .collect();

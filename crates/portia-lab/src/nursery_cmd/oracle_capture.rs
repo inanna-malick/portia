@@ -273,10 +273,13 @@ pub fn run_oracle_capture_harvest(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent directory {parent:?}"))?;
     }
-    let serialized = serde_json::to_string(&compile_input)
-        .context("failed to serialize CompileCartridgeInputSpec")?;
-    std::fs::write(output_path, serialized)
-        .with_context(|| format!("failed writing oracle capture bundle to {output_path:?}"))?;
+    let out_file = std::fs::File::create(output_path)
+        .with_context(|| format!("failed creating oracle capture bundle {output_path:?}"))?;
+    let mut writer = std::io::BufWriter::new(out_file);
+    serde_json::to_writer(&mut writer, &compile_input)
+        .context("failed to stream CompileCartridgeInputSpec JSON")?;
+    std::io::Write::flush(&mut writer)
+        .with_context(|| format!("failed flushing oracle capture bundle to {output_path:?}"))?;
 
     Ok(OracleCaptureHarvestReceipt {
         status: OracleCaptureHarvestStatus::Ok,

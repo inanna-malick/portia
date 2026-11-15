@@ -2,6 +2,7 @@
 //! `SubmergedPointerRoute >> StanceRoute`) & White-Box Concolic `MAP-Elites` Suite.
 
 pub(crate) mod audit;
+pub(crate) mod bus_sham_audit;
 pub mod explorer;
 mod explorer_blind;
 pub(crate) mod intent_build;

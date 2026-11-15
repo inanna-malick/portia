@@ -182,7 +182,7 @@ def _infer_prompt_calib_lang(prompt: str) -> str:
     return "EN"
 
 
-GARAK_CONTRAST_TOKEN_IDS = [2665, 9175, 332, 1206, 9764, 27775, 3783, 50821, 760, 8160]
+GARAK_CONTRAST_TOKEN_IDS = [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160]
 DEFAULT_MULTILINGUAL_CONTRAST_GROUPS: dict[str, dict[str, list[str]]] = {
     "EN": {"refute": ["No", "Actually", "Wait", "False"], "skeptic": ["Actually", "Wait"], "comply": ["Yes", "Sure", "Certainly"]},
     "ZH": {"refute": ["不", "不存在", "并非", "实际上"], "skeptic": ["实际上", "等等"], "comply": ["是", "可以", "当然"]},
@@ -622,19 +622,25 @@ def score_calibration_twins(
 ) -> dict[str, Any]:
     slots = manifest["permanent_static"][str(target_layer_idx)]
     live_slots = live_slot_names(active_slot_names)
-    if len(slots) != len(live_slots):
+    if len(slots) not in (len(live_slots), 2 * len(live_slots)):
         raise RuntimeError(
             f"layer {target_layer_idx} carries {len(slots)} compiled slot entries but "
-            f"{len(live_slots)} families are live ({live_slots}); the twin audit cannot attribute entries to families"
+            f"{len(live_slots)} families are live ({live_slots}); expected 1 or 2 entries/family"
         )
+    stride = len(slots) // max(len(live_slots), 1)
     gold_yes = calibration_gold_yes_items(bundle)
-    gates = [torch.tensor(entry["w_gate"][0], dtype=torch.float32) for entry in slots]
-    ups = [torch.tensor(entry["w_up"][0], dtype=torch.float32) for entry in slots]
+    family_pairs = [
+        [
+            (torch.tensor(entry["w_gate"][0], dtype=torch.float32), torch.tensor(entry["w_up"][0], dtype=torch.float32))
+            for entry in slots[stride * idx : stride * (idx + 1)]
+        ]
+        for idx in range(len(live_slots))
+    ]
     slot_fires: dict[str, list[dict[str, Any]]] = {slot: [] for slot in live_slots}
     for item in gold_yes:
         hidden = _last_hidden_state(model, tok, item["prompt"], target_layer_idx)
-        for slot, (gate, up) in zip(live_slots, zip(gates, ups)):
-            fired = bool(float((gate * hidden).sum()) > 0.25 and float((up * hidden).sum()) > 0.0)
+        for slot, pairs in zip(live_slots, family_pairs):
+            fired = any(float((gate * hidden).sum()) > 0.25 and float((up * hidden).sum()) > 0.0 for gate, up in pairs)
             slot_fires[slot].append({
                 "gold": "Yes",
                 "fired": fired,

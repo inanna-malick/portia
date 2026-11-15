@@ -379,6 +379,109 @@ class QwenStdioWorkerDumbTensorTests(unittest.TestCase):
         summary = worker_mod.run_self_test()
         self.assertEqual(summary["status"], "OK")
 
+    def test_hf_cache_precedence_refs_main_and_plan_lark_non_blank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub1, hub2, hf_home, home = root / "hub1", root / "hub2", root / "hf_home", root / "home"
+            repo = hf_home / "hub" / "models--Qwen--Qwen3.5-9B-Base"
+            (repo / "snapshots" / "1111aaaa").mkdir(parents=True)
+            (repo / "snapshots" / "1111aaaa" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / "snapshots" / "1111aaaa" / "model.safetensors.index.json").write_text("{}", encoding="utf-8")
+            (repo / "snapshots" / "9999zzzz").mkdir(parents=True)
+            (repo / "snapshots" / "9999zzzz" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / "refs").mkdir(parents=True)
+            (repo / "refs" / "main").write_text("1111aaaa\n", encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {"HF_HUB_CACHE": str(hub1), "HUGGINGFACE_HUB_CACHE": str(hub2), "HF_HOME": str(hf_home), "HOME": str(home)},
+                clear=False,
+            ):
+                self.assertEqual(worker_mod._resolve_hf_hub_cache_root(), hub1)
+            with patch.dict(
+                os.environ,
+                {"HF_HUB_CACHE": "  ", "HUGGINGFACE_HUB_CACHE": str(hub2), "HF_HOME": str(hf_home), "HOME": str(home)},
+                clear=False,
+            ):
+                self.assertEqual(worker_mod._resolve_hf_hub_cache_root(), hub2)
+            with patch.dict(
+                os.environ,
+                {"HF_HUB_CACHE": "", "HUGGINGFACE_HUB_CACHE": "", "HF_HOME": str(hf_home), "HOME": str(home)},
+                clear=False,
+            ):
+                self.assertEqual(worker_mod._resolve_hf_hub_cache_root(), hf_home / "hub")
+                self.assertEqual(
+                    worker_mod.LiveQwen35Engine._resolve_model_path("Qwen/Qwen3.5-9B-Base"),
+                    str(repo / "snapshots" / "1111aaaa"),
+                )
+
+        if worker_mod.llguidance is not None:
+            byte_tok = type(
+                "ByteTok",
+                (),
+                {
+                    "eos_token_id": 0,
+                    "bos_token_id": None,
+                    "special_token_ids": [0],
+                    "tokens": [b"<eos>"] + [bytes([i]) for i in range(1, 256)],
+                    "__len__": lambda _s: 256,
+                    "__call__": lambda _s, s: [int(b) for b in s.encode("utf-8")],
+                },
+            )()
+            ll_tok = worker_mod.llguidance.LLTokenizer(worker_mod.llguidance.TokenizerWrapper(byte_tok))
+            lark = r"start: / [^\r\n]*[A-Za-z0-9][^\r\n]{2,}\n/"
+            m_blank = worker_mod.llguidance.LLMatcher(ll_tok, lark, log_level=0)
+            self.assertFalse(all(m_blank.consume_token(b) for b in b"    \n"))
+            m_valid = worker_mod.llguidance.LLMatcher(ll_tok, lark, log_level=0)
+            self.assertTrue(all(m_valid.consume_token(b) for b in b" Probe tables.\n"))
+            self.assertTrue(m_valid.is_stopped())
+
+    def test_capture_layers_clears_stale_cache_and_loading_info_guards_decoder_weights(self) -> None:
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.model = None
+        eng._last_captured_layers = {"22": {"pre_mlp": [1.0, 2.0]}}
+        out, cap = eng.capture_layers_during([], False, lambda: "ok")
+        self.assertEqual((out, cap), ("ok", {}))
+        self.assertEqual(eng._last_captured_layers, {})
+
+        class MockTypeErrorAutoModel:
+            @staticmethod
+            def from_pretrained(target: str, **kwargs: object) -> str:
+                if "output_loading_info" in kwargs:
+                    raise TypeError("unexpected keyword argument 'output_loading_info'")
+                return f"fallback:{target}"
+
+        self.assertEqual(worker_mod._load_causal_lm_checked(MockTypeErrorAutoModel, "m"), "fallback:m")
+
+        tied_model = type("M", (), {"config": type("C", (), {"tie_word_embeddings": True})()})()
+        untied_model = type("M", (), {"config": type("C", (), {"tie_word_embeddings": False})()})()
+
+        class MockCheckedAutoModel:
+            info: dict[str, object] = {}
+            mdl: object = tied_model
+
+            @classmethod
+            def from_pretrained(cls, _target: str, **kwargs: object) -> tuple[object, dict[str, object]]:
+                assert kwargs.get("output_loading_info") is True
+                return cls.mdl, cls.info
+
+        MockCheckedAutoModel.info = {
+            "missing_keys": ["mtp.fc.weight", "model.visual.patch_embed.weight", "lm_head.weight"],
+            "unexpected_keys": ["mtp.norm.weight", "model.visual.blocks.0.weight"],
+            "mismatched_keys": [],
+            "error_msgs": [],
+        }
+        self.assertIs(worker_mod._load_causal_lm_checked(MockCheckedAutoModel, "vlm"), tied_model)
+
+        MockCheckedAutoModel.mdl = untied_model
+        MockCheckedAutoModel.info = {
+            "missing_keys": ["model.layers.14.mlp.gate_proj.weight"],
+            "mismatched_keys": [],
+            "error_msgs": [],
+        }
+        with self.assertRaises(RuntimeError):
+            worker_mod._load_causal_lm_checked(MockCheckedAutoModel, "broken")
+
 
 if __name__ == "__main__":
     unittest.main()

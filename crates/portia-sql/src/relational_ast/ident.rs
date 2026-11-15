@@ -225,6 +225,36 @@ impl SqlColumnRef {
         None
     }
 
+    /// Parse a configured Steward policy column specification once into a canonical [`SqlColumnRef`],
+    /// falling back to an unquoted unqualified column identifier if `raw` contains unusual delimiters.
+    #[must_use]
+    pub fn parse_policy_column_spec(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(
+            Self::parse_sql_binding(trimmed)
+                .unwrap_or_else(|| Self::unqualified(SqlIdent::unquoted(trimmed))),
+        )
+    }
+
+    /// Match this column binding against any table in `referenced_tables` under `dialect`.
+    #[must_use]
+    pub fn matches_referenced_tables_for_dialect(
+        &self,
+        referenced_tables: &std::collections::BTreeSet<String>,
+        col_name: &str,
+        dialect: crate::SqlDialectKind,
+    ) -> bool {
+        match &self.table_qualifier {
+            None => self.matches_table_and_column_for_dialect("", col_name, dialect),
+            Some(_) => referenced_tables
+                .iter()
+                .any(|tbl| self.matches_table_and_column_for_dialect(tbl, col_name, dialect)),
+        }
+    }
+
     /// Match this column binding case-insensitively against `(table_name, col_name)` (where
     /// `table_name = None` matches when `self` is unqualified or when caller lacks table context).
     #[must_use]
@@ -270,9 +300,12 @@ impl SqlColumnRef {
             crate::SqlDialectKind::Postgres if self.column.quoted => {
                 self.column.matches_exact(col_name)
             }
-            crate::SqlDialectKind::Postgres
-            | crate::SqlDialectKind::Sqlite
-            | crate::SqlDialectKind::MySql => self.column.matches_ascii_case_insensitive(col_name),
+            crate::SqlDialectKind::Postgres => {
+                self.column.name.to_ascii_lowercase() == col_name
+            }
+            crate::SqlDialectKind::Sqlite | crate::SqlDialectKind::MySql => {
+                self.column.matches_ascii_case_insensitive(col_name)
+            }
         };
         if !col_ok {
             return false;

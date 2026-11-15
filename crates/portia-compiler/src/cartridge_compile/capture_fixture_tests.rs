@@ -107,3 +107,129 @@ fn compile_compiles_real_captured_qwen35_08b_astra_verification_payload() {
         }
     }
 }
+
+#[test]
+fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bundle() {
+    use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, WireBankKey};
+
+    let unit_vec = |d: usize, idx: usize| -> Vec<f64> {
+        let mut v = vec![0.0; d];
+        v[idx] = 1.0;
+        v
+    };
+    let d = 24usize;
+    let base_inter = 48usize;
+    let layer = LayerIndex::new(22);
+    let mut activations = Vec::new();
+    let mut row_banks = Vec::new();
+    let mut obligations = Vec::new();
+    let mut named = BTreeMap::new();
+    for (idx, mode) in Mode::ALL.into_iter().enumerate() {
+        named.insert(mode.qwen35_first_token_id().to_string(), unit_vec(d, idx));
+        named.insert((100 + 2 * idx).to_string(), unit_vec(d, 6 + 2 * idx));
+        named.insert((101 + 2 * idx).to_string(), unit_vec(d, 7 + 2 * idx));
+        activations.push(unit_vec(d, idx));
+        row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
+    }
+    for (idx, mode) in Mode::ALL.into_iter().enumerate() {
+        let neg: Vec<usize> = (0..6).filter(|&j| j != idx).collect();
+        obligations.push(PipeSlotObligationSpec {
+            organ: None,
+            readout_contrast: None,
+            obligation_id: format!("router_{idx}"),
+            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
+            expected_mode: Some(mode),
+            layer: 22,
+            slots: SlotRange::pair(base_inter + 2 * idx),
+            positive_prompt_indices: vec![idx],
+            negative_prompt_indices: neg,
+            background_prompt_indices: Vec::new(),
+            v_target: Vec::new(),
+            theta_rad: 0.65,
+            gate_target: 3.4,
+            gate_neg_target: -8.0,
+        });
+    }
+    for (idx, mode) in Mode::ALL.into_iter().enumerate() {
+        let pos_row = activations.len();
+        let mut p = unit_vec(d, 6 + 2 * idx);
+        p[18] = 0.25;
+        activations.push(p);
+        row_banks.push(WireBankKey(CartridgeBank::ModePayload(mode)));
+        let neg_row = activations.len();
+        let mut n = unit_vec(d, 7 + 2 * idx);
+        n[19] = -0.25;
+        activations.push(n);
+        row_banks.push(WireBankKey(CartridgeBank::ModePayload(mode)));
+        obligations.push(PipeSlotObligationSpec {
+            organ: None,
+            readout_contrast: Some(TokenReadoutContrastSpec {
+                promote_token_ids: vec![(100 + 2 * idx) as u32],
+                suppress_token_ids: vec![(101 + 2 * idx) as u32],
+                suppress_weight: 0.5,
+            }),
+            obligation_id: format!("payload_{}", mode.as_str().to_lowercase()),
+            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePayload(mode))),
+            expected_mode: Some(mode),
+            layer: 22,
+            slots: SlotRange::pair(base_inter + 12),
+            positive_prompt_indices: vec![pos_row],
+            negative_prompt_indices: vec![neg_row],
+            background_prompt_indices: Vec::new(),
+            v_target: Vec::new(),
+            theta_rad: 0.35,
+            gate_target: 3.4,
+            gate_neg_target: -8.0,
+        });
+    }
+    let spec = CompileCartridgeInputSpec {
+        status: CaptureStatus::Activations,
+        activations: BTreeMap::from([(layer, activations.clone())]),
+        residuals: Some(BTreeMap::from([(layer, activations)])),
+        row_states: None,
+        obligations: Some(obligations),
+        mode_target_vectors: None,
+        payload_target_vectors: None,
+        required_payload_modes: Mode::ALL.to_vec(),
+        capture_row_banks: row_banks,
+        model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+        checkpoint_revision: None,
+        base_intermediate_size: Some(base_inter),
+        widened_slots: Some(32),
+        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+            vocab_top_k_eigvecs: Vec::new(),
+            protected_sql_embeddings: Vec::new(),
+            norm_weight: vec![0.0; d],
+            mean_natural_token_norm: 1.0,
+            qk_layer_vectors: BTreeMap::new(),
+            deltanet_layer_weights: BTreeMap::new(),
+            named_token_unembeddings: named,
+            downstream_mlp_anti_echo: None,
+        }),
+        background_activations: None,
+        steward_columns: Vec::new(),
+        lock_columns: Vec::new(),
+        schema_disclosed: false,
+        allow_synthetic_fixture_targets: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let in_path = tmp.path().join("explicit_6mode.json");
+    let out_path = tmp.path().join("readonly_cart.json");
+    std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
+    let (cartridge, prov) = compile_cartridge_for_tables(
+        &in_path,
+        None,
+        None,
+        CompileSessionMutability::ReadOnly,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &out_path,
+    )
+    .expect("--read-only compile on Explicit 6-mode bundle must prune Mode::Write cleanly");
+    assert_eq!(prov.obligation_source, ObligationSource::Explicit);
+    assert!(prov.read_only && !prov.active_modes.contains(&Mode::Write));
+    assert!(prov.bisim.bisimulation_holds());
+    assert!(!cartridge.banks.contains_key(&WireBankKey(CartridgeBank::ModePayload(Mode::Write))));
+    for m in [Mode::Probe, Mode::Read, Mode::Ask, Mode::Result, Mode::Abstain] {
+        assert!(cartridge.banks.contains_key(&WireBankKey(CartridgeBank::ModePayload(m))));
+    }
+}

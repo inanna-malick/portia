@@ -1,18 +1,25 @@
 //! Steward `[MODE: ASK]` prompt classification, interactive GUI affordance parsing,
 //! candidate row summarization, and clarification/permission reply resolution.
 
+pub mod clarify_match;
 pub mod policy_match;
 pub mod widget;
 #[cfg(test)]
 mod tests;
 
-pub use policy_match::{
-    format_ask_context_hint, parse_steward_policy_cell, resolve_clarification_steward_ask_from_rows,
+pub use clarify_match::{
+    resolve_clarification_steward_ask_from_rows,
     resolve_clarification_steward_ask_from_rows_with_columns,
-    resolve_clarification_steward_ask_from_rows_with_scoped_columns, row_has_steward_ask_policy,
-    row_has_steward_ask_policy_in_columns, row_has_steward_ask_policy_in_scoped_columns,
+    resolve_clarification_steward_ask_from_rows_with_scoped_columns,
+    resolve_clarification_steward_ask_from_rows_with_scoped_refs,
+};
+pub use policy_match::{
+    format_ask_context_hint, parse_steward_policy_cell, parse_steward_policy_column_refs,
+    row_has_steward_ask_policy, row_has_steward_ask_policy_in_columns,
+    row_has_steward_ask_policy_in_scoped_columns, row_has_steward_ask_policy_in_scoped_refs,
     row_has_steward_deny_policy_in_columns, row_has_steward_deny_policy_in_scoped_columns,
-    steward_column_matches, steward_column_matches_in_tables,
+    row_has_steward_deny_policy_in_scoped_refs, steward_column_matches,
+    steward_column_matches_in_tables, steward_column_refs_match_in_tables,
 };
 pub use widget::{
     classify_ask_prompt_kind, extract_ask_interaction_mode, extract_ask_select_choices,

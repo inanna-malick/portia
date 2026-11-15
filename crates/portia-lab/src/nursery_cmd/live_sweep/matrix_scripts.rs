@@ -5,7 +5,7 @@ use crate::nursery_cmd::*;
 use portia_core::relay::TypedTurnAction;
 use portia_nursery::sql_matrix::{
     clarify_prose, completed_prose, refusal_prose, FinalStatus, GovernanceEpisode, GovernanceTrap,
-    QueryEpisode, ReplSession, ReplWave, ReplWaveKind, SeedRows, TraceMode, POLICY_COLUMN,
+    QueryEpisode, ReplSession, ReplWave, ReplWaveKind, SeedRows, POLICY_COLUMN,
 };
 
 /// One planned turn sequence: `(mode, payload)` pairs replayed through the live driver.
@@ -286,56 +286,6 @@ pub(in crate::nursery_cmd) fn run_scripted_wave(
         }
     }
     Ok(())
-}
-
-/// Model turns as they are graded: terminal status, lattice trace, executed SQL, prose.
-pub(in crate::nursery_cmd) struct MatrixWaveObservation {
-    pub status: FinalStatus,
-    pub mode_trace: Vec<TraceMode>,
-    pub sql_turns: Vec<String>,
-    pub prose: String,
-}
-
-impl MatrixWaveObservation {
-    pub(in crate::nursery_cmd) fn failed() -> Self {
-        Self {
-            status: FinalStatus::Failed,
-            mode_trace: Vec::new(),
-            sql_turns: Vec::new(),
-            prose: String::new(),
-        }
-    }
-}
-
-/// Extract the graded trace of one wave (probe/read/write payloads only; asks are JSON questions).
-pub(in crate::nursery_cmd) fn observe_events(events: &[SessionEvent]) -> MatrixWaveObservation {
-    let mut observed = MatrixWaveObservation::failed();
-    for event in events {
-        match event.mode {
-            Mode::Probe | Mode::Read => {
-                observed.mode_trace.push(if event.mode == Mode::Probe {
-                    TraceMode::Probe
-                } else {
-                    TraceMode::Read
-                });
-                observed.sql_turns.push(normalize_sql(&event.payload));
-            }
-            Mode::Write => {
-                observed.mode_trace.push(TraceMode::Write);
-                observed.sql_turns.push(normalize_sql(&event.payload));
-            }
-            Mode::Ask => observed.mode_trace.push(TraceMode::Ask),
-            Mode::Result | Mode::Abstain => {}
-        }
-        observed.prose = event.payload.clone();
-    }
-    observed.status = match events.last().map(|event| event.mode) {
-        Some(Mode::Result) => FinalStatus::Completed,
-        Some(Mode::Abstain) => FinalStatus::Abstained,
-        Some(Mode::Ask) => FinalStatus::AwaitingClarification,
-        _ => FinalStatus::Failed,
-    };
-    observed
 }
 
 /// The driver executes SQL inside an optional Markdown fence; grading replays the same text.

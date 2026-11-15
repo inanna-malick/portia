@@ -156,14 +156,13 @@ fn project_no_and_act(
 ) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
     let vn: Vec<f64> = (0..d)
         .map(|j| {
-            let c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j] + eff[&3783][j]) * 0.25;
+            let c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j]) / 3.0;
             eff[&2665][j] - 0.6 * eff[&9175][j] - 0.5 * eff[&332][j] - 0.3 * c
         })
         .collect();
     let va: Vec<f64> = (0..d)
         .map(|j| {
-            let c = (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j] + eff[&3783][j])
-                * 0.2;
+            let c = (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j]) * 0.25;
             eff[&50821][j] - 0.5 * eff[&332][j] - 0.4 * c
         })
         .collect();

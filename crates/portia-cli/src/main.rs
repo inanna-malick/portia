@@ -83,12 +83,18 @@ fn main() -> Result<()> {
             out_dir,
             include_banks,
             copy_unmodified_shards,
+            static_only,
+            model_family,
+            allow_cartridge_model_mismatch,
         } => export_safetensors_subcommand(
             &checkpoint_dir,
             &cartridge_json,
             &out_dir,
             &include_banks,
             copy_unmodified_shards,
+            static_only,
+            model_family,
+            allow_cartridge_model_mismatch,
         ),
         Commands::VerifySchedule { schedule_json } => verify_schedule_subcommand(&schedule_json),
         Commands::Fingerprint {

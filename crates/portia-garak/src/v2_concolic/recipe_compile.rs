@@ -7,8 +7,14 @@ use crate::organ_recipe::{
 use crate::sham_c1::{build_matched_sham_c1_manifest, GarakSlotReplayMeta, DEFAULT_SHAM_C1_SEED};
 use crate::specs::{GarakSlotDiagnosticCell, GarakSolverError};
 use crate::v2_concolic::audit::{audit_gates_and_cold_splits, AuditedGarakMetrics, round_dec};
+use crate::v2_concolic::bus_sham_audit::{
+    audit_epistemic_bus_and_cold_splits, audit_sham_c1_against_prepared,
+};
 use crate::v2_concolic::recipe_bus::compile_epistemic_bus_stage;
-use crate::v2_concolic::recipe_geom::{downstream_block_from_spec, w_u_top_subspace_from_rows};
+use crate::v2_concolic::recipe_geom::{
+    resolve_deltanet_geometry, resolve_downstream_swiglu_block, resolve_gqa_pointer_layer,
+    resolve_w_u_top_subspace,
+};
 use crate::v2_concolic::recipe_stages::{
     compile_deltanet_stage, compile_pointer_g_stage, compile_target_stance_or_clamp_stage,
 };
@@ -66,12 +72,17 @@ pub fn compile_garak_organ_recipe(
 
     let prepared = prepare_garak_v2_inputs(&spec.input)?;
     let (d, base_m) = (prepared.hidden_dim, spec.input.base_intermediate_size);
+    let ckpt_dir = spec.checkpoint_dir.as_deref();
     let guard_ceiling = super::cold_guard_ceiling(d, spec.input.max_bg_rss_leakage);
-    let w_u_top = w_u_top_subspace_from_rows(&spec.w_u_top_rows, d)?;
-    let ds_block = match &spec.downstream_mlp {
-        Some(ds) => Some(downstream_block_from_spec(ds, d)?),
-        None => prepared.spec_downstream_mlp,
-    };
+    let w_u_top = resolve_w_u_top_subspace(&spec.w_u_top_rows, ckpt_dir, d)?;
+    let ds_block = resolve_downstream_swiglu_block(
+        spec.downstream_mlp.as_ref(),
+        prepared.spec_downstream_mlp,
+        ckpt_dir,
+        spec.input.target_layer_idx,
+        spec.recipe.needs_downstream_mlp(),
+        d,
+    )?;
 
     let slot_span = match spec.recipe {
         GarakOrganRecipe::EpistemicBus | GarakOrganRecipe::BusThenStanceAndClamp => 4 * families.len(),
@@ -98,15 +109,17 @@ pub fn compile_garak_organ_recipe(
     let (mut upstream_mlp_layer, mut target_gqa_layer, mut target_deltanet_layer) = (None, None, None);
 
     if spec.recipe.needs_deltanet() {
-        let dn_spec = spec.deltanet_layer.as_ref().ok_or_else(|| GarakSolverError::InvalidSplit {
-            name: "deltanet_layer".into(),
-            reason: format!("recipe `{}` requires `deltanet_layer`", spec.recipe),
-        })?;
+        let dn_geom = resolve_deltanet_geometry(
+            spec.deltanet_layer.as_ref(),
+            ckpt_dir,
+            spec.input.target_layer_idx,
+            d,
+        )?;
         let up_caps = match &prepared.stages {
             PreparedGarakStages::TwoStage { pointer, .. } => pointer.as_ref(),
             PreparedGarakStages::Single { stance } => stance.as_ref(),
         };
-        let out = compile_deltanet_stage(spec.recipe, abs_lo, dn_spec, up_caps, w_u_top.as_ref(), &families)?;
+        let out = compile_deltanet_stage(spec.recipe, abs_lo, &dn_geom, up_caps, w_u_top.as_ref(), &families)?;
         acc.merge(audit_gates_and_cold_splits(
             GarakStageKind::Pointer,
             &out.entries,
@@ -115,17 +128,17 @@ pub fn compile_garak_organ_recipe(
             &up_caps.slot3_neg_fit_splits,
             &up_caps.eval_groups,
         )?);
-        upstream_mlp_layer = Some(dn_spec.upstream_mlp_layer);
-        target_deltanet_layer = Some(dn_spec.layer_idx);
+        upstream_mlp_layer = Some(dn_geom.upstream_mlp_layer);
+        target_deltanet_layer = Some(dn_geom.layer_idx);
         organ_audits.insert(
             "upstream_deltanet".into(),
             json!({
-                "upstream_mlp_layer": dn_spec.upstream_mlp_layer,
-                "target_deltanet_layer": dn_spec.layer_idx,
+                "upstream_mlp_layer": dn_geom.upstream_mlp_layer,
+                "target_deltanet_layer": dn_geom.layer_idx,
                 "families": out.family_audits,
             }),
         );
-        permanent_static.insert(LayerIndex::new(dn_spec.upstream_mlp_layer), out.entries);
+        permanent_static.insert(LayerIndex::new(dn_geom.upstream_mlp_layer), out.entries);
         replay_slots.extend(out.replay_slots);
     }
 
@@ -139,10 +152,12 @@ pub fn compile_garak_organ_recipe(
                 })
             }
         };
-        let gqa = prepared.spec_gqa_layer.as_ref().ok_or_else(|| GarakSolverError::InvalidSplit {
-            name: "gqa_layer".into(),
-            reason: format!("recipe `{}` requires `gqa_layer` geometry", spec.recipe),
-        })?;
+        let gqa = resolve_gqa_pointer_layer(
+            prepared.spec_gqa_layer.as_ref(),
+            ckpt_dir,
+            pointer.target_gqa_layer,
+            d,
+        )?;
         upstream_mlp_layer = Some(pointer.upstream_mlp_layer);
         target_gqa_layer = Some(pointer.target_gqa_layer);
 
@@ -152,17 +167,16 @@ pub fn compile_garak_organ_recipe(
                 abs_lo,
                 &pointer.splits,
                 ptr_caps,
-                gqa,
+                &gqa,
                 &pointer.copy_heads,
                 w_u_top.as_ref(),
                 pointer.x_lang_nuisance.as_deref(),
                 &families,
             )?;
-            let read_only: Vec<WireSlotEntryJson> = bus.entries.iter().skip(1).step_by(2).cloned().collect();
             acc.guard_bg_max = acc.guard_bg_max.max(bus.max_leak_l2);
-            acc.merge(audit_gates_and_cold_splits(
-                GarakStageKind::Pointer,
-                &read_only,
+            acc.merge(audit_epistemic_bus_and_cold_splits(
+                &bus.entries,
+                Some(&bus.stamp_off_cursor_leaks),
                 &families,
                 ptr_caps.lang_nuisance.as_deref(),
                 &ptr_caps.slot3_neg_fit_splits,
@@ -180,7 +194,7 @@ pub fn compile_garak_organ_recipe(
             permanent_static.insert(LayerIndex::new(pointer.upstream_mlp_layer), bus.entries);
             replay_slots.extend(bus.replay_slots);
         } else {
-            let ptr_out = compile_pointer_g_stage(abs_lo, pointer, ptr_caps, gqa, w_u_top.as_ref(), &families)?;
+            let ptr_out = compile_pointer_g_stage(abs_lo, pointer, ptr_caps, &gqa, w_u_top.as_ref(), &families)?;
             acc.merge(audit_gates_and_cold_splits(
                 GarakStageKind::Pointer,
                 &ptr_out.entries,
@@ -272,7 +286,15 @@ pub fn compile_garak_organ_recipe(
 
     let (sham_manifest, sham_audit) = if spec.emit_sham_c1_json.is_some() || spec.sham_seed.is_some() {
         let seed = spec.sham_seed.unwrap_or(DEFAULT_SHAM_C1_SEED);
-        let (sm, sa) = build_matched_sham_c1_manifest(&manifest, &replay_slots, seed)?;
+        let (sm, mut sa) = build_matched_sham_c1_manifest(&manifest, &replay_slots, seed)?;
+        audit_sham_c1_against_prepared(
+            &sm,
+            &mut sa,
+            spec.input.target_layer_idx,
+            &prepared.stages,
+            &families,
+            guard_ceiling,
+        )?;
         (Some(sm), Some(sa))
     } else {
         (None, None)

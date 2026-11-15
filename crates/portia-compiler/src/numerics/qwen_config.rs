@@ -134,14 +134,26 @@ impl Qwen35CheckpointConfig {
     }
 }
 
+/// Explicit layer-extraction scope for GQA and DeltaNet checkpoint weights (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerExtractionScope {
+    /// Skip per-layer GQA / DeltaNet weight extraction (default for router & payload readout geometry).
+    #[default]
+    None,
+    /// Extract strictly the listed 0-based transformer layer indices.
+    Explicit(Vec<usize>),
+    /// Extract every GQA / DeltaNet layer in `1..num_hidden_layers` per the checkpoint schedule.
+    AllScheduleLayers,
+}
+
 /// Optional tuning knobs for `extract_compiler_weight_geometry_with_options`.
 #[derive(Debug, Clone)]
 pub struct CheckpointGeometryOptions<'a> {
     pub target_layer: Option<usize>,
     pub named_token_ids: &'a [u32],
     pub protected_token_ids: &'a [u32],
-    pub gqa_layers: Option<&'a [usize]>,
-    pub deltanet_layers: Option<&'a [usize]>,
+    pub gqa_layers: LayerExtractionScope,
+    pub deltanet_layers: LayerExtractionScope,
     pub wu_top_k: usize,
     pub anti_echo_neurons_per_token: usize,
 }
@@ -153,11 +165,45 @@ impl<'a> CheckpointGeometryOptions<'a> {
             target_layer,
             named_token_ids,
             protected_token_ids: &[],
-            gqa_layers: None,
-            deltanet_layers: None,
+            gqa_layers: LayerExtractionScope::None,
+            deltanet_layers: LayerExtractionScope::None,
             wu_top_k: 64,
             anti_echo_neurons_per_token: 24,
         }
+    }
+
+    /// Opt in to extracting every scheduled GQA and DeltaNet layer across `1..num_hidden_layers`.
+    #[must_use]
+    pub fn with_all_schedule_layers(mut self) -> Self {
+        self.gqa_layers = LayerExtractionScope::AllScheduleLayers;
+        self.deltanet_layers = LayerExtractionScope::AllScheduleLayers;
+        self
+    }
+
+    /// Opt in to extracting explicit GQA and DeltaNet layer index lists.
+    #[must_use]
+    pub fn with_explicit_layers(
+        mut self,
+        gqa_layers: impl Into<Vec<usize>>,
+        deltanet_layers: impl Into<Vec<usize>>,
+    ) -> Self {
+        self.gqa_layers = LayerExtractionScope::Explicit(gqa_layers.into());
+        self.deltanet_layers = LayerExtractionScope::Explicit(deltanet_layers.into());
+        self
+    }
+
+    /// Override the GQA layer extraction scope.
+    #[must_use]
+    pub fn with_gqa_layers(mut self, scope: LayerExtractionScope) -> Self {
+        self.gqa_layers = scope;
+        self
+    }
+
+    /// Override the DeltaNet layer extraction scope.
+    #[must_use]
+    pub fn with_deltanet_layers(mut self, scope: LayerExtractionScope) -> Self {
+        self.deltanet_layers = scope;
+        self
     }
 }
 

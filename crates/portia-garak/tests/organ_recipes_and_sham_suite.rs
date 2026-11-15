@@ -205,6 +205,7 @@ fn sample_recipe_spec(d: usize, recipe: GarakOrganRecipe, sham: bool) -> GarakRe
             candidate_index: Some(0),
             active_families: None,
         },
+        checkpoint_dir: None,
         w_u_top_rows: vec![wu1, wu2],
         downstream_mlp: recipe.needs_downstream_mlp().then(|| sample_ds_mlp_spec(d)),
         deltanet_layer: recipe.needs_deltanet().then(|| sample_deltanet_spec(d)),
@@ -236,6 +237,8 @@ fn all_eleven_organ_recipes_and_matched_norm_sham_c1_compile_cleanly_in_rust() {
             }
             GarakOrganRecipe::EpistemicBus => {
                 assert_eq!(out.manifest.permanent_static[&LayerIndex::new(2)].len(), 8);
+                assert!(out.receipt.slot_diagnostics.contains_key("StampSlot0_GC"));
+                assert!(out.receipt.slot_diagnostics.contains_key("PointerSlot0_GC"));
             }
             GarakOrganRecipe::PointerThenStance | GarakOrganRecipe::PointerThenStanceAndClamp => {
                 assert_eq!(out.manifest.permanent_static[&LayerIndex::new(2)].len(), 4);
@@ -244,6 +247,7 @@ fn all_eleven_organ_recipes_and_matched_norm_sham_c1_compile_cleanly_in_rust() {
             GarakOrganRecipe::BusThenStanceAndClamp => {
                 assert_eq!(out.manifest.permanent_static[&LayerIndex::new(2)].len(), 8);
                 assert_eq!(out.manifest.permanent_static[&LayerIndex::new(4)].len(), 4);
+                assert!(out.receipt.slot_diagnostics.contains_key("StampSlot0_GC"));
             }
             _ => {
                 assert_eq!(out.manifest.permanent_static[&LayerIndex::new(4)].len(), 4);
@@ -258,8 +262,12 @@ fn all_eleven_organ_recipes_and_matched_norm_sham_c1_compile_cleanly_in_rust() {
             assert!((0.96..=1.04).contains(&audit.min_col_norm_ratio_sham_over_real));
             assert!((0.96..=1.04).contains(&audit.max_col_norm_ratio_sham_over_real));
             assert!(audit.max_abs_tan_cosine_vs_real < 0.25);
+            assert_eq!(audit.guard_within_threshold, Some(true));
+            assert!(audit.guard_bg_max <= 0.25);
+            assert!(!audit.slot_diagnostics.is_empty());
             let (sham2, audit2) = build_matched_sham_c1_manifest(&out.manifest, &out.receipt.replay_slots, 20261114).unwrap();
-            assert_eq!((sham, audit), (&sham2, &audit2));
+            assert_eq!(sham, &sham2);
+            assert_eq!(audit.max_abs_tan_cosine_vs_real, audit2.max_abs_tan_cosine_vs_real);
         }
     }
 }

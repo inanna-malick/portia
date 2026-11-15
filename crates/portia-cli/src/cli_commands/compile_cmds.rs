@@ -118,19 +118,32 @@ pub fn compile_garak_subcommand(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn export_safetensors_subcommand(
     checkpoint_dir: &Path,
     cartridge_json: &Path,
     out_dir: &Path,
     include_banks: &[String],
     copy_unmodified_shards: bool,
+    static_only: bool,
+    model_family: Option<String>,
+    allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
-    let receipt = export_safetensors::export_cartridge_to_safetensors_dir(
+    let options = export_safetensors::ExportSafetensorsOptions {
+        static_only,
+        launch_options: crate::model_identity::WorkerLaunchOptions {
+            model_family,
+            allow_cartridge_model_mismatch,
+            trace_jsonl: None,
+        },
+    };
+    let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_options(
         checkpoint_dir,
         cartridge_json,
         out_dir,
         include_banks,
         copy_unmodified_shards,
+        &options,
     )?;
     println!("{}", serde_json::to_string_pretty(&receipt)?);
     Ok(())

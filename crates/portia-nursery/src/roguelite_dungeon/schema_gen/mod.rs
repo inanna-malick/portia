@@ -13,7 +13,9 @@ pub(super) use ddl_shared::{
     append_shared_fk_chain_and_distractors_ddl, build_shared_column_layout,
     open_seeded_in_memory_connection,
 };
-pub use ddl_shared::{DECEPTIVE_COLUMN_STEMS, HAYSTACK_CLIFF_POINTS};
+pub use ddl_shared::{
+    canonical_deceptive_decoy_columns, DECEPTIVE_COLUMN_STEMS, HAYSTACK_CLIFF_POINTS,
+};
 pub use fk_graph::{
     arb_multi_table_count, arb_multi_table_fk_graph_spec, FkEdgeAction,
     MultiTableFkGraphDungeonInstance, MultiTableFkGraphDungeonSpec,

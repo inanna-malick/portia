@@ -14,7 +14,7 @@ use portia_compiler::concolic::ConcolicDiodeLens;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_garak::v2_concolic::{compile_garak_organ_recipe, compile_garak_v2_cartridge};
 use portia_garak::{
-    build_matched_sham_c1_manifest, resolve_garak_readout_payload, CompiledGarakRecipeOutput,
+    compile_and_audit_sham_c1_request, resolve_garak_readout_payload, CompiledGarakRecipeOutput,
     GarakCompileInputSpec, GarakCompileReceipt, GarakReadoutSpec, GarakRecipeCompileReceipt,
     GarakRecipeCompileSpec, GarakResolvedReadouts, GarakShamC1Audit, GarakShamC1Request,
     GarakSolverError,
@@ -216,20 +216,35 @@ pub fn compile_garak_recipe_command(
     Ok(out)
 }
 
-/// Synthesize a matched-column-norm `sham_c1` manifest from [`GarakShamC1Request`].
+/// Synthesize and Cold-Seam-Audit a matched-column-norm `sham_c1` manifest from [`GarakShamC1Request`].
 pub fn compile_garak_sham_c1_command(
     input_json: &Path,
     out_json: &Path,
+    overrides: &CompileGarakCliOverrides,
 ) -> Result<(WireCartridgeManifestJson, GarakShamC1Audit)> {
     let raw = std::fs::read_to_string(input_json).with_context(|| {
         format!("failed to read Garak sham_c1 request JSON at {}", input_json.display())
     })?;
-    let req: GarakShamC1Request = serde_json::from_str(&raw).with_context(|| {
+    let mut req: GarakShamC1Request = serde_json::from_str(&raw).with_context(|| {
         format!("failed to deserialize GarakShamC1Request from {}", input_json.display())
     })?;
-    let (sham_manifest, audit) =
-        build_matched_sham_c1_manifest(&req.reference_manifest, &req.replay_slots, req.seed)
-            .map_err(|e| anyhow::anyhow!("sham_c1 synthesis failed: {e}"))?;
+    if let Some(leak_ceil) = overrides.max_bg_leakage {
+        if !leak_ceil.is_finite() || leak_ceil < 0.0 {
+            bail!("--max-bg-leakage must be finite and >= 0.0, got {leak_ceil}");
+        }
+        req.max_bg_rss_leakage = leak_ceil;
+    }
+    let model_id = req
+        .reference_manifest
+        .model_id
+        .clone()
+        .unwrap_or_else(|| "sham_c1".into());
+    let (sham_manifest, audit) = match compile_and_audit_sham_c1_request(&req) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return unreachable_rejection(out_json, &model_id, None, Some("sham_c1"), error);
+        }
+    };
     write_manifest_to_disk(&sham_manifest, out_json)?;
     Ok((sham_manifest, audit))
 }
@@ -267,7 +282,7 @@ pub fn run_compile_garak_subcommand<W: std::io::Write>(
         format!("invalid JSON in {}", input_json.display())
     })?;
     if probe.get("reference_manifest").is_some() {
-        let (_sham_man, audit) = compile_garak_sham_c1_command(input_json, out_path)?;
+        let (_sham_man, audit) = compile_garak_sham_c1_command(input_json, out_path, overrides)?;
         writeln!(writer, "{}", serde_json::to_string_pretty(&audit)?)?;
     } else if probe.get("recipe").is_some() {
         let out = compile_garak_recipe_command(input_json, out_path, overrides)?;

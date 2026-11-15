@@ -9,8 +9,10 @@ use crate::nursery_cmd::{
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_runtime::{resolve_default_cartridge_label, spawn_configured_worker};
+use portia_compiler::model_identity::{
+    normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
+};
+use portia_runtime::{resolve_default_cartridge_label_for_model, spawn_configured_worker};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -139,6 +141,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             oracle_capture_out,
             target_layer,
         } => {
+            let model = normalize_model_identifier(&model);
             let launch_options = WorkerLaunchOptions {
                 model_family,
                 allow_cartridge_model_mismatch,
@@ -148,10 +151,8 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 let effective_cartridge = cartridge
                     .as_deref()
                     .or_else(|| Some(std::path::Path::new("none")));
-                let cart_label = cartridge.as_deref().map_or_else(
-                    || "none (Base)".to_string(),
-                    |p| resolve_default_cartridge_label(Some(p)),
-                );
+                let cart_label =
+                    resolve_default_cartridge_label_for_model(&model, effective_cartridge);
                 let mut worker = spawn_configured_worker(
                     &model,
                     effective_cartridge,
@@ -165,7 +166,12 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                         .provenance
                         .resolved_model_family
                         .clone()
-                        .unwrap_or_else(|| normalize_model_identifier(&model)),
+                        .or_else(|| {
+                            resolve_model_family(&model, launch_options.model_family.as_deref())
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| model.clone()),
                     checkpoint_dir: std::path::Path::new(&model)
                         .is_dir()
                         .then(|| PathBuf::from(&model)),
@@ -254,7 +260,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             out_json,
         } => {
             let config = SqlMatrixRunConfig {
-                model,
+                model: normalize_model_identifier(&model),
                 cartridge,
                 seed,
                 stride,

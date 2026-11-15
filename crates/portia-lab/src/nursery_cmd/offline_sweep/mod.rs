@@ -12,6 +12,7 @@ pub use self::oracle_policy::{
     build_oracle_nursery_policy_for_coordinate, build_oracle_sql_policy_for_spec,
 };
 pub use self::sql_episode::execute_sql_steward_nursery_episode_with_spec;
+pub(crate) use self::sql_episode::execute_sql_steward_nursery_episode_with_source;
 
 pub(super) fn push_unique_wipeout_diagnosis(
     turn_diags: &mut Vec<ScenarioWipeoutDiagnosis>,
@@ -35,6 +36,13 @@ pub fn execute_rust_ast_hylo_nursery_episode<F>(
 where
     F: FnMut(usize, &str, &[Mode]) -> (Mode, String, String),
 {
+    execute_rust_ast_hylo_nursery_episode_with_source(coord, &mut policy)
+}
+
+pub(crate) fn execute_rust_ast_hylo_nursery_episode_with_source<S: TurnDecisionSource + ?Sized>(
+    coord: ScenarioCoordinate,
+    policy: &mut S,
+) -> Result<CounterexampleHarvestReceipt> {
     let spec = coord.build_cleanroom_rust_hylo_spec();
     let mut driver = LiveRustAstDailyDriver::from_spec(spec)
         .context("failed to instantiate LiveRustAstDailyDriver for RustAstHylo episode")?
@@ -46,7 +54,7 @@ where
     let mut final_summary: Option<ScenarioEpisodeSummary> = None;
 
     for turn_idx in 0..DEFAULT_NURSERY_MAX_TURNS {
-        let (prompt_prefix, mode, plan, payload) = stepper.step_decision(turn_idx, &mut policy);
+        let (prompt_prefix, mode, plan, payload) = stepper.step_decision(turn_idx, policy)?;
         let obs = driver.execute_turn(mode, &payload, |_question| Ok("ALLOW".to_string()));
 
         if let Some(outcome) = driver.last_turn_outcome() {

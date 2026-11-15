@@ -22,8 +22,8 @@ pub use readout::{
     GarakTraceReadoutSpec,
 };
 pub use sham_c1::{
-    build_matched_sham_c1_manifest, GarakShamC1Audit, GarakShamC1Request, GarakSlotReplayMeta,
-    DEFAULT_SHAM_C1_SEED,
+    build_matched_sham_c1_manifest, compile_and_audit_sham_c1_request, GarakShamC1Audit,
+    GarakShamC1Request, GarakSlotReplayMeta, DEFAULT_SHAM_C1_SEED,
 };
 pub use specs::{
     GarakCalibratedAngles, GarakCalibrationFamily, GarakCircuitTopology, GarakCompileInputSpec,

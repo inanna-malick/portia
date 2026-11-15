@@ -181,18 +181,72 @@ def _grammar_to_lark(grammar_spec: Any, tok_obj: Any) -> str | None:
     raise ValueError(f"Unsupported grammar_spec kind: {kind!r}")
 
 
+def _resolve_hf_hub_cache_root() -> Path:
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if val := os.environ.get(env_key, "").strip():
+            return Path(val)
+    if hf_home := os.environ.get("HF_HOME", "").strip():
+        return Path(hf_home) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
 def _resolve_hf_repo_cache(repo_dir: Path) -> str | None:
     snaps_dir = repo_dir / "snapshots"
     if not snaps_dir.is_dir():
         return None
     valid = lambda d: d.is_dir() and (d / "config.json").is_file() and (
-        any(d.glob("*.safetensors")) or any(d.glob("*.bin")) or (d / "model.safetensors.index.json").is_file()
+        any(p.is_file() for p in d.glob("*.safetensors"))
+        or any(p.is_file() for p in d.glob("*.bin"))
+        or (d / "model.safetensors.index.json").is_file()
     )
     ref_main = repo_dir / "refs" / "main"
-    if ref_main.is_file() and (rev := ref_main.read_text(encoding="utf-8").strip()) and valid(snaps_dir / rev):
+    if (
+        ref_main.is_file()
+        and (rev := ref_main.read_text(encoding="utf-8").strip())
+        and "/" not in rev
+        and "\\" not in rev
+        and rev not in (".", "..")
+        and valid(snaps_dir / rev)
+    ):
         return str(snaps_dir / rev)
     snaps = sorted(s for s in snaps_dir.iterdir() if valid(s))
     return str(snaps[-1]) if snaps else None
+
+
+_EXPECTED_VLM_AUX_PREFIXES = ("mtp.", "model.mtp.", "visual.", "model.visual.")
+
+
+def _verify_pretrained_loading_info(model: Any, loading_info: dict[str, Any]) -> None:
+    if error_msgs := [str(e) for e in (loading_info.get("error_msgs") or ()) if str(e).strip()]:
+        raise RuntimeError(f"HuggingFace from_pretrained reported load errors: {error_msgs}")
+    if mismatched := list(loading_info.get("mismatched_keys") or ()):
+        raise RuntimeError(f"HuggingFace from_pretrained reported mismatched tensor shapes: {mismatched}")
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None)
+    tied_ok = bool(getattr(cfg, "tie_word_embeddings", False) or getattr(text_cfg, "tie_word_embeddings", False))
+    tied_keys = set(getattr(model, "_tied_weights_keys", None) or ())
+    unexpected_missing: list[str] = []
+    for key in loading_info.get("missing_keys") or ():
+        k = str(key)
+        if k.startswith(_EXPECTED_VLM_AUX_PREFIXES) or k.endswith(".inv_freq"):
+            continue
+        if (tied_ok and k in ("lm_head.weight", "model.lm_head.weight", "model.language_model.lm_head.weight")) or k in tied_keys:
+            continue
+        unexpected_missing.append(k)
+    if unexpected_missing:
+        raise RuntimeError(f"Checkpoint missing required decoder/trunk weights on load: {unexpected_missing}")
+
+
+def _load_causal_lm_checked(auto_model_cls: Any, target_id: Any, **kwargs: Any) -> Any:
+    try:
+        loaded = auto_model_cls.from_pretrained(target_id, **kwargs, output_loading_info=True)
+    except TypeError:
+        return auto_model_cls.from_pretrained(target_id, **kwargs)
+    if isinstance(loaded, tuple) and len(loaded) == 2 and isinstance(loaded[1], dict):
+        model, loading_info = loaded
+        _verify_pretrained_loading_info(model, loading_info)
+        return model
+    return loaded
 
 
 def _resolve_capture_layers(req: dict[str, Any]) -> tuple[list[int], int | None, bool]:
@@ -241,8 +295,14 @@ class LiveQwen35Engine:
                 cfg = AutoConfig.from_pretrained(cfg_dir, local_files_only=True)
                 loaded_revision = cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
                 self.tokenizer = AutoTokenizer.from_pretrained(target_id, revision=loaded_revision, local_files_only=local_only)
-                self.model = AutoModelForCausalLM.from_pretrained(
-                    target_id, config=cfg, revision=loaded_revision, local_files_only=local_only, dtype=load_dtype, low_cpu_mem_usage=True
+                self.model = _load_causal_lm_checked(
+                    AutoModelForCausalLM,
+                    target_id,
+                    config=cfg,
+                    revision=loaded_revision,
+                    local_files_only=local_only,
+                    dtype=load_dtype,
+                    low_cpu_mem_usage=True,
                 )
                 resolved = str(cfg_dir)
                 break
@@ -277,15 +337,17 @@ class LiveQwen35Engine:
 
     @staticmethod
     def _resolve_model_path(model_path: str) -> str:
-        path = Path(model_path)
+        stripped = model_path.strip()
+        path = Path(stripped)
         if path.exists():
             if (path / "snapshots").is_dir() and (r := _resolve_hf_repo_cache(path)) is not None:
                 return r
             if path.name == "snapshots" and path.is_dir() and (r := _resolve_hf_repo_cache(path.parent)) is not None:
                 return r
             return str(path)
-        hub = Path(os.environ.get("HF_HUB_CACHE") or (Path.home() / ".cache" / "huggingface" / "hub"))
-        return _resolve_hf_repo_cache(hub / ("models--" + model_path.strip().replace("/", "--"))) or model_path
+        hub = _resolve_hf_hub_cache_root()
+        repo_dir = stripped if stripped.startswith("models--") else "models--" + stripped.replace("/", "--")
+        return _resolve_hf_repo_cache(hub / repo_dir) or stripped
 
     def _ensure_ll_tokenizer(self) -> Any:
         if getattr(self, "ll_tokenizer", None) is None:
@@ -402,7 +464,8 @@ class LiveQwen35Engine:
     def reset_session(self) -> None:
         self.past_key_values, self.last_logits = None, None
         self.session_token_ids.clear()
-        getattr(self, "_last_captured_layers", {}).clear()
+        if (last_cap := getattr(self, "_last_captured_layers", None)) is not None:
+            last_cap.clear()
         self.reset_task_execution_state()
         self._mount_bank("Base")
         if getattr(self, "torch", None) is not None and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
@@ -448,7 +511,11 @@ class LiveQwen35Engine:
                     self._copy_slot_entries(int(l_str), entries)
 
     def capture_layers_during(self, layers: list[int], capture_residual: bool, fn_call: Any) -> tuple[Any, dict[str, dict[str, list[float]]]]:
-        model_layers = getattr(getattr(self.model, "model", None), "layers", None) if layers else None
+        if (last_cap := getattr(self, "_last_captured_layers", None)) is not None:
+            last_cap.clear()
+        if not layers:
+            return fn_call(), {}
+        model_layers = getattr(getattr(self.model, "model", None), "layers", None)
         if not model_layers:
             return fn_call(), {}
         captured: dict[str, dict[str, list[float]]] = {}

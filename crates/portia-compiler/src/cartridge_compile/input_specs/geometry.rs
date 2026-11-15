@@ -40,9 +40,17 @@ pub struct CompilerWeightGeometrySpec {
     pub norm_weight: Vec<f64>,
     #[serde(default = "default_mean_natural_token_norm")]
     pub mean_natural_token_norm: f64,
-    #[serde(default, with = "crate::wire_layer::keyed_by_layer")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::wire_layer::keyed_by_layer"
+    )]
     pub qk_layer_vectors: LayerMap<QkLayerVectorsSpec>,
-    #[serde(default, with = "crate::wire_layer::keyed_by_layer")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::wire_layer::keyed_by_layer"
+    )]
     pub deltanet_layer_weights: LayerMap<DeltaNetLayerWeightSpec>,
     #[serde(default)]
     pub named_token_unembeddings: BTreeMap<String, Vec<f64>>,

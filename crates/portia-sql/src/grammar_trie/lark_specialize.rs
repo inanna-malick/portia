@@ -15,13 +15,23 @@ pub const PORTABLE_SQL_DML_LARK_GRAMMAR: &str =
 /// Compatibility alias for [`PORTABLE_SQL_DML_LARK_GRAMMAR`].
 pub const UPSTREAM_SQLITE_LARK_GRAMMAR: &str = PORTABLE_SQL_DML_LARK_GRAMMAR;
 
-/// Portable ANSI SQL scalar & aggregate function regex shared across SQLite, PostgreSQL, and MySQL.
-pub const PORTABLE_ANSI_FUNC_RULE: &str = "function_name\t: /(?i-u:(?:abs|avg|coalesce|count|length|lower|ltrim|max|min|nullif|replace|round|rtrim|sign|substr|substring|sum|trim|upper))/";
+/// Stratified portable ANSI SQL scalar & aggregate function arity rule shared across SQLite,
+/// PostgreSQL, and MySQL.
+pub const PORTABLE_ANSI_FUNC_RULE: &str = concat!(
+    "function_call\t: \"COUNT\"i \"(\" ( \"*\" | K_DISTINCT? expr ) \")\"\n",
+    "                | ( \"SUM\"i | \"AVG\"i | \"MIN\"i | \"MAX\"i ) \"(\" K_DISTINCT? expr \")\"\n",
+    "                | ( \"ABS\"i | \"LENGTH\"i | \"LOWER\"i | \"UPPER\"i | \"SIGN\"i | \"TRIM\"i | \"LTRIM\"i | \"RTRIM\"i ) \"(\" expr \")\"\n",
+    "                | \"ROUND\"i \"(\" expr ( \",\" expr )? \")\"\n",
+    "                | \"NULLIF\"i \"(\" expr \",\" expr \")\"\n",
+    "                | ( \"SUBSTR\"i | \"SUBSTRING\"i ) \"(\" expr \",\" expr ( \",\" expr )? \")\"\n",
+    "                | \"REPLACE\"i \"(\" expr \",\" expr \",\" expr \")\"\n",
+    "                | \"COALESCE\"i \"(\" expr ( \",\" expr )+ \")\"",
+);
 
 const SQLITE_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|VARCHAR(?:\\([0-9]+\\))?))/";
 const POSTGRES_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE[ \\t]+PRECISION|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|TIME|TIMESTAMP|VARCHAR(?:\\([0-9]+\\))?))/";
-const MYSQL_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE|FLOAT|JSON|SIGNED(?:[ \\t]+INTEGER)?|TIME|UNSIGNED(?:[ \\t]+INTEGER)?))/";
-const DEFAULT_PORTABLE_CAST_TYPE_LINE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SIGNED(?:[ \\t]+INTEGER)?|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED(?:[ \\t]+INTEGER)?|VARCHAR(?:\\([0-9]+\\))?))/";
+const MYSQL_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE|FLOAT|JSON|SIGNED|TIME|UNSIGNED))/";
+const DEFAULT_PORTABLE_CAST_TYPE_LINE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SIGNED|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED|VARCHAR(?:\\([0-9]+\\))?))/";
 
 /// Sorted list of the 58 SQLite reserved keywords rejected unquoted in identifier positions by
 /// SQLite's parser (`SELECT order FROM ...`).
@@ -241,7 +251,6 @@ pub(super) fn specialize_portable_lark_for_schemas(
             start_rule,
             1,
         )
-        .replacen("function_name\t: any_name", PORTABLE_ANSI_FUNC_RULE, 1)
         .replacen("table_name\t: any_name", &table_rule, 1)
         .replacen("column_name\t: any_name", &column_rule, 1)
         .replacen(

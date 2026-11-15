@@ -4,6 +4,7 @@
 mod dml_binder;
 mod expr_binder;
 mod query_binder;
+mod scope_cols;
 mod select_binder;
 mod types;
 

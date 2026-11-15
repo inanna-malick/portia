@@ -4,9 +4,10 @@
 use half::bf16;
 use portia_compiler::{
     apply_partial_rope_in_place, apply_qwen35_rmsnorm_1p_weight,
-    extract_compiler_weight_geometry_from_checkpoint, find_latest_hf_snapshot,
-    load_qwen35_gqa_eval_block, load_selective_bf16_rows, qwen35_rmsnorm_1p_scale,
-    rms_norm_qwen35_1p, rotate_chordal_submerged, Qwen35GatedDeltaNetLayer, Qwen35GqaEvalBlock,
+    extract_compiler_weight_geometry_from_checkpoint, extract_compiler_weight_geometry_with_options,
+    find_latest_hf_snapshot, load_qwen35_gqa_eval_block, load_selective_bf16_rows,
+    qwen35_rmsnorm_1p_scale, rms_norm_qwen35_1p, rotate_chordal_submerged,
+    CheckpointGeometryOptions, LayerExtractionScope, Qwen35GatedDeltaNetLayer, Qwen35GqaEvalBlock,
 };
 use portia_compiler::numerics::{dot_f64, l2_norm, StateMatrix};
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
@@ -173,7 +174,24 @@ fn test_synthetic_untied_sharded_checkpoint_geometry_and_evaluators() {
     assert_ne!(wu_row3[&3], emb_row3[&3], "untied lm_head and embed_tokens must not alias");
     assert!(load_selective_bf16_rows(&dir, "lm_head.weight", &[99]).is_err());
 
-    let geom = extract_compiler_weight_geometry_from_checkpoint(&dir, None, &[2, 5, 9]).unwrap();
+    let default_geom = extract_compiler_weight_geometry_from_checkpoint(&dir, None, &[2, 5, 9]).unwrap();
+    assert!(
+        default_geom.gqa_layers.is_empty() && default_geom.deltanet_layers.is_empty(),
+        "default CheckpointGeometryOptions::new must use LayerExtractionScope::None"
+    );
+    let explicit_geom = extract_compiler_weight_geometry_with_options(
+        &dir,
+        &CheckpointGeometryOptions::new(None, &[2, 5, 9]).with_explicit_layers([3], [2]),
+    )
+    .unwrap();
+    assert_eq!(explicit_geom.gqa_layers.keys().copied().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(explicit_geom.deltanet_layers.keys().copied().collect::<Vec<_>>(), vec![2]);
+
+    let geom = extract_compiler_weight_geometry_with_options(
+        &dir,
+        &CheckpointGeometryOptions::new(None, &[2, 5, 9]).with_all_schedule_layers(),
+    )
+    .unwrap();
     assert_eq!(geom.d_model, d);
     assert_eq!(geom.base_intermediate_size, m);
     assert_eq!(geom.num_hidden_layers, 4);
@@ -220,8 +238,17 @@ fn test_real_cached_qwen35_08b_base_checkpoint_geometry_and_layer_evaluators() {
         return;
     }
 
-    let geom = extract_compiler_weight_geometry_from_checkpoint(&snap, None, &[4463, 63373])
-        .expect("extract real Qwen3.5-0.8B-Base geometry");
+    let lean_geom = extract_compiler_weight_geometry_from_checkpoint(&snap, None, &[4463, 63373])
+        .expect("extract lean Qwen3.5-0.8B-Base readout geometry");
+    assert_eq!(CheckpointGeometryOptions::new(None, &[]).gqa_layers, LayerExtractionScope::None);
+    assert!(lean_geom.gqa_layers.is_empty());
+    assert!(lean_geom.deltanet_layers.is_empty());
+
+    let geom = extract_compiler_weight_geometry_with_options(
+        &snap,
+        &CheckpointGeometryOptions::new(None, &[4463, 63373]).with_all_schedule_layers(),
+    )
+    .expect("extract full Qwen3.5-0.8B-Base schedule geometry");
     assert_eq!(geom.d_model, 1024);
     assert_eq!(geom.base_intermediate_size, 3584);
     assert_eq!(geom.num_hidden_layers, 24);

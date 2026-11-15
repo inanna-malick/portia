@@ -81,6 +81,16 @@ pub fn inspect_runtime_provenance(
     cartridge: &Path,
     options: &super::WorkerLaunchOptions,
 ) -> Result<RuntimeProvenance> {
+    inspect_runtime_provenance_and_manifest(model, cartridge, options).map(|(prov, _)| prov)
+}
+
+/// Validate `model <-> cartridge` provenance while returning the already-parsed
+/// [`WireCartridgeManifestJson`] so callers never re-read or re-parse `cartridge.json`.
+pub fn inspect_runtime_provenance_and_manifest(
+    model: &str,
+    cartridge: &Path,
+    options: &super::WorkerLaunchOptions,
+) -> Result<(RuntimeProvenance, Option<WireCartridgeManifestJson>)> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
@@ -102,7 +112,7 @@ pub fn inspect_runtime_provenance(
     };
     if is_unpatched_base_cartridge_sentinel(cartridge) {
         result.compatibility_key = compat_res.and_then(Result::ok).map(Box::new);
-        return Ok(result);
+        return Ok((result, None));
     }
     let bytes = std::fs::read(cartridge)
         .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
@@ -189,7 +199,7 @@ pub fn inspect_runtime_provenance(
     result.cartridge_path = Some(cartridge.display().to_string());
     result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
     result.cartridge_model_family = artifact_family;
-    Ok(result)
+    Ok((result, Some(manifest)))
 }
 
 pub fn verify_capture_cartridge_runtime_compatibility(

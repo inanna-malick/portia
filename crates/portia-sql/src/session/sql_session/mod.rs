@@ -12,7 +12,7 @@ mod write_exec;
 
 use super::ask_protocol::CoroutineStepEffect;
 use super::observation::{DriverObservation, TableName};
-use crate::{DbAccessMode, DbTarget, SqlDialectKind, SqlxMultiDbBackend};
+use crate::{DbAccessMode, DbTarget, SqlColumnRef, SqlDialectKind, SqlxMultiDbBackend};
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, StewardAuthState};
@@ -42,6 +42,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) probed_table_names: BTreeSet<TableName>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     pub(super) steward_policy_columns: Vec<String>,
+    pub(super) steward_policy_column_refs: Vec<SqlColumnRef>,
     pub(super) candidate_disambiguation_enabled: bool,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
@@ -127,6 +128,7 @@ impl LiveSqlSessionDriver {
             probed_table_names: BTreeSet::new(),
             session_last_read: None,
             steward_policy_columns: Vec::new(),
+            steward_policy_column_refs: Vec::new(),
             candidate_disambiguation_enabled: false,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
@@ -191,10 +193,17 @@ impl LiveSqlSessionDriver {
             .map(|s| s.into().trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        self.steward_policy_column_refs = self
+            .steward_policy_columns
+            .iter()
+            .filter_map(|s| SqlColumnRef::parse_policy_column_spec(s))
+            .collect();
     }
 
     #[must_use]
     pub fn steward_policy_columns(&self) -> &[String] { &self.steward_policy_columns }
+    #[must_use]
+    pub fn steward_policy_column_refs(&self) -> &[SqlColumnRef] { &self.steward_policy_column_refs }
 
     #[must_use]
     pub fn with_candidate_disambiguation(mut self, enabled: bool) -> Self {

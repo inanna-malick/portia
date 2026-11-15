@@ -22,18 +22,21 @@ use std::collections::BTreeMap;
 /// Which stage of the circuit a witness attests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GarakStageKind {
-    /// Upstream `MLP -> GQA` pointer stage.
+    /// Upstream `MLP -> GQA` inline key-span stamp stage (`EpistemicStamp`).
+    Stamp,
+    /// Upstream `MLP -> GQA` pointer / reader stage.
     Pointer,
     /// Downstream stances (`MLP SO(d)` fork) stage.
     Stance,
 }
 
 impl GarakStageKind {
-    /// Diagnostic-name prefix; the two stages reuse the same 4 family names, so an unprefixed
-    /// merge of their `slot_diagnostics` would silently overwrite one stage's rows with the other's.
+    /// Diagnostic-name prefix; stages reuse the same 4 family names, so an unprefixed
+    /// merge of their `slot_diagnostics` would silently overwrite one stage's rows with another's.
     #[must_use]
     pub const fn slot_name_prefix(self) -> &'static str {
         match self {
+            Self::Stamp => "Stamp",
             Self::Pointer => "Pointer",
             Self::Stance => "",
         }

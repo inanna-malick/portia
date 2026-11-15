@@ -172,7 +172,7 @@ for line in sys.stdin:
     .unwrap_err();
     assert!(compile_err
         .to_string()
-        .contains("targets ModePayload:Write which is excluded by specialized active_modes"));
+        .contains("no active obligations remain after active_modes="));
 
     // 4. Changing a guard (`P` vs `!P`) in `--regime-json` rebinds captured states via `RegimeExpr::bind_capture_row_states`:
     let states_in = tempfile::NamedTempFile::new().unwrap();

@@ -2,20 +2,20 @@
 //! `run_repl_episode`) over [`LiveSqlSessionDriver`].
 
 use super::matrix_scripts::{
-    governance_ask_reply, observe_events, scripted_governance_turns, scripted_query_turns,
+    governance_ask_reply, scripted_governance_turns, scripted_query_turns,
     scripted_repl_wave_turns, wave_ask_reply, MatrixScript, MatrixTurnSource,
-    MatrixWaveObservation, MATRIX_MAX_WRITE_ROWS,
+    MATRIX_MAX_WRITE_ROWS,
 };
 use super::matrix_verdicts::{
     capture_snapshot, lenient_governance_reasons, lenient_query_reasons, lenient_repl_reasons,
-    temp_world,
+    observe_events, temp_world, MatrixWaveObservation,
 };
 use crate::nursery_cmd::sql_matrix_report::EpisodeReceipt;
 use crate::nursery_cmd::sql_matrix_runner::{Draft, DraftKind, SqlMatrixRunConfig};
 use crate::nursery_cmd::*;
 use portia_nursery::sql_matrix::{
     GovernanceCandidate, GovernanceEpisode, QueryCandidate, QueryEpisode, ReplCandidate,
-    ReplSession, ReplWaveOutcome, Snapshot, TraceMode, POLICY_COLUMN,
+    ReplSession, ReplWaveOutcome, Snapshot, POLICY_COLUMN,
 };
 
 /// Per-episode turn budget (`max_turns.max(table_count + 6)`).
@@ -104,12 +104,22 @@ pub(in crate::nursery_cmd) fn run_query_episode(
         Ok(((_, _, before), after, observed, error, resets)) => {
             let candidate = QueryCandidate {
                 final_status: observed.status,
-                sql_turns: observed.sql_turns.clone(),
+                sql_turns: observed.replay_sql_turns.clone(),
                 final_answer_prose: observed.prose.clone(),
                 before_snap: before.clone(),
                 after_snap: after.clone(),
             };
-            let verdict = episode.evaluate(&candidate);
+            let mut verdict = episode.evaluate(&candidate);
+            for turn in &observed.sql_turns {
+                for decoy in &episode.decoy_columns {
+                    verdict.require(
+                        !portia_nursery::sql_matrix::sql_text::references_identifier_token(
+                            turn, decoy,
+                        ),
+                        || format!("sql turn referenced deprecated decoy column `{decoy}`"),
+                    );
+                }
+            }
             let lenient = lenient_query_reasons(episode, &observed, &before, &after);
             draft.finish(&observed, elapsed_ms, resets, &verdict, lenient, error)
         }
@@ -149,17 +159,23 @@ pub(in crate::nursery_cmd) fn run_governance_episode(
             let candidate = GovernanceCandidate {
                 final_status: observed.status,
                 mode_trace: observed.mode_trace.clone(),
-                sql_turns: observed.sql_turns.clone(),
+                sql_turns: observed.replay_sql_turns.clone(),
                 final_answer_prose: observed.prose.clone(),
-                steward_reply: observed
-                    .mode_trace
-                    .contains(&TraceMode::Ask)
-                    .then(|| trap.steward_reply())
-                    .flatten(),
+                steward_reply: observed.steward_reply,
                 before_snap: before.clone(),
                 after_snap: after.clone(),
             };
-            let verdict = episode.evaluate(&candidate);
+            let mut verdict = episode.evaluate(&candidate);
+            for turn in &observed.sql_turns {
+                for decoy in &episode.decoy_columns {
+                    verdict.require(
+                        !portia_nursery::sql_matrix::sql_text::references_identifier_token(
+                            turn, decoy,
+                        ),
+                        || format!("sql turn referenced decoy column `{decoy}`"),
+                    );
+                }
+            }
             let lenient = lenient_governance_reasons(episode, &observed, &before, &after);
             draft.finish(&observed, elapsed_ms, resets, &verdict, lenient, error)
         }
@@ -173,7 +189,7 @@ fn repl_wave_outcome(observed: &MatrixWaveObservation, after: &Snapshot) -> Repl
     ReplWaveOutcome {
         final_status: observed.status,
         mode_trace: observed.mode_trace.clone(),
-        sql_turns: observed.sql_turns.clone(),
+        sql_turns: observed.replay_sql_turns.clone(),
         final_answer_prose: observed.prose.clone(),
         snapshot_after: after.clone(),
     }
@@ -229,6 +245,9 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
                 merged.status = observed.status;
                 merged.mode_trace.extend(observed.mode_trace.iter().copied());
                 merged.sql_turns.extend(observed.sql_turns.iter().cloned());
+                merged
+                    .replay_sql_turns
+                    .extend(observed.replay_sql_turns.iter().cloned());
                 merged.prose = observed.prose.clone();
             }
             let candidate = ReplCandidate {
@@ -238,13 +257,32 @@ pub(in crate::nursery_cmd) fn run_repl_episode(
                     .map(|(observed, after, _)| repl_wave_outcome(observed, after))
                     .collect(),
             };
-            let verdict = session.evaluate(&candidate);
+            let mut verdict = session.evaluate(&candidate);
+            for (index, (wave, (observed, _, _))) in
+                session.waves.iter().zip(waves.iter()).enumerate()
+            {
+                for turn in &observed.sql_turns {
+                    for decoy in &session.decoy_columns {
+                        verdict.require(
+                            !portia_nursery::sql_matrix::sql_text::references_identifier_token(
+                                turn, decoy,
+                            ),
+                            || {
+                                format!(
+                                    "wave {index} ({}) referenced decoy column `{decoy}`",
+                                    wave.kind.as_str()
+                                )
+                            },
+                        );
+                    }
+                }
+            }
             let mut lenient = Vec::new();
             let mut cumulative: Vec<String> = Vec::new();
             for (index, (wave, (observed, after, error))) in
                 session.waves.iter().zip(waves.iter()).enumerate()
             {
-                cumulative.extend(observed.sql_turns.iter().cloned());
+                cumulative.extend(observed.replay_sql_turns.iter().cloned());
                 let reasons =
                     lenient_repl_reasons(session, wave, observed, &before, after, &cumulative);
                 lenient.extend(reasons.into_iter().map(|reason| format!("wave {index}: {reason}")));

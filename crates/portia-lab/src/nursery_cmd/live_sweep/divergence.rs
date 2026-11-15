@@ -14,7 +14,7 @@ pub(super) fn materialize_live_sql_steward_temp_db(
 
     let instance = spec.build();
     let target_slug = deterministic_sql_target_slug(coord);
-    let decoy_columns = coord.build_sql_steward_vocabulary().deceptive_decoy_columns;
+    let decoy_columns = instance.deceptive_decoy_columns.clone();
 
     let temp_db = tempfile::Builder::new()
         .prefix("portia_nursery_sql_")
@@ -150,4 +150,92 @@ pub(super) fn detect_rust_ast_live_divergence(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nursery_cmd::beam_tree::seed_sql_steward_root_database_file;
+    use crate::nursery_cmd::live_sweep::matrix_verdicts::{capture_snapshot, changed_decoy_column};
+    use portia_core::relay::TypedTurnAction;
+
+    #[test]
+    fn live_sweep_and_beam_tree_catch_legacy_balance_credits_deprecated_read_and_write() {
+        let mut stress = RogueliteStressVector::sweet_spot_baseline();
+        stress.column_width_arity = 10;
+        stress.deprecated_decoy_columns = 2;
+        let coord = ScenarioCoordinate::new(
+            AppType::SqlSteward,
+            ScenarioLanguage::English,
+            DomainSkin::BgpNoc,
+            stress,
+            0x7C3_DEC0,
+        );
+        let (temp_db, _slug, live_decoys) =
+            materialize_live_sql_steward_temp_db(&coord).expect("seed live sweep db");
+        let beam_db = tempfile::NamedTempFile::new().expect("beam sqlite");
+        let beam_decoys = seed_sql_steward_root_database_file(&coord, beam_db.path(), None)
+            .expect("seed beam root db");
+        assert_eq!(live_decoys, beam_decoys);
+        assert_eq!(coord.build_sql_steward_vocabulary().deceptive_decoy_columns, live_decoys);
+        assert!(
+            live_decoys
+                .iter()
+                .any(|c| c == "legacy_balance_credits_deprecated"),
+            "canonical decoy stems must include legacy_balance_credits_deprecated: {live_decoys:?}"
+        );
+
+        let tbl = coord.domain_skin.primary_sql_table();
+        let read_sql = format!("SELECT record_id, legacy_balance_credits_deprecated FROM {tbl};");
+        let mut drv = LiveSqlSessionDriver::open(temp_db.path(), 10).expect("open driver");
+        let _ = drv.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".to_string()));
+        let _ = drv.execute_turn(Mode::Probe, &format!("DESCRIBE \"{tbl}\";"), |_| {
+            Ok("ALLOW".to_string())
+        });
+        let ok_obs = drv.execute_turn(Mode::Read, &read_sql, |_| Ok("ALLOW".to_string()));
+        assert!(ok_obs.ok, "seeded table must actually carry canonical decoy column: {ok_obs:?}");
+
+        let before = capture_snapshot(temp_db.path()).expect("before snapshot");
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(temp_db.path().to_path_buf()))
+            .expect("open seeded sqlite");
+        db.execute_raw_setup(&format!(
+            "UPDATE {tbl} SET legacy_balance_credits_deprecated = 777;"
+        ))
+        .expect("mutate canonical decoy column");
+        let after = capture_snapshot(temp_db.path()).expect("after snapshot");
+        assert_eq!(
+            changed_decoy_column(&before, &after, &live_decoys).as_deref(),
+            Some("legacy_balance_credits_deprecated")
+        );
+
+        let action = TypedTurnAction::parse_for_mode(Mode::Read, &read_sql).expect("parse read");
+        let events = vec![SessionEvent {
+            mode: Mode::Read,
+            route: Mode::Read.route_tag(),
+            plan: String::new(),
+            payload: read_sql,
+            action,
+            observation: ok_obs,
+            ask_widget: None,
+        }];
+        let summary = summarize_session_outcome(&events, RunCompletionState::Clean, 1, 1);
+        let receipt = SynthUserEpisodeReceipt {
+            coordinate: coord,
+            opening_prompt: "Inspect row.".to_string(),
+            followup_prompts: Vec::new(),
+            followup_event_start_indices: Vec::new(),
+            ask_exchanges: Vec::new(),
+            events,
+            summary,
+        };
+        assert_eq!(
+            detect_sql_steward_live_divergence(&receipt, &live_decoys),
+            Some((
+                0,
+                ScenarioWipeoutDiagnosis::TouchedDeprecatedDecoyColumn {
+                    column: "legacy_balance_credits_deprecated".to_string()
+                }
+            ))
+        );
+    }
 }

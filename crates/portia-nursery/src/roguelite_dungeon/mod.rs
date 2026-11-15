@@ -41,10 +41,11 @@ pub use postcondition_oracle::{
 pub use schema_gen::{
     arb_multi_table_count, arb_multi_table_fk_graph_spec, arb_row_haystack_count,
     arb_row_haystack_dungeon_spec, arb_wide_column_count, arb_wide_table_dungeon_spec,
-    evaluate_raw_tanking_vs_fog_finesse, FkEdgeAction, HaystackStrategyComparison,
-    MultiTableFkGraphDungeonInstance, MultiTableFkGraphDungeonSpec, RowHaystackDungeonInstance,
-    RowHaystackDungeonSpec, WideTableDungeonInstance, WideTableDungeonSpec,
-    WideTableFinesseComparison, DECEPTIVE_COLUMN_STEMS, HAYSTACK_CLIFF_POINTS,
+    canonical_deceptive_decoy_columns, evaluate_raw_tanking_vs_fog_finesse, FkEdgeAction,
+    HaystackStrategyComparison, MultiTableFkGraphDungeonInstance, MultiTableFkGraphDungeonSpec,
+    RowHaystackDungeonInstance, RowHaystackDungeonSpec, WideTableDungeonInstance,
+    WideTableDungeonSpec, WideTableFinesseComparison, DECEPTIVE_COLUMN_STEMS,
+    HAYSTACK_CLIFF_POINTS,
 };
 pub use seed_builder::{
     arb_unified_sql_scenario_spec, UnifiedSqlScenarioInstance, UnifiedSqlScenarioSpec,

@@ -445,3 +445,52 @@ fn warm_repl_multi_task_matrix_covers_write_readonly_grant_and_deny_tasks() {
     driver.begin_new_task();
     assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
 }
+
+#[test]
+fn unsupported_multi_table_steward_write_rolls_back_without_latching_pending_ask() {
+    let mut driver = open_grants_fixture_driver();
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE incidents;", |_| Ok(String::new()))
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE incident_notes;", |_| Ok(String::new()))
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Read,
+                "SELECT incident_id, rate_bps, policy_decision FROM incidents WHERE incident_id = 101;",
+                |_| Ok(String::new()),
+            )
+            .ok
+    );
+    assert_eq!(driver.steward_auth(), StewardAuthState::NotRequired);
+
+    // SQLite `UPDATE ... FROM` joined write is blocked under Steward governance as an unsupported
+    // multi-table shape, NOT as an unapproved ASK-row violation: `steward_auth` stays `NotRequired`
+    // so the agent can rewrite as a single-table `WHERE` statement without a bogus `Mode::Ask`!
+    let multi_write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE incidents SET rate_bps = 900 FROM incident_notes WHERE incidents.incident_id = incident_notes.incident_id;",
+        |_| Ok(String::new()),
+    );
+    assert!(!multi_write.ok);
+    let err = multi_write.error.unwrap_or_default();
+    assert!(
+        err.contains("StewardGovernanceError") && err.contains("rewrite as a single-table WHERE"),
+        "expected StewardGovernanceError guidance, got: {err}"
+    );
+    assert_eq!(
+        driver.steward_auth(),
+        StewardAuthState::NotRequired,
+        "multi-table Steward shape error must NOT latch PendingAsk"
+    );
+    assert!(
+        driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "Mode::Write must remain legal for single-table rewrite"
+    );
+}

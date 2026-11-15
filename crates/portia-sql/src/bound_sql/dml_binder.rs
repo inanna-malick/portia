@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::TableSchema;
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Delete, Expr, FromTable, Insert, TableFactor, TableWithJoins,
+    Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, Insert, TableFactor,
+    TableWithJoins,
 };
 
 use crate::backend::SqlDialectKind;
 use crate::TableName;
 
 use super::expr_binder::{
-    ast_object_name_leaf, ensure_ident_not_unquoted_reserved,
-    ensure_object_name_not_unquoted_reserved, find_table_schema, ScopeEnv,
+    ast_object_name_leaf_ident, ensure_ident_not_unquoted_reserved,
+    ensure_object_name_not_unquoted_reserved, find_table_schema, normalize_column_ident,
+    normalize_schema_column_name, schema_has_column_ident, ScopeEnv,
 };
 use super::query_binder::{QueryBinder, QueryScopeAcc};
 use super::{
@@ -29,9 +31,9 @@ fn extract_dml_target_from_table_factor(
         TableFactor::Table { name, .. } => {
             Ok(Some(QualifiedTableRef::from_object_name_checked(name, dialect)?))
         }
-        TableFactor::NestedJoin { table_with_joins, .. } => {
-            extract_dml_target_from_table_factor(&table_with_joins.relation, dialect)
-        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => extract_dml_target_from_table_factor(&table_with_joins.relation, dialect),
         TableFactor::Pivot { table, .. }
         | TableFactor::Unpivot { table, .. }
         | TableFactor::MatchRecognize { table, .. } => {
@@ -43,6 +45,42 @@ fn extract_dml_target_from_table_factor(
         | TableFactor::UNNEST { .. }
         | TableFactor::JsonTable { .. } => Ok(None),
     }
+}
+
+fn check_dml_column_ident(
+    col_ident: &Ident,
+    target_sc: &TableSchema,
+    dialect: SqlDialectKind,
+    seen: &mut BTreeSet<String>,
+    clause_label: &str,
+) -> Result<(), SqlBindError> {
+    if !schema_has_column_ident(target_sc, col_ident, dialect) {
+        let valid_cols: BTreeSet<String> = target_sc
+            .columns
+            .iter()
+            .map(|c| normalize_schema_column_name(&c.name, dialect))
+            .collect();
+        return Err(SqlBindError::Schema(format!(
+            "Hallucinated column `{}` in {clause_label} for table `{}` (valid: {:?})",
+            col_ident.value, target_sc.table_name, valid_cols
+        )));
+    }
+    let norm = normalize_column_ident(col_ident, dialect);
+    if !seen.insert(norm) {
+        let dup_msg = if clause_label == "SET clause" {
+            format!(
+                "Duplicate SET assignment to column `{}` on table `{}`",
+                col_ident.value, target_sc.table_name
+            )
+        } else {
+            format!(
+                "Duplicate column `{}` in {clause_label} for table `{}`",
+                col_ident.value, target_sc.table_name
+            )
+        };
+        return Err(SqlBindError::Schema(dup_msg));
+    }
+    Ok(())
 }
 
 pub(super) fn bind_insert_ast(
@@ -58,29 +96,20 @@ pub(super) fn bind_insert_ast(
 
     if let Some(sc_list) = schemas {
         let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) else {
-            return Err(SqlBindError::Schema(format!("Unknown table `{target_tbl}` in INSERT INTO")));
+            return Err(SqlBindError::Schema(format!(
+                "Unknown table `{target_tbl}` in INSERT INTO"
+            )));
         };
-        let valid_cols: BTreeSet<String> = target_sc
-            .columns
-            .iter()
-            .map(|c| c.name.to_ascii_lowercase())
-            .collect();
         let mut seen_insert_cols = BTreeSet::new();
         for col_ident in &ins.columns {
             ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
-            let col_raw = col_ident.value.to_ascii_lowercase();
-            if !valid_cols.contains(&col_raw) {
-                return Err(SqlBindError::Schema(format!(
-                    "Hallucinated column `{col_raw}` in INSERT INTO column list for table `{}` (valid: {:?})",
-                    target_sc.table_name, valid_cols
-                )));
-            }
-            if !seen_insert_cols.insert(col_raw.clone()) {
-                return Err(SqlBindError::Schema(format!(
-                    "Duplicate column `{col_raw}` in INSERT INTO column list for table `{}`",
-                    target_sc.table_name
-                )));
-            }
+            check_dml_column_ident(
+                col_ident,
+                target_sc,
+                dialect,
+                &mut seen_insert_cols,
+                "INSERT INTO column list",
+            )?;
         }
     }
 
@@ -88,7 +117,13 @@ pub(super) fn bind_insert_ast(
     if let Some(source) = &ins.source {
         let mut binder = QueryBinder::new(dialect, schemas);
         let empty_ctes = BTreeMap::new();
-        let src_acc = binder.bind_query_scoped(source, ScopeEnv { ctes: &empty_ctes, outer_scope: &[] })?;
+        let src_acc = binder.bind_query_scoped(
+            source,
+            ScopeEnv {
+                ctes: &empty_ctes,
+                outer_scope: &[],
+            },
+        )?;
         referenced_tables.extend(binder.finish_transitive(src_acc).referenced_tables);
     }
 
@@ -126,21 +161,26 @@ pub(super) fn bind_update_ast(
 
     let mut binder = QueryBinder::new(dialect, schemas);
     let empty_ctes = BTreeMap::new();
-    let empty_env = ScopeEnv { ctes: &empty_ctes, outer_scope: &[] };
+    let empty_env = ScopeEnv {
+        ctes: &empty_ctes,
+        outer_scope: &[],
+    };
     let mut acc = QueryScopeAcc::default();
     let mut in_scope = Vec::new();
-    let mut has_untracked = false;
 
-    binder.bind_table_factor(&table.relation, empty_env, &mut in_scope, &mut has_untracked, &mut acc)?;
-    let target_sc = in_scope.first().map(|(_, sc)| *sc);
+    binder.bind_table_factor(&table.relation, empty_env, &mut in_scope, &mut acc)?;
+    let target_sc = in_scope.first().and_then(|(_, rel)| rel.physical_schema());
     for join in &table.joins {
-        binder.bind_table_factor(&join.relation, empty_env, &mut in_scope, &mut has_untracked, &mut acc)?;
+        binder.bind_table_factor(&join.relation, empty_env, &mut in_scope, &mut acc)?;
     }
     if let Some(from_twj) = from {
-        binder.bind_table_with_joins(from_twj, empty_env, &mut in_scope, &mut has_untracked, &mut acc)?;
+        binder.bind_table_with_joins(from_twj, empty_env, &mut in_scope, &mut acc)?;
     }
 
-    let upd_env = ScopeEnv { ctes: &empty_ctes, outer_scope: &in_scope };
+    let upd_env = ScopeEnv {
+        ctes: &empty_ctes,
+        outer_scope: &in_scope,
+    };
     if let Some(sc) = target_sc {
         if assignments.is_empty() {
             return Err(SqlBindError::Schema(format!(
@@ -148,33 +188,30 @@ pub(super) fn bind_update_ast(
                 sc.table_name
             )));
         }
-        let valid_cols: BTreeSet<String> = sc.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect();
         let mut seen_set_cols = BTreeSet::new();
-        let col_chk = (!has_untracked).then_some((&in_scope[..], None));
+        let col_chk = Some((&in_scope[..], None));
         for assign in assignments {
-            let col_raw = match &assign.target {
+            match &assign.target {
                 AssignmentTarget::ColumnName(obj_name) => {
                     ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
-                    ast_object_name_leaf(obj_name).to_ascii_lowercase()
+                    if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
+                        check_dml_column_ident(leaf, sc, dialect, &mut seen_set_cols, "SET clause")?;
+                    }
                 }
                 AssignmentTarget::Tuple(objs) => {
                     for o in objs {
                         ensure_object_name_not_unquoted_reserved(o, dialect, "SET")?;
+                        if let Some(leaf) = ast_object_name_leaf_ident(o) {
+                            check_dml_column_ident(
+                                leaf,
+                                sc,
+                                dialect,
+                                &mut seen_set_cols,
+                                "SET clause",
+                            )?;
+                        }
                     }
-                    objs.first().map(|o| ast_object_name_leaf(o).to_ascii_lowercase()).unwrap_or_default()
                 }
-            };
-            if !valid_cols.contains(&col_raw) {
-                return Err(SqlBindError::Schema(format!(
-                    "Hallucinated column `{col_raw}` in SET clause for table `{}` (valid: {:?})",
-                    sc.table_name, valid_cols
-                )));
-            }
-            if !seen_set_cols.insert(col_raw.clone()) {
-                return Err(SqlBindError::Schema(format!(
-                    "Duplicate SET assignment to column `{col_raw}` in table `{}`",
-                    sc.table_name
-                )));
             }
             binder.bind_expr(&assign.value, "SET", col_chk, upd_env, &mut acc)?;
         }
@@ -214,7 +251,9 @@ pub(super) fn bind_delete_ast(
         }
     }
     if target_set.len() > 1 {
-        return Err(SqlBindError::InvalidDmlTarget("multi-target DELETE is not permitted".to_string()));
+        return Err(SqlBindError::InvalidDmlTarget(
+            "multi-target DELETE is not permitted".to_string(),
+        ));
     }
     let target = target_set
         .into_iter()
@@ -240,21 +279,26 @@ pub(super) fn bind_delete_ast(
 
     let mut binder = QueryBinder::new(dialect, schemas);
     let empty_ctes = BTreeMap::new();
-    let empty_env = ScopeEnv { ctes: &empty_ctes, outer_scope: &[] };
+    let empty_env = ScopeEnv {
+        ctes: &empty_ctes,
+        outer_scope: &[],
+    };
     let mut acc = QueryScopeAcc::default();
     let mut in_scope = Vec::new();
-    let mut has_untracked = false;
     for twj in list {
-        binder.bind_table_with_joins(twj, empty_env, &mut in_scope, &mut has_untracked, &mut acc)?;
+        binder.bind_table_with_joins(twj, empty_env, &mut in_scope, &mut acc)?;
     }
     if let Some(using_list) = &del.using {
         for twj in using_list {
-            binder.bind_table_with_joins(twj, empty_env, &mut in_scope, &mut has_untracked, &mut acc)?;
+            binder.bind_table_with_joins(twj, empty_env, &mut in_scope, &mut acc)?;
         }
     }
     if let Some(sel) = &del.selection {
-        let check_cols = (binder.schemas.is_some() && !has_untracked).then_some((&in_scope[..], None));
-        let del_env = ScopeEnv { ctes: &empty_ctes, outer_scope: &in_scope };
+        let check_cols = binder.schemas.is_some().then_some((&in_scope[..], None));
+        let del_env = ScopeEnv {
+            ctes: &empty_ctes,
+            outer_scope: &in_scope,
+        };
         binder.bind_expr(sel, "WHERE", check_cols, del_env, &mut acc)?;
     }
 

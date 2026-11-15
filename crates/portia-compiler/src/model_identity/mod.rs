@@ -8,8 +8,8 @@ mod shard_hash;
 
 pub use provenance::{
     compute_snapshot_compatibility_key, inspect_runtime_provenance,
-    verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
-    RuntimeProvenance, SnapshotProvenanceError,
+    inspect_runtime_provenance_and_manifest, verify_capture_cartridge_runtime_compatibility,
+    verify_provenance_records_compatible, RuntimeProvenance, SnapshotProvenanceError,
 };
 
 /// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"`).

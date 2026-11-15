@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
-pub(crate) const AUXILIARIES: [&str; 12] = [
+pub(crate) const AUXILIARIES: [&str; 13] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -21,6 +21,7 @@ pub(crate) const AUXILIARIES: [&str; 12] = [
     "merges.txt",
     "added_tokens.json",
     "chat_template.jinja",
+    "chat_template.json",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
 ];
@@ -230,6 +231,17 @@ mod tests {
                 assert_eq!((row, col), (2, 5));
             }
             other => panic!("expected NonFiniteResult at (2, 5), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auxiliaries_include_chat_template_json_and_generation_config_json() {
+        for aux in ["chat_template.json", "generation_config.json"] {
+            assert!(AUXILIARIES.contains(&aux), "{aux} must be in AUXILIARIES");
+            assert!(matches!(
+                shard_name(aux),
+                Err(SurgeonError::UnsafeShardFilename(_))
+            ));
         }
     }
 }

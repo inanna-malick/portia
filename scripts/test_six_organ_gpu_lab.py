@@ -486,6 +486,138 @@ class TestInlineSpansAndRustSixOrgans(unittest.TestCase):
         self.assertIn("boolq_gold_yes_acc_pct", cap_out)
         self.assertIn("boolq_gold_no_acc_pct", cap_out)
 
+    def test_wave7c_eos_stop_ids_nested_vlm_tie_export_cleanup_and_honest_cold_audit(self) -> None:
+        import garak_capability_eval
+        import garak_epistemic_readout
+        import garak_model_capture
+
+        # P1-6: stale Qwen2.5 token 3783 ('ARR' / ' Sure') purged from contrast token IDs.
+        self.assertNotIn(3783, garak_epistemic_readout.GARAK_CONTRAST_TOKEN_IDS)
+
+        # P1-9.2: nested `config.text_config.tie_word_embeddings=True` honored on VLM checkpoints,
+        # and HF_HOME / HF_HUB_CACHE honored in snapshot resolution.
+        nested_cfg = type(
+            "Qwen3_5Cfg",
+            (),
+            {"tie_word_embeddings": False, "text_config": type("TxtCfg", (), {"tie_word_embeddings": True})()},
+        )()
+        load_rec = garak_model_capture.verify_checkpoint_load_complete(
+            {"missing_keys": ["lm_head.weight"], "unexpected_keys": []},
+            nested_cfg,
+            source="Qwen/Qwen3.5-0.8B-Base",
+            loader_name="AutoModelForImageTextToText",
+        )
+        self.assertTrue(load_rec["verified_full_checkpoint_load"])
+        self.assertEqual(load_rec["tied_lm_head_ignored"], ["lm_head.weight"])
+
+        with tempfile.TemporaryDirectory() as tmp_hf:
+            hub_dir = Path(tmp_hf) / "custom_hf_home" / "hub"
+            snap = hub_dir / "models--Qwen--Qwen3.5-0.8B-Base" / "snapshots" / ("b" * 40)
+            snap.mkdir(parents=True)
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+            (snap / "model.safetensors").write_bytes(b"stub")
+            with patch.dict(os.environ, {"HF_HOME": str(Path(tmp_hf) / "custom_hf_home"), "HF_HUB_CACHE": ""}, clear=False):
+                self.assertEqual(garak_model_capture.try_resolve_cached_snapshot_dir("Qwen/Qwen3.5-0.8B-Base"), snap)
+
+        # P1-5: `-Base` `<|im_end|>` + `<|endoftext|>` EOS stop IDs passed to generate() and truncated cleanly.
+        class _BaseChatTok(_Utf8ByteTokenizer):
+            eos_token_id = 151643  # <|endoftext|>
+            unk_token_id = 999999
+
+            def convert_tokens_to_ids(self, sym: str) -> int:
+                return {"<|endoftext|>": 151643, "<|im_end|>": 151645}.get(sym, self.unk_token_id)
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                _ = skip_special_tokens
+                mapping = {10: "No.", 11: "\n<|im_start|>user\nhallucinated turn", 151645: "<|im_end|>"}
+                return "".join(mapping.get(t, "x") for t in ids)
+
+        seen_kwargs: list[dict[str, Any]] = []
+
+        class _StubGenModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.p = torch.nn.Parameter(torch.zeros(1))
+                self.generation_config = type("GenCfg", (), {"eos_token_id": 151643})()
+
+            def generate(self, input_ids: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+                seen_kwargs.append(kwargs)
+                tail = torch.tensor([[10, 11, 151645, 10]], dtype=torch.long)
+                return torch.cat([input_ids, tail.expand(input_ids.shape[0], -1)], dim=1)
+
+        recs = garak_capability_eval.generate_split_records(_StubGenModel(), _BaseChatTok(), ["Does pkg exist?"])
+        self.assertEqual(seen_kwargs[0]["eos_token_id"], [151643, 151645])
+        self.assertEqual(recs[0]["token_ids"], [10, 11])
+        self.assertEqual(recs[0]["finish_reason"], "eos")
+        self.assertEqual(recs[0]["text"], "No.")
+
+        # P0-1: `export_safetensors_any_scale` measures verified shard bytes before tempdir cleanup (never unlinks before stat),
+        # and keeps persistent `--export-recipes` checkpoints intact when `cleanup_shards_after_verify=False`.
+        def _fake_export(_man: Any, _snap: Path, _cart: Path, _layer: int, **kw: Any) -> dict[str, Any]:
+            od = Path(kw["out_dir"])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "model-00001-of-00001.safetensors").write_bytes(b"0" * 128)
+            return {"standalone_generate_verified": True, "out_dir": str(od)}
+
+        with tempfile.TemporaryDirectory() as tmp_exp:
+            tmp_root = Path(tmp_exp)
+            fake_snap = tmp_root / "snap"
+            fake_snap.mkdir()
+            with (
+                patch.object(surgery, "resolve_local_snapshot", return_value=fake_snap),
+                patch.object(surgery, "export_safetensors_and_verify", side_effect=_fake_export),
+            ):
+                ephemeral = organ_lab.export_safetensors_any_scale(
+                    {},
+                    model_id="Qwen/Qwen3.5-4B-Base",
+                    target_layer_idx=2,
+                    tok=None,
+                    device="cpu",
+                    dtype=torch.float32,
+                    cartridge_path=tmp_root / "c1.json",
+                    out_dir=tmp_root / "unused_when_cleanup",
+                    cleanup_shards_after_verify=True,
+                )
+                self.assertEqual(ephemeral["verified_safetensors_bytes"], 128)
+                self.assertEqual(ephemeral["cleaned_up_safetensors_bytes_after_verify"], 128)
+                self.assertFalse(ephemeral["persisted"])
+                self.assertFalse((tmp_root / "unused_when_cleanup").exists())
+
+                persist_dir = tmp_root / "persisted_ckpt"
+                persisted = organ_lab.export_safetensors_any_scale(
+                    {},
+                    model_id="Qwen/Qwen3.5-4B-Base",
+                    target_layer_idx=2,
+                    tok=None,
+                    device="cpu",
+                    dtype=torch.float32,
+                    cartridge_path=tmp_root / "c2.json",
+                    out_dir=persist_dir,
+                    cleanup_shards_after_verify=False,
+                )
+                self.assertEqual(persisted["verified_safetensors_bytes"], 128)
+                self.assertTrue(persisted["persisted"])
+                self.assertTrue((persist_dir / "model-00001-of-00001.safetensors").is_file())
+
+        # P0-2: `_identify_rejected_slot_idx` ignores `"cold": False` TargetSplit rows and identifies breaching StampSlot* / ColdGuard slots.
+        fake_rej = surgery.GarakCompileRejectedError(
+            "GuardLeakageV2Exceeded",
+            returncode=1,
+            rejection_diagnostics={
+                "error": {
+                    "GuardLeakageV2Exceeded": {
+                        "actual": 0.41,
+                        "ceiling": 0.25,
+                        "diagnostics": {
+                            "StampSlot0_GC": {"train_gc": {"abs_max": 2.4, "cold": False}, "guard_real_code": {"abs_max": 0.04, "cold": True}},
+                            "StampSlot2_WK": {"guard_true_claims": {"abs_max": 0.41, "cold": True}},
+                        },
+                    }
+                }
+            },
+        )
+        self.assertEqual(organ_lab._identify_rejected_slot_idx(fake_rej, [True, True, True, True]), (2, 0.41))
+
 
 if __name__ == "__main__":
     unittest.main()

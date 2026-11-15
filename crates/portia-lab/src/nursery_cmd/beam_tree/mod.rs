@@ -1,6 +1,7 @@
 //! Collapsed-History 3-Stance SQL Beam-Tree Runner (`gpt-6-luna` + Snapshot Isolation).
 
-use self::helpers::{seed_sql_steward_root_database_file, BeamFrontierParentState};
+pub(in crate::nursery_cmd) use self::helpers::seed_sql_steward_root_database_file;
+use self::helpers::BeamFrontierParentState;
 use self::node_exec::execute_beam_child_node;
 use super::*;
 

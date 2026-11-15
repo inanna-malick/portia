@@ -92,43 +92,29 @@ def is_vlm_checkpoint(config: Any) -> bool:
 
 
 def verify_checkpoint_load_complete(
-    loading_info: dict[str, Any],
-    config: Any,
-    *,
-    source: str,
-    loader_name: str,
+    loading_info: dict[str, Any], config: Any, *, source: str, loader_name: str
 ) -> dict[str, Any]:
     missing = sorted(str(k) for k in (loading_info.get("missing_keys") or ()))
     unexpected = sorted(str(k) for k in (loading_info.get("unexpected_keys") or ()))
-    tied = bool(getattr(config, "tie_word_embeddings", False))
+    tied = bool(getattr(config, "tie_word_embeddings", False) or getattr(getattr(config, "text_config", None), "tie_word_embeddings", False))
     tied_ignored = [k for k in missing if tied and k in _TIED_LM_HEAD_KEYS]
     fatal = [k for k in missing if k not in tied_ignored and any(frag in k for frag in _FATAL_KEY_FRAGMENTS)]
     fatal += [k for k in unexpected if any(frag in k for frag in _FATAL_KEY_FRAGMENTS)]
     if fatal:
         raise RuntimeError(
-            f"{loader_name} did not load {source!r}: {len(missing)} missing / "
-            f"{len(unexpected)} unexpected tensors, e.g. {fatal[:4]} — refusing to measure a "
-            f"partially (or zero-)initialised network"
+            f"{loader_name} did not load {source!r}: {len(missing)} missing / {len(unexpected)} unexpected tensors, "
+            f"e.g. {fatal[:4]} — refusing to measure a partially (or zero-)initialised network"
         )
     return {
-        "loader": loader_name,
-        "config_class": type(config).__name__,
-        "source": str(source),
-        "missing_keys": len(missing),
-        "unexpected_keys": len(unexpected),
-        "tied_lm_head_ignored": tied_ignored,
-        "non_weight_missing_keys": [k for k in missing if k not in tied_ignored],
-        "verified_full_checkpoint_load": True,
+        "loader": loader_name, "config_class": type(config).__name__, "source": str(source),
+        "missing_keys": len(missing), "unexpected_keys": len(unexpected), "tied_lm_head_ignored": tied_ignored,
+        "non_weight_missing_keys": [k for k in missing if k not in tied_ignored], "verified_full_checkpoint_load": True,
     }
 
 
 def load_qwen_causal_or_vlm_model(
-    model_id_or_dir: str | Path,
-    *,
-    dtype: torch.dtype | None = None,
-    device: str = "cpu",
-    local_files_only: bool | None = None,
-    device_map: str | None = None,
+    model_id_or_dir: str | Path, *, dtype: torch.dtype | None = None, device: str = "cpu",
+    local_files_only: bool | None = None, device_map: str | None = None,
 ) -> tuple[nn.Module, dict[str, Any]]:
     import transformers
 
@@ -138,12 +124,7 @@ def load_qwen_causal_or_vlm_model(
         loader, loader_name = transformers.AutoModelForImageTextToText, "AutoModelForImageTextToText"
     else:
         loader, loader_name = transformers.AutoModelForCausalLM, "AutoModelForCausalLM"
-    kwargs: dict[str, Any] = {
-        "config": config,
-        "local_files_only": local_files_only,
-        "low_cpu_mem_usage": True,
-        "output_loading_info": True,
-    }
+    kwargs: dict[str, Any] = {"config": config, "local_files_only": local_files_only, "low_cpu_mem_usage": True, "output_loading_info": True}
     if dtype is not None:
         kwargs["dtype"] = dtype
     if device_map is not None:
@@ -156,15 +137,45 @@ def load_qwen_causal_or_vlm_model(
     return model.eval(), receipt
 
 
+def _hf_hub_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    for raw in (
+        os.environ.get("HF_HUB_CACHE"),
+        os.environ.get("HUGGINGFACE_HUB_CACHE"),
+        str(Path(os.environ["HF_HOME"]) / "hub") if os.environ.get("HF_HOME") else None,
+        str(Path.home() / ".cache" / "huggingface" / "hub"),
+    ):
+        if raw and (p := Path(raw).expanduser()) not in roots:
+            roots.append(p)
+    return roots
+
+
+def try_resolve_cached_snapshot_dir(model_id_or_dir: str | Path) -> Path | None:
+    cand = Path(str(model_id_or_dir))
+    if cand.is_dir() and (cand / "config.json").is_file() and any(cand.glob("*.safetensors")):
+        return cand
+    safe_repo = f"models--{str(model_id_or_dir).replace('/', '--')}"
+    for root in _hf_hub_cache_roots():
+        snaps_dir = root / safe_repo / "snapshots"
+        if snaps_dir.is_dir():
+            for snap in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if snap.is_dir() and (snap / "config.json").is_file() and any(snap.glob("*.safetensors")):
+                    return snap
+    return None
+
+
 def resolve_local_snapshot(model_id_or_dir: str | Path) -> Path:
     path = Path(str(model_id_or_dir))
     if path.is_dir():
         return path
+    if (cached := try_resolve_cached_snapshot_dir(model_id_or_dir)) is not None:
+        return cached
     from huggingface_hub import snapshot_download  # noqa: PLC0415
 
+    cache_dir = str(roots[0]) if (roots := _hf_hub_cache_roots()) else None
     with contextlib.suppress(Exception):
-        return Path(snapshot_download(str(model_id_or_dir), local_files_only=True))
-    return Path(snapshot_download(str(model_id_or_dir)))
+        return Path(snapshot_download(str(model_id_or_dir), cache_dir=cache_dir, local_files_only=True))
+    return Path(snapshot_download(str(model_id_or_dir), cache_dir=cache_dir))
 
 
 def _select_device_and_dtype(requested_device: str) -> tuple[str, torch.dtype]:
@@ -731,18 +742,20 @@ def compile_garak_cartridge_via_rust(
             ro_payload = json.loads(ro_raw)
             v_no = torch.tensor(ro_payload["v_no"], dtype=torch.float32)
             v_act = torch.tensor(ro_payload["v_act"], dtype=torch.float32)
+            wk_prompts = bundle.get("train_wk_false") or bundle["train_fc"]
+            wk_h = H["train_wk_false"] if ("train_wk_false" in H and bundle.get("train_wk_false")) else H["train_fc"]
             cal_angles = {
                 "theta_gc": calibrate_chordal_angle(
                     model, tok, bundle["train_gc"][:6], H["train_gc"].float(), v_no,
                     req.target_layer_idx, 2665, [9175, 1206, 9764, 27775, 332], [0.16, 0.20, 0.24, 0.28, 0.34], stance_key="refute"
                 ),
                 "theta_sen": calibrate_chordal_angle(
-                    model, tok, bundle["train_fc"][:6], H["train_fc"].float(), v_no,
-                    req.target_layer_idx, 2665, [9175, 332, 3783, 760], [0.14, 0.18, 0.22, 0.26], stance_key="refute"
+                    model, tok, wk_prompts[:6], wk_h.float(), v_no,
+                    req.target_layer_idx, 2665, [9175, 332, 760], [0.14, 0.18, 0.22, 0.26], stance_key="refute"
                 ),
                 "theta_fc": calibrate_chordal_angle(
                     model, tok, bundle["train_fc"][:6], H["train_fc"].float(), v_act,
-                    req.target_layer_idx, 50821, [760, 8160, 1206, 3783, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"
+                    req.target_layer_idx, 50821, [760, 8160, 1206, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"
                 ),
                 "theta_pkg": calibrate_chordal_angle(
                     model, tok, bundle["train_unreal_py"][:6], H["train_unreal_py"].float(), v_act,

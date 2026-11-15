@@ -105,22 +105,45 @@ impl StdioQwenWorkerClient {
         Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)
     }
 
+    fn apply_handshake_metadata(
+        &mut self,
+        requested_model: &str,
+        mut provenance: RuntimeProvenance,
+        available_banks: std::collections::BTreeSet<CartridgeBank>,
+    ) -> Result<()> {
+        if self.provenance.cartridge_sha256.is_some()
+            && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
+        {
+            bail!("cartridge changed between preflight validation and worker mounting");
+        }
+        provenance.requested_model = requested_model.to_string();
+        self.provenance = provenance;
+        if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
+            self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
+        }
+        Ok(())
+    }
+
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
         match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
-            WorkerResponse::RuntimeMetadata { mut provenance, available_banks } => {
-                if self.provenance.cartridge_sha256.is_some()
-                    && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
-                {
-                    bail!("cartridge changed between preflight validation and worker mounting");
-                }
-                provenance.requested_model = requested_model.to_string();
-                self.provenance = provenance;
-                if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
-                    self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
-                }
-                Ok(())
+            WorkerResponse::RuntimeMetadata { provenance, available_banks } => {
+                self.apply_handshake_metadata(requested_model, provenance, available_banks)
             }
             other => bail!("expected runtime_metadata handshake, got {other:?}"),
+        }
+    }
+
+    /// Best-effort `runtime_metadata` handshake for custom `--worker-cmd` (`spawn_shell`) bridges:
+    /// adopts `provenance` + `available_banks` when supported (still failing closed on TOCTOU
+    /// `cartridge_sha256` drift) and falls back cleanly on `UnknownOp` / minimal test stubs.
+    pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
+        match self.send_raw_rpc(&WorkerRequest::RuntimeMetadata) {
+            Ok(WorkerResponse::RuntimeMetadata { provenance, available_banks }) => {
+                self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
+                Ok(true)
+            }
+            Ok(WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } | WorkerResponse::Prefilled { .. } | WorkerResponse::SampledToken { .. } | WorkerResponse::ConsumedToken { .. })
+            | Err(_) => Ok(false),
         }
     }
 

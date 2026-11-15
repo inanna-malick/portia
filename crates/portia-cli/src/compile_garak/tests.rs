@@ -357,9 +357,12 @@ fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
     let rec_out = tmp.path().join("recipe_out.json");
     let sham_companion = tmp.path().join("sham_companion.json");
 
+    let base_input = sample_cli_garak_spec(40);
+    let stance_splits = base_input.stage.stance().splits.clone();
     let spec = GarakRecipeCompileSpec {
         recipe: GarakOrganRecipe::ResidualRotation,
-        input: sample_cli_garak_spec(40),
+        input: base_input,
+        checkpoint_dir: None,
         w_u_top_rows: vec![{
             let mut r = vec![0.0; 40];
             r[39] = 1.0;
@@ -385,6 +388,7 @@ fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
     let receipt: GarakRecipeCompileReceipt = serde_json::from_slice(&stdout_buf).unwrap();
     assert_eq!(receipt.recipe, GarakOrganRecipe::ResidualRotation);
     assert!(receipt.guard_within_threshold && sham_companion.exists());
+    assert_eq!(receipt.sham_audit.as_ref().and_then(|a| a.guard_within_threshold), Some(true));
     let real_man = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&rec_out).unwrap()).unwrap();
     real_man.verify_schema_integrity().unwrap();
 
@@ -394,6 +398,13 @@ fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
         reference_manifest: real_man,
         replay_slots: receipt.replay_slots,
         seed: 20261114,
+        target_layer_idx: Some(22),
+        splits: stance_splits,
+        upstream_splits: Vec::new(),
+        x_lang_nuisance: None,
+        upstream_x_lang_nuisance: None,
+        active_families: None,
+        max_bg_rss_leakage: 0.25,
     };
     std::fs::write(&sham_req_in, serde_json::to_string(&sham_req).unwrap()).unwrap();
 
@@ -401,5 +412,7 @@ fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
     run_compile_garak_subcommand(&sham_req_in, Some(&sham_req_out), &CompileGarakCliOverrides::default(), false, &mut sham_stdout).unwrap();
     let sham_audit: GarakShamC1Audit = serde_json::from_slice(&sham_stdout).unwrap();
     assert!(sham_audit.gate_and_up_bit_identical);
+    assert_eq!(sham_audit.guard_within_threshold, Some(true));
+    assert!(sham_audit.guard_bg_max <= 0.25);
     assert!(sham_req_out.exists());
 }

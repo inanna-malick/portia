@@ -51,14 +51,14 @@ pub use numerics::gqa_eval::{
 pub use numerics::qwen_checkpoint::{
     extract_compiler_weight_geometry_from_checkpoint, extract_compiler_weight_geometry_with_options,
     CheckpointGeometryOptions, ExtractedAntiEchoSlice, ExtractedCompilerWeightGeometry,
-    Qwen35CheckpointConfig, QWEN35_NATURAL_TOKENIZER_LEN,
+    LayerExtractionScope, Qwen35CheckpointConfig, QWEN35_NATURAL_TOKENIZER_LEN,
 };
 pub use numerics::safetensors_io::{
     compute_deltanet_wz_head_means, find_latest_hf_snapshot, inspect_safetensor_matrix_2d_shape,
     load_optional_safetensor_f64, load_qwen35_deltanet_layer, load_qwen35_downstream_swiglu_block,
     load_qwen35_gqa_pointer_layer, load_qwen35_rmsnorm_scale_1p, load_safetensor_f64,
     load_safetensor_matrix_2d, load_selective_bf16_rows, load_w_u_top_singular_subspace,
-    stream_safetensor_2d_chunks_f64,
+    resolve_hf_hub_cache_root, stream_safetensor_2d_chunks_f64,
 };
 pub use numerics::{
     apply_qwen35_rmsnorm_1p_weight, qwen35_rmsnorm_1p_scale, rms_norm_qwen35_1p,

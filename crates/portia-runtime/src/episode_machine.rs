@@ -65,6 +65,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
     #[must_use]
     pub fn spans(&self) -> &[EpisodeWireSpan] { &self.spans }
     #[must_use]
+    pub const fn max_turns(&self) -> usize { self.config.max_turns }
+    pub fn set_max_turns(&mut self, max_turns: usize) { self.config.max_turns = max_turns.max(1); }
+    #[must_use]
     pub const fn cycle_detector(&self) -> &TurnCycleDetector { &self.cycles }
     #[must_use]
     pub const fn is_awaiting_ask(&self) -> bool { matches!(self.phase, EpisodePhase::SuspendedAsk { .. }) }

@@ -3,11 +3,12 @@
 
 use crate::mount_state::{is_unpatched_base_cartridge_sentinel, MountedCartridgeState};
 use crate::stdio_client::StdioQwenWorkerClient;
-use crate::stdio_pipes::{apply_runtime_ld_library_path, load_manifest_mode_grammars_and_banks};
+use crate::stdio_pipes::apply_runtime_ld_library_path;
 use anyhow::Result;
 use portia_compiler::model_identity::{
-    default_cartridge_filename, inspect_runtime_provenance, normalize_model_identifier,
-    resolve_model_family, ModelIdentityError, RuntimeProvenance, WorkerLaunchOptions,
+    default_cartridge_filename, inspect_runtime_provenance_and_manifest,
+    normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance,
+    WorkerLaunchOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -177,13 +178,12 @@ pub fn resolve_default_worker_argv(
     resolve_worker_argv_with_options(model, cartridge, &WorkerLaunchOptions::default())
 }
 
-fn resolve_worker_argv_with_options(
-    model: &str,
-    cartridge: Option<&Path>,
+fn build_worker_argv_with_resolved(
+    roots: &[PathBuf],
+    normalized_model: String,
+    resolved_cart: &Path,
     options: &WorkerLaunchOptions,
-) -> Result<(String, Vec<String>)> {
-    let roots = candidate_asset_roots();
-    let normalized_model = normalize_model_identifier(model);
+) -> (String, Vec<String>) {
     let python_bin = std::env::var("PORTIA_PYTHON")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -196,7 +196,6 @@ fn resolve_worker_argv_with_options(
         .map(PathBuf::from)
         .or_else(|| roots.iter().map(|r| r.join("scripts/portia_qwen_stdio_worker.py")).find(|p| p.is_file()))
         .unwrap_or_else(|| PathBuf::from("scripts/portia_qwen_stdio_worker.py"));
-    let resolved_cart = resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
     let mut args = vec![
         worker_script.to_string_lossy().into_owned(),
         "--model-path".into(),
@@ -210,7 +209,18 @@ fn resolve_worker_argv_with_options(
     if options.allow_cartridge_model_mismatch {
         args.push("--allow-cartridge-model-mismatch".into());
     }
-    Ok((python_bin, args))
+    (python_bin, args)
+}
+
+fn resolve_worker_argv_with_options(
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &WorkerLaunchOptions,
+) -> Result<(String, Vec<String>)> {
+    let roots = candidate_asset_roots();
+    let normalized_model = normalize_model_identifier(model);
+    let resolved_cart = resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
+    Ok(build_worker_argv_with_resolved(&roots, normalized_model, &resolved_cart, options))
 }
 
 pub fn resolve_default_worker_command(model: &str, cartridge: Option<&Path>) -> Result<String> {
@@ -235,22 +245,23 @@ impl StdioQwenWorkerClient {
         let roots = candidate_asset_roots();
         let preflight_cart =
             resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
-        let provenance = inspect_runtime_provenance(model, &preflight_cart, options)?;
+        let (provenance, parsed_manifest) =
+            inspect_runtime_provenance_and_manifest(model, &preflight_cart, options)?;
         ensure_pinned_worker_venv_if_needed();
-        let (python_bin, args) = resolve_worker_argv_with_options(model, cartridge, options)?;
+        let (python_bin, args) = build_worker_argv_with_resolved(
+            &roots,
+            normalize_model_identifier(model),
+            &preflight_cart,
+            options,
+        );
         let unpatched_base_trunk = is_unpatched_base_cartridge_sentinel(&preflight_cart);
-        let mut manifest_mode_grammars = BTreeMap::new();
-        let mut manifest_available_banks = BTreeSet::new();
-        if let Some(idx) = args.iter().position(|a| a == "--cartridge-json") {
-            if let Some(cart_arg) = args.get(idx + 1) {
-                let cart_path = Path::new(cart_arg);
-                if !is_unpatched_base_cartridge_sentinel(cart_path) && cart_path.is_file() {
-                    let (grammars, banks) = load_manifest_mode_grammars_and_banks(cart_path)?;
-                    manifest_mode_grammars = grammars;
-                    manifest_available_banks = banks;
-                }
+        let (manifest_mode_grammars, manifest_available_banks) = match parsed_manifest {
+            Some(bundle) => {
+                let banks = bundle.banks.keys().map(|k| k.bank()).collect();
+                (bundle.mode_grammars, banks)
             }
-        }
+            None => (BTreeMap::new(), BTreeSet::new()),
+        };
         let mounted_cartridge = if unpatched_base_trunk {
             MountedCartridgeState::UnpatchedBaseTrunk
         } else {
@@ -321,6 +332,8 @@ pub fn spawn_configured_worker(
             if let Some(path) = &options.trace_jsonl {
                 worker.set_trace_jsonl(path)?;
             }
+            let _ = worker.try_handshake_runtime_metadata(model)?;
+            worker.trace_record(serde_json::json!({"event": "worker_ready"}))?;
             Ok(worker)
         } else {
             let mut worker =

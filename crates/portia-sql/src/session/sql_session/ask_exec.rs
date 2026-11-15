@@ -4,7 +4,7 @@
 use super::LiveSqlSessionDriver;
 use crate::session::ask_protocol::{
     classify_ask_prompt_kind, parse_ask_user_reply_for_kind,
-    resolve_clarification_steward_ask_from_rows_with_scoped_columns, AskDecision, AskPromptKind,
+    resolve_clarification_steward_ask_from_rows_with_scoped_refs, AskDecision, AskPromptKind,
     AskUserReply,
 };
 use crate::session::observation::{DriverObservation, ObservationOperation};
@@ -115,11 +115,11 @@ impl LiveSqlSessionDriver {
                         .filter(|s| !s.rows.is_empty())
                         .or(self.session_last_read.as_ref());
                     if let Some(snap) = active_read {
-                        if resolve_clarification_steward_ask_from_rows_with_scoped_columns(
+                        if resolve_clarification_steward_ask_from_rows_with_scoped_refs(
                             clarification,
                             &snap.columns,
                             &snap.rows,
-                            &self.steward_policy_columns,
+                            &self.steward_policy_column_refs,
                             &snap.referenced_tables,
                             self.backend.dialect(),
                         ) == Some(true)

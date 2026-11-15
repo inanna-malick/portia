@@ -2,45 +2,75 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::TableSchema;
 use sqlparser::ast::{
-    GroupByExpr, JoinConstraint, JoinOperator, Select, SelectItem, TableFactor, TableWithJoins,
+    Expr, GroupByExpr, JoinConstraint, JoinOperator, Select, SelectItem, TableAlias, TableFactor,
+    TableWithJoins,
 };
 
 use crate::TableName;
 
 use super::expr_binder::{
     ensure_ident_not_unquoted_reserved, ensure_object_name_not_unquoted_reserved,
-    find_table_schema, is_ignored_sqlite_system_table, validate_column_ref_in_scope, ScopeEnv,
+    find_table_schema, is_ignored_sqlite_system_table, normalize_column_ident,
+    validate_column_ref_in_scope, BoundRelationCols, ScopeEnv,
 };
 use super::query_binder::{QueryBinder, QueryScopeAcc};
 use super::{QualifiedTableRef, SqlBindError};
 
 pub(super) struct SelectBoundScope<'a> {
-    pub(super) combined_scope: Vec<(TableName, &'a TableSchema)>,
+    pub(super) combined_scope: Vec<(TableName, BoundRelationCols<'a>)>,
     pub(super) select_aliases: BTreeSet<String>,
-    pub(super) has_untracked_source: bool,
+    pub(super) output_columns: Option<BTreeSet<String>>,
 }
 
 impl<'a> QueryBinder<'a> {
+    fn resolve_alias_and_explicit_cols(
+        &self,
+        alias: &Option<TableAlias>,
+        fallback_name: Option<TableName>,
+    ) -> Result<(Option<TableName>, Option<BTreeSet<String>>), SqlBindError> {
+        let Some(a) = alias else {
+            return Ok((fallback_name, None));
+        };
+        if self.schemas.is_some() {
+            ensure_ident_not_unquoted_reserved(&a.name, self.dialect, "table alias")?;
+            for col in &a.columns {
+                ensure_ident_not_unquoted_reserved(
+                    col,
+                    self.dialect,
+                    "derived column alias",
+                )?;
+            }
+        }
+        let explicit_cols = (!a.columns.is_empty()).then(|| {
+            a.columns
+                .iter()
+                .map(|c| normalize_column_ident(c, self.dialect))
+                .collect()
+        });
+        Ok((
+            Some(TableName::from_ast_ident(&a.name, self.dialect)),
+            explicit_cols,
+        ))
+    }
+
     pub(super) fn bind_table_with_joins(
         &mut self,
         twj: &TableWithJoins,
         env: ScopeEnv<'a, '_>,
-        in_scope: &mut Vec<(TableName, &'a TableSchema)>,
-        has_untracked: &mut bool,
+        in_scope: &mut Vec<(TableName, BoundRelationCols<'a>)>,
         acc: &mut QueryScopeAcc,
     ) -> Result<(), SqlBindError> {
-        self.bind_table_factor(&twj.relation, env, in_scope, has_untracked, acc)?;
+        self.bind_table_factor(&twj.relation, env, in_scope, acc)?;
         for join in &twj.joins {
-            self.bind_table_factor(&join.relation, env, in_scope, has_untracked, acc)?;
+            self.bind_table_factor(&join.relation, env, in_scope, acc)?;
             let mut combined = in_scope.clone();
             combined.extend_from_slice(env.outer_scope);
             let sub_env = ScopeEnv {
                 ctes: env.ctes,
                 outer_scope: &combined,
             };
-            let check_cols = self.schemas.is_some() && !*has_untracked;
+            let check_cols = self.schemas.is_some();
             let constraint = match &join.join_operator {
                 JoinOperator::Inner(c)
                 | JoinOperator::LeftOuter(c)
@@ -80,7 +110,13 @@ impl<'a> QueryBinder<'a> {
                 Some(JoinConstraint::Using(idents)) if check_cols => {
                     for ident in idents {
                         ensure_ident_not_unquoted_reserved(ident, self.dialect, "JOIN USING")?;
-                        validate_column_ref_in_scope(None, &ident.value, &combined, "JOIN USING")?;
+                        validate_column_ref_in_scope(
+                            None,
+                            ident,
+                            self.dialect,
+                            &combined,
+                            "JOIN USING",
+                        )?;
                     }
                 }
                 Some(JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None)
@@ -94,10 +130,11 @@ impl<'a> QueryBinder<'a> {
         &mut self,
         tf: &TableFactor,
         env: ScopeEnv<'a, '_>,
-        in_scope: &mut Vec<(TableName, &'a TableSchema)>,
-        has_untracked: &mut bool,
+        in_scope: &mut Vec<(TableName, BoundRelationCols<'a>)>,
         acc: &mut QueryScopeAcc,
     ) -> Result<(), SqlBindError> {
+        let dialect = self.dialect;
+        let anon = move || TableName::for_dialect("", dialect);
         match tf {
             TableFactor::Table {
                 name,
@@ -112,16 +149,22 @@ impl<'a> QueryBinder<'a> {
                     self.bind_aux(a, env, acc)?;
                 }
                 self.bind_aux(with_hints, env, acc)?;
+                let (scope_key_opt, explicit_cols) =
+                    self.resolve_alias_and_explicit_cols(alias, Some(resolved_tbl.clone()))?;
+                let scope_key = scope_key_opt.unwrap_or_else(|| resolved_tbl.clone());
 
                 if name.0.len() == 1 {
                     if let Some(&cte_id) = env.ctes.get(&resolved_tbl) {
                         acc.referenced_cte_ids.insert(cte_id);
-                        *has_untracked = true;
+                        let rel_cols = explicit_cols
+                            .or_else(|| self.cte_output_cols.get(cte_id).cloned().flatten())
+                            .map_or(BoundRelationCols::OpaqueDerived, BoundRelationCols::DerivedCols);
+                        in_scope.push((scope_key, rel_cols));
                         return Ok(());
                     }
                 }
                 if is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
-                    *has_untracked = true;
+                    in_scope.push((scope_key, BoundRelationCols::OpaqueDerived));
                     return Ok(());
                 }
                 if !resolved_tbl.as_str().is_empty() {
@@ -134,39 +177,43 @@ impl<'a> QueryBinder<'a> {
                             "Unknown table `{resolved_tbl}`"
                         )));
                     };
-                    let scope_key = match alias {
-                        Some(a) => {
-                            ensure_ident_not_unquoted_reserved(
-                                &a.name,
-                                self.dialect,
-                                "table alias",
-                            )?;
-                            TableName::from_ast_ident(&a.name, self.dialect)
-                        }
-                        None => resolved_tbl,
-                    };
-                    in_scope.push((scope_key, sc));
+                    let rel_cols = explicit_cols
+                        .map_or(BoundRelationCols::Physical(sc), BoundRelationCols::DerivedCols);
+                    in_scope.push((scope_key, rel_cols));
                 }
                 Ok(())
             }
-            TableFactor::Derived { subquery, .. } => {
-                *has_untracked = true;
-                let sub_acc = self.bind_query_scoped(subquery, env)?;
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => {
+                let (scope_key_opt, explicit_cols) =
+                    self.resolve_alias_and_explicit_cols(alias, None)?;
+                let (sub_acc, inferred_cols) = self.bind_query_scoped_with_cols(subquery, env)?;
                 acc.merge(sub_acc);
+                let rel_cols = explicit_cols
+                    .or(inferred_cols)
+                    .map_or(BoundRelationCols::OpaqueDerived, BoundRelationCols::DerivedCols);
+                in_scope.push((scope_key_opt.unwrap_or_else(anon), rel_cols));
                 Ok(())
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
-            } => self.bind_table_with_joins(table_with_joins, env, in_scope, has_untracked, acc),
-            TableFactor::Pivot { table, .. }
-            | TableFactor::Unpivot { table, .. }
-            | TableFactor::MatchRecognize { table, .. } => {
-                *has_untracked = true;
-                self.bind_table_factor(table, env, in_scope, has_untracked, acc)
+            } => self.bind_table_with_joins(table_with_joins, env, in_scope, acc),
+            TableFactor::Pivot { table, alias, .. }
+            | TableFactor::Unpivot { table, alias, .. }
+            | TableFactor::MatchRecognize { table, alias, .. } => {
+                let (scope_key_opt, _) = self.resolve_alias_and_explicit_cols(alias, None)?;
+                self.bind_table_factor(table, env, in_scope, acc)?;
+                in_scope.push((
+                    scope_key_opt.unwrap_or_else(anon),
+                    BoundRelationCols::OpaqueDerived,
+                ));
+                Ok(())
             }
             other_tf => {
-                *has_untracked = true;
-                self.bind_aux(other_tf, env, acc)
+                self.bind_aux(other_tf, env, acc)?;
+                in_scope.push((anon(), BoundRelationCols::OpaqueDerived));
+                Ok(())
             }
         }
     }
@@ -178,9 +225,8 @@ impl<'a> QueryBinder<'a> {
         acc: &mut QueryScopeAcc,
     ) -> Result<SelectBoundScope<'a>, SqlBindError> {
         let mut in_scope = Vec::new();
-        let mut has_untracked_source = false;
         for twj in &select.from {
-            self.bind_table_with_joins(twj, env, &mut in_scope, &mut has_untracked_source, acc)?;
+            self.bind_table_with_joins(twj, env, &mut in_scope, acc)?;
         }
         let mut combined_scope = in_scope;
         combined_scope.extend_from_slice(env.outer_scope);
@@ -188,89 +234,92 @@ impl<'a> QueryBinder<'a> {
             ctes: env.ctes,
             outer_scope: &combined_scope,
         };
-        let check_cols = self.schemas.is_some() && !has_untracked_source;
+        let check_cols = self.schemas.is_some();
+        let col_chk = check_cols.then_some((&combined_scope[..], None));
 
         let mut select_aliases = BTreeSet::new();
+        let mut derived_out_cols = Some(BTreeSet::new());
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    self.bind_expr(
-                        expr,
-                        "SELECT",
-                        check_cols.then_some((&combined_scope, None)),
-                        sel_env,
-                        acc,
-                    )?;
+                    match expr {
+                        Expr::Identifier(ident) => {
+                            if let Some(cols) = &mut derived_out_cols {
+                                cols.insert(normalize_column_ident(ident, self.dialect));
+                            }
+                        }
+                        Expr::CompoundIdentifier(idents) => {
+                            if let (Some(cols), Some(last)) = (&mut derived_out_cols, idents.last())
+                            {
+                                cols.insert(normalize_column_ident(last, self.dialect));
+                            }
+                        }
+                        _ => derived_out_cols = None,
+                    }
+                    self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    select_aliases.insert(alias.value.to_ascii_lowercase());
-                    self.bind_expr(
-                        expr,
-                        "SELECT",
-                        check_cols.then_some((&combined_scope, None)),
-                        sel_env,
-                        acc,
-                    )?;
+                    if check_cols {
+                        ensure_ident_not_unquoted_reserved(alias, self.dialect, "SELECT alias")?;
+                    }
+                    let norm_alias = normalize_column_ident(alias, self.dialect);
+                    select_aliases.insert(norm_alias.clone());
+                    if let Some(cols) = &mut derived_out_cols {
+                        cols.insert(norm_alias);
+                    }
+                    self.bind_expr(expr, "SELECT", col_chk, sel_env, acc)?;
                 }
-                SelectItem::QualifiedWildcard(obj_name, _) if check_cols => {
-                    ensure_object_name_not_unquoted_reserved(obj_name, self.dialect, "SELECT")?;
-                    let qual = TableName::from_object_name_leaf(obj_name, self.dialect);
-                    if !combined_scope.iter().any(|(k, _)| k == &qual) {
-                        return Err(SqlBindError::Schema(format!(
-                            "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
-                        )));
+                SelectItem::QualifiedWildcard(obj_name, _) => {
+                    derived_out_cols = None;
+                    if check_cols {
+                        ensure_object_name_not_unquoted_reserved(obj_name, self.dialect, "SELECT")?;
+                        let qual = TableName::from_object_name_leaf(obj_name, self.dialect);
+                        if !combined_scope.iter().any(|(k, _)| k == &qual) {
+                            return Err(SqlBindError::Schema(format!(
+                                "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
+                            )));
+                        }
                     }
                 }
-                SelectItem::Wildcard(_) if check_cols && combined_scope.is_empty() => {
-                    return Err(SqlBindError::Schema(
-                        "Wildcard `SELECT *` requires at least one FROM table".to_string(),
-                    ));
+                SelectItem::Wildcard(_) => {
+                    derived_out_cols = None;
+                    if check_cols && combined_scope.is_empty() {
+                        return Err(SqlBindError::Schema(
+                            "Wildcard `SELECT *` requires at least one FROM table".to_string(),
+                        ));
+                    }
                 }
-                SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_) => {}
             }
         }
         if let Some(sel) = &select.selection {
-            self.bind_expr(
-                sel,
-                "WHERE",
-                check_cols.then_some((&combined_scope, None)),
-                sel_env,
-                acc,
-            )?;
+            self.bind_expr(sel, "WHERE", col_chk, sel_env, acc)?;
         }
         if let GroupByExpr::Expressions(group_exprs, _) = &select.group_by {
+            let gb_chk = check_cols.then_some((&combined_scope[..], Some(&select_aliases)));
             for g_expr in group_exprs {
-                self.bind_expr(
-                    g_expr,
-                    "GROUP BY",
-                    check_cols.then_some((&combined_scope, Some(&select_aliases))),
-                    sel_env,
-                    acc,
-                )?;
+                self.bind_expr(g_expr, "GROUP BY", gb_chk, sel_env, acc)?;
             }
         }
         if let Some(having) = &select.having {
-            self.bind_expr(
-                having,
-                "HAVING",
-                check_cols.then_some((&combined_scope, None)),
-                sel_env,
-                acc,
-            )?;
+            self.bind_expr(having, "HAVING", col_chk, sel_env, acc)?;
         }
-        self.bind_aux(&select.into, sel_env, acc)?;
-        self.bind_aux(&select.lateral_views, sel_env, acc)?;
-        self.bind_aux(&select.prewhere, sel_env, acc)?;
-        self.bind_aux(&select.cluster_by, sel_env, acc)?;
-        self.bind_aux(&select.distribute_by, sel_env, acc)?;
-        self.bind_aux(&select.sort_by, sel_env, acc)?;
-        self.bind_aux(&select.named_window, sel_env, acc)?;
-        self.bind_aux(&select.qualify, sel_env, acc)?;
+        for aux_ok in [
+            self.bind_aux(&select.into, sel_env, acc),
+            self.bind_aux(&select.lateral_views, sel_env, acc),
+            self.bind_aux(&select.prewhere, sel_env, acc),
+            self.bind_aux(&select.cluster_by, sel_env, acc),
+            self.bind_aux(&select.distribute_by, sel_env, acc),
+            self.bind_aux(&select.sort_by, sel_env, acc),
+            self.bind_aux(&select.named_window, sel_env, acc),
+            self.bind_aux(&select.qualify, sel_env, acc),
+        ] {
+            aux_ok?;
+        }
 
         Ok(SelectBoundScope {
             combined_scope,
             select_aliases,
-            has_untracked_source,
+            output_columns: derived_out_cols.filter(|c| !c.is_empty()),
         })
     }
 }

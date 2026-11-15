@@ -188,10 +188,9 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
             let mut v_no = vec![0.0; d];
             let mut v_act = vec![0.0; d];
             for j in 0..d {
-                let no_c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j] + eff[&3783][j]) / 4.0;
+                let no_c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j]) / 3.0;
                 v_no[j] = eff[&2665][j] - 0.6 * eff[&9175][j] - 0.5 * eff[&332][j] - 0.3 * no_c;
-                let act_c =
-                    (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j] + eff[&3783][j]) / 5.0;
+                let act_c = (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j]) * 0.25;
                 v_act[j] = eff[&50821][j] - 0.5 * eff[&332][j] - 0.4 * act_c;
             }
             let vn = normalize_unit_vec(&v_no).ok_or_else(|| GarakSolverError::DegenerateDirection {

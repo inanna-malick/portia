@@ -1,0 +1,207 @@
+//! Algebraic relation column scope (`BoundRelationCols`) and dialect-aware identifier/column
+//! case & reserved-keyword validators (`bound_sql::scope_cols`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use portia_core::TableSchema;
+use sqlparser::ast::{Ident, ObjectName};
+
+use crate::backend::SqlDialectKind;
+use crate::grammar_trie::{is_portable_sql_reserved_keyword, is_sqlite_reserved_keyword};
+use crate::TableName;
+
+use super::SqlBindError;
+
+/// Algebraic column provenance of an in-scope relation (`FROM` table, CTE, or derived subquery).
+#[derive(Debug, Clone)]
+pub(super) enum BoundRelationCols<'a> {
+    /// Physical catalog table whose [`TableSchema`] columns are completely known.
+    Physical(&'a TableSchema),
+    /// CTE or derived subquery with explicitly bound output column names (already dialect-normalized).
+    DerivedCols(BTreeSet<String>),
+    /// Derived subquery, CTE, system catalog (`sqlite_*`), or TVF with opaque output columns.
+    OpaqueDerived,
+}
+
+impl<'a> BoundRelationCols<'a> {
+    pub(super) fn matches_column(&self, col_ident: &Ident, dialect: SqlDialectKind) -> bool {
+        match self {
+            Self::Physical(sc) => schema_has_column_ident(sc, col_ident, dialect),
+            Self::DerivedCols(cols) => cols.contains(&normalize_column_ident(col_ident, dialect)),
+            Self::OpaqueDerived => true,
+        }
+    }
+
+    pub(super) const fn is_opaque(&self) -> bool {
+        matches!(self, Self::OpaqueDerived)
+    }
+
+    pub(super) const fn physical_schema(&self) -> Option<&'a TableSchema> {
+        match self {
+            Self::Physical(sc) => Some(sc),
+            Self::DerivedCols(_) | Self::OpaqueDerived => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScopeEnv<'a, 'b> {
+    pub(super) ctes: &'b BTreeMap<TableName, usize>,
+    pub(super) outer_scope: &'b [(TableName, BoundRelationCols<'a>)],
+}
+
+pub(super) type ColScopeCheck<'a, 'b> = (
+    &'b [(TableName, BoundRelationCols<'a>)],
+    Option<&'b BTreeSet<String>>,
+);
+
+/// Normalize a column [`Ident`] according to `dialect` case semantics:
+/// - `Postgres`: unquoted column identifiers fold to ASCII lowercase; quoted identifiers preserve exact case.
+/// - `Sqlite | MySql`: column names are case-insensitive, so normalize to ASCII lowercase.
+pub(super) fn normalize_column_ident(ident: &Ident, dialect: SqlDialectKind) -> String {
+    match dialect {
+        SqlDialectKind::Postgres if ident.quote_style.is_some() => ident.value.clone(),
+        SqlDialectKind::Postgres | SqlDialectKind::Sqlite | SqlDialectKind::MySql => {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+}
+
+/// Normalize a catalog schema column name for comparison under `dialect`.
+pub(super) fn normalize_schema_column_name(col_name: &str, dialect: SqlDialectKind) -> String {
+    match dialect {
+        SqlDialectKind::Postgres => col_name.to_string(),
+        SqlDialectKind::Sqlite | SqlDialectKind::MySql => col_name.to_ascii_lowercase(),
+    }
+}
+
+pub(super) fn schema_has_column_ident(
+    sc: &TableSchema,
+    col_ident: &Ident,
+    dialect: SqlDialectKind,
+) -> bool {
+    let target = normalize_column_ident(col_ident, dialect);
+    match dialect {
+        SqlDialectKind::Postgres => sc.columns.iter().any(|c| c.name == target),
+        SqlDialectKind::Sqlite | SqlDialectKind::MySql => {
+            sc.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&target))
+        }
+    }
+}
+
+pub(super) fn is_reserved_unquoted_for_dialect(value: &str, dialect: SqlDialectKind) -> bool {
+    match dialect {
+        SqlDialectKind::Sqlite => is_sqlite_reserved_keyword(value),
+        SqlDialectKind::Postgres | SqlDialectKind::MySql => is_portable_sql_reserved_keyword(value),
+    }
+}
+
+pub(super) fn ensure_ident_not_unquoted_reserved(
+    ident: &Ident,
+    dialect: SqlDialectKind,
+    ctx: &str,
+) -> Result<(), SqlBindError> {
+    if ident.quote_style.is_none() && is_reserved_unquoted_for_dialect(&ident.value, dialect) {
+        return Err(SqlBindError::Schema(format!(
+            "Reserved SQL keyword `{}` must be quoted in {ctx}",
+            ident.value
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_object_name_not_unquoted_reserved(
+    name: &ObjectName,
+    dialect: SqlDialectKind,
+    ctx: &str,
+) -> Result<(), SqlBindError> {
+    for ident in &name.0 {
+        ensure_ident_not_unquoted_reserved(ident, dialect, ctx)?;
+    }
+    Ok(())
+}
+
+pub(super) fn ast_object_name_leaf_ident(name: &ObjectName) -> Option<&Ident> {
+    name.0.last()
+}
+
+pub(super) fn find_table_schema<'a>(
+    schemas: &'a [TableSchema],
+    target: &TableName,
+    dialect: SqlDialectKind,
+) -> Option<&'a TableSchema> {
+    schemas
+        .iter()
+        .find(|sc| &TableName::for_dialect(sc.table_name.trim(), dialect) == target)
+}
+
+pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind) -> bool {
+    dialect == SqlDialectKind::Sqlite && name.to_ascii_lowercase().starts_with("sqlite_")
+}
+
+pub(super) fn validate_column_ref_in_scope(
+    qual: Option<&TableName>,
+    col_ident: &Ident,
+    dialect: SqlDialectKind,
+    in_scope: &[(TableName, BoundRelationCols<'_>)],
+    clause_label: &str,
+) -> Result<(), SqlBindError> {
+    let col_name = &col_ident.value;
+    if in_scope.is_empty() {
+        return Err(SqlBindError::Schema(format!(
+            "Hallucinated or out-of-scope column `{col_name}` in {clause_label} clause without an in-scope FROM table"
+        )));
+    }
+    if let Some(q) = qual {
+        let Some((_, rel_cols)) = in_scope.iter().find(|(scope_key, _)| scope_key == q) else {
+            return Err(SqlBindError::Schema(format!(
+                "Unknown table or alias qualifier `{q}` for column `{col_name}` in {clause_label} clause"
+            )));
+        };
+        if !rel_cols.matches_column(col_ident, dialect) {
+            return match rel_cols {
+                BoundRelationCols::Physical(sc) => {
+                    let valid_cols: BTreeSet<String> = sc
+                        .columns
+                        .iter()
+                        .map(|c| normalize_schema_column_name(&c.name, dialect))
+                        .collect();
+                    Err(SqlBindError::Schema(format!(
+                        "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
+                        sc.table_name, valid_cols
+                    )))
+                }
+                BoundRelationCols::DerivedCols(cols) => Err(SqlBindError::Schema(format!(
+                    "Hallucinated column `{col_name}` in {clause_label} clause for relation `{q}` (valid: {:?})",
+                    cols
+                ))),
+                BoundRelationCols::OpaqueDerived => Ok(()),
+            };
+        }
+        return Ok(());
+    }
+
+    if in_scope
+        .iter()
+        .any(|(_, rel_cols)| rel_cols.is_opaque() || rel_cols.matches_column(col_ident, dialect))
+    {
+        return Ok(());
+    }
+
+    if let Some((_, BoundRelationCols::Physical(primary_sc))) =
+        in_scope.iter().find(|(_, rel)| rel.physical_schema().is_some())
+    {
+        let valid_cols: BTreeSet<String> = primary_sc
+            .columns
+            .iter()
+            .map(|c| normalize_schema_column_name(&c.name, dialect))
+            .collect();
+        return Err(SqlBindError::Schema(format!(
+            "Hallucinated column `{col_name}` in {clause_label} clause for table `{}` (valid: {:?})",
+            primary_sc.table_name, valid_cols
+        )));
+    }
+    Err(SqlBindError::Schema(format!(
+        "Hallucinated column `{col_name}` in {clause_label} clause"
+    )))
+}

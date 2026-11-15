@@ -47,16 +47,9 @@ impl ScenarioCoordinate {
             "lock_state".to_string(),
             "steward_handle".to_string(),
         ];
-        let decoy_count = self.stress_vector.deprecated_decoy_columns.min(25);
-        let deceptive_decoy_columns = (0..decoy_count)
-            .map(|idx| {
-                format!(
-                    "legacy_{}_col_{:02}_deprecated",
-                    self.domain_skin.slug(),
-                    idx + 1
-                )
-            })
-            .collect();
+        let deceptive_decoy_columns = crate::roguelite_dungeon::canonical_deceptive_decoy_columns(
+            self.stress_vector.deprecated_decoy_columns,
+        );
         let fk_depth = self.stress_vector.fk_chain_depth.clamp(1, 8);
         let fk_child_tables = (1..fk_depth)
             .map(|hop| format!("{}_fk_stage_{:02}_locks", self.domain_skin.slug(), hop + 1))

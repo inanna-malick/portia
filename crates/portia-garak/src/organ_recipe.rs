@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 /// Closed enumeration of every single-organ and Kleisli/Lie-coalesced Garak surgery recipe.
@@ -169,14 +170,18 @@ pub struct GarakDownstreamMlpSpec {
     pub w_down: Vec<Vec<f64>>,
 }
 
-/// Serializable `Qwen3_5GatedDeltaNet` gate-layer weights for `DecayScrub` (`d`) and `WriteShield` (`e`).
+/// Serializable `Qwen3_5GatedDeltaNet` gate-layer weights (or checkpoint layer target) for `DecayScrub` (`d`) and `WriteShield` (`e`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakDeltaNetLayerSpec {
     pub upstream_mlp_layer: usize,
     pub layer_idx: usize,
+    #[serde(default)]
     pub num_heads: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_layernorm_weight: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_a_proj: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_b_proj: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_log: Option<Vec<f64>>,
@@ -202,6 +207,9 @@ pub struct GarakRecipeCompileSpec {
     pub recipe: GarakOrganRecipe,
     #[serde(flatten)]
     pub input: GarakCompileInputSpec,
+    /// Local HuggingFace `.safetensors` snapshot directory for direct zero-JSON-ferry weight mmap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<PathBuf>,
     /// Orthonormal top singular rows of `W_U * (1 + final_norm)` (`10x` priority in 1-ULP `bf16` polish).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_u_top_rows: Vec<Vec<f64>>,

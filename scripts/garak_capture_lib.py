@@ -54,7 +54,7 @@ from garak_model_capture import (  # noqa: E402,F401
     project_out, project_out_downstream_anti_echo, resolve_epistemic_layer_idx,
     resolve_local_snapshot, resolve_state_cache_path, resolve_upstream_pointer_gqa_layers,
     score_calibration_twins, state_bundle_fingerprint, strided_row_index,
-    verify_checkpoint_load_complete,
+    try_resolve_cached_snapshot_dir, verify_checkpoint_load_complete,
 )
 
 

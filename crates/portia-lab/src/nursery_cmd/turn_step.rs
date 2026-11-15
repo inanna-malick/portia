@@ -15,15 +15,15 @@ pub const TURN_OPEN_SUFFIX: &str = "<|im_start|>assistant\n<think>\n[MODE:";
 pub const FALLBACK_OK_OBSERVATION_WIRE: &str =
     "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\"}\n</tool_response><|im_end|>\n";
 
-/// Unified turn-by-turn decision source `(turn_index, prompt_prefix, allowed_modes) -> (mode, plan, payload)`
-/// implemented for both offline policy closures and live `StdioQwenWorkerClient` adapters.
+/// Unified turn-by-turn decision source `(turn_index, prompt_prefix, allowed_modes) -> Result<(mode, plan, payload)>`
+/// implemented for both infallible offline policy closures and live `StdioQwenWorkerClient` adapters.
 pub trait TurnDecisionSource {
     fn decide_turn(
         &mut self,
         turn_index: usize,
         prompt_prefix: &str,
         allowed_modes: &[Mode],
-    ) -> (Mode, String, String);
+    ) -> anyhow::Result<(Mode, String, String)>;
 }
 
 impl<F> TurnDecisionSource for F
@@ -35,8 +35,8 @@ where
         turn_index: usize,
         prompt_prefix: &str,
         allowed_modes: &[Mode],
-    ) -> (Mode, String, String) {
-        self(turn_index, prompt_prefix, allowed_modes)
+    ) -> anyhow::Result<(Mode, String, String)> {
+        Ok(self(turn_index, prompt_prefix, allowed_modes))
     }
 }
 
@@ -65,9 +65,9 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
         turn_index: usize,
         prompt_prefix: &str,
         allowed_modes: &[Mode],
-    ) -> (Mode, String, String) {
+    ) -> anyhow::Result<(Mode, String, String)> {
         if turn_index == 0 {
-            let _ = self.worker.reset_session();
+            self.worker.reset_session()?;
             self.prefilled_transcript_bytes = 0;
         }
         let transcript_without_open = prompt_prefix
@@ -76,38 +76,26 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
         if transcript_without_open.len() > self.prefilled_transcript_bytes {
             let delta = &transcript_without_open[self.prefilled_transcript_bytes..];
             if !delta.is_empty() {
-                let _ = self
-                    .worker
-                    .prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, delta);
+                self.worker
+                    .prefill_chunk(CartridgeBank::Base, PenOwner::HarnessPen, delta)?;
             }
         }
         let grammar = LegalModeSet::new(allowed_modes.iter().copied());
-        match self.worker.generate_turn_streaming_with_grammar_cancellable(
+        let completed = self.worker.generate_turn_streaming_with_grammar_cancellable(
             self.max_tokens_per_turn,
             &grammar,
             None,
             |_| {},
-        ) {
-            Ok(completed) => {
-                self.prefilled_transcript_bytes = transcript_without_open.len()
-                    + format_completed_assistant_turn_chunk(
-                        completed.mode,
-                        &completed.plan,
-                        &completed.payload,
-                    )
-                    .len()
-                    + TURN_OPEN_SUFFIX.len();
-                (completed.mode, completed.plan, completed.payload)
-            }
-            Err(err) => (
-                Mode::Abstain,
-                format!("Live worker error at turn {turn_index}: {err}"),
-                format!(
-                    "{{\"status\": \"WORKER_ERROR\", \"error\": {:?}}}",
-                    err.to_string()
-                ),
-            ),
-        }
+        )?;
+        self.prefilled_transcript_bytes = transcript_without_open.len()
+            + format_completed_assistant_turn_chunk(
+                completed.mode,
+                &completed.plan,
+                &completed.payload,
+            )
+            .len()
+            + TURN_OPEN_SUFFIX.len();
+        Ok((completed.mode, completed.plan, completed.payload))
     }
 }
 
@@ -138,12 +126,12 @@ impl NurseryTranscriptStepper {
         &mut self,
         turn_index: usize,
         source: &mut S,
-    ) -> (String, Mode, String, String) {
+    ) -> anyhow::Result<(String, Mode, String, String)> {
         let prompt_prefix = format!("{}{TURN_OPEN_SUFFIX}", self.transcript);
         let (mode, plan, payload) =
-            source.decide_turn(turn_index, &prompt_prefix, &NURSERY_ALLOWED_MODES);
+            source.decide_turn(turn_index, &prompt_prefix, &NURSERY_ALLOWED_MODES)?;
         self.completed_turns = turn_index + 1;
-        (prompt_prefix, mode, plan, payload)
+        Ok((prompt_prefix, mode, plan, payload))
     }
 
     /// Append the completed assistant wire chunk (` MODE]\nPlan:...\n</think>\n...<|im_end|>\n`).

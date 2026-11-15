@@ -196,6 +196,12 @@ pub enum Commands {
         include_banks: Vec<String>,
         #[arg(long, default_value_t = false)]
         copy_unmodified_shards: bool,
+        #[arg(long, default_value_t = false)]
+        static_only: bool,
+        #[arg(long)]
+        model_family: Option<String>,
+        #[arg(long, default_value_t = false)]
+        allow_cartridge_model_mismatch: bool,
     },
     /// Verify a serialized JSON `PenSpanRecord` schedule against the Single-Pen handoff invariant.
     #[command(name = "verify-schedule")]

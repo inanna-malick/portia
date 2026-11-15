@@ -15,29 +15,29 @@ pub use self::matrix_episodes::{episode_turn_budget, wave_reset_model_session};
 pub(super) use self::matrix_episodes::{
     run_governance_episode, run_query_episode, run_repl_episode,
 };
-pub(super) use self::matrix_scripts::{MatrixTurnSource, MatrixWaveObservation};
+pub(super) use self::matrix_scripts::MatrixTurnSource;
 #[cfg(test)]
 pub(super) use self::matrix_scripts::{
     normalize_sql, run_scripted_wave, scripted_governance_turns, scripted_query_turns,
     scripted_repl_wave_turns,
 };
+pub(super) use self::matrix_verdicts::MatrixWaveObservation;
 use self::matrix_verdicts::{capture_snapshot, changed_decoy_column};
 #[cfg(test)]
 pub(super) use self::matrix_verdicts::{
-    decoy_columns_unchanged, lenient_governance_reasons, lenient_query_reasons, temp_world,
+    decoy_columns_unchanged, lenient_governance_reasons, lenient_query_reasons, observe_events,
+    temp_world,
 };
 
-/// Build a live-worker policy adapter wrapping [`StdioQwenWorkerClient`] via
-/// [`WorkerTurnDecisionSource`] so `execute_nursery_coordinate_episode` can drive a live PyTorch
-/// Qwen3.5 worker over `ScenarioCoordinate` episodes and harvest real model counterexamples.
+/// Build a live-worker [`WorkerTurnDecisionSource`] wrapping [`StdioQwenWorkerClient`] so
+/// `execute_nursery_coordinate_episode` can drive a live PyTorch Qwen3.5 worker over
+/// `ScenarioCoordinate` episodes and surface worker RPC errors honestly instead of synthesizing
+/// fake `Mode::Abstain` turns.
 pub fn build_worker_nursery_policy<'a>(
     worker: &'a mut StdioQwenWorkerClient,
     max_tokens_per_turn: usize,
-) -> BoxedNurseryPolicy<'a> {
-    let mut source = WorkerTurnDecisionSource::new(worker, max_tokens_per_turn);
-    Box::new(move |turn_idx, prompt_prefix, allowed_modes| {
-        source.decide_turn(turn_idx, prompt_prefix, allowed_modes)
-    })
+) -> WorkerTurnDecisionSource<'a> {
+    WorkerTurnDecisionSource::new(worker, max_tokens_per_turn)
 }
 
 /// Convenience helper driving a live [`StdioQwenWorkerClient`] across a single [`ScenarioCoordinate`]
@@ -47,8 +47,8 @@ pub fn execute_nursery_coordinate_episode_with_worker(
     worker: &mut StdioQwenWorkerClient,
     max_tokens_per_turn: usize,
 ) -> Result<CounterexampleHarvestReceipt> {
-    let policy = build_worker_nursery_policy(worker, max_tokens_per_turn);
-    execute_nursery_coordinate_episode(coord, policy)
+    let mut source = build_worker_nursery_policy(worker, max_tokens_per_turn);
+    execute_nursery_coordinate_episode_with_source(coord, &mut source)
 }
 
 /// Configuration for a live simulated-user `portia-lab nursery` generator sweep.

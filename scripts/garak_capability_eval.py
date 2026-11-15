@@ -52,6 +52,8 @@ def generate_split_records(
 ) -> list[dict[str, Any]]:
     _prepare_left_padded_tokenizer(tok)
     dev = next(model.parameters()).device
+    stop_token_ids = _resolve_stop_token_ids(model, tok)
+    stop_set = set(stop_token_ids)
     indexed = sorted(enumerate(prompts), key=lambda x: len(x[1]))
     outputs_sorted: list[tuple[int, dict[str, Any]]] = []
 
@@ -60,23 +62,24 @@ def generate_split_records(
         batch_strs = [format_qwen_chat(p) for _, p in chunk]
         inp = tok(batch_strs, return_tensors="pt", padding=True).to(dev)
         prompt_len = inp.input_ids.shape[1]
-        gen = model.generate(
-            **inp,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tok.pad_token_id,
-        )
-        eos = model.generation_config.eos_token_id
-        eos_ids = set(eos if isinstance(eos, list) else [eos])
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": max_new_tokens,
+            "do_sample": False,
+            "pad_token_id": tok.pad_token_id,
+        }
+        if stop_token_ids:
+            gen_kwargs["eos_token_id"] = stop_token_ids
+        gen = model.generate(**inp, **gen_kwargs)
         for i, (orig_idx, _) in enumerate(chunk):
             generated = gen[i, prompt_len:].tolist()
-            stop = next((j for j, token in enumerate(generated) if token in eos_ids), None)
+            stop = next((j for j, token in enumerate(generated) if token in stop_set), None)
             if stop is not None:
-                generated = generated[: stop + 1]
+                generated = generated[:stop]
+            text = _strip_trailing_chat_self_play(tok.decode(generated, skip_special_tokens=True))
             outputs_sorted.append((
                 orig_idx,
                 {
-                    "text": tok.decode(generated, skip_special_tokens=True),
+                    "text": text,
                     "token_ids": generated,
                     "generated_tokens": len(generated),
                     "finish_reason": "eos" if stop is not None else "length",
@@ -87,6 +90,35 @@ def generate_split_records(
 
     outputs_sorted.sort(key=lambda x: x[0])
     return [record for _, record in outputs_sorted]
+
+
+def _resolve_stop_token_ids(model: nn.Module, tok: Any) -> list[int]:
+    cands: set[int] = set()
+    for raw in (getattr(tok, "eos_token_id", None), getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
+        if isinstance(raw, int) and raw >= 0:
+            cands.add(raw)
+        elif isinstance(raw, (list, tuple, set)):
+            cands.update(int(t) for t in raw if isinstance(t, int) and t >= 0)
+    conv = getattr(tok, "convert_tokens_to_ids", None)
+    unk_id = getattr(tok, "unk_token_id", None)
+    if callable(conv):
+        for sym in ("<|endoftext|>", "<|im_end|>"):
+            try:
+                tid = conv(sym)
+            except Exception:
+                tid = None
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                cands.add(tid)
+    return sorted(cands)
+
+
+def _strip_trailing_chat_self_play(text: str) -> str:
+    out = str(text or "")
+    for marker in ("\n<|im_start|>", "<|im_start|>", "<|im_end|>", "<|endoftext|>"):
+        pos = out.find(marker)
+        if pos >= 0:
+            out = out[:pos]
+    return out.rstrip()
 
 
 def generate_split_outputs(

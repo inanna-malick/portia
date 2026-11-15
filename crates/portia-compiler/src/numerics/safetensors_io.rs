@@ -5,39 +5,17 @@
 //! [`OrthonormalSubspace`], applying Qwen3.5's `(1.0 + norm_weight)` RMSNorm convention in one place.
 
 use crate::error::V2CompilerError;
+pub use crate::numerics::hf_cache::{
+    find_latest_hf_snapshot, is_valid_hf_snapshot_dir, resolve_hf_hub_cache_root,
+    resolve_hf_snapshot_in_cache_root,
+};
 pub use crate::numerics::safetensors_rows::{
     inspect_safetensor_matrix_2d_shape, load_selective_bf16_rows, stream_safetensor_2d_chunks_f64,
 };
 pub use crate::numerics::wu_svd::load_w_u_top_singular_subspace;
 use crate::numerics::{qwen35_rmsnorm_1p_scale, StateMatrix};
 use safetensors_surgeon::{read_checkpoint_tensor_f64, SurgeonError};
-use std::path::{Path, PathBuf};
-
-/// Locate the latest cached HuggingFace snapshot directory under `~/.cache/huggingface/hub/<repo_dir_name>/snapshots`.
-///
-/// Accepts either HuggingFace cache directory names (`"models--Qwen--Qwen3.5-0.8B-Base"`) or
-/// canonical repository IDs (`"Qwen/Qwen3.5-0.8B-Base"`).
-#[must_use]
-pub fn find_latest_hf_snapshot(repo_dir_name: &str) -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let hub_dir = if repo_dir_name.starts_with("models--") {
-        repo_dir_name.to_string()
-    } else if let Some((org, repo)) = repo_dir_name.split_once('/') {
-        format!("models--{org}--{repo}")
-    } else {
-        repo_dir_name.to_string()
-    };
-    let snaps = PathBuf::from(home)
-        .join(".cache/huggingface/hub")
-        .join(hub_dir)
-        .join("snapshots");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(snaps)
-        .ok()?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
-    dirs.sort();
-    dirs.pop()
-}
+use std::path::Path;
 
 pub(crate) fn candidate_tensor_names(tensor_name: &str) -> Vec<String> {
     let mut out = vec![tensor_name.to_string()];

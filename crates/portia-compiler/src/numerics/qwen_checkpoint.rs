@@ -7,7 +7,7 @@ use crate::error::V2CompilerError;
 use crate::lowering::ModelGeometryTables;
 use crate::numerics::qwen_config::select_anti_echo_slice;
 pub use crate::numerics::qwen_config::{
-    CheckpointGeometryOptions, ExtractedAntiEchoSlice, Qwen35CheckpointConfig,
+    CheckpointGeometryOptions, ExtractedAntiEchoSlice, LayerExtractionScope, Qwen35CheckpointConfig,
     QWEN35_NATURAL_TOKENIZER_LEN,
 };
 use crate::numerics::safetensors_io::{
@@ -213,49 +213,74 @@ pub fn extract_compiler_weight_geometry_with_options(
     let mut gqa_layers = BTreeMap::new();
     let mut deltanet_layers = BTreeMap::new();
     let has_typed_schedule = config.layer_types.len() == num_hidden_layers;
-    if let Some(explicit_gqa) = opts.gqa_layers {
-        for &l in explicit_gqa {
-            gqa_layers.insert(
-                l,
-                load_qwen35_gqa_pointer_layer(checkpoint_dir, l, config.partial_rotary_factor)?,
-            );
-        }
-    } else if has_typed_schedule {
-        for l in 1..num_hidden_layers {
-            if config.layer_types[l] == "full_attention" {
+    match &opts.gqa_layers {
+        LayerExtractionScope::None => {}
+        LayerExtractionScope::Explicit(explicit_gqa) => {
+            for &l in explicit_gqa {
                 gqa_layers.insert(
                     l,
-                    load_qwen35_gqa_pointer_layer(checkpoint_dir, l, config.partial_rotary_factor)?,
+                    load_qwen35_gqa_pointer_layer(
+                        checkpoint_dir,
+                        l,
+                        config.partial_rotary_factor,
+                    )?,
                 );
             }
         }
-    } else {
-        for l in 1..num_hidden_layers {
-            let q_key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
-            if load_optional_safetensor_f64(checkpoint_dir, &q_key)?.is_some() {
-                gqa_layers.insert(
-                    l,
-                    load_qwen35_gqa_pointer_layer(checkpoint_dir, l, config.partial_rotary_factor)?,
-                );
+        LayerExtractionScope::AllScheduleLayers => {
+            if has_typed_schedule {
+                for l in 1..num_hidden_layers {
+                    if config.layer_types[l] == "full_attention" {
+                        gqa_layers.insert(
+                            l,
+                            load_qwen35_gqa_pointer_layer(
+                                checkpoint_dir,
+                                l,
+                                config.partial_rotary_factor,
+                            )?,
+                        );
+                    }
+                }
+            } else {
+                for l in 1..num_hidden_layers {
+                    let q_key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
+                    if load_optional_safetensor_f64(checkpoint_dir, &q_key)?.is_some() {
+                        gqa_layers.insert(
+                            l,
+                            load_qwen35_gqa_pointer_layer(
+                                checkpoint_dir,
+                                l,
+                                config.partial_rotary_factor,
+                            )?,
+                        );
+                    }
+                }
             }
         }
     }
 
-    if let Some(explicit_dn) = opts.deltanet_layers {
-        for &l in explicit_dn {
-            deltanet_layers.insert(l, load_qwen35_deltanet_layer(checkpoint_dir, l)?);
-        }
-    } else if has_typed_schedule {
-        for l in 1..num_hidden_layers {
-            if config.layer_types[l] == "linear_attention" {
+    match &opts.deltanet_layers {
+        LayerExtractionScope::None => {}
+        LayerExtractionScope::Explicit(explicit_dn) => {
+            for &l in explicit_dn {
                 deltanet_layers.insert(l, load_qwen35_deltanet_layer(checkpoint_dir, l)?);
             }
         }
-    } else {
-        for l in 1..num_hidden_layers {
-            let a_key = format!("model.language_model.layers.{l}.linear_attn.in_proj_a.weight");
-            if load_optional_safetensor_f64(checkpoint_dir, &a_key)?.is_some() {
-                deltanet_layers.insert(l, load_qwen35_deltanet_layer(checkpoint_dir, l)?);
+        LayerExtractionScope::AllScheduleLayers => {
+            if has_typed_schedule {
+                for l in 1..num_hidden_layers {
+                    if config.layer_types[l] == "linear_attention" {
+                        deltanet_layers.insert(l, load_qwen35_deltanet_layer(checkpoint_dir, l)?);
+                    }
+                }
+            } else {
+                for l in 1..num_hidden_layers {
+                    let a_key =
+                        format!("model.language_model.layers.{l}.linear_attn.in_proj_a.weight");
+                    if load_optional_safetensor_f64(checkpoint_dir, &a_key)?.is_some() {
+                        deltanet_layers.insert(l, load_qwen35_deltanet_layer(checkpoint_dir, l)?);
+                    }
+                }
             }
         }
     }
