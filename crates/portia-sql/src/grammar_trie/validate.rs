@@ -1,17 +1,12 @@
-//! Top-level statement (`PRAGMA`, `SELECT`, `UPDATE`, `INSERT`, `DELETE`) `sqlparser` AST
-//! validation against discovered [`TableSchema`]s.
+//! Top-level statement (`SHOW TABLES`, `DESCRIBE`, `SELECT`, `UPDATE`, `INSERT`, `DELETE`)
+//! `sqlparser` AST validation against discovered [`TableSchema`]s across SQLite, PostgreSQL, and MySQL.
 
 use std::collections::BTreeSet;
 
-use sqlparser::dialect::SQLiteDialect;
-
 use portia_core::TableSchema;
 
-use super::lark_specialize::is_sqlite_reserved_keyword;
-use super::tokenizer_scan::{
-    split_leading_ident, strip_ident_quotes, strip_pragma_table_info_prefix,
-    unescape_doubled_ident_body,
-};
+use crate::backend::SqlDialectKind;
+
 use super::validate_expr::{
     ast_object_name_leaf, ensure_ident_not_unquoted_reserved,
     ensure_object_name_not_unquoted_reserved, find_table_schema, validate_expr_refs_only,
@@ -19,45 +14,12 @@ use super::validate_expr::{
 };
 use super::validate_query::{collect_and_validate_table_factor, validate_query_ast};
 
-fn validate_pragma_table_info_sql(
-    trimmed: &str,
-    upper: &str,
-    schemas: &[TableSchema],
-) -> Result<(), String> {
-    if let Some(rest) = strip_pragma_table_info_prefix(trimmed, upper) {
-        let quote_ch = rest.trim_start().chars().next();
-        let is_quoted = matches!(quote_ch, Some('"' | '`' | '\'' | '['));
-        let (raw_tbl, after_tbl, _) = split_leading_ident(rest);
-        let tbl = match quote_ch {
-            Some(q @ ('"' | '`' | '\'')) => unescape_doubled_ident_body(raw_tbl, q),
-            _ => raw_tbl.to_string(),
-        };
-        if tbl.is_empty() {
-            return Err("Missing table identifier in PRAGMA table_info".to_string());
-        }
-        if !is_quoted && is_sqlite_reserved_keyword(&tbl) {
-            return Err(format!(
-                "Reserved SQLite keyword `{tbl}` must be quoted in PRAGMA table_info"
-            ));
-        }
-        let after_ws = after_tbl.trim_start();
-        if !after_ws.starts_with(')') {
-            return Err(format!(
-                "Expected closing `)` after table `{tbl}` in PRAGMA table_info"
-            ));
-        }
-        if !schemas.is_empty() && find_table_schema(schemas, &tbl).is_none() {
-            return Err(format!("Unknown table `{tbl}` in PRAGMA table_info"));
-        }
-    }
-    Ok(())
-}
-
-/// Validate a completed SQL statement against `schemas` via `sqlparser` AST inspection
-/// (verifying that referenced tables exist in `schemas`, every referenced `WHERE` / `SET` / `INSERT` /
-/// `SELECT` column belongs to the target table's `PRAGMA table_info` schema, and no column is
-/// assigned twice in `UPDATE ... SET`).
-pub fn validate_completed_sql_against_schemas(
+/// Validate a completed SQL statement against `schemas` under `dialect` (`Sqlite`, `Postgres`, or `MySql`),
+/// verifying that referenced tables exist in `schemas`, every referenced `WHERE` / `SET` / `INSERT` /
+/// `SELECT` column belongs to the target table's discovered schema, and no column is assigned twice
+/// in `UPDATE ... SET`. Raw `PRAGMA` and DDL statements are rejected outright.
+pub fn validate_completed_sql_against_schemas_for_dialect(
+    dialect: SqlDialectKind,
     sql: &str,
     schemas: &[TableSchema],
 ) -> Result<(), String> {
@@ -77,17 +39,17 @@ pub fn validate_completed_sql_against_schemas(
             }
         };
     }
-    if schemas.is_empty() {
-        return Ok(());
+
+    let parser_dialect = dialect.sqlparser_dialect();
+    let mut probe = sqlparser::parser::Parser::new(parser_dialect)
+        .try_with_sql(trimmed)
+        .map_err(|e| format!("SQL syntax error: {e}"))?;
+    while probe.consume_token(&sqlparser::tokenizer::Token::SemiColon) {}
+    if probe.parse_keyword(sqlparser::keywords::Keyword::PRAGMA) {
+        return Err("PRAGMA is not permitted; use SHOW TABLES or DESCRIBE".to_string());
     }
 
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("PRAGMA") {
-        return validate_pragma_table_info_sql(trimmed, &upper, schemas);
-    }
-
-    let dialect = SQLiteDialect {};
-    let stmts = sqlparser::parser::Parser::parse_sql(&dialect, trimmed)
+    let stmts = sqlparser::parser::Parser::parse_sql(parser_dialect, trimmed)
         .map_err(|e| format!("SQL syntax error: {e}"))?;
     if stmts.len() != 1 {
         return Err(format!(
@@ -96,21 +58,23 @@ pub fn validate_completed_sql_against_schemas(
         ));
     }
 
+    if schemas.is_empty() {
+        return match &stmts[0] {
+            sqlparser::ast::Statement::Query(_)
+            | sqlparser::ast::Statement::Update { .. }
+            | sqlparser::ast::Statement::Insert(_)
+            | sqlparser::ast::Statement::Delete(_) => Ok(()),
+            other => Err(format!(
+                "Unsupported non-DML SQL statement: {other:?}"
+            )),
+        };
+    }
+
     let empty_ctes = BTreeSet::new();
     match &stmts[0] {
-        sqlparser::ast::Statement::Pragma { name, value, .. } => {
-            if ast_object_name_leaf(name).eq_ignore_ascii_case("table_info") {
-                if let Some(v) = value {
-                    let raw = v.to_string();
-                    let tbl = strip_ident_quotes(&raw);
-                    if !tbl.is_empty() && find_table_schema(schemas, &tbl).is_none() {
-                        return Err(format!("Unknown table `{tbl}` in PRAGMA table_info"));
-                    }
-                }
-            }
-            Ok(())
+        sqlparser::ast::Statement::Query(query) => {
+            validate_query_ast(query, dialect, schemas, &empty_ctes)
         }
-        sqlparser::ast::Statement::Query(query) => validate_query_ast(query, schemas, &empty_ctes),
         sqlparser::ast::Statement::Update {
             table,
             assignments,
@@ -121,6 +85,7 @@ pub fn validate_completed_sql_against_schemas(
             let mut has_untracked = false;
             collect_and_validate_table_factor(
                 &table.relation,
+                dialect,
                 schemas,
                 &empty_ctes,
                 &mut in_scope,
@@ -144,12 +109,12 @@ pub fn validate_completed_sql_against_schemas(
             for assign in assignments {
                 let col_raw = match &assign.target {
                     sqlparser::ast::AssignmentTarget::ColumnName(obj_name) => {
-                        ensure_object_name_not_unquoted_reserved(obj_name, "SET")?;
+                        ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
                         ast_object_name_leaf(obj_name).to_ascii_lowercase()
                     }
                     sqlparser::ast::AssignmentTarget::Tuple(objs) => {
                         for o in objs {
-                            ensure_object_name_not_unquoted_reserved(o, "SET")?;
+                            ensure_object_name_not_unquoted_reserved(o, dialect, "SET")?;
                         }
                         objs.first()
                             .map(|o| ast_object_name_leaf(o).to_ascii_lowercase())
@@ -168,17 +133,17 @@ pub fn validate_completed_sql_against_schemas(
                         target_sc.table_name
                     ));
                 }
-                validate_expr_subqueries(&assign.value, schemas, &empty_ctes, &in_scope)?;
-                validate_expr_refs_only(&assign.value, &in_scope, None, "SET")?;
+                validate_expr_subqueries(&assign.value, dialect, schemas, &empty_ctes, &in_scope)?;
+                validate_expr_refs_only(&assign.value, dialect, &in_scope, None, "SET")?;
             }
             if let Some(sel) = selection {
-                validate_expr_subqueries(sel, schemas, &empty_ctes, &in_scope)?;
-                validate_expr_refs_only(sel, &in_scope, None, "WHERE")?;
+                validate_expr_subqueries(sel, dialect, schemas, &empty_ctes, &in_scope)?;
+                validate_expr_refs_only(sel, dialect, &in_scope, None, "WHERE")?;
             }
             Ok(())
         }
         sqlparser::ast::Statement::Insert(ins) => {
-            ensure_object_name_not_unquoted_reserved(&ins.table_name, "INSERT INTO")?;
+            ensure_object_name_not_unquoted_reserved(&ins.table_name, dialect, "INSERT INTO")?;
             let tbl_name = ast_object_name_leaf(&ins.table_name);
             let Some(target_sc) = find_table_schema(schemas, &tbl_name) else {
                 return Err(format!("Unknown table `{tbl_name}` in INSERT INTO"));
@@ -190,7 +155,7 @@ pub fn validate_completed_sql_against_schemas(
                 .collect();
             let mut seen_insert_cols = BTreeSet::new();
             for col_ident in &ins.columns {
-                ensure_ident_not_unquoted_reserved(col_ident, "INSERT INTO")?;
+                ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
                 let col_raw = col_ident.value.to_ascii_lowercase();
                 if !valid_cols.contains(&col_raw) {
                     return Err(format!(
@@ -206,7 +171,7 @@ pub fn validate_completed_sql_against_schemas(
                 }
             }
             if let Some(source) = &ins.source {
-                validate_query_ast(source, schemas, &empty_ctes)?;
+                validate_query_ast(source, dialect, schemas, &empty_ctes)?;
             }
             Ok(())
         }
@@ -219,6 +184,7 @@ pub fn validate_completed_sql_against_schemas(
                     for twj in list {
                         collect_and_validate_table_factor(
                             &twj.relation,
+                            dialect,
                             schemas,
                             &empty_ctes,
                             &mut in_scope,
@@ -228,11 +194,23 @@ pub fn validate_completed_sql_against_schemas(
                 }
             }
             if let Some(sel) = &del.selection {
-                validate_expr_subqueries(sel, schemas, &empty_ctes, &in_scope)?;
-                validate_expr_refs_only(sel, &in_scope, None, "WHERE")?;
+                validate_expr_subqueries(sel, dialect, schemas, &empty_ctes, &in_scope)?;
+                validate_expr_refs_only(sel, dialect, &in_scope, None, "WHERE")?;
             }
             Ok(())
         }
-        _ => Ok(()),
+        other => Err(format!(
+            "Unsupported non-DML SQL statement: {other:?}"
+        )),
     }
+}
+
+/// Validate a completed SQL statement against `schemas` (delegating to [`SqlDialectKind::Sqlite`]
+/// for backwards-compatible single-argument callers while rejecting `PRAGMA` and DDL).
+#[inline]
+pub fn validate_completed_sql_against_schemas(
+    sql: &str,
+    schemas: &[TableSchema],
+) -> Result<(), String> {
+    validate_completed_sql_against_schemas_for_dialect(SqlDialectKind::Sqlite, sql, schemas)
 }

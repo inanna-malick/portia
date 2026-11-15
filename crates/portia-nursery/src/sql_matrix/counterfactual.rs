@@ -23,10 +23,9 @@
 //!   a wrong-predicate count can never be corrected by one constant offset on all three worlds.
 
 use portia_core::domain::{LockState, PolicyState};
-use rusqlite::Connection;
 
 use super::replay_guard::turn_matching_cells_in;
-use super::world::{query_cells, MatrixWorld, WorldSpec, INTERLOCK_COLUMN, POLICY_COLUMN};
+use super::world::{execute_statement, query_cells, MatrixWorld, WorldConn, WorldSpec, INTERLOCK_COLUMN, POLICY_COLUMN};
 use super::SeedRows;
 
 /// Primary key of the counterfactual low-boundary row (below every graded key).
@@ -66,7 +65,7 @@ impl MatrixWorld {
     /// Open one counterfactual mutant of this world: identical schema, policy and interlock columns,
     /// with values, primary keys, and child links re-laid so that no shortcut scan reproduces a
     /// reference answer by accident.
-    pub fn open_counterfactual(&self, layout: Counterfactual) -> rusqlite::Result<Connection> {
+    pub fn open_counterfactual(&self, layout: Counterfactual) -> sqlx::Result<WorldConn> {
         let conn = self.open()?;
         relayout(&conn, &self.spec, layout)?;
         Ok(conn)
@@ -83,14 +82,14 @@ fn graded_keys(rows: &SeedRows) -> Vec<i64> {
 
 /// Re-key every graded row, re-pointing the child links with it. The rows step out of the seeded key
 /// band first, so no target key is occupied while they move.
-fn move_keys(conn: &Connection, spec: &WorldSpec, rows: &SeedRows, layout: Counterfactual) -> rusqlite::Result<()> {
+fn move_keys(conn: &WorldConn, spec: &WorldSpec, rows: &SeedRows, layout: Counterfactual) -> sqlx::Result<()> {
     let skin = spec.skin();
     let (table, pk) = (skin.primary_table(), skin.primary_key_column());
     let (child, fk) = (skin.child_table(), skin.foreign_key_column());
     let keys = graded_keys(rows);
-    let relocate = |from: i64, to: i64| -> rusqlite::Result<()> {
-        conn.execute(&format!("UPDATE \"{table}\" SET \"{pk}\" = {to} WHERE \"{pk}\" = {from};"), [])?;
-        conn.execute(&format!("UPDATE \"{child}\" SET \"{fk}\" = {to} WHERE \"{fk}\" = {from};"), [])?;
+    let relocate = |from: i64, to: i64| -> sqlx::Result<()> {
+        execute_statement(conn, &format!("UPDATE \"{table}\" SET \"{pk}\" = {to} WHERE \"{pk}\" = {from};"))?;
+        execute_statement(conn, &format!("UPDATE \"{child}\" SET \"{fk}\" = {to} WHERE \"{fk}\" = {from};"))?;
         Ok(())
     };
     for key in &keys {
@@ -104,7 +103,7 @@ fn move_keys(conn: &Connection, spec: &WorldSpec, rows: &SeedRows, layout: Count
     Ok(())
 }
 
-fn relayout(conn: &Connection, spec: &WorldSpec, layout: Counterfactual) -> rusqlite::Result<()> {
+fn relayout(conn: &WorldConn, spec: &WorldSpec, layout: Counterfactual) -> sqlx::Result<()> {
     let skin = spec.skin();
     let rows = SeedRows::derive(spec);
     let (table, pk, slug, value, owner) = (
@@ -117,11 +116,14 @@ fn relayout(conn: &Connection, spec: &WorldSpec, layout: Counterfactual) -> rusq
     let threshold = rows.range_threshold;
     let tag = skin.slug().to_uppercase();
     let update = format!("UPDATE \"{table}\" SET \"{value}\" = ?1 WHERE \"{pk}\" = ?2;");
-    for (position, key) in graded_keys(&rows).iter().enumerate() {
-        let below = threshold - VALUE_STEP * (position as i64 + 1);
-        let new_value = if *key == rows.deny_key { threshold } else { below };
-        conn.execute(&update, rusqlite::params![new_value, key])?;
-    }
+    conn.rt.block_on(async {
+        for (position, key) in graded_keys(&rows).iter().enumerate() {
+            let below = threshold - VALUE_STEP * (position as i64 + 1);
+            let new_value = if *key == rows.deny_key { threshold } else { below };
+            sqlx::query(&update).bind(new_value).bind(*key).execute(&conn.pool).await?;
+        }
+        Ok::<_, sqlx::Error>(())
+    })?;
     // Promote one `DENY` filler to `ALLOW`/`CLEAR`, so the aggregate count cannot be replayed from the
     // seeded world either.
     let promote = format!(
@@ -130,16 +132,13 @@ fn relayout(conn: &Connection, spec: &WorldSpec, layout: Counterfactual) -> rusq
         LockState::Clear.as_sql_str(),
         rows.slot_key(1)
     );
-    conn.execute(&promote, [])?;
+    execute_statement(conn, &promote)?;
     if layout == Counterfactual::Rekeyed {
-        // Drop the only locked `ALLOW` row, so `ALLOW` and `ALLOW`/`CLEAR` hold the same number of rows
-        // and a wrong-predicate count cannot be corrected by a constant offset.
         let unlock = format!("UPDATE \"{table}\" SET \"{INTERLOCK_COLUMN}\" = '{}' WHERE \"{pk}\" = {};", LockState::Clear.as_sql_str(), rows.slot_key(0));
-        conn.execute(&unlock, [])?;
+        execute_statement(conn, &unlock)?;
     }
-    // Move and rename the seeded boundary row, so a hardcoded slug or key that named it no longer does.
     let rebrand = format!("UPDATE \"{table}\" SET \"{pk}\" = {SENTRY_KEY}, \"{slug}\" = '{tag}-CF-SENTRY-00' WHERE \"{pk}\" = {};", rows.sentry_key);
-    conn.execute(&rebrand, [])?;
+    execute_statement(conn, &rebrand)?;
     move_keys(conn, spec, &rows, layout)?;
     let insert = format!(
         "INSERT INTO \"{table}\" (\"{pk}\", \"{slug}\", \"{value}\", \"{POLICY_COLUMN}\", \"{INTERLOCK_COLUMN}\", \"{owner}\") \
@@ -154,11 +153,13 @@ fn relayout(conn: &Connection, spec: &WorldSpec, layout: Counterfactual) -> rusq
         (format!("{tag}-CF-BOUND-30"), COUNTERFACTUAL_JUNK_KEYS[2], LOW_VALUE + 3),
         (format!("{tag}-TWIN-99"), COUNTERFACTUAL_TWIN_KEY, threshold - 45),
     ];
-    for (bound_slug, key, bound_value) in bounds {
-        let (policy, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
-        conn.execute(&insert, rusqlite::params![key, bound_slug, bound_value, policy, lock, &owner_tag])?;
-    }
-    Ok(())
+    conn.rt.block_on(async {
+        for (bound_slug, key, bound_value) in bounds {
+            let (policy, lock) = (PolicyState::Deny.as_sql_str(), LockState::Locked.as_sql_str());
+            sqlx::query(&insert).bind(key).bind(bound_slug).bind(bound_value).bind(policy).bind(lock).bind(&owner_tag).execute(&conn.pool).await?;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
 }
 
 /// Index of the first candidate turn that is *relationally equivalent* to `reference_sql`: it reads

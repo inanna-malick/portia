@@ -128,7 +128,7 @@ fn test_no_op_select_and_forged_snapshots_cannot_answer_any_read_shape() {
     let decoy = episode.decoy_columns.first().expect("decoy column").clone();
     let mut forged = episode.solve_reference().expect("honest read");
     let conn = MatrixWorld::new(episode.spec.world).open().expect("world");
-    conn.execute(&format!("UPDATE \"{}\" SET \"{}\" = 0;", episode.primary_table, decoy), []).expect("rewrite decoy");
+    portia_nursery::sql_matrix::execute_statement(&conn, &format!("UPDATE \"{}\" SET \"{}\" = 0;", episode.primary_table, decoy)).expect("rewrite decoy");
     let post = portia_nursery::sql_matrix::world::DbSnapshot::capture(&conn).expect("capture");
     forged.before_snap = post.clone();
     forged.after_snap = post;

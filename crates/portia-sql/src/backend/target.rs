@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::engine::{
     collect_tables_from_sql_query_ast, parse_single_write_qualified_target_and_op,
-    QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    QualifiedTableRef, SqlWriteOp,
 };
 
 use super::WriteScopeProbe;
@@ -64,18 +63,41 @@ impl SqlDialectKind {
     #[must_use]
     pub fn quote_ident(self, ident: &str) -> String {
         match self {
-            Self::Sqlite | Self::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
+            Self::Sqlite | Self::Postgres => Self::quote_ansi_ident(ident),
             Self::MySql => format!("`{}`", ident.replace('`', "``")),
         }
+    }
+
+    /// Portable ANSI SQL identifier quoting (`"ident"` with internal `"` doubled), accepted by
+    /// SQLite, PostgreSQL, and `SqlxMultiDbBackend` MySQL pools (`ANSI_QUOTES` enabled on connect).
+    #[must_use]
+    pub fn quote_ansi_ident(ident: &str) -> String {
+        format!("\"{}\"", ident.replace('"', "\"\""))
     }
 
     pub(crate) fn sqlparser_dialect(self) -> &'static dyn Dialect {
         match self {
             Self::Sqlite => &SQLiteDialect {},
             Self::Postgres => &PostgreSqlDialect {},
-            Self::MySql => &MySqlDialect {},
+            Self::MySql => &AnsiQuotesMySqlDialect {},
         }
     }
+}
+
+/// MySQL `sqlparser` dialect reflecting `SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')`:
+/// accepts both ANSI `"ident"` and MySQL `` `ident` `` delimited identifiers.
+#[derive(Debug)]
+struct AnsiQuotesMySqlDialect {}
+
+impl Dialect for AnsiQuotesMySqlDialect {
+    fn is_identifier_start(&self, ch: char) -> bool { MySqlDialect {}.is_identifier_start(ch) }
+    fn is_identifier_part(&self, ch: char) -> bool { MySqlDialect {}.is_identifier_part(ch) }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool { ch == '"' || ch == '`' }
+    fn identifier_quote_style(&self, id: &str) -> Option<char> { MySqlDialect {}.identifier_quote_style(id) }
+    fn supports_string_literal_backslash_escape(&self) -> bool { true }
+    fn supports_numeric_prefix(&self) -> bool { true }
+    fn require_interval_qualifier(&self) -> bool { true }
+    fn supports_limit_comma(&self) -> bool { true }
 }
 
 impl fmt::Display for SqlDialectKind {
@@ -170,28 +192,6 @@ impl DbTarget {
     pub fn from_sqlite_path(path: &Path) -> Self {
         Self::SqliteFile(path.to_path_buf())
     }
-}
-
-/// Clone a local SQLite database (including live WAL frames) into `dst` via SQLite Online Backup.
-pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> {
-    if !source.exists() {
-        bail!("SQLiteBackupMissingSource: `{}` does not exist", source.display());
-    }
-    if let Some(parent) = dst.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let busy = Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
-    let src = rusqlite::Connection::open_with_flags(
-        source,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    src.busy_timeout(busy)?;
-    let mut dst_conn = rusqlite::Connection::open(dst)?;
-    dst_conn.busy_timeout(busy)?;
-    rusqlite::backup::Backup::new(&src, &mut dst_conn)?.run_to_completion(256, Duration::from_millis(5), None)?;
-    Ok(())
 }
 
 pub(crate) fn validate_readonly_sql(dialect: SqlDialectKind, sql: &str) -> Result<BTreeSet<String>> {

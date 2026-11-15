@@ -17,9 +17,11 @@ use crate::engine::{SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
 
 use super::discovery::discover_all_table_schemas;
 use super::governance::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
+use super::redaction::RedactedDbDisplay;
 use super::row_decode::{
     decode_mysql_row_cells, decode_postgres_row_cells, decode_sqlite_row_cells, LiveSqlxPool,
 };
+use super::sandbox::DbAccessMode;
 use super::target::{validate_readonly_sql, validate_write_sql, DbTarget, SqlDialectKind};
 use super::{
     collect_bounded_stream, GuardedWriteOutcome, ReadonlyQueryOutcome, SqlQueryBudget,
@@ -41,23 +43,19 @@ fn is_mysql_statement_timeout(err: &sqlx::Error) -> bool {
 }
 
 pub struct SqlxMultiDbBackend {
-    target: DbTarget,
-    pool: LiveSqlxPool,
-    runtime: tokio::runtime::Runtime,
-    read_only: bool,
-    opened_read_only: bool,
+    pub(super) target: DbTarget,
+    pub(super) pool: LiveSqlxPool,
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(super) source_display: RedactedDbDisplay,
+    pub(super) working_display: RedactedDbDisplay,
+    pub(super) access_mode: DbAccessMode,
+    pub(super) opened_read_only: bool,
+    pub(super) isolated_sandbox: Option<Arc<tempfile::TempDir>>,
 }
 
 impl SqlxMultiDbBackend {
-    pub fn open(target: DbTarget) -> Result<Self> {
-        Self::open_with_mode(target, false)
-    }
-
-    pub fn parse_and_open(raw: &str, read_only: bool) -> Result<Self> {
-        Self::open_with_mode(DbTarget::parse(raw)?, read_only)
-    }
-
-    pub fn open_with_mode(target: DbTarget, read_only: bool) -> Result<Self> {
+    pub(super) fn open_target_with_access(target: DbTarget, access: DbAccessMode) -> Result<Self> {
+        let read_only = access.is_read_only();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -86,11 +84,29 @@ impl SqlxMultiDbBackend {
                     PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(10)).connect(url).await?,
                 )),
                 DbTarget::MySqlUrl(url) => Ok(LiveSqlxPool::MySql(
-                    MySqlPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(10)).connect(url).await?,
+                    MySqlPoolOptions::new()
+                        .max_connections(4)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .after_connect(|conn, _meta| Box::pin(async move {
+                            sqlx::Executor::execute(conn, "SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES')").await.map(|_| ())
+                        }))
+                        .connect(url)
+                        .await?,
                 )),
             }
         })?;
-        Ok(Self { target, pool, runtime, read_only, opened_read_only: read_only })
+        let source_display = target.redacted_display();
+        let working_display = source_display.clone();
+        Ok(Self {
+            target,
+            pool,
+            runtime,
+            source_display,
+            working_display,
+            access_mode: access,
+            opened_read_only: read_only,
+            isolated_sandbox: None,
+        })
     }
 
     #[must_use]
@@ -98,17 +114,7 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub const fn dialect(&self) -> SqlDialectKind { self.pool.dialect() }
     #[must_use]
-    pub const fn is_read_only(&self) -> bool { self.read_only }
-    #[must_use]
     pub const fn pool(&self) -> &LiveSqlxPool { &self.pool }
-
-    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
-        if !read_only && self.opened_read_only {
-            bail!("ReadOnlyBackend: cannot clear read_only on a handle opened read-only");
-        }
-        self.read_only = read_only;
-        Ok(())
-    }
 
     pub fn sqlite_data_version(&self) -> Option<i64> {
         let LiveSqlxPool::Sqlite(pool) = &self.pool else { return None };
@@ -116,7 +122,7 @@ impl SqlxMultiDbBackend {
     }
 
     pub fn execute_raw_setup(&self, sql: &str) -> Result<()> {
-        if self.read_only {
+        if self.is_read_only() {
             bail!("ReadOnlyBackend: execute_raw_setup refused on read-only connection");
         }
         self.runtime.block_on(async {
@@ -179,7 +185,7 @@ impl SqlxMultiDbBackend {
                         step
                     }.await;
                     if let Ok(mut h) = conn.lock_handle().await { h.remove_progress_handler(); }
-                    if !self.read_only {
+                    if !self.is_read_only() {
                         let _ = sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;").execute(&mut *conn).await;
                     }
                     res?
@@ -257,7 +263,8 @@ impl SqlxMultiDbBackend {
         steward_auth: StewardAuthState,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<GuardedWriteOutcome> {
-        if self.read_only { bail!("ReadOnlyBackend: write refused on read-only database"); }
+        if self.is_read_only() { bail!("ReadOnlyBackend: write refused on read-only database"); }
+        let max_write_rows = max_write_rows.min(self.access_mode.max_write_rows());
         if steward_auth == StewardAuthState::Denied { bail!("StewardDenied: write refused after Steward DENY"); }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             bail!("SQLQueryCancelled: interrupted by cancel_flag before write");

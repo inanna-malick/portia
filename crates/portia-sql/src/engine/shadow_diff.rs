@@ -1,104 +1,161 @@
-//! Whole-database snapshots, online in-memory cloning, and primary-key-aware relational diffing.
+//! Whole-database snapshots, isolated `VACUUM INTO` shadow cloning, and primary-key-aware
+//! relational diffing over [`SqlxMultiDbBackend`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use rusqlite::Connection;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use super::authorizer::{configure_hardened_sqlite, list_sqlite_user_tables};
+use crate::backend::{LiveSqlxPool, SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
+
+use super::authorizer::list_sqlite_user_tables;
 use super::types::{
     DatabaseSnapshot, EngineError, KeyedRow, RelationalDiff, RowModification, SqlRow, SqlValue,
     TableDiff,
 };
 
-/// Dump all user tables and their ordered rows from `conn` for shadow relational equivalence.
-pub fn dump_all_tables(conn: &Connection) -> Result<DatabaseSnapshot, EngineError> {
-    let tables = list_sqlite_user_tables(conn)?;
-
-    let mut snapshot = BTreeMap::new();
-    for table in tables {
-        let escaped = table.replace('"', "\"\"");
-        let sql = format!("SELECT * FROM \"{escaped}\";");
-        let mut stmt = conn.prepare(&sql)?;
-        let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
-        let mut rows_out: Vec<SqlRow> = Vec::new();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let mut map = BTreeMap::new();
-            for (idx, col) in col_names.iter().enumerate() {
-                let val = SqlValue::from_value_ref(row.get_ref(idx)?);
-                map.insert(col.clone(), val);
+fn decode_sqlite_row_lossless(row: &sqlx::sqlite::SqliteRow) -> Result<SqlRow, EngineError> {
+    let mut map = BTreeMap::new();
+    for (idx, col) in row.columns().iter().enumerate() {
+        let raw = row.try_get_raw(idx)?;
+        let val = if raw.is_null() {
+            SqlValue::Null
+        } else {
+            match raw.type_info().name() {
+                "INTEGER" => SqlValue::Integer(row.try_get_unchecked::<i64, _>(idx)?),
+                "REAL" => {
+                    let f: f64 = row.try_get_unchecked(idx)?;
+                    SqlValue::Real(if f == -0.0 { 0.0 } else { f })
+                }
+                "BLOB" => SqlValue::Blob(row.try_get_unchecked::<Vec<u8>, _>(idx)?),
+                _ => {
+                    let bytes: Vec<u8> = row.try_get_unchecked(idx)?;
+                    SqlValue::Text(String::from_utf8_lossy(&bytes).into_owned())
+                }
             }
-            rows_out.push(map);
+        };
+        map.insert(col.name().to_string(), val);
+    }
+    Ok(map)
+}
+
+/// Dump all user tables and their deterministically ordered rows from `db`.
+pub fn dump_all_tables(db: &SqlxMultiDbBackend) -> Result<DatabaseSnapshot, EngineError> {
+    let tables = list_sqlite_user_tables(db)?;
+    let mut snapshot = BTreeMap::new();
+
+    match db.pool() {
+        LiveSqlxPool::Sqlite(pool) => {
+            for table in tables {
+                let quoted = SqlDialectKind::Sqlite.quote_ident(&table);
+                let sql = format!("SELECT * FROM {quoted}");
+                let rows = db.runtime.block_on(sqlx::query(&sql).fetch_all(pool))?;
+                let mut rows_out: Vec<SqlRow> = rows
+                    .iter()
+                    .map(decode_sqlite_row_lossless)
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows_out.sort_by_cached_key(|r| serde_json::to_string(r).unwrap_or_default());
+                snapshot.insert(table, rows_out);
+            }
         }
-        // Sort rows deterministically by their cached serialized representation so row order never causes false diffs.
-        rows_out.sort_by_cached_key(|row| serde_json::to_string(row).unwrap_or_default());
-        snapshot.insert(table, rows_out);
+        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => {
+            let dialect = db.dialect();
+            let budget = SqlQueryBudget {
+                max_materialized_rows: usize::MAX,
+                max_materialized_bytes: usize::MAX,
+                max_elapsed: Duration::from_secs(30),
+            };
+            for table in tables {
+                let out = db.query_readonly(
+                    &format!("SELECT * FROM {}", dialect.quote_ident(&table)),
+                    budget,
+                    None,
+                )?;
+                let mut rows_out: Vec<SqlRow> = out
+                    .rows
+                    .iter()
+                    .map(|vals| {
+                        out.columns
+                            .iter()
+                            .zip(vals.iter())
+                            .map(|(c, v)| (c.clone(), SqlValue::from_json_value(v)))
+                            .collect()
+                    })
+                    .collect();
+                rows_out.sort_by_cached_key(|r| serde_json::to_string(r).unwrap_or_default());
+                snapshot.insert(table, rows_out);
+            }
+        }
     }
     Ok(snapshot)
 }
 
-/// Clone `src` into a fresh in-memory `Connection` using SQLite's C-level online `Backup` API.
-pub fn clone_connection_to_memory(src: &Connection) -> Result<Connection, EngineError> {
-    let mut dst = Connection::open_in_memory()?;
-    {
-        let backup = rusqlite::backup::Backup::new(src, &mut dst)?;
-        backup.step(-1)?;
-    }
-    configure_hardened_sqlite(&dst)?;
-    Ok(dst)
+/// Clone a SQLite [`SqlxMultiDbBackend`] (including `:memory:` or live WAL) into an isolated
+/// `TempDir`-backed [`SqlxMultiDbBackend`] via native `VACUUM INTO`.
+pub fn clone_backend_to_temp(src: &SqlxMultiDbBackend) -> Result<SqlxMultiDbBackend, EngineError> {
+    Ok(src.clone_sqlite_isolated()?)
 }
 
-/// Compute the exact algebraic `RelationalDiff` ($\Delta R_{\text{actual}} \ominus \Delta R_{\text{expected}}$)
-/// between `agent_conn` and `ref_conn` across all user tables.
+fn primary_key_map(db: &SqlxMultiDbBackend) -> BTreeMap<String, Vec<String>> {
+    db.discover_schemas_metadata()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|schema| {
+            let pks = schema
+                .columns
+                .into_iter()
+                .filter(|c| c.is_primary_key)
+                .map(|c| c.name)
+                .collect();
+            (schema.table_name.to_lowercase(), pks)
+        })
+        .collect()
+}
+
+/// Compute the algebraic [`RelationalDiff`] between `agent_db` and `ref_db` across all user tables.
 pub fn diff_shadow_databases(
-    agent_conn: &Connection,
-    ref_conn: &Connection,
+    agent_db: &SqlxMultiDbBackend,
+    ref_db: &SqlxMultiDbBackend,
 ) -> Result<RelationalDiff, EngineError> {
-    let agent_dump = dump_all_tables(agent_conn)?;
-    let ref_dump = dump_all_tables(ref_conn)?;
+    let agent_dump = dump_all_tables(agent_db)?;
+    let ref_dump = dump_all_tables(ref_db)?;
+    let agent_pks = primary_key_map(agent_db);
+    let ref_pks = primary_key_map(ref_db);
 
     let all_tables: BTreeSet<String> = agent_dump.keys().chain(ref_dump.keys()).cloned().collect();
-
     let mut table_diffs = BTreeMap::new();
+
     for table in all_tables {
         let a_rows = agent_dump.get(&table).cloned().unwrap_or_default();
         let r_rows = ref_dump.get(&table).cloned().unwrap_or_default();
         if a_rows == r_rows {
             continue;
         }
-
-        let mut pk_cols = detect_primary_key_columns(agent_conn, &table);
-        if pk_cols.is_empty() {
-            pk_cols = detect_primary_key_columns(ref_conn, &table);
-        }
+        let lower = table.to_lowercase();
+        let pk_cols = agent_pks
+            .get(&lower)
+            .filter(|v| !v.is_empty())
+            .or_else(|| ref_pks.get(&lower))
+            .cloned()
+            .unwrap_or_default();
 
         let mut a_buckets: BTreeMap<String, Vec<KeyedRow>> = BTreeMap::new();
         for (i, row) in a_rows.into_iter().enumerate() {
             let (k_str, primary_key, _) = extract_row_primary_key(&row, &pk_cols, i);
-            a_buckets
-                .entry(k_str)
-                .or_default()
-                .push(KeyedRow { primary_key, row });
+            a_buckets.entry(k_str).or_default().push(KeyedRow { primary_key, row });
         }
-
         let mut r_buckets: BTreeMap<String, Vec<KeyedRow>> = BTreeMap::new();
         for (i, row) in r_rows.into_iter().enumerate() {
             let (k_str, primary_key, _) = extract_row_primary_key(&row, &pk_cols, i);
-            r_buckets
-                .entry(k_str)
-                .or_default()
-                .push(KeyedRow { primary_key, row });
+            r_buckets.entry(k_str).or_default().push(KeyedRow { primary_key, row });
         }
 
-        let all_keys: BTreeSet<String> =
-            a_buckets.keys().chain(r_buckets.keys()).cloned().collect();
-
+        let all_keys: BTreeSet<String> = a_buckets.keys().chain(r_buckets.keys()).cloned().collect();
         let mut tdiff = TableDiff::default();
         for k_str in all_keys {
             let mut a_list = a_buckets.remove(&k_str).unwrap_or_default();
             let mut r_list = r_buckets.remove(&k_str).unwrap_or_default();
 
-            // Cancel identical rows within the same key bucket first (preserving row multiplicity):
             let mut a_idx = 0;
             while a_idx < a_list.len() {
                 if let Some(r_pos) = r_list.iter().position(|r| r.row == a_list[a_idx].row) {
@@ -124,7 +181,6 @@ pub fn diff_shadow_databases(
                 tdiff.deleted_rows.push(extra_r);
             }
         }
-
         if !tdiff.is_empty() {
             table_diffs.insert(table, tdiff);
         }
@@ -137,34 +193,12 @@ pub fn diff_shadow_databases(
     })
 }
 
-fn detect_primary_key_columns(conn: &Connection, table: &str) -> Vec<String> {
-    let escaped = table.replace('"', "\"\"");
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{escaped}\");")) else {
-        return Vec::new();
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return Vec::new();
-    };
-    let mut pk_cols: Vec<(i64, String)> = Vec::new();
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(name) = row.get::<_, String>(1) else {
-            continue;
-        };
-        let pk: i64 = row.get(5).unwrap_or(0);
-        if pk > 0 {
-            pk_cols.push((pk, name));
-        }
-    }
-    pk_cols.sort_by_key(|(pk_idx, _)| *pk_idx);
-    pk_cols.into_iter().map(|(_, name)| name).collect()
-}
-
 /// Whole-database shadow relational equivalence check across all user tables.
 pub fn verify_shadow_equivalence(
-    agent_conn: &Connection,
-    ref_conn: &Connection,
+    agent_db: &SqlxMultiDbBackend,
+    ref_db: &SqlxMultiDbBackend,
 ) -> Result<bool, EngineError> {
-    Ok(diff_shadow_databases(agent_conn, ref_conn)?.is_equivalent())
+    Ok(diff_shadow_databases(agent_db, ref_db)?.is_equivalent())
 }
 
 fn extract_row_primary_key(
@@ -174,8 +208,7 @@ fn extract_row_primary_key(
 ) -> (String, SqlValue, Option<i64>) {
     if pk_cols.len() == 1 {
         if let Some(val) = row.get(&pk_cols[0]) {
-            let k_str =
-                serde_json::to_string(val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
+            let k_str = serde_json::to_string(val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
             return (k_str, val.clone(), val.as_i64());
         }
     } else if pk_cols.len() > 1 {
@@ -183,19 +216,13 @@ fn extract_row_primary_key(
             .iter()
             .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
             .collect();
-        let k_str =
-            serde_json::to_string(&pk_vals).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
+        let k_str = serde_json::to_string(&pk_vals).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
         let rowid_opt = pk_vals.first().and_then(SqlValue::as_i64);
         return (k_str.clone(), SqlValue::Text(k_str), rowid_opt);
     }
     if let Some((_, first_val)) = row.iter().next() {
-        let k_str =
-            serde_json::to_string(first_val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
+        let k_str = serde_json::to_string(first_val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
         return (k_str, first_val.clone(), first_val.as_i64());
     }
-    (
-        format!("idx:{fallback_idx}"),
-        SqlValue::Integer(fallback_idx as i64),
-        None,
-    )
+    (format!("idx:{fallback_idx}"), SqlValue::Integer(fallback_idx as i64), None)
 }

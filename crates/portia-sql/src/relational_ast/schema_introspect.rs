@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::hylo::CollapsibleExt;
 use portia_core::{ColumnSchema, TableSchema};
-use rusqlite::Connection;
+use sqlx::Row;
 
+use crate::backend::{LiveSqlxPool, SqlxMultiDbBackend};
 use crate::engine::EngineError;
 use crate::grammar_trie::inspect_table_schema;
 
@@ -156,17 +157,17 @@ pub fn validate_check_predicate_against_table_schema(
 }
 
 fn resolve_implicit_parent_primary_key_column(
-    conn: &Connection,
+    db: &SqlxMultiDbBackend,
+    pool: &sqlx::SqlitePool,
     parent_table: &str,
 ) -> Result<String, EngineError> {
     let escaped = parent_table.replace('"', "\"\"");
     let pragma_ti = format!("PRAGMA table_info(\"{escaped}\");");
-    let mut ti_stmt = conn.prepare(&pragma_ti)?;
-    let mut ti_rows = ti_stmt.query([])?;
+    let ti_rows = db.runtime.block_on(sqlx::query(&pragma_ti).fetch_all(pool))?;
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
-    while let Some(row) = ti_rows.next()? {
-        let col_name: String = row.get(1)?;
-        let pk_flag: i64 = row.get(5)?;
+    for row in ti_rows {
+        let col_name: String = row.try_get(1)?;
+        let pk_flag: i64 = row.try_get(5)?;
         if pk_flag > 0 {
             pk_cols.push((pk_flag, col_name));
         }
@@ -181,18 +182,37 @@ fn resolve_implicit_parent_primary_key_column(
 
 impl RelationalSchemaGraph {
     /// Introspect all user tables, column types, nullability (`notnull == 0`), primary keys,
-    /// foreign-key edges (`PRAGMA foreign_key_list`), and `CHECK (...)` constraints (parsed from
-    /// `sqlite_master` `CREATE TABLE` DDL into [`SqlPredicateAst`], recording any unimported
-    /// `CHECK` clauses in `skipped_check_diagnostics`) from a live SQLite [`Connection`].
-    pub fn inspect_from_connection(conn: &Connection) -> Result<Self, EngineError> {
-        let mut stmt = conn.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+    /// foreign-key edges (`PRAGMA foreign_key_list` or multi-DB metadata), and `CHECK (...)`
+    /// constraints (parsed from `sqlite_master` `CREATE TABLE` DDL into [`SqlPredicateAst`],
+    /// recording any unimported `CHECK` clauses in `skipped_check_diagnostics`) from `db`.
+    pub fn inspect_from_connection(db: &SqlxMultiDbBackend) -> Result<Self, EngineError> {
+        let LiveSqlxPool::Sqlite(pool) = db.pool() else {
+            let discovered = db.discover_schemas_metadata()?;
+            let mut nullable_columns = BTreeMap::new();
+            let mut foreign_keys = Vec::new();
+            for sc in &discovered {
+                let null_set: BTreeSet<String> = sc
+                    .columns
+                    .iter()
+                    .filter(|c| c.nullable() && !c.is_primary_key)
+                    .map(|c| c.name.clone())
+                    .collect();
+                nullable_columns.insert(sc.table_name.clone(), null_set);
+                for fk in &sc.foreign_keys {
+                    foreign_keys.push(ForeignKeyEdge::from(fk.clone()));
+                }
+            }
+            foreign_keys.sort();
+            foreign_keys.dedup();
+            return Ok(Self::new(discovered, foreign_keys, nullable_columns));
+        };
+
+        let table_entries: Vec<(String, Option<String>)> = db.runtime.block_on(
+            sqlx::query_as(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+            )
+            .fetch_all(pool),
         )?;
-        let table_entries: Vec<(String, Option<String>)> = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
 
         let mut tables = Vec::with_capacity(table_entries.len());
         let mut nullable_columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -203,7 +223,7 @@ impl RelationalSchemaGraph {
 
         for (tname, create_sql_opt) in &table_entries {
             let escaped = tname.replace('"', "\"\"");
-            let current_table_schema = inspect_table_schema(conn, tname)?;
+            let current_table_schema = inspect_table_schema(db, tname)?;
             let null_set: BTreeSet<String> = current_table_schema
                 .columns
                 .iter()
@@ -214,20 +234,19 @@ impl RelationalSchemaGraph {
             tables.push(current_table_schema.clone());
 
             let pragma_fk = format!("PRAGMA foreign_key_list(\"{escaped}\");");
-            let mut fk_stmt = conn.prepare(&pragma_fk)?;
-            let mut fk_rows = fk_stmt.query([])?;
-            while let Some(row) = fk_rows.next()? {
-                let parent_table: String = row.get(2)?;
-                let child_col: String = row.get(3)?;
-                let parent_col_opt: Option<String> = row.get(4)?;
+            let fk_rows = db.runtime.block_on(sqlx::query(&pragma_fk).fetch_all(pool))?;
+            for row in fk_rows {
+                let parent_table: String = row.try_get(2)?;
+                let child_col: String = row.try_get(3)?;
+                let parent_col_opt: Option<String> = row.try_get(4)?;
                 let parent_col = match parent_col_opt.filter(|s| !s.is_empty()) {
                     Some(col) => col,
-                    None => resolve_implicit_parent_primary_key_column(conn, &parent_table)?,
+                    None => resolve_implicit_parent_primary_key_column(db, pool, &parent_table)?,
                 };
                 // Column 6 is `on_delete`; supplying it here is what keeps
                 // `portia_core::domain::ForeignKeyEdge::on_delete` an *observation* instead of a
                 // fabricated `CASCADE`.
-                let on_delete_raw: String = row.get(6)?;
+                let on_delete_raw: String = row.try_get(6)?;
                 let on_delete = parse_fk_delete_rule(&on_delete_raw).ok_or_else(|| {
                     EngineError::SchemaIntrospection {
                         detail: format!(

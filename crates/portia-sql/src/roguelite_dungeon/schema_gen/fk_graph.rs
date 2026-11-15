@@ -3,9 +3,9 @@
 use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
 use portia_nursery::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
 use proptest::prelude::*;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
@@ -127,10 +127,10 @@ impl MultiTableFkGraphDungeonSpec {
         }
     }
 
-    /// Build and open a hardened in-memory `rusqlite::Connection` populated with this multi-table FK graph dungeon.
+    /// Build and open a hardened in-memory [`SqlxMultiDbBackend`] populated with this multi-table FK graph dungeon.
     pub fn open_in_memory_connection(
         &self,
-    ) -> Result<(Connection, MultiTableFkGraphDungeonInstance), EngineError> {
+    ) -> Result<(SqlxMultiDbBackend, MultiTableFkGraphDungeonInstance), EngineError> {
         let instance = self.build();
         let conn = instance.open_in_memory_connection()?;
         Ok((conn, instance))
@@ -138,8 +138,8 @@ impl MultiTableFkGraphDungeonSpec {
 }
 
 impl MultiTableFkGraphDungeonInstance {
-    /// Open a hardened in-memory `rusqlite::Connection` seeded with `self.setup_sql`.
-    pub fn open_in_memory_connection(&self) -> Result<Connection, EngineError> {
+    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
+    pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 
@@ -147,7 +147,7 @@ impl MultiTableFkGraphDungeonInstance {
     /// verify the multi-hop foreign-key dependency subtree rooted at `chain_tables[0]`.
     pub fn verify_fk_subtree_via_hylo(
         &self,
-        conn: &Connection,
+        conn: &SqlxMultiDbBackend,
     ) -> Result<(portia_core::hylo::RoseTree<String>, usize), EngineError> {
         let graph = crate::relational_ast::RelationalSchemaGraph::inspect_from_connection(conn)?;
         let root_table = self

@@ -7,32 +7,13 @@ use sqlparser::dialect::SQLiteDialect;
 /// that must be double-quoted when rendered in identifier position so both SQLite and `sqlparser`
 /// parse them unambiguously as identifiers rather than keywords or boolean/temporal literals.
 const SQLITE_EXTRA_QUOTED_KEYWORDS: &[&str] = &[
-    "always",
-    "current",
-    "do",
-    "exclude",
-    "false",
-    "filter",
-    "first",
-    "following",
-    "generated",
-    "groups",
-    "last",
-    "materialized",
-    "nothing",
-    "nulls",
-    "others",
-    "over",
-    "partition",
-    "preceding",
-    "range",
-    "returning",
-    "rows",
-    "ties",
-    "true",
-    "unbounded",
-    "window",
-    "within",
+    "abort", "action", "after", "always", "attach", "before", "begin", "cascade", "conflict",
+    "current", "deferred", "detach", "do", "each", "exclude", "exclusive", "fail", "false",
+    "filter", "first", "following", "generated", "glob", "groups", "immediate", "indexed",
+    "initially", "instead", "last", "materialized", "match", "no", "nothing", "nulls", "of",
+    "others", "over", "partition", "plan", "pragma", "preceding", "query", "range", "reindex",
+    "returning", "row", "rows", "temp", "temporary", "ties", "true", "unbounded", "vacuum",
+    "view", "virtual", "window", "within", "without",
 ];
 
 /// Structured SQL identifier preserving exact raw spelling (`name` without `.trim()`) and
@@ -85,12 +66,9 @@ impl SqlIdent {
         }
         let low = name.to_ascii_lowercase();
         let s = low.as_str();
-        crate::grammar_trie::SQLITE_RESERVED_KEYWORDS
+        crate::grammar_trie::PORTABLE_SQL_RESERVED_KEYWORDS
             .binary_search(&s)
             .is_ok()
-            || crate::grammar_trie::SQLITE_LARK_NONRESERVED_KEYWORDS
-                .binary_search(&s)
-                .is_ok()
             || SQLITE_EXTRA_QUOTED_KEYWORDS.binary_search(&s).is_ok()
     }
 

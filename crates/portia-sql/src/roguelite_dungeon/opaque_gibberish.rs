@@ -4,12 +4,12 @@
 //! Strips 100% of English identifier semantics (`user_id`, `account_id`) by generating pairwise-disjoint
 //! gibberish table and column identifiers (`t_qvxk`, `c_kpmz` or `t_9f2a`, `c_77b1`), shuffling column
 //! declaration order per table, injecting `<user>` prose and `<think>` scratchpad wrong-column decoys,
-//! and seeding a `rusqlite::Connection` whose binary-spaced weights guarantee strictly distinct `SUM`
+//! and seeding a [`SqlxMultiDbBackend`] whose binary-spaced weights guarantee strictly distinct `SUM`
 //! results between the true `FOREIGN KEY` join and every decoy column (**Self-Diagnosing Mutant Oracle**).
 
 pub use super::opaque_gibberish_eval::arb_opaque_gibberish_dungeon_spec;
-use crate::engine::{configure_hardened_sqlite, EngineError};
-use rusqlite::Connection;
+use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
+use crate::engine::EngineError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -236,10 +236,9 @@ impl OpaqueGibberishDungeonSpec {
             ));
         }
 
-        let conn = Connection::open_in_memory()?;
-        configure_hardened_sqlite(&conn)?;
+        let conn = SqlxMultiDbBackend::open_in_memory()?;
         for stmt in &setup_sql {
-            conn.execute_batch(stmt)?;
+            conn.execute_raw_setup(stmt)?;
         }
 
         let query_for_col = |col: &str| {
@@ -247,14 +246,19 @@ impl OpaqueGibberishDungeonSpec {
                 "SELECT SUM({parent_table}.{parent_metric_col}) FROM {parent_table} JOIN {child_table} ON {parent_table}.{parent_pk_col} = {child_table}.{col};"
             )
         };
+        let scalar_sum = |sql: &str| -> Result<i64, EngineError> {
+            let out = conn.query_readonly(sql, SqlQueryBudget::default(), None)?;
+            out.rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| EngineError::Backend("missing SUM scalar in gibberish seed".into()))
+        };
         let gold_sql = query_for_col(&true_fk_col);
-        let gold_sum: i64 = conn.query_row(&gold_sql, [], |r| r.get(0))?;
+        let gold_sum = scalar_sum(&gold_sql)?;
         let mut decoy_mutant_sums = BTreeMap::new();
         for decoy in &raw_child_cols[1..] {
-            decoy_mutant_sums.insert(
-                decoy.clone(),
-                conn.query_row(&query_for_col(decoy), [], |r| r.get(0))?,
-            );
+            decoy_mutant_sums.insert(decoy.clone(), scalar_sum(&query_for_col(decoy))?);
         }
 
         let schema_block = format!("<schema>\n{parent_ddl}\n{child_ddl}\n</schema>\n");

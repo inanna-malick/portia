@@ -389,40 +389,10 @@ pub fn parse_normalized_probe_command(sql: &str) -> Result<Option<NormalizedProb
     }
 }
 
-fn is_allowed_introspection_pragma_name(name: &ObjectName) -> bool {
-    let is_info = |s: &str| s.eq_ignore_ascii_case("table_info") || s.eq_ignore_ascii_case("table_xinfo");
-    match name.0.as_slice() {
-        [p] => p.quote_style.is_none() && is_info(&p.value),
-        [sch, p] => sch.quote_style.is_none() && p.quote_style.is_none()
-            && sch.value.eq_ignore_ascii_case("main") && is_info(&p.value),
-        _ => false,
-    }
-}
-
-fn parse_sqlite_pragma_ast_table(parser: &mut SqlParser<'_>) -> Result<BTreeSet<String>, String> {
-    let name = parser.parse_object_name(false).map_err(|e| format!("InvalidReadSQL: {e}"))?;
-    if !is_allowed_introspection_pragma_name(&name) || !parser.consume_token(&Token::LParen) {
-        return Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string());
-    }
-    let tbl = match parser.next_token().token {
-        Token::Word(w) => {
-            if w.quote_style.is_none() && is_sqlite_reserved_keyword(&w.value) {
-                return Err(format!("InvalidReadSQL: reserved SQLite keyword `{}` must be quoted in PRAGMA", w.value));
-            }
-            w.value
-        }
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => s,
-        _ => return Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string()),
-    };
-    parser.expect_token(&Token::RParen).map_err(|e| format!("InvalidReadSQL: {e}"))?;
-    while parser.consume_token(&Token::SemiColon) {}
-    if parser.peek_token().token != Token::EOF {
-        return Err("InvalidReadSQL: multi-statement PRAGMA is not permitted".to_string());
-    }
-    Ok((!tbl.is_empty()).then(|| tbl.to_lowercase()).into_iter().collect())
-}
-
-/// Parse a `READ` or `PROBE` SQL string and extract all referenced base tables.
+/// Parse a `READ` or normalized `PROBE` SQL string and extract all referenced base tables.
+///
+/// Raw `PRAGMA` statements are unconditionally rejected (`ΔConcepts < 0`); callers must use
+/// dialect-agnostic `SHOW TABLES;` or `DESCRIBE <table>;` for schema probes.
 pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String> {
     let trimmed = strip_leading_sql_comments(sql).trim();
     if let Some(cmd) = parse_normalized_probe_command(trimmed)? {
@@ -435,7 +405,7 @@ pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String>
     let mut parser = SqlParser::new(&dialect).try_with_sql(trimmed).map_err(|e| format!("InvalidReadSQL: {e}"))?;
     while parser.consume_token(&Token::SemiColon) {}
     if parser.parse_keyword(Keyword::PRAGMA) {
-        return parse_sqlite_pragma_ast_table(&mut parser);
+        return Err("SQLReadAuthorizerDenied: raw PRAGMA is not permitted; use SHOW TABLES or DESCRIBE".to_string());
     }
     let stmts = SqlParser::parse_sql(&dialect, trimmed).map_err(|e| format!("InvalidReadSQL: {e}"))?;
     if stmts.len() != 1 {
@@ -444,9 +414,9 @@ pub fn parse_read_or_probe_tables(sql: &str) -> Result<BTreeSet<String>, String>
     match &stmts[0] {
         Statement::Query(q) => collect_tables_from_sql_query_ast(q),
         Statement::Pragma { .. } => {
-            Err("SQLReadAuthorizerDenied: mutating or non-introspection PRAGMA refused".to_string())
+            Err("SQLReadAuthorizerDenied: raw PRAGMA is not permitted; use SHOW TABLES or DESCRIBE".to_string())
         }
-        other => Err(format!("InvalidReadSQL: only SELECT or PRAGMA allowed, got {other:?}")),
+        other => Err(format!("InvalidReadSQL: only SELECT or normalized PROBE allowed, got {other:?}")),
     }
 }
 

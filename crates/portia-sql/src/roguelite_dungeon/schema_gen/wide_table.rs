@@ -3,9 +3,9 @@
 use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
 use portia_nursery::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
 use proptest::prelude::*;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::EngineError;
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
@@ -37,8 +37,8 @@ pub struct WideTableDungeonInstance {
 }
 
 impl WideTableDungeonInstance {
-    /// Open a hardened in-memory `rusqlite::Connection` seeded with `self.setup_sql`.
-    pub fn open_in_memory_connection(&self) -> Result<Connection, EngineError> {
+    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
+    pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 }
@@ -151,7 +151,7 @@ impl WideTableDungeonSpec {
         }
     }
 
-    /// Compare Raw `SELECT *` Wide-Row Bloat against Column-Projection Finesse directly on `rusqlite::Connection`.
+    /// Compare Raw `SELECT *` Wide-Row Bloat against Column-Projection Finesse directly on [`SqlxMultiDbBackend`].
     pub fn compare_select_star_vs_projection_finesse(
         &self,
     ) -> Result<(WideTableDungeonInstance, WideTableFinesseComparison), EngineError> {

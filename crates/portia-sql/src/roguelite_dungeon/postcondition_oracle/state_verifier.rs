@@ -3,8 +3,8 @@
 use portia_core::domain::{LockState, PolicyState};
 use portia_nursery::nursery_scenario::UnifiedScenarioTrapModifier;
 use portia_nursery::roguelite_lattice::{IntentTrajectoryKind, StewardAgendaStep};
-use rusqlite::Connection;
 
+use crate::backend::SqlxMultiDbBackend;
 use crate::engine::{diff_shadow_databases, list_sqlite_user_tables, EngineError, SqlValue};
 
 use super::super::seed_builder::UnifiedSqlScenarioInstance;
@@ -15,7 +15,7 @@ use super::super::seed_builder::UnifiedSqlScenarioInstance;
 /// deceptive columns, and bystander locked rows remain untouched.
 pub fn verify_scenario_postcondition_on_connection(
     instance: &UnifiedSqlScenarioInstance,
-    after_conn: &Connection,
+    after_conn: &SqlxMultiDbBackend,
 ) -> Result<bool, EngineError> {
     let baseline_conn = instance.open_in_memory_connection()?;
     if list_sqlite_user_tables(after_conn)? != list_sqlite_user_tables(&baseline_conn)? {

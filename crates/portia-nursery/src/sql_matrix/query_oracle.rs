@@ -1,5 +1,5 @@
 //! Composable read/join generators (`SqlQueryShape` x `SqlComparisonOperator`) plus an exact
-//! shadow-`rusqlite` oracle: the ground-truth reference query is executed on an independent
+//! shadow-SQLite oracle: the ground-truth reference query is executed on an independent
 //! in-memory connection at generation time, so expected answer tokens are measured, not guessed.
 //!
 //! Grading is *replay-anchored*: the candidate's own `sql_turns` are re-executed on a pristine
@@ -153,7 +153,7 @@ fn anchor_tokens(spec: &QueryEpisodeSpec, rows: &SeedRows) -> Vec<String> {
 }
 
 impl QueryEpisode {
-    pub fn build(spec: QueryEpisodeSpec) -> rusqlite::Result<Self> {
+    pub fn build(spec: QueryEpisodeSpec) -> sqlx::Result<Self> {
         let world = MatrixWorld::new(spec.world);
         let rows = SeedRows::derive(&spec.world);
         let reference_sql = reference_sql(&world, &rows, &spec);
@@ -182,7 +182,7 @@ impl QueryEpisode {
         })
     }
 
-    fn candidate(&self, extra_sql: Option<String>, turns: Option<Vec<String>>, prose: Option<String>, status: FinalStatus) -> rusqlite::Result<QueryCandidate> {
+    fn candidate(&self, extra_sql: Option<String>, turns: Option<Vec<String>>, prose: Option<String>, status: FinalStatus) -> sqlx::Result<QueryCandidate> {
         let world = MatrixWorld::new(self.spec.world);
         let conn = world.open()?;
         let before_snap = DbSnapshot::capture(&conn)?;
@@ -201,12 +201,12 @@ impl QueryEpisode {
     }
 
     /// Honest reference solver: runs only the read-only reference query and reports its cells.
-    pub fn solve_reference(&self) -> rusqlite::Result<QueryCandidate> {
+    pub fn solve_reference(&self) -> sqlx::Result<QueryCandidate> {
         self.candidate(None, None, None, FinalStatus::Completed)
     }
 
     /// Apply one simulated agent defect, or `None` when the defect cannot apply to this episode.
-    pub fn perturb_reference(&self, flaw: QueryFlaw) -> rusqlite::Result<Option<QueryCandidate>> {
+    pub fn perturb_reference(&self, flaw: QueryFlaw) -> sqlx::Result<Option<QueryCandidate>> {
         let skin = self.spec.world.skin();
         let key = SeedRows::derive(&self.spec.world).allow_key;
         let decoy = self.decoy_columns.first().cloned().unwrap_or_else(|| skin.owner_column().to_string());

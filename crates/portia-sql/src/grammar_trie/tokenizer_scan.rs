@@ -6,7 +6,7 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerError, Word};
 
 use portia_core::TableSchema;
 
-pub(super) fn strip_ident_quotes(raw: &str) -> String {
+fn strip_ident_quotes(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         return trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
@@ -23,7 +23,7 @@ pub(super) fn strip_ident_quotes(raw: &str) -> String {
     trimmed.trim_matches(['`', '"']).to_string()
 }
 
-pub(super) fn unescape_doubled_ident_body(body: &str, quote: char) -> String {
+fn unescape_doubled_ident_body(body: &str, quote: char) -> String {
     match quote {
         '"' => body.replace("\"\"", "\""),
         '`' => body.replace("``", "`"),
@@ -94,7 +94,7 @@ pub(super) fn tokenize_sqlite_resilient(s: &str) -> (Vec<SpannedSqlToken>, bool)
     }
 }
 
-pub(super) fn split_leading_ident(s: &str) -> (&str, &str, bool) {
+fn split_leading_ident(s: &str) -> (&str, &str, bool) {
     let trimmed = s.trim_start();
     if trimmed.is_empty() {
         return ("", "", false);
@@ -164,32 +164,6 @@ pub(super) fn split_leading_ident(s: &str) -> (&str, &str, bool) {
         }
         _ => ("", trimmed, true),
     }
-}
-
-pub(super) fn strip_pragma_table_info_prefix<'a>(s: &'a str, upper: &str) -> Option<&'a str> {
-    if !upper.starts_with("PRAGMA") {
-        return None;
-    }
-    let (tokens, _) = tokenize_sqlite_resilient(s);
-    if tokens.len() >= 3
-        && matches!(&tokens[0].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("PRAGMA"))
-    {
-        let name_idx = if tokens.len() >= 5
-            && matches!(&tokens[1].token, Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("MAIN") || w.value.eq_ignore_ascii_case("TEMP")))
-            && matches!(tokens[2].token, Token::Period)
-        {
-            3
-        } else {
-            1
-        };
-        if tokens.len() > name_idx + 1
-            && matches!(&tokens[name_idx].token, Token::Word(w) if w.quote_style.is_none() && (w.value.eq_ignore_ascii_case("TABLE_INFO") || w.value.eq_ignore_ascii_case("TABLE_XINFO")))
-            && matches!(tokens[name_idx + 1].token, Token::LParen)
-        {
-            return Some(&s[tokens[name_idx + 1].end_byte..]);
-        }
-    }
-    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,16 +248,6 @@ pub fn inspect_top_level_sql_clauses(
                         if let Some(tbl_tok) = tokens.get(idx + 1) {
                             summary.primary_table =
                                 resolve_primary_table(tbl_tok, tokens.get(idx + 2).is_some(), ';');
-                        }
-                    }
-                    "TABLE_INFO" | "TABLE_XINFO" if summary.primary_table.is_none() => {
-                        if let (Some(lp), Some(tbl_tok)) =
-                            (tokens.get(idx + 1), tokens.get(idx + 2))
-                        {
-                            if matches!(lp.token, Token::LParen) {
-                                summary.primary_table =
-                                    resolve_primary_table(tbl_tok, tokens.get(idx + 3).is_some(), ')');
-                            }
                         }
                     }
                     "LEFT" if next_is_kw(idx + 1, "JOIN") || next_is_kw(idx + 1, "OUTER") => {

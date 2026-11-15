@@ -1,8 +1,9 @@
 //! Canonical reference SQL synthesis and candidate result-set comparison.
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
-use rusqlite::Connection;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
+use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
 use crate::engine::{EngineError, SqlRow, SqlValue};
 
 use super::schema_probe::{
@@ -11,29 +12,55 @@ use super::schema_probe::{
 };
 use super::shape_syntax::{candidate_sql_matches_shape, SqlQueryShapeEvaluationReceipt};
 
-fn execute_readonly_query_rows(conn: &Connection, sql: &str) -> Result<Vec<SqlRow>, EngineError> {
-    let mut stmt = conn.prepare(sql)?;
-    let col_names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let mut map = SqlRow::new();
-        for (idx, col_name) in col_names.iter().enumerate() {
-            let val_ref = row.get_ref(idx)?;
-            let sql_val = match val_ref {
-                rusqlite::types::ValueRef::Null => SqlValue::Null,
-                rusqlite::types::ValueRef::Integer(i) => SqlValue::Integer(i),
-                rusqlite::types::ValueRef::Real(f) => SqlValue::Text(format!("{f:.6}")),
-                rusqlite::types::ValueRef::Text(t) => {
-                    SqlValue::Text(String::from_utf8_lossy(t).into_owned())
+fn execute_readonly_query_rows(
+    db: &SqlxMultiDbBackend,
+    sql: &str,
+) -> Result<Vec<SqlRow>, EngineError> {
+    match db.pool() {
+        LiveSqlxPool::Sqlite(pool) => {
+            let rows = db.runtime.block_on(sqlx::query(sql).fetch_all(pool))?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut map = SqlRow::new();
+                for (idx, col) in row.columns().iter().enumerate() {
+                    let raw = row.try_get_raw(idx)?;
+                    let sql_val = if raw.is_null() {
+                        SqlValue::Null
+                    } else {
+                        match raw.type_info().name() {
+                            "INTEGER" => SqlValue::Integer(row.try_get_unchecked::<i64, _>(idx)?),
+                            "REAL" => {
+                                let f: f64 = row.try_get_unchecked(idx)?;
+                                SqlValue::Text(format!("{f:.6}"))
+                            }
+                            "BLOB" => SqlValue::Blob(row.try_get_unchecked::<Vec<u8>, _>(idx)?),
+                            _ => {
+                                let bytes: Vec<u8> = row.try_get_unchecked(idx)?;
+                                SqlValue::Text(String::from_utf8_lossy(&bytes).into_owned())
+                            }
+                        }
+                    };
+                    map.insert(col.name().to_string(), sql_val);
                 }
-                rusqlite::types::ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
-            };
-            map.insert(col_name.clone(), sql_val);
+                out.push(map);
+            }
+            Ok(out)
         }
-        out.push(map);
+        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => {
+            let res = db.query_readonly(sql, SqlQueryBudget::default(), None)?;
+            Ok(res
+                .rows
+                .iter()
+                .map(|vals| {
+                    res.columns
+                        .iter()
+                        .zip(vals.iter())
+                        .map(|(c, v)| (c.clone(), SqlValue::from_json_value(v)))
+                        .collect()
+                })
+                .collect())
+        }
     }
-    Ok(out)
 }
 
 fn rows_match_ground_truth(reference_rows: &[SqlRow], candidate_rows: &[SqlRow]) -> bool {
@@ -57,7 +84,7 @@ fn rows_match_ground_truth(reference_rows: &[SqlRow], candidate_rows: &[SqlRow])
 
 /// Inspect `conn` and synthesize the canonical ground-truth reference SQL statement for `shape`.
 pub fn canonical_reference_sql_for_shape(
-    conn: &Connection,
+    conn: &SqlxMultiDbBackend,
     shape: SqlQueryShape,
 ) -> Result<String, EngineError> {
     let (schemas, graph) = inspect_ordered_schemas_and_graph(conn)?;
@@ -190,7 +217,7 @@ pub fn canonical_reference_sql_for_shape(
 /// Synthesize a canonical range/pattern query exercising [`SqlComparisonOperator`] (`>`, `>=`, `<`, `<=`, `!=`, `LIKE`)
 /// against the primary table of `conn`.
 pub fn canonical_reference_sql_for_comparison_op(
-    conn: &Connection,
+    conn: &SqlxMultiDbBackend,
     op: SqlComparisonOperator,
 ) -> Result<String, EngineError> {
     let (schemas, _graph) = inspect_ordered_schemas_and_graph(conn)?;
@@ -269,9 +296,9 @@ pub fn canonical_reference_sql_for_comparison_op(
 }
 
 /// Evaluate a model's `candidate_sql` query against the ground-truth reference result for `expected_shape`
-/// on a live SQLite connection (`conn`).
+/// on a live [`SqlxMultiDbBackend`] (`conn`).
 pub fn evaluate_candidate_query_against_reference(
-    conn: &Connection,
+    conn: &SqlxMultiDbBackend,
     candidate_sql: &str,
     expected_shape: SqlQueryShape,
 ) -> Result<SqlQueryShapeEvaluationReceipt, EngineError> {

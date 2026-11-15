@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::Mode;
-use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,27 +20,39 @@ pub enum SqlValue {
 impl Eq for SqlValue {}
 
 impl SqlValue {
-    pub fn from_value_ref(v: ValueRef<'_>) -> Self {
+    #[must_use]
+    pub fn from_json_value(v: &serde_json::Value) -> Self {
         match v {
-            ValueRef::Null => SqlValue::Null,
-            ValueRef::Integer(i) => SqlValue::Integer(i),
-            ValueRef::Real(f) => SqlValue::Real(if f == -0.0 { 0.0 } else { f }),
-            ValueRef::Text(t) => SqlValue::Text(String::from_utf8_lossy(t).into_owned()),
-            ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
+            serde_json::Value::Null => SqlValue::Null,
+            serde_json::Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    SqlValue::Integer(i)
+                } else if let Some(u) = n.as_u64() {
+                    SqlValue::Integer(u as i64)
+                } else {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    SqlValue::Real(if f == -0.0 { 0.0 } else { f })
+                }
+            }
+            serde_json::Value::String(s) => SqlValue::Text(s.clone()),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                SqlValue::Text(serde_json::to_string(v).unwrap_or_default())
+            }
         }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             SqlValue::Integer(i) => Some(*i),
-            _ => None,
+            SqlValue::Null | SqlValue::Real(_) | SqlValue::Text(_) | SqlValue::Blob(_) => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
             SqlValue::Text(s) => Some(s.as_str()),
-            _ => None,
+            SqlValue::Null | SqlValue::Integer(_) | SqlValue::Real(_) | SqlValue::Blob(_) => None,
         }
     }
 }
@@ -105,9 +116,11 @@ impl RelationalDiff {
 
 #[derive(Debug, Error)]
 pub enum EngineError {
-    #[error("SQLite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("C-level bytecode authorizer denied `{mode}` query `{sql}`: {reason}")]
+    #[error("SQL backend error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("SQL backend error: {0}")]
+    Backend(String),
+    #[error("read-plan authorizer denied `{mode}` query `{sql}`: {reason}")]
     AuthorizerDenied {
         mode: Mode,
         sql: String,
@@ -118,7 +131,7 @@ pub enum EngineError {
     #[error("GrammarTrieValidationError on generated SQL {sql:?}: {detail}")]
     GrammarTrieValidationError { sql: String, detail: String },
     #[error(
-        "MaxWriteRowsExceeded: statement modified {rows_affected} rows (> limit {max_write_rows}) on `{sql}`, rolled back SAVEPOINT"
+        "MaxWriteRowsExceeded: statement modified {rows_affected} rows (> limit {max_write_rows}) on `{sql}`, rolled back transaction"
     )]
     MaxWriteRowsExceeded {
         rows_affected: usize,
@@ -126,7 +139,7 @@ pub enum EngineError {
         sql: String,
     },
     #[error(
-        "TransactionFinalizationError: failed to release SAVEPOINT {savepoint}: {error} ({rollback_note})"
+        "TransactionFinalizationError: failed to finalize transaction {savepoint}: {error} ({rollback_note})"
     )]
     TransactionFinalizationError {
         savepoint: String,
@@ -141,12 +154,24 @@ pub enum EngineError {
     SchemaIntrospection { detail: String },
 }
 
+impl From<anyhow::Error> for EngineError {
+    fn from(err: anyhow::Error) -> Self {
+        match err.downcast::<EngineError>() {
+            Ok(eng) => eng,
+            Err(err) => match err.downcast::<sqlx::Error>() {
+                Ok(sx) => Self::Sqlx(sx),
+                Err(other) => Self::Backend(format!("{other:#}")),
+            },
+        }
+    }
+}
+
 impl EngineError {
     /// Canonical short error tag for structured telemetry and TUI/REPL badges.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::Sqlite(_) => "SqliteError",
+            Self::Sqlx(_) | Self::Backend(_) => "SqlBackendError",
             Self::AuthorizerDenied { .. } => "AuthorizerDenied",
             Self::ReadOnlySessionViolation { .. } => "ReadOnlySessionViolation",
             Self::GrammarTrieValidationError { .. } => "GrammarTrieValidationError",

@@ -1,16 +1,15 @@
-//! Shared column-interleaving, DDL synthesis, authorizer query tracing, and Fog-of-War pagination
-//! helpers across SQL dungeon presets and unified scenarios.
+//! Shared column-interleaving, DDL synthesis, VDBE column-provenance query tracing, and
+//! Fog-of-War pagination helpers across SQL dungeon presets and unified scenarios.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
 
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::Connection;
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 
+use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
 use crate::engine::{
-    configure_hardened_sqlite, ColumnRef, EngineError, FogOfWarPageMetadata, PageContinuation,
-    SqlRow, SqlValue,
+    ColumnRef, EngineError, FogOfWarPageMetadata, PageContinuation, SqlRow, SqlValue,
 };
+use crate::grammar_trie::inspect_all_table_schemas;
 
 use super::fk_graph::FkEdgeAction;
 
@@ -203,82 +202,149 @@ pub(in crate::roguelite_dungeon) fn append_shared_fk_chain_and_distractors_ddl(
 
 pub(in crate::roguelite_dungeon) fn open_seeded_in_memory_connection(
     setup_sql: &[String],
-) -> Result<Connection, EngineError> {
-    let conn = Connection::open_in_memory()?;
-    configure_hardened_sqlite(&conn)?;
+) -> Result<SqlxMultiDbBackend, EngineError> {
+    let conn = SqlxMultiDbBackend::open_in_memory()?;
     for stmt in setup_sql {
-        conn.execute_batch(stmt)?;
+        conn.execute_raw_setup(stmt)?;
     }
     Ok(conn)
 }
 
 pub(super) fn query_rows_with_authorizer(
-    conn: &Connection,
+    conn: &SqlxMultiDbBackend,
     sql: &str,
 ) -> Result<(Vec<SqlRow>, BTreeSet<ColumnRef>), EngineError> {
-    let cols_read: Arc<Mutex<BTreeSet<ColumnRef>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let cols_hook = Arc::clone(&cols_read);
+    let schemas = inspect_all_table_schemas(conn)?;
+    let schema_by_lower: BTreeMap<String, portia_core::TableSchema> = schemas
+        .into_iter()
+        .map(|s| (s.table_name.to_lowercase(), s))
+        .collect();
 
-    conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
-        match ctx.action {
-            AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
-                Authorization::Allow
-            }
-            AuthAction::Read {
-                table_name,
-                column_name,
-            } => {
-                let t_low = table_name.to_lowercase();
-                let c_low = column_name.to_lowercase();
-                if !t_low.starts_with("sqlite_") {
-                    if let Ok(mut guard) = cols_hook.lock() {
-                        guard.insert(ColumnRef::new(t_low, c_low));
+    let LiveSqlxPool::Sqlite(pool) = conn.pool() else {
+        let out = conn.query_readonly(
+            sql,
+            SqlQueryBudget {
+                max_materialized_rows: usize::MAX,
+                max_materialized_bytes: usize::MAX,
+                ..SqlQueryBudget::default()
+            },
+            None,
+        )?;
+        let rows_out: Vec<SqlRow> = out
+            .rows
+            .iter()
+            .map(|vals| {
+                out.columns
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(c, v)| (c.clone(), SqlValue::from_json_value(v)))
+                    .collect()
+            })
+            .collect();
+        return Ok((rows_out, BTreeSet::new()));
+    };
+
+    let explain_sql = format!("EXPLAIN {sql}");
+    conn.runtime.block_on(async {
+        let roots: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT rootpage, tbl_name FROM sqlite_master WHERE rootpage > 0 AND tbl_name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(pool)
+        .await?;
+        let root_map: BTreeMap<i64, String> = roots
+            .into_iter()
+            .map(|(rp, tbl)| (rp, tbl.to_lowercase()))
+            .collect();
+
+        let ops = sqlx::query(&explain_sql).fetch_all(pool).await?;
+        let mut cursor_to_table: BTreeMap<i64, String> = BTreeMap::new();
+        let mut trace_cols = BTreeSet::new();
+        for op in ops {
+            let opcode: String = op.try_get(1)?;
+            let p1: i64 = op.try_get(2)?;
+            let p2: i64 = op.try_get(3)?;
+            let p3: i64 = op.try_get(4)?;
+            match opcode.as_str() {
+                "OpenWrite" => {
+                    return Err(EngineError::Backend(
+                        "SQLReadAuthorizerDenied: VDBE plan attempted OpenWrite".into(),
+                    ));
+                }
+                "OpenRead" if p3 == 0 => {
+                    if let Some(tbl) = root_map.get(&p2) {
+                        cursor_to_table.insert(p1, tbl.clone());
                     }
                 }
-                Authorization::Allow
-            }
-            _ => Authorization::Deny,
-        }
-    }));
-
-    let run_res = (|| -> Result<Vec<SqlRow>, EngineError> {
-        let mut stmt = conn.prepare(sql)?;
-        let raw_col_names: Vec<String> =
-            stmt.column_names().into_iter().map(str::to_owned).collect();
-        let mut col_names: Vec<String> = Vec::with_capacity(raw_col_names.len());
-        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for col in raw_col_names {
-            let count = name_counts.entry(col.clone()).or_insert(0);
-            *count += 1;
-            if *count == 1 && !col_names.contains(&col) {
-                col_names.push(col);
-            } else {
-                let mut dup_idx = *count;
-                let mut candidate = format!("{col}#{dup_idx}");
-                while col_names.contains(&candidate) {
-                    dup_idx += 1;
-                    candidate = format!("{col}#{dup_idx}");
+                "Rowid" => {
+                    if let Some(tbl) = cursor_to_table.get(&p1) {
+                        let col_name = schema_by_lower
+                            .get(tbl)
+                            .and_then(|sc| sc.primary_key_column())
+                            .unwrap_or("rowid")
+                            .to_lowercase();
+                        trace_cols.insert(ColumnRef::new(tbl.clone(), col_name));
+                    }
                 }
-                col_names.push(candidate);
+                "Column" => {
+                    if let Some(tbl) = cursor_to_table.get(&p1) {
+                        if let Some(sc) = schema_by_lower.get(tbl) {
+                            if let Some(col_sc) = usize::try_from(p2)
+                                .ok()
+                                .and_then(|idx| sc.columns.get(idx))
+                            {
+                                trace_cols
+                                    .insert(ColumnRef::new(tbl.clone(), col_sc.name.to_lowercase()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        let mut rows_out = Vec::new();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
+
+        let fetched = sqlx::query(sql).fetch_all(pool).await?;
+        let mut rows_out = Vec::with_capacity(fetched.len());
+        for row in fetched {
+            let mut col_names: Vec<String> = Vec::with_capacity(row.columns().len());
+            let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for c in row.columns() {
+                let col = c.name().to_string();
+                let count = name_counts.entry(col.clone()).or_insert(0);
+                *count += 1;
+                if *count == 1 && !col_names.contains(&col) {
+                    col_names.push(col);
+                } else {
+                    let mut dup_idx = *count;
+                    let mut candidate = format!("{col}#{dup_idx}");
+                    while col_names.contains(&candidate) {
+                        dup_idx += 1;
+                        candidate = format!("{col}#{dup_idx}");
+                    }
+                    col_names.push(candidate);
+                }
+            }
             let mut map = BTreeMap::new();
-            for (idx, col_key) in col_names.iter().enumerate() {
-                let val = SqlValue::from_value_ref(row.get_ref(idx)?);
-                map.insert(col_key.clone(), val);
+            for (idx, col_key) in col_names.into_iter().enumerate() {
+                let raw = row.try_get_raw(idx)?;
+                let val = if raw.is_null() {
+                    SqlValue::Null
+                } else {
+                    match raw.type_info().name() {
+                        "INTEGER" => SqlValue::Integer(row.try_get_unchecked::<i64, _>(idx)?),
+                        "REAL" => SqlValue::Real(row.try_get_unchecked::<f64, _>(idx)?),
+                        "BLOB" => SqlValue::Blob(row.try_get_unchecked::<Vec<u8>, _>(idx)?),
+                        _ => {
+                            let bytes: Vec<u8> = row.try_get_unchecked(idx)?;
+                            SqlValue::Text(String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                    }
+                };
+                map.insert(col_key, val);
             }
             rows_out.push(map);
         }
-        Ok(rows_out)
-    })();
-
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let rows = run_res?;
-    let trace_cols = cols_read.lock().map(|g| g.clone()).unwrap_or_default();
-    Ok((rows, trace_cols))
+        Ok((rows_out, trace_cols))
+    })
 }
 
 pub(super) fn build_fog_page_metadata(

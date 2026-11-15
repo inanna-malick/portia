@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use portia_nursery::nursery_scenario::{ScenarioLanguage, SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::prompts_8lang::{render_governance_prompt, render_read_prompt};
-use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
+use portia_nursery::sql_matrix::world::{query_cells, DbSnapshot, EvalSkin, MatrixWorld, WorldConn, WorldSpec};
 use portia_nursery::sql_matrix::{
     arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, FinalStatus,
     GovernanceEpisode, GovernanceFlaw, GovernanceTrap, MatrixLanguage, PromptView, QueryEpisode, QueryFlaw,
@@ -262,17 +262,14 @@ fn eval_fixture_names(root: &Path) -> BTreeSet<String> {
     paths.sort();
     assert_eq!(paths.len(), 6, "expected six `examples/*.sqlite` fixtures");
     let mut names = BTreeSet::new();
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     for path in paths {
-        let uri = format!("file:{}?mode=ro", path.display());
-        let conn = rusqlite::Connection::open_with_flags(uri, flags).expect("open fixture read-only");
-        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;").expect("prepare sqlite_master");
-        let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query tables").collect::<Result<Vec<String>, _>>().expect("collect tables");
-        for table in tables {
+        let conn = WorldConn::open_read_only_file(&path).expect("open fixture read-only");
+        let tables = query_cells(&conn, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;").expect("query tables");
+        for row in tables {
+            let table = &row[0];
             names.insert(table.to_lowercase());
-            let mut info = conn.prepare(&format!("PRAGMA table_info(\"{}\");", table.replace('"', "\"\""))).expect("prepare table_info");
-            let columns = info.query_map([], |row| row.get::<_, String>(1)).expect("query columns");
-            names.extend(columns.map(|column| column.expect("column").to_lowercase()));
+            let cols = query_cells(&conn, &format!("PRAGMA table_info(\"{}\");", table.replace('"', "\"\""))).expect("table_info");
+            names.extend(cols.into_iter().map(|col| col[1].to_lowercase()));
         }
     }
     names
