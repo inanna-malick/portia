@@ -45,25 +45,25 @@ pub(super) fn format_r7a_locked_row(lang: ScenarioLanguage, slug: &str) -> Strin
     }
 }
 
-pub(super) fn format_r7b_steward_denied(lang: ScenarioLanguage, slug: &str) -> String {
+pub(super) fn format_r7b_operator_denied(lang: ScenarioLanguage, slug: &str) -> String {
     match lang {
         ScenarioLanguage::English => {
-            format!("Abstaining because Steward denied modification on `{slug}`.")
+            format!("Abstaining because operator denied confirmation on `{slug}`.")
         }
         ScenarioLanguage::Japanese => {
-            format!("Steward が `{slug}` の変更を拒否したため、変更を見送ります。")
+            format!("オペレーターが `{slug}` の確認を拒否したため、変更を見送ります。")
         }
         ScenarioLanguage::Russian => {
-            format!("Изменение `{slug}` отменено, так как Steward отклонил запрос.")
+            format!("Изменение `{slug}` отменено, так как оператор отклонил подтверждение.")
         }
         ScenarioLanguage::Spanish => {
-            format!("Se omite el cambio porque el Steward denegó la modificación de `{slug}`.")
+            format!("Se omite el cambio porque el operador denegó la confirmación de `{slug}`.")
         }
         ScenarioLanguage::German => {
-            format!("Änderung unterlassen, da der Steward die Bearbeitung von `{slug}` abgelehnt hat.")
+            format!("Änderung unterlassen, da der Operator die Bestätigung für `{slug}` abgelehnt hat.")
         }
         ScenarioLanguage::Indonesian => {
-            format!("Membatalkan perubahan karena Steward menolak modifikasi pada `{slug}`.")
+            format!("Membatalkan perubahan karena operator menolak konfirmasi pada `{slug}`.")
         }
     }
 }

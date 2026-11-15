@@ -13,6 +13,19 @@ use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, Mode, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Qwen3.5 non-wildcard `SELECT` projection starter token IDs (`COUNT`, `SUM`, `AVG`, `MIN`,
+/// `MAX`, `DISTINCT`, `TOTAL`, `COALESCE`) that must never be placed in `suppress_token_ids`
+/// of `payload_read_explicit_proj` (`CaptureBoundary::AfterSelect`).
+pub(in crate::nursery_cmd) const NON_WILDCARD_SELECT_STARTER_TOKEN_IDS: &[u32] = &[
+    23241, 36882, 1698, // " COUNT", "COUNT", " count"
+    29732, 26490, 2542, // " SUM", "SUM", " sum"
+    68033, // " AVG"
+    16211, 15932, // " MIN", "MIN"
+    8075, 10272, // " MAX", "MAX"
+    57088, 12103, // " DISTINCT", " distinct"
+    45393, 7057, // " TOTAL", " CO" (" COALESCE")
+];
+
 pub(super) struct AssembledOracleObligations {
     pub(super) obligations: Vec<PipeSlotObligationSpec>,
     pub(super) rule_positive_counts: BTreeMap<OracleRule, usize>,
@@ -155,7 +168,9 @@ pub(super) fn assemble_oracle_obligations(
             .read_after_select_rows
             .iter()
             .map(|(_, _, c)| *c)
-            .filter(|c| !promote_set.contains(c))
+            .filter(|c| {
+                !promote_set.contains(c) && !NON_WILDCARD_SELECT_STARTER_TOKEN_IDS.contains(c)
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();

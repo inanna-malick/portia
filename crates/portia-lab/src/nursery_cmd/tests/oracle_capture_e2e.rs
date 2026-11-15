@@ -1,6 +1,9 @@
 //! End-to-end pure-Rust `.safetensors` checkpoint + dumb-tensor `portia-runtime` calibration
 //! harvest and Clarabel SOCP bisimulation verification test (`<= 350` LOC).
 
+#[path = "oracle_capture_roots_and_jobs.rs"]
+mod oracle_capture_roots_and_jobs;
+
 use super::oracle_capture_fixture::{
     write_synthetic_oracle_checkpoint_dir, DUMB_TENSOR_ORACLE_CAPTURE_MOCK_PY,
 };
@@ -54,6 +57,7 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         max_plan_tokens: 32,
         widened_slots: 128,
         external_domain_limit: Some(3),
+        jobs: 1,
     };
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
         .expect("run_oracle_capture_harvest should succeed over real SQLite worlds");
@@ -77,20 +81,33 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     assert!(raw_cap.get("activations").is_none(), "inline activations must be omitted");
     assert!(raw_cap.get("residuals").is_none(), "inline residuals must be omitted");
     assert_eq!(receipt.rule_positive_counts.len(), OracleRule::ALL.len());
+    assert_eq!(OracleRule::ALL.len(), 20);
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R1ProbeCatalogInitial],
-        receipt.external_domains_harvested * 20
+        receipt.external_domains_harvested * 31
             + 2 * crate::nursery_cmd::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
             + receipt.train_episodes_harvested
     );
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R2bProbeOnJoinFollowup],
-        receipt.external_domains_harvested * 2
+        receipt.external_domains_harvested * 3
     );
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R2cProbeSecondTableColdJoin],
-        receipt.external_domains_harvested * 3
+        receipt.external_domains_harvested * 4
             + crate::nursery_cmd::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
+    );
+    assert_eq!(
+        receipt.rule_positive_counts[&OracleRule::R3cReadRepairAfterSqlError],
+        receipt.external_domains_harvested
+    );
+    assert_eq!(
+        receipt.rule_positive_counts[&OracleRule::R3dReadSecondHop],
+        receipt.external_domains_harvested
+    );
+    assert_eq!(
+        receipt.rule_positive_counts[&OracleRule::R8cWriteRepairAfterSqlError],
+        receipt.external_domains_harvested
     );
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R6bAskAfterStewardRollback],

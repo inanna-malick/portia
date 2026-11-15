@@ -196,7 +196,7 @@ fn cli_nursery_subcommand_parses_backwards_compatible_defaults_and_live_openai_f
         panic!("expected LabCommands::Nursery");
     }
 
-    // 4. Native Rust on-policy oracle calibration flags (`--oracle-capture-out` + `--target-layer`):
+    // 4. Native Rust on-policy oracle calibration flags (`--oracle-capture-out` + `--target-layer` + `--jobs`):
     let capture_cli = LabCli::try_parse_from([
         "portia-lab",
         "nursery",
@@ -210,12 +210,15 @@ fn cli_nursery_subcommand_parses_backwards_compatible_defaults_and_live_openai_f
         "/tmp/on_policy_captures.json",
         "--target-layer",
         "22",
+        "--jobs",
+        "4",
     ])
     .expect("parse oracle capture nursery flags");
     if let LabCommands::Nursery {
         episodes,
         oracle_capture_out,
         target_layer,
+        jobs,
         ..
     } = capture_cli.command
     {
@@ -225,6 +228,7 @@ fn cli_nursery_subcommand_parses_backwards_compatible_defaults_and_live_openai_f
             Some(Path::new("/tmp/on_policy_captures.json"))
         );
         assert_eq!(target_layer, Some(22));
+        assert_eq!(jobs, 4);
     } else {
         panic!("expected LabCommands::Nursery");
     }

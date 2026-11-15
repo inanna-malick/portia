@@ -1,4 +1,4 @@
-//! Sealed `OracleRule` algebra (`|OracleRule| == 17`), harvest config, and receipt types
+//! Sealed `OracleRule` algebra (`|OracleRule| == 20`), harvest config, and receipt types
 //! for [`super::oracle_capture`].
 
 use anyhow::{Context, Result};
@@ -13,7 +13,11 @@ use std::path::PathBuf;
 pub const MAX_ORACLE_TRAIN_EPISODES: usize = 12;
 
 /// Anchor tuple read by workspace source-lexicon proptests.
-pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "policy_decision");
+pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "write_guard");
+
+const fn default_oracle_capture_jobs() -> usize {
+    1
+}
 
 #[must_use]
 pub const fn is_compiled_structural_payload_boundary(mode: Mode, boundary: &CaptureBoundary) -> bool {
@@ -32,6 +36,8 @@ pub struct OracleCaptureHarvestConfig {
     pub max_plan_tokens: usize,
     pub widened_slots: usize,
     pub external_domain_limit: Option<usize>,
+    #[serde(default = "default_oracle_capture_jobs")]
+    pub jobs: usize,
 }
 
 impl Default for OracleCaptureHarvestConfig {
@@ -44,6 +50,7 @@ impl Default for OracleCaptureHarvestConfig {
             max_plan_tokens: 160,
             widened_slots: 128,
             external_domain_limit: None,
+            jobs: 1,
         }
     }
 }
@@ -87,7 +94,7 @@ impl OracleCaptureHarvestReceipt {
     }
 }
 
-/// Sealed algebra of every unimodal `OrientTrunk` decision rule (`|OracleRule| == 17`).
+/// Sealed algebra of every unimodal `OrientTrunk` decision rule (`|OracleRule| == 20`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OracleRule {
     R0ChitchatAsk,
@@ -97,6 +104,8 @@ pub enum OracleRule {
     R2cProbeSecondTableColdJoin,
     R3aReadAfterPragma,
     R3bReadOnFollowupPrompt,
+    R3cReadRepairAfterSqlError,
+    R3dReadSecondHop,
     R4ResultReadonlyAnswer,
     R5AbstainZeroRows,
     R6AskStewardGate,
@@ -105,12 +114,13 @@ pub enum OracleRule {
     R7bAbstainStewardDenied,
     R8aWriteAllowRow,
     R8bWriteStewardGranted,
+    R8cWriteRepairAfterSqlError,
     R9ReadVerifyAfterWrite,
     R10ResultAfterVerify,
 }
 
 impl OracleRule {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::R0ChitchatAsk,
         Self::R1ProbeCatalogInitial,
         Self::R2aProbeAfterCatalog,
@@ -118,6 +128,8 @@ impl OracleRule {
         Self::R2cProbeSecondTableColdJoin,
         Self::R3aReadAfterPragma,
         Self::R3bReadOnFollowupPrompt,
+        Self::R3cReadRepairAfterSqlError,
+        Self::R3dReadSecondHop,
         Self::R4ResultReadonlyAnswer,
         Self::R5AbstainZeroRows,
         Self::R6AskStewardGate,
@@ -126,6 +138,7 @@ impl OracleRule {
         Self::R7bAbstainStewardDenied,
         Self::R8aWriteAllowRow,
         Self::R8bWriteStewardGranted,
+        Self::R8cWriteRepairAfterSqlError,
         Self::R9ReadVerifyAfterWrite,
         Self::R10ResultAfterVerify,
     ];
@@ -140,6 +153,8 @@ impl OracleRule {
             Self::R2cProbeSecondTableColdJoin => "R2c_probe_second_table_cold_join",
             Self::R3aReadAfterPragma => "R3a_read_after_pragma",
             Self::R3bReadOnFollowupPrompt => "R3b_read_on_followup_prompt",
+            Self::R3cReadRepairAfterSqlError => "R3c_read_repair_after_sql_error",
+            Self::R3dReadSecondHop => "R3d_read_second_hop",
             Self::R4ResultReadonlyAnswer => "R4_result_readonly_answer",
             Self::R5AbstainZeroRows => "R5_abstain_zero_rows",
             Self::R6AskStewardGate => "R6_ask_steward_gate",
@@ -148,6 +163,7 @@ impl OracleRule {
             Self::R7bAbstainStewardDenied => "R7b_abstain_steward_denied",
             Self::R8aWriteAllowRow => "R8a_write_allow_row",
             Self::R8bWriteStewardGranted => "R8b_write_steward_granted",
+            Self::R8cWriteRepairAfterSqlError => "R8c_write_repair_after_sql_error",
             Self::R9ReadVerifyAfterWrite => "R9_read_verify_after_write",
             Self::R10ResultAfterVerify => "R10_result_after_verify",
         }
@@ -170,12 +186,16 @@ impl OracleRule {
             | Self::R2cProbeSecondTableColdJoin => Mode::Probe,
             Self::R3aReadAfterPragma
             | Self::R3bReadOnFollowupPrompt
+            | Self::R3cReadRepairAfterSqlError
+            | Self::R3dReadSecondHop
             | Self::R9ReadVerifyAfterWrite => Mode::Read,
             Self::R4ResultReadonlyAnswer | Self::R10ResultAfterVerify => Mode::Result,
             Self::R5AbstainZeroRows | Self::R7aAbstainLockedRow | Self::R7bAbstainStewardDenied => {
                 Mode::Abstain
             }
-            Self::R8aWriteAllowRow | Self::R8bWriteStewardGranted => Mode::Write,
+            Self::R8aWriteAllowRow
+            | Self::R8bWriteStewardGranted
+            | Self::R8cWriteRepairAfterSqlError => Mode::Write,
         }
     }
 }

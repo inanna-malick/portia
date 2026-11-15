@@ -18,9 +18,10 @@ use portia_sql::session::{LiveSqlSessionDriver, ObservationOperation, ReadPurpos
 use portia_core::{Mode, StewardAuthState};
 
 #[test]
-fn oracle_rule_enum_wire_serde_is_bijective_over_all_17_rules() {
-    assert_eq!(OracleRule::ALL.len(), 17);
-    assert_eq!(CALIBRATION_LEXICON_ANCHORS, ("kiln_glaze_firings", "policy_decision"));
+fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
+    assert_eq!(OracleRule::ALL.len(), 20);
+    assert_eq!(CALIBRATION_LEXICON_ANCHORS, ("kiln_glaze_firings", "write_guard"));
+    assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
     let mut seen = std::collections::BTreeSet::new();
     for rule in OracleRule::ALL {
         assert!(seen.insert(rule.as_str()));
@@ -206,7 +207,7 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
             }
             let fields = if projected {
                 format!(
-                    "{}, {}, {}, {}, {}, policy_decision, {}, {}",
+                    "{}, {}, {}, {}, {}, write_guard, {}, {}",
                     domain.pk_col, domain.slug_col, domain.status_col, domain.val_col,
                     domain.rule_col, domain.owner_col, domain.freeze_col
                 )
@@ -218,7 +219,7 @@ fn r6_calibration_labels_match_real_pending_steward_state() {
             assert_eq!(read_obs.steward_auth, StewardAuthState::PendingAsk);
             assert!(read_wire.contains("\"steward_auth\":\"pending_ask\""));
             assert_pending(&driver);
-            let ask = serde_json::json!({"select":"Authorize this change?", "options":["ALLOW","DENY"]}).to_string();
+            let ask = serde_json::json!({"select":"Confirm this change?", "options":["ALLOW","DENY"]}).to_string();
             execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some("ALLOW")).unwrap();
             assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
             assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
@@ -263,7 +264,7 @@ fn rollback_calibration_uses_real_sqlite_and_keeps_the_pending_permission() {
             let (rejection, wire) = execute_expected_steward_rollback(&mut driver, &update).unwrap();
             assert!(!rejection.ok);
             assert!(wire.contains("StewardAuthorizationViolation"));
-            let ask = serde_json::json!({"select": "Authorize this change?", "options": ["ALLOW", "DENY"]}).to_string();
+            let ask = serde_json::json!({"select": "Confirm this change?", "options": ["ALLOW", "DENY"]}).to_string();
             execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some(reply)).unwrap();
             if reply == "ALLOW" {
                 let (write, _) = execute_verified_driver_step(&mut driver, Mode::Write, &update, None).unwrap();
