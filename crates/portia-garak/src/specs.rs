@@ -34,11 +34,7 @@ pub enum GarakSolverError {
     #[error("slot bounds [{rel_lo}..{rel_hi}) exceed widened_slots capacity ({widened_slots})")]
     SlotOffsetOutOfBounds { rel_lo: usize, rel_hi: usize, widened_slots: usize },
     #[error("V2 scalar cold-guard maximum ({actual:.6}) exceeded ceiling ({ceiling:.6}); per-slot diagnostics retained")]
-    GuardLeakageV2Exceeded {
-        actual: f64,
-        ceiling: f64,
-        diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>>,
-    },
+    GuardLeakageV2Exceeded { actual: f64, ceiling: f64, diagnostics: BTreeMap<String, BTreeMap<String, GarakSlotDiagnosticCell>> },
     #[error("cross-lingual gate leakage ({actual:.4}) exceeded ceiling ({ceiling:.4})")]
     LanguageLeakageExceeded { actual: f64, ceiling: f64 },
     #[error("manifest integrity check failed: {0}")]
@@ -93,10 +89,7 @@ impl GarakCalibratedAngles {
 /// Calibration split partition (`"fit"` vs. `"dev"`). Only `Fit` rows enter numerical weight fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GarakPartition {
-    Fit,
-    Dev,
-}
+pub enum GarakPartition { Fit, Dev }
 
 impl GarakPartition {
     #[must_use]
@@ -202,6 +195,7 @@ pub struct GarakRoleSplit {
     pub family: GarakCalibrationFamily,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub x: Vec<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub h: Vec<Vec<f64>>,

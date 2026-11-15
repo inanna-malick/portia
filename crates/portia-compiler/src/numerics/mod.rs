@@ -4,6 +4,7 @@
 //! Zero `nalgebra` or `faer` types appear in public fields—domain callers pass plain `&[f64]`,
 //! `&[f32]`, or `&[bf16]` slices, keeping internal numerical backends 100% swappable.
 
+pub mod activation_sidecar;
 pub mod deltanet_eval;
 pub mod gqa_eval;
 pub mod hf_cache;
@@ -17,6 +18,9 @@ pub mod subspace;
 pub mod wu_svd;
 
 use crate::error::V2CompilerError;
+pub use crate::numerics::activation_sidecar::{
+    read_activation_sidecar, write_f64_activation_sidecar, write_f64_row_matrices_sidecar,
+};
 use crate::numerics::subspace::OrthonormalSubspace;
 use faer::Mat;
 use half::bf16;

@@ -7,6 +7,7 @@ pub mod organ_recipe;
 pub mod readout;
 mod receipt_wire;
 pub mod sham_c1;
+pub(crate) mod sidecar_wire;
 pub mod specs;
 pub mod stage_plan;
 pub mod v2_concolic;

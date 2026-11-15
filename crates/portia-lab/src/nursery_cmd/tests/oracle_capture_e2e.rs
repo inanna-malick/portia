@@ -64,6 +64,18 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     assert_eq!(receipt.external_domains_harvested, 3);
     assert_eq!(receipt.train_episodes_harvested, 12);
     assert!(!temp_dir.path().join("on_policy_captures.json.control.json").exists());
+    let sidecar_path = temp_dir
+        .path()
+        .join("on_policy_captures.json.activations.safetensors");
+    assert!(sidecar_path.is_file(), "oracle_capture must emit .safetensors activation sidecar");
+    let raw_cap: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&capture_json_path).unwrap()).unwrap();
+    assert_eq!(
+        raw_cap["activations_safetensors"].as_str(),
+        Some("on_policy_captures.json.activations.safetensors")
+    );
+    assert!(raw_cap.get("activations").is_none(), "inline activations must be omitted");
+    assert!(raw_cap.get("residuals").is_none(), "inline residuals must be omitted");
     assert_eq!(receipt.rule_positive_counts.len(), OracleRule::ALL.len());
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R1ProbeCatalogInitial],
