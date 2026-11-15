@@ -175,6 +175,11 @@ fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
                     turns.push(mock_turn_tokens(mode, &payload));
                 }
             }
+            MatrixWork::Governance(cell) => {
+                for (mode, payload) in scripted_governance_turns(cell) {
+                    turns.push(mock_turn_tokens(mode, &payload));
+                }
+            }
             MatrixWork::Repl(session) => {
                 for (wave_index, wave) in session.waves.iter().enumerate() {
                     for (mode, payload) in scripted_repl_wave_turns(session, wave, wave_index) {
@@ -182,7 +187,6 @@ fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
                     }
                 }
             }
-            _ => {}
         }
     }
     turns

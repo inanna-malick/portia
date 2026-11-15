@@ -25,9 +25,7 @@ use portia_runtime::{
     EpisodeYield, EpistemicDomainEnv, RunCompletionState, SessionResetPolicy, SessionRunError,
     SessionSummaryReceipt, StdioQwenWorkerClient,
 };
-use portia_sql::session::{
-    parse_ask_user_reply, strip_markdown_code_fence, AskUserReply, DriverObservation,
-};
+use portia_sql::session::{strip_markdown_code_fence, DriverObservation};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};

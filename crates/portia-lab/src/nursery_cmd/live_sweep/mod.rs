@@ -240,7 +240,8 @@ where
                     materialize_live_sql_steward_temp_db(coord)?;
                 let before = capture_snapshot(temp_db.path())?;
                 let mut sql_driver = LiveSqlSessionDriver::open(temp_db.path(), 25)
-                    .context("failed to open temporary SQLite database in LiveSqlSessionDriver")?;
+                    .context("failed to open temporary SQLite database in LiveSqlSessionDriver")?
+                    .with_yolo(true);
                 let rec = run_synth_user_epistemic_episode_with_followups(
                     &mut sql_driver,
                     synth_user,

@@ -104,7 +104,7 @@ impl MatrixSqlEnv {
         write_approval: Option<WriteApproval>,
     ) -> Self {
         Self {
-            driver,
+            driver: driver.with_yolo(true),
             write_approval,
             revise_delivered: false,
             intercept_seq: 0,

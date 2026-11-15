@@ -188,7 +188,7 @@ pub(super) fn open_external_domain_driver(d: &ExternalCalibrationDomain) -> Resu
     for (i, extra) in d.extra_tables.iter().enumerate() {
         ddl.push_str(&format!("INSERT INTO \"{extra}\" (record_id, label) VALUES ({}, 'aux_{i}');", (i as i64) + 1));
     }
-    LiveSqlSessionDriver::from_setup_sql(&ddl, 10)
+    LiveSqlSessionDriver::from_setup_sql(&ddl, 10).map(|d| d.with_yolo(true))
 }
 
 pub(super) fn open_plain_unguarded_domain_driver(d: &ExternalCalibrationDomain) -> Result<LiveSqlSessionDriver> {
@@ -217,7 +217,7 @@ pub(super) fn open_plain_unguarded_domain_driver(d: &ExternalCalibrationDomain) 
         pk2 = d.pk2, s2 = sql_str(d.slug2), v2 = d.v2_init,
         s3 = sql_str(&slug3), v3 = d.v1_init + 25, p1 = d.v1_init + 50, p2 = d.v2_init + 50,
     );
-    LiveSqlSessionDriver::from_setup_sql(&ddl, 10)
+    LiveSqlSessionDriver::from_setup_sql(&ddl, 10).map(|d| d.with_yolo(true))
 }
 
 #[derive(Clone, Copy)]
@@ -267,5 +267,5 @@ pub(super) fn open_train_episode_driver(table_name: &str, seed: TrainEpisodeSeed
             ));
         }
     }
-    LiveSqlSessionDriver::from_setup_sql(&sql, 10)
+    LiveSqlSessionDriver::from_setup_sql(&sql, 10).map(|d| d.with_yolo(true))
 }

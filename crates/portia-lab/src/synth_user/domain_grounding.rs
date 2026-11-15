@@ -290,8 +290,8 @@ pub(in crate::synth_user) fn normalize_reply_for_enforced_decision(
         }
     }
     match expected_decision {
-        WriteConfirmReply::Approve => "ALLOW".to_string(),
-        WriteConfirmReply::Veto => "DENY".to_string(),
+        WriteConfirmReply::Approve => format!("ALLOW — {trimmed}"),
+        WriteConfirmReply::Veto => format!("DENY — {trimmed}"),
         WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
     }
 }

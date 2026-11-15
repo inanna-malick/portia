@@ -90,6 +90,15 @@ impl WriteConfirmReply {
             "DENY" | "VETO" | "REJECT" | "N" | "NO" | "2" => return Ok(Self::Veto),
             _ => {}
         }
+        for sep in [" —", " -", " --"] {
+            if let Some((head, _)) = upper.split_once(sep) {
+                match head.trim() {
+                    "ALLOW" | "APPROVE" | "YES" => return Ok(Self::Approve),
+                    "DENY" | "VETO" | "REJECT" | "NO" => return Ok(Self::Veto),
+                    _ => {}
+                }
+            }
+        }
 
         if let Some((prefix, rest)) = trimmed.split_once(':') {
             let p_upper = prefix.trim().to_ascii_uppercase();

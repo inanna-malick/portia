@@ -190,7 +190,7 @@ fn build_payload_suppress_tokens(
     // At `ModePayload(Mode::Write)` `CaptureBoundary::Opener`, suppress competing DML verb starters
     // (`UPDATE` vs `INSERT` vs `DELETE`) plus each row's top competitor token.
     if mode == Mode::Write && *boundary == CaptureBoundary::Opener {
-        for ((m, b, other_starter_tid), _) in &harvester.payload_groups {
+        for (m, b, other_starter_tid) in harvester.payload_groups.keys() {
             if *m == Mode::Write && *b == CaptureBoundary::Opener && *other_starter_tid != target {
                 suppress_set.insert(*other_starter_tid);
             }

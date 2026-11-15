@@ -77,7 +77,7 @@ where
         } else {
             SessionResetPolicy::PreserveWarmSessionKv
         },
-        ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
         capture: CaptureRequest::none(),
         base_ui_turn_index: events.len(),
     };

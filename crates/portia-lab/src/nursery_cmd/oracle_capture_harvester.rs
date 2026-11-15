@@ -71,7 +71,11 @@ pub(super) fn execute_verified_driver_step(
     if !legal.as_slice().contains(&mode) {
         bail!("illegal lattice step {mode:?} on {payload:?}: legal={legal:?}");
     }
-    let reply = ask_reply.unwrap_or("CLARIFY");
+    let reply = ask_reply.unwrap_or(if mode == Mode::Write {
+        "ALLOW"
+    } else {
+        "CLARIFY"
+    });
     let obs = driver.execute_turn(mode, payload, |_q| Ok(reply.to_string()));
     if !obs.ok {
         bail!(
@@ -199,9 +203,17 @@ fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHist
             let (mode_str, after_mode) = asst_body
                 .split_once("]\nPlan:")
                 .ok_or_else(|| anyhow::anyhow!("malformed assistant header in calibration history"))?;
-            let mode: Mode = mode_str
-                .parse()
-                .map_err(|_| anyhow::anyhow!("unknown Mode {mode_str:?} in calibration history"))?;
+            let mode = [
+                Mode::Probe,
+                Mode::Read,
+                Mode::Ask,
+                Mode::Write,
+                Mode::Result,
+                Mode::Abstain,
+            ]
+            .into_iter()
+            .find(|m| m.as_str() == mode_str)
+            .ok_or_else(|| anyhow::anyhow!("unknown Mode {mode_str:?} in calibration history"))?;
             let (plan_raw, after_think) = after_mode
                 .split_once("\n</think>\n")
                 .ok_or_else(|| anyhow::anyhow!("missing `</think>` in calibration history"))?;

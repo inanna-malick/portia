@@ -260,7 +260,7 @@ mod tests {
             0,
             "Inspect catalog.",
             &events,
-            &portia_core::relay::BankResolutionPolicy::UnpatchedBaseTrunk,
+            &portia_core::relay::BankResolutionPolicy::AllRequestedMounted,
         )
         .expect("emit replay spans for beam-tree episode");
 

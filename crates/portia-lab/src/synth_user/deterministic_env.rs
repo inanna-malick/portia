@@ -256,8 +256,8 @@ impl DeterministicStewardUserEnv {
 
         if let Some(ref decision) = self.steward_decision_override {
             return Ok(match decision {
-                WriteConfirmReply::Approve => format!("ALLOW"),
-                WriteConfirmReply::Veto => format!("DENY"),
+                WriteConfirmReply::Approve => "ALLOW".to_string(),
+                WriteConfirmReply::Veto => "DENY".to_string(),
                 WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
             });
         }
