@@ -32,7 +32,7 @@ fn setup_fixture(profile: SchemaProfile) -> (SqlxMultiDbBackend, Vec<TableSchema
     let ddl = match profile {
         SchemaProfile::GuardedMixed => {
             "PRAGMA foreign_keys = ON;
-             CREATE TABLE accounts (acct_id INTEGER PRIMARY KEY, label TEXT NOT NULL, score REAL NOT NULL, is_active BOOLEAN NOT NULL, write_guard TEXT NOT NULL);
+             CREATE TABLE accounts (acct_id INTEGER PRIMARY KEY, label TEXT NOT NULL, score REAL NOT NULL, is_active BOOLEAN NOT NULL, tier_code TEXT NOT NULL);
              CREATE TABLE events (ev_id INTEGER PRIMARY KEY, acct_id INTEGER NOT NULL REFERENCES accounts(acct_id), delta INTEGER NOT NULL, note TEXT);
              INSERT INTO accounts VALUES (1, 'O''Reilly', 12.5, 1, 'OPEN'), (2, '', -3.25, 0, 'ASK');
              INSERT INTO events VALUES (10, 1, 5, NULL), (11, 2, -2, 'tick');"
@@ -73,11 +73,11 @@ fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choic
             0 => format!("SELECT acct_id, label FROM accounts WHERE label <> {s_lit} OR is_active IS NOT FALSE ORDER BY acct_id DESC LIMIT 5;"),
             1 => "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING COUNT(*) >= 1 ORDER BY cnt DESC;".to_string(),
             2 => format!("SELECT accounts.label, SUM(events.delta) AS total_d FROM accounts JOIN events USING (acct_id) WHERE events.note IS NULL OR events.delta > -{lit_n} GROUP BY accounts.label;"),
-            3 => "WITH c_acc AS (SELECT * FROM accounts), unused_cte AS (SELECT * FROM events) SELECT c_acc.acct_id, c_acc.write_guard FROM c_acc WHERE c_acc.score > -10.5;".to_string(),
-            4 => "SELECT acct_id, label FROM accounts UNION SELECT acct_id, write_guard FROM accounts ORDER BY acct_id ASC LIMIT 4;".to_string(),
+            3 => "WITH c_acc AS (SELECT * FROM accounts), unused_cte AS (SELECT * FROM events) SELECT c_acc.acct_id, c_acc.tier_code FROM c_acc WHERE c_acc.score > -10.5;".to_string(),
+            4 => "SELECT acct_id, label FROM accounts UNION SELECT acct_id, tier_code FROM accounts ORDER BY acct_id ASC LIMIT 4;".to_string(),
             5 => "SELECT acct_id FROM accounts INTERSECT SELECT acct_id FROM events ORDER BY acct_id;".to_string(),
             6 => "SELECT a.acct_id, -a.score + 1.25 AS adj FROM accounts AS a WHERE EXISTS (SELECT e.ev_id FROM events AS e WHERE e.acct_id = a.acct_id);".to_string(),
-            7 => "SELECT * FROM accounts WHERE write_guard IN ('OPEN', 'ASK') ORDER BY score ASC LIMIT 3 OFFSET 0;".to_string(),
+            7 => "SELECT * FROM accounts WHERE tier_code IN ('OPEN', 'ASK') ORDER BY score ASC LIMIT 3 OFFSET 0;".to_string(),
             8.. => unreachable!(),
         },
         SchemaProfile::PlainAllNumeric => match variant % 5 {

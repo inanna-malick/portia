@@ -5,7 +5,7 @@ pub use super::super::observation::SqlExecutionLimitHit;
 use super::super::observation::TableName;
 pub use crate::engine::DatabaseSnapshot;
 use crate::{SqlQueryBudget, SqlStreamLimitHit};
-use portia_core::StewardAuthState;
+use portia_core::WriteConfirmState;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,12 +83,11 @@ impl DriverInterruptHandle {
 
 pub(super) const MAX_PREVIEW_READ_ROWS: usize = 64;
 
-/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows) and candidate choices.
+/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadPreviewSnapshot {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
-    pub candidate_choices: Vec<String>,
     pub referenced_tables: BTreeSet<String>,
 }
 
@@ -132,80 +131,20 @@ impl TaskWriteHistory {
     }
 }
 
-/// Causal provenance of a task-local Steward denial (`|Type| == |ValidStates|`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DenialSource {
-    #[default]
-    None,
-    /// Latest `SELECT` (or `SAVEPOINT` rollback) hit a hard `'DENY'`/`'LOCKED'` row:
-    /// seals `Mode::Write` and `Mode::Ask`, while keeping `Mode::Result` and `Mode::Probe` legal!
-    ObservedRowLock,
-    /// Human operator explicitly replied `DENY` to `[MODE: ASK]`:
-    /// terminal veto sealing `Mode::Write`, `Mode::Ask`, `Mode::Result`, and `Mode::Probe`.
-    OperatorVeto,
-}
-
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
     pub writes: TaskWriteHistory,
     pub db_reads_executed: u64,
-    pub steward_auth: StewardAuthState,
-    pub denial_source: DenialSource,
-    /// Underlying non-denied authorization posture (`NotRequired | PendingAsk | Granted`)
-    /// preserved across a transient `DenialSource::ObservedRowLock`.
-    pub auth_before_row_lock: StewardAuthState,
+    pub write_confirm: WriteConfirmState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_verification_tables: BTreeSet<TableName>,
 }
 
 impl TaskEpistemicState {
-    /// Monotonically latch a discovered `ASK` requirement on both the live posture and (when
-    /// currently masked by `ObservedRowLock`) the preserved `auth_before_row_lock`.
-    pub fn latch_ask_requirement(&mut self) {
-        self.steward_auth = self.steward_auth.latch_ask_requirement();
-        if self.denial_source == DenialSource::ObservedRowLock {
-            self.auth_before_row_lock = self.auth_before_row_lock.latch_ask_requirement();
-        }
-    }
-
-    /// Transition into `ObservedRowLock` (when no `OperatorVeto` is active), preserving any prior
-    /// `PendingAsk` or `Granted` posture in `auth_before_row_lock`.
-    pub fn latch_observed_row_lock(&mut self) {
-        if self.denial_source == DenialSource::OperatorVeto {
-            return;
-        }
-        if !self.steward_auth.is_denied() {
-            self.auth_before_row_lock = self.steward_auth;
-        }
-        self.steward_auth = StewardAuthState::Denied;
-        self.denial_source = DenialSource::ObservedRowLock;
-    }
-
-    /// Clear a transient `ObservedRowLock` on a subsequent non-all-`DENY` read, restoring the
-    /// preserved pre-lock posture (`NotRequired`, `PendingAsk`, or `Granted`).
-    pub fn clear_observed_row_lock(&mut self) {
-        if self.denial_source == DenialSource::ObservedRowLock {
-            self.steward_auth = self.auth_before_row_lock;
-            self.auth_before_row_lock = StewardAuthState::NotRequired;
-            self.denial_source = DenialSource::None;
-        }
-    }
-
-    /// Latch a terminal human `DENY` (`OperatorVeto`), clearing any saved row-lock state.
+    /// Latch a terminal operator `Veto` on `[MODE: WRITE]`, sealing `Write`, `Ask`, and `Result`.
     pub fn record_operator_veto(&mut self) {
-        self.steward_auth = StewardAuthState::Denied;
-        self.denial_source = DenialSource::OperatorVeto;
-        self.auth_before_row_lock = StewardAuthState::NotRequired;
-    }
-
-    /// Whether an operator `ALLOW` grant has been recorded in this task (including while masked by
-    /// a transient `ObservedRowLock`).
-    #[must_use]
-    pub const fn has_recorded_grant(&self) -> bool {
-        self.steward_auth.is_granted()
-            || (matches!(self.denial_source, DenialSource::ObservedRowLock)
-                && self.auth_before_row_lock.is_granted())
+        self.write_confirm = WriteConfirmState::OperatorVetoed;
     }
 }

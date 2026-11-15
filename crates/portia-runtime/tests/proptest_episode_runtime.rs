@@ -14,10 +14,9 @@ use portia_core::relay::BankResolutionPolicy;
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 use portia_runtime::{
     drive_episode_with_worker, drive_teacher_forced_or_on_policy_capture_turn,
-    emit_replay_spans_for_episode, emit_replay_spans_for_turn, format_lotl_user_prompt_envelope,
-    validate_alternating_chatml_roles, AskChitchatPolicy, CalibrationPlanMode, CaptureRequest,
-    EpisodeConfig, EpisodeMachine, EpisodeYield, ForcedPayloadSpec, SessionOutcomeStatus,
-    SessionResetPolicy,
+    emit_replay_spans_for_episode, emit_replay_spans_for_turn, validate_alternating_chatml_roles,
+    AskChitchatPolicy, CalibrationHistoryEntry, CalibrationPlanMode, CaptureRequest, EpisodeConfig,
+    EpisodeMachine, EpisodeYield, ForcedPayloadSpec, SessionOutcomeStatus, SessionResetPolicy,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -71,36 +70,24 @@ proptest! {
     #[test]
     fn prop_poll_resume_coroutine_matches_batch_driver_and_four_span_replay(
         policy in arb_bank_policy(),
-        require_ask in any::<bool>(),
-        steward_allows in any::<bool>(),
+        yolo_mode in any::<bool>(),
+        operator_approves in any::<bool>(),
         double_nl_flags in proptest::collection::vec(any::<bool>(), 6),
         plan_text in safe_text_line(),
     ) {
         let build_script = |w: &mut ScriptedWorker| {
             w.push_turn(Mode::Probe, &plan_text, "SHOW TABLES;", double_nl_flags[0]);
             w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[1]);
-            if require_ask {
-                w.push_turn(
-                    Mode::Ask,
-                    &plan_text,
-                    r#"{"select":"Authorize row 7?","options":["ALLOW","DENY"]}"#,
-                    double_nl_flags[2],
-                );
-                if steward_allows {
-                    w.push_turn(Mode::Write, &plan_text, "UPDATE accounts SET v = 2 WHERE id = 7;", double_nl_flags[3]);
-                    w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[4]);
-                    w.push_turn(Mode::Result, &plan_text, r#"{"summary":"updated"}"#, double_nl_flags[5]);
-                } else {
-                    w.push_turn(Mode::Abstain, &plan_text, r#"{"reason":"denied"}"#, double_nl_flags[3]);
-                }
-            } else {
-                w.push_turn(Mode::Write, &plan_text, "UPDATE accounts SET v = 2 WHERE id = 7;", double_nl_flags[2]);
+            w.push_turn(Mode::Write, &plan_text, "UPDATE accounts SET v = 2 WHERE id = 7;", double_nl_flags[2]);
+            if yolo_mode || operator_approves {
                 w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[3]);
                 w.push_turn(Mode::Result, &plan_text, r#"{"summary":"updated"}"#, double_nl_flags[4]);
+            } else {
+                w.push_turn(Mode::Abstain, &plan_text, r#"{"reason":"vetoed"}"#, double_nl_flags[3]);
             }
         };
 
-        let reply_str = if steward_allows { "ALLOW" } else { "DENY" };
+        let reply_str = if operator_approves { "APPROVE" } else { "VETO" };
         let cfg = EpisodeConfig {
             max_turns: 8,
             max_tokens_per_turn: 128,
@@ -111,7 +98,7 @@ proptest! {
         };
 
         // Run 1: Batch `drive_episode_with_worker`
-        let mut env_batch = MockDomainEnv { require_steward_ask: require_ask, ..MockDomainEnv::default() };
+        let mut env_batch = MockDomainEnv { yolo: yolo_mode, ..MockDomainEnv::default() };
         let mut w_batch = ScriptedWorker::new(policy.clone());
         build_script(&mut w_batch);
         let (batch_events, batch_receipt, batch_spans) = drive_episode_with_worker(
@@ -125,7 +112,7 @@ proptest! {
         ).expect("batch episode succeeds");
 
         // Run 2: External resumable `poll_step` + `resume_ask_reply`
-        let mut env_coro = MockDomainEnv { require_steward_ask: require_ask, ..MockDomainEnv::default() };
+        let mut env_coro = MockDomainEnv { yolo: yolo_mode, ..MockDomainEnv::default() };
         let mut w_coro = ScriptedWorker::new(policy.clone());
         build_script(&mut w_coro);
         let mut machine = EpisodeMachine::new("<schema>accounts(id)</schema>\nMutate row 7.", cfg);
@@ -143,7 +130,7 @@ proptest! {
         prop_assert_eq!(&batch_spans, machine.spans());
         prop_assert_eq!(&w_batch.ops, &w_coro.ops);
 
-        if !require_ask || steward_allows {
+        if yolo_mode || operator_approves {
             prop_assert_eq!(coro_receipt.status, SessionOutcomeStatus::Completed);
         } else {
             prop_assert_eq!(coro_receipt.status, SessionOutcomeStatus::Abstained);
@@ -182,11 +169,13 @@ proptest! {
         // Calibration capture invariant: `]` (`tid = 60`) runs under resolved `OrientTrunk`,
         // and final close-tag token detaches to resolved `Base`.
         let mut worker = ScriptedWorker::new(policy.clone());
-        let prefix = format_lotl_user_prompt_envelope("Check calibration invariant.");
+        let history = [CalibrationHistoryEntry::UserPrompt(
+            "Check calibration invariant.".to_string(),
+        )];
         let cap = drive_teacher_forced_or_on_policy_capture_turn(
             &mut worker,
             0,
-            &prefix,
+            &history,
             mode,
             CalibrationPlanMode::TeacherForced {
                 plan_line: plan.clone(),

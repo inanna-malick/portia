@@ -147,7 +147,7 @@ fn token_budget_exhaustion_cancellation_and_warm_session_reset_policy() {
     // 3. `SessionResetPolicy::PreserveWarmSessionKv` issues `ResetTaskState` (`reset_kv: false`),
     //    preserving catalog discovery from task 1 across task 2!
     let mut warm_env = MockDomainEnv {
-        require_steward_ask: false,
+        yolo: true,
         catalog_probed: true,
         version: 5,
         ..MockDomainEnv::default()
@@ -192,7 +192,7 @@ fn token_budget_exhaustion_cancellation_and_warm_session_reset_policy() {
 
     // 4. IncompleteTurnLimit when `max_turns` is reached after a committed write -> `FailedAfterChanges`:
     let mut limit_env = MockDomainEnv {
-        require_steward_ask: false,
+        yolo: true,
         catalog_probed: true,
         ..MockDomainEnv::default()
     };

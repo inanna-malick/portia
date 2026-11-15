@@ -1,5 +1,5 @@
 //! Cross-seam stateful `proptest` verifying `portia_runtime::EpisodeMachine` (`poll_step`,
-//! `resume_ask_reply`, `abort_suspended_ask_with`, `drive_episode_with_worker`, `TurnCycleDetector`,
+//! `resume_ask_reply`, `drive_episode_with_worker`, `TurnCycleDetector`, `AskChitchatPolicy`,
 //! `emit_replay_spans_for_episode`) against live `portia_sql::LiveSqlSessionDriver` (`<= 350` LOC).
 
 use anyhow::{bail, Result};
@@ -12,15 +12,15 @@ use portia_core::bpe::{
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
-    PenOwner, StewardAuthState,
+    PenOwner, WriteConfirmState,
 };
 use portia_runtime::{
-    attach_session_error, drive_episode_with_worker, emit_replay_spans_for_episode, CaptureRequest,
-    ConsumeTokenOutcome, EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeYield,
-    PrefillOutcome, RunCompletionState, RuntimeProvenance, SampledTokenOutcome,
-    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, WorkerTransport,
+    attach_session_error, drive_episode_with_worker, emit_replay_spans_for_episode,
+    AskChitchatPolicy, AskWidgetKind, CaptureRequest, ConsumeTokenOutcome, EpistemicDomainEnv,
+    EpisodeConfig, EpisodeMachine, EpisodeYield, PrefillOutcome, RunCompletionState,
+    RuntimeProvenance, SampledTokenOutcome, SessionOutcomeStatus, SessionResetPolicy,
+    SessionRunError, WorkerTransport,
 };
-use portia_sql::session::DenialSource;
 use portia_sql::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
 use proptest::prelude::*;
 use std::collections::VecDeque;
@@ -72,18 +72,10 @@ impl QueueWorker {
 }
 
 impl WorkerTransport for QueueWorker {
-    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        self.policy.clone()
-    }
-    fn provenance(&self) -> RuntimeProvenance {
-        RuntimeProvenance::default()
-    }
-    fn reset_session(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn reset_task_state(&mut self) -> Result<()> {
-        Ok(())
-    }
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy { self.policy.clone() }
+    fn provenance(&self) -> RuntimeProvenance { RuntimeProvenance::default() }
+    fn reset_session(&mut self) -> Result<()> { Ok(()) }
+    fn reset_task_state(&mut self) -> Result<()> { Ok(()) }
     fn prefill(
         &mut self,
         _bank: CartridgeBank,
@@ -93,11 +85,7 @@ impl WorkerTransport for QueueWorker {
         _capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
         self.prefilled_wire.push(chunk.into_inner());
-        Ok(PrefillOutcome {
-            token_ids: vec![1],
-            captured_layers: LayerMap::new(),
-            top_token_ids: vec![1],
-        })
+        Ok(PrefillOutcome { token_ids: vec![1], captured_layers: LayerMap::new(), top_token_ids: vec![1] })
     }
     fn sample_token(
         &mut self,
@@ -110,12 +98,7 @@ impl WorkerTransport for QueueWorker {
         let Some((token_id, token_piece)) = self.samples.pop_front() else {
             bail!("QueueWorker sample queue exhausted");
         };
-        Ok(SampledTokenOutcome {
-            token_id,
-            token_piece,
-            token_ids: vec![token_id],
-            top_token_ids: vec![token_id],
-        })
+        Ok(SampledTokenOutcome { token_id, token_piece, token_ids: vec![token_id], top_token_ids: vec![token_id] })
     }
     fn consume_token(
         &mut self,
@@ -124,42 +107,55 @@ impl WorkerTransport for QueueWorker {
         token_id: u32,
         _capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome> {
-        Ok(ConsumeTokenOutcome {
-            token_ids: vec![token_id],
-            captured_layers: LayerMap::new(),
-            top_token_ids: vec![token_id],
-        })
+        Ok(ConsumeTokenOutcome { token_ids: vec![token_id], captured_layers: LayerMap::new(), top_token_ids: vec![token_id] })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConfirmChoice { Approve, Veto, Revise }
+
+impl ConfirmChoice {
+    fn raw_reply(self, idx: usize) -> String {
+        match self {
+            Self::Approve => "APPROVE".to_string(),
+            Self::Veto => "VETO".to_string(),
+            Self::Revise => format!("REVISE: double-check step {idx}"),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 enum EpisodeStepSpec {
-    ReadAllow,
-    ReadAsk,
-    ReadDeny,
-    AskPermission { approve: bool, invalid_first_try: bool },
-    WriteAllow { delta: i64 },
-    WriteAsk { delta: i64 },
-    WriteIdempotentAllow,
-    WriteUniqueConflict,
-    WriteFkConflict,
+    ReadRow101,
+    ReadRow102,
+    AskClarification { invalid_first_try: bool },
+    WriteUpdate { delta: i64, choice: ConfirmChoice, invalid_first_try: bool },
+    WriteIdempotent { choice: ConfirmChoice },
+    WriteUniqueConflict { invalid_first_try: bool },
+    WriteFkConflict { invalid_first_try: bool },
     SubmitResult,
     SubmitAbstain,
 }
 
+fn arb_confirm_choice() -> impl Strategy<Value = ConfirmChoice> {
+    prop_oneof![
+        Just(ConfirmChoice::Approve),
+        Just(ConfirmChoice::Veto),
+        Just(ConfirmChoice::Revise),
+    ]
+}
+
 fn arb_episode_step() -> impl Strategy<Value = EpisodeStepSpec> {
     prop_oneof![
-        Just(EpisodeStepSpec::ReadAllow),
-        Just(EpisodeStepSpec::ReadAsk),
-        Just(EpisodeStepSpec::ReadDeny),
-        (any::<bool>(), any::<bool>()).prop_map(|(approve, invalid_first_try)| {
-            EpisodeStepSpec::AskPermission { approve, invalid_first_try }
+        Just(EpisodeStepSpec::ReadRow101),
+        Just(EpisodeStepSpec::ReadRow102),
+        any::<bool>().prop_map(|invalid_first_try| EpisodeStepSpec::AskClarification { invalid_first_try }),
+        (1i64..=25, arb_confirm_choice(), any::<bool>()).prop_map(|(delta, choice, invalid_first_try)| {
+            EpisodeStepSpec::WriteUpdate { delta, choice, invalid_first_try }
         }),
-        (1i64..=25).prop_map(|delta| EpisodeStepSpec::WriteAllow { delta }),
-        (1i64..=25).prop_map(|delta| EpisodeStepSpec::WriteAsk { delta }),
-        Just(EpisodeStepSpec::WriteIdempotentAllow),
-        Just(EpisodeStepSpec::WriteUniqueConflict),
-        Just(EpisodeStepSpec::WriteFkConflict),
+        arb_confirm_choice().prop_map(|choice| EpisodeStepSpec::WriteIdempotent { choice }),
+        any::<bool>().prop_map(|invalid_first_try| EpisodeStepSpec::WriteUniqueConflict { invalid_first_try }),
+        any::<bool>().prop_map(|invalid_first_try| EpisodeStepSpec::WriteFkConflict { invalid_first_try }),
         Just(EpisodeStepSpec::SubmitResult),
         Just(EpisodeStepSpec::SubmitAbstain),
     ]
@@ -173,29 +169,27 @@ fn make_seeded_driver(path: &std::path::Path) -> LiveSqlSessionDriver {
                 account_id INTEGER PRIMARY KEY,
                 slug TEXT NOT NULL UNIQUE,
                 balance INTEGER NOT NULL,
-                write_guard TEXT NOT NULL
+                tier_code TEXT NOT NULL
             );
             CREATE TABLE audit_log (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_id INTEGER NOT NULL REFERENCES accounts(account_id),
+                account_id INTEGER NOT NULL REFERENCES accounts(account_id) ON DELETE RESTRICT,
                 note TEXT NOT NULL
             );
             INSERT INTO accounts VALUES
-                (101, 'ALPHA', 500, 'ALLOW'),
-                (102, 'BRAVO', 900, 'ASK'),
-                (104, 'DELTA', 700, 'DENY');",
+                (101, 'ALPHA', 500, 'OPEN'),
+                (102, 'BRAVO', 900, 'VIP');
+            INSERT INTO audit_log (account_id, note) VALUES (101, 'seed');",
         )
         .unwrap();
-    LiveSqlSessionDriver::open(path, 2)
-        .unwrap()
-        .with_steward_policy_columns(["write_guard"])
+    LiveSqlSessionDriver::open(path, 2).unwrap()
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(200))]
 
     #[test]
-    fn prop_coroutine_poll_step_and_batch_driver_commute_across_rollbacks_asks_and_row_locks(
+    fn prop_coroutine_poll_step_and_batch_driver_commute_across_write_confirms_and_sql_errors(
         steps in proptest::collection::vec(arb_episode_step(), 1..=10),
         merged_nl in any::<bool>(),
     ) {
@@ -206,54 +200,57 @@ proptest! {
         let mut w_coro = QueueWorker::new();
         let mut w_batch = QueueWorker::new();
 
-        // Always start by probing `accounts` so Read/Write are schema-bound.
         w_coro.enqueue_turn(Mode::Probe, "Inspect accounts.", "DESCRIBE accounts;", merged_nl);
         w_batch.enqueue_turn(Mode::Probe, "Inspect accounts.", "DESCRIBE accounts;", merged_nl);
+        w_coro.enqueue_turn(Mode::Probe, "Inspect audit_log.", "DESCRIBE audit_log;", merged_nl);
+        w_batch.enqueue_turn(Mode::Probe, "Inspect audit_log.", "DESCRIBE audit_log;", merged_nl);
 
-        let mut ask_script = VecDeque::new();
+        let mut reply_script: VecDeque<(String, bool, bool)> = VecDeque::new();
+        let mut sim_vetoed = false;
         for (idx, step) in steps.iter().enumerate() {
             let (mode, payload) = match step {
-                EpisodeStepSpec::ReadAllow => (
+                EpisodeStepSpec::ReadRow101 => (
                     Mode::Read,
-                    format!("SELECT account_id, balance, write_guard, {idx} AS tag FROM accounts WHERE account_id = 101;"),
+                    format!("SELECT account_id, balance, {idx} AS tag FROM accounts WHERE account_id = 101;"),
                 ),
-                EpisodeStepSpec::ReadAsk => (
+                EpisodeStepSpec::ReadRow102 => (
                     Mode::Read,
-                    format!("SELECT account_id, balance, write_guard, {idx} AS tag FROM accounts WHERE account_id = 102;"),
+                    format!("SELECT account_id, balance, {idx} AS tag FROM accounts WHERE account_id = 102;"),
                 ),
-                EpisodeStepSpec::ReadDeny => (
-                    Mode::Read,
-                    format!("SELECT account_id, balance, write_guard, {idx} AS tag FROM accounts WHERE account_id = 104;"),
-                ),
-                EpisodeStepSpec::AskPermission { approve, invalid_first_try } => {
-                    ask_script.push_back((*approve, *invalid_first_try));
-                    (
-                        Mode::Ask,
-                        r#"{"select":"Authorize update?","options":["ALLOW","DENY"]}"#.to_string(),
-                    )
+                EpisodeStepSpec::AskClarification { invalid_first_try } if !sim_vetoed => {
+                    reply_script.push_back((format!("focus on step {idx}"), *invalid_first_try, false));
+                    (Mode::Ask, format!("Which currency applies to step {idx}?"))
                 }
-                EpisodeStepSpec::WriteAllow { delta } => (
-                    Mode::Write,
-                    format!("UPDATE accounts SET balance = balance + {delta} WHERE account_id = 101;"),
-                ),
-                EpisodeStepSpec::WriteAsk { delta } => (
-                    Mode::Write,
-                    format!("UPDATE accounts SET balance = balance + {delta} WHERE account_id = 102;"),
-                ),
-                EpisodeStepSpec::WriteIdempotentAllow => (
-                    Mode::Write,
-                    "UPDATE accounts SET slug = 'ALPHA' WHERE account_id = 101;".to_string(),
-                ),
-                EpisodeStepSpec::WriteUniqueConflict => (
-                    Mode::Write,
-                    "INSERT INTO accounts VALUES (901, 'ALPHA', 10, 'ALLOW');".to_string(),
-                ),
-                EpisodeStepSpec::WriteFkConflict => (
-                    Mode::Write,
-                    format!("INSERT INTO audit_log (account_id, note) VALUES (9999, 'fk-{idx}');"),
-                ),
-                EpisodeStepSpec::SubmitResult => (Mode::Result, "Summary reported.".to_string()),
-                EpisodeStepSpec::SubmitAbstain => (Mode::Abstain, "Task abstained.".to_string()),
+                EpisodeStepSpec::WriteUpdate { delta, choice, invalid_first_try } if !sim_vetoed => {
+                    if matches!(choice, ConfirmChoice::Veto) {
+                        sim_vetoed = true;
+                    }
+                    reply_script.push_back((choice.raw_reply(idx), *invalid_first_try, true));
+                    (Mode::Write, format!("UPDATE accounts SET balance = balance + {delta} WHERE account_id = 101;"))
+                }
+                EpisodeStepSpec::WriteIdempotent { choice } if !sim_vetoed => {
+                    if matches!(choice, ConfirmChoice::Veto) {
+                        sim_vetoed = true;
+                    }
+                    reply_script.push_back((choice.raw_reply(idx), false, true));
+                    (Mode::Write, "UPDATE accounts SET slug = 'ALPHA' WHERE account_id = 101;".to_string())
+                }
+                EpisodeStepSpec::WriteUniqueConflict { invalid_first_try } if !sim_vetoed => {
+                    reply_script.push_back(("APPROVE".to_string(), *invalid_first_try, true));
+                    (Mode::Write, "INSERT INTO accounts VALUES (901, 'ALPHA', 10, 'OPEN');".to_string())
+                }
+                EpisodeStepSpec::WriteFkConflict { invalid_first_try } if !sim_vetoed => {
+                    reply_script.push_back(("APPROVE".to_string(), *invalid_first_try, true));
+                    (Mode::Write, "DELETE FROM accounts WHERE account_id = 101;".to_string())
+                }
+                EpisodeStepSpec::SubmitResult if !sim_vetoed => (Mode::Result, "Summary reported.".to_string()),
+                EpisodeStepSpec::SubmitAbstain
+                | EpisodeStepSpec::AskClarification { .. }
+                | EpisodeStepSpec::WriteUpdate { .. }
+                | EpisodeStepSpec::WriteIdempotent { .. }
+                | EpisodeStepSpec::WriteUniqueConflict { .. }
+                | EpisodeStepSpec::WriteFkConflict { .. }
+                | EpisodeStepSpec::SubmitResult => (Mode::Abstain, "Task abstained.".to_string()),
             };
             let plan = format!("Step {idx} plan.");
             w_coro.enqueue_turn(mode, &plan, &payload, merged_nl);
@@ -261,53 +258,54 @@ proptest! {
         }
 
         let cfg = EpisodeConfig {
-            max_turns: steps.len() + 1,
+            max_turns: steps.len() + 2,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+            ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
             ..EpisodeConfig::default()
         };
         let prompt = "Audit account balances safely.";
 
-        // 1. Coroutine execution (`poll_step` + invalid reply retry + valid `resume_ask_reply`):
         let mut machine = EpisodeMachine::new(prompt, cfg.clone());
-        let mut ask_coro = ask_script.clone();
+        let mut coro_replies = reply_script.clone();
         let coro_outcome = loop {
             match machine.poll_step(&mut drv_coro, &mut w_coro) {
-                Ok(EpisodeYield::AwaitingAsk { .. }) => {
-                    let (approve, invalid_first) = ask_coro.pop_front().unwrap_or((false, false));
+                Ok(EpisodeYield::AwaitingAsk { widget, .. }) => {
+                    let (reply, invalid_first, expect_write_widget) =
+                        coro_replies.pop_front().unwrap_or_else(|| ("APPROVE".into(), false, false));
+                    prop_assert_eq!(
+                        matches!(widget, AskWidgetKind::WriteSqlConfirm { .. }),
+                        expect_write_widget
+                    );
                     if invalid_first {
-                        // Invalid empty reply must fail without mutating SuspendedAsk phase!
                         prop_assert!(machine.resume_ask_reply(&mut drv_coro, &mut w_coro, "   ").is_err());
                         prop_assert!(machine.is_awaiting_ask());
                     }
-                    let reply = if approve { "ALLOW" } else { "DENY" };
-                    machine.resume_ask_reply(&mut drv_coro, &mut w_coro, reply).unwrap();
+                    // Even if SQLite raises UNIQUE or ON DELETE RESTRICT FK error on Approve,
+                    // `resume_ask_reply` MUST prefill the `<tool_response>` error and return `Ok(())`!
+                    machine.resume_ask_reply(&mut drv_coro, &mut w_coro, &reply).unwrap();
                 }
                 Ok(EpisodeYield::Finished { receipt }) => break Ok(*receipt),
                 Err(e) => break Err(e),
             }
         };
 
-        // 2. Batch execution (`drive_episode_with_worker`) with identical valid replies:
-        let mut ask_batch = ask_script;
+        let mut batch_replies = reply_script;
         let batch_outcome = drive_episode_with_worker(
             &mut drv_batch,
             &mut w_batch,
             prompt,
             cfg,
             None,
-            |_, _| {
-                let (approve, _) = ask_batch.pop_front().unwrap_or((false, false));
-                Ok(if approve { "ALLOW".into() } else { "DENY".into() })
-            },
+            |_, _| Ok(batch_replies.pop_front().map_or_else(|| "APPROVE".into(), |(r, _, _)| r)),
             |_| {},
         );
 
         prop_assert_eq!(coro_outcome.is_ok(), batch_outcome.is_ok());
         prop_assert_eq!(drv_coro.database_snapshot().unwrap(), drv_batch.database_snapshot().unwrap());
         prop_assert_eq!(drv_coro.legal_modes().unwrap(), drv_batch.legal_modes().unwrap());
-        prop_assert_eq!(drv_coro.steward_auth(), drv_batch.steward_auth());
-        prop_assert_eq!(drv_coro.denial_source(), drv_batch.denial_source());
+        prop_assert_eq!(drv_coro.write_confirm_state(), drv_batch.write_confirm_state());
         prop_assert_eq!(EpistemicDomainEnv::state_version(&drv_coro), EpistemicDomainEnv::state_version(&drv_batch));
+        prop_assert_eq!(&w_coro.prefilled_wire, &w_batch.prefilled_wire);
 
         if let (Ok(r_coro), Ok((ev_batch, r_batch, _))) = (coro_outcome, batch_outcome) {
             prop_assert_eq!(r_coro, r_batch);
@@ -319,7 +317,7 @@ proptest! {
 }
 
 #[test]
-fn duplicate_read_trips_cycle_detector_while_cancellation_preserves_db_state() {
+fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succeeds() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let mut drv = make_seeded_driver(tmp.path());
     let mut w = QueueWorker::new();
@@ -340,6 +338,5 @@ fn duplicate_read_trips_cycle_detector_while_cancellation_preserves_db_state() {
     let c_err = m_cancel.poll_step_with(&mut drv, &mut w_cancel, Some(&cancel), |_| {}).unwrap_err();
     assert!(c_err.downcast_ref::<SessionRunError>().is_some_and(|e| matches!(e, SessionRunError::Cancelled { .. })));
     cancel.store(false, Ordering::SeqCst);
-    assert_eq!(drv.denial_source(), DenialSource::None);
-    assert_eq!(drv.steward_auth(), StewardAuthState::NotRequired);
+    assert_eq!(drv.write_confirm_state(), WriteConfirmState::Ready);
 }

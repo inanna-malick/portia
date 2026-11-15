@@ -225,10 +225,10 @@ impl SqlColumnRef {
         None
     }
 
-    /// Parse a configured Steward policy column specification once into a canonical [`SqlColumnRef`],
+    /// Parse a configured column binding specification once into a canonical [`SqlColumnRef`],
     /// falling back to an unquoted unqualified column identifier if `raw` contains unusual delimiters.
     #[must_use]
-    pub fn parse_policy_column_spec(raw: &str) -> Option<Self> {
+    pub fn parse_column_binding_spec(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;

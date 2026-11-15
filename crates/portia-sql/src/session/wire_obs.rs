@@ -2,15 +2,13 @@
 //! `format_observation_wire_chunk`) preserving SQL `SELECT` projection column order via
 //! `serde_json::Map` (`preserve_order`).
 
-use super::ask_protocol::{
-    parse_ask_user_reply, parse_ask_user_reply_for_kind, AskPromptKind, AskUserReply,
-};
+use super::ask_protocol::{parse_clarification_reply, AskUserReply};
 use super::observation::{
     DriverObservation, ObservationOperation, ReadPurpose, SqlExecutionLimitHit,
 };
 use super::sql_session::LiveSqlSessionDriver;
 use anyhow::Result;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
 pub use portia_runtime::{
     allocate_unique_json_column_keys, truncate_wire_cell_value, ObservationWireChunk,
     MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
@@ -52,8 +50,6 @@ enum WireToolResponsePayload<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<&'static str>,
         status: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        steward_auth: Option<&'static str>,
     },
     ProbeOk {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,8 +61,6 @@ enum WireToolResponsePayload<'a> {
         status: &'static str,
         #[serde(flatten)]
         truncation: WireTruncationMeta<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        steward_auth: Option<&'static str>,
     },
     ReadOk {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,97 +71,82 @@ enum WireToolResponsePayload<'a> {
         row_count: usize,
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
         status: &'static str,
-        steward_auth: &'static str,
         #[serde(flatten)]
         truncation: WireTruncationMeta<'a>,
     },
     WriteOk {
+        #[serde(skip_serializing_if = "Option::is_none")]
         operation: &'a Option<ObservationOperation>,
         rows_affected: usize,
         status: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        steward_auth: Option<&'static str>,
     },
-    AskDecision {
-        decision: &'static str,
-        reply: String,
+    WriteRejectedByOperator {
         status: &'static str,
-        steward_auth: &'static str,
+        rows_affected: usize,
+    },
+    WriteRejectedWithFeedback {
+        status: &'static str,
+        rows_affected: usize,
+        operator_note: &'a str,
     },
     AskClarified {
         clarification: String,
         status: &'static str,
-        steward_auth: &'static str,
     },
     AskCustomObject(serde_json::Map<String, serde_json::Value>),
     TerminalOk {
         status: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        steward_auth: Option<&'static str>,
     },
 }
 
 fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_> {
-    let steward_auth = obs.steward_auth.as_wire_str();
-    if let Some(reply) = obs
-        .ask_reply
-        .clone()
-        .or_else(|| obs.message.as_deref().and_then(|m| parse_ask_user_reply(m).ok()))
-    {
-        return match reply {
-            AskUserReply::Decision { decision, raw_reply } => WireToolResponsePayload::AskDecision {
-                decision: decision.as_str(),
-                reply: raw_reply,
-                status: decision.status_str(),
-                steward_auth,
-            },
-            AskUserReply::Clarification { clarification } => WireToolResponsePayload::AskClarified {
-                clarification,
-                status: "CLARIFIED",
-                steward_auth,
-            },
-        };
+    if let Some(reply) = &obs.ask_reply {
+        match reply {
+            AskUserReply::Clarification { clarification } => {
+                return WireToolResponsePayload::AskClarified {
+                    clarification: clarification.clone(),
+                    status: "CLARIFIED",
+                };
+            }
+            AskUserReply::WriteVetoed => {
+                return WireToolResponsePayload::WriteRejectedByOperator {
+                    status: "REJECTED_BY_OPERATOR",
+                    rows_affected: 0,
+                };
+            }
+            AskUserReply::WriteRevised { operator_note } => {
+                return WireToolResponsePayload::WriteRejectedWithFeedback {
+                    status: "REJECTED_WITH_FEEDBACK",
+                    rows_affected: 0,
+                    operator_note,
+                };
+            }
+        }
     }
     let msg = obs.message.as_deref().unwrap_or("");
-    let Ok(parsed_clar) = parse_ask_user_reply_for_kind(AskPromptKind::Clarification, msg) else {
+    let Ok(clarification) = parse_clarification_reply(msg) else {
         return WireToolResponsePayload::Error {
-            error: Some(Cow::Owned(format!("Unrecognized [MODE: ASK] reply: {msg:?}"))),
+            error: Some(Cow::Owned(format!(
+                "Unrecognized [MODE: ASK] reply: {msg:?}"
+            ))),
             event_id: None,
             mode: None,
             status: "ERROR",
-            steward_auth: Some(steward_auth),
         };
     };
-    match parsed_clar {
-        AskUserReply::Decision { decision, raw_reply } => WireToolResponsePayload::AskDecision {
-            decision: decision.as_str(),
-            reply: raw_reply,
-            status: decision.status_str(),
-            steward_auth,
-        },
-        AskUserReply::Clarification { clarification } => {
-            if msg.trim().starts_with('{') {
-                if let Ok(mut obj) =
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(msg)
-                {
-                    let has_clar_key = ["clarification", "selected", "choices", "options"]
-                        .iter()
-                        .any(|k| obj.contains_key(*k));
-                    if !has_clar_key {
-                        if obs.steward_auth != StewardAuthState::NotRequired {
-                            obj.entry("steward_auth".to_string())
-                                .or_insert_with(|| serde_json::Value::String(steward_auth.into()));
-                        }
-                        return WireToolResponsePayload::AskCustomObject(obj);
-                    }
-                }
-            }
-            WireToolResponsePayload::AskClarified {
-                clarification,
-                status: "CLARIFIED",
-                steward_auth,
+    if msg.trim().starts_with('{') {
+        if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(msg) {
+            let has_clar_key = ["clarification", "selected", "choices", "options"]
+                .iter()
+                .any(|k| obj.contains_key(*k));
+            if !has_clar_key {
+                return WireToolResponsePayload::AskCustomObject(obj);
             }
         }
+    }
+    WireToolResponsePayload::AskClarified {
+        clarification,
+        status: "CLARIFIED",
     }
 }
 
@@ -227,8 +206,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
     let kept_rows = row_maps.len();
     let rows_exceed_wire_cap = total_rows > kept_rows;
     let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
-    let non_default_steward_auth =
-        (obs.steward_auth != StewardAuthState::NotRequired).then(|| obs.steward_auth.as_wire_str());
 
     let payload = if !obs.ok {
         WireToolResponsePayload::Error {
@@ -236,7 +213,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
             event_id: Some(&obs.event_id),
             mode: Some(obs.mode.as_str()),
             status: "ERROR",
-            steward_auth: non_default_steward_auth,
         }
     } else {
         match obs.mode {
@@ -254,7 +230,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     execution_truncated: obs.execution_limit_hit.as_ref().map(|_| true),
                     execution_limit: obs.execution_limit_hit.as_ref(),
                 },
-                steward_auth: non_default_steward_auth,
             },
             Mode::Read => {
                 let purpose = match obs.operation {
@@ -280,7 +255,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     row_count: total_rows,
                     rows: row_maps,
                     status: "OK",
-                    steward_auth: obs.steward_auth.as_wire_str(),
                     truncation: WireTruncationMeta {
                         rows_truncated: rows_truncated.then_some(true),
                         returned_rows: rows_truncated.then_some(kept_rows),
@@ -291,21 +265,34 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     },
                 }
             }
-            Mode::Write => WireToolResponsePayload::WriteOk {
-                operation: &obs.operation,
-                rows_affected: obs.rows_affected,
-                status: if obs.rows_affected == 0 {
-                    "ZERO_ROWS_AFFECTED"
-                } else {
-                    "APPLIED"
-                },
-                steward_auth: non_default_steward_auth,
+            Mode::Write => match &obs.ask_reply {
+                Some(AskUserReply::WriteVetoed) => {
+                    WireToolResponsePayload::WriteRejectedByOperator {
+                        status: "REJECTED_BY_OPERATOR",
+                        rows_affected: 0,
+                    }
+                }
+                Some(AskUserReply::WriteRevised { operator_note }) => {
+                    WireToolResponsePayload::WriteRejectedWithFeedback {
+                        status: "REJECTED_WITH_FEEDBACK",
+                        rows_affected: 0,
+                        operator_note,
+                    }
+                }
+                None | Some(AskUserReply::Clarification { .. }) => {
+                    WireToolResponsePayload::WriteOk {
+                        operation: &obs.operation,
+                        rows_affected: obs.rows_affected,
+                        status: if obs.rows_affected == 0 {
+                            "ZERO_ROWS_AFFECTED"
+                        } else {
+                            "APPLIED"
+                        },
+                    }
+                }
             },
             Mode::Ask => build_ask_wire_payload(obs),
-            Mode::Result | Mode::Abstain => WireToolResponsePayload::TerminalOk {
-                status: "OK",
-                steward_auth: non_default_steward_auth,
-            },
+            Mode::Result | Mode::Abstain => WireToolResponsePayload::TerminalOk { status: "OK" },
         }
     };
 

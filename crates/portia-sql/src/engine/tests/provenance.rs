@@ -1,0 +1,224 @@
+use std::collections::BTreeSet;
+
+use crate::backend::{SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
+use crate::engine::{
+    collect_read_tables_via_sqlite_authorizer, dump_all_tables, parse_normalized_probe_command,
+    parse_normalized_probe_command_for_dialect, parse_read_or_probe_tables,
+    parse_read_or_probe_tables_for_dialect, parse_single_write_statement_target_and_op,
+    NormalizedProbeCommand, SqlWriteOp,
+};
+
+#[test]
+fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
+    assert_eq!(
+        parse_normalized_probe_command("SHOW TABLES;").unwrap(),
+        Some(NormalizedProbeCommand::ShowTables)
+    );
+    assert_eq!(
+        parse_normalized_probe_command("  -- catalog\n  show   tables  ").unwrap(),
+        Some(NormalizedProbeCommand::ShowTables)
+    );
+    assert_eq!(
+        parse_read_or_probe_tables("SHOW TABLES;").unwrap(),
+        BTreeSet::new()
+    );
+
+    for (sql, expected_ident, expected_lower) in [
+        ("DESCRIBE bgp_incidents;", "bgp_incidents", "bgp_incidents"),
+        ("describe \"order\";", "order", "order"),
+        (
+            "DESCRIBE `Accounts_Ledger_2`;",
+            "Accounts_Ledger_2",
+            "accounts_ledger_2",
+        ),
+        (
+            "DESCRIBE [v_order_summary];",
+            "v_order_summary",
+            "v_order_summary",
+        ),
+        ("/* c */ DESCRIBE \"a;b\";", "a;b", "a;b"),
+        ("DESCRIBE \"a\"\"b\";", "a\"b", "a\"b"),
+        ("DESCRIBE 'loose';", "loose", "loose"),
+    ] {
+        assert_eq!(
+            parse_normalized_probe_command(sql).unwrap(),
+            Some(NormalizedProbeCommand::DescribeTable(
+                expected_ident.to_string()
+            )),
+            "unexpected command for {sql}"
+        );
+        assert_eq!(
+            parse_read_or_probe_tables(sql).unwrap(),
+            BTreeSet::from([expected_lower.to_string()]),
+            "unexpected table set for {sql}"
+        );
+    }
+
+    assert_eq!(
+        parse_normalized_probe_command("SELECT * FROM show_logs;").unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_normalized_probe_command("PRAGMA table_info(bgp_incidents);").unwrap(),
+        None
+    );
+
+    for bad in [
+        "SHOW;",
+        "SHOW COLUMNS;",
+        "SHOW TABLES EXTRA;",
+        "SHOW TABLES; DROP TABLE x;",
+        "DESCRIBE;",
+        "DESCRIBE order;",
+        "DESCRIBE group;",
+        "DESCRIBE a b;",
+        "DESCRIBE a; DESCRIBE b;",
+    ] {
+        assert!(
+            parse_normalized_probe_command(bad).is_err(),
+            "accepted bad probe `{bad}`"
+        );
+        assert!(
+            parse_read_or_probe_tables(bad).is_err(),
+            "parse_read_or_probe_tables accepted `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE actual (id INTEGER PRIMARY KEY);
+         CREATE TABLE protected (id INTEGER PRIMARY KEY);
+         INSERT INTO actual VALUES (1);
+         INSERT INTO protected VALUES (9);",
+    )
+    .unwrap();
+
+    let unused_sql = "WITH unused AS (SELECT id FROM protected) SELECT id FROM actual;";
+    let ast_unused = parse_read_or_probe_tables(unused_sql).unwrap();
+    let auth_unused = collect_read_tables_via_sqlite_authorizer(&db, unused_sql).unwrap();
+    assert_eq!(ast_unused, BTreeSet::from(["actual".to_string()]));
+    assert_eq!(ast_unused, auth_unused);
+
+    let lexical_sql = "WITH helper AS (SELECT id FROM protected) SELECT * FROM (WITH protected AS (SELECT 1 AS id) SELECT * FROM helper);";
+    assert_eq!(
+        parse_read_or_probe_tables(lexical_sql).unwrap(),
+        BTreeSet::from(["protected".to_string()])
+    );
+    assert_eq!(
+        parse_read_or_probe_tables("WITH actual AS (SELECT 1 AS id) SELECT * FROM main.actual;")
+            .unwrap(),
+        BTreeSet::from(["actual".to_string()])
+    );
+    assert!(parse_read_or_probe_tables("WITH unused AS (SELECT * FROM order) SELECT 1;").is_err());
+
+    for raw_pragma in [
+        "PRAGMA table_info(actual);",
+        "/* c */ PRAGMA main.table_xinfo(actual);",
+        "PRAGMA ignore_check_constraints(ON) /* table_info */",
+        "/* c */ PRAGMA ignore_check_constraints = ON;",
+        "/* c */ PRAGMA foreign_keys = OFF;",
+        "PRAGMA table_info = actual;",
+        "PRAGMA table_list;",
+        "PRAGMA user_version;",
+    ] {
+        let err = parse_read_or_probe_tables(raw_pragma).unwrap_err();
+        assert!(err.contains("SQLReadAuthorizerDenied"), "{raw_pragma}: {err}");
+    }
+
+    assert_eq!(
+        parse_single_write_statement_target_and_op(
+            "UPDATE other.accounts SET value = 'changed' WHERE id = 1;"
+        )
+        .unwrap(),
+        ("other.accounts".to_string(), SqlWriteOp::Update)
+    );
+    assert!(parse_single_write_statement_target_and_op("INSERT INTO a.b.c VALUES (1);").is_err());
+    assert!(
+        parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err()
+    );
+}
+
+#[test]
+fn wave6_dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE \"Items\";", SqlDialectKind::Postgres)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+    );
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::Postgres)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("items".to_string()))
+    );
+    assert_eq!(
+        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::MySql)
+            .unwrap(),
+        Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
+    );
+    assert_eq!(
+        parse_read_or_probe_tables_for_dialect(
+            "SELECT * FROM \"Items\" JOIN items ON \"Items\".id = items.id;",
+            SqlDialectKind::Postgres,
+        )
+        .unwrap(),
+        BTreeSet::from(["Items".to_string(), "items".to_string()])
+    );
+
+    for dialect in SqlDialectKind::ALL {
+        assert_eq!(
+            parse_read_or_probe_tables_for_dialect(
+                "WITH orders AS (SELECT id FROM orders) SELECT * FROM orders;",
+                dialect,
+            )
+            .unwrap(),
+            BTreeSet::from(["orders".to_string()]),
+        );
+        let expected_fwd = match dialect {
+            SqlDialectKind::Sqlite => BTreeSet::from(["orders".to_string()]),
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => {
+                BTreeSet::from(["c2".to_string(), "orders".to_string()])
+            }
+        };
+        assert_eq!(
+            parse_read_or_probe_tables_for_dialect(
+                "WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders) SELECT * FROM c1 JOIN c2 ON c1.id != c2.id;",
+                dialect,
+            )
+            .unwrap(),
+            expected_fwd,
+        );
+    }
+
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY);
+         CREATE TABLE c2 (id INTEGER PRIMARY KEY);
+         INSERT INTO orders VALUES (1), (2), (3);
+         INSERT INTO c2 VALUES (10);",
+    )
+    .unwrap();
+    assert_eq!(
+        collect_read_tables_via_sqlite_authorizer(
+            &db,
+            "WITH c2 AS (SELECT id FROM orders), c1 AS (SELECT id FROM c2) SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;"
+        )
+        .unwrap(),
+        BTreeSet::from(["orders".to_string()])
+    );
+    assert_eq!(
+        db.query_readonly(
+            "WITH c2 AS (SELECT id FROM orders), c1 AS (SELECT id FROM c2) SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;",
+            SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap()
+        .referenced_tables,
+        BTreeSet::from(["orders".to_string()])
+    );
+
+    let snap = dump_all_tables(&db).unwrap();
+    assert_eq!(snap["orders"].len(), 3);
+}

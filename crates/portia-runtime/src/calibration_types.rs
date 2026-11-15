@@ -3,6 +3,7 @@
 
 use crate::protocol::CapturedLayerState;
 use crate::spans::EpisodeWireSpan;
+use crate::wire_chunks::ObservationWireChunk;
 use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{
@@ -81,6 +82,49 @@ impl<'de> Deserialize<'de> for CaptureBoundary {
             serde::de::Error::custom(format!("unknown CaptureBoundary wire tag {raw:?}"))
         })
     }
+}
+
+/// Typed multi-turn calibration history entry replacing flatten-then-rescan ChatML prefix splitting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalibrationHistoryEntry {
+    UserPrompt(String),
+    AssistantTurn {
+        mode: Mode,
+        plan: String,
+        payload: String,
+    },
+    ToolObs(ObservationWireChunk),
+}
+
+impl CalibrationHistoryEntry {
+    #[must_use]
+    pub const fn is_user_role(&self) -> bool {
+        matches!(self, Self::UserPrompt(_) | Self::ToolObs(_))
+    }
+}
+
+/// Validate that `history` starts with `UserPrompt`, strictly alternates `user <-> assistant` roles,
+/// and ends on a `user`-role entry (`UserPrompt` or `ToolObs`) right before the captured assistant turn.
+pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Result<()> {
+    let Some(first) = history.first() else {
+        bail!("calibration history must not be empty");
+    };
+    if !matches!(first, CalibrationHistoryEntry::UserPrompt(_)) {
+        bail!("calibration history must open with `CalibrationHistoryEntry::UserPrompt`");
+    }
+    let mut prev_user = false;
+    for (idx, entry) in history.iter().enumerate() {
+        let is_user = entry.is_user_role();
+        if idx > 0 && is_user == prev_user {
+            let role = if is_user { "user" } else { "assistant" };
+            bail!("calibration history has consecutive {role} entries at index {idx}");
+        }
+        prev_user = is_user;
+    }
+    if !prev_user {
+        bail!("calibration history before assistant turn must end on `UserPrompt` or `ToolObs`");
+    }
+    Ok(())
 }
 
 /// Verify that `prefix_wire` consists exclusively of closed `<|im_start|>{user|assistant}\n...<|im_end|>\n`

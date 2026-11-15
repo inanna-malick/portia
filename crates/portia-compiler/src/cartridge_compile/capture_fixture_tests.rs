@@ -73,12 +73,12 @@ fn compile_compiles_real_captured_qwen35_08b_astra_verification_payload() {
         real_path.to_path_buf()
     };
     let out_path = tmp.path().join("v2_real_08b_cartridge.json");
-    let (cartridge, prov) = compile_cartridge_for_tables_with_governance(
+    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
         &in_path,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )
@@ -208,7 +208,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
             downstream_mlp_anti_echo: None,
         }),
         background_activations: None,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         allow_synthetic_fixture_targets: false,

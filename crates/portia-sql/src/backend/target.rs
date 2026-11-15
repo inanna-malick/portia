@@ -104,7 +104,7 @@ impl fmt::Display for SqlDialectKind {
     }
 }
 
-/// Validated connection target parsed once at CLI / worker / MCP ingress.
+/// Validated connection target parsed once at CLI / worker / RPC ingress.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DbTarget {
     SqliteMemory,

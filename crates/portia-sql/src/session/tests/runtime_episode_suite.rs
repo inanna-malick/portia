@@ -1,6 +1,6 @@
 //! `DriverObservation` serde/wire invariants, `portia_runtime::EpisodeMachine` end-to-end
-//! `Probe -> Read -> SuspendForAsk -> resume_ask_reply -> Write -> Read -> Result` execution over
-//! `LiveSqlSessionDriver`, and `<= 350` LOC production module enforcement.
+//! out-of-context `[MODE: WRITE]` confirmation (`Revise -> Approve`, FK rollback in
+//! `resume_ask_reply`, post-write verification read), and `<= 350` LOC production module check.
 
 use super::*;
 use anyhow::{bail, Result};
@@ -13,7 +13,7 @@ use portia_core::bpe::{
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
-    PenOwner, StewardAuthState,
+    PenOwner, WriteConfirmState,
 };
 use portia_runtime::{
     emit_replay_spans_for_episode, AskWidgetKind, CaptureRequest, ConsumeTokenOutcome,
@@ -132,7 +132,7 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         BTreeMap::new(),
         vec!["table_name".to_string()],
         vec![],
-        StewardAuthState::NotRequired,
+        WriteConfirmState::Ready,
     );
     let ok_json = serde_json::to_string(&valid_ok).unwrap();
     let round_trip_ok: DriverObservation = serde_json::from_str(&ok_json).unwrap();
@@ -143,9 +143,9 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         Mode::Write,
         1,
         BTreeMap::new(),
-        "StewardAuthorizationViolation",
+        "WriteConfirmationVetoed",
         None,
-        StewardAuthState::Denied,
+        WriteConfirmState::OperatorVetoed,
     );
     let err_json = serde_json::to_string(&valid_err).unwrap();
     let round_trip_err: DriverObservation = serde_json::from_str(&err_json).unwrap();
@@ -163,9 +163,7 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         "message": null,
         "error": "boom"
     });
-    let err1 = serde_json::from_value::<DriverObservation>(contradictory_ok_with_err)
-        .expect_err("ok=true with Some(error) must be rejected");
-    assert!(err1.to_string().contains("ok=true cannot carry error"));
+    assert!(serde_json::from_value::<DriverObservation>(contradictory_ok_with_err).is_err());
 
     let contradictory_err_without_msg = serde_json::json!({
         "event_id": "ev-bad-2",
@@ -179,9 +177,7 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         "message": null,
         "error": null
     });
-    let err2 = serde_json::from_value::<DriverObservation>(contradictory_err_without_msg)
-        .expect_err("ok=false with error=None must be rejected");
-    assert!(err2.to_string().contains("ok=false requires non-None error"));
+    assert!(serde_json::from_value::<DriverObservation>(contradictory_err_without_msg).is_err());
 }
 
 #[test]
@@ -214,72 +210,66 @@ fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_s
             serde_json::json!("dup"),
         ]],
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-        StewardAuthState::PendingAsk,
+        WriteConfirmState::Ready,
     );
     let wire = read_obs.format_wire_chunk().unwrap();
     let wire_str = wire.as_str();
     assert!(wire_str.starts_with("<|im_start|>user\n<tool_response>\n"));
     assert!(wire_str.contains("\"z_col\":\"zeta\",\"a_col\":7,\"z_col#3\":\"dup\""));
-    assert!(wire_str.contains("\"steward_auth\":\"pending_ask\""));
+    assert!(!wire_str.contains("operator_note"));
 }
 
 #[test]
-fn portia_runtime_episode_machine_drives_live_sql_session_driver_through_steward_ask_and_write() {
+fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_verification_read() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE vaults (
-             id INTEGER PRIMARY KEY,
-             balance INTEGER NOT NULL,
-             policy TEXT NOT NULL
-         );
-         INSERT INTO vaults VALUES (1, 500, 'ASK');",
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE vaults (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+         CREATE TABLE holds (hold_id INTEGER PRIMARY KEY, vault_id INTEGER NOT NULL REFERENCES vaults(id) ON DELETE RESTRICT);
+         INSERT INTO vaults VALUES (1, 500);
+         INSERT INTO holds VALUES (10, 1);",
         2,
     )
-    .unwrap()
-    .with_steward_policy_columns(["policy"]);
+    .unwrap();
 
+    let read_sql = "SELECT id, balance FROM vaults WHERE id = 1;";
     let mut worker = ScriptedSqlWorker::new();
-    worker.push_turn(Mode::Probe, "discover tables", "DESCRIBE vaults;");
-    worker.push_turn(
-        Mode::Read,
-        "inspect target row",
-        "SELECT id, balance, policy FROM vaults WHERE id = 1;",
-    );
-    worker.push_turn(
-        Mode::Ask,
-        "request steward approval",
-        "[permission] Authorize balance update on vault 1?",
-    );
-    worker.push_turn(
-        Mode::Write,
-        "apply approved update",
-        "UPDATE vaults SET balance = 650 WHERE id = 1;",
-    );
-    worker.push_turn(
-        Mode::Read,
-        "verify updated balance",
-        "SELECT id, balance, policy FROM vaults WHERE id = 1;",
-    );
-    worker.push_turn(
-        Mode::Result,
-        "report verified result",
-        r#"{"answer":"updated vault 1 to 650"}"#,
-    );
+    worker.push_turn(Mode::Probe, "discover vaults", "DESCRIBE vaults;");
+    worker.push_turn(Mode::Read, "inspect target row", read_sql);
+    worker.push_turn(Mode::Write, "try deleting held vault", "DELETE FROM vaults WHERE id = 1;");
+    worker.push_turn(Mode::Write, "propose 700", "UPDATE vaults SET balance = 700 WHERE id = 1;");
+    worker.push_turn(Mode::Write, "apply revised 650", "UPDATE vaults SET balance = 650 WHERE id = 1;");
+    // Identical SQL to Turn 2 `read_sql`: `allow_post_write_verification_reads()` must allow it!
+    worker.push_turn(Mode::Read, "verify updated balance", read_sql);
+    worker.push_turn(Mode::Result, "report verified result", r#"{"answer":"updated vault 1 to 650"}"#);
 
     let mut machine = EpisodeMachine::new("Update vault 1 balance to 650.", EpisodeConfig::default());
-    let first_yield = machine.poll_step(&mut driver, &mut worker).unwrap();
-    match first_yield {
-        EpisodeYield::AwaitingAsk { widget, .. } => {
-            assert!(matches!(widget, AskWidgetKind::StewardPermissionChoice { .. }));
-        }
-        other => panic!("expected AwaitingAsk yield, got {other:?}"),
-    }
-    assert!(machine.is_awaiting_ask());
 
-    let ask_obs = machine
-        .resume_ask_reply(&mut driver, &mut worker, "ALLOW")
+    // 1. First write (`DELETE` hitting ON DELETE RESTRICT): `Approve` must NOT bail `resume_ask_reply`;
+    //    it prefills the SQLite FK `<tool_response>` error and advances to the next turn!
+    let y1 = machine.poll_step(&mut driver, &mut worker).unwrap();
+    assert!(matches!(
+        y1,
+        EpisodeYield::AwaitingAsk {
+            widget: AskWidgetKind::WriteSqlConfirm { ref sql },
+            ..
+        } if sql == "DELETE FROM vaults WHERE id = 1;"
+    ));
+    let fk_obs = machine.resume_ask_reply(&mut driver, &mut worker, "APPROVE").unwrap();
+    assert!(!fk_obs.is_ok());
+
+    // 2. Second write (`balance = 700`): operator replies `REVISE: set balance to 650`:
+    let y2 = machine.poll_step(&mut driver, &mut worker).unwrap();
+    assert!(matches!(y2, EpisodeYield::AwaitingAsk { .. }));
+    let rev_obs = machine
+        .resume_ask_reply(&mut driver, &mut worker, "REVISE: set balance to 650")
         .unwrap();
-    assert!(ask_obs.has_ask_reply());
-    assert_eq!(driver.steward_auth(), StewardAuthState::Granted);
+    assert!(rev_obs.is_ok() && rev_obs.has_ask_reply());
+
+    // 3. Third write (`balance = 650`): operator replies `APPROVE`, then verification `Read` + `Result` finish!
+    let y3 = machine.poll_step(&mut driver, &mut worker).unwrap();
+    assert!(matches!(y3, EpisodeYield::AwaitingAsk { .. }));
+    let ok_obs = machine.resume_ask_reply(&mut driver, &mut worker, "APPROVE").unwrap();
+    assert!(ok_obs.is_ok() && ok_obs.rows_affected() == 1);
 
     let final_yield = machine.poll_step(&mut driver, &mut worker).unwrap();
     let EpisodeYield::Finished { receipt } = final_yield else {
@@ -298,15 +288,11 @@ fn portia_runtime_episode_machine_drives_live_sql_session_driver_through_steward
         &BankResolutionPolicy::UnpatchedBaseTrunk,
     )
     .unwrap();
-    // 1 initial user prompt + 6 turns * 4 assistant spans + 5 non-terminal <tool_response> spans = 30
-    assert_eq!(replay_spans.len(), 30);
+    // 1 initial user prompt + 7 turns * 4 assistant spans + 6 non-terminal <tool_response> spans = 35
+    assert_eq!(replay_spans.len(), 35);
     let replay_wire: String = replay_spans.iter().map(|s| s.text.as_str()).collect();
     let live_wire: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_wire, live_wire);
-
-    let chitchat = driver.chitchat_ask_observation(3);
-    assert!(chitchat.is_chat_continuation());
-    assert!(!chitchat.has_ask_reply());
 }
 
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

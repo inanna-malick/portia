@@ -146,7 +146,7 @@ impl PenSpanRecord {
                 requested,
                 resolved,
             }),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         }
     }
 }
@@ -188,7 +188,7 @@ impl PlannedTrunkStep {
 pub enum TypedTurnAction {
     ProbeSchema { sql: String },
     ReadQuery { sql: String },
-    AskSteward { question: String },
+    AskUser { question: String },
     WriteMutation { sql: String },
     SubmitResult { report_json: serde_json::Value },
     AbstainTask { abstain_json: serde_json::Value },
@@ -210,7 +210,7 @@ impl TypedTurnAction {
             Mode::Read => Ok(TypedTurnAction::ReadQuery {
                 sql: trimmed.to_string(),
             }),
-            Mode::Ask => Ok(TypedTurnAction::AskSteward {
+            Mode::Ask => Ok(TypedTurnAction::AskUser {
                 question: trimmed.to_string(),
             }),
             Mode::Write => Ok(TypedTurnAction::WriteMutation {
@@ -265,7 +265,7 @@ impl TypedTurnAction {
         match self {
             TypedTurnAction::ProbeSchema { .. } => Mode::Probe,
             TypedTurnAction::ReadQuery { .. } => Mode::Read,
-            TypedTurnAction::AskSteward { .. } => Mode::Ask,
+            TypedTurnAction::AskUser { .. } => Mode::Ask,
             TypedTurnAction::WriteMutation { .. } => Mode::Write,
             TypedTurnAction::SubmitResult { .. } => Mode::Result,
             TypedTurnAction::AbstainTask { .. } => Mode::Abstain,

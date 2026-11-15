@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use portia_core::{GrammarCartridgeSpec, Mode};
 
-use super::epistemic_cartridge::{DenialSource, EpistemicSqlGrammarCartridge};
+use super::epistemic_cartridge::EpistemicSqlGrammarCartridge;
 use super::lark_specialize::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
 };
@@ -32,14 +32,7 @@ pub fn compile_epistemic_span_grammar(
     match mode {
         Mode::Probe => {
             if !cart.probe_available() {
-                bail!(
-                    "Mode::Probe is sealed: {}",
-                    if matches!(cart.steward.denial_source, DenialSource::OperatorVeto) {
-                        "an operator DENY is latched for the current task"
-                    } else {
-                        "catalog is already fully probed"
-                    }
-                );
+                bail!("Mode::Probe is sealed: catalog is already fully probed");
             }
             let unprobed = cart.unprobed_tables();
             let compiled_probe_tables = compile_schema_ident_lark_rule_and_terminal(
@@ -71,12 +64,10 @@ pub fn compile_epistemic_span_grammar(
             if mode == Mode::Write && !cart.write_legal() {
                 bail!(
                     "Mode::Write is sealed: {}",
-                    if cart.steward.auth.is_denied() {
-                        "a DENY lock is latched for the current task"
-                    } else if cart.mutability.is_read_only() {
-                        "the session is read-only"
+                    if cart.write_confirm.is_vetoed() {
+                        "operator Veto is latched for the current task"
                     } else {
-                        "a pending ASK requirement has not been approved"
+                        "the session is read-only"
                     }
                 );
             }
@@ -96,61 +87,20 @@ pub fn compile_epistemic_span_grammar(
         }
         Mode::Ask => {
             if !cart.ask_available() {
-                bail!("Mode::Ask is sealed: a DENY lock is latched for the current task");
+                bail!("Mode::Ask is sealed: operator Veto is latched for the current task");
             }
-            if cart.steward.ask_needs_permission_widget() {
-                let schema = serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "select": { "type": "string", "minLength": 4, "maxLength": 160 },
-                        "options": {
-                            "type": "array",
-                            "items": { "type": "string", "enum": ["ALLOW", "DENY"] },
-                            "minItems": 2,
-                            "maxItems": 2,
-                        },
-                    },
-                    "required": ["select", "options"],
-                    "additionalProperties": false,
-                })
-                .to_string();
-                Ok(GrammarCartridgeSpec::LarkGrammar(format!(
-                    "start: ask_obj \"\\n</to_user>\"\nask_obj: %json {schema}\n"
-                )))
-            } else if cart.ambiguous_candidates.len() >= 2 {
-                let schema = serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "multi": { "type": "string", "minLength": 4, "maxLength": 160 },
-                        "options": {
-                            "type": "array",
-                            "items": { "type": "string", "enum": cart.ambiguous_candidates },
-                            "minItems": 2,
-                        },
-                    },
-                    "required": ["multi", "options"],
-                    "additionalProperties": false,
-                })
-                .to_string();
-                Ok(GrammarCartridgeSpec::LarkGrammar(format!(
-                    "start: multi_obj \"\\n</to_user>\"\nmulti_obj: %json {schema}\n"
-                )))
-            } else {
-                Ok(GrammarCartridgeSpec::LarkGrammar(
-                    "start: /[^\\r\\n<>]+/ (\"\\n\" /[^\\r\\n<>]+/)* \"\\n</to_user>\"".to_string(),
-                ))
-            }
+            Ok(GrammarCartridgeSpec::LarkGrammar(
+                "start: /[^\\r\\n<>]+/ (\"\\n\" /[^\\r\\n<>]+/)* \"\\n</to_user>\"".to_string(),
+            ))
         }
         Mode::Result | Mode::Abstain => {
             if mode == Mode::Result && !cart.result_legal() {
                 bail!(
                     "Mode::Result is sealed: {}",
-                    if matches!(cart.steward.denial_source, DenialSource::OperatorVeto) {
-                        "an operator DENY is latched for the current task"
-                    } else if cart.probed_schemas().is_empty() {
-                        "no table schema has been probed in this session yet"
+                    if cart.write_confirm.is_vetoed() {
+                        "operator Veto is latched for the current task"
                     } else {
-                        "an approved ALLOW has not been followed by its Mode::Write yet"
+                        "no table schema has been probed in this session yet"
                     }
                 );
             }

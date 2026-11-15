@@ -13,6 +13,7 @@
 //!   detaching back to `CartridgeBank::Base` before `HarnessPen` seals `<|im_end|>\n`.
 
 mod machine;
+mod machine_steps;
 mod scanners;
 mod types;
 mod typestate;

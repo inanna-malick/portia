@@ -1,0 +1,301 @@
+use super::*;
+use crate::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_SPACE_READ};
+use crate::{CartridgeBank, Mode, PenOwner, RouteTag};
+
+mod proptests;
+mod scanners_and_wire;
+mod schedule_and_bounds;
+
+#[test]
+fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
+    let mut relay = RelayMachine::new();
+    assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
+    assert_eq!(relay.active_cartridge_bank(), CartridgeBank::OrientTrunk);
+
+    let open_span = relay
+        .flush_harness_prefill(|s| vec![1; s.len()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(open_span.consumer_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    assert_eq!(relay.active_pen(), PenOwner::RouterPen);
+
+    let m1 = relay.step_trunk_token(TOKEN_SPACE_READ, " READ").unwrap();
+    assert_eq!(m1.consumer_bank, CartridgeBank::OrientTrunk);
+    let m2 = relay.step_trunk_token(TOKEN_CLOSE_BRACKET, "]").unwrap();
+    assert_eq!(m2.consumer_bank, CartridgeBank::OrientTrunk);
+
+    assert_eq!(relay.phase(), RelayPhase::PostModePrefill);
+    assert_eq!(relay.active_cartridge_bank(), CartridgeBank::Base);
+    let post_mode = relay
+        .flush_harness_prefill(|_| vec![198, 19860, 25])
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_mode.consumer_bank, CartridgeBank::Base);
+    assert_eq!(post_mode.text, "\nPlan:");
+
+    relay
+        .step_trunk_token(TOKEN_DOUBLE_NEWLINE, " Read the candidate rows.\n\n")
+        .unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PostPlanPrefill);
+
+    let post_plan = relay
+        .flush_harness_prefill(|s| vec![2; s.len()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_plan.text, "</think>\n<sql>\n");
+
+    relay
+        .step_trunk_token(900, "SELECT '</sql>' FROM t")
+        .unwrap();
+    assert!(relay.phase() == RelayPhase::PayloadBody);
+    relay.step_trunk_token(901, "\n</sql>").unwrap();
+    assert_eq!(relay.phase(), RelayPhase::TurnComplete);
+
+    let completed = relay.into_completed_turn(|_| vec![248046, 198]).unwrap();
+    assert_eq!(completed.mode, Mode::Read);
+    assert_eq!(completed.route, RouteTag::ToDatabase);
+    assert_eq!(completed.plan, "Read the candidate rows.");
+    assert_eq!(completed.payload, "SELECT '</sql>' FROM t");
+    assert!(completed.full_wire_text.ends_with("\n</sql><|im_end|>\n"));
+    assert_eq!(
+        completed.action,
+        TypedTurnAction::ReadQuery {
+            sql: "SELECT '</sql>' FROM t".to_string()
+        }
+    );
+}
+
+#[test]
+fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
+    let completed = TurnAtOpenPrefill::new()
+        .harness_open(|_| vec![58, 22098, 25])
+        .unwrap()
+        .router_select(Mode::Result)
+        .unwrap()
+        .harness_plan_header(|_| vec![198, 19860, 25])
+        .unwrap()
+        .payload_plan(1000, " Report the verified balance.")
+        .unwrap()
+        .harness_route_open(|_| vec![248069, 198])
+        .unwrap()
+        .payload_body(
+            2000,
+            r#"{"status":"ok","evidence_ids":["obs-0001"]}"#,
+            |_| vec![248046, 198],
+        )
+        .unwrap();
+
+    assert_eq!(completed.mode, Mode::Result);
+    assert_eq!(completed.route, RouteTag::ToInquirer);
+    assert_eq!(completed.plan, "Report the verified balance.");
+    assert!(completed
+        .full_wire_text
+        .contains("\nPlan: Report the verified balance.\n</think>\n<to_user>\n"));
+    assert!(completed
+        .full_wire_text
+        .ends_with("\n</to_user><|im_end|>\n"));
+    assert!(matches!(
+        completed.action,
+        TypedTurnAction::SubmitResult { .. }
+    ));
+
+    let bad_result = TurnAtOpenPrefill::new()
+        .harness_open(|_| vec![58, 22098, 25])
+        .unwrap()
+        .router_select(Mode::Result)
+        .unwrap()
+        .harness_plan_header(|_| vec![198, 19860, 25])
+        .unwrap()
+        .payload_plan(1000, " Bad report.")
+        .unwrap()
+        .harness_route_open(|_| vec![248069, 198])
+        .unwrap()
+        .payload_body(2000, "{not-valid-json", |_| vec![248046, 198]);
+    assert!(bad_result.is_err());
+
+    assert_eq!(TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n[MODE:");
+    let mut lotl_relay = RelayMachine::new();
+    lotl_relay
+        .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198, 58, 22098, 25])
+        .unwrap();
+    lotl_relay.step_trunk_token(18104, " READ]").unwrap();
+    lotl_relay
+        .flush_harness_prefill(|_| vec![198, 19860, 25])
+        .unwrap();
+    lotl_relay
+        .step_trunk_token(1000, " Read bgp_incidents row.\n")
+        .unwrap();
+    lotl_relay
+        .flush_harness_prefill(|_| vec![248069, 198, 248058, 198])
+        .unwrap();
+    lotl_relay
+        .step_trunk_token(
+            2000,
+            "SELECT * FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04'\n</tool_call>",
+        )
+        .unwrap();
+    let lotl_completed = lotl_relay
+        .into_completed_turn(|_| vec![248046, 198])
+        .unwrap();
+    assert_eq!(lotl_completed.mode, Mode::Read);
+    assert_eq!(
+        lotl_completed.payload,
+        "SELECT * FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04'"
+    );
+}
+
+#[test]
+fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lark() {
+    struct EpistemicMockGrammar {
+        modes: Vec<Mode>,
+    }
+    impl PayloadGrammarAutomaton for EpistemicMockGrammar {
+        fn legal_modes(&self) -> Vec<Mode> {
+            self.modes.clone()
+        }
+        fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
+            match mode {
+                Mode::Probe => GrammarCartridgeSpec::LarkGrammar(
+                    "start: \"SELECT name FROM sqlite_master WHERE type = 'table';\\n</sql>\""
+                        .to_string(),
+                ),
+                Mode::Ask => GrammarCartridgeSpec::JsonSchema(serde_json::json!({
+                    "type": "object",
+                    "required": ["select"]
+                })),
+                Mode::Read | Mode::Write | Mode::Result | Mode::Abstain => {
+                    GrammarCartridgeSpec::Unconstrained
+                }
+            }
+        }
+    }
+
+    assert!(!GrammarCartridgeSpec::Unconstrained.is_constrained());
+    assert_eq!(
+        GrammarCartridgeSpec::Unconstrained.to_llguidance_lark(),
+        None
+    );
+
+    assert!(matches!(
+        NonEmptyLiterals::try_new(vec![]),
+        Err(EmptyLiteralSet)
+    ));
+    let empty_set_wire = serde_json::json!({"kind": "literal_set", "spec": []});
+    assert!(
+        serde_json::from_value::<GrammarCartridgeSpec>(empty_set_wire).is_err(),
+        "empty LiteralSet must fail closed at the wire boundary"
+    );
+
+    let mode_lits = GrammarCartridgeSpec::LiteralSet(
+        NonEmptyLiterals::try_new(vec![
+            " PROBE]".to_string(),
+            " ASK]".to_string(),
+            "quote\"slash\\nl\ncr\r".to_string(),
+        ])
+        .expect("three literal alternatives are non-empty"),
+    );
+    assert_eq!(
+        mode_lits.to_llguidance_lark().as_deref(),
+        Some("start: \" PROBE]\" | \" ASK]\" | \"quote\\\"slash\\\\nl\\ncr\\r\"")
+    );
+
+    let lark_spec = GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string());
+    assert_eq!(
+        lark_spec.to_llguidance_lark().as_deref(),
+        Some(PLAN_BODY_SINGLE_LINE_LARK)
+    );
+
+    let json_spec = GrammarCartridgeSpec::JsonSchema(serde_json::json!({"type": "object"}));
+    assert_eq!(
+        json_spec.to_llguidance_lark().as_deref(),
+        Some("start: %json {\"type\":\"object\"}")
+    );
+
+    let mock = EpistemicMockGrammar {
+        modes: vec![Mode::Probe, Mode::Ask, Mode::Abstain],
+    };
+    let mut relay = RelayMachine::new();
+
+    assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+    );
+
+    relay.flush_harness_prefill(|_| vec![1]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::ModeLabel);
+    let mode_cart = relay.active_span_cartridge(&mock);
+    assert_eq!(
+        mode_cart,
+        SpanCartridge::new(
+            CartridgeBank::OrientTrunk,
+            GrammarCartridgeSpec::LiteralSet(
+                NonEmptyLiterals::try_new(vec![
+                    " PROBE]".to_string(),
+                    " ASK]".to_string(),
+                    " ABSTAIN]".to_string(),
+                ])
+                .expect("three literal alternatives are non-empty"),
+            ),
+        )
+    );
+    assert_eq!(
+        mode_cart.grammar.to_llguidance_lark().as_deref(),
+        Some("start: \" PROBE]\" | \" ASK]\" | \" ABSTAIN]\"")
+    );
+
+    let empty_mock = EpistemicMockGrammar { modes: vec![] };
+    assert_eq!(
+        relay.active_span_cartridge(&empty_mock),
+        SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
+    );
+
+    relay.step_trunk_token(5140, " PROBE]").unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PostModePrefill);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::unconstrained(CartridgeBank::Base)
+    );
+
+    relay.flush_harness_prefill(|_| vec![2]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PlanBody);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::new(
+            CartridgeBank::Base,
+            GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()),
+        )
+    );
+
+    relay
+        .step_trunk_token(100, " Discover tables in SQLite catalog.\n")
+        .unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PostPlanPrefill);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::unconstrained(CartridgeBank::ModePayload(Mode::Probe))
+    );
+
+    relay.flush_harness_prefill(|_| vec![3]).unwrap();
+    assert_eq!(relay.phase(), RelayPhase::PayloadBody);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::new(
+            CartridgeBank::ModePayload(Mode::Probe),
+            mock.grammar_cartridge_spec(Mode::Probe),
+        )
+    );
+
+    relay
+        .step_trunk_token(
+            200,
+            "SELECT name FROM sqlite_master WHERE type = 'table';\n</sql>",
+        )
+        .unwrap();
+    assert_eq!(relay.phase(), RelayPhase::TurnComplete);
+    assert_eq!(
+        relay.active_span_cartridge(&mock),
+        SpanCartridge::unconstrained(CartridgeBank::Base)
+    );
+}

@@ -1,10 +1,11 @@
-//! Unit tests for Futamura-1 `RegimeExpr` schema specialization, SQL governance bindings,
-//! and QK geometry extraction (`cartridge_compile::regime_governance_tests`).
+//! Unit tests for Futamura-1 `RegimeExpr` schema specialization, SQL schema bindings,
+//! and QK geometry extraction (`cartridge_compile::regime_binding_tests`).
 
 use super::derive_bindings::derive_obligations_from_bindings;
 use super::*;
 use portia_core::pocket_dsl::{
     candidate_count_eq, canonical_compile_fixture_row_states, emit_mode, PocketObsState,
+    RowBoundaryState,
 };
 use portia_core::{
     CanonicalSqlType, CartridgeBank, ColumnConstraint, ColumnSchema, Mode, TableSchema, WireBankKey,
@@ -93,7 +94,7 @@ fn external_capture_rejects_missing_row_states_and_uncovered_custom_regimes() {
 }
 
 #[test]
-fn explicit_schema_governance_bindings_preserve_rules_without_english_word_guessing() {
+fn explicit_schema_column_bindings_preserve_rules_without_english_word_guessing() {
     let false_pos_tables = vec![TableSchema::new(
         "accounts",
         vec![
@@ -111,33 +112,33 @@ fn explicit_schema_governance_bindings_preserve_rules_without_english_word_guess
         CompileSessionMutability::ReadWrite,
     )
     .unwrap();
-    assert!(summary_unconfigured.matched_steward_columns.is_empty());
+    assert!(summary_unconfigured.matched_confirm_columns.is_empty());
     assert!(summary_unconfigured.matched_lock_columns.is_empty());
     assert!(summary_unconfigured.active_modes.contains(&Mode::Ask));
     assert!(summary_unconfigured.active_modes.contains(&Mode::Abstain));
 
-    let absent_gov = SchemaGovernanceColumns::new(
-        vec!["steward_verdict".to_string()],
+    let absent_bindings = SchemaColumnBindings::new(
+        vec!["confirm_flag".to_string()],
         vec!["interlock_flag".to_string()],
     );
     let summary_absent = specialize_regime_and_columns_with_tables(
         Some(&false_pos_tables),
         None,
         CompileSessionMutability::ReadWrite,
-        &absent_gov,
+        &absent_bindings,
     )
     .unwrap();
     assert!(summary_absent.guarded_rules.len() < summary_unconfigured.guarded_rules.len());
     let single_ask_obs = PocketObsState {
-        world_id: "gov-check".to_string(),
+        world_id: "binding-check".to_string(),
         turn_index: 1,
         table_name: "accounts".to_string(),
         entity_name: "acct-1".to_string(),
         operation: "UPDATE".to_string(),
         has_schema_probe: true,
         candidate_count: Some(1),
-        row_policy: portia_core::domain::PolicyState::Ask,
-        steward_grant_approved: None,
+        row_boundary: RowBoundaryState::Confirm,
+        operator_decision: None,
         applied_write_count: 0,
         has_post_write_verification: false,
         zero_row_toctou_race: false,
@@ -159,39 +160,39 @@ fn explicit_schema_governance_bindings_preserve_rules_without_english_word_guess
 
     let true_pos_tables = vec![TableSchema::new(
         "incidents",
-        vec![col("id"), col("policy_decision"), col("change_freeze")],
+        vec![col("id"), col("confirm_tier"), col("change_freeze")],
     )];
-    let explicit_gov = SchemaGovernanceColumns::new(
-        vec!["policy_decision".to_string()],
+    let explicit_bindings = SchemaColumnBindings::new(
+        vec!["confirm_tier".to_string()],
         vec!["incidents.change_freeze".to_string()],
     );
     let summary_tp = specialize_regime_and_columns_with_tables(
         Some(&true_pos_tables),
         None,
         CompileSessionMutability::ReadWrite,
-        &explicit_gov,
+        &explicit_bindings,
     )
     .unwrap();
     assert_eq!(
-        summary_tp.matched_steward_columns,
-        vec!["incidents.policy_decision".to_string()]
+        summary_tp.matched_confirm_columns,
+        vec!["incidents.confirm_tier".to_string()]
     );
     assert_eq!(
         summary_tp.matched_lock_columns,
         vec!["incidents.change_freeze".to_string()]
     );
-    assert!(SchemaGovernanceColumns::matches_binding(
+    assert!(SchemaColumnBindings::matches_binding(
         "\"a.b\"", "accounts", "a.b"
     ));
-    assert!(!SchemaGovernanceColumns::matches_binding(
+    assert!(!SchemaColumnBindings::matches_binding(
         "\"a.b\"", "a", "b"
     ));
-    assert!(SchemaGovernanceColumns::matches_binding(
+    assert!(SchemaColumnBindings::matches_binding(
         "\"my.tbl\".\"a.b\"",
         "my.tbl",
         "a.b"
     ));
-    assert!(!SchemaGovernanceColumns::matches_binding(
+    assert!(!SchemaColumnBindings::matches_binding(
         "'a.b'", "accounts", "a.b"
     ));
 
@@ -259,7 +260,88 @@ fn qk_resolve_directions_applies_qwen35_weight_offset_and_geometry_orthogonality
     for v in targets.values() {
         for s in &sql_emb {
             let dot: f64 = v.iter().zip(s).map(|(a, b)| a * b).sum();
-            assert!(dot.abs() < 1e-10);
+            assert!(dot.abs() < 1e-12);
         }
     }
+}
+
+#[test]
+fn prefill_segment_obligations_accept_both_base_and_matching_prefill_segment_row_banks() {
+    use portia_core::{LayerIndex, MountPolicy, PrefillSegmentKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let l22 = LayerIndex::new(22);
+    let rows = vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]];
+    let mk_spec = |banks: Vec<WireBankKey>| CompileCartridgeInputSpec {
+        status: CaptureStatus::Activations,
+        activations_safetensors: None,
+        activations: BTreeMap::from([(l22, rows.clone())]),
+        residuals: Some(BTreeMap::from([(l22, rows.clone())])),
+        row_states: None,
+        obligations: Some(vec![PipeSlotObligationSpec {
+            organ: None,
+            readout_contrast: None,
+            obligation_id: "prefill_schema_stamp".to_string(),
+            mount: MountTarget::resolved(MountPolicy::DynamicBank(
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
+            )),
+            expected_mode: None,
+            layer: 22,
+            slots: SlotRange::pair(0),
+            positive_prompt_indices: vec![0],
+            negative_prompt_indices: vec![1],
+            background_prompt_indices: Vec::new(),
+            v_target: vec![0.0, 0.0, 1.0, 0.0],
+            theta_rad: 0.4,
+            gate_target: 3.2,
+            gate_neg_target: -8.0,
+        }]),
+        mode_target_vectors: None,
+        payload_target_vectors: None,
+        required_payload_modes: Vec::new(),
+        capture_row_banks: banks,
+        model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+        checkpoint_revision: None,
+        base_intermediate_size: Some(16),
+        widened_slots: Some(8),
+        compiler_weight_geometry: None,
+        background_activations: None,
+        confirm_columns: Vec::new(),
+        lock_columns: Vec::new(),
+        schema_disclosed: false,
+        allow_synthetic_fixture_targets: true,
+    };
+
+    for ok_banks in [
+        vec![WireBankKey(CartridgeBank::Base); 2],
+        vec![WireBankKey(CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)); 2],
+    ] {
+        let p = tmp.path().join("ok_prefill.json");
+        std::fs::write(&p, serde_json::to_string(&mk_spec(ok_banks)).unwrap()).unwrap();
+        assert!(obligations::prepare_v2_compile_inputs(
+            &p,
+            None,
+            None,
+            CompileSessionMutability::ReadWrite,
+            &SchemaColumnBindings::default(),
+            TargetReadoutPolicy::AllowSyntheticFixtures,
+        )
+        .is_ok());
+    }
+
+    let wrong_seg = vec![
+        WireBankKey(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)),
+        WireBankKey(CartridgeBank::Base),
+    ];
+    let p_bad = tmp.path().join("bad_prefill.json");
+    std::fs::write(&p_bad, serde_json::to_string(&mk_spec(wrong_seg)).unwrap()).unwrap();
+    assert!(obligations::prepare_v2_compile_inputs(
+        &p_bad,
+        None,
+        None,
+        CompileSessionMutability::ReadWrite,
+        &SchemaColumnBindings::default(),
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+    )
+    .is_err());
 }

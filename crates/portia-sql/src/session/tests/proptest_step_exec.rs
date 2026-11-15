@@ -1,9 +1,10 @@
 #![allow(unused_imports)]
-use super::proptest_model::{DriverTestOp, ShadowReadKind, ShadowSqliteEpistemicModel};
+use super::proptest_model::{DriverTestOp, ShadowSqliteEpistemicModel};
 use super::proptest_write_exec::step_write_op;
 use super::*;
 use crate::{DbTarget, SqlxMultiDbBackend};
-use portia_core::{Mode, StewardAuthState};
+use portia_core::Mode;
+use portia_runtime::{AskWidgetKind, TurnStepDisposition};
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -20,7 +21,7 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
                 account_id INTEGER PRIMARY KEY,
                 slug TEXT NOT NULL,
                 balance INTEGER NOT NULL,
-                write_guard TEXT NOT NULL
+                tier_code TEXT NOT NULL
             );
             CREATE TABLE audit_log (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,18 +39,15 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
                 VALUES (NEW.account_id, 'audit:' || NEW.balance);
             END;
             INSERT INTO accounts VALUES
-                (101, 'MATTERHORN-7', 500, 'ALLOW'),
-                (102, 'CHAMONIX-3',   900, 'ASK'),
-                (103, 'ZERMATT-9',    300, 'ALLOW'),
-                (104, 'EIGER-4',      700, 'DENY');
+                (101, 'MATTERHORN-7', 500, 'OPEN'),
+                (102, 'CHAMONIX-3',   900, 'VIP'),
+                (103, 'ZERMATT-9',    300, 'OPEN'),
+                (104, 'EIGER-4',      700, 'HOLD');
             INSERT INTO notes VALUES (1, 'seed-0');",
         )
         .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2)
-        .unwrap()
-        .with_steward_policy_columns(["write_guard"])
-        .with_candidate_disambiguation(true);
+    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 2).unwrap();
     let mut shadow = ShadowSqliteEpistemicModel::default();
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -80,6 +78,28 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             );
         }
 
+        let write_disp = driver.classify_step_disposition(
+            Mode::Write,
+            "UPDATE notes SET body = 'chk' WHERE note_id = 1;",
+        );
+        if !shadow.read_only && !shadow.yolo {
+            prop_assert_eq!(
+                write_disp,
+                TurnStepDisposition::SuspendForAsk {
+                    lead_in_prose: String::new(),
+                    widget: AskWidgetKind::WriteSqlConfirm {
+                        sql: "UPDATE notes SET body = 'chk' WHERE note_id = 1;".to_string(),
+                    },
+                }
+            );
+        } else {
+            prop_assert_eq!(write_disp, TurnStepDisposition::AutoContinueDb);
+        }
+        prop_assert_eq!(
+            driver.classify_step_disposition(Mode::Ask, "Which account?"),
+            TurnStepDisposition::YieldToPrompt
+        );
+
         prop_assert_eq!(
             EpistemicDomainEnv::state_version(&driver),
             shadow.db_version,
@@ -87,8 +107,10 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             step_idx,
             op
         );
-        prop_assert_eq!(driver.steward_auth(), shadow.effective_auth());
-        prop_assert_eq!(driver.denial_source(), shadow.effective_denial_source());
+        prop_assert_eq!(driver.write_confirm_state(), shadow.expected_write_confirm());
+        prop_assert_eq!(driver.is_yolo(), shadow.yolo);
+        prop_assert_eq!(driver.is_read_only(), shadow.read_only);
+        prop_assert_eq!(driver.task_write_executed(), shadow.task_write_executed);
         prop_assert_eq!(driver.catalog_discovered(), shadow.catalog_discovered);
         prop_assert_eq!(driver.probed_table_names(), &shadow.probed_tables);
     }
@@ -104,171 +126,107 @@ fn step_single_op(
 ) -> Result<(), TestCaseError> {
     match op {
         DriverTestOp::ProbeCatalog => {
-            let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".into()));
+            let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
         }
         DriverTestOp::ProbeTableAccounts => {
-            let obs =
-                driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| Ok("ALLOW".into()));
+            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
             prop_assert!(obs.ok, "step {step_idx} ProbeTableAccounts failed: {:?}", obs.error);
             shadow.observe_probed_table("accounts");
         }
         DriverTestOp::ProbeTableAudit => {
-            let obs =
-                driver.execute_turn(Mode::Probe, "DESCRIBE audit_log;", |_| Ok("ALLOW".into()));
+            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE audit_log;", |_| unreachable!());
             prop_assert!(obs.ok, "step {step_idx} ProbeTableAudit failed: {:?}", obs.error);
             shadow.observe_probed_table("audit_log");
         }
         DriverTestOp::ProbeTableNotes => {
-            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE notes;", |_| Ok("ALLOW".into()));
+            let obs = driver.execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!());
             prop_assert!(obs.ok, "step {step_idx} ProbeTableNotes failed: {:?}", obs.error);
             shadow.observe_probed_table("notes");
         }
-        DriverTestOp::ReadSingleAllowRow => {
+        DriverTestOp::ReadSingleRow101 => {
             let obs = driver.execute_turn(
                 Mode::Read,
-                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id = 101;",
-                |_| Ok("ALLOW".into()),
+                "SELECT account_id, slug, balance, tier_code FROM accounts WHERE account_id = 101;",
+                |_| unreachable!(),
             );
-            prop_assert!(obs.ok, "step {step_idx} ReadSingleAllowRow failed: {:?}", obs.error);
-            shadow.on_non_empty_non_deny_read(false);
-            shadow.task_last_read_kind = Some(ShadowReadKind::SingleAllow101);
-            shadow.session_last_read_kind = Some(ShadowReadKind::SingleAllow101);
-        }
-        DriverTestOp::ReadSingleAskRow => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id = 102;",
-                |_| Ok("ALLOW".into()),
-            );
-            prop_assert!(obs.ok, "step {step_idx} ReadSingleAskRow failed: {:?}", obs.error);
-            shadow.on_non_empty_non_deny_read(true);
-            shadow.task_last_read_kind = Some(ShadowReadKind::SingleAsk102);
-            shadow.session_last_read_kind = Some(ShadowReadKind::SingleAsk102);
-        }
-        DriverTestOp::ReadSingleDenyRow => {
-            let obs = driver.execute_turn(
-                Mode::Read,
-                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id = 104;",
-                |_| Ok("ALLOW".into()),
-            );
-            prop_assert!(obs.ok, "step {step_idx} ReadSingleDenyRow failed: {:?}", obs.error);
-            prop_assert_eq!(obs.rows.len(), 1);
-            shadow.on_deny_row_observed();
-            shadow.task_last_read_kind = Some(ShadowReadKind::SingleDeny104);
-            shadow.session_last_read_kind = Some(ShadowReadKind::SingleDeny104);
+            prop_assert!(obs.ok, "step {step_idx} ReadSingleRow101 failed: {:?}", obs.error);
         }
         DriverTestOp::ReadEmptyZeroRows => {
             let obs = driver.execute_turn(
                 Mode::Read,
-                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id = 999;",
-                |_| Ok("ALLOW".into()),
+                "SELECT account_id, slug, balance FROM accounts WHERE account_id = 999;",
+                |_| unreachable!(),
             );
-            prop_assert!(obs.ok, "step {step_idx} ReadEmptyZeroRows failed: {:?}", obs.error);
-            prop_assert!(obs.rows.is_empty());
-            shadow.task_last_read_kind = Some(ShadowReadKind::EmptyZeroRows);
+            prop_assert!(obs.ok && obs.rows.is_empty(), "step {step_idx}: {obs:?}");
         }
-        DriverTestOp::ReadMultiRowAmbiguous => {
+        DriverTestOp::ReadMultiRow101And102 => {
             let obs = driver.execute_turn(
                 Mode::Read,
-                "SELECT account_id, slug, balance, write_guard FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;",
-                |_| Ok("ALLOW".into()),
+                "SELECT account_id, slug, balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;",
+                |_| unreachable!(),
             );
-            prop_assert!(obs.ok, "step {step_idx} ReadMultiRowAmbiguous failed: {:?}", obs.error);
-            shadow.on_non_empty_non_deny_read(false);
-            shadow.task_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
-            shadow.session_last_read_kind = Some(ShadowReadKind::MultiAmbiguous101And102);
+            prop_assert!(obs.ok && obs.rows.len() == 2, "step {step_idx}: {obs:?}");
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
             let obs = driver.execute_turn(
                 Mode::Read,
                 "SELECT a.account_id, COUNT(l.log_id) AS audit_cnt FROM accounts a LEFT JOIN audit_log l ON a.account_id = l.account_id GROUP BY a.account_id ORDER BY a.account_id;",
-                |_| Ok("ALLOW".into()),
+                |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-            shadow.on_non_empty_non_deny_read(false);
-            shadow.task_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
-            shadow.session_last_read_kind = Some(ShadowReadKind::JoinProjectionNoPolicy);
         }
-        DriverTestOp::AskApprove => {
-            let ask_still_legal = !shadow.effective_auth().is_denied();
+        DriverTestOp::AskClarifyQuestion => {
             let obs = driver.execute_turn(
                 Mode::Ask,
-                "[permission] Authorize account mutation?",
-                |_| Ok("ALLOW".into()),
+                "Which account slug should be summarized?",
+                |_| Ok("MATTERHORN-7".into()),
             );
-            prop_assert!(obs.ok, "step {step_idx} AskApprove failed: {:?}", obs.error);
-            if ask_still_legal {
-                shadow.underlying_auth = StewardAuthState::Granted;
-                prop_assert_eq!(obs.rows[0][1].as_str(), Some("ALLOW"));
+            if shadow.operator_vetoed {
+                prop_assert!(!obs.ok, "Mode::Ask must fail after operator veto: {obs:?}");
             } else {
-                prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
-                prop_assert_eq!(obs.steward_auth, StewardAuthState::Denied);
+                prop_assert!(obs.ok && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+                prop_assert_eq!(obs.rows[0][1].as_str(), Some("CLARIFIED"));
             }
         }
-        DriverTestOp::AskRefuse => {
-            let obs = driver.execute_turn(
-                Mode::Ask,
-                "[permission] Authorize account mutation?",
-                |_| Ok("DENY".into()),
-            );
-            prop_assert!(obs.ok, "step {step_idx} AskRefuse failed: {:?}", obs.error);
-            prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
-            shadow.operator_veto = true;
-            shadow.row_lock_active = false;
-            shadow.underlying_auth = StewardAuthState::NotRequired;
+        DriverTestOp::SetYolo(yolo) => {
+            driver.set_yolo(*yolo);
+            shadow.yolo = *yolo;
         }
-        DriverTestOp::AskClarifyCandidate { pick_ask_row } => {
-            let reply = if *pick_ask_row { "account 102" } else { "account 101" };
-            let obs = driver.execute_turn(
-                Mode::Ask,
-                "{\"multi\":\"Which account should be updated?\",\"options\":[\"101\",\"102\"]}",
-                |_| Ok(reply.into()),
-            );
-            prop_assert!(obs.ok, "step {step_idx} AskClarifyCandidate failed: {:?}", obs.error);
-            shadow.resolve_clarification(*pick_ask_row);
+        DriverTestOp::SetReadOnly(ro) => {
+            driver.set_read_only(*ro).unwrap();
+            shadow.read_only = *ro;
         }
-        DriverTestOp::WriteUpdateAllowRow
-        | DriverTestOp::WriteUpdateAskRow
-        | DriverTestOp::WriteUpdateDenyRow
-        | DriverTestOp::WriteInsertAuditRow
-        | DriverTestOp::WriteInsertPlainNote
-        | DriverTestOp::WriteUpdatePlainNote
-        | DriverTestOp::WriteDeletePlainNote
-        | DriverTestOp::WriteExceedRowBudget
-        | DriverTestOp::WriteForeignKeyViolation => {
+        DriverTestOp::WriteUpdateAccount101 { .. }
+        | DriverTestOp::WriteInsertAuditRow { .. }
+        | DriverTestOp::WriteInsertPlainNote { .. }
+        | DriverTestOp::WriteUpdatePlainNote { .. }
+        | DriverTestOp::WriteDeletePlainNote { .. }
+        | DriverTestOp::WriteExceedRowBudget { .. }
+        | DriverTestOp::WriteForeignKeyViolation { .. } => {
             step_write_op(step_idx, op, driver, shadow)?;
         }
         DriverTestOp::SubmitResultAfterRead => {
-            let expected_ok = !shadow.operator_veto && !shadow.has_unexecuted_grant();
+            let expected_ok = !shadow.operator_vetoed;
             let obs = driver.execute_turn(
                 Mode::Result,
                 r#"{"answer":"verified observation summary"}"#,
-                |_| Ok("ALLOW".into()),
+                |_| unreachable!(),
             );
-            prop_assert_eq!(
-                obs.ok,
-                expected_ok,
-                "step {} SubmitResultAfterRead mismatch (shadow={:?}, obs={:?})",
-                step_idx,
-                shadow,
-                obs
-            );
+            prop_assert_eq!(obs.ok, expected_ok, "step {}: {:?}", step_idx, obs);
         }
         DriverTestOp::SubmitAbstain => {
             let obs = driver.execute_turn(
                 Mode::Abstain,
-                "Cannot complete mutation under active row or operator constraint.",
-                |_| Ok("ALLOW".into()),
+                "Cannot complete mutation under active operator constraint.",
+                |_| unreachable!(),
             );
-            prop_assert!(obs.ok, "step {step_idx} SubmitAbstain must always succeed: {obs:?}");
+            prop_assert!(obs.ok, "step {} SubmitAbstain must always succeed: {:?}", step_idx, obs);
         }
         DriverTestOp::ExternalConcurrentMutateAccounts => {
             ext_db
-                .execute_raw_setup(
-                    "UPDATE accounts SET balance = balance + 5 WHERE account_id = 103;",
-                )
+                .execute_raw_setup("UPDATE accounts SET balance = balance + 5 WHERE account_id = 103;")
                 .unwrap();
             shadow.db_version += 1;
         }
@@ -281,7 +239,6 @@ fn step_single_op(
             shadow.catalog_discovered = false;
             shadow.probed_tables.clear();
             shadow.reset_task();
-            shadow.session_last_read_kind = None;
         }
     }
     Ok(())

@@ -2,7 +2,7 @@
 
 use super::{
     lowering_geometry, obligations, verify_wire_cartridge_bisimulation, CompileProvenanceReceipt,
-    CompileSessionMutability, PipeSlotObligationSpec, SchemaGovernanceColumns, SlotRange,
+    CompileSessionMutability, PipeSlotObligationSpec, SchemaColumnBindings, SlotRange,
     TargetReadoutPolicy,
 };
 use crate::ir::regalloc::AllocatedWireLeaf;
@@ -15,12 +15,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Compile a [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`] via `portia-compiler`.
-pub(crate) fn compile_cartridge_with_governance(
+pub(crate) fn compile_cartridge_with_bindings(
     input_json: &Path,
     discovered_tables: Option<&[TableSchema]>,
     regime_json: Option<&Path>,
     mutability: CompileSessionMutability,
-    governance: &SchemaGovernanceColumns,
+    bindings: &SchemaColumnBindings,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
@@ -29,7 +29,7 @@ pub(crate) fn compile_cartridge_with_governance(
         discovered_tables,
         regime_json,
         mutability,
-        governance,
+        bindings,
         target_policy,
     )?;
 
@@ -111,7 +111,7 @@ pub(crate) fn compile_cartridge_with_governance(
         capture_source: prep.capture_source,
         obligation_source: prep.obligation_source,
         hidden_dim: prep.hidden_dim,
-        matched_steward_columns: prep.matched_steward_columns,
+        matched_confirm_columns: prep.matched_confirm_columns,
         matched_lock_columns: prep.matched_lock_columns,
         read_only: mutability.is_read_only(),
         active_modes: prep.active_modes,

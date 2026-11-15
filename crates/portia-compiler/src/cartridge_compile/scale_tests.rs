@@ -78,7 +78,7 @@ fn obligation(
         v_target: Vec::new(),
         theta_rad: match mode {
             Mode::Write => 0.74,
-            _ => 0.58,
+            Mode::Probe | Mode::Read | Mode::Ask | Mode::Result | Mode::Abstain => 0.58,
         },
         gate_target: 3.45,
         gate_neg_target: -8.2,
@@ -133,7 +133,7 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
         widened_slots: Some(64),
         compiler_weight_geometry: None,
         background_activations: None,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         lock_columns: Vec::new(),
         schema_disclosed: false,
         allow_synthetic_fixture_targets: false,
@@ -156,7 +156,7 @@ fn compile_geometry_preserves_imbalanced_negatives_for_exact_kkt_active_set() {
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
@@ -241,7 +241,7 @@ fn compile_geometry_keeps_rare_on_cursor_sub_stratum_rows_verbatim() {
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
@@ -298,12 +298,12 @@ fn compile_end_to_end_imbalanced_episode_holds_diode_bisimulation() {
     let spec = episode_spec(d, 40);
     let in_path = write_spec(tmp.path(), "e2e_imbalanced.json", &spec);
     let out_path = tmp.path().join("e2e_imbalanced_out.json");
-    let (cartridge, prov) = compile_cartridge_for_tables_with_governance(
+    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
         &in_path,
         None,
         None,
         CompileSessionMutability::ReadWrite,
-        &SchemaGovernanceColumns::default(),
+        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )

@@ -1,5 +1,5 @@
-//! Governance column bindings (`--steward-col` / `--lock-col` / `--schema-disclosed`) and
-//! SQLite/SQL quoted-identifier binding resolution (`cartridge_compile::governance`).
+//! Schema column bindings (`--confirm-col` / `--lock-col` / `--schema-disclosed`) and
+//! SQLite/SQL quoted-identifier binding resolution (`cartridge_compile::schema_bindings`).
 
 use serde::{Deserialize, Serialize};
 
@@ -79,21 +79,21 @@ fn parse_sql_column_binding(raw: &str) -> Option<ParsedColumnBinding> {
     })
 }
 
-/// Explicit governance column bindings (`--steward-col` / `--lock-col` / `--schema-disclosed` or
+/// Explicit schema column bindings (`--confirm-col` / `--lock-col` / `--schema-disclosed` or
 /// `CompileCartridgeInputSpec` fields).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaGovernanceColumns {
-    pub steward_columns: Vec<String>,
+pub struct SchemaColumnBindings {
+    pub confirm_columns: Vec<String>,
     pub lock_columns: Vec<String>,
     #[serde(default)]
     pub schema_disclosed: bool,
 }
 
-impl SchemaGovernanceColumns {
+impl SchemaColumnBindings {
     #[must_use]
-    pub fn new(steward_columns: Vec<String>, lock_columns: Vec<String>) -> Self {
+    pub fn new(confirm_columns: Vec<String>, lock_columns: Vec<String>) -> Self {
         Self {
-            steward_columns,
+            confirm_columns,
             lock_columns,
             schema_disclosed: false,
         }
@@ -117,8 +117,8 @@ impl SchemaGovernanceColumns {
     }
 
     #[must_use]
-    pub fn is_steward_column(&self, table_name: &str, col_name: &str) -> bool {
-        self.steward_columns
+    pub fn is_confirm_column(&self, table_name: &str, col_name: &str) -> bool {
+        self.confirm_columns
             .iter()
             .any(|b| Self::matches_binding(b, table_name, col_name))
     }

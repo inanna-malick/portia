@@ -1,4 +1,4 @@
-//! Input validation and `RegimeExpr` schema governance specialization for
+//! Input validation and `RegimeExpr` schema column-binding specialization for
 //! `cartridge_compile` (`cartridge_compile::obligations`).
 
 use super::derive_bindings::{
@@ -8,8 +8,8 @@ use super::sources::{is_orient_trunk, ObligationSource, TargetSource};
 use super::{
     specialize_regime_and_columns_with_tables, BackgroundActivationsSpec, CaptureSource,
     CompileCartridgeInputSpec, CompileSessionMutability, PipeSlotObligationSpec, RegimeSource,
-    SchemaGovernanceColumns, SpecializedRegimeSummary, TargetReadoutPolicy,
-    TensorPipeCaptureResponse, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
+    SchemaColumnBindings, SpecializedRegimeSummary, TargetReadoutPolicy, TensorPipeCaptureResponse,
+    DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
 use crate::wire::TOTAL_RESERVED_SLOTS;
 use anyhow::{bail, Context, Result};
@@ -35,7 +35,7 @@ pub(crate) struct PreparedV2CompileSpec {
     pub regime_source: RegimeSource,
     pub capture_source: CaptureSource,
     pub obligation_source: ObligationSource,
-    pub matched_steward_columns: Vec<String>,
+    pub matched_confirm_columns: Vec<String>,
     pub matched_lock_columns: Vec<String>,
     pub active_modes: Vec<Mode>,
     pub guarded_rules: Vec<GuardedModeRule>,
@@ -47,7 +47,7 @@ pub(crate) fn prepare_v2_compile_inputs(
     discovered_tables: Option<&[TableSchema]>,
     regime_json: Option<&Path>,
     mutability: CompileSessionMutability,
-    governance: &SchemaGovernanceColumns,
+    bindings: &SchemaColumnBindings,
     cli_target_policy: TargetReadoutPolicy,
 ) -> Result<PreparedV2CompileSpec> {
     let raw_json =
@@ -57,31 +57,31 @@ pub(crate) fn prepare_v2_compile_inputs(
     super::sidecar_hydration::hydrate_sql_sidecar_if_present(&mut spec, input_json)?;
     let capture_sha256 = super::sidecar_hydration::compute_canonical_capture_sha256(&mut spec)?;
 
-    let mut eff_gov = governance.clone();
-    for c in &spec.steward_columns {
-        if !eff_gov.steward_columns.contains(c) {
-            eff_gov.steward_columns.push(c.clone());
+    let mut eff_bindings = bindings.clone();
+    for c in &spec.confirm_columns {
+        if !eff_bindings.confirm_columns.contains(c) {
+            eff_bindings.confirm_columns.push(c.clone());
         }
     }
     for c in &spec.lock_columns {
-        if !eff_gov.lock_columns.contains(c) {
-            eff_gov.lock_columns.push(c.clone());
+        if !eff_bindings.lock_columns.contains(c) {
+            eff_bindings.lock_columns.push(c.clone());
         }
     }
-    eff_gov.schema_disclosed |= spec.schema_disclosed;
+    eff_bindings.schema_disclosed |= spec.schema_disclosed;
 
     let SpecializedRegimeSummary {
         specialized_regime,
         active_modes,
         guarded_rules,
-        matched_steward_columns,
+        matched_confirm_columns,
         matched_lock_columns,
         regime_source,
     } = specialize_regime_and_columns_with_tables(
         discovered_tables,
         regime_json,
         mutability,
-        &eff_gov,
+        &eff_bindings,
     )?;
 
     let capture = TensorPipeCaptureResponse {
@@ -173,15 +173,20 @@ pub(crate) fn prepare_v2_compile_inputs(
         match mp {
             MountPolicy::DynamicBank(
                 CartridgeBank::ModePayload(m) | CartridgeBank::ModePlan(m),
-            ) if !active_modes.contains(&m) => {
-                continue;
+            ) => {
+                if !active_modes.contains(&m) {
+                    continue;
+                }
             }
-            _ if is_orient_trunk(mp)
-                && ob.expected_mode.is_some_and(|m| !active_modes.contains(&m)) =>
-            {
-                continue;
+            MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) => {
+                if ob.expected_mode.is_some_and(|m| !active_modes.contains(&m)) {
+                    continue;
+                }
             }
-            _ => {}
+            MountPolicy::PermanentStatic
+            | MountPolicy::DynamicBank(
+                CartridgeBank::Base | CartridgeBank::PrefillSegment(_),
+            ) => {}
         }
         if let Some(ref contrast) = ob.readout_contrast {
             let g = targets.geometry().ok_or_else(|| {
@@ -240,7 +245,7 @@ pub(crate) fn prepare_v2_compile_inputs(
         regime_source,
         capture_source: CaptureSource::InputJson,
         obligation_source,
-        matched_steward_columns,
+        matched_confirm_columns,
         matched_lock_columns,
         active_modes,
         guarded_rules,
@@ -264,27 +269,32 @@ fn validate_mount_scopes_and_payload_coverage(
         }
         for ob in obligations {
             let mp = ob.mount.policy();
-            let expected_bank = match mp {
-                MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(_)) => {
-                    Some(WireBankKey(CartridgeBank::Base))
-                }
-                MountPolicy::DynamicBank(bank) => Some(WireBankKey(bank)),
-                MountPolicy::PermanentStatic => None,
-            };
-            if let Some(exp) = expected_bank {
-                for idx in ob
-                    .positive_prompt_indices
-                    .iter()
-                    .chain(&ob.negative_prompt_indices)
-                    .chain(&ob.background_prompt_indices)
-                {
-                    if capture_row_banks.get(*idx) != Some(&exp) {
-                        bail!(
-                            "obligation {} row {idx} lies outside its declared mount scope {}",
-                            ob.obligation_id,
-                            ob.mount.wire_key()
-                        );
+            if matches!(mp, MountPolicy::PermanentStatic) {
+                continue;
+            }
+            for idx in ob
+                .positive_prompt_indices
+                .iter()
+                .chain(&ob.negative_prompt_indices)
+                .chain(&ob.background_prompt_indices)
+            {
+                let allowed = match mp {
+                    MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(seg)) => match capture_row_banks.get(*idx) {
+                        Some(WireBankKey(CartridgeBank::Base)) => true,
+                        Some(WireBankKey(CartridgeBank::PrefillSegment(actual))) => *actual == seg,
+                        Some(WireBankKey(_)) | None => false,
+                    },
+                    MountPolicy::DynamicBank(bank) => {
+                        capture_row_banks.get(*idx) == Some(&WireBankKey(bank))
                     }
+                    MountPolicy::PermanentStatic => true,
+                };
+                if !allowed {
+                    bail!(
+                        "obligation {} row {idx} lies outside its declared mount scope {}",
+                        ob.obligation_id,
+                        ob.mount.wire_key()
+                    );
                 }
             }
         }

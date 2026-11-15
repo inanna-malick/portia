@@ -132,7 +132,29 @@ impl CartridgeBank {
                     | (PrefillSegmentKind::User, PrefillSegmentKind::User)
                     | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
             ),
-            _ => false,
+            (
+                Self::Base,
+                Self::OrientTrunk
+                | Self::ModePlan(_)
+                | Self::ModePayload(_)
+                | Self::PrefillSegment(_),
+            )
+            | (
+                Self::OrientTrunk,
+                Self::Base | Self::ModePlan(_) | Self::ModePayload(_) | Self::PrefillSegment(_),
+            )
+            | (
+                Self::ModePlan(_),
+                Self::Base | Self::OrientTrunk | Self::ModePayload(_) | Self::PrefillSegment(_),
+            )
+            | (
+                Self::ModePayload(_),
+                Self::Base | Self::OrientTrunk | Self::ModePlan(_) | Self::PrefillSegment(_),
+            )
+            | (
+                Self::PrefillSegment(_),
+                Self::Base | Self::OrientTrunk | Self::ModePlan(_) | Self::ModePayload(_),
+            ) => false,
         }
     }
 

@@ -8,7 +8,7 @@ pub use super::observation_ops::{
 pub use super::table_name::TableName;
 use super::wire_obs::format_observation_wire_chunk;
 use anyhow::Result;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 pub use portia_runtime::{EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,13 +21,9 @@ pub fn strip_markdown_code_fence(raw: &str) -> &str {
     let Some(after_open) = trimmed.strip_prefix("```") else {
         return trimmed;
     };
-    let body = if let Some(rest) = after_open
-        .strip_prefix("sqlite")
-        .or_else(|| after_open.strip_prefix("SQLITE"))
-        .or_else(|| after_open.strip_prefix("sql"))
-        .or_else(|| after_open.strip_prefix("SQL"))
-        .or_else(|| after_open.strip_prefix("json")
-            .or_else(|| after_open.strip_prefix("JSON")))
+    let body = if let Some(rest) = ["sqlite", "SQLITE", "sql", "SQL", "json", "JSON"]
+        .into_iter()
+        .find_map(|tag| after_open.strip_prefix(tag))
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         rest.trim_start()
@@ -55,7 +51,7 @@ struct DriverObservationWire {
     #[serde(default)]
     ask_reply: Option<AskUserReply>,
     #[serde(default)]
-    steward_auth: StewardAuthState,
+    write_confirm: WriteConfirmState,
     #[serde(default)]
     is_chat_continuation: bool,
     #[serde(default)]
@@ -93,7 +89,7 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             error: wire.error,
             operation: wire.operation,
             ask_reply: wire.ask_reply,
-            steward_auth: wire.steward_auth,
+            write_confirm: wire.write_confirm,
             is_chat_continuation: wire.is_chat_continuation,
             execution_limit_hit: wire.execution_limit_hit,
         })
@@ -122,7 +118,7 @@ pub struct DriverObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_reply: Option<AskUserReply>,
     #[serde(default)]
-    pub steward_auth: StewardAuthState,
+    pub write_confirm: WriteConfirmState,
     #[serde(default)]
     pub is_chat_continuation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,7 +131,7 @@ impl DriverObservation {
         mode: Mode,
         db_version: u64,
         table_versions: BTreeMap<TableName, u64>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
         Self {
             event_id: event_id.into(),
@@ -150,7 +146,7 @@ impl DriverObservation {
             error: None,
             operation: None,
             ask_reply: None,
-            steward_auth,
+            write_confirm,
             is_chat_continuation: false,
             execution_limit_hit: None,
         }
@@ -163,14 +159,12 @@ impl DriverObservation {
         table_versions: BTreeMap<TableName, u64>,
         columns: Vec<String>,
         rows: Vec<Vec<serde_json::Value>>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
         let rows_affected = rows.len();
-        let mut obs = Self::base_ok(event_id, Mode::Probe, db_version, table_versions, steward_auth);
-        obs.columns = columns;
-        obs.rows = rows;
-        obs.rows_affected = rows_affected;
-        obs
+        Self::base_ok(event_id, Mode::Probe, db_version, table_versions, write_confirm)
+            .with_columns_and_rows(columns, rows)
+            .with_rows_affected(rows_affected)
     }
 
     #[must_use]
@@ -181,15 +175,13 @@ impl DriverObservation {
         columns: Vec<String>,
         rows: Vec<Vec<serde_json::Value>>,
         operation: Option<ObservationOperation>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
         let rows_affected = rows.len();
-        let mut obs = Self::base_ok(event_id, Mode::Read, db_version, table_versions, steward_auth);
-        obs.columns = columns;
-        obs.rows = rows;
-        obs.rows_affected = rows_affected;
-        obs.operation = operation;
-        obs
+        Self::base_ok(event_id, Mode::Read, db_version, table_versions, write_confirm)
+            .with_columns_and_rows(columns, rows)
+            .with_rows_affected(rows_affected)
+            .with_operation(operation)
     }
 
     #[must_use]
@@ -199,11 +191,50 @@ impl DriverObservation {
         table_versions: BTreeMap<TableName, u64>,
         rows_affected: usize,
         operation: Option<ObservationOperation>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
-        let mut obs = Self::base_ok(event_id, Mode::Write, db_version, table_versions, steward_auth);
-        obs.rows_affected = rows_affected;
-        obs.operation = operation;
+        Self::base_ok(event_id, Mode::Write, db_version, table_versions, write_confirm)
+            .with_rows_affected(rows_affected)
+            .with_operation(operation)
+    }
+
+    #[must_use]
+    pub fn ok_write_vetoed(
+        event_id: impl Into<String>,
+        db_version: u64,
+        table_versions: BTreeMap<TableName, u64>,
+        operation: Option<ObservationOperation>,
+    ) -> Self {
+        let mut obs = Self::base_ok(
+            event_id,
+            Mode::Write,
+            db_version,
+            table_versions,
+            WriteConfirmState::OperatorVetoed,
+        )
+        .with_operation(operation);
+        obs.ask_reply = Some(AskUserReply::WriteVetoed);
+        obs
+    }
+
+    #[must_use]
+    pub fn ok_write_revised(
+        event_id: impl Into<String>,
+        db_version: u64,
+        table_versions: BTreeMap<TableName, u64>,
+        operation: Option<ObservationOperation>,
+        operator_note: String,
+    ) -> Self {
+        let mut obs = Self::base_ok(
+            event_id,
+            Mode::Write,
+            db_version,
+            table_versions,
+            WriteConfirmState::Ready,
+        )
+        .with_operation(operation)
+        .with_message(Some(operator_note.clone()));
+        obs.ask_reply = Some(AskUserReply::WriteRevised { operator_note });
         obs
     }
 
@@ -218,13 +249,12 @@ impl DriverObservation {
         rows_affected: usize,
         message: Option<String>,
         ask_reply: Option<AskUserReply>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
-        let mut obs = Self::base_ok(event_id, Mode::Ask, db_version, table_versions, steward_auth);
-        obs.columns = columns;
-        obs.rows = rows;
-        obs.rows_affected = rows_affected;
-        obs.message = message;
+        let mut obs = Self::base_ok(event_id, Mode::Ask, db_version, table_versions, write_confirm)
+            .with_columns_and_rows(columns, rows)
+            .with_rows_affected(rows_affected)
+            .with_message(message);
         obs.ask_reply = ask_reply;
         obs
     }
@@ -236,12 +266,11 @@ impl DriverObservation {
         db_version: u64,
         table_versions: BTreeMap<TableName, u64>,
         message: Option<String>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
         debug_assert!(matches!(mode, Mode::Result | Mode::Abstain));
-        let mut obs = Self::base_ok(event_id, mode, db_version, table_versions, steward_auth);
-        obs.message = message;
-        obs
+        Self::base_ok(event_id, mode, db_version, table_versions, write_confirm)
+            .with_message(message)
     }
 
     #[must_use]
@@ -252,25 +281,13 @@ impl DriverObservation {
         table_versions: BTreeMap<TableName, u64>,
         error: impl Into<String>,
         operation: Option<ObservationOperation>,
-        steward_auth: StewardAuthState,
+        write_confirm: WriteConfirmState,
     ) -> Self {
-        Self {
-            event_id: event_id.into(),
-            mode,
-            ok: false,
-            db_version,
-            table_versions,
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: 0,
-            message: None,
-            error: Some(error.into()),
-            operation,
-            ask_reply: None,
-            steward_auth,
-            is_chat_continuation: false,
-            execution_limit_hit: None,
-        }
+        let mut obs = Self::base_ok(event_id, mode, db_version, table_versions, write_confirm)
+            .with_operation(operation);
+        obs.ok = false;
+        obs.error = Some(error.into());
+        obs
     }
 
     #[must_use]
@@ -316,35 +333,12 @@ impl DriverObservation {
 }
 
 impl EpisodeObservation for DriverObservation {
-    fn event_id(&self) -> &str {
-        &self.event_id
-    }
-
-    fn mode(&self) -> Mode {
-        self.mode
-    }
-
-    fn is_ok(&self) -> bool {
-        self.ok
-    }
-
-    fn error_message(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    fn rows_affected(&self) -> usize {
-        self.rows_affected
-    }
-
-    fn has_ask_reply(&self) -> bool {
-        self.ok && self.ask_reply.is_some()
-    }
-
-    fn is_chat_continuation(&self) -> bool {
-        self.is_chat_continuation
-    }
-
-    fn format_wire_chunk(&self) -> Result<ObservationWireChunk> {
-        format_observation_wire_chunk(self)
-    }
+    fn event_id(&self) -> &str { &self.event_id }
+    fn mode(&self) -> Mode { self.mode }
+    fn is_ok(&self) -> bool { self.ok }
+    fn error_message(&self) -> Option<&str> { self.error.as_deref() }
+    fn rows_affected(&self) -> usize { self.rows_affected }
+    fn has_ask_reply(&self) -> bool { self.ok && self.ask_reply.is_some() }
+    fn is_chat_continuation(&self) -> bool { self.is_chat_continuation }
+    fn format_wire_chunk(&self) -> Result<ObservationWireChunk> { format_observation_wire_chunk(self) }
 }

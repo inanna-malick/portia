@@ -1,8 +1,7 @@
 //! Futamura-1 schema/operation partial evaluation and Futamura-2 monotonic/snapshot
 //! episode residual specialization on [`RegimeExpr`].
 
-use super::{EpistemicAtom, PocketObsState, RegimeExpr, RegimeExprFrame};
-use crate::domain::PolicyState;
+use super::{EpistemicAtom, PocketObsState, RegimeExpr, RegimeExprFrame, RowBoundaryState};
 use crate::hylo::{CollapsibleExt, Expandable};
 use crate::Mode;
 
@@ -23,15 +22,15 @@ impl RegimeExpr {
     /// Futamura-1 partial evaluation over schema and session invariants via
     /// [`recursion::CollapsibleExt::collapse_frames`] + [`Self::simplify`]:
     /// - `is_schema_disclosed == true` folds `HasSchemaProbe -> ConstBool(true)` (pruning `Mode::Probe`),
-    /// - `!has_steward_col` folds `PolicyRequiresAsk -> ConstBool(false)`,
+    /// - `!has_confirm_col` folds `ConfirmRequired -> ConstBool(false)`,
     /// - `!has_lock_col` folds `IsLockedOrDenied -> ConstBool(false)`,
-    /// - `read_only == true` prunes mutation/permission branches (`PolicyRequiresAsk -> ConstBool(false)`,
+    /// - `read_only == true` prunes mutation/permission branches (`ConfirmRequired -> ConstBool(false)`,
     ///   `IsLockedOrDenied -> ConstBool(false)`, `Mode::Write -> Mode::Result`, and
     ///   `PostWriteVerified -> ConstBool(true)`) while preserving any clarification `Mode::Ask` rules.
     pub fn specialize_for_schema_invariants(
         &self,
         read_only: bool,
-        has_steward_col: bool,
+        has_confirm_col: bool,
         has_lock_col: bool,
         is_schema_disclosed: bool,
     ) -> Self {
@@ -39,8 +38,8 @@ impl RegimeExpr {
             RegimeExprFrame::Atom(EpistemicAtom::HasSchemaProbe) if is_schema_disclosed => {
                 RegimeExpr::ConstBool(true)
             }
-            RegimeExprFrame::Atom(EpistemicAtom::PolicyRequiresAsk)
-                if !has_steward_col || read_only =>
+            RegimeExprFrame::Atom(EpistemicAtom::ConfirmRequired)
+                if !has_confirm_col || read_only =>
             {
                 RegimeExpr::ConstBool(false)
             }
@@ -64,15 +63,6 @@ impl RegimeExpr {
     /// whose truth value is provably invariant across **all reachable successor states**
     /// $s' \succeq \text{state}$ ([`EpistemicAtom::monotonic_invariant_value`] `== Some(b)`)
     /// into `ConstBool(b)` and algebraically simplify the remaining AST.
-    ///
-    /// ### Multi-Step Trajectory Homomorphism Law
-    /// For every reachable successor state $s' \succeq \text{state}$ (under arbitrary future
-    /// probes, secondary reads, steward decisions, and additional writes where
-    /// `applied_write_count` is non-decreasing):
-    /// ```text
-    /// self.specialize_monotonic_invariants(state).evaluate(&s').truth == self.evaluate(&s').truth
-    /// self.specialize_monotonic_invariants(state).evaluate(&s').selected_mode == self.evaluate(&s').selected_mode
-    /// ```
     pub fn specialize_monotonic_invariants(&self, state: &PocketObsState) -> Self {
         let specialized = self.collapse_frames(|frame| match frame {
             RegimeExprFrame::Atom(atom) => match atom.monotonic_invariant_value(state) {
@@ -85,13 +75,9 @@ impl RegimeExpr {
     }
 
     /// Single-turn snapshot specialization: fold all facts observed at `state` (including
-    /// non-monotonic turn-local facts such as `CandidateCountEq`, `PolicyRequiresAsk`,
+    /// non-monotonic turn-local facts such as `CandidateCountEq`, `ConfirmRequired`,
     /// `IsLockedOrDenied`, `WritesAppliedEq`, and `PostWriteVerified`) for **current-turn**
     /// slot pruning at `state` only.
-    ///
-    /// Unlike [`Self::specialize_monotonic_invariants`], the AST returned by
-    /// `specialize_for_current_turn` is specialized to the exact snapshot `state` and must not
-    /// be reused after a subsequent read or write mutates non-monotonic state fields.
     pub fn specialize_for_current_turn(&self, state: &PocketObsState) -> Self {
         let specialized = self.collapse_frames(|frame| match frame {
             RegimeExprFrame::Atom(EpistemicAtom::OperationEq(op)) => {
@@ -115,23 +101,23 @@ impl RegimeExpr {
             {
                 RegimeExpr::ConstBool(state.candidate_count.is_some_and(|c| c > n))
             }
-            RegimeExprFrame::Atom(EpistemicAtom::PolicyRequiresAsk)
+            RegimeExprFrame::Atom(EpistemicAtom::ConfirmRequired)
                 if state.candidate_count.is_some() =>
             {
-                RegimeExpr::ConstBool(state.row_policy == PolicyState::Ask)
+                RegimeExpr::ConstBool(state.row_boundary == RowBoundaryState::Confirm)
             }
             RegimeExprFrame::Atom(EpistemicAtom::IsLockedOrDenied)
                 if state.candidate_count.is_some() =>
             {
-                RegimeExpr::ConstBool(state.row_policy == PolicyState::Deny)
+                RegimeExpr::ConstBool(state.row_boundary == RowBoundaryState::Locked)
             }
-            RegimeExprFrame::Atom(EpistemicAtom::StewardDecisionIs(expected))
-                if state.steward_grant_approved.is_some()
+            RegimeExprFrame::Atom(EpistemicAtom::OperatorDecisionIs(expected))
+                if state.operator_decision.is_some()
                     || state.applied_write_count > 0
                     || (state.candidate_count.is_some()
-                        && state.row_policy == PolicyState::Allow) =>
+                        && state.row_boundary == RowBoundaryState::Allow) =>
             {
-                RegimeExpr::ConstBool(state.steward_grant_approved == expected)
+                RegimeExpr::ConstBool(state.operator_decision == expected)
             }
             RegimeExprFrame::Atom(EpistemicAtom::WritesAppliedEq(n))
                 if state.applied_write_count > 0 =>

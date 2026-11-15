@@ -1,0 +1,285 @@
+//! Calibration harvester (`CalibrationHistoryEntry`), 4-span replay parity, `Base` collapse on
+//! unmounted `PrefillSegment`s, and `8 MiB` stdio worker safety tests (`<= 350` LOC).
+
+mod common;
+
+use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
+use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
+use portia_core::relay::BankResolutionPolicy;
+use portia_core::{CartridgeBank, KvPrefillDisposition, LayerIndex, Mode, PenOwner};
+use portia_runtime::{
+    allocate_unique_json_column_keys, drive_episode_with_worker,
+    drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_completed_turn,
+    emit_replay_spans_for_episode, emit_replay_spans_for_turn, fast_forward_turn_in_env,
+    format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans,
+    replay_wire_spans_into_worker, truncate_wire_cell_value, validate_calibration_history,
+    CalibrationHistoryEntry, CalibrationPlanMode, CaptureBoundary, CaptureRequest, EpisodeConfig,
+    EpisodeMachine, EpisodeSpanKind, ForcedPayloadSpec, SessionOutcomeStatus,
+    StdioQwenWorkerClient, MAX_WORKER_LINE_BYTES,
+};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+#[test]
+fn calibration_harvester_runs_closing_bracket_60_under_orient_and_detaches_close_tag_to_base() {
+    let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    worker
+        .samples
+        .push_back((3101, " Query row 7 safely.".to_string(), vec![3101, 3102]));
+    worker.samples.push_back((
+        TOKEN_DOUBLE_NEWLINE,
+        "\n\n".to_string(),
+        vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE],
+    ));
+
+    let prompt = "Read row 7 from accounts.";
+    let history = [CalibrationHistoryEntry::UserPrompt(prompt.to_string())];
+    let capture_spec = CaptureRequest::pre_mlp_and_residual([10, 22]);
+    let body_tokens = vec![
+        (7001, "{\"summary\":\"".to_string()),
+        (7002, "row_7_ok".to_string()),
+        (7003, "\"}".to_string()),
+    ];
+    let close_tokens = vec![
+        (TOKEN_NEWLINE, "\n".to_string()),
+        (8001, "</to_user>".to_string()),
+    ];
+
+    let captured = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut worker,
+        0,
+        &history,
+        Mode::Result,
+        CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens,
+            close_tag_tokens: close_tokens,
+        },
+        &capture_spec,
+    )
+    .expect("calibration capture turn");
+
+    assert_eq!(captured.oracle_mode, Mode::Result);
+    assert_eq!(captured.generated_plan_line, "Query row 7 safely.");
+    assert!(captured.router_decision_layers.contains_key(&LayerIndex(10)));
+    assert!(captured.router_decision_layers[&LayerIndex(22)]
+        .residual
+        .is_some());
+    assert_eq!(
+        captured.router_background.last().map(|s| s.token_id),
+        Some(TOKEN_CLOSE_BRACKET)
+    );
+    assert!(worker.ops.iter().any(|op| {
+        matches!(
+            op,
+            RecordedOp::ConsumeToken {
+                bank: CartridgeBank::OrientTrunk,
+                pen: PenOwner::RouterPen,
+                token_id: TOKEN_CLOSE_BRACKET,
+                ..
+            }
+        )
+    }));
+    assert!(worker.ops.iter().any(|op| {
+        matches!(
+            op,
+            RecordedOp::ConsumeToken {
+                bank: CartridgeBank::Base,
+                token_id: 8001,
+                ..
+            }
+        )
+    }));
+    let boundary_tags: Vec<String> = captured
+        .payload_rows
+        .iter()
+        .map(|r| r.boundary.to_string())
+        .collect();
+    assert_eq!(boundary_tags, vec!["opener", "value", "close_0", "close_1"]);
+
+    // Verify `validate_calibration_history` rejects empty or non-alternating histories:
+    assert!(validate_calibration_history(&[]).is_err());
+    assert!(validate_calibration_history(&[
+        CalibrationHistoryEntry::UserPrompt("a".into()),
+        CalibrationHistoryEntry::UserPrompt("b".into()),
+    ])
+    .is_err());
+
+    let mut worker_wire = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    let wire_cap = EpisodeMachine::<common::MockObs>::capture_calibration_turn(
+        &mut worker_wire,
+        0,
+        &history,
+        Mode::Probe,
+        CalibrationPlanMode::TeacherForced {
+            plan_line: "Inspect tables.".to_string(),
+            plan_tokens: vec![
+                (3201, " Inspect tables.".to_string()),
+                (TOKEN_NEWLINE, "\n".to_string()),
+            ],
+        },
+        ForcedPayloadSpec::WireText {
+            payload_body: "SHOW TABLES;".to_string(),
+        },
+        &CaptureRequest::pre_mlp([22]),
+    )
+    .expect("WireText calibration capture");
+    let prefix = format_lotl_user_prompt_envelope(prompt);
+    assert_eq!(
+        wire_cap.full_turn_wire,
+        format!(
+            "{prefix}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n"
+        )
+    );
+}
+
+#[test]
+fn four_span_replay_and_unmounted_prefill_segment_base_collapse_match_live_turns() {
+    let mounted = BTreeSet::from([
+        CartridgeBank::OrientTrunk,
+        CartridgeBank::ModePayload(Mode::Read),
+    ]);
+    let policy = BankResolutionPolicy::ManifestMounted(mounted);
+    let mut env = MockDomainEnv {
+        yolo: true,
+        ..MockDomainEnv::default()
+    };
+    let mut worker = ScriptedWorker::new(policy.clone());
+    worker.push_turn(Mode::Probe, "Check catalog.", "SHOW TABLES;", false);
+    worker.push_turn(Mode::Read, "Read row 7.", "SELECT id FROM accounts;", false);
+    worker.push_turn(Mode::Result, "Summarize.", r#"{"summary":"done"}"#, false);
+
+    let (events, receipt, live_spans) = drive_episode_with_worker(
+        &mut env,
+        &mut worker,
+        "Inspect accounts.",
+        EpisodeConfig::default(),
+        None,
+        |_, _| unreachable!(),
+        |_| {},
+    )
+    .expect("live episode");
+    assert_eq!(receipt.status, SessionOutcomeStatus::Completed);
+
+    // Root 2A: When `PrefillSegment` is NOT mounted in a 13-bank SQL cartridge, both
+    // `requested_bank` AND `resolved_bank` collapse cleanly to `CartridgeBank::Base`!
+    for s in &live_spans {
+        if matches!(
+            s.kind,
+            EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }
+        ) {
+            assert_eq!(s.requested_bank, CartridgeBank::Base);
+            assert_eq!(s.resolved_bank, CartridgeBank::Base);
+        }
+    }
+
+    let replay_spans = emit_replay_spans_for_episode(
+        0,
+        "Inspect accounts.",
+        KvPrefillDisposition::ResetSessionKv,
+        &events,
+        &policy,
+    )
+    .expect("emit replay spans");
+    assert_eq!(replay_spans.len(), 15);
+    assert_eq!(
+        live_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+        replay_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+    );
+    for (live, rep) in live_spans.iter().filter(|s| !matches!(s.kind, EpisodeSpanKind::AssistantRelaySpan { .. })).zip(
+        replay_spans.iter().filter(|s| !matches!(s.kind, EpisodeSpanKind::AssistantCollapsedSpan { .. }))
+    ) {
+        assert_eq!(live.requested_bank, rep.requested_bank);
+        assert_eq!(live.resolved_bank, rep.resolved_bank);
+    }
+
+    let read_spans =
+        emit_replay_spans_for_turn(1, Mode::Read, "Read row 7.", "SELECT id FROM accounts;", &policy);
+    assert_eq!(read_spans[0].requested_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(read_spans[1].requested_bank, CartridgeBank::ModePlan(Mode::Read));
+    assert_eq!(read_spans[1].resolved_bank, CartridgeBank::Base);
+    assert_eq!(read_spans[2].requested_bank, CartridgeBank::ModePayload(Mode::Read));
+    assert_eq!(read_spans[2].resolved_bank, CartridgeBank::ModePayload(Mode::Read));
+    assert_eq!(read_spans[3].requested_bank, CartridgeBank::Base);
+
+    let mut child_worker = ScriptedWorker::new(policy.clone());
+    replay_wire_spans_into_worker(
+        &mut child_worker,
+        &replay_spans,
+        KvPrefillDisposition::ResetSessionKv,
+    )
+    .expect("replay into worker");
+    assert_eq!(child_worker.ops.len(), 15);
+
+    let mut ff_env = MockDomainEnv::default();
+    let (_, ff_spans) = fast_forward_turn_in_env(
+        &mut ff_env,
+        0,
+        Mode::Probe,
+        "Fast-forward probe.",
+        "SHOW TABLES;",
+        None,
+        &policy,
+    )
+    .expect("fast-forward turn");
+    let ff_wire = format!(
+        "{}{}",
+        format_lotl_user_prompt_envelope("Check schema."),
+        ff_spans.iter().map(|s| s.text.as_str()).collect::<String>()
+    );
+    portia_runtime::validate_alternating_chatml_roles(&ff_wire).unwrap();
+    let _ = emit_replay_spans_for_completed_turn;
+}
+
+#[test]
+fn stdio_worker_enforces_8_mib_line_cap_timeout_stderr_tail_and_wire_helpers() {
+    assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);
+
+    let oversize_cmd =
+        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stdout.write(\"x\" * (8 * 1024 * 1024 + 64) + \"\\n\"); sys.stdout.flush()'";
+    let mut over_worker = StdioQwenWorkerClient::spawn_shell(oversize_cmd).expect("spawn oversize");
+    let over_err = over_worker.reset_session().expect_err("line > 8 MiB must fail");
+    assert!(format!("{over_err:#}").contains("MAX_WORKER_LINE_BYTES"));
+
+    let crash_cmd =
+        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stderr.write(\"FATAL_CUDA_OOM_TEST\\n\"); sys.stderr.flush(); sys.exit(1)'";
+    let mut crash_worker = StdioQwenWorkerClient::spawn_shell(crash_cmd).expect("spawn crash");
+    let crash_err = crash_worker.reset_session().expect_err("crash must surface");
+    assert!(format!("{crash_err:#}").contains("FATAL_CUDA_OOM_TEST"));
+
+    let hang_cmd = "python3 -u -c 'import time, sys; sys.stdin.readline(); time.sleep(10)'";
+    let mut hang_worker = StdioQwenWorkerClient::spawn_shell(hang_cmd).expect("spawn hang");
+    hang_worker.set_rpc_timeout(Duration::from_millis(80));
+    let hang_err = hang_worker.reset_session().expect_err("hang must time out");
+    assert!(format!("{hang_err:#}").contains("timed out"));
+
+    assert_eq!(
+        allocate_unique_json_column_keys(&["x".into(), "x#3".into(), "x".into()]),
+        vec!["x", "x#3", "x#4"]
+    );
+    let long_str = serde_json::Value::String("é".repeat(600));
+    assert!(truncate_wire_cell_value(&long_str)
+        .as_str()
+        .unwrap()
+        .contains("total 600 chars"));
+
+    for b in [
+        CaptureBoundary::RouterDecision,
+        CaptureBoundary::Opener,
+        CaptureBoundary::Value,
+        CaptureBoundary::CloseTag { subtoken_index: 0 },
+        CaptureBoundary::CloseTag { subtoken_index: 3 },
+    ] {
+        let json = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<CaptureBoundary>(&json).unwrap(), b);
+    }
+
+    let unpatched_parts = partition_user_prompt_prefill_spans(
+        "<schema>t(a)</schema>\nhi",
+        KvPrefillDisposition::ResetSessionKv,
+        &BankResolutionPolicy::UnpatchedBaseTrunk,
+    );
+    assert_eq!(unpatched_parts.len(), 1);
+    assert_eq!(unpatched_parts[0].requested_bank, CartridgeBank::Base);
+    assert_eq!(unpatched_parts[0].resolved_bank, CartridgeBank::Base);
+}

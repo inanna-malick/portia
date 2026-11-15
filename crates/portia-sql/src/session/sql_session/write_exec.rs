@@ -1,38 +1,45 @@
-//! Guarded SQL `Mode::Write` execution, single-pass `BoundSqlStatement`
-//! validation (`Stụd #125`), multi-table epoch advancement, and failure classification.
+//! Transactional SQL `Mode::Write` execution, single-pass `BoundSqlStatement` validation
+//! (`Stụd #125`), out-of-context operator confirmation (`Approve | Veto | Revise(note)` + `yolo`),
+//! and multi-table epoch advancement.
 
 use super::LiveSqlSessionDriver;
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlAstError};
-use crate::engine::{parse_single_write_qualified_target_and_op_for_dialect, EngineError};
+use crate::engine::EngineError;
 use crate::session::observation::{
     strip_markdown_code_fence, DriverObservation, ObservationOperation,
 };
 use crate::{GuardedWriteError, SqlDialectKind};
-use portia_core::{Mode, StewardAuthState};
+use anyhow::Result;
+use portia_core::{Mode, WriteConfirmReply};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
-    pub(super) fn exec_write(&mut self, event_id: String, raw_sql: &str) -> DriverObservation {
+    pub(super) fn exec_write(
+        &mut self,
+        event_id: String,
+        raw_sql: &str,
+        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+    ) -> DriverObservation {
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
         let dialect = self.backend.dialect();
-        let lazy_best_effort_op = || {
-            parse_single_write_qualified_target_and_op_for_dialect(sql, dialect)
-                .ok()
-                .map(|(_, op)| ObservationOperation::SqlWrite(op))
-        };
         if self.is_read_only() {
             let dom_err = EngineError::ReadOnlySessionViolation {
                 sql: sql.to_string(),
             };
+            return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
+        }
+        if self.task.write_confirm.is_vetoed() {
             return self.fail_obs(
                 event_id,
                 Mode::Write,
-                dom_err.to_string(),
-                lazy_best_effort_op(),
+                "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
+                    .to_string(),
+                None,
             );
         }
+
         let schemas = match self.inspect_schema_metadata() {
             Ok(s) => s,
             Err(e) => {
@@ -40,10 +47,17 @@ impl LiveSqlSessionDriver {
                     event_id,
                     Mode::Write,
                     format!("SchemaDiscoveryError: {e}"),
-                    lazy_best_effort_op(),
+                    None,
                 );
             }
         };
+        if schemas.is_empty() {
+            let dom_err = EngineError::GrammarTrieValidationError {
+                sql: sql.to_string(),
+                detail: "Database schema has no user tables".to_string(),
+            };
+            return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
+        }
         let bound_write = match bind_sql_for_dialect(sql, dialect, Some(&schemas)) {
             Ok(BoundSqlStatement::Write(w)) => w,
             Ok(BoundSqlStatement::Read(_) | BoundSqlStatement::Probe(_)) => {
@@ -56,24 +70,58 @@ impl LiveSqlSessionDriver {
                     sql: sql.to_string(),
                     detail: bind_err.to_string(),
                 };
-                return self.fail_obs(
-                    event_id,
-                    Mode::Write,
-                    dom_err.to_string(),
-                    lazy_best_effort_op(),
-                );
+                return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
             }
         };
         let (target_ref, sql_write_op) = (bound_write.target, bound_write.op);
         let write_op = ObservationOperation::SqlWrite(sql_write_op);
 
-        if self.task.steward_auth.blocks_write() {
-            let reason = if self.task.steward_auth == StewardAuthState::Denied {
-                "StewardAuthorizationViolation: Steward DENY recorded for current task; WRITE blocked"
-            } else {
-                "StewardAuthorizationViolation: pending ASK-gated row requires Steward ALLOW before WRITE"
+        if !self.yolo {
+            let raw_reply = match ask_callback(sql) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.rollback_event_id();
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Write,
+                        format!("{e:#}"),
+                        Some(write_op),
+                    );
+                }
             };
-            return self.fail_obs(event_id, Mode::Write, reason.to_string(), Some(write_op));
+            let parsed_reply = match WriteConfirmReply::parse(&raw_reply) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.rollback_event_id();
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Write,
+                        format!("{e:#}"),
+                        Some(write_op),
+                    );
+                }
+            };
+            match parsed_reply {
+                WriteConfirmReply::Approve => {}
+                WriteConfirmReply::Veto => {
+                    self.task.record_operator_veto();
+                    return DriverObservation::ok_write_vetoed(
+                        event_id,
+                        self.db_version,
+                        self.table_versions.clone(),
+                        Some(write_op),
+                    );
+                }
+                WriteConfirmReply::Revise(note) => {
+                    return DriverObservation::ok_write_revised(
+                        event_id,
+                        self.db_version,
+                        self.table_versions.clone(),
+                        Some(write_op),
+                        note,
+                    );
+                }
+            }
         }
 
         let pre_epoch = self.sqlite_epoch_fingerprint();
@@ -85,8 +133,7 @@ impl LiveSqlSessionDriver {
                 &target_ref,
                 sql_write_op,
                 max_write_rows,
-                &self.steward_policy_columns,
-                self.task.steward_auth,
+                self.task.write_confirm,
                 Some(cancel_ref),
             )
         };
@@ -158,7 +205,7 @@ impl LiveSqlSessionDriver {
                     self.table_versions.clone(),
                     affected,
                     Some(write_op),
-                    self.task.steward_auth,
+                    self.task.write_confirm,
                 )
             }
             Err(e) => {
@@ -183,22 +230,9 @@ impl LiveSqlSessionDriver {
                         }
                         .to_string()
                     }
-                    GuardedWriteError::StewardRowDenied { .. } => {
-                        self.task.latch_observed_row_lock();
-                        format!(
-                            "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
-                        )
-                    }
-                    GuardedWriteError::StewardApprovalRequired { .. } => {
-                        self.task.latch_ask_requirement();
-                        format!(
-                            "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
-                        )
-                    }
-                    GuardedWriteError::StewardUnsupportedMultiTableWrite { table } => {
-                        format!(
-                            "StewardGovernanceError: multi-table or joined {sql_write_op} on `{table}` is not supported when Steward policy columns are active; rewrite as a single-table WHERE statement (rolled back SAVEPOINT)"
-                        )
+                    GuardedWriteError::OperatorVetoed => {
+                        "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
+                            .to_string()
                     }
                     GuardedWriteError::QueryCancelled => {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
@@ -216,11 +250,6 @@ impl LiveSqlSessionDriver {
                             sql: sql.to_string(),
                         }
                         .to_string()
-                    }
-                    GuardedWriteError::StewardDenied => {
-                        self.task.latch_observed_row_lock();
-                        "StewardAuthorizationViolation: Steward DENY recorded for current task; WRITE blocked"
-                            .to_string()
                     }
                     GuardedWriteError::InvalidWriteSql(_)
                     | GuardedWriteError::Database(_)

@@ -16,8 +16,8 @@ pub enum EpistemicAxis {
     SyntacticRole = 1,
     #[serde(alias = "verification")]
     Verification = 2,
-    #[serde(alias = "governance")]
-    Governance = 3,
+    #[serde(alias = "boundary")]
+    Boundary = 3,
 }
 
 impl EpistemicAxis {
@@ -25,7 +25,7 @@ impl EpistemicAxis {
         Self::Provenance,
         Self::SyntacticRole,
         Self::Verification,
-        Self::Governance,
+        Self::Boundary,
     ];
 
     #[inline]
@@ -41,7 +41,7 @@ impl EpistemicAxis {
             Self::Provenance => "Provenance",
             Self::SyntacticRole => "SyntacticRole",
             Self::Verification => "Verification",
-            Self::Governance => "Governance",
+            Self::Boundary => "Boundary",
         }
     }
 }

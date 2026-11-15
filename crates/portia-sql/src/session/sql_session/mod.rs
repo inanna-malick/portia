@@ -1,7 +1,7 @@
 //! Multi-database session driver (`LiveSqlSessionDriver`) powered by [`crate::SqlxMultiDbBackend`],
 //! disjoint `Mode::Probe` (`SHOW TABLES;` / `DESCRIBE <table>;`) vs `Mode::Read` (`SELECT ...`) execution,
 //! lifetime-partitioned [`TaskEpistemicState`], streaming query budgets, cooperative cancellation,
-//! and SQL-level Steward `ASK` / physical `DENY` write governance.
+//! and out-of-context `[MODE: WRITE]` operator confirmation (`Approve | Veto | Revise(note)` + `yolo`).
 
 mod ask_exec;
 mod epoch_state;
@@ -12,10 +12,10 @@ mod write_exec;
 
 use super::ask_protocol::CoroutineStepEffect;
 use super::observation::{DriverObservation, TableName};
-use crate::{DbAccessMode, DbTarget, SqlColumnRef, SqlDialectKind, SqlxMultiDbBackend};
+use crate::{DbAccessMode, DbTarget, SqlDialectKind, SqlxMultiDbBackend};
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
-use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, StewardAuthState};
+use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState};
 use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use types::{
-    DatabaseSnapshot, DenialSource, DriverInterruptHandle, ReadPreviewSnapshot,
-    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory,
-    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
+    DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SqlExecutionBudget,
+    SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory, DEFAULT_MAX_MATERIALIZED_BYTES,
+    DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use types::MAX_PREVIEW_READ_ROWS;
 
@@ -41,9 +41,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) catalog_discovered: bool,
     pub(super) probed_table_names: BTreeSet<TableName>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
-    pub(super) steward_policy_columns: Vec<String>,
-    pub(super) steward_policy_column_refs: Vec<SqlColumnRef>,
-    pub(super) candidate_disambiguation_enabled: bool,
+    pub(super) yolo: bool,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -62,7 +60,11 @@ impl LiveSqlSessionDriver {
         max_write_rows: usize,
         read_only: bool,
     ) -> Result<Self> {
-        Self::open_target(DbTarget::parse(&path.as_ref().to_string_lossy())?, max_write_rows, read_only)
+        Self::open_target(
+            DbTarget::parse(&path.as_ref().to_string_lossy())?,
+            max_write_rows,
+            read_only,
+        )
     }
 
     pub fn open_target(target: DbTarget, max_write_rows: usize, read_only: bool) -> Result<Self> {
@@ -85,9 +87,16 @@ impl LiveSqlSessionDriver {
         )
     }
 
-    pub fn open_session(raw_db: &str, isolate_sqlite_copy: bool, access: DbAccessMode) -> Result<Self> {
+    pub fn open_session(
+        raw_db: &str,
+        isolate_sqlite_copy: bool,
+        access: DbAccessMode,
+    ) -> Result<Self> {
         let max_write_rows = access.max_write_rows();
-        Self::from_backend(SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?, max_write_rows)
+        Self::from_backend(
+            SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?,
+            max_write_rows,
+        )
     }
 
     pub fn open_in_memory(max_write_rows: usize) -> Result<Self> {
@@ -127,114 +136,127 @@ impl LiveSqlSessionDriver {
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
             session_last_read: None,
-            steward_policy_columns: Vec::new(),
-            steward_policy_column_refs: Vec::new(),
-            candidate_disambiguation_enabled: false,
+            yolo: false,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
     }
 
+    /// Enable or disable non-interactive `--yolo` auto-execution on `[MODE: WRITE]`.
     #[must_use]
-    pub const fn max_write_rows(&self) -> usize { self.backend.access_mode().max_write_rows() }
+    pub const fn with_yolo(mut self, yolo: bool) -> Self {
+        self.yolo = yolo;
+        self
+    }
+
+    pub fn set_yolo(&mut self, yolo: bool) {
+        self.yolo = yolo;
+    }
+
+    #[must_use]
+    pub const fn is_yolo(&self) -> bool {
+        self.yolo
+    }
+
+    #[must_use]
+    pub const fn max_write_rows(&self) -> usize {
+        self.backend.access_mode().max_write_rows()
+    }
+
     pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
         self.backend.set_max_write_rows(max_write_rows)
     }
+
     #[must_use]
-    pub const fn backend(&self) -> &SqlxMultiDbBackend { &self.backend }
+    pub const fn backend(&self) -> &SqlxMultiDbBackend {
+        &self.backend
+    }
+
     #[must_use]
-    pub const fn dialect(&self) -> SqlDialectKind { self.backend.dialect() }
+    pub const fn dialect(&self) -> SqlDialectKind {
+        self.backend.dialect()
+    }
+
     #[must_use]
-    pub const fn target(&self) -> &DbTarget { self.backend.target() }
+    pub const fn target(&self) -> &DbTarget {
+        self.backend.target()
+    }
+
     #[must_use]
-    pub const fn task(&self) -> &TaskEpistemicState { &self.task }
+    pub const fn task(&self) -> &TaskEpistemicState {
+        &self.task
+    }
+
     #[must_use]
-    pub const fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> { self.session_last_read.as_ref() }
+    pub const fn session_last_read(&self) -> Option<&ReadPreviewSnapshot> {
+        self.session_last_read.as_ref()
+    }
+
     #[must_use]
-    pub fn with_execution_budget(mut self, budget: SqlExecutionBudget) -> Self {
+    pub const fn with_execution_budget(mut self, budget: SqlExecutionBudget) -> Self {
         self.execution_budget = budget;
         self
     }
-    pub fn set_execution_budget(&mut self, budget: SqlExecutionBudget) { self.execution_budget = budget; }
+
+    pub fn set_execution_budget(&mut self, budget: SqlExecutionBudget) {
+        self.execution_budget = budget;
+    }
+
     #[must_use]
-    pub const fn execution_budget(&self) -> SqlExecutionBudget { self.execution_budget }
+    pub const fn execution_budget(&self) -> SqlExecutionBudget {
+        self.execution_budget
+    }
+
     #[must_use]
     pub fn last_execution_limit_hit(&self) -> Option<&SqlExecutionLimitHit> {
         self.task.last_execution_limit_hit.as_ref()
     }
-    pub fn set_cancel_flag(&mut self, cancel_flag: Option<Arc<AtomicBool>>) { self.cancel_flag = cancel_flag; }
+
+    pub fn set_cancel_flag(&mut self, cancel_flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = cancel_flag;
+    }
+
     #[must_use]
     pub fn with_cancel_flag(mut self, cancel_flag: Option<Arc<AtomicBool>>) -> Self {
         self.cancel_flag = cancel_flag;
         self
     }
+
     pub fn interrupt_handle(&self) -> DriverInterruptHandle {
         self.oneshot_interrupt.store(false, Ordering::SeqCst);
-        DriverInterruptHandle { armed: Arc::clone(&self.oneshot_interrupt) }
-    }
-
-    #[must_use]
-    pub fn with_steward_policy_columns<I, S>(mut self, columns: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.set_steward_policy_columns(columns);
-        self
-    }
-
-    pub fn set_steward_policy_columns<I, S>(&mut self, columns: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.steward_policy_columns = columns
-            .into_iter()
-            .map(|s| s.into().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.steward_policy_column_refs = self
-            .steward_policy_columns
-            .iter()
-            .filter_map(|s| SqlColumnRef::parse_policy_column_spec(s))
-            .collect();
-    }
-
-    #[must_use]
-    pub fn steward_policy_columns(&self) -> &[String] { &self.steward_policy_columns }
-    #[must_use]
-    pub fn steward_policy_column_refs(&self) -> &[SqlColumnRef] { &self.steward_policy_column_refs }
-
-    #[must_use]
-    pub fn with_candidate_disambiguation(mut self, enabled: bool) -> Self {
-        self.candidate_disambiguation_enabled = enabled;
-        self
-    }
-
-    pub fn set_candidate_disambiguation(&mut self, enabled: bool) {
-        self.candidate_disambiguation_enabled = enabled;
-        if !enabled {
-            if let Some(ref mut snap) = self.task.last_read { snap.candidate_choices.clear(); }
-            if let Some(ref mut snap) = self.session_last_read { snap.candidate_choices.clear(); }
+        DriverInterruptHandle {
+            armed: Arc::clone(&self.oneshot_interrupt),
         }
     }
 
+    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
+        self.backend.set_read_only(read_only)
+    }
+
     #[must_use]
-    pub const fn candidate_disambiguation_enabled(&self) -> bool { self.candidate_disambiguation_enabled }
-    pub fn set_read_only(&mut self, read_only: bool) -> Result<()> { self.backend.set_read_only(read_only) }
+    pub fn is_read_only(&self) -> bool {
+        self.backend.is_read_only()
+    }
+
+    pub fn reset_epistemic_session(&mut self) {
+        self.clear_session_candidate_rows();
+    }
+
     #[must_use]
-    pub fn is_read_only(&self) -> bool { self.backend.is_read_only() }
-    pub fn reset_epistemic_session(&mut self) { self.clear_session_candidate_rows(); }
-    #[must_use]
-    pub fn state_version(&self) -> u64 { self.db_version() }
+    pub fn state_version(&self) -> u64 {
+        self.db_version()
+    }
+
     #[must_use]
     pub fn classify_step_effect(&self, mode: Mode, payload: &str) -> CoroutineStepEffect {
         self.classify_coroutine_step_effect(mode, payload)
     }
+
     #[must_use]
     pub fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition {
         self.classify_coroutine_step_effect(mode, payload).into()
     }
+
     pub fn execute_turn_action(
         &mut self,
         action: &TypedTurnAction,
@@ -242,6 +264,7 @@ impl LiveSqlSessionDriver {
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
     }
+
     pub fn execute_action(
         &mut self,
         action: &TypedTurnAction,
@@ -249,6 +272,7 @@ impl LiveSqlSessionDriver {
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
     }
+
     #[must_use]
     pub fn chitchat_ask_observation(&self, ui_turn_index: usize) -> DriverObservation {
         DriverObservation::ok_ask(
@@ -260,7 +284,7 @@ impl LiveSqlSessionDriver {
             0,
             None,
             None,
-            self.steward_auth(),
+            self.write_confirm_state(),
         )
         .with_chat_continuation(true)
     }
@@ -269,15 +293,34 @@ impl LiveSqlSessionDriver {
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
     type Observation = DriverObservation;
 
-    fn begin_new_task(&mut self) { Self::begin_new_task(self); }
-    fn reset_epistemic_session(&mut self) { Self::reset_epistemic_session(self); }
-    fn state_version(&self) -> u64 { Self::state_version(self) }
-    fn steward_auth(&self) -> StewardAuthState { Self::steward_auth(self) }
-    fn legal_modes(&self) -> Result<LegalModeSet> { Self::legal_modes(self) }
-    fn payload_grammar_spec(&self, mode: Mode) -> Result<GrammarCartridgeSpec> { Self::payload_grammar_spec(self, mode) }
+    fn begin_new_task(&mut self) {
+        Self::begin_new_task(self);
+    }
+
+    fn reset_epistemic_session(&mut self) {
+        Self::reset_epistemic_session(self);
+    }
+
+    fn state_version(&self) -> u64 {
+        Self::state_version(self)
+    }
+
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        Self::write_confirm_state(self)
+    }
+
+    fn legal_modes(&self) -> Result<LegalModeSet> {
+        Self::legal_modes(self)
+    }
+
+    fn payload_grammar_spec(&self, mode: Mode) -> Result<GrammarCartridgeSpec> {
+        Self::payload_grammar_spec(self, mode)
+    }
+
     fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition {
         Self::classify_step_disposition(self, mode, payload)
     }
+
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
@@ -285,6 +328,7 @@ impl EpistemicDomainEnv for LiveSqlSessionDriver {
     ) -> DriverObservation {
         Self::execute_action(self, action, ask_callback)
     }
+
     fn chitchat_ask_observation(&self, ui_turn_index: usize) -> DriverObservation {
         Self::chitchat_ask_observation(self, ui_turn_index)
     }

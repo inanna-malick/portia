@@ -13,7 +13,7 @@ use portia_sql::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
-fn test_sqlite_bytecode_authorizer_table_provenance_and_write_guard() {
+fn test_sqlite_bytecode_authorizer_table_provenance_and_write_target() {
     let conn = SqlxMultiDbBackend::open_in_memory().expect("in-memory connection");
     conn.execute_raw_setup(
         "CREATE TABLE departments (dept_id INTEGER PRIMARY KEY, dept_name TEXT NOT NULL);

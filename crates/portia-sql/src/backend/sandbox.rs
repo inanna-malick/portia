@@ -58,13 +58,15 @@ pub fn clone_sqlite_via_sqlx_or_backup(source: &Path, dst: &Path) -> Result<()> 
 
 pub(super) fn parse_local_sqlite_url_path(raw_url: &str) -> Option<PathBuf> {
     let trimmed = raw_url.trim();
-    let normalized = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("sqlite://") {
+    let normalized = if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sqlite://"))
+    {
         let rest = &trimmed[9..];
-        match rest.find('/') {
-            Some(slash) if rest[..slash].ends_with('@') => {
-                format!("{}localhost{}", &trimmed[..9 + slash], &rest[slash..])
-            }
-            _ => trimmed.to_string(),
+        if let Some(slash) = rest.find('/').filter(|&s| rest[..s].ends_with('@')) {
+            format!("{}localhost{}", &trimmed[..9 + slash], &rest[slash..])
+        } else {
+            trimmed.to_string()
         }
     } else {
         trimmed.to_string()

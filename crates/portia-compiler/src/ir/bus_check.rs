@@ -87,7 +87,10 @@ pub(crate) fn validate_buses_and_inject_self_inhibition(
                     axes: projection.iter().map(|(ax, _)| ax).collect(),
                 });
             }
-            _ => {}
+            Organ::ResidualRotation { .. }
+            | Organ::SubmergedPointer { .. }
+            | Organ::DeltaNetControl { .. }
+            | Organ::ReflexGateClamp { .. } => {}
         }
     }
 

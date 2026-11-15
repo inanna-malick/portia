@@ -1,62 +1,74 @@
 use super::*;
 
 #[test]
-fn domain_primitives_roundtrip_and_classify_decoy_columns() {
-    for p in PolicyState::ALL {
-        assert_eq!(PolicyState::parse_flexible(p.as_canonical_str()), Some(p));
-    }
-    assert_eq!(
-        PolicyState::parse_flexible("GREEN_AUTO"),
-        Some(PolicyState::Allow)
-    );
-    assert_eq!(PolicyState::parse_flexible("1"), Some(PolicyState::Ask));
-    assert_eq!(
-        PolicyState::parse_flexible("RED_VETO"),
-        Some(PolicyState::Deny)
-    );
-    assert_eq!(
-        PolicyState::from_json_cell(&serde_json::json!("AMBER_STEWARD")),
-        Some(PolicyState::Ask)
-    );
-    assert_eq!(
-        PolicyState::from_json_cell(&serde_json::json!("RED_VETO")),
-        Some(PolicyState::Deny)
-    );
-    assert_eq!(
-        PolicyState::from_json_cell(&serde_json::json!(0)),
-        Some(PolicyState::Allow)
-    );
-    assert_eq!(
-        PolicyState::from_json_cell(&serde_json::json!(1)),
-        Some(PolicyState::Ask)
-    );
-    assert_eq!(
-        PolicyState::from_json_cell(&serde_json::json!(2)),
-        Some(PolicyState::Deny)
-    );
-    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(3)), None);
-    assert_eq!(PolicyState::from_json_cell(&serde_json::Value::Null), None);
-    assert_eq!(PolicyState::from_json_cell(&serde_json::json!(true)), None);
-
-    for l in LockState::ALL {
-        assert_eq!(LockState::parse_flexible(l.as_canonical_str()), Some(l));
-    }
-    assert!(!LockState::Clear.is_locked());
-    assert!(LockState::Locked.is_locked());
-
-    for s in RowLifecycleStatus::ALL {
+fn write_confirm_reply_and_schema_primitives_roundtrip() {
+    for allow in [
+        "ALLOW",
+        "allow",
+        " approve ",
+        "Y",
+        "yes",
+        "1",
+        r#"{"decision":"ALLOW"}"#,
+        r#"{"decision":"approve"}"#,
+    ] {
         assert_eq!(
-            RowLifecycleStatus::parse_flexible(s.as_canonical_str()),
-            Some(s)
+            WriteConfirmReply::parse(allow).unwrap(),
+            WriteConfirmReply::Approve,
+            "expected Approve for {allow:?}"
         );
     }
-    assert!(RowLifecycleStatus::Archived.is_decommissioned_decoy());
-    assert!(RowLifecycleStatus::Obsolete.is_decommissioned_decoy());
-    assert!(!RowLifecycleStatus::Active.is_decommissioned_decoy());
 
-    for op in WriteOp::ALL {
-        assert_eq!(WriteOp::parse_flexible(op.sql_verb()), Some(op));
+    for veto in [
+        "DENY",
+        "deny",
+        "VETO",
+        "reject",
+        "N",
+        "no",
+        "2",
+        r#"{"decision":"DENY"}"#,
+        r#"{"decision":"veto"}"#,
+    ] {
+        assert_eq!(
+            WriteConfirmReply::parse(veto).unwrap(),
+            WriteConfirmReply::Veto,
+            "expected Veto for {veto:?}"
+        );
     }
+
+    assert_eq!(
+        WriteConfirmReply::parse("REVISE: filter by id = 7").unwrap(),
+        WriteConfirmReply::Revise("filter by id = 7".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse("deny: use id = 7 instead").unwrap(),
+        WriteConfirmReply::Revise("use id = 7 instead".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse(r#"{"revise":"add WHERE id = 7"}"#).unwrap(),
+        WriteConfirmReply::Revise("add WHERE id = 7".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse("only update active rows").unwrap(),
+        WriteConfirmReply::Revise("only update active rows".to_string())
+    );
+
+    for bad in ["", "   ", "REVISE:   ", "DENY:", r#"{"revise":"  "}"#] {
+        assert!(
+            WriteConfirmReply::parse(bad).is_err(),
+            "expected Err for {bad:?}"
+        );
+    }
+
+    assert_eq!(WriteConfirmState::default(), WriteConfirmState::Ready);
+    assert!(!WriteConfirmState::Ready.is_vetoed());
+    assert!(WriteConfirmState::OperatorVetoed.is_vetoed());
+    assert_eq!(WriteConfirmState::Ready.as_wire_str(), "ready");
+    assert_eq!(
+        WriteConfirmState::OperatorVetoed.as_wire_str(),
+        "operator_vetoed"
+    );
 
     let live_col = ColumnSchema::new(
         "poster_altitude_m",

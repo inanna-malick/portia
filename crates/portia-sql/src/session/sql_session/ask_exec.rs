@@ -1,21 +1,21 @@
-//! Steward `Mode::Ask` turn execution and shared observation/cancellation helpers
-//! for [`LiveSqlSessionDriver`].
+//! Pure conversational clarification `Mode::Ask` execution and shared observation/cancellation
+//! helpers for [`LiveSqlSessionDriver`].
 
 use super::LiveSqlSessionDriver;
-use crate::session::ask_protocol::{
-    classify_ask_prompt_kind, parse_ask_user_reply_for_kind,
-    resolve_clarification_steward_ask_from_rows_with_scoped_refs, AskDecision, AskPromptKind,
-    AskUserReply,
-};
+use crate::session::ask_protocol::{parse_clarification_reply, AskUserReply};
 use crate::session::observation::{DriverObservation, ObservationOperation};
 use anyhow::Result;
-use portia_core::{Mode, StewardAuthState, StewardDecision};
+use portia_core::Mode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl LiveSqlSessionDriver {
     pub(super) fn next_event_id(&mut self) -> String {
         self.event_counter += 1;
         format!("obs-{:04}", self.event_counter)
+    }
+
+    pub(super) fn rollback_event_id(&mut self) {
+        self.event_counter = self.event_counter.saturating_sub(1);
     }
 
     pub(super) fn fail_obs(
@@ -32,7 +32,7 @@ impl LiveSqlSessionDriver {
             self.table_versions.clone(),
             error,
             operation,
-            self.task.steward_auth,
+            self.task.write_confirm,
         )
     }
 
@@ -49,97 +49,35 @@ impl LiveSqlSessionDriver {
         payload: &str,
         ask_callback: &mut dyn FnMut(&str) -> Result<String>,
     ) -> DriverObservation {
+        if self.task.write_confirm.is_vetoed() {
+            return self.fail_obs(
+                event_id,
+                Mode::Ask,
+                "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Ask is sealed (use Mode::Abstain)"
+                    .to_string(),
+                None,
+            );
+        }
         let question = payload.trim();
-        let prompt_kind = if self.task.steward_auth.requires_ask() {
-            AskPromptKind::Permission
-        } else {
-            classify_ask_prompt_kind(question)
-        };
         let reply = match ask_callback(question) {
             Ok(r) => r,
-            Err(e) => return self.fail_obs(event_id, Mode::Ask, e.to_string(), None),
+            Err(e) => {
+                self.rollback_event_id();
+                return self.fail_obs(event_id, Mode::Ask, e.to_string(), None);
+            }
         };
-        let parsed_ask = match parse_ask_user_reply_for_kind(prompt_kind, &reply)
-            .or_else(|_| parse_ask_user_reply_for_kind(AskPromptKind::Clarification, &reply))
-        {
-            Ok(p) => p,
+        let clarification = match parse_clarification_reply(&reply) {
+            Ok(c) => c,
             Err(parse_err) => {
-                return self.fail_obs(event_id, Mode::Ask, parse_err.to_string(), None)
+                self.rollback_event_id();
+                return self.fail_obs(event_id, Mode::Ask, parse_err.to_string(), None);
             }
         };
-        if let Some(ref mut snap) = self.task.last_read {
-            snap.candidate_choices.clear();
-        }
-        let (cols, ask_rows, reported_ask) = match &parsed_ask {
-            AskUserReply::Decision {
-                decision,
-                raw_reply,
-            } => {
-                let latched_denial = self.task.steward_auth == StewardAuthState::Denied;
-                let effective_decision = if latched_denial {
-                    AskDecision::Deny
-                } else {
-                    *decision
-                };
-                match *decision {
-                    AskDecision::Deny => {
-                        self.task.record_operator_veto();
-                    }
-                    AskDecision::Allow if !latched_denial => {
-                        self.task.steward_auth =
-                            self.task.steward_auth.record_decision(StewardDecision::Allow);
-                    }
-                    AskDecision::Allow => {}
-                }
-                (
-                    vec![
-                        "reply".to_string(),
-                        "decision".to_string(),
-                        "status".to_string(),
-                    ],
-                    vec![vec![
-                        serde_json::Value::String(raw_reply.clone()),
-                        serde_json::Value::String(effective_decision.as_str().to_string()),
-                        serde_json::Value::String(effective_decision.status_str().to_string()),
-                    ]],
-                    AskUserReply::Decision {
-                        decision: effective_decision,
-                        raw_reply: raw_reply.clone(),
-                    },
-                )
-            }
-            AskUserReply::Clarification { clarification } => {
-                if !self.is_read_only() {
-                    let active_read = self
-                        .task
-                        .last_read
-                        .as_ref()
-                        .filter(|s| !s.rows.is_empty())
-                        .or(self.session_last_read.as_ref());
-                    if let Some(snap) = active_read {
-                        if resolve_clarification_steward_ask_from_rows_with_scoped_refs(
-                            clarification,
-                            &snap.columns,
-                            &snap.rows,
-                            &self.steward_policy_column_refs,
-                            &snap.referenced_tables,
-                            self.backend.dialect(),
-                        ) == Some(true)
-                        {
-                            self.task.latch_ask_requirement();
-                        }
-                    }
-                }
-                (
-                    vec!["clarification".to_string(), "status".to_string()],
-                    vec![vec![
-                        serde_json::Value::String(clarification.clone()),
-                        serde_json::Value::String("CLARIFIED".to_string()),
-                    ]],
-                    parsed_ask.clone(),
-                )
-            }
-        };
+        let cols = vec!["clarification".to_string(), "status".to_string()];
+        let ask_rows = vec![vec![
+            serde_json::Value::String(clarification.clone()),
+            serde_json::Value::String("CLARIFIED".to_string()),
+        ]];
         DriverObservation::ok_ask(
             event_id,
             self.db_version,
@@ -148,8 +86,8 @@ impl LiveSqlSessionDriver {
             ask_rows,
             1,
             Some(reply),
-            Some(reported_ask),
-            self.task.steward_auth,
+            Some(AskUserReply::Clarification { clarification }),
+            self.task.write_confirm,
         )
     }
 }

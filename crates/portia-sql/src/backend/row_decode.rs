@@ -1,6 +1,5 @@
-//! Explicit 3-backend `LiveSqlxPool` (`Sqlite` | `Postgres` | `MySql`), deterministic
-//! cell decoding into `serde_json::Value` (`0` `sqlx::AnyPool`), and lossless storage-typed
-//! cell hashing for [`super::ProtectedRowMultisetDigest`].
+//! Explicit 3-backend `LiveSqlxPool` (`Sqlite` | `Postgres` | `MySql`) and deterministic
+//! cell decoding into `serde_json::Value` (`0` `sqlx::AnyPool`, `<= 350` LOC).
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -10,7 +9,6 @@ use sqlx::sqlite::{SqlitePool, SqliteRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use super::target::SqlDialectKind;
-use super::{GuardedWriteError, ProtectedRowMultisetDigest};
 
 /// Explicit 3-dialect connection pool (`sqlx::AnyPool` is intentionally prohibited so every
 /// dialect's transaction semantics, JSONB, and binary columns remain losslessly typed).
@@ -299,8 +297,7 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
         }
         let ty = raw.type_info().name().to_ascii_uppercase();
         let (cell, bytes) = if ty == "BOOLEAN" || ty == "BOOL" || ty == "TINYINT(1)" {
-            // MySQL `TINYINT(1)` can hold `-128..=127` (e.g. `2 = PolicyState::Deny`):
-            // only `0` and `1` map to `Bool`; any other value preserves its exact integer!
+            // MySQL `TINYINT(1)` holds `-128..=127`: only `0`/`1` map to `Bool`; others stay numeric.
             if ty.contains("UNSIGNED") {
                 match row.try_get_unchecked::<u8, _>(idx)? {
                     0 => (serde_json::Value::Bool(false), 5),
@@ -315,11 +312,9 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
                 }
             }
         } else if ty.contains("INT") && ty.contains("UNSIGNED") {
-            let n = row.try_get_unchecked::<u64, _>(idx)?;
-            (serde_json::Value::from(n), 8)
+            (serde_json::Value::from(row.try_get_unchecked::<u64, _>(idx)?), 8)
         } else if ty.contains("INT") || ty == "YEAR" {
-            let n = row.try_get_unchecked::<i64, _>(idx)?;
-            (serde_json::Value::from(n), 8)
+            (serde_json::Value::from(row.try_get_unchecked::<i64, _>(idx)?), 8)
         } else if ty == "FLOAT" || ty == "DOUBLE" {
             json_number_from_f64(row.try_get_unchecked::<f64, _>(idx)?)
         } else if ty == "JSON" {
@@ -328,8 +323,7 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
             let len = approx_json_bytes(&v);
             (v, len)
         } else if ty.contains("BLOB") || ty.contains("BINARY") {
-            let b = row.try_get_unchecked::<Vec<u8>, _>(idx)?;
-            let s = format_sql_blob_cell(&b);
+            let s = format_sql_blob_cell(&row.try_get_unchecked::<Vec<u8>, _>(idx)?);
             let len = s.len();
             (serde_json::Value::String(s), len)
         } else if let Ok(s) = row.try_get_unchecked::<String, _>(idx) {
@@ -340,197 +334,12 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
                 (serde_json::Value::String(s), len)
             }
         } else {
-            let b = row.try_get_unchecked::<Vec<u8>, _>(idx)?;
-            let s = format_sql_blob_cell(&b);
+            let s = format_sql_blob_cell(&row.try_get_unchecked::<Vec<u8>, _>(idx)?);
             let len = s.len();
             (serde_json::Value::String(s), len)
         };
         row_bytes = row_bytes.saturating_add(bytes);
         vals.push(cell);
     }
-
     Ok((vals, row_bytes))
-}
-
-#[inline]
-fn canonical_f64_bits(f: f64) -> [u8; 8] {
-    let bits = if f == 0.0 {
-        0.0_f64.to_bits()
-    } else if f.is_nan() {
-        0x7ff8_0000_0000_0000_u64
-    } else {
-        f.to_bits()
-    };
-    bits.to_le_bytes()
-}
-
-#[inline]
-fn feed_typed_cell(hasher: &mut Sha256, idx: usize, tag: u8, payload: &[u8]) {
-    hasher.update((idx as u64).to_le_bytes());
-    hasher.update([tag]);
-    hasher.update((payload.len() as u64).to_le_bytes());
-    hasher.update(payload);
-}
-
-#[inline]
-fn feed_named_wire_cell(hasher: &mut Sha256, idx: usize, tag: u8, ty_name: &str, payload: &[u8]) {
-    hasher.update((idx as u64).to_le_bytes());
-    hasher.update([tag]);
-    hasher.update((ty_name.len() as u64).to_le_bytes());
-    hasher.update(ty_name.as_bytes());
-    hasher.update((payload.len() as u64).to_le_bytes());
-    hasher.update(payload);
-}
-
-/// Hash a protected [`SqliteRow`] directly over raw SQLite storage affinities (`NULL = 0`,
-/// `INTEGER = 1`, `REAL = 2`, `TEXT = 3`, `BLOB = 4`) without JSON/blob-summary truncation.
-pub(crate) fn fold_sqlite_protected_row(
-    row: &SqliteRow,
-    deny: &mut ProtectedRowMultisetDigest,
-    ask: &mut ProtectedRowMultisetDigest,
-) -> std::result::Result<(), GuardedWriteError> {
-    let tier: i64 = row.try_get(0).map_err(|e| {
-        GuardedWriteError::Internal(format!("failed decoding SQLite Steward tier column: {e}"))
-    })?;
-    let mut hasher = Sha256::new();
-    for idx in 1..row.columns().len() {
-        let raw = row.try_get_raw(idx)?;
-        if raw.is_null() {
-            feed_typed_cell(&mut hasher, idx, 0x00, &[]);
-            continue;
-        }
-        match raw.type_info().name() {
-            "INTEGER" => {
-                let n: i64 = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x01, &n.to_le_bytes());
-            }
-            "REAL" => {
-                let f: f64 = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x02, &canonical_f64_bits(f));
-            }
-            "BLOB" => {
-                let b: Vec<u8> = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x04, &b);
-            }
-            _ => {
-                let b: Vec<u8> = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x03, &b);
-            }
-        }
-    }
-    ProtectedRowMultisetDigest::record_tier_digest(tier, hasher.finalize().into(), deny, ask)
-}
-
-/// Hash a protected [`PgRow`] losslessly over exact PostgreSQL wire bytes (including `ctid`,
-/// full `BYTEA`, and arbitrary-precision `NUMERIC` base-10000 digits with `0` `f64` loss).
-pub(crate) fn fold_postgres_protected_row(
-    row: &PgRow,
-    deny: &mut ProtectedRowMultisetDigest,
-    ask: &mut ProtectedRowMultisetDigest,
-) -> std::result::Result<(), GuardedWriteError> {
-    let tier: i64 = row
-        .try_get::<i64, _>(0)
-        .or_else(|_| row.try_get::<i32, _>(0).map(i64::from))
-        .map_err(|e| {
-            GuardedWriteError::Internal(format!(
-                "failed decoding PostgreSQL Steward tier column: {e}"
-            ))
-        })?;
-    let mut hasher = Sha256::new();
-    for idx in 1..row.columns().len() {
-        let raw = row.try_get_raw(idx)?;
-        if raw.is_null() {
-            feed_typed_cell(&mut hasher, idx, 0x00, &[]);
-            continue;
-        }
-        let ty = raw.type_info().name().to_ascii_uppercase();
-        match ty.as_str() {
-            "BOOL" => {
-                let b: bool = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x05, &[u8::from(b)]);
-            }
-            "INT2" => {
-                let n = i64::from(row.try_get_unchecked::<i16, _>(idx)?);
-                feed_typed_cell(&mut hasher, idx, 0x01, &n.to_le_bytes());
-            }
-            "INT4" => {
-                let n = i64::from(row.try_get_unchecked::<i32, _>(idx)?);
-                feed_typed_cell(&mut hasher, idx, 0x01, &n.to_le_bytes());
-            }
-            "INT8" => {
-                let n: i64 = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x01, &n.to_le_bytes());
-            }
-            "FLOAT4" => {
-                let f = f64::from(row.try_get_unchecked::<f32, _>(idx)?);
-                feed_typed_cell(&mut hasher, idx, 0x02, &canonical_f64_bits(f));
-            }
-            "FLOAT8" => {
-                let f: f64 = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x02, &canonical_f64_bits(f));
-            }
-            "BYTEA" => {
-                let b: Vec<u8> = row.try_get_unchecked(idx)?;
-                feed_typed_cell(&mut hasher, idx, 0x04, &b);
-            }
-            _ => {
-                let wire = raw
-                    .as_bytes()
-                    .map_err(|e| GuardedWriteError::Internal(format!("pg raw cell bytes: {e}")))?;
-                feed_named_wire_cell(&mut hasher, idx, 0x06, &ty, wire);
-            }
-        }
-    }
-    ProtectedRowMultisetDigest::record_tier_digest(tier, hasher.finalize().into(), deny, ask)
-}
-
-/// Hash a protected [`MySqlRow`] losslessly over exact storage types (`TINYINT(1)` as signed/unsigned
-/// integer, full `BLOB`/`VARBINARY` bytes, and exact `DECIMAL`/`NUMERIC` wire bytes with `0` `f64` loss).
-pub(crate) fn fold_mysql_protected_row(
-    row: &MySqlRow,
-    deny: &mut ProtectedRowMultisetDigest,
-    ask: &mut ProtectedRowMultisetDigest,
-) -> std::result::Result<(), GuardedWriteError> {
-    let tier: i64 = row
-        .try_get::<i64, _>(0)
-        .or_else(|_| row.try_get::<i32, _>(0).map(i64::from))
-        .map_err(|e| {
-            GuardedWriteError::Internal(format!("failed decoding MySQL Steward tier column: {e}"))
-        })?;
-    let mut hasher = Sha256::new();
-    for idx in 1..row.columns().len() {
-        let raw = row.try_get_raw(idx)?;
-        if raw.is_null() {
-            feed_typed_cell(&mut hasher, idx, 0x00, &[]);
-            continue;
-        }
-        let ty = raw.type_info().name().to_ascii_uppercase();
-        if ty == "BOOLEAN" || ty == "BOOL" || ty == "TINYINT(1)" {
-            if ty.contains("UNSIGNED") {
-                let v = u64::from(row.try_get_unchecked::<u8, _>(idx)?);
-                feed_typed_cell(&mut hasher, idx, 0x07, &v.to_le_bytes());
-            } else {
-                let v = i64::from(row.try_get_unchecked::<i8, _>(idx)?);
-                feed_typed_cell(&mut hasher, idx, 0x01, &v.to_le_bytes());
-            }
-        } else if ty.contains("INT") && ty.contains("UNSIGNED") {
-            let v: u64 = row.try_get_unchecked(idx)?;
-            feed_typed_cell(&mut hasher, idx, 0x07, &v.to_le_bytes());
-        } else if ty.contains("INT") || ty == "YEAR" {
-            let v: i64 = row.try_get_unchecked(idx)?;
-            feed_typed_cell(&mut hasher, idx, 0x01, &v.to_le_bytes());
-        } else if ty == "FLOAT" || ty == "DOUBLE" {
-            let f: f64 = row.try_get_unchecked(idx)?;
-            feed_typed_cell(&mut hasher, idx, 0x02, &canonical_f64_bits(f));
-        } else if ty.contains("BLOB") || ty.contains("BINARY") {
-            let b: Vec<u8> = row.try_get_unchecked(idx)?;
-            feed_typed_cell(&mut hasher, idx, 0x04, &b);
-        } else if let Ok(s) = row.try_get_unchecked::<String, _>(idx) {
-            feed_named_wire_cell(&mut hasher, idx, 0x06, &ty, s.as_bytes());
-        } else {
-            let b: Vec<u8> = row.try_get_unchecked(idx)?;
-            feed_named_wire_cell(&mut hasher, idx, 0x06, &ty, &b);
-        }
-    }
-    ProtectedRowMultisetDigest::record_tier_digest(tier, hasher.finalize().into(), deny, ask)
 }

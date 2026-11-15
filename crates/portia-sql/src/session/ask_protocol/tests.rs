@@ -1,141 +1,158 @@
 use super::*;
 use crate::session::LiveSqlSessionDriver;
-use portia_core::{Mode, StewardAuthState};
-use serde_json::json;
+use portia_core::{Mode, WriteConfirmReply, WriteConfirmState};
+use portia_runtime::{AskWidgetKind, TurnStepDisposition};
 
 #[test]
-fn policy_cells_latch_ask_and_deny_across_clearance_aliases_and_numeric_tiers() {
-    let cols = vec!["id".to_string(), "policy".to_string()];
-    let policy_cols = vec!["policy".to_string()];
-
-    // Allow encodings (`ALLOW`, `GREEN_AUTO`, `APPROVED`, `"0"`, numeric `0`) latch neither Ask nor Deny:
-    for allow_val in [
-        json!("ALLOW"),
-        json!("GREEN_AUTO"),
-        json!("APPROVED"),
-        json!("0"),
-        json!(0),
+fn write_confirm_reply_parses_approve_veto_revise_and_rejects_empty_inputs() {
+    for raw in [
+        "ALLOW",
+        " approve ",
+        "Y",
+        "yes",
+        "1",
+        r#"{"decision":"ALLOW"}"#,
+        r#"{"decision":"approve"}"#,
     ] {
-        let row = vec![json!(101), allow_val.clone()];
-        assert!(
-            !row_has_steward_ask_policy_in_columns(&cols, &row, &policy_cols),
-            "unexpected Ask on {allow_val}"
-        );
-        assert!(
-            !row_has_steward_deny_policy_in_columns(&cols, &row, &policy_cols),
-            "unexpected Deny on {allow_val}"
+        assert_eq!(
+            WriteConfirmReply::parse(raw).unwrap(),
+            WriteConfirmReply::Approve,
+            "expected Approve on `{raw}`"
         );
     }
 
-    // Ask encodings (`ASK`, `AMBER_STEWARD`, `STEWARD_REQUIRED`, `"1"`, numeric `1`) latch Ask only:
-    for ask_val in [
-        json!("ASK"),
-        json!("AMBER_STEWARD"),
-        json!("STEWARD_REQUIRED"),
-        json!("1"),
-        json!(1),
+    for raw in [
+        "DENY",
+        " veto ",
+        "REJECT",
+        "n",
+        "NO",
+        "2",
+        r#"{"decision":"DENY"}"#,
+        r#"{"decision":"veto"}"#,
     ] {
-        let row = vec![json!(101), ask_val.clone()];
-        assert!(
-            row_has_steward_ask_policy_in_columns(&cols, &row, &policy_cols),
-            "expected Ask latch on {ask_val}"
-        );
-        assert!(
-            !row_has_steward_deny_policy_in_columns(&cols, &row, &policy_cols),
-            "unexpected Deny latch on {ask_val}"
+        assert_eq!(
+            WriteConfirmReply::parse(raw).unwrap(),
+            WriteConfirmReply::Veto,
+            "expected Veto on `{raw}`"
         );
     }
 
-    // Deny encodings (`DENY`, `RED_VETO`, `FORBIDDEN`, `"2"`, numeric `2`) latch Deny only:
-    for deny_val in [
-        json!("DENY"),
-        json!("RED_VETO"),
-        json!("FORBIDDEN"),
-        json!("2"),
-        json!(2),
+    assert_eq!(
+        WriteConfirmReply::parse("REVISE: filter by account_id = 101").unwrap(),
+        WriteConfirmReply::Revise("filter by account_id = 101".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse("deny: wrong target row").unwrap(),
+        WriteConfirmReply::Revise("wrong target row".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse(r#"{"revise":"use status = 'CLOSED'"}"#).unwrap(),
+        WriteConfirmReply::Revise("use status = 'CLOSED'".to_string())
+    );
+    assert_eq!(
+        WriteConfirmReply::parse("only update row 101, not 102").unwrap(),
+        WriteConfirmReply::Revise("only update row 101, not 102".to_string())
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "REVISE:",
+        "DENY:   ",
+        r#"{"revise":"   "}"#,
+        r#"{"decision":"REVISE"}"#,
     ] {
-        let row = vec![json!(101), deny_val.clone()];
         assert!(
-            !row_has_steward_ask_policy_in_columns(&cols, &row, &policy_cols),
-            "unexpected Ask latch on {deny_val}"
-        );
-        assert!(
-            row_has_steward_deny_policy_in_columns(&cols, &row, &policy_cols),
-            "expected Deny latch on {deny_val}"
+            WriteConfirmReply::parse(bad).is_err(),
+            "expected error on empty/malformed `{bad}`"
         );
     }
-
-    // End-to-end `Mode::Read` Steward latching in `LiveSqlSessionDriver` agrees with `governance.rs`
-    // for `'AMBER_STEWARD'`, `'RED_VETO'`, and numeric `1` / `2` cells:
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE clearance_vault (
-             vault_id INTEGER PRIMARY KEY,
-             clearance TEXT NOT NULL,
-             tier INTEGER NOT NULL
-         );
-         INSERT INTO clearance_vault VALUES
-             (1, 'AMBER_STEWARD', 0),
-             (2, 'RED_VETO', 0),
-             (3, 'GREEN_AUTO', 1),
-             (4, 'GREEN_AUTO', 2);",
-        5,
-    )
-    .unwrap()
-    .with_steward_policy_columns(vec!["clearance".to_string(), "tier".to_string()]);
-    driver.mark_all_tables_probed().unwrap();
-
-    driver.begin_new_task();
-    let amber_obs = driver.execute_turn(
-        Mode::Read,
-        "SELECT vault_id, clearance, tier FROM clearance_vault WHERE vault_id = 1;",
-        |_| unreachable!(),
-    );
-    assert_eq!(amber_obs.steward_auth, StewardAuthState::PendingAsk);
-
-    driver.begin_new_task();
-    let veto_obs = driver.execute_turn(
-        Mode::Read,
-        "SELECT vault_id, clearance, tier FROM clearance_vault WHERE vault_id = 2;",
-        |_| unreachable!(),
-    );
-    assert_eq!(veto_obs.steward_auth, StewardAuthState::Denied);
-
-    driver.begin_new_task();
-    let tier1_obs = driver.execute_turn(
-        Mode::Read,
-        "SELECT vault_id, clearance, tier FROM clearance_vault WHERE vault_id = 3;",
-        |_| unreachable!(),
-    );
-    assert_eq!(tier1_obs.steward_auth, StewardAuthState::PendingAsk);
-
-    driver.begin_new_task();
-    let tier2_obs = driver.execute_turn(
-        Mode::Read,
-        "SELECT vault_id, clearance, tier FROM clearance_vault WHERE vault_id = 4;",
-        |_| unreachable!(),
-    );
-    assert_eq!(tier2_obs.steward_auth, StewardAuthState::Denied);
 }
 
 #[test]
-fn typed_ask_wire_widget_deserializes_flat_and_elements_envelopes() {
-    let wrapped_select = r#"{"title": "Governance Gate", "elements": [{"choice": "Approve mutation?", "candidates": ["ALLOW", "DENY"]}]}"#;
+fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revise() {
+    let setup = "CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+                 INSERT INTO accounts VALUES (101, 500), (102, 900);";
+    let mut drv_confirm = LiveSqlSessionDriver::from_setup_sql(setup, 5).unwrap();
+    let mut drv_yolo = LiveSqlSessionDriver::from_setup_sql(setup, 5)
+        .unwrap()
+        .with_yolo(true);
+    drv_confirm.mark_all_tables_probed().unwrap();
+    drv_yolo.mark_all_tables_probed().unwrap();
+
+    let sql = "UPDATE accounts SET balance = 550 WHERE account_id = 101;";
     assert_eq!(
-        extract_ask_interaction_mode(wrapped_select),
-        Some(AskInteractionMode::StewardPermissionChoice {
-            question: "Approve mutation?".to_string(),
-            choices: vec![
-                "ALLOW".to_string(),
-                "DENY".to_string(),
-                NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
-            ],
-        })
+        drv_confirm.classify_step_disposition(Mode::Write, &format!("```sql\n{sql}\n```")),
+        TurnStepDisposition::SuspendForAsk {
+            lead_in_prose: String::new(),
+            widget: AskWidgetKind::WriteSqlConfirm {
+                sql: sql.to_string()
+            },
+        }
     );
     assert_eq!(
-        format_ask_payload_for_display(wrapped_select),
-        "Approve mutation? [ALLOW | DENY]"
+        drv_yolo.classify_step_disposition(Mode::Write, sql),
+        TurnStepDisposition::AutoContinueDb
     );
 
+    // 1. Revise(note) executes 0 SQL statements, keeps Ready, sets has_ask_reply() == true:
+    let rev_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| {
+        Ok("REVISE: verify row 101 first".into())
+    });
+    assert!(rev_obs.ok);
+    assert_eq!(rev_obs.rows_affected, 0);
+    assert_eq!(drv_confirm.write_confirm_state(), WriteConfirmState::Ready);
+    assert!(portia_runtime::EpisodeObservation::has_ask_reply(&rev_obs));
+    let rev_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&rev_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert!(rev_wire.contains(r#""status":"REJECTED_WITH_FEEDBACK""#), "{rev_wire}");
+    assert!(rev_wire.contains(r#""operator_note":"verify row 101 first""#), "{rev_wire}");
+
+    // 2. Approve commits and emits 100% byte-identical `<tool_response>` wire chunk to `yolo: true`:
+    let app_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| Ok("APPROVE".into()));
+    let yolo_obs = drv_yolo.execute_turn(Mode::Write, sql, |_| unreachable!());
+    assert!(app_obs.ok && yolo_obs.ok);
+    assert!(!portia_runtime::EpisodeObservation::has_ask_reply(&app_obs));
+    let app_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&app_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    let yolo_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&yolo_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert_eq!(app_wire, yolo_wire);
+    assert_eq!(drv_confirm.database_snapshot().unwrap(), drv_yolo.database_snapshot().unwrap());
+
+    // 3. Veto executes 0 SQL statements, latches OperatorVetoed, seals Write/Ask/Result:
+    let veto_obs = drv_confirm.execute_turn(
+        Mode::Write,
+        "UPDATE accounts SET balance = 0 WHERE account_id = 102;",
+        |_| Ok("VETO".into()),
+    );
+    assert!(veto_obs.ok);
+    assert_eq!(veto_obs.rows_affected, 0);
+    assert_eq!(
+        drv_confirm.write_confirm_state(),
+        WriteConfirmState::OperatorVetoed
+    );
+    assert!(portia_runtime::EpisodeObservation::has_ask_reply(&veto_obs));
+    let veto_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&veto_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert!(veto_wire.contains(r#""status":"REJECTED_BY_OPERATOR""#), "{veto_wire}");
+    assert_eq!(
+        drv_confirm.legal_modes().unwrap().as_slice(),
+        &[Mode::Read, Mode::Abstain]
+    );
+}
+
+#[test]
+fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
     let wrapped_input = r#"{"title": "Filter", "elements": [{"textbox": "Enter account slug:"}]}"#;
     assert_eq!(
         extract_ask_interaction_mode(wrapped_input),
@@ -145,17 +162,13 @@ fn typed_ask_wire_widget_deserializes_flat_and_elements_envelopes() {
         format_ask_payload_for_display(wrapped_input),
         "Enter account slug:"
     );
-
-    let inline_opts = "Which account? [Options: acct-1 | acct-2]";
     assert_eq!(
-        extract_ask_interaction_mode(inline_opts),
-        Some(AskInteractionMode::MultiSelect {
-            question: "Which account?".to_string(),
-            choices: vec![
-                "acct-1".to_string(),
-                "acct-2".to_string(),
-                NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
-            ],
-        })
+        parse_clarification_reply(r#"{"clarification":"  acct-101  "}"#).unwrap(),
+        "acct-101"
     );
+    assert_eq!(
+        parse_clarification_reply("clarify: use USD").unwrap(),
+        "use USD"
+    );
+    assert!(parse_clarification_reply("   ").is_err());
 }

@@ -1,6 +1,6 @@
 //! Schema-agnostic multi-database session environment (`LiveSqlSessionDriver`),
-//! sealed `DriverObservation` & `<tool_response>` wire envelopes, Steward `[MODE: ASK]`
-//! protocol classification, and `portia_runtime::EpistemicDomainEnv` integration.
+//! sealed `DriverObservation` & `<tool_response>` wire envelopes, conversational `[MODE: ASK]`
+//! clarification, out-of-context `[MODE: WRITE]` confirmation, and `portia_runtime::EpistemicDomainEnv` integration.
 
 pub mod ask_protocol;
 pub mod observation;
@@ -19,19 +19,9 @@ pub use crate::engine::{
 };
 
 pub use ask_protocol::{
-    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
-    extract_ask_select_choices, extract_clarification_from_ask_observation,
-    format_ask_context_hint, format_ask_payload_for_display, parse_ask_user_reply,
-    parse_ask_user_reply_for_kind, parse_steward_policy_cell, resolve_ask_interaction_mode,
-    resolve_clarification_steward_ask_from_rows,
-    resolve_clarification_steward_ask_from_rows_with_columns,
-    resolve_clarification_steward_ask_from_rows_with_scoped_columns, row_has_steward_ask_policy,
-    row_has_steward_ask_policy_in_columns, row_has_steward_ask_policy_in_scoped_columns,
-    row_has_steward_deny_policy_in_columns, row_has_steward_deny_policy_in_scoped_columns,
-    steward_column_matches, steward_column_matches_in_tables, summarize_candidate_row_choice,
-    AskDecision, AskInteractionMode, AskObservationState, AskPromptKind, AskUserReply,
-    CoroutineStepEffect, ReadObservation, ASK_PERMISSION_HEADER_TAG,
-    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+    extract_ask_interaction_mode, extract_clarification_from_ask_observation,
+    format_ask_payload_for_display, parse_ask_user_reply, parse_clarification_reply,
+    AskInteractionMode, AskUserReply, CoroutineStepEffect, WriteConfirmReply, WriteConfirmState,
 };
 pub use observation::{
     strip_markdown_code_fence, AstOperation, ColumnSchemaInfo, DriverObservation,
@@ -44,10 +34,9 @@ pub use portia_runtime::{
     MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 pub use sql_session::{
-    DatabaseSnapshot, DenialSource, DriverInterruptHandle, LiveSqlSessionDriver,
-    ReadPreviewSnapshot, SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
-    TaskWriteHistory, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
-    DEFAULT_MAX_QUERY_ELAPSED,
+    DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
+    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory,
+    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 pub use table_name::IdentifierCaseSemantics;
 pub use wire_obs::{
