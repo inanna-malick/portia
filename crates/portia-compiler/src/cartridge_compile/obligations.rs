@@ -265,9 +265,6 @@ fn validate_mount_scopes_and_payload_coverage(
         for ob in obligations {
             let mp = ob.mount.policy();
             let expected_bank = match mp {
-                MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode)) => {
-                    Some(WireBankKey(CartridgeBank::ModePayload(mode)))
-                }
                 MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(_)) => {
                     Some(WireBankKey(CartridgeBank::Base))
                 }

@@ -27,7 +27,7 @@ where
 {
     let config = EpisodeConfig {
         max_turns,
-        max_tokens_per_turn: 512,
+        max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
         base_ui_turn_index: 0,
         reset_policy: if reset_session {
             SessionResetPolicy::ResetModelAndEnvSession

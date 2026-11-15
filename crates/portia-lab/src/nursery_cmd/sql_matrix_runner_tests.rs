@@ -13,7 +13,7 @@ use super::sql_matrix_report::{
     LANGUAGE_LABELS, OPERATOR_LABELS, QUERY_SHAPE_LABELS, SCHEMA_WIDTH_LABELS,
 };
 use super::sql_matrix_runner::{
-    build_work_items, run_sql_matrix, Draft, DraftKind, SqlMatrixRunConfig, Work,
+    build_work_items, run_sql_matrix, worker_slot_trace_jsonl, Draft, DraftKind, SqlMatrixRunConfig, Work,
 };
 use portia_sql::session::LiveSqlSessionDriver;
 use portia_core::Mode;
@@ -328,4 +328,19 @@ fn full_balanced_matrix_has_unique_episode_ids_and_honest_self_repair_observatio
     assert_eq!(observed.sql_turns.len(), 4);
     assert_eq!(observed.replay_sql_turns.len(), 3, "failed SQL turn must be excluded from replay_sql_turns");
     let _ = val;
+}
+
+#[test]
+fn worker_slot_trace_jsonl_isolates_concurrent_worker_paths() {
+    let p = std::path::Path::new("/tmp/matrix_trace.jsonl");
+    assert_eq!(worker_slot_trace_jsonl(None, 0, 4), None);
+    assert_eq!(worker_slot_trace_jsonl(Some(p), 0, 1), Some(p.to_path_buf()));
+    assert_eq!(
+        worker_slot_trace_jsonl(Some(p), 2, 4),
+        Some(std::path::PathBuf::from("/tmp/matrix_trace.worker2.jsonl"))
+    );
+    assert_eq!(
+        worker_slot_trace_jsonl(Some(std::path::Path::new("/tmp/raw_trace")), 1, 4),
+        Some(std::path::PathBuf::from("/tmp/raw_trace.worker1.jsonl"))
+    );
 }

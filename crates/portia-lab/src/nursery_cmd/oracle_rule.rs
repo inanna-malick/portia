@@ -19,6 +19,7 @@ pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "po
 pub const fn is_compiled_structural_payload_boundary(mode: Mode, boundary: &CaptureBoundary) -> bool {
     matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
         || (matches!(mode, Mode::Ask) && matches!(boundary, CaptureBoundary::Field))
+        || (matches!(mode, Mode::Read) && matches!(boundary, CaptureBoundary::AfterSelect))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

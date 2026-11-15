@@ -51,6 +51,10 @@ fn structural_payload_boundary_filter_excludes_openers_values_and_trailing_close
             is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Field),
             mode == Mode::Ask
         );
+        assert_eq!(
+            is_compiled_structural_payload_boundary(mode, &CaptureBoundary::AfterSelect),
+            mode == Mode::Read
+        );
     }
 }
 
@@ -67,6 +71,17 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
         validate_terminal_prose(text).unwrap();
     }
     validate_terminal_prose(&"é".repeat(400)).unwrap();
+    for lang in crate::nursery_cmd::ScenarioLanguage::ALL {
+        for msg in [
+            super::oracle_capture_train::i18n_for_test(lang, 0),
+            super::oracle_capture_train::i18n_for_test(lang, 1),
+            super::oracle_capture_train::i18n_for_test(lang, 2),
+            super::oracle_capture_train::i18n_for_test(lang, 3),
+            super::oracle_capture_train::i18n_for_test(lang, 4),
+        ] {
+            validate_terminal_prose(&msg).unwrap();
+        }
+    }
     for text in [
         "",
         " \t",

@@ -20,7 +20,7 @@ pub(crate) struct ForcedSpanSteps {
     pub(crate) span3_close_tids: Vec<u32>,
 }
 
-fn select_competitor_token_id(top_token_ids: &[u32], sampled_token_id: u32, target_id: u32) -> u32 {
+pub(crate) fn select_competitor_token_id(top_token_ids: &[u32], sampled_token_id: u32, target_id: u32) -> u32 {
     let fallback = if sampled_token_id != target_id {
         sampled_token_id
     } else {

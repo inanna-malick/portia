@@ -2447,6 +2447,7 @@ name = "portia-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lark-bpe-proptest",
  "proptest",
  "recursion",
  "serde",

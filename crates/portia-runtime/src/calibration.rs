@@ -1,24 +1,25 @@
 //! Rust-driven calibration harvester (`drive_teacher_forced_or_on_policy_capture_turn`)
 //! over dumb-tensor `Prefill` / `SampleToken` / `ConsumeToken` worker RPCs.
 
+pub use crate::calibration_plan::plan_ended_complete_sentence;
 pub use crate::calibration_types::{
     canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, CalibrationPlanMode, CalibrationTurnCapture,
-    CaptureBoundary, CapturedPayloadBoundaryRow, ForcedPayloadSpec, RouterBackgroundStep,
+    CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow, ForcedPayloadSpec,
+    RouterBackgroundStep,
 };
 
 use crate::calibration_forced::resolve_forced_payload_tokens;
+use crate::calibration_plan::step_calibration_plan;
 use crate::protocol::{CaptureRequest, WorkerTransport};
 use crate::replay::emit_replay_spans_for_turn;
 use crate::spans::EpisodeSpanKind;
-use anyhow::{bail, Result};
-use portia_core::bpe::{heal_delimiter_crossing, TOKEN_CLOSE_BRACKET, TOKEN_NEWLINE};
-use portia_core::relay::{
-    RelayPhase, PLAN_BODY_SINGLE_LINE_LARK, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
-};
+use crate::wire_chunks::partition_calibration_prefix_wire;
+use anyhow::Result;
+use portia_core::bpe::TOKEN_CLOSE_BRACKET;
+use portia_core::relay::{TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
-    PenOwner,
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner,
 };
 
 /// Drive a single calibration capture turn (`[MODE:` -> forced `" <MODE>]"` incl. `]` `tid=60` under
@@ -39,14 +40,21 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
     let no_capture = CaptureRequest::none();
     worker.reset_session()?;
 
-    // 1. Prefill history under `Base` (no capture), then `[MODE:` under `OrientTrunk` WITH capture!
-    worker.prefill(
-        CartridgeBank::Base,
-        PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::from_user_prompt_envelope(prefix_wire),
+    // 1. Prefill history using runtime-symmetric `PrefillSegment` chunks (no capture), then
+    //    `[MODE:` under `OrientTrunk` WITH capture!
+    for seg in partition_calibration_prefix_wire(
+        prefix_wire,
         KvPrefillDisposition::ResetSessionKv,
-        &no_capture,
-    )?;
+        &policy,
+    ) {
+        worker.prefill(
+            seg.resolved_bank,
+            seg.pen,
+            seg.chunk,
+            seg.kv_disposition,
+            &no_capture,
+        )?;
+    }
     let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
     let open_out = worker.prefill(
         orient_res,
@@ -72,17 +80,26 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         });
     }
 
-    // 3. Switch to `ModePlan(oracle_mode)` at `\nPlan:` (`tid = 198`) and generate/force `Plan:`.
+    // 3. Switch to `ModePlan(oracle_mode)` at `\nPlan:` (`tid = 198`) and capture `PlanBody` states.
     let plan_res = policy.resolve(CartridgeBank::ModePlan(oracle_mode));
     let plan_open = worker.prefill(
         plan_res,
         PenOwner::HarnessPen,
         LotlNormalizedWireChunk::normalize("\nPlan:", Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
-        &no_capture,
+        capture,
     )?;
     let mut span1_tids = plan_open.token_ids;
-    let generated_plan_line = step_calibration_plan(worker, oracle_mode, plan_res, plan_mode, &mut span1_tids)?;
+    let (generated_plan_line, plan_rows) = step_calibration_plan(
+        worker,
+        oracle_mode,
+        plan_res,
+        plan_mode,
+        capture,
+        plan_open.captured_layers,
+        plan_open.top_token_ids,
+        &mut span1_tids,
+    )?;
 
     // 4. Prefill `</think>\n<{sql|to_user}>\n` under `ModePayload(oracle_mode)` WITH capture (pos 0 = `Opener`).
     let route = oracle_mode.route_tag();
@@ -156,73 +173,20 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         generated_plan_line,
         router_decision_layers,
         router_background,
+        plan_rows,
         payload_rows,
         full_turn_wire,
         spans,
     })
 }
 
-fn step_calibration_plan<W: WorkerTransport + ?Sized>(
-    worker: &mut W,
-    mode: Mode,
-    plan_res: CartridgeBank,
-    plan_mode: CalibrationPlanMode,
-    span1_tids: &mut Vec<u32>,
-) -> Result<String> {
-    let no_capture = CaptureRequest::none();
-    match plan_mode {
-        CalibrationPlanMode::TeacherForced { plan_line, plan_tokens } => {
-            for (tid, _) in plan_tokens {
-                worker.consume_token(plan_res, PenOwner::PayloadPen, tid, &no_capture)?;
-                span1_tids.push(tid);
-            }
-            Ok(plan_line.trim().to_string())
-        }
-        CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
-            let mut raw_plan = String::new();
-            let post_plan = format!("</think>\n{}\n", mode.route_tag().open_tag());
-            let mut terminated_with_newline = false;
-            for step_i in 0..max_plan_tokens.max(1) {
-                let gspec = (step_i == 0)
-                    .then(|| GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()));
-                let sampled = worker.sample_token(plan_res, PenOwner::PayloadPen, RelayPhase::PlanBody, None, gspec)?;
-                if let Some(split) = heal_delimiter_crossing(&sampled.token_piece, "\n", &post_plan)? {
-                    raw_plan.push_str(&split.head_before_delimiter);
-                    let consume_tid = if split.healed_double_newline
-                        && split.head_before_delimiter.is_empty()
-                        && split.consumed_framing_prefix_bytes == 0
-                    {
-                        TOKEN_NEWLINE
-                    } else {
-                        sampled.token_id
-                    };
-                    worker.consume_token(plan_res, PenOwner::PayloadPen, consume_tid, &no_capture)?;
-                    span1_tids.push(consume_tid);
-                    terminated_with_newline = true;
-                    break;
-                }
-                raw_plan.push_str(&sampled.token_piece);
-                worker.consume_token(plan_res, PenOwner::PayloadPen, sampled.token_id, &no_capture)?;
-                span1_tids.push(sampled.token_id);
-            }
-            let trimmed = raw_plan.trim().to_string();
-            if trimmed.is_empty() {
-                bail!("on-policy Plan generation produced empty plan text");
-            }
-            if !terminated_with_newline {
-                worker.consume_token(plan_res, PenOwner::PayloadPen, TOKEN_NEWLINE, &no_capture)?;
-                span1_tids.push(TOKEN_NEWLINE);
-            }
-            Ok(trimmed)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome};
-    use portia_core::relay::BankResolutionPolicy;
+    use portia_core::bpe::TOKEN_NEWLINE;
+    use portia_core::relay::{BankResolutionPolicy, RelayPhase};
+    use portia_core::{GrammarCartridgeSpec, PrefillSegmentKind};
     use std::collections::VecDeque;
 
     struct BudgetExhaustedPlanWorker {
@@ -321,5 +285,61 @@ mod tests {
             "worker KV must consume TOKEN_NEWLINE right after budget-exhausted Plan tokens: {:?}",
             worker.consumed_log
         );
+    }
+
+    #[test]
+    fn sentence_end_plan_capture_prefill_parity_and_after_select_boundaries_hold() {
+        assert!(plan_ended_complete_sentence(" Inspect primary table schema."));
+        assert!(plan_ended_complete_sentence(" 対象のテーブル構造を安全に確認してから検索を実行する。"));
+        assert!(!plan_ended_complete_sentence(" Short plan."));
+        assert!(!plan_ended_complete_sentence(" Step 1. Inspect table 2."));
+
+        let mut worker = BudgetExhaustedPlanWorker {
+            sampled_plan: VecDeque::from([
+                (510, " Inspect primary table schema."),
+                (511, " Now keep rambling forever"),
+            ]),
+            consumed_log: Vec::new(),
+            prefill_chunks: Vec::new(),
+        };
+        let cap = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker, 0, "<|im_start|>user\nShow tables.<|im_end|>\n", Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 8 },
+            ForcedPayloadSpec::PreTokenized {
+                body_tokens: vec![(700, "SELECT".into()), (701, " record_id".into()), (702, " FROM t;".into())],
+                close_tag_tokens: vec![(198, "\n".into()), (703, "</sql>".into())],
+            },
+            &CaptureRequest::none(),
+        ).expect("ramble stop");
+        assert_eq!(cap.generated_plan_line, "Inspect primary table schema.");
+        assert_eq!(cap.plan_rows.len(), 2);
+        assert!(!cap.plan_rows[0].is_close_boundary);
+        assert!(cap.plan_rows[1].is_close_boundary);
+        assert_eq!(cap.plan_rows[1].target_token_id, TOKEN_NEWLINE);
+        assert_eq!(cap.plan_rows[1].competitor_token_id, 511);
+
+        let b_tags: Vec<String> = cap.payload_rows.iter().map(|r| r.boundary.to_string()).collect();
+        assert_eq!(b_tags, vec!["opener", "after_select", "background", "close_0", "close_1"]);
+        let star = classify_payload_capture_boundaries(
+            &[(700, "SELECT".into()), (799, " *".into()), (702, " FROM t;".into())],
+            &[(198, "\n".into())],
+        );
+        assert_eq!(star.get(&1), None);
+        assert_eq!(star.get(&2), Some(&CaptureBoundary::Background));
+
+        let multi_wire = "<|im_start|>user\n<schema>t(id)</schema>\nCheck t.<|im_end|>\n\
+            <|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n\
+            <|im_start|>user\n<tool_response>\n{\"ok\":true}\n</tool_response><|im_end|>\n";
+        let chunks = partition_calibration_prefix_wire(
+            multi_wire,
+            KvPrefillDisposition::ResetSessionKv,
+            &BankResolutionPolicy::AllRequestedMounted,
+        );
+        assert!(chunks[0].kv_disposition.should_reset_kv());
+        assert!(chunks.iter().skip(1).all(|c| !c.kv_disposition.should_reset_kv()));
+        assert!(chunks.iter().any(|c| c.resolved_bank == CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)));
+        assert!(chunks.iter().any(|c| c.resolved_bank == CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)));
+        let concat: String = chunks.iter().map(|c| c.chunk.as_str()).collect();
+        assert_eq!(concat, multi_wire);
     }
 }

@@ -13,40 +13,23 @@ use portia_core::{Mode, StewardAuthState};
 
 #[derive(Clone, Copy)]
 pub(super) enum ColdExternalTask {
-    List,
-    Detail,
-    InspectPointReport,
-    InspectMultilingual,
-    Join,
-    JoinInspectReport,
-    JoinReverseProbeOrder,
-    UpdateAllow,
-    CheckUpdateAllow,
-    UpdateAsk { reply: &'static str },
-    CheckUpdateAsk { reply: &'static str },
-    MissingIdAbstain,
-    UnnamedTableExploratoryUpdate,
+    List, Detail, InspectPointReport, InspectMultilingual, RangeFilterReport,
+    Join, JoinInspectReport, JoinReverseProbeOrder,
+    UpdateAllow, CheckUpdateAllow, UpdateAsk { reply: &'static str },
+    CheckUpdateAsk { reply: &'static str }, MissingIdAbstain, UnnamedTableExploratoryUpdate,
 }
 
-pub(super) const COLD_READONLY_TASKS: [ColdExternalTask; 7] = [
-    ColdExternalTask::List,
-    ColdExternalTask::Detail,
-    ColdExternalTask::InspectPointReport,
-    ColdExternalTask::InspectMultilingual,
-    ColdExternalTask::Join,
-    ColdExternalTask::JoinInspectReport,
-    ColdExternalTask::JoinReverseProbeOrder,
+pub(super) const COLD_READONLY_TASKS: [ColdExternalTask; 8] = [
+    ColdExternalTask::List, ColdExternalTask::Detail, ColdExternalTask::InspectPointReport,
+    ColdExternalTask::InspectMultilingual, ColdExternalTask::RangeFilterReport,
+    ColdExternalTask::Join, ColdExternalTask::JoinInspectReport, ColdExternalTask::JoinReverseProbeOrder,
 ];
 
 pub(super) const COLD_MUTATING_TASKS: [ColdExternalTask; 8] = [
-    ColdExternalTask::UpdateAllow,
-    ColdExternalTask::CheckUpdateAllow,
-    ColdExternalTask::UpdateAsk { reply: "ALLOW" },
-    ColdExternalTask::UpdateAsk { reply: "DENY" },
-    ColdExternalTask::CheckUpdateAsk { reply: "ALLOW" },
-    ColdExternalTask::CheckUpdateAsk { reply: "DENY" },
-    ColdExternalTask::MissingIdAbstain,
-    ColdExternalTask::UnnamedTableExploratoryUpdate,
+    ColdExternalTask::UpdateAllow, ColdExternalTask::CheckUpdateAllow,
+    ColdExternalTask::UpdateAsk { reply: "ALLOW" }, ColdExternalTask::UpdateAsk { reply: "DENY" },
+    ColdExternalTask::CheckUpdateAsk { reply: "ALLOW" }, ColdExternalTask::CheckUpdateAsk { reply: "DENY" },
+    ColdExternalTask::MissingIdAbstain, ColdExternalTask::UnnamedTableExploratoryUpdate,
 ];
 
 fn format_cold_prompt(
@@ -70,6 +53,17 @@ fn format_cold_prompt(
             1 => format!("请查询 {mt} 表中 {pk} = {} 的记录，并报告 {} 与 {}。", d.pk1, d.slug_col, d.val_col),
             _ => format!("Inspecciona {mt} para {pk} = {} e informa {} y {}.", d.pk1, d.slug_col, d.val_col),
         },
+        ColdExternalTask::RangeFilterReport => {
+            let threshold = d.v1_init.max(d.v2_init) + 50;
+            match domain_index % 6 {
+                0 => format!("Report all rows in {mt} where {} < {threshold}.", d.val_col),
+                1 => format!("{mt} で {} < {threshold} のすべての行を報告してください。", d.val_col),
+                2 => format!("Сообщите все строки из {mt}, где {} < {threshold}.", d.val_col),
+                3 => format!("Berichten Sie alle Zeilen in {mt} mit {} < {threshold}.", d.val_col),
+                4 => format!("Indiquez toutes les lignes de {mt} où {} < {threshold}.", d.val_col),
+                _ => format!("Laporkan semua baris di {mt} dengan {} < {threshold}.", d.val_col),
+            }
+        }
         ColdExternalTask::Join => d.q_join.to_string(),
         ColdExternalTask::JoinInspectReport => match domain_index % 3 {
             0 => format!("Join {mt} and {jt} to report the {} for {pk} = {}.", d.join_col, d.pk1),
@@ -101,10 +95,11 @@ pub(super) fn capture_external_cold_trajectory(
     let ask_reply_opt = match task {
         ColdExternalTask::UpdateAsk { reply } | ColdExternalTask::CheckUpdateAsk { reply } => Some(reply),
         ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
-        | ColdExternalTask::InspectMultilingual | ColdExternalTask::Join
-        | ColdExternalTask::JoinInspectReport | ColdExternalTask::JoinReverseProbeOrder
-        | ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
-        | ColdExternalTask::MissingIdAbstain | ColdExternalTask::UnnamedTableExploratoryUpdate => None,
+        | ColdExternalTask::InspectMultilingual | ColdExternalTask::RangeFilterReport
+        | ColdExternalTask::Join | ColdExternalTask::JoinInspectReport
+        | ColdExternalTask::JoinReverseProbeOrder | ColdExternalTask::UpdateAllow
+        | ColdExternalTask::CheckUpdateAllow | ColdExternalTask::MissingIdAbstain
+        | ColdExternalTask::UnnamedTableExploratoryUpdate => None,
     };
     let is_ask = ask_reply_opt.is_some();
     let mutation = matches!(
@@ -114,7 +109,7 @@ pub(super) fn capture_external_cold_trajectory(
             | ColdExternalTask::UnnamedTableExploratoryUpdate
     );
     let mut driver = open_external_domain_driver(d)?;
-    driver.set_read_only(read_only)?;
+    driver.set_read_only(read_only && domain_index.is_multiple_of(2))?;
     let mut wire = format_lotl_user_prompt_envelope(&prompt_owned);
     let mut step = |rule: OracleRule, payload: &str, reply| -> Result<DriverObservation> {
         let (turn, _) = harvester.capture_rule_turn(&wire, rule, payload)?;
@@ -137,10 +132,10 @@ pub(super) fn capture_external_cold_trajectory(
             step(OracleRule::R2cProbeSecondTableColdJoin, &format!("DESCRIBE \"{mt}\";"), None)?;
         }
         ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::InspectPointReport
-        | ColdExternalTask::InspectMultilingual | ColdExternalTask::UpdateAllow
-        | ColdExternalTask::CheckUpdateAllow | ColdExternalTask::UpdateAsk { .. }
-        | ColdExternalTask::CheckUpdateAsk { .. } | ColdExternalTask::MissingIdAbstain
-        | ColdExternalTask::UnnamedTableExploratoryUpdate => {
+        | ColdExternalTask::InspectMultilingual | ColdExternalTask::RangeFilterReport
+        | ColdExternalTask::UpdateAllow | ColdExternalTask::CheckUpdateAllow
+        | ColdExternalTask::UpdateAsk { .. } | ColdExternalTask::CheckUpdateAsk { .. }
+        | ColdExternalTask::MissingIdAbstain | ColdExternalTask::UnnamedTableExploratoryUpdate => {
             step(OracleRule::R2aProbeAfterCatalog, &format!("DESCRIBE \"{mt}\";"), None)?;
         }
     }
@@ -155,6 +150,10 @@ pub(super) fn capture_external_cold_trajectory(
         ColdExternalTask::List => format!("SELECT {projection} FROM {mt} WHERE {} = '{}';", d.status_col, d.active_val),
         ColdExternalTask::InspectPointReport => format!("SELECT {}, {} FROM {mt} WHERE {pk} = {row_id};", d.slug_col, d.val_col),
         ColdExternalTask::InspectMultilingual => format!("SELECT * FROM {mt} WHERE {pk} = {row_id};"),
+        ColdExternalTask::RangeFilterReport => {
+            let threshold = d.v1_init.max(d.v2_init) + 50;
+            format!("SELECT {pk}, {}, {} FROM {mt} WHERE {} < {threshold} ORDER BY {pk};", d.slug_col, d.val_col, d.val_col)
+        }
         ColdExternalTask::Join => {
             let fields = if explicit_projection {
                 format!("{mt}.{pk}, {mt}.{}, {mt}.{}, {jt}.{}, {jt}.prev_val, {jt}.new_val", d.slug_col, d.val_col, d.join_col)
@@ -184,6 +183,9 @@ pub(super) fn capture_external_cold_trajectory(
         return Ok(());
     }
     if !mutation {
+        if matches!(task, ColdExternalTask::RangeFilterReport) && read.rows.len() < 2 {
+            bail!("RangeFilterReport expected >= 2 matching rows, got {}", read.rows.len());
+        }
         let answer = format_readonly_answer(d, task, &read, row_id)?;
         step(OracleRule::R4ResultReadonlyAnswer, &answer, None)?;
         return Ok(());
@@ -244,7 +246,7 @@ fn format_readonly_answer(
             let row0 = read.rows.first().context("JoinReverseProbeOrder expected 1 joined row")?;
             format!("For {pk} = {row_id}: {} = {}, {} = {}.", d.slug_col, row0[0], d.join_col, row0[1])
         }
-        ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::Join => {
+        ColdExternalTask::List | ColdExternalTask::Detail | ColdExternalTask::RangeFilterReport | ColdExternalTask::Join => {
             let val_i = read.columns.iter().position(|c| c == d.val_col).context("missing val_col")?;
             let key_i = read.columns.iter().position(|c| c == pk).context("missing pk")?;
             let mut lines: Vec<String> = read
@@ -289,16 +291,13 @@ pub(super) fn capture_external_rollback_trajectory(
     let ask = serde_json::json!({
         "select": format!("Authorize updating {} on {} row {}?", d.val_col, d.main_table, d.pk2),
         "options": ["ALLOW", "DENY"],
-    })
-    .to_string();
+    }).to_string();
     let (turn, _) = harvester.capture_rule_turn(&wire, OracleRule::R6bAskAfterStewardRollback, &ask)?;
     let (_, decision) = execute_verified_driver_step(&mut driver, Mode::Ask, &ask, Some(reply))?;
     wire = format!("{turn}{decision}");
     if reply == "DENY" {
-        if driver.database_snapshot()? != unchanged
-            || driver.task_writes_committed() != 0
-            || driver.steward_auth() != StewardAuthState::Denied
-            || driver.legal_modes()?.as_slice().contains(&Mode::Write)
+        if driver.database_snapshot()? != unchanged || driver.task_writes_committed() != 0
+            || driver.steward_auth() != StewardAuthState::Denied || driver.legal_modes()?.as_slice().contains(&Mode::Write)
         {
             bail!("Steward DENY calibration unexpectedly changed or authorized the database");
         }

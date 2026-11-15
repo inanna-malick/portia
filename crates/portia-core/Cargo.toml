@@ -12,5 +12,6 @@ serde_json.workspace = true
 recursion.workspace = true
 
 [dev-dependencies]
+lark-bpe-proptest = { path = "../lark-bpe-proptest" }
 proptest.workspace = true
 

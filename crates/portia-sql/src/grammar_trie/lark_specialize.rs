@@ -267,6 +267,8 @@ pub(super) fn specialize_portable_lark_for_schemas(
         lark.push('\n');
         lark.push_str(&c_def);
     }
+    let partition = super::lark_numeric::classify_typed_column_partition(schemas, dialect);
+    let mut lark = super::lark_numeric::apply_typed_column_partition(lark, &partition);
     lark.push('\n');
 
     portia_core::GrammarCartridgeSpec::LarkGrammar(lark)

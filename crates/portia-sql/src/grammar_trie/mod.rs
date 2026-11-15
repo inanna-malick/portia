@@ -3,12 +3,15 @@
 
 mod epistemic_cartridge;
 mod introspect;
+mod lark_numeric;
 mod lark_specialize;
 mod tokenizer_scan;
 mod validate;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_numeric_tests;
 
 pub use portia_core::{ColumnSchema, TableSchema};
 

@@ -29,6 +29,9 @@ impl SessionResetPolicy {
     }
 }
 
+/// Default per-turn token budget across [`EpisodeConfig`] and `portia-lab` live sweeps.
+pub const DEFAULT_MAX_TOKENS_PER_TURN: usize = 2048;
+
 /// Configuration for a single multi-turn [`crate::episode_machine::EpisodeMachine`] task execution.
 #[derive(Debug, Clone)]
 pub struct EpisodeConfig {
@@ -44,7 +47,7 @@ impl Default for EpisodeConfig {
     fn default() -> Self {
         Self {
             max_turns: 8,
-            max_tokens_per_turn: 512,
+            max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
             ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,

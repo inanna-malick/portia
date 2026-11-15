@@ -16,12 +16,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Strongly-typed activation capture boundary tag (`"router_decision"`, `"router_background"`,
-/// `"opener"`, `"field"`, `"value"`, `"background"`, `"close_0"`, `"close_1"`, ...).
+/// `"opener"`, `"after_select"`, `"field"`, `"value"`, `"background"`, `"close_0"`, `"close_1"`, ...).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CaptureBoundary {
     RouterDecision,
     RouterBackground,
     Opener,
+    AfterSelect,
     Field,
     Value,
     Background,
@@ -35,6 +36,7 @@ impl CaptureBoundary {
             Self::RouterDecision => Cow::Borrowed("router_decision"),
             Self::RouterBackground => Cow::Borrowed("router_background"),
             Self::Opener => Cow::Borrowed("opener"),
+            Self::AfterSelect => Cow::Borrowed("after_select"),
             Self::Field => Cow::Borrowed("field"),
             Self::Value => Cow::Borrowed("value"),
             Self::Background => Cow::Borrowed("background"),
@@ -49,6 +51,7 @@ impl CaptureBoundary {
             "router_decision" => Some(Self::RouterDecision),
             "router_background" => Some(Self::RouterBackground),
             "opener" => Some(Self::Opener),
+            "after_select" => Some(Self::AfterSelect),
             "field" => Some(Self::Field),
             "value" => Some(Self::Value),
             "background" => Some(Self::Background),
@@ -173,6 +176,18 @@ pub struct RouterBackgroundStep {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CapturedPlanStepRow {
+    pub step_index: usize,
+    pub is_close_boundary: bool,
+    pub sampled_token_id: u32,
+    pub target_token_id: u32,
+    pub competitor_token_id: u32,
+    pub top_token_ids: Vec<u32>,
+    pub token_piece: String,
+    pub preceding_layers: LayerMap<CapturedLayerState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CapturedPayloadBoundaryRow {
     pub boundary: CaptureBoundary,
     pub position: usize,
@@ -187,13 +202,14 @@ pub struct CalibrationTurnCapture {
     pub generated_plan_line: String,
     pub router_decision_layers: LayerMap<CapturedLayerState>,
     pub router_background: Vec<RouterBackgroundStep>,
+    pub plan_rows: Vec<CapturedPlanStepRow>,
     pub payload_rows: Vec<CapturedPayloadBoundaryRow>,
     pub full_turn_wire: String,
     pub spans: [EpisodeWireSpan; 4],
 }
 
 /// Classify structural payload boundary positions across `body_tokens ++ close_tag_tokens`
-/// matching `capture_payload_activations` (`opener`, `field`, `value`, `background`, `close_0..`).
+/// matching `capture_payload_activations` (`opener`, `after_select`, `field`, `value`, `background`, `close_0..`).
 #[must_use]
 pub fn classify_payload_capture_boundaries(
     body_tokens: &[(u32, String)],
@@ -217,6 +233,20 @@ pub fn classify_payload_capture_boundaries(
                 positions.insert(index, CaptureBoundary::Value);
             }
             prefix.push_str(piece);
+        }
+    } else if body_tokens.len() >= 2 && body_tokens[0].1.trim().eq_ignore_ascii_case("SELECT") {
+        let second = body_tokens[1].1.trim_start();
+        let starts_ident = second
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"' || c == '`');
+        if starts_ident && !second.to_ascii_uppercase().starts_with("COUNT") {
+            positions.insert(1, CaptureBoundary::AfterSelect);
+        }
+        for interior_pos in 2..body_tokens.len() {
+            positions
+                .entry(interior_pos)
+                .or_insert(CaptureBoundary::Background);
         }
     }
     if body_tokens.len() > 3 {
