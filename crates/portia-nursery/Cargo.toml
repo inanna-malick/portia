@@ -7,14 +7,20 @@ license-file.workspace = true
 [dependencies]
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
+portia-sql = { path = "../portia-sql" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 recursion.workspace = true
 proptest.workspace = true
+sqlparser.workspace = true
+tempfile.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 syn.workspace = true
+
+[dev-dependencies]
+lark-bpe-proptest = { path = "../lark-bpe-proptest" }

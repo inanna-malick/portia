@@ -1,14 +1,14 @@
 //! Dimension 1 (`RowHaystackDungeon`) generator and Fog-of-War pagination comparison.
 
 use portia_core::domain::{DungeonDifficultyBand, LockState, NeedleDepth, PolicyState};
-use portia_nursery::roguelite_lattice::{
+use crate::roguelite_lattice::{
     arb_biased_three_band_range, arb_needle_depth, RogueliteStressVector,
 };
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::SqlxMultiDbBackend;
-use crate::engine::{EngineError, FogOfWarPageMetadata, SqlRow};
+use portia_sql::backend::SqlxMultiDbBackend;
+use portia_sql::engine::{EngineError, FogOfWarPageMetadata, SqlRow};
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
 use super::ddl_shared::{

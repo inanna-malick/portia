@@ -1,12 +1,12 @@
 //! Dimension 4 (`MultiTableFkGraphDungeon`) generator and coalgebraic FK subtree verification.
 
 use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
-use portia_nursery::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
+use crate::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::SqlxMultiDbBackend;
-use crate::engine::EngineError;
+use portia_sql::backend::SqlxMultiDbBackend;
+use portia_sql::engine::EngineError;
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
 use super::ddl_shared::{
@@ -143,13 +143,13 @@ impl MultiTableFkGraphDungeonInstance {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 
-    /// Inspect the live SQLite schema via [`crate::relational_ast::RelationalSchemaGraph`] and
+    /// Inspect the live SQLite schema via [`portia_sql::relational_ast::RelationalSchemaGraph`] and
     /// verify the multi-hop foreign-key dependency subtree rooted at `chain_tables[0]`.
     pub fn verify_fk_subtree_via_hylo(
         &self,
         conn: &SqlxMultiDbBackend,
     ) -> Result<(portia_core::hylo::RoseTree<String>, usize), EngineError> {
-        let graph = crate::relational_ast::RelationalSchemaGraph::inspect_from_connection(conn)?;
+        let graph = portia_sql::relational_ast::RelationalSchemaGraph::inspect_from_connection(conn)?;
         let root_table = self
             .chain_tables
             .first()

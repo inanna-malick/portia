@@ -8,8 +8,8 @@
 //! results between the true `FOREIGN KEY` join and every decoy column (**Self-Diagnosing Mutant Oracle**).
 
 pub use super::opaque_gibberish_eval::arb_opaque_gibberish_dungeon_spec;
-use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::EngineError;
+use portia_sql::backend::{SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::EngineError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

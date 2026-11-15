@@ -2,7 +2,7 @@
 //! mirrors, topic-switch tables, and domain-noun homonym tables.
 
 use portia_core::domain::{LockState, PolicyState};
-use portia_nursery::nursery_scenario::UnifiedScenarioTrapModifier;
+use crate::nursery_scenario::UnifiedScenarioTrapModifier;
 
 use super::super::schema_gen::append_shared_fk_chain_and_distractors_ddl;
 use super::primary_ddl::PrimaryTableRowFormatter;

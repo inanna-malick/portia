@@ -124,10 +124,17 @@ fn write_test_capture_json(path: &Path) {
         rows.push(r.into_iter().map(quantize_f64_to_bf16_f64).collect());
     }
 
+    let residuals: Vec<Vec<f64>> = rows
+        .iter()
+        .map(|r| r.iter().map(|&v| quantize_f64_to_bf16_f64(v * 4.0)).collect())
+        .collect();
     let spec = serde_json::json!({
         "status": "activations",
         "activations": {
             "22": rows
+        },
+        "residuals": {
+            "22": residuals
         },
         "row_states": row_states,
     });
@@ -587,7 +594,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     );
     assert_eq!(
         prov.bisim.residual_source,
-        ResidualSource::ScaledPreMlp725xFallback
+        ResidualSource::ObservedResiduals
     );
     assert_eq!(prov.active_modes.len(), 6);
     assert_eq!(prov.regime_source, RegimeSource::CanonicalPocketRegimeDsl);
@@ -669,7 +676,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     assert!(ro_prov.bisim.max_negative_swiglu_leak_l2 < 0.05);
     assert_eq!(
         ro_prov.bisim.residual_source,
-        ResidualSource::ScaledPreMlp725xFallback
+        ResidualSource::ObservedResiduals
     );
     assert_eq!(
         ro_prov.matched_steward_columns,

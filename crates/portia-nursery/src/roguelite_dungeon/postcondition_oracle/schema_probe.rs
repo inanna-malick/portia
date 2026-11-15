@@ -3,10 +3,10 @@
 use portia_core::{CanonicalSqlType, Mode, TableSchema};
 use sqlx::{Row, TypeInfo, ValueRef};
 
-use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::EngineError;
-use crate::grammar_trie::inspect_all_table_schemas;
-use crate::relational_ast::RelationalSchemaGraph;
+use portia_sql::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::EngineError;
+use portia_sql::grammar_trie::inspect_all_table_schemas;
+use portia_sql::relational_ast::RelationalSchemaGraph;
 
 fn has_text_affinity(col_type: CanonicalSqlType) -> bool {
     matches!(col_type, CanonicalSqlType::Text | CanonicalSqlType::Json | CanonicalSqlType::Timestamp)
@@ -75,7 +75,7 @@ pub(super) fn inspect_ordered_schemas_and_graph(
     conn: &SqlxMultiDbBackend,
 ) -> Result<(Vec<TableSchema>, RelationalSchemaGraph), EngineError> {
     let rowid_order: Vec<String> = match conn.pool() {
-        LiveSqlxPool::Sqlite(pool) => conn.runtime.block_on(
+        LiveSqlxPool::Sqlite(pool) => conn.block_on(
             sqlx::query_scalar(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid ASC;",
             )
@@ -118,7 +118,6 @@ pub(super) fn sample_sql_cell(conn: &SqlxMultiDbBackend, query: &str) -> Option<
     match conn.pool() {
         LiveSqlxPool::Sqlite(pool) => {
             let row = conn
-                .runtime
                 .block_on(sqlx::query(query).fetch_optional(pool))
                 .ok()??;
             let raw = row.try_get_raw(0).ok()?;

@@ -3,8 +3,8 @@ use portia_core::StewardAuthState;
 use proptest::prelude::*;
 
 use super::*;
-use crate::backend::SqlQueryBudget;
-use crate::engine::{list_sqlite_user_tables, PageContinuation, SqlWriteOp};
+use portia_sql::backend::SqlQueryBudget;
+use portia_sql::engine::{list_sqlite_user_tables, PageContinuation, SqlWriteOp};
 
 #[test]
 fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote_trap() {

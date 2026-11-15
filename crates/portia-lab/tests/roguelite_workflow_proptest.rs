@@ -83,7 +83,7 @@ proptest! {
             .fk_chain_depth
             .clamp(1, bounded_vec.schema_graph_topology);
 
-        let spec = portia_sql::roguelite_dungeon::UnifiedSqlScenarioSpec::from_stress_vector(
+        let spec = portia_nursery::roguelite_dungeon::UnifiedSqlScenarioSpec::from_stress_vector(
             bounded_vec,
             seed,
         );

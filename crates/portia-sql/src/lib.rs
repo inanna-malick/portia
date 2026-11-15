@@ -1,12 +1,11 @@
 //! `portia-sql` — Unified Multi-Database Relational Lens (`SqlxMultiDbBackend` ⊥ `EpistemicOracle`),
 //! VDBE `EXPLAIN` & Steward Multiset Provenance, Shadow Relational Diffing,
-//! `sqlparser::ast` Validation, & `proptest` Roguelite World Synthesis.
+//! & `sqlparser::ast` Validation.
 
 pub mod backend;
 pub mod engine;
 pub mod grammar_trie;
 pub mod relational_ast;
-pub mod roguelite_dungeon;
 pub mod schema_normalizer;
 pub mod v2_pointer_bridge;
 

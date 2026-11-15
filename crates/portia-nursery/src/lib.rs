@@ -6,6 +6,7 @@
 //! wire-protocol and single-pen relay kernel.
 
 pub mod nursery_scenario;
+pub mod roguelite_dungeon;
 pub mod roguelite_lattice;
 pub mod sql_matrix;
 pub mod rust_ast_lens;

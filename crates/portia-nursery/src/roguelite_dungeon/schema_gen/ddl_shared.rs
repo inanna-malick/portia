@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::{
+use portia_sql::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::{
     ColumnRef, EngineError, FogOfWarPageMetadata, PageContinuation, SqlRow, SqlValue,
 };
-use crate::grammar_trie::inspect_all_table_schemas;
+use portia_sql::grammar_trie::inspect_all_table_schemas;
 
 use super::fk_graph::FkEdgeAction;
 
@@ -245,7 +245,7 @@ pub(super) fn query_rows_with_authorizer(
     };
 
     let explain_sql = format!("EXPLAIN {sql}");
-    conn.runtime.block_on(async {
+    conn.block_on(async {
         let roots: Vec<(i64, String)> = sqlx::query_as(
             "SELECT rootpage, tbl_name FROM sqlite_master WHERE rootpage > 0 AND tbl_name NOT LIKE 'sqlite_%'",
         )

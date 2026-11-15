@@ -1,10 +1,10 @@
 //! Canonical reference SQL synthesis and candidate result-set comparison.
 
-use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
+use crate::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::{EngineError, SqlRow, SqlValue};
+use portia_sql::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::{EngineError, SqlRow, SqlValue};
 
 use super::schema_probe::{
     discover_join_plan, discover_table_column_roles, inspect_ordered_schemas_and_graph,
@@ -18,7 +18,7 @@ fn execute_readonly_query_rows(
 ) -> Result<Vec<SqlRow>, EngineError> {
     match db.pool() {
         LiveSqlxPool::Sqlite(pool) => {
-            let rows = db.runtime.block_on(sqlx::query(sql).fetch_all(pool))?;
+            let rows = db.block_on(sqlx::query(sql).fetch_all(pool))?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut map = SqlRow::new();

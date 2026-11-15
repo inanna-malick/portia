@@ -1,12 +1,12 @@
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use portia_core::StewardAuthState;
-use portia_nursery::roguelite_lattice::{
+use crate::roguelite_lattice::{
     PolicyLockSurfaceIso, PrimaryKeyIsomorphism, RogueliteStressVector,
 };
 
 use super::*;
-use crate::backend::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::SqlWriteOp;
+use portia_sql::backend::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::SqlWriteOp;
 
 #[test]
 fn unified_sql_scenario_compiles_stress_vector_and_seeds_memory_and_file_sqlite() {

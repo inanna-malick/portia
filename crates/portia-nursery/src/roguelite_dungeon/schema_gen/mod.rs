@@ -1,5 +1,5 @@
 //! Roguelite SQL Dungeon Schema & Preset Generators (`RowHaystackDungeon`, `WideTableDungeon`,
-//! `MultiTableFkGraphDungeon`) running directly against [`crate::SqlxMultiDbBackend`].
+//! `MultiTableFkGraphDungeon`) running directly against [`portia_sql::SqlxMultiDbBackend`].
 
 mod ddl_shared;
 mod fk_graph;

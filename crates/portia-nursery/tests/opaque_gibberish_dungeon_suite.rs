@@ -1,4 +1,4 @@
-//! Property-test suite for `portia_sql::roguelite_dungeon::opaque_gibberish` (`<= 350` LOC):
+//! Property-test suite for `portia_nursery::roguelite_dungeon::opaque_gibberish` (`<= 350` LOC):
 //! verifies pairwise mutant-sum separation, `RelationalSchemaGraph` foreign-key recovery across
 //! both `TableConstraint` and `InlineColumnReferences` DDL styles, `llguidance` grammar acceptance
 //! of all `N` same-type columns (proving grammar alone cannot solve FK selection!), and `v2`
@@ -10,7 +10,7 @@ use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
-use portia_sql::roguelite_dungeon::{arb_opaque_gibberish_dungeon_spec, OpaqueGibberishVerdict};
+use portia_nursery::roguelite_dungeon::{arb_opaque_gibberish_dungeon_spec, OpaqueGibberishVerdict};
 use portia_sql::v2_pointer_bridge::{
     build_relational_schema_pointer_program, SqlPointerBridgeConfig,
 };

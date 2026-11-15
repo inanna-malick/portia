@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use portia_core::domain::{BiasedScaleBand, LockState, PolicyState};
-use portia_nursery::nursery_scenario::{
+use crate::nursery_scenario::{
     build_default_steward_agenda, DomainSkin, UnifiedScenarioTrapModifier,
 };
-use portia_nursery::roguelite_lattice::{
+use crate::roguelite_lattice::{
     roguelite_stress_vector_strategy, CompoundPolicyMatrix, IdentifierSwarm, IntentTrajectoryKind,
     PolicyLockSurfaceIso, PrimaryKeyIsomorphism, RogueliteStressVector, StewardAgendaStep,
     WavePermutation,
@@ -14,8 +14,8 @@ use portia_nursery::roguelite_lattice::{
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{DbTarget, SqlxMultiDbBackend};
-use crate::engine::EngineError;
+use portia_sql::backend::{DbTarget, SqlxMultiDbBackend};
+use portia_sql::engine::EngineError;
 
 use super::super::postcondition_oracle::sql_tokens_reference_identifier;
 use super::super::schema_gen::{open_seeded_in_memory_connection, FkEdgeAction};

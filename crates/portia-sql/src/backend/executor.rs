@@ -116,6 +116,8 @@ impl SqlxMultiDbBackend {
     #[must_use]
     pub const fn pool(&self) -> &LiveSqlxPool { &self.pool }
 
+    pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output { self.runtime.block_on(fut) }
+
     pub fn sqlite_data_version(&self) -> Option<i64> {
         let LiveSqlxPool::Sqlite(pool) = &self.pool else { return None };
         self.runtime.block_on(sqlx::query_scalar("PRAGMA data_version").fetch_one(pool)).ok()
@@ -300,7 +302,7 @@ impl SqlxMultiDbBackend {
                     match run_mysql_write(&mut tx, &args).await { Ok(n) => { tx.commit().await?; n } Err(e) => { let _ = tx.rollback().await; return Err(e); } }
                 }
             };
-            Ok(GuardedWriteOutcome { target_table: stmt_ref.to_wire_target(), write_op: parsed_op, rows_affected })
+            Ok(GuardedWriteOutcome { target_table: stmt_ref.to_wire_target(), write_op: parsed_op, rows_affected, mutated_tables: std::collections::BTreeSet::new() })
         })
     }
 }

@@ -1,12 +1,12 @@
 //! Dimension 3 (`WideTableDungeon`) generator and column-projection authorizer comparison.
 
 use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
-use portia_nursery::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
+use crate::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::SqlxMultiDbBackend;
-use crate::engine::EngineError;
+use portia_sql::backend::SqlxMultiDbBackend;
+use portia_sql::engine::EngineError;
 
 use super::super::seed_builder::UnifiedSqlScenarioSpec;
 use super::ddl_shared::{

@@ -5,8 +5,8 @@ use super::opaque_gibberish::{
     ForeignKeyDdlStyle, GibberishDialect, OpaqueGibberishDungeonInstance,
     OpaqueGibberishDungeonSpec, OpaqueGibberishVerdict,
 };
-use crate::backend::{SqlQueryBudget, SqlxMultiDbBackend};
-use crate::engine::EngineError;
+use portia_sql::backend::{SqlQueryBudget, SqlxMultiDbBackend};
+use portia_sql::engine::EngineError;
 use proptest::prelude::*;
 
 impl OpaqueGibberishDungeonInstance {

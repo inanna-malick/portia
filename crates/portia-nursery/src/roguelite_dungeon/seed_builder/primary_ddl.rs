@@ -1,8 +1,8 @@
 //! Primary-table schema layout, surface-isomorphism DDL, and batched haystack row synthesis.
 
 use portia_core::domain::{LockState, PolicyState};
-use portia_nursery::nursery_scenario::UnifiedScenarioTrapModifier;
-use portia_nursery::roguelite_lattice::{
+use crate::nursery_scenario::UnifiedScenarioTrapModifier;
+use crate::roguelite_lattice::{
     generate_compound_policy_matrix, generate_identifier_swarm, PolicyLockSurfaceIso,
     PrimaryKeyIsomorphism,
 };

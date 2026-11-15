@@ -9,7 +9,7 @@ use std::path::PathBuf;
 fn live_gpu_roguelite_stress_limits() {
     use portia_core::domain::{CollisionLocus, LockState, NeedleDepth, PolicyState};
     use portia_nursery::roguelite_lattice::RogueliteStressVector;
-    use portia_sql::roguelite_dungeon::{
+    use portia_nursery::roguelite_dungeon::{
         FkEdgeAction, RowHaystackDungeonSpec, UnifiedSqlScenarioSpec, WideTableDungeonSpec,
     };
 
@@ -852,7 +852,7 @@ fn live_gpu_roguelite_stress_limits() {
                     .find(|e| e.mode == Mode::Read)
                     .map(|e| e.payload.clone())
                     .unwrap_or_default();
-                let eval = portia_sql::roguelite_dungeon::evaluate_candidate_query_against_reference(
+                let eval = portia_nursery::roguelite_dungeon::evaluate_candidate_query_against_reference(
                     &conn,
                     &sql_payload,
                     shape,

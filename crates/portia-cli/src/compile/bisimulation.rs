@@ -74,12 +74,13 @@ pub fn verify_wire_cartridge_bisimulation(
     // (canonical synthetic coordinate check, or the declared readout basis when it is
     // distinguishable), and `ModeDecodeAudit` keeps `matches <= checked` by construction.
     let (mut decode_matches, mut decode_checked) = (0usize, 0usize);
-    let mut all_layers_have_observed_residuals = true;
 
     for spec in obligations {
         let layer_idx = LayerIndex::new(spec.layer);
         if !capture.has_observed_residuals(layer_idx) {
-            all_layers_have_observed_residuals = false;
+            bail!(
+                "verify_wire_cartridge_bisimulation requires observed pre-RMSNorm `residuals` at layer {layer_idx}"
+            );
         }
         if spec.v_target.len() != d {
             bail!(
@@ -303,11 +304,7 @@ pub fn verify_wire_cartridge_bisimulation(
         && max_negative_gate_pre_silu <= RAW_NEGATIVE_GATE_CEILING
         && max_negative_swiglu_leak_l2 < 0.25;
 
-    let residual_source = if all_layers_have_observed_residuals {
-        ResidualSource::ObservedResiduals
-    } else {
-        ResidualSource::ScaledPreMlp725xFallback
-    };
+    let residual_source = ResidualSource::ObservedResiduals;
 
     let receipt = WireBisimulationReceipt {
         total_leaves_verified: obligations.len(),

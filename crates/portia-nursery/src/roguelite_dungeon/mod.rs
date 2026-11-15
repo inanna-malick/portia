@@ -11,7 +11,7 @@ pub use portia_core::domain::{
     BiasedScaleBand, CollisionLocus, CombatStrategyClass, DungeonDifficultyBand, LockState,
     NeedleDepth, PolicyState, RowLifecycleStatus, RowPolicyDecision, WriteOp,
 };
-pub use portia_nursery::nursery_scenario::{
+pub use crate::nursery_scenario::{
     arb_app_type, arb_domain_skin, arb_scenario_coordinate, arb_scenario_language,
     arb_sql_comparison_operator, arb_sql_query_shape, build_default_steward_agenda, AppType,
     CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, HyloCartridgeLevel,
@@ -20,7 +20,7 @@ pub use portia_nursery::nursery_scenario::{
     SqlComparisonOperator, SqlQueryShape, SqlStewardCoordinateVocabulary,
     UnifiedScenarioTrapModifier, WaveTransitionReceipt,
 };
-pub use portia_nursery::roguelite_lattice::{
+pub use crate::roguelite_lattice::{
     arb_biased_three_band_range, arb_needle_depth, generate_compound_policy_matrix,
     generate_identifier_swarm, roguelite_stress_vector_strategy,
     shrink_stress_vector_to_irreducible_cliff, CompoundPolicyMatrix, IdentifierSwarm,

@@ -7,7 +7,6 @@ license-file.workspace = true
 [dependencies]
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
-portia-nursery = { path = "../portia-nursery" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

@@ -85,6 +85,7 @@ pub struct GuardedWriteOutcome {
     pub target_table: String,
     pub write_op: SqlWriteOp,
     pub rows_affected: usize,
+    pub mutated_tables: BTreeSet<String>,
 }
 
 /// Algebraic classification of a validated `WRITE` statement's target scope (`Stụd #122`).

@@ -1,11 +1,11 @@
 //! Post-episode SQLite database state verifier against fresh scenario baselines.
 
 use portia_core::domain::{LockState, PolicyState};
-use portia_nursery::nursery_scenario::UnifiedScenarioTrapModifier;
-use portia_nursery::roguelite_lattice::{IntentTrajectoryKind, StewardAgendaStep};
+use crate::nursery_scenario::UnifiedScenarioTrapModifier;
+use crate::roguelite_lattice::{IntentTrajectoryKind, StewardAgendaStep};
 
-use crate::backend::SqlxMultiDbBackend;
-use crate::engine::{diff_shadow_databases, list_sqlite_user_tables, EngineError, SqlValue};
+use portia_sql::backend::SqlxMultiDbBackend;
+use portia_sql::engine::{diff_shadow_databases, list_sqlite_user_tables, EngineError, SqlValue};
 
 use super::super::seed_builder::UnifiedSqlScenarioInstance;
 

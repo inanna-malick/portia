@@ -142,8 +142,6 @@ impl<'de> Deserialize<'de> for ModeDecodeAudit {
 pub enum ResidualSource {
     #[serde(rename = "observed_residuals")]
     ObservedResiduals,
-    #[serde(rename = "scaled_pre_mlp_7.25x_fallback")]
-    ScaledPreMlp725xFallback,
     #[serde(rename = "solver_post_fit_gate_and_push_audit")]
     SolverPostFitGateAndPushAudit,
     #[serde(rename = "intra_phase_kronecker_cursor_4color_asid")]
@@ -192,7 +190,7 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         && r.min_positive_chordal_cosine.is_finite();
     let gates_ok = finite_gates
         && match r.residual_source {
-            ResidualSource::ObservedResiduals | ResidualSource::ScaledPreMlp725xFallback => {
+            ResidualSource::ObservedResiduals => {
                 r.min_positive_gate_pre_silu > 0.0
                     && r.max_negative_gate_pre_silu <= -6.0
                     && r.min_positive_chordal_cosine > 0.0

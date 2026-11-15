@@ -1,12 +1,12 @@
 //! Tokenizer-based SQL query-shape syntax verification and evaluation receipts.
 
-use portia_nursery::nursery_scenario::SqlQueryShape;
+use crate::nursery_scenario::SqlQueryShape;
 use serde::{Deserialize, Serialize};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::engine::SqlRow;
-use crate::grammar_trie::{
+use portia_sql::engine::SqlRow;
+use portia_sql::grammar_trie::{
     inspect_top_level_sql_clauses, SqlQuoteBalance, SqlSelectProjectionShape, SqlStatementVerb,
     SqlWhereClauseShape,
 };

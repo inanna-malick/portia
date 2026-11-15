@@ -1,12 +1,12 @@
-use portia_nursery::nursery_scenario::{
+use crate::nursery_scenario::{
     arb_sql_comparison_operator, arb_sql_query_shape, SqlComparisonOperator, SqlQueryShape,
     UnifiedScenarioTrapModifier,
 };
-use portia_nursery::roguelite_lattice::RogueliteStressVector;
+use crate::roguelite_lattice::RogueliteStressVector;
 use proptest::prelude::*;
 
 use super::*;
-use crate::backend::{DbTarget, SqlxMultiDbBackend};
+use portia_sql::backend::{DbTarget, SqlxMultiDbBackend};
 use crate::roguelite_dungeon::schema_gen::{FkEdgeAction, MultiTableFkGraphDungeonSpec};
 use crate::roguelite_dungeon::seed_builder::{
     arb_unified_sql_scenario_spec, UnifiedSqlScenarioSpec,

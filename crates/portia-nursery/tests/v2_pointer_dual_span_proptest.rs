@@ -10,7 +10,7 @@ use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_core::pocket_dsl::RegimeExpr;
 use portia_sql::relational_ast::RelationalSchemaGraph;
-use portia_sql::roguelite_dungeon::arb_opaque_gibberish_dungeon_spec;
+use portia_nursery::roguelite_dungeon::arb_opaque_gibberish_dungeon_spec;
 use portia_sql::v2_pointer_bridge::{
     build_dual_span_plan_and_sql_pointer_program, synthesize_fk_passthrough_query_delta,
     SqlPointerBridgeConfig,
