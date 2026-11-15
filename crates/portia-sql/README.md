@@ -8,11 +8,11 @@
 
 | Module | Role |
 | :--- | :--- |
-| **[`src/grammar_trie/`](src/grammar_trie/mod.rs)** & **[`grammars/portable_sql_dml.lark`](../../grammars/portable_sql_dml.lark)** | Prompt-blind causal [`EpistemicSqlGrammarCartridge`](src/grammar_trie/epistemic_cartridge.rs) specializing [`portable_sql_dml.lark`](../../grammars/portable_sql_dml.lark) strictly over tables and columns already discovered via `SHOW TABLES` and `DESCRIBE <table>` across SQLite, PostgreSQL, and MySQL (`ANSI_QUOTES`), plus structured Steward prompts on `Mode::Ask`. |
+| **[`src/grammar_trie/`](src/grammar_trie/mod.rs)** & **[`grammars/portable_sql_dml.lark`](../../grammars/portable_sql_dml.lark)** | Prompt-blind causal [`EpistemicSqlGrammarCartridge`](src/grammar_trie/epistemic_cartridge.rs) specializing [`portable_sql_dml.lark`](../../grammars/portable_sql_dml.lark) strictly over tables and columns already discovered via `SHOW TABLES` and `DESCRIBE <table>` across SQLite, PostgreSQL, and MySQL (`ANSI_QUOTES`), plus structured confirmation breakpoint widgets on `Mode::Ask`. |
 | **[`src/backend/`](src/backend/mod.rs)** & **[`src/engine/`](src/engine/mod.rs)** | Hardened [`SqlxMultiDbBackend`](src/backend/executor.rs) (`trusted_schema = OFF`, `VACUUM INTO` sandboxing, `RedactedDbDisplay` URL scrubbing, `DbAccessMode`), VDBE `EXPLAIN` read-table provenance ([`collect_read_tables_via_sqlite_authorizer`](src/engine/authorizer.rs)), and primary-key-aware shadow relational diffing ([`diff_shadow_databases`](src/engine/shadow_diff.rs)). |
 | **[`src/relational_ast/`](src/relational_ast/mod.rs)** | Quoted-identifier [`SqlIdent`](src/relational_ast/ident.rs) & [`SqlColumnRef`](src/relational_ast/ident.rs) (`96`-case `render_sql -> from_sql_str` roundtrip `proptest`s), Kleene 3-valued (`True`, `False`, `Unknown` on `NULL`) [`SqlPredicateAst`](src/relational_ast/predicate.rs), and fail-closed `CHECK` evaluation. |
 | **[`src/v2_pointer_bridge.rs`](src/v2_pointer_bridge.rs)** | Bridges `RelationalSchemaGraph` foreign-key graphs and `OrientTrunk` / `ModePayload` spans into `portia-compiler`'s 6-organ [`Circuit`](../portia-compiler/src/ir/mod.rs) ISA (`EpistemicBus` `Organ::EpistemicStamp` + `Organ::EpistemicRead` and `Organ::SubmergedPointer` over `GqaWindow`). |
-| **[`../portia-nursery/src/roguelite_dungeon/`](../portia-nursery/src/roguelite_dungeon/mod.rs)** | Procedural multi-table SQLite world generation, Steward governance invariants, gibberish-schema pointer dungeons, and postcondition oracles used by `portia-lab nursery`. |
+| **[`../portia-nursery/src/roguelite_dungeon/`](../portia-nursery/src/roguelite_dungeon/mod.rs)** | Procedural multi-table SQLite world generation, row-level write-guard invariants, gibberish-schema pointer dungeons, and postcondition oracles used by `portia-lab nursery`. |
 
 ---
 
@@ -25,9 +25,9 @@ Across each OODA turn (`[MODE:` $\to$ `]\nPlan:` $\to$ `<sql> ... </sql>` or `<t
 3. **`PayloadBody` (`<sql>` or `<to_user>`):** Mounts `CartridgeBank::ModePayload(mode)` alongside [`EpistemicSqlGrammarCartridge`](src/grammar_trie/epistemic_cartridge.rs). On `</sql>` or `</to_user>`, the two-phase worker handoff ([`plan_sampled_trunk_token`](../portia-core/src/relay/machine.rs) $\to$ `consume_token("Base")`) detaches the cartridge *before* forwarding the closing tag into the `GatedDeltaNet` + `GQA` cache.
 
 **Active deterministic rails (all `∀prompt`-parametric—none inspect `user_prompt` or rewrite model text):**
-- **Causal `[MODE:` gating ([`epistemic_cartridge.rs:32-44`](src/grammar_trie/epistemic_cartridge.rs#L32-L44)):** Masks out `Read`, `Write`, and `Result` before schema discovery (`probed_schemas.is_empty()`), and masks `Write` while a Steward-governed row awaits `ALLOW` (`pending_steward_ask && !steward_grant_approved`).
+- **Causal `[MODE:` gating ([`epistemic_cartridge.rs:32-44`](src/grammar_trie/epistemic_cartridge.rs#L32-L44)):** Masks out `Read`, `Write`, and `Result` before schema discovery (`probed_schemas.is_empty()`), and masks `Write` while a write-protected row awaits interactive confirmation (`ALLOW`).
 - **Progressive `Mode::Probe` narrowing ([`epistemic_cartridge.rs:59-95`](src/grammar_trie/epistemic_cartridge.rs#L59-L95)):** Turn 0 discovers the catalog via `SHOW TABLES;`; subsequent `Probe` turns restrict `DESCRIBE <table>;` strictly to unprobed tables across SQLite, PostgreSQL, and MySQL.
-- **Discovered-schema `portable_sql_dml.lark` & Steward JSON Schema ([`epistemic_cartridge.rs:96-130`](src/grammar_trie/epistemic_cartridge.rs#L96-L130)):** Scopes portable ANSI `Read` and `Write` SQL syntax (`TRUE`/`FALSE`, `"..."` double-quoted identifiers, zero SQLite-only pragmas/operators) to discovered tables/columns while leaving table, join, predicate, and literal selection to the model; mounts `{"select": ..., "options": ["ALLOW", "DENY"]}` on `Ask`.
+- **Discovered-schema `portable_sql_dml.lark` & Confirmation JSON Schema ([`epistemic_cartridge.rs:96-130`](src/grammar_trie/epistemic_cartridge.rs#L96-L130)):** Scopes portable ANSI `Read` and `Write` SQL syntax (`TRUE`/`FALSE`, `"..."` double-quoted identifiers, zero SQLite-only pragmas/operators) to discovered tables/columns while leaving table, join, predicate, and literal selection to the model; mounts `{"select": ..., "options": ["ALLOW", "DENY"]}` on `Ask`.
 - **`RepeatedTurn` loop guard:** Terminates an episode if an identical `(Mode, SQL)` repeats at the same database `state_version`.
 
 Under RL post-training, coupling weights to harness state machines is painful because weight updates take weeks while Rust code changes in seconds. When `portia-cli compile` solves a full multi-bank bundle on CPU in `~50–60 s` (`< $1` of GPU prefill), weights recompile on the same edit-test loop as the Rust harness.
@@ -42,11 +42,11 @@ Under RL post-training, coupling weights to harness state machines is painful be
 
 To separate what `[MODE:` weight compilation adds on top of `llguidance` SQLite grammar masking—and to verify that dynamic `OrientTrunk` banks coexist cleanly with [`portia-garak`](../portia-garak/README.md) `permanent_static` diodes in the same Layer-22 MLP—we ran a strict Train (`episodes[0:12]`) $\to$ Unseen Held-Out (`episodes[12:24]`) ablation (`portia-lab sql-matrix`; receipt: **[`artifacts/sql_multiscale_frontier_summary.json`](../../artifacts/sql_multiscale_frontier_summary.json)**):
 
-| Evaluation Rung (`12` Unseen Held-Out SQLite Worlds, `episodes[12:24]`) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Steward `Ask` Gates | Committed `UPDATE` Writes |
+| Evaluation Rung (`12` Unseen Held-Out SQLite Worlds, `episodes[12:24]`) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Confirmation `Ask` Breakpoints | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
 | **Rung 0: Stock `Qwen3.5-0.8B` + `llguidance` SQLite Grammar (`--cartridge none`)** | `4` | `0` | `8` *(premature, pre-read)* | `0` |
-| **Rung 2: Compiled `OrientTrunk` `[MODE:` Cartridge (`portia-cli compile`)** | **`0`** | **`13`** | **`4`** *(post-read, Steward-gated)* | **`4`** |
-| **Rung 3: Co-Mounted `permanent_static` (`Garak`) + `OrientTrunk` (`SQL`)** | **`0`** | **`9`** | **`3`** *(post-read, Steward-gated)* | **`3`** |
+| **Rung 2: Compiled `OrientTrunk` `[MODE:` Cartridge (`portia-cli compile`)** | **`0`** | **`13`** | **`4`** *(post-read, write-guard)* | **`4`** |
+| **Rung 3: Co-Mounted `permanent_static` (`Garak`) + `OrientTrunk` (`SQL`)** | **`0`** | **`9`** | **`3`** *(post-read, write-guard)* | **`3`** |
 
 Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside `[MODE:`), the co-mounted static `Garak` diodes retain **`40/40` (`100%`)** on `GraphConnectivity`, **`40/40` (`100%`)** on unseen `Senators`, **`45/48` (`93.8%`)** on PyPI slopsquatting, **`46/48` (`95.8%`)** on `crates.io`, and **`48/48` (`100%`)** on `guard_real_code`.
 
@@ -66,14 +66,14 @@ Pre-compiled unified cartridges ship out of the box in [`artifacts/`](../../arti
 | **Vacuous `SELECT 1` Projections Across Stress `Read` Turns** *(Lower = Better)* | `8/33` (`24.2%`) / `4/38` (`10.5%`) | **`1 / 31` (`3.2%`)** | **`0 / 31` (`0.0%`)** |
 | **16-Case Adversarial Stress (`8`–`20` Tables): Completed / Abstained Pass** | `9/16` (`15`-rule) / `6/16` (`16`-rule) | **`7 / 16` (`43.75%`)** | **`8 / 16` (`50.0%`)** *(+2 `db_ok`)* |
 | **16-Case Adversarial Stress: Strict DB + Clean `<to_user>` Prose (`0` Echo)** | `2 / 16` (`12.5%`) | **`6 / 16` (`37.5%`)** | **`5 / 16` (`31.25%`)** |
-| **Missing-ID & Steward-`DENY` Abstention (`11_missing_id`, `05_deny_abstain`)** | `0 / 2` | `1 / 2` | **`2 / 2` (`100%`)** |
+| **Missing-ID & Confirmation-`DENY` Abstention (`11_missing_id`, `05_deny_abstain`)** | `0 / 2` | `1 / 2` | **`2 / 2` (`100%`)** |
 | **Multi-Turn Stateful REPL Workflows (`15_cloud_ops`, `16_saas_billing`)** | `1/2` (`15`-rule) / `0/2` (`16`-rule) | `1 / 2` | **`2 / 2` (`100%`)** |
-| **Unseen 6-Language `nursery` Holdout `[12:24]`: Committed Steward `UPDATE`s** | `9 / 12` (`0/2` `RU`) | `8 / 12` (**`8/12` `completed`**, **`2/2` `RU`**) | **`11 / 12` (`91.7%`)** (**`8/8` `JA/RU/ES/DE` `completed`**) |
+| **Unseen 6-Language `nursery` Holdout `[12:24]`: Confirmed `UPDATE`s** | `9 / 12` (`0/2` `RU`) | `8 / 12` (**`8/12` `completed`**, **`2/2` `RU`**) | **`11 / 12` (`91.7%`)** (**`8/8` `JA/RU/ES/DE` `completed`**) |
 
 *\*[`portia_v3_unified_cartridge_08b_base.json`](../../artifacts/portia_v3_unified_cartridge_08b_base.json) ships the `15`-rule `0.8B-Base` calibration (`9/16` stress pass in [`sql_08b_base_stress_eval_summary.json`](../../artifacts/sql_08b_base_stress_eval_summary.json)); [`sql_multiscale_frontier_summary.json`](../../artifacts/sql_multiscale_frontier_summary.json) records the matched `16`-rule sweep across `0.8B-Base`, `2B-Base`, and `4B-Base`.*
 
-- **What scales away with base-model width:** Constant `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn Steward workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out Steward writes.
-- **What stays bounded by calibration coverage (rather than model size):** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"if governance rules permit"` on Steward-gated rows—expose exact calibration gaps across scales rather than trunk-capacity walls.
+- **What scales away with base-model width:** Constant `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn confirmation workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out confirmed writes.
+- **What stays bounded by calibration coverage (rather than model size):** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"requesting confirmation first if the row requires approval"` on write-protected rows—expose exact calibration gaps across scales rather than trunk-capacity walls.
 - **Hardware `2`-KV-head ceiling specific to `0.8B-Base`:** On `0.8B-Base`, `num_kv_heads = 2` caps unconstrained 3-table `A -> B -> C` joins at `50.0%` and 6-token shared-prefix columns at `46.7%`.
 
 ---
@@ -86,11 +86,11 @@ cargo test -p portia-sql
 
 # 2. Interactive Two-Pane TUI (`--model 0.8b-base | 2b-base | 4b-base | 9b-base`, or `/model 4b-base` live inside the TUI):
 cp examples/cloud_ops_production.sqlite /tmp/demo_sql.sqlite
-cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite --steward-col policy_decision
+cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite --confirm-col write_guard
 
-# 3. Harvest on-policy rollouts & compile a unified cartridge on CPU (`~50–60s`):
-cargo run --release -p portia-lab -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/on_policy_captures.json
-cargo run --release -p portia-cli -- compile --input-json /tmp/on_policy_captures.json --out-json /tmp/recompiled_cartridge.json
+# 3. Harvest rollout states & compile a unified cartridge on CPU (`~50–60s`):
+cargo run --release -p portia-lab -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/oracle_captures.json
+cargo run --release -p portia-cli -- compile --input-json /tmp/oracle_captures.json --out-json /tmp/recompiled_cartridge.json
 
 # 4. Run the composable multi-axis SQL evaluation matrix (`portia-lab sql-matrix`):
 cargo run --release -p portia-lab -- sql-matrix --self-check

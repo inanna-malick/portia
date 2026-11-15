@@ -23,7 +23,7 @@ fn cli_batch_subcommand_reuses_single_warm_worker_across_multiple_sqlite_databas
             SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_b.clone()), false).unwrap();
         backend_b
             .execute_raw_setup(
-                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT, steward_lock TEXT);
+                "CREATE TABLE jobs (id INTEGER PRIMARY KEY, status TEXT, write_guard TEXT);
                  INSERT INTO jobs VALUES (7, 'pending', 'ASK');",
             )
             .unwrap();
@@ -42,8 +42,8 @@ turns = [
     [(18104, " READ"), (60, "]"), (1002, "Read sensor 1.\n"), (2002, "SELECT id, reading FROM sensors WHERE id = 1;"), (198, "\n</sql>")],
     [(27604, " RESULT"), (60, "]"), (1003, "Report sensor.\n"), (2003, '{"sensor_id": 1, "reading": 42}'), (198, "\n</to_user>")],
     [(5140, " PROBE"), (60, "]"), (1004, "Probe beta.\n"), (2004, "DESCRIBE jobs;"), (198, "\n</sql>")],
-    [(18104, " READ"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status, steward_lock FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
-    [(5574, " ASK"), (60, "]"), (1006, "Request steward approval.\n"), (2006, "Approve updating job 7 status to done?"), (198, "\n</to_user>")],
+    [(18104, " READ"), (60, "]"), (1005, "Read job 7.\n"), (2005, "SELECT id, status, write_guard FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
+    [(5574, " ASK"), (60, "]"), (1006, "Request write confirmation.\n"), (2006, "Approve updating job 7 status to done?"), (198, "\n</to_user>")],
     [(37272, " WRITE"), (60, "]"), (1007, "Update job 7.\n"), (2007, "UPDATE jobs SET status = 'done' WHERE id = 7;"), (198, "\n</sql>")],
     [(18104, " READ"), (60, "]"), (1008, "Verify job 7.\n"), (2008, "SELECT id, status FROM jobs WHERE id = 7;"), (198, "\n</sql>")],
     [(27604, " RESULT"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"job_id": 7, "status": "done"}'), (198, "\n</to_user>")],
@@ -86,7 +86,7 @@ with open(rpc_path, "a") as rf:
         "db": db_b,
         "prompt": "Mark job 7 done.",
         "read_only": false,
-        "steward_columns": ["jobs.steward_lock"],
+        "confirm_columns": ["jobs.write_guard"],
         "ask_reply": "ALLOW",
         "trace_jsonl": trace_b,
     });

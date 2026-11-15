@@ -29,14 +29,14 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
         5,
     )
     .unwrap()
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_steward_policy_columns(["write_guard"]);
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_confirm_guard_columns(["write_guard"]);
     let mut worker = spawn_test_stdio_worker_for_turns(&[
         (Mode::Probe, "Probe wallets.", "DESCRIBE wallets;"),
         (

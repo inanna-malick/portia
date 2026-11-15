@@ -1,10 +1,10 @@
-//! Pure state machine (`ActiveAskSession` & `ActiveAskKind`) for `[MODE: ASK]` Steward
-//! authorization and multi-row candidate disambiguation.
+//! Pure state machine (`ActiveAskSession` & `ActiveAskKind`) for `[MODE: ASK]` interactive
+//! write-confirmation breakpoints and multi-row candidate disambiguation.
 
 use portia_sql::AskInteractionMode;
 use smol::channel::Sender;
 
-/// Active interactive `[MODE: ASK]` mode inside [`super::steward_dock::StewardDock`].
+/// Active interactive `[MODE: ASK]` mode inside [`super::confirm_dock::ConfirmDock`].
 #[derive(Debug, Clone)]
 pub enum ActiveAskKind {
     Permission {

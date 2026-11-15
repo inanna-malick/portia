@@ -25,7 +25,7 @@ pub enum ContextSpanKind {
         span_index: usize,
         phase: RelayPhase,
     },
-    /// Environment or steward `<|im_start|>user\n<tool_response>\n...\n</tool_response><|im_end|>\n` prefill.
+    /// Environment or operator `<|im_start|>user\n<tool_response>\n...\n</tool_response><|im_end|>\n` prefill.
     ToolResponseEnvelope {
         turn_index: usize,
         event_id: String,
@@ -96,15 +96,15 @@ pub struct TwoPaneTuiState {
     /// Active right-drawer mode (`Hidden` or `RawTokenTrace`).
     #[serde(default)]
     pub sidebar_mode: SidebarMode,
-    /// Whether the underlying database session is opened in read-only governance mode.
+    /// Whether the underlying database session is opened in read-only mode.
     #[serde(default)]
     pub read_only: bool,
     /// Optional session-level candidate rows seeded from prior `Mode::Read` turns.
     #[serde(default)]
     pub session_preview_rows: Vec<Vec<serde_json::Value>>,
-    /// Explicitly configured steward policy column bindings (`"col_name"` or `"table.col_name"`).
+    /// Explicitly configured write-guard confirmation column bindings (`"col_name"` or `"table.col_name"`).
     #[serde(default)]
-    pub steward_policy_columns: Vec<String>,
+    pub confirm_guard_columns: Vec<String>,
     /// Whether automatic multi-row candidate `MultiSelect` disambiguation synthesis is enabled.
     #[serde(default)]
     pub candidate_disambiguation_enabled: bool,
@@ -148,7 +148,7 @@ impl TwoPaneTuiState {
             sidebar_mode: SidebarMode::Hidden,
             read_only: false,
             session_preview_rows: Vec::new(),
-            steward_policy_columns: Vec::new(),
+            confirm_guard_columns: Vec::new(),
             candidate_disambiguation_enabled: false,
             expanded_display: false,
             row_display_limit: default_row_display_limit(),
@@ -213,12 +213,12 @@ impl TwoPaneTuiState {
     }
 
     #[must_use]
-    pub fn with_steward_policy_columns<I, S>(mut self, columns: I) -> Self
+    pub fn with_confirm_guard_columns<I, S>(mut self, columns: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.steward_policy_columns = columns
+        self.confirm_guard_columns = columns
             .into_iter()
             .map(|s| s.into().trim().to_string())
             .filter(|s| !s.is_empty())

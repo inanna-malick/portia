@@ -74,7 +74,7 @@ pub struct LeftTranscriptPaneProps {
     pub scroll_handle: Option<Ref<ScrollViewHandle>>,
 }
 
-/// Left-hand `iocraft` conversation, SQL observation, and Steward transcript pane.
+/// Left-hand `iocraft` conversation, SQL observation, and confirmation transcript pane.
 #[component]
 pub fn LeftTranscriptPane(props: &LeftTranscriptPaneProps) -> impl Into<AnyElement<'static>> {
     let title = build_left_pane_title(&props.state);

@@ -24,8 +24,8 @@ pub use cli_commands::{
 pub use cli_commands::{execute_session_command, SessionRenderMode};
 pub use compile::{
     compile_cartridge_command, compile_cartridge_for_target,
-    compile_cartridge_for_target_with_governance, specialize_regime_and_columns_for_compile_target,
-    specialize_regime_and_columns_with_governance, specialize_regime_for_compile_target,
+    compile_cartridge_for_target_with_guards, specialize_regime_and_columns_for_compile_target,
+    specialize_regime_and_columns_with_guards, specialize_regime_for_compile_target,
     verify_wire_cartridge_bisimulation, CaptureSource, CompileProvenanceReceipt, ObligationSource,
     RegimeSource, SchemaGovernanceColumns, TargetReadoutPolicy,
 };

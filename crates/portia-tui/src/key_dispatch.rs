@@ -3,7 +3,7 @@
 use super::history::{ComposerBuffer, PromptHistory};
 use super::repl_command::{parse_repl_command, ReplCommand};
 use super::session_actor::{UiLocalMutation, UiToWorkerMsg};
-use super::steward_dock::{ActiveAskKind, ActiveAskSession};
+use super::confirm_dock::{ActiveAskKind, ActiveAskSession};
 use super::{SidebarMode, TwoPaneTuiState};
 use iocraft::prelude::*;
 use smol::channel::Sender as SmolSender;
@@ -108,7 +108,7 @@ fn handle_key_press(
             if let Some(f) = cancel_flag {
                 f.store(true, Ordering::SeqCst);
             }
-            status_hint.set(Some("Cancelled Steward prompt".to_string()));
+            status_hint.set(Some("Cancelled confirmation prompt".to_string()));
         } else if state.read().is_streaming {
             if let Some(f) = cancel_flag {
                 f.store(true, Ordering::SeqCst);
@@ -295,7 +295,7 @@ fn handle_escape_key(
         if let Some(f) = cancel_flag {
             f.store(true, Ordering::SeqCst);
         }
-        status_hint.set(Some("Cancelled Steward prompt".to_string()));
+        status_hint.set(Some("Cancelled confirmation prompt".to_string()));
         return;
     }
     drop(ask_guard);

@@ -25,7 +25,7 @@ pub struct BatchTaskSpec {
     #[serde(default)]
     pub read_only: Option<bool>,
     #[serde(default)]
-    pub steward_columns: Option<Vec<String>>,
+    pub confirm_columns: Option<Vec<String>>,
     #[serde(default)]
     pub disambiguate_candidates: Option<bool>,
     #[serde(default)]
@@ -102,7 +102,7 @@ pub fn run_batch_command(
         trace_jsonl: default_trace_jsonl,
         max_write_rows: default_max_write_rows,
         ask_reply: default_ask_reply,
-        steward_columns: default_steward_columns,
+        confirm_columns: default_confirm_columns,
         disambiguate_candidates: default_disambiguate_candidates,
         cartridge,
         worker_cmd,
@@ -155,10 +155,10 @@ pub fn run_batch_command(
         let disambiguate = spec
             .disambiguate_candidates
             .unwrap_or(default_disambiguate_candidates);
-        let steward_cols = spec
-            .steward_columns
+        let confirm_cols = spec
+            .confirm_columns
             .clone()
-            .unwrap_or_else(|| default_steward_columns.clone());
+            .unwrap_or_else(|| default_confirm_columns.clone());
 
         let resolved_ask_reply: Option<String> = match spec.ask_reply.as_deref() {
             Some(raw) => Some(raw.trim().to_string()),
@@ -175,8 +175,8 @@ pub fn run_batch_command(
         let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
             .with_context(|| format!("failed opening database {:?}", display_db))
             .map_err(|e| scrub_db_url_error(e, &raw_db_str))?;
-        if !steward_cols.is_empty() {
-            driver.set_steward_policy_columns(&steward_cols);
+        if !confirm_cols.is_empty() {
+            driver.set_steward_policy_columns(&confirm_cols);
         }
         if disambiguate {
             driver.set_candidate_disambiguation(true);

@@ -13,9 +13,9 @@ mod error_and_regime_guard_tests;
 #[cfg(feature = "tui")]
 mod repl_slash_tests;
 #[cfg(feature = "tui")]
-mod steward_coroutine_tests;
+mod confirm_coroutine_tests;
 #[cfg(feature = "tui")]
-mod steward_xhard_tests;
+mod confirm_xhard_tests;
 #[cfg(feature = "tui")]
 mod tui_ooda_wrap_tests;
 #[cfg(feature = "tui")]

@@ -223,14 +223,14 @@ fn two_cartridge_chitchat_vs_structured_gui_rendering_pathways() {
 }
 
 #[test]
-fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask() {
+fn mixed_guard_multirow_read_preserves_multiselect_over_single_row_confirm_ask() {
     let mut tui_state = TwoPaneTuiState::new(
         "examples/alpine_levain.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
         "portia_v3_unified_cartridge_08b.json",
         vec![],
     )
-    .with_steward_policy_columns(["policy_decision"])
+    .with_confirm_guard_columns(["write_guard"])
     .with_candidate_disambiguation(true);
     tui_state.record_user_prompt_envelope(
         0,
@@ -246,7 +246,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         vec![
             "campaign_id".to_string(),
             "bakery_house".to_string(),
-            "policy_decision".to_string(),
+            "write_guard".to_string(),
         ],
         vec![
             vec![
@@ -276,7 +276,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         tui_state.classify_turn_ask_interaction_mode(1, "Which campaign should be updated?");
     assert!(
         matches!(mode_after_mixed, AskInteractionMode::MultiSelect { .. }),
-        "expected MultiSelect when multi-row scan has mixed ALLOW/ASK policies, got {mode_after_mixed:?}"
+        "expected MultiSelect when multi-row scan has mixed ALLOW/ASK write guards, got {mode_after_mixed:?}"
     );
 
     let single_ask_obs = DriverObservation::ok_read(
@@ -286,7 +286,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         vec![
             "campaign_id".to_string(),
             "bakery_house".to_string(),
-            "policy_decision".to_string(),
+            "write_guard".to_string(),
         ],
         vec![vec![
             serde_json::json!(102),
@@ -312,7 +312,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
             mode_after_single_ask,
             AskInteractionMode::StewardPermissionChoice { .. }
         ),
-        "expected StewardPermissionChoice after targeted single-row ASK read, got {mode_after_single_ask:?}"
+        "expected confirmation choice after targeted single-row ASK read, got {mode_after_single_ask:?}"
     );
 
     tui_state.record_user_prompt_envelope(
@@ -327,7 +327,7 @@ fn mixed_policy_multirow_read_preserves_multiselect_over_single_row_steward_ask(
         Mode::Write,
         0,
         std::collections::BTreeMap::new(),
-        "StewardAuthorizationViolation: mutated ASK row without ALLOW",
+        "WriteConfirmationViolation: mutated ASK row without ALLOW",
         Some(crate::driver::ObservationOperation::SqlWrite(
             portia_sql::SqlWriteOp::Update,
         )),

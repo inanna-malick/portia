@@ -28,7 +28,7 @@ fn build_ask_context_hint(
     state: &TwoPaneTuiState,
 ) -> Option<String> {
     format_ask_context_hint(
-        &state.steward_policy_columns,
+        &state.confirm_guard_columns,
         driver.session_last_read_rows(),
     )
 }
@@ -64,7 +64,7 @@ fn await_ui_ask_reply(
         if cancel_worker.load(Ordering::SeqCst) {
             return Err(SessionRunError::Cancelled {
                 tokens_generated: 0,
-                phase_at_cancel: "StewardAsk".to_string(),
+                phase_at_cancel: "ConfirmAsk".to_string(),
             }
             .into());
         }
@@ -83,7 +83,7 @@ fn await_ui_ask_reply(
                 cancel_worker.store(true, Ordering::SeqCst);
                 return Err(SessionRunError::Cancelled {
                     tokens_generated: 0,
-                    phase_at_cancel: "StewardAskCancelled".to_string(),
+                    phase_at_cancel: "ConfirmAskCancelled".to_string(),
                 }
                 .into());
             }

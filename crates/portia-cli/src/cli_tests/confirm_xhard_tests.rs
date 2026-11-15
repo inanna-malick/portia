@@ -14,13 +14,13 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
 
     let mut driver = LiveSqlSessionDriver::open(&db_path, 1)
         .unwrap()
-        .with_steward_policy_columns(["policy_decision"])
+        .with_steward_policy_columns(["write_guard"])
         .with_candidate_disambiguation(true);
     driver.begin_new_task();
 
     let turn0_read = driver.execute_turn(
         Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, policy_decision FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
+        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, write_guard FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
         |_| Ok("ALLOW".to_string()),
     );
     assert!(turn0_read.ok);
@@ -46,7 +46,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     );
     assert!(
         driver.has_pending_steward_ask_row(),
-        "Selecting ASK candidate row 102 must set task_observed_steward_ask = true"
+        "Selecting ASK candidate row 102 must arm pending confirmation state"
     );
 
     let turn2_mode = driver.ask_interaction_mode("Proceed with update on incident 102?");
@@ -55,7 +55,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
             turn2_mode,
             AskInteractionMode::StewardPermissionChoice { .. }
         ),
-        "expected StewardPermissionChoice on Turn 2 after picking ASK row 102, got {turn2_mode:?}"
+        "expected confirmation choice on Turn 2 after picking ASK row 102, got {turn2_mode:?}"
     );
 
     let mut tui_state = TwoPaneTuiState::new(
@@ -64,7 +64,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_steward_policy_columns(["policy_decision"])
+    .with_confirm_guard_columns(["write_guard"])
     .with_candidate_disambiguation(true);
     tui_state.record_user_prompt_envelope(
         0,
@@ -105,7 +105,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     driver.begin_new_task();
     let _ = driver.execute_turn(
         Mode::Read,
-        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, policy_decision FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
+        "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule, write_guard FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
         |_| Ok("ALLOW".to_string()),
     );
     let allow_clar_obs = driver.execute_turn(
@@ -174,7 +174,7 @@ fn three_xhard_axes_multiselect_clarification_20table_25col_and_multihop_fk() {
     );
     assert!(
         driver.has_pending_steward_ask_row(),
-        "Hop 2 single-row ASK Read must set task_observed_steward_ask = true"
+        "Hop 2 single-row ASK Read must arm pending confirmation state"
     );
     assert!(matches!(
         driver.ask_interaction_mode("Authorize thruster burn ledger update for maneuver 203?"),

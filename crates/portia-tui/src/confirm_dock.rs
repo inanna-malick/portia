@@ -1,28 +1,28 @@
-//! Interactive `iocraft` Steward authorization (`Button`) & multi-row candidate disambiguation
+//! Interactive `iocraft` write-confirmation (`Button`) & multi-row candidate disambiguation
 //! (`Checkbox`) dock for `[MODE: ASK]`.
 
 pub use super::ask_session::{is_escape_choice, ActiveAskKind, ActiveAskSession};
 use iocraft::prelude::*;
 
-/// Props for [`StewardDock`].
+/// Props for [`ConfirmDock`].
 #[derive(Default, Props)]
-pub struct StewardDockProps {
+pub struct ConfirmDockProps {
     pub ask: Option<ActiveAskSession>,
     pub on_select_permission: Handler<usize>,
     pub on_toggle_multi: Handler<usize>,
     pub on_submit_multi: Handler<()>,
 }
 
-/// Interactive `iocraft` Steward / Candidate Disambiguation dock (`Button` & `Checkbox`).
+/// Interactive `iocraft` Confirmation Breakpoint / Candidate Disambiguation dock (`Button` & `Checkbox`).
 #[component]
-pub fn StewardDock(props: &StewardDockProps) -> impl Into<AnyElement<'static>> {
+pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     let Some(ask) = props.ask.clone() else {
         return element! { View() }.into_any();
     };
 
     let banner = match &ask.kind {
         ActiveAskKind::Permission { .. } => {
-            "⛨ Steward Authorization Required (Up/Down + Enter, click Button, or Esc to cancel)"
+            "⛨ Confirmation Breakpoint (Up/Down + Enter, click Button, or Esc to cancel)"
         }
         ActiveAskKind::MultiSelect { .. } => {
             "▸ Candidate Row Disambiguation (Up/Down + Space to toggle, Enter to submit, Esc to cancel)"

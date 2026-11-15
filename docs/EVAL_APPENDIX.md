@@ -19,9 +19,9 @@ This appendix preserves the complete multi-row benchmark tables, controlled abla
 
 Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/portable_sql_dml.lark`](../grammars/portable_sql_dml.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQL grammar doing all the real work?*
 
-Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, ask Steward permission, write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
+Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, yield at a write-confirmation breakpoint (`[MODE: ASK]`), write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
 
-| Ablation Rung (`Qwen/Qwen3.5-0.8B`, `12` Unseen SQLite Worlds) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Post-Read Steward `Ask`s | Committed `UPDATE` Writes |
+| Ablation Rung (`Qwen/Qwen3.5-0.8B`, `12` Unseen SQLite Worlds) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Post-Read Confirmation `Ask`s | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
 | **Rung 0: Stock Model + Exact Same `llguidance` SQL Grammar (`--cartridge none`)** | `4` | `0` | `0` *(8 premature pre-read)* | `0` |
 | **Rung 2: + Compiled `OrientTrunk` `[MODE:` Weight Cartridge (`portia-cli compile`)** | **`0`** | **`13`** | **`4`** | **`4`** |
@@ -55,7 +55,7 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 ## 3. Co-Compiled Harness Rails & Multi-Scale Base Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`)
 
 None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/epistemic_cartridge.rs)), and deterministic causal rails do real work alongside the weights:
-- `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and masks `Write` while Steward `ASK` is pending;
+- `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and masks `Write` while a write-confirmation `ASK` breakpoint is pending;
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
@@ -70,13 +70,13 @@ Shipping pre-compiled Base cartridges across **`0.8B-Base`**, **`2B-Base`**, and
 | **16-Case Adversarial Stress (`8`–`20` Tables): Completed / Abstained Pass** | `9/16` (`6/16` 16-rule) | **`7 / 16`** | **`8 / 16`** *(+2 `db_ok`)* |
 | **Strict DB Postcondition + Clean `<to_user>` Prose (`0` SQL/Prompt Echo)** | `2 / 16` | **`6 / 16`** | **`5 / 16`** |
 | **Multi-Turn Stateful REPL (`15_cloud_ops`, `16_saas_billing`) & Abstentions** | `1/2` REPL · `0/2` abstain | `1/2` REPL · `1/2` abstain | **`2/2` REPL · `2/2` abstain** |
-| **Unseen 6-Language `nursery` Holdout `[12:24]`: Committed Steward `UPDATE`s** | `9 / 12` (`0/2` `RU`) | `8 / 12` (**`8/12` `completed`, `2/2` `RU`**) | **`11 / 12`** (**`8/8` `JA/RU/ES/DE` `completed`**) |
+| **Unseen 6-Language `nursery` Holdout `[12:24]`: Confirmed `UPDATE`s** | `9 / 12` (`0/2` `RU`) | `8 / 12` (**`8/12` `completed`, `2/2` `RU`**) | **`11 / 12`** (**`8/8` `JA/RU/ES/DE` `completed`**) |
 
 *\*[`artifacts/portia_v3_unified_cartridge_08b_base.json`](../artifacts/portia_v3_unified_cartridge_08b_base.json) ships the `15`-rule `0.8B-Base` calibration (`9/16` stress pass); [`artifacts/sql_multiscale_frontier_summary.json`](../artifacts/sql_multiscale_frontier_summary.json) records the matched `16`-rule sweep across all three scales.*
 
-- **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn Steward workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out Steward writes.
-- **What stays bounded by calibration coverage:** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"if governance rules permit"` on Steward-gated rows—expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
-- **Composable `sql-matrix` sweep:** Run `portia-lab sql-matrix` (`8 languages × 5 query shapes / 6 governance traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) to generate fresh multi-scale comparison JSONs across Base and post-trained checkpoints.
+- **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn confirmation workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out confirmed writes.
+- **What stays bounded by calibration coverage:** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"requesting confirmation first if the row requires approval"` on write-protected rows—expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
+- **Composable `sql-matrix` sweep:** Run `portia-lab sql-matrix` (`8 languages × 5 query shapes / 6 write-guard traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) to generate fresh multi-scale comparison JSONs across Base and post-trained checkpoints.
 
 ---
 
@@ -138,11 +138,11 @@ uv sync --locked
 cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/video_demo.sqlite
 
-# Run ALLOW and Steward-gated ASK -> ALLOW transactions (`--db <sqlite_path | postgres://... | mysql://...>`, `--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
-./target/release/portia-cli run --db /tmp/video_demo.sqlite --steward-col policy_decision \
+# Run ALLOW and write-confirmation ASK -> ALLOW transactions (`--db <sqlite_path | postgres://... | mysql://...>`, `--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
+./target/release/portia-cli run --db /tmp/video_demo.sqlite --confirm-col write_guard \
   --prompt "Check incident 101 in bgp_incidents and update drop_rate_bps to 50."
-./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --steward-col policy_decision --ask-reply ALLOW \
-  --prompt "Check incident 102 in bgp_incidents and update drop_rate_bps to 500 if governance rules permit."
+./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --confirm-col write_guard --ask-reply ALLOW \
+  --prompt "Check incident 102 in bgp_incidents and update drop_rate_bps to 500, requesting confirmation first if the row requires approval."
 
 # Smoke-check or run the composable SQL scenario matrix & nursery crèche:
 ./target/release/portia-lab sql-matrix --self-check

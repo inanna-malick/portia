@@ -22,10 +22,10 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
 
 WALLETS_TASK = [
     turn(5140, "PROBE", 1001, "Inspect wallets schema.", 2001, "DESCRIBE wallets;", "</sql>"),
-    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits, policy FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(18104, "READ", 1002, "Read Inanna wallet 101.", 2002, "SELECT wallet_id, holder, credits, write_guard FROM wallets WHERE wallet_id = 101", "</sql>"),
     turn(5574, "ASK", 1003, "Request approval.", 2003, '{"select": "Approve +50 credits on locked wallet 101?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
     turn(37272, "WRITE", 1004, "Apply approved +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
-    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits, policy FROM wallets WHERE wallet_id = 101", "</sql>"),
+    turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits, write_guard FROM wallets WHERE wallet_id = 101", "</sql>"),
     turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"wallet_id": 101, "credits": 550}', "</to_user>"),
 ]
 
@@ -136,7 +136,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(wallets_db.clone()), false)
         .unwrap()
         .execute_raw_setup(
-            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, policy TEXT NOT NULL);
+            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, write_guard TEXT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500, 'ASK');",
         )
         .unwrap();
@@ -178,7 +178,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         json!({
             "db": wallets_db.display().to_string(),
             "label": "wallets-live",
-            "confirm_columns": ["policy"],
+            "confirm_columns": ["write_guard"],
             "capture_layer": 22
         }),
     );
@@ -223,7 +223,7 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         "session.prompt",
         json!({
             "session_id": "s-1",
-            "prompt": "<schema>CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INT, policy TEXT);</schema>\nAdd 50 credits to Inanna's wallet 101."
+            "prompt": "<schema>CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INT, write_guard TEXT);</schema>\nAdd 50 credits to Inanna's wallet 101."
         }),
     );
     assert_eq!(ask_pause["status"], json!("awaiting_ask_reply"));

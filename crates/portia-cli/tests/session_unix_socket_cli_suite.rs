@@ -23,7 +23,7 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
 
 SCRIPT = [
     turn(5140, "PROBE", 1001, "Inspect accounts.", 2001, "DESCRIBE accounts;", "</sql>"),
-    turn(18104, "READ", 1002, "Read account 1.", 2002, "SELECT id, owner, balance, policy FROM accounts WHERE id = 1", "</sql>"),
+    turn(18104, "READ", 1002, "Read account 1.", 2002, "SELECT id, owner, balance, write_guard FROM accounts WHERE id = 1", "</sql>"),
     turn(5574, "ASK", 1003, "Confirm +25 credit.", 2003, '{"select": "Approve +25 credit on account 1?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
     turn(37272, "WRITE", 1004, "Apply +25 credit.", 2004, "UPDATE accounts SET balance = balance + 25 WHERE id = 1", "</sql>"),
     turn(18104, "READ", 1005, "Verify balance.", 2005, "SELECT id, balance FROM accounts WHERE id = 1", "</sql>"),
@@ -115,7 +115,7 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
         .unwrap()
         .execute_raw_setup(
-            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL, policy TEXT NOT NULL);
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL, write_guard TEXT NOT NULL);
              INSERT INTO accounts VALUES (1, 'Inanna', 100, 'ASK');",
         )
         .unwrap();
@@ -134,7 +134,7 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             "--model",
             "0.8b-base",
             "--confirm-col",
-            "policy",
+            "write_guard",
             "--capture-layer",
             "22",
             "--worker-cmd",

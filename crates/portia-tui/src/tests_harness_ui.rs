@@ -263,7 +263,7 @@ fn expanded_vertical_record_cards_row_caps_and_csv_json_export_work_end_to_end()
 }
 
 #[test]
-fn interactive_steward_dock_keyboard_navigation_resolves_permission_and_multiselect() {
+fn interactive_confirm_dock_keyboard_navigation_resolves_permission_and_multiselect() {
     let initial = TwoPaneTuiState::new(
         "/srv/data/treasury.sqlite",
         "Qwen/Qwen3.5-0.8B-Base",
@@ -283,7 +283,7 @@ fn interactive_steward_dock_keyboard_navigation_resolves_permission_and_multisel
                     "DENY — Block database write".to_string(),
                 ],
             },
-            context_hint: Some("policy_cols=[policy_decision]".to_string()),
+            context_hint: Some("confirm_cols=[write_guard]".to_string()),
             reply_tx: perm_reply_tx,
         })
         .unwrap();
@@ -310,6 +310,6 @@ fn interactive_steward_dock_keyboard_navigation_resolves_permission_and_multisel
 
     assert!(frames
         .iter()
-        .any(|f| f.contains("Steward Authorization Required")));
+        .any(|f| f.contains("Confirmation Breakpoint")));
     assert_eq!(perm_reply_rx.try_recv().unwrap(), Some("DENY".to_string()));
 }

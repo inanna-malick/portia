@@ -3,7 +3,7 @@
 
 use super::drawer_view::RightDrawerPane;
 use super::history::{clamp_grapheme_boundary, next_grapheme_boundary, ComposerBuffer};
-use super::steward_dock::{ActiveAskSession, StewardDock};
+use super::confirm_dock::{ActiveAskSession, ConfirmDock};
 use super::theme_chrome::{
     build_prompt_bar_title, sidebar_split_percentages, HeaderStatusBar, COMPOSER_PLACEHOLDER,
 };
@@ -88,7 +88,7 @@ pub struct PortiaWorkspaceSnapshotProps {
 }
 
 /// Fullscreen / headless two-pane workspace view (`HeaderStatusBar` + `LeftTranscriptPane` +
-/// optional `RightDrawerPane` + optional `StewardDock` + `ComposerDock`).
+/// optional `RightDrawerPane` + optional `ConfirmDock` + `ComposerDock`).
 #[component]
 pub fn PortiaWorkspaceSnapshot(
     props: &mut PortiaWorkspaceSnapshotProps,
@@ -144,7 +144,7 @@ pub fn PortiaWorkspaceSnapshot(
                 }))
             }
 
-            StewardDock(
+            ConfirmDock(
                 ask: props.active_ask.clone(),
                 on_select_permission: props.on_select_permission.clone(),
                 on_toggle_multi: props.on_toggle_multi.clone(),

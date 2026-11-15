@@ -31,29 +31,29 @@ pub fn specialize_regime_for_compile_target(db: Option<&Path>, mutability: Sessi
 pub fn specialize_regime_and_columns_for_compile_target(
     db: Option<&Path>, regime_json: Option<&Path>, mutability: SessionMutability,
 ) -> Result<SpecializedRegimeSummary> {
-    specialize_regime_and_columns_with_governance(db, regime_json, mutability, &SchemaGovernanceColumns::default())
+    specialize_regime_and_columns_with_guards(db, regime_json, mutability, &SchemaGovernanceColumns::default())
 }
 
-pub fn specialize_regime_and_columns_with_governance(
-    db: Option<&Path>, regime_json: Option<&Path>, mutability: SessionMutability, governance: &SchemaGovernanceColumns,
+pub fn specialize_regime_and_columns_with_guards(
+    db: Option<&Path>, regime_json: Option<&Path>, mutability: SessionMutability, guards: &SchemaGovernanceColumns,
 ) -> Result<SpecializedRegimeSummary> {
     let tables = discover_target_tables(db)?;
     let mut_mode = CompileSessionMutability::from_read_only(mutability.is_read_only());
-    specialize_regime_and_columns_with_tables(tables.as_deref(), regime_json, mut_mode, governance)
+    specialize_regime_and_columns_with_tables(tables.as_deref(), regime_json, mut_mode, guards)
 }
 
 pub fn compile_cartridge_for_target(
     input_json: &Path, db: Option<&Path>, regime_json: Option<&Path>, mutability: SessionMutability,
-    target_policy: TargetReadoutPolicy, out_json: &Path,
+    readout_mode: TargetReadoutPolicy, out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    compile_cartridge_for_target_with_governance(input_json, db, regime_json, mutability, &SchemaGovernanceColumns::default(), target_policy, out_json)
+    compile_cartridge_for_target_with_guards(input_json, db, regime_json, mutability, &SchemaGovernanceColumns::default(), readout_mode, out_json)
 }
 
-pub fn compile_cartridge_for_target_with_governance(
+pub fn compile_cartridge_for_target_with_guards(
     input_json: &Path, db: Option<&Path>, regime_json: Option<&Path>, mutability: SessionMutability,
-    governance: &SchemaGovernanceColumns, target_policy: TargetReadoutPolicy, out_json: &Path,
+    guards: &SchemaGovernanceColumns, readout_mode: TargetReadoutPolicy, out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     let tables = discover_target_tables(db)?;
     let mut_mode = CompileSessionMutability::from_read_only(mutability.is_read_only());
-    compile_cartridge_for_tables_with_governance(input_json, tables.as_deref(), regime_json, mut_mode, governance, target_policy, out_json)
+    compile_cartridge_for_tables_with_governance(input_json, tables.as_deref(), regime_json, mut_mode, guards, readout_mode, out_json)
 }

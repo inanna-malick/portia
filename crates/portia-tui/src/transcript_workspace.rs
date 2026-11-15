@@ -2,7 +2,7 @@
 
 use super::result_table_view::render_observation_result_lines;
 use super::sql_highlight::{
-    build_write_steward_card_lines, format_clean_result_blocks, format_user_prose_blocks,
+    build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
     highlight_sql_mixed_lines, strip_wire_route_tags,
 };
 use super::theme_chrome::db_basename;
@@ -205,7 +205,7 @@ fn render_workspace_observation(
     } else if !observation.rows.is_empty() {
         let (tbl_lines, wrap_tbl) = render_observation_result_lines(
             observation,
-            &state.steward_policy_columns,
+            &state.confirm_guard_columns,
             inner_width,
             state.expanded_display,
             state.row_display_limit,
@@ -217,7 +217,7 @@ fn render_workspace_observation(
             });
         }
     } else if observation.mode == Mode::Write {
-        for line in build_write_steward_card_lines(observation) {
+        for line in build_write_confirm_card_lines(observation) {
             out.push(TranscriptLine::wrapped(line));
         }
     } else if matches!(observation.mode, Mode::Read | Mode::Probe) {
@@ -255,7 +255,7 @@ fn render_workspace_payload(
                             push_workspace_gui_card(
                                 &clean_lead,
                                 &question,
-                                "  ⛨ Steward Authorization (Select 1):",
+                                "  ⛨ Write Confirmation (Select 1):",
                                 &choices,
                                 out,
                             );

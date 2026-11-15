@@ -14,7 +14,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
     let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
-        .with_steward_policy_columns(["policy_decision"])
+        .with_steward_policy_columns(["write_guard"])
         .with_candidate_disambiguation(true);
 
     assert!(driver.session_last_read_rows().is_empty());
@@ -26,7 +26,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         "portia_v3_unified_cartridge_08b.json",
         driver.inspect_schema().unwrap(),
     )
-    .with_steward_policy_columns(["policy_decision"])
+    .with_confirm_guard_columns(["write_guard"])
     .with_candidate_disambiguation(true);
 
     driver.begin_new_task();
@@ -97,7 +97,7 @@ fn proactive_structured_gui_option_sets_on_delete_and_update_prompts() {
         turn_index: 2,
         mode: Mode::Ask,
         route: Mode::Ask.route_tag(),
-        plan: "Request steward authorization for ASK-policy row 102.".to_string(),
+        plan: "Request write confirmation for write-protected row 102.".to_string(),
         payload: ask2_payload.to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -161,7 +161,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
     let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path(), 5)
         .unwrap()
-        .with_steward_policy_columns(["policy_decision"])
+        .with_steward_policy_columns(["write_guard"])
         .with_candidate_disambiguation(true);
 
     driver.begin_new_task();
@@ -193,7 +193,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
     )
     .with_debug_sidebar(true)
     .with_session_preview_rows(driver.session_last_read_rows().to_vec())
-    .with_steward_policy_columns(["policy_decision"])
+    .with_confirm_guard_columns(["write_guard"])
     .with_candidate_disambiguation(true);
 
     tui_gui.interactions.push(InteractionItem::UserPrompt {
@@ -215,7 +215,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
         turn_index: 0,
         mode: Mode::Ask,
         route: Mode::Ask.route_tag(),
-        plan: "Request steward authorization for row 102.".to_string(),
+        plan: "Request write confirmation for row 102.".to_string(),
         payload: del_prose.to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -227,7 +227,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
             assert_eq!(lead_in_prose, del_prose);
             assert_eq!(choices.len(), 3);
         }
-        other => panic!("expected SuspendForGuiChoice(StewardPermissionChoice), got {other:?}"),
+        other => panic!("expected SuspendForGuiChoice(confirmation choice), got {other:?}"),
     }
 
     tui_gui.interactions.push(InteractionItem::UserPrompt {
@@ -262,7 +262,7 @@ fn boyd_ooda_coroutine_loop_effects_and_chat_to_gui_rendering() {
     let gui_frame = render_two_pane_tui_frame(&tui_gui, 200, 60, false);
     assert!(gui_frame.contains("├─ [OODA: CHAT -> STRUCTURED-GUI] Assistant:"));
     assert!(gui_frame.contains("│    Sure, I'll help you update the summit banner campaign."));
-    assert!(gui_frame.contains("│    Steward Authorization (Select 1):"));
+    assert!(gui_frame.contains("│    Write Confirmation (Select 1):"));
     assert!(gui_frame.contains("│      • ALLOW — Authorize database write"));
     assert!(gui_frame.contains("│    Sure, I can help you update the table."));
     assert!(gui_frame.contains("│    Select Candidate Row(s) (<Space> toggle, <Enter> submit):"));

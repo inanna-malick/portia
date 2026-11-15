@@ -136,7 +136,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
         "--read-only",
         "--isolate-copy",
         "--confirm-col",
-        "policy_decision",
+        "write_guard",
         "--socket",
         "/tmp/portia-test.sock",
     ])
@@ -157,7 +157,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
             assert_eq!(db, "examples/alpine_levain.sqlite");
             assert!(read_only);
             assert!(isolate_copy);
-            assert_eq!(confirm_columns, vec!["policy_decision".to_string()]);
+            assert_eq!(confirm_columns, vec!["write_guard".to_string()]);
         }
         other => panic!("expected Session Open, got {other:?}"),
     }
@@ -203,7 +203,7 @@ fn headless_build_rejects_tui_subcommand_and_tui_flag_cleanly() {
         trace_jsonl: None,
         max_write_rows: 10,
         ask_reply: None,
-        steward_columns: Vec::new(),
+        confirm_columns: Vec::new(),
         disambiguate_candidates: false,
         cartridge: None,
         worker_cmd: None,

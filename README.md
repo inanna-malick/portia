@@ -21,7 +21,7 @@ appreciate people checking my work and telling me where the catch is.
 
 ![Portia Two-Pane TUI](docs/assets/portia_tui_screenshot.png)
 
-*([`portia-cli tui`](crates/portia-tui/src/lib.rs): `iocraft` multi-DB SQL workspace across SQLite, PostgreSQL, and MySQL with aligned result tables, Steward diff cards, `/rows` / `/x` / `/export` / `/tokens` / `/status` / `/reset`, and raw span/cartridge trace on `/trace` or `Ctrl+T`.)*
+*([`portia-cli tui`](crates/portia-tui/src/lib.rs): `iocraft` multi-DB SQL workspace across SQLite, PostgreSQL, and MySQL with aligned result tables, write-confirmation diff cards, `/rows` / `/x` / `/export` / `/tokens` / `/status` / `/reset`, and raw span/cartridge trace on `/trace` or `Ctrl+T`.)*
 
 Each **[`SpanCartridge`](crates/portia-core/src/relay/mod.rs)** hot-swaps a compact weight bank
 (`2–32` neuron slots) alongside a prompt-blind [`llguidance`](https://github.com/guidance-ai/llguidance)
@@ -32,7 +32,7 @@ bank-switching ROM cartridges on a Game Boy—detaching cleanly on the closing t
 - **Grammar masking alone scores `0` reads and `0` writes:** With the Rust harness and `llguidance`
   SQL grammar held 100% identical on `12` held-out SQLite worlds, unpatched `Qwen3.5-0.8B`
   (`--cartridge none`) executes `0` valid `SELECT`s and `0` `UPDATE`s; mounting `OrientTrunk` lifts
-  that to **`13` reads, `4` post-read Steward `ASK`s, and `4` committed `UPDATE`s** with `0` false
+  that to **`13` reads, `4` post-read write-confirmation `ASK` yields, and `4` committed `UPDATE`s** with `0` false
   abstentions (**[ablation table](docs/EVAL_APPENDIX.md#1-grammar-masking-ablation)** · **[`portia-sql`](crates/portia-sql/README.md)**).
 - **Hardware provenance tags (`EpistemicBus`) fix gibberish schemas (`0/40` $\to$ `39/40`):** `75%`
   of `Qwen3.5`'s attention query wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads.
@@ -42,7 +42,7 @@ bank-switching ROM cartridges on a Game Boy—detaching cleanly on the closing t
 - **Weight surgery gets *easier* as base models scale (`0.8B` $\to$ `4B` $\to$ `9B`):** Wider hidden
   streams give the convex solver `3.36×` more collision-free nullspace (`594` $\to$ `1,994` free
   dims from `0.8B` to `4B`), eliminating vacuous `SELECT 1` reads (`24.2% -> 0.0%`) and completing
-  `11/12` 6-language Steward workflows (**[multi-scale frontier](docs/EVAL_APPENDIX.md#3-multiscale-base-frontier)**).
+  `11/12` 6-language write-confirmation workflows (**[multi-scale frontier](docs/EVAL_APPENDIX.md#3-multiscale-base-frontier)**).
 - **An IR written for inhuman minds:** Every crate in the stack (`faer`, `Clarabel`, `llguidance`,
   `tree-sitter`, `proptest`, `recursion`, `sqlx`, `sea-schema`) is standard systems engineering pointed at a
   floating-point weird machine—so [`Circuit`](crates/portia-compiler/src/ir/mod.rs) is an algebraic
@@ -57,19 +57,20 @@ uv sync --locked && cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/demo.sqlite
 
 # 1. Interactive Two-Pane iocraft TUI (SQLite file, postgres://..., or mysql://...; Ctrl+T raw span trace):
-./target/release/portia-cli tui --db /tmp/demo.sqlite --steward-col policy_decision
+./target/release/portia-cli tui --db /tmp/demo.sqlite --confirm-col write_guard
 
 # 2. Headless server build (skips TUI dependencies on GPU pods) & pure-Rust compiler dyno (~60s on CPU):
 cargo build --release -p portia-cli --no-default-features
 cargo run --release -p portia-compiler --example compiler_dyno && cargo test --workspace
 ```
 
-**Drive `Portia` headlessly over Unix sockets or newline-delimited `JSON-RPC 2.0` (`portia-cli session` / `portia-cli rpc`):** Open warm multi-DB sessions (`s-1`, `s-2`, ...) across SQLite, PostgreSQL, and MySQL (`session open` auto-spawns a background Unix-socket daemon when needed, or run `portia-cli rpc --stdio` directly over pipes) to inspect every token span, cartridge bank switch, and `[MODE: ASK]` breakpoint live:
+**Drive `Portia` headlessly over Unix sockets or newline-delimited `JSON-RPC 2.0` (`portia-cli session` / `portia-cli rpc`):** Open warm multi-DB sessions (`s-1`, `s-2`, ...) across SQLite, PostgreSQL, and MySQL (`session open` auto-spawns a background Unix-socket daemon when needed, or run `portia-cli rpc --stdio` directly over pipes) to inspect every token span, cartridge bank switch, and weight-compiled `[MODE: ASK]` coroutine yield / interactive write-confirmation breakpoint live:
 
 ```bash
-./target/release/portia-cli session open --db /tmp/demo.sqlite --confirm-col policy_decision
-./target/release/portia-cli session prompt s-1 "Inspect incidents and summarize active outages."
-./target/release/portia-cli session inspect s-1 --tokens
+./target/release/portia-cli session open --db examples/cloud_ops_production.sqlite --isolate-copy --confirm-col write_guard
+./target/release/portia-cli session prompt s-1 "Check incident 102 in bgp_incidents and update drop_rate_bps to 500, requesting confirmation first if the row requires approval."
+./target/release/portia-cli session resume s-1 --approve
+./target/release/portia-cli session inspect s-1 --norms
 ./target/release/portia-cli session close s-1 && ./target/release/portia-cli session shutdown-daemon
 ```
 

@@ -1,4 +1,4 @@
-//! Causal `Mode::Ask` interaction classification (`StewardPermissionChoice`, `MultiSelect`,
+//! Causal `Mode::Ask` interaction classification (`Permission`, `MultiSelect`,
 //! `ConversationalClarify`) and coroutine step effects for [`TwoPaneTuiState`].
 
 use super::state::{InteractionItem, TwoPaneTuiState};
@@ -9,7 +9,7 @@ use portia_sql::{
 };
 
 struct TaskAskObservationState {
-    saw_steward_ask_row: bool,
+    saw_confirm_ask_row: bool,
     latest_multirow_choices: Option<Vec<String>>,
     latest_read_rows: Vec<Vec<serde_json::Value>>,
     has_task_db_read: bool,
@@ -17,9 +17,9 @@ struct TaskAskObservationState {
 
 impl TwoPaneTuiState {
     #[must_use]
-    pub fn has_pending_steward_ask_row(&self) -> bool {
+    pub fn has_pending_confirm_ask_row(&self) -> bool {
         self.resolve_task_ask_observation_state(usize::MAX)
-            .saw_steward_ask_row
+            .saw_confirm_ask_row
     }
 
     fn resolve_task_ask_observation_state(&self, turn_index: usize) -> TaskAskObservationState {
@@ -62,7 +62,7 @@ impl TwoPaneTuiState {
             }
         }
 
-        let mut latest_steward_auth = portia_core::StewardAuthState::NotRequired;
+        let mut latest_confirm_auth = portia_core::StewardAuthState::NotRequired;
         let mut latest_multirow_choices: Option<Vec<String>> = None;
         let mut latest_read_rows: Vec<Vec<serde_json::Value>> = Vec::new();
         let mut has_task_db_read = false;
@@ -77,7 +77,7 @@ impl TwoPaneTuiState {
                         break;
                     }
                     if observation.mode != Mode::Ask || *obs_turn < turn_index {
-                        latest_steward_auth = observation.steward_auth;
+                        latest_confirm_auth = observation.steward_auth;
                     }
                     if observation.ok && matches!(observation.mode, Mode::Probe | Mode::Read) {
                         has_task_db_read = true;
@@ -119,7 +119,7 @@ impl TwoPaneTuiState {
         }
 
         TaskAskObservationState {
-            saw_steward_ask_row: latest_steward_auth.requires_ask(),
+            saw_confirm_ask_row: latest_confirm_auth.requires_ask(),
             latest_multirow_choices,
             latest_read_rows,
             has_task_db_read,
@@ -138,7 +138,7 @@ impl TwoPaneTuiState {
         payload: &str,
     ) -> AskInteractionMode {
         let TaskAskObservationState {
-            saw_steward_ask_row,
+            saw_confirm_ask_row,
             latest_multirow_choices,
             latest_read_rows,
             has_task_db_read,
@@ -160,7 +160,7 @@ impl TwoPaneTuiState {
 
         resolve_ask_interaction_mode(
             &AskObservationState {
-                steward_ask_row_seen: saw_steward_ask_row,
+                steward_ask_row_seen: saw_confirm_ask_row,
                 candidate_choices: choices,
                 read,
             },

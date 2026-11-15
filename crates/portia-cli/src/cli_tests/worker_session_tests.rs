@@ -24,7 +24,7 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
         ),
         (
             Mode::Ask,
-            "Request steward approval to update locked wallet 101.",
+            "Request operator confirmation to update locked wallet 101.",
             r#"{"select": "May we add 50 credits to locked wallet 101 for Inanna?", "options": ["ALLOW", "DENY"]}"#,
         ),
         (

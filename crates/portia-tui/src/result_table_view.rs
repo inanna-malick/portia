@@ -3,7 +3,7 @@
 
 pub use super::result_cards::truncate_display_width;
 use super::result_cards::{
-    format_sql_value, is_governance_col, render_expanded_record_cards, sanitize_single_line,
+    format_sql_value, is_write_guard_col, render_expanded_record_cards, sanitize_single_line,
     style_cell_span, CellKind, FormattedCell,
 };
 use iocraft::prelude::{Color, MixedTextContent, Weight};
@@ -86,7 +86,7 @@ fn build_border_line(
 #[must_use]
 pub fn render_observation_result_lines(
     obs: &DriverObservation,
-    steward_cols: &[String],
+    confirm_cols: &[String],
     max_width: usize,
     expanded_display: bool,
     row_display_limit: Option<usize>,
@@ -115,7 +115,7 @@ pub fn render_observation_result_lines(
 
     if expanded_display {
         return (
-            render_expanded_record_cards(obs, &headers, preview_slice, steward_cols, max_width),
+            render_expanded_record_cards(obs, &headers, preview_slice, confirm_cols, max_width),
             true,
         );
     }
@@ -140,8 +140,8 @@ pub fn render_observation_result_lines(
                     .all(|r| matches!(r[c].kind, CellKind::Numeric | CellKind::Null))
         })
         .collect();
-    let gov_cols: Vec<bool> = (0..vis_cols)
-        .map(|c| is_governance_col(&headers[c], steward_cols))
+    let guard_cols: Vec<bool> = (0..vis_cols)
+        .map(|c| is_write_guard_col(&headers[c], confirm_cols))
         .collect();
 
     let mut out = Vec::new();
@@ -151,12 +151,12 @@ pub fn render_observation_result_lines(
     ];
     if obs.steward_auth.requires_ask() {
         badge.push(
-            MixedTextContent::new(" · STEWARD: ASK REQUIRED")
+            MixedTextContent::new(" · CONFIRM: ASK REQUIRED")
                 .color(Color::Yellow)
                 .weight(Weight::Bold),
         );
     } else if obs.steward_auth == StewardAuthState::Granted {
-        badge.push(MixedTextContent::new(" · STEWARD: GRANTED").color(Color::Green));
+        badge.push(MixedTextContent::new(" · CONFIRM: GRANTED").color(Color::Green));
     }
     if omitted_cols > 0 {
         badge.push(
@@ -171,7 +171,7 @@ pub fn render_observation_result_lines(
     let mut hdr_spans = vec![MixedTextContent::new("  │").color(Color::Grey)];
     for c in 0..vis_cols {
         let padded = pad_cell(&headers[c], widths[c], numeric_cols[c]);
-        let col_color = if gov_cols[c] {
+        let col_color = if guard_cols[c] {
             Color::Yellow
         } else {
             Color::Cyan
@@ -192,7 +192,7 @@ pub fn render_observation_result_lines(
         for c in 0..vis_cols {
             let cell = &row[c];
             let padded = pad_cell(&cell.text, widths[c], numeric_cols[c]);
-            r_spans.push(style_cell_span(format!(" {padded} "), cell, gov_cols[c]));
+            r_spans.push(style_cell_span(format!(" {padded} "), cell, guard_cols[c]));
             r_spans.push(MixedTextContent::new("│").color(Color::Grey));
         }
         out.push(r_spans);

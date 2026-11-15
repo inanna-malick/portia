@@ -8,12 +8,12 @@ use portia_core::{Mode, StewardAuthState};
 use std::collections::BTreeMap;
 
 #[test]
-fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
+fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", vec![]);
     state.interactions.push(InteractionItem::UserPrompt {
         turn_index: 0,
         schema_header: String::new(),
-        user_text: "Settle entry 7 after steward approval".to_string(),
+        user_text: "Settle entry 7 after operator approval".to_string(),
     });
     for (idx, mode, plan, payload) in [
         (
@@ -70,7 +70,7 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
         mode: Mode::Result,
         route: Mode::Result.route_tag(),
         plan: "Summarize completed settlement.".to_string(),
-        payload: "<to_user>Entry 7 settled cleanly after Steward authorization.</to_user>"
+        payload: "<to_user>Entry 7 settled cleanly after write confirmation.</to_user>"
             .to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -84,9 +84,9 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
         "[RESULT]",
         "Plan: Apply settlement update.",
         "UPDATE ledger_entries SET amount_cents = 0",
-        "STEWARD: GRANTED",
+        "CONFIRM: GRANTED",
         "db v5",
-        "Entry 7 settled cleanly after Steward authorization.",
+        "Entry 7 settled cleanly after write confirmation.",
     ] {
         assert!(frame.contains(expected), "missing {expected}");
     }
@@ -98,7 +98,7 @@ fn assistant_turns_render_clean_pills_sql_steward_cards_and_strip_xml_tags() {
 #[test]
 fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_steward_policy_columns(["policy_decision"]);
+        .with_confirm_guard_columns(["write_guard"]);
     attach_sample_bpe_spans(&mut state);
 
     let initial = simulate_iocraft_keys_and_render(&mut state, &[], 144, 32);

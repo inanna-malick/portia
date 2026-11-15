@@ -149,7 +149,7 @@ pub const fn ask_prompt_kind_wire_str(kind: AskPromptKind) -> &'static str {
 pub const fn ask_interaction_mode_slug(mode: &AskInteractionMode) -> &'static str {
     match mode {
         AskInteractionMode::ConversationalClarify => "conversational_clarify",
-        AskInteractionMode::StewardPermissionChoice { .. } => "steward_permission_choice",
+        AskInteractionMode::StewardPermissionChoice { .. } => "confirm_permission_choice",
         AskInteractionMode::MultiSelect { .. } => "multi_select",
     }
 }
@@ -168,11 +168,7 @@ pub struct OpenSessionArgs {
     pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate_db_copy: Option<bool>,
-    #[serde(
-        default,
-        alias = "steward_columns",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_columns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disambiguate_candidates: Option<bool>,

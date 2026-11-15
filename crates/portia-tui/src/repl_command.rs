@@ -161,10 +161,10 @@ fn format_ask_event_lines(lines: &mut Vec<String>, payload: &str, mode: AskInter
                 for q_line in question.lines() {
                     lines.push(format!("│    {q_line}"));
                 }
-                lines.push("│    Steward Authorization (Select 1):".to_string());
+                lines.push("│    Write Confirmation (Select 1):".to_string());
             } else {
                 lines.push(
-                    "├─ [OODA: STRUCTURED-GUI -> to_user] Steward Authorization (Select 1):"
+                    "├─ [OODA: STRUCTURED-GUI -> to_user] Write Confirmation (Select 1):"
                         .to_string(),
                 );
                 for q_line in question.lines() {
@@ -215,7 +215,7 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
                 "├─ [OODA: COROUTINE CONTINUE] Proceeding to next OODA step...".to_string(),
             );
         } else if let Some(msg) = &obs.message {
-            lines.push(format!("├─ [OODA: STEWARD REPLY] You: {msg}"));
+            lines.push(format!("├─ [OODA: CONFIRM REPLY] You: {msg}"));
         }
     } else if !obs.rows.is_empty() {
         lines.push(format!(

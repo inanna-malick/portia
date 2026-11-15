@@ -10,7 +10,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         5,
     )
     .unwrap()
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_steward_policy_columns(["write_guard"]);
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
@@ -18,7 +18,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_confirm_guard_columns(["write_guard"]);
 
     let mut worker = spawn_test_stdio_worker_for_turns(&[
         (Mode::Probe, "Probe wallets schema.", "DESCRIBE wallets;"),
@@ -115,7 +115,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
         5,
     )
     .unwrap()
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_steward_policy_columns(["write_guard"]);
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-0.8B-Base",
@@ -123,7 +123,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
         driver.inspect_schema().unwrap(),
     )
     .with_debug_sidebar(true)
-    .with_steward_policy_columns(["policy_decision"]);
+    .with_confirm_guard_columns(["write_guard"]);
 
     let cjk_prompt =
         "ちょっと二日酔いだから、説明はシンプルにしてくれる？ NRT-TOKYO-04 の ACTIVE 行を確認して ⚡";

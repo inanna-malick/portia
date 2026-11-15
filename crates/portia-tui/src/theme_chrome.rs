@@ -50,16 +50,16 @@ pub fn active_turn_mode_status(state: &TwoPaneTuiState) -> (usize, Option<Mode>)
     (turn_count, latest_mode)
 }
 
-/// Resolve the Steward / access governance status label and badge color.
+/// Resolve the write-guard / read-only confirmation status label and badge color.
 #[must_use]
-pub fn steward_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
+pub fn confirm_status_badge(state: &TwoPaneTuiState) -> (String, Color) {
     if state.read_only {
         ("READ-ONLY".to_string(), Color::Cyan)
-    } else if state.has_pending_steward_ask_row() {
-        ("STEWARD: ASK PENDING".to_string(), Color::Yellow)
-    } else if !state.steward_policy_columns.is_empty() {
+    } else if state.has_pending_confirm_ask_row() {
+        ("CONFIRM: ASK PENDING".to_string(), Color::Yellow)
+    } else if !state.confirm_guard_columns.is_empty() {
         (
-            format!("STEWARD: {}", state.steward_policy_columns.join(",")),
+            format!("WRITE-GUARD: {}", state.confirm_guard_columns.join(",")),
             Color::Yellow,
         )
     } else {
@@ -120,7 +120,7 @@ pub struct HeaderStatusBarProps {
     pub state: TwoPaneTuiState,
 }
 
-/// Top status bar rendering active DB, multi-scale `Qwen3.5` badge, Steward governance, and `/x`.
+/// Top status bar rendering active DB, multi-scale `Qwen3.5` badge, write-guard status, and `/x`.
 #[component]
 pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'static>> {
     let state = &props.state;
@@ -129,7 +129,7 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
     let scale = state.model_scale_spec();
     let tbl_count = state.tables.len();
     let tbl_noun = if tbl_count == 1 { "table" } else { "tables" };
-    let (gov_label, gov_color) = steward_status_badge(state);
+    let (guard_label, guard_color) = confirm_status_badge(state);
     let (turn_count, latest_mode) = active_turn_mode_status(state);
 
     let mode_indicator = if state.is_streaming {
@@ -156,8 +156,8 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
             .color(Color::Magenta)
             .weight(Weight::Bold),
         MixedTextContent::new(format!("(L{}) │ ", scale.router_layer)).color(Color::Grey),
-        MixedTextContent::new(format!("{gov_label} "))
-            .color(gov_color)
+        MixedTextContent::new(format!("{guard_label} "))
+            .color(guard_color)
             .weight(Weight::Bold),
     ];
 

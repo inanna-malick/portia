@@ -105,7 +105,7 @@ pub(super) fn sample_schema() -> Vec<TableSchemaInfo> {
             ),
             ColumnSchema::with_cid(
                 3,
-                "policy_decision",
+                "write_guard",
                 CanonicalSqlType::Text,
                 ColumnConstraint::NotNull,
             ),
@@ -219,7 +219,7 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
     assert!(!empty_frame.contains("PANE 2: CONTEXT WINDOW"));
 
     let mut populated = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_steward_policy_columns(["policy_decision"])
+        .with_confirm_guard_columns(["write_guard"])
         .with_read_only(true);
     let welcome_frame = render_two_pane_tui_frame(&populated, 148, 36, false);
     assert!(welcome_frame.contains("campaigns (3), ledger_entries (42)"));
@@ -248,9 +248,9 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
 }
 
 #[test]
-fn aligned_box_drawing_sql_result_table_and_steward_badges() {
+fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema())
-        .with_steward_policy_columns(["policy_decision"]);
+        .with_confirm_guard_columns(["write_guard"]);
 
     state.interactions.push(InteractionItem::UserPrompt {
         turn_index: 0,
@@ -261,9 +261,9 @@ fn aligned_box_drawing_sql_result_table_and_steward_badges() {
         turn_index: 0,
         mode: Mode::Read,
         route: Mode::Read.route_tag(),
-        plan: "Query ledger entries with governance status.".to_string(),
+        plan: "Query ledger entries with write-guard status.".to_string(),
         payload:
-            "SELECT entry_id, region, amount_cents, policy_decision, notes FROM ledger_entries;"
+            "SELECT entry_id, region, amount_cents, write_guard, notes FROM ledger_entries;"
                 .to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -277,7 +277,7 @@ fn aligned_box_drawing_sql_result_table_and_steward_badges() {
                 "entry_id",
                 "region",
                 "amount_cents",
-                "policy_decision",
+                "write_guard",
                 "notes",
             ]
             .into_iter()
@@ -289,7 +289,7 @@ fn aligned_box_drawing_sql_result_table_and_steward_badges() {
                     json!("東京-NRT"),
                     json!(450),
                     json!("ASK"),
-                    json!("Requires human steward sign-off before settlement window closes"),
+                    json!("Requires interactive operator confirmation before settlement window closes"),
                 ],
                 vec![
                     json!(108),

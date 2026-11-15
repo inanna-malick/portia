@@ -2,7 +2,7 @@
 
 use super::result_table_view::render_observation_result_lines;
 use super::sql_highlight::{
-    build_write_steward_card_lines, format_clean_result_blocks, format_user_prose_blocks,
+    build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
     strip_wire_route_tags,
 };
 use super::transcript_view::{normalize_plan_text, TranscriptLine};
@@ -198,7 +198,7 @@ pub(super) fn build_ooda_trace_lines(
                 } else if observation.mode == Mode::Ask {
                     if let Some(msg) = &observation.message {
                         out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-                            "├─ [OODA: STEWARD REPLY] You:",
+                            "├─ [OODA: CONFIRM REPLY] You:",
                         )
                         .color(Color::Cyan)
                         .weight(Weight::Bold)]));
@@ -210,7 +210,7 @@ pub(super) fn build_ooda_trace_lines(
                 } else if !observation.rows.is_empty() {
                     let (tbl_lines, wrap_tbl) = render_observation_result_lines(
                         observation,
-                        &state.steward_policy_columns,
+                        &state.confirm_guard_columns,
                         inner_width,
                         state.expanded_display,
                         state.row_display_limit,
@@ -222,7 +222,7 @@ pub(super) fn build_ooda_trace_lines(
                         });
                     }
                 } else if observation.mode == Mode::Write {
-                    for line in build_write_steward_card_lines(observation) {
+                    for line in build_write_confirm_card_lines(observation) {
                         out.push(TranscriptLine::wrapped(line));
                     }
                 }
@@ -272,8 +272,8 @@ fn render_trace_payload(
                         &lead_in_prose,
                         &question,
                         &choices,
-                        "├─ [OODA: STRUCTURED-GUI -> to_user] Steward Authorization (Select 1):",
-                        "│    Steward Authorization (Select 1):",
+                        "├─ [OODA: STRUCTURED-GUI -> to_user] Write Confirmation (Select 1):",
+                        "│    Write Confirmation (Select 1):",
                         out,
                     );
                 }

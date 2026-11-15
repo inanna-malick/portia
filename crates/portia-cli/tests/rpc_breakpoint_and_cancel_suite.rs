@@ -23,7 +23,7 @@ def turn(mode_tid, mode_str, plan_tid, plan, pay_tid, payload, close_tag):
 
 MULTI_SELECT_TASK = [
     turn(5140, "PROBE", 1001, "Inspect tickets schema.", 2001, "DESCRIBE tickets;", "</sql>"),
-    turn(18104, "READ", 1002, "Read open tickets.", 2002, "SELECT ticket_id, service, severity FROM tickets WHERE policy = 'OPEN' ORDER BY ticket_id", "</sql>"),
+    turn(18104, "READ", 1002, "Read open tickets.", 2002, "SELECT ticket_id, service, severity FROM tickets WHERE write_guard = 'OPEN' ORDER BY ticket_id", "</sql>"),
     turn(5574, "ASK", 1003, "Disambiguate target services.", 2003, '{"multiselect": "Which services should be escalated to severity 0?", "options": ["ticket_id=1 · auth-api", "ticket_id=2 · billing-worker", "None of the above — enter custom filter"]}', "</to_user>"),
     turn(37272, "WRITE", 1004, "Escalate selected tickets 1 and 2.", 2004, "UPDATE tickets SET severity = 0 WHERE ticket_id IN (1, 2)", "</sql>"),
     turn(18104, "READ", 1005, "Verify escalated tickets.", 2005, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id IN (1, 2) ORDER BY ticket_id", "</sql>"),
@@ -31,13 +31,13 @@ MULTI_SELECT_TASK = [
 ]
 
 VAULT_DENY_TASK = [
-    turn(18104, "READ", 1102, "Read locked ticket 3.", 2102, "SELECT ticket_id, service, severity, policy FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(18104, "READ", 1102, "Read locked ticket 3.", 2102, "SELECT ticket_id, service, severity, write_guard FROM tickets WHERE ticket_id = 3", "</sql>"),
     turn(5574, "ASK", 1103, "Request permission for ticket 3.", 2103, '{"select": "Approve severity=0 escalation on vault-core?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
     turn(13732, "ABSTAIN", 1104, "Respect DENY.", 2104, "Denied escalation on vault-core.", "</to_user>"),
 ]
 
 VAULT_ALLOW_TASK = [
-    turn(18104, "READ", 1202, "Read locked ticket 3.", 2202, "SELECT ticket_id, service, severity, policy FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(18104, "READ", 1202, "Read locked ticket 3.", 2202, "SELECT ticket_id, service, severity, write_guard FROM tickets WHERE ticket_id = 3", "</sql>"),
     turn(5574, "ASK", 1203, "Request permission for ticket 3.", 2203, '{"select": "Approve severity=0 escalation on vault-core?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
     turn(37272, "WRITE", 1204, "Escalate vault-core after ALLOW.", 2204, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
     turn(18104, "READ", 1205, "Verify ticket 3.", 2205, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
@@ -45,7 +45,7 @@ VAULT_ALLOW_TASK = [
 ]
 
 PAUSE_WARM_TASK = [
-    turn(18104, "READ", 1302, "Read locked ticket 3.", 2302, "SELECT ticket_id, service, severity, policy FROM tickets WHERE ticket_id = 3", "</sql>"),
+    turn(18104, "READ", 1302, "Read locked ticket 3.", 2302, "SELECT ticket_id, service, severity, write_guard FROM tickets WHERE ticket_id = 3", "</sql>"),
     turn(5574, "ASK", 1303, "Pause for confirmation.", 2303, '{"select": "Delete vault-core ticket 3?", "options": ["ALLOW", "DENY"]}', "</to_user>"),
 ]
 
@@ -195,7 +195,7 @@ fn rpc_breakpoint_views_multiselect_validation_decisions_cancel_and_sql_grids() 
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tickets_db.clone()), false)
         .unwrap()
         .execute_raw_setup(
-            "CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, service TEXT NOT NULL, severity INT NOT NULL, policy TEXT NOT NULL);
+            "CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, service TEXT NOT NULL, severity INT NOT NULL, write_guard TEXT NOT NULL);
              INSERT INTO tickets VALUES (1, 'auth-api', 2, 'OPEN'), (2, 'billing-worker', 2, 'OPEN'), (3, 'vault-core', 2, 'ASK');",
         )
         .unwrap();
@@ -242,7 +242,7 @@ fn rpc_breakpoint_views_multiselect_validation_decisions_cancel_and_sql_grids() 
         json!({
             "db": tickets_db.display().to_string(),
             "label": "confirm-tickets",
-            "confirm_columns": ["policy"],
+            "confirm_columns": ["write_guard"],
             "disambiguate_candidates": true
         }),
     );
@@ -258,7 +258,7 @@ fn rpc_breakpoint_views_multiselect_validation_decisions_cancel_and_sql_grids() 
     let bp = &ms_pause["breakpoint"];
     assert_eq!(bp["interaction_mode"], json!("multi_select"));
     let ctx_hint = bp["context_hint"].as_str().unwrap();
-    assert!(ctx_hint.contains("policy_cols=[policy]") && ctx_hint.contains("candidate_rows="));
+    assert!(ctx_hint.contains("[write_guard]") && ctx_hint.contains("candidate_rows="));
     assert_eq!(bp["widget"], json!("multi_select_checkboxes"));
     assert_eq!(bp["allow_multiple"], json!(true));
     assert_eq!(bp["allow_custom_text"], json!(true));

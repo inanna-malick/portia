@@ -4,7 +4,7 @@
 use super::history::{ComposerBuffer, PromptHistory};
 use super::key_dispatch::handle_terminal_event;
 use super::session_actor::{SessionActorHandle, UiToWorkerMsg, WorkerToUiEvent};
-use super::steward_dock::{is_escape_choice, ActiveAskKind, ActiveAskSession, StewardDock};
+use super::confirm_dock::{is_escape_choice, ActiveAskKind, ActiveAskSession, ConfirmDock};
 use super::theme_chrome::{build_prompt_bar_title, HeaderStatusBar};
 use super::workspace_view::build_composer_spans;
 pub use super::workspace_view::{
@@ -188,7 +188,7 @@ pub fn PortiaTuiApp(
         return element! {
             View(width: term_w as u32, flex_direction: FlexDirection::Column) {
                 HeaderStatusBar(state: cur_state)
-                StewardDock(
+                ConfirmDock(
                     ask: cur_ask,
                     on_select_permission: on_select_permission,
                     on_toggle_multi: on_toggle_multi,

@@ -1,13 +1,13 @@
-//! Steward write-mutation diff cards and Markdown-light `<to_user>` prose paragraph blocks.
+//! Write-confirmation mutation diff cards and Markdown-light `<to_user>` prose paragraph blocks.
 
 use super::sql_highlight::strip_wire_route_tags;
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::StewardAuthState;
 use portia_sql::DriverObservation;
 
-/// Build Steward & SQLite write-mutation diff lines for `Mode::Write` observations.
+/// Build write-confirmation & SQLite mutation diff lines for `Mode::Write` observations.
 #[must_use]
-pub fn build_write_steward_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedTextContent>> {
+pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedTextContent>> {
     let mut out = Vec::new();
     let op_label = obs.operation.map_or("WRITE", |op| op.as_str());
     let row_noun = if obs.rows_affected == 1 {
@@ -28,7 +28,7 @@ pub fn build_write_steward_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
     ];
     if obs.steward_auth == StewardAuthState::Granted {
         header.push(
-            MixedTextContent::new(" · STEWARD: GRANTED")
+            MixedTextContent::new(" · CONFIRM: GRANTED")
                 .color(Color::Yellow)
                 .weight(Weight::Bold),
         );

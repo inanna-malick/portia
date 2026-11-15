@@ -23,7 +23,7 @@ pub enum SessionRenderMode {
 
 fn format_session_status_detail(state: &TwoPaneTuiState) -> String {
     let scale = state.model_scale_spec();
-    let (gov_label, _) = crate::tui::theme_chrome::steward_status_badge(state);
+    let (guard_label, _) = crate::tui::theme_chrome::confirm_status_badge(state);
     format!(
         "Model: {} ({} · {}) | Orient: {} · Payload: {} | Cartridge: {} | DB: {} ({} tables · {}) | Context: {} tok, {} swaps (scales: 0.8b-base, 2b-base, 4b-base, 9b-base)",
         scale.canonical_family,
@@ -34,7 +34,7 @@ fn format_session_status_detail(state: &TwoPaneTuiState) -> String {
         state.cartridge_label,
         crate::tui::theme_chrome::db_basename(&state.db_path),
         state.tables.len(),
-        gov_label,
+        guard_label,
         state.total_context_tokens,
         state.cartridge_switch_count
     )

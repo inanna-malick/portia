@@ -30,7 +30,7 @@ pub enum SessionSubcommand {
         read_only: bool,
         #[arg(long = "isolate-copy", visible_alias = "isolate-db-copy")]
         isolate_copy: bool,
-        #[arg(long = "confirm-col", visible_alias = "steward-col")]
+        #[arg(long = "confirm-col")]
         confirm_columns: Vec<String>,
         #[arg(long)]
         disambiguate_candidates: bool,

@@ -21,7 +21,7 @@ fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_bef
         ),
         (
             Mode::Ask,
-            "Ask steward before updating.",
+            "Ask operator before updating.",
             r#"{"select": "May we update wallet 101?", "options": ["ALLOW", "DENY"]}"#,
         ),
         (

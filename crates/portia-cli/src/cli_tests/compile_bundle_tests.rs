@@ -91,7 +91,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     );
 
     // Verify Futamura-1 read-only + disclosed-schema specialization on a real SQLite DB
-    // with explicit governance column bindings:
+    // with explicit write-guard column bindings:
     let tmp_db = tempfile::NamedTempFile::new().unwrap();
     {
         let db = SqlxMultiDbBackend::open_with_mode(
@@ -100,20 +100,20 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         )
         .unwrap();
         db.execute_raw_setup(
-            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, policy_decision TEXT NOT NULL, change_freeze TEXT NOT NULL);",
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, write_guard TEXT NOT NULL, change_freeze TEXT NOT NULL);",
         )
         .unwrap();
     }
-    let undisposed_gov = crate::SchemaGovernanceColumns::new(
-        vec!["policy_decision".to_string()],
+    let undisposed_guards = crate::SchemaGovernanceColumns::new(
+        vec!["write_guard".to_string()],
         vec!["change_freeze".to_string()],
     );
-    let (_, undisposed_prov) = crate::compile_cartridge_for_target_with_governance(
+    let (_, undisposed_prov) = crate::compile_cartridge_for_target_with_guards(
         in_file.path(),
         Some(tmp_db.path()),
         None,
         SessionMutability::ReadOnly,
-        &undisposed_gov,
+        &undisposed_guards,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         out_file.path(),
     )
@@ -123,13 +123,13 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         "--db without --schema-disclosed must preserve Mode::Probe"
     );
 
-    let explicit_gov = undisposed_gov.with_schema_disclosed(true);
-    let (ro_cartridge, ro_prov) = crate::compile_cartridge_for_target_with_governance(
+    let explicit_guards = undisposed_guards.with_schema_disclosed(true);
+    let (ro_cartridge, ro_prov) = crate::compile_cartridge_for_target_with_guards(
         in_file.path(),
         Some(tmp_db.path()),
         None,
         SessionMutability::ReadOnly,
-        &explicit_gov,
+        &explicit_guards,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         out_file.path(),
     )
@@ -149,7 +149,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     );
     assert_eq!(
         ro_prov.matched_steward_columns,
-        vec!["incidents.policy_decision".to_string()]
+        vec!["incidents.write_guard".to_string()]
     );
     assert_eq!(
         ro_prov.matched_lock_columns,

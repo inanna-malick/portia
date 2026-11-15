@@ -33,7 +33,7 @@ pub mod sql_highlight;
 pub mod state;
 mod state_ask;
 mod state_recording;
-pub mod steward_dock;
+pub mod confirm_dock;
 pub mod theme_chrome;
 pub mod tokens;
 pub mod trace_drawer;

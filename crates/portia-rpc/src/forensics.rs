@@ -339,7 +339,7 @@ impl ManagedSqlSession {
                 "schema_summary": schema_summary,
                 "tables": fresh_tables,
                 "db_version": self.driver.db_version(),
-                "steward_auth_state": self.driver.steward_auth().as_wire_str(),
+                "confirm_auth_state": self.driver.steward_auth().as_wire_str(),
             },
         }))
     }

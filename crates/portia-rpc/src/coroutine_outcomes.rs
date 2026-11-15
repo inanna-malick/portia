@@ -24,13 +24,13 @@ impl ManagedSqlSession {
         events: &[SessionEvent<DriverObservation>],
         payload: &str,
     ) -> AskInteractionMode {
-        let mut latest_steward_auth = self.driver.steward_auth();
+        let mut latest_confirm_auth = self.driver.steward_auth();
         let mut latest_multirow_choices: Option<Vec<String>> = None;
         let mut latest_read_rows: Vec<Vec<Value>> = Vec::new();
         let mut has_task_db_read = false;
 
         for ev in events {
-            latest_steward_auth = ev.observation.steward_auth;
+            latest_confirm_auth = ev.observation.steward_auth;
             if ev.observation.ok && matches!(ev.mode, Mode::Probe | Mode::Read) {
                 has_task_db_read = true;
                 if ev.mode == Mode::Read {
@@ -75,7 +75,7 @@ impl ManagedSqlSession {
 
         resolve_ask_interaction_mode(
             &AskObservationState {
-                steward_ask_row_seen: latest_steward_auth.requires_ask(),
+                steward_ask_row_seen: latest_confirm_auth.requires_ask(),
                 candidate_choices: choices,
                 read,
             },

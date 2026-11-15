@@ -1,8 +1,8 @@
-//! `iocraft` SQL syntax highlighting, XML wire-tag stripping, Steward write-mutation cards, and
-//! `<to_user>` prose paragraph extraction.
+//! `iocraft` SQL syntax highlighting, XML wire-tag stripping, write-confirmation mutation cards,
+//! and `<to_user>` prose paragraph extraction.
 
 pub use super::prose_cards::{
-    build_write_steward_card_lines, format_clean_result_blocks, format_user_prose_blocks,
+    build_write_confirm_card_lines, format_clean_result_blocks, format_user_prose_blocks,
 };
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 

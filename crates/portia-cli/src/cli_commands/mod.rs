@@ -74,9 +74,9 @@ pub struct WorkerRuntimeArgs {
     /// Canned confirmation reply (`ALLOW` or `DENY`) for `[MODE: ASK]` prompts in non-interactive runs.
     #[arg(long, value_enum, ignore_case = true)]
     pub ask_reply: Option<AskDecision>,
-    /// Explicit governance column binding (`col_name` or `table.col_name`; repeatable).
-    #[arg(long = "steward-col", visible_alias = "confirm-col")]
-    pub steward_columns: Vec<String>,
+    /// Explicit write-confirmation guard column binding (`col_name` or `table.col_name`; repeatable).
+    #[arg(long = "confirm-col")]
+    pub confirm_columns: Vec<String>,
     /// Enable multi-row candidate disambiguation prompts on `[MODE: ASK]` when a read matches multiple rows.
     #[arg(long)]
     pub disambiguate_candidates: bool,
@@ -157,8 +157,8 @@ pub enum Commands {
         regime_json: Option<PathBuf>,
         #[arg(long)]
         read_only: bool,
-        #[arg(long = "steward-col", visible_alias = "confirm-col")]
-        steward_columns: Vec<String>,
+        #[arg(long = "confirm-col")]
+        confirm_columns: Vec<String>,
         #[arg(long = "lock-col")]
         lock_columns: Vec<String>,
         #[arg(long, default_value_t = false)]

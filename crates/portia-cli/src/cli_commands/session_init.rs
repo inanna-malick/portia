@@ -16,7 +16,7 @@ pub(super) struct HeadlessSqlSession {
     pub normalized_model: String,
     pub cartridge_label: String,
     #[cfg(feature = "tui")]
-    pub steward_columns: Vec<String>,
+    pub confirm_columns: Vec<String>,
     #[cfg(feature = "tui")]
     pub disambiguate_candidates: bool,
     pub read_only: bool,
@@ -38,7 +38,7 @@ pub(super) fn init_headless_sql_worker_session(
         max_turns,
         max_write_rows,
         ask_reply,
-        steward_columns,
+        confirm_columns,
         disambiguate_candidates,
         trace_jsonl,
     } = runtime;
@@ -52,8 +52,8 @@ pub(super) fn init_headless_sql_worker_session(
     let target = portia_sql::DbTarget::parse(db).map_err(|e| scrub_db_url_error(e, db))?;
     let mut driver = LiveSqlSessionDriver::open_target(target, max_write_rows, read_only)
         .map_err(|e| scrub_db_url_error(e, db))?;
-    if !steward_columns.is_empty() {
-        driver.set_steward_policy_columns(&steward_columns);
+    if !confirm_columns.is_empty() {
+        driver.set_steward_policy_columns(&confirm_columns);
     }
     if disambiguate_candidates {
         driver.set_candidate_disambiguation(true);
@@ -75,7 +75,7 @@ pub(super) fn init_headless_sql_worker_session(
         normalized_model,
         cartridge_label,
         #[cfg(feature = "tui")]
-        steward_columns,
+        confirm_columns,
         #[cfg(feature = "tui")]
         disambiguate_candidates,
         read_only,
@@ -111,7 +111,7 @@ pub(super) fn init_sql_worker_session(
         schema,
     )
     .with_read_only(base.read_only)
-    .with_steward_policy_columns(base.steward_columns)
+    .with_confirm_guard_columns(base.confirm_columns)
     .with_candidate_disambiguation(base.disambiguate_candidates)
     .with_session_preview_rows(base.driver.session_last_read_rows().to_vec());
     Ok(InitializedSqlSession {

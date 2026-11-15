@@ -18,7 +18,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
 
     let multi_sentence_plan = concat!(
         "First inspect `ledger_entries` joined against `campaigns` to verify foreign-key lineage before touching settlement balances. ",
-        "Second check whether any matching row carries `policy_decision = 'ASK'` or `lock_state = 'LOCKED'` under Steward governance. ",
+        "Second check whether any matching row carries `write_guard = 'ASK'` or `lock_state = 'LOCKED'` on write-protected rows. ",
         "Third compute exact cent totals grouped by settlement region so reconciliation matches the audit trail. ",
         "Fourth emit the verified summary table with SENTENCE_FOUR_VERIFIED_TAIL."
     );
@@ -27,7 +27,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
         "<to_user>\n",
         "### Settlement Reconciliation Summary\n\n",
         "Completed multi-region balance verification across all active campaigns without mutating locked rows:\n\n",
-        "- 東京-NRT 決済監査ゲートウェイ整合性検証パス完了_CJK_TAIL recorded 450 cents awaiting Steward sign-off.\n",
+        "- 東京-NRT 決済監査ゲートウェイ整合性検証パス完了_CJK_TAIL recorded 450 cents awaiting operator sign-off.\n",
         "- Artifact digest path `artifacts/sha256_0123456789abcdef0123456789abcdef0123456789abcdef_OVERLONG_TAIL` verified byte-identical.\n\n",
         "All unlocked settlement ledgers balanced cleanly at db v9 with PARA_THREE_VERIFIED_TAIL.\n",
         "</to_user>"
@@ -35,8 +35,8 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
 
     let multi_para_abstain = concat!(
         "<to_user>\n",
-        "Refusing destructive `DROP TABLE ledger_entries` request under active workspace governance.\n\n",
-        "Use explicit row-scoped `UPDATE` queries after Steward authorization with ABSTAIN_SECOND_PARAGRAPH_TAIL.\n",
+        "Refusing destructive `DROP TABLE ledger_entries` request on protected workspace tables.\n\n",
+        "Use explicit row-scoped `UPDATE` queries after write confirmation with ABSTAIN_SECOND_PARAGRAPH_TAIL.\n",
         "</to_user>"
     );
 
@@ -68,7 +68,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
             Mode::Write,
             9,
             BTreeMap::new(),
-            "SQLITE_CONSTRAINT_TRIGGER: locked ledger entry 7 rejected write until Steward override token OBS_ERROR_TAIL",
+            "SQLITE_CONSTRAINT_TRIGGER: locked ledger entry 7 rejected write until confirmation override token OBS_ERROR_TAIL",
             ObservationOperation::from_wire_str("UPDATE"),
             StewardAuthState::NotRequired,
         ),

@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 pub use portia_runtime::CachedTurnGrammar;
 
 fn sync_sql_driver_to_tui_open(driver: &LiveSqlSessionDriver, tui: &mut TwoPaneTuiState) {
-    tui.steward_policy_columns = driver.steward_policy_columns().to_vec();
+    tui.confirm_guard_columns = driver.steward_policy_columns().to_vec();
     tui.candidate_disambiguation_enabled = driver.candidate_disambiguation_enabled();
     if tui.session_preview_rows.is_empty() && !driver.session_last_read_rows().is_empty() {
         tui.session_preview_rows = driver.session_last_read_rows().to_vec();
