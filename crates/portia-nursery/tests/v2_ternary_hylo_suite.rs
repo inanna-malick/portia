@@ -226,7 +226,8 @@ proptest! {
         prop_assert_eq!(compiled.allocated[0].rel_slot_hi - compiled.allocated[0].rel_slot_lo, 2);
         prop_assert!(compiled.manifest.bisimulation_receipt.as_ref().unwrap().bisimulation_holds);
 
-        let wire_entry = &compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(22)][0];
+        let orient_key = portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk);
+        let wire_entry = &compiled.manifest.banks[&orient_key][&LayerIndex::new(22)][0];
         let to_bf16_slot = |idx: usize| CompiledSlotBf16 {
             slot_offset: idx,
             w_gate: slice_to_bf16_vec(&wire_entry.w_gate[idx].iter().map(|&v| v as f64).collect::<Vec<_>>()),

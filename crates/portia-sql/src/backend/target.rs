@@ -18,7 +18,7 @@ use crate::engine::{
     QualifiedTableRef, SqlWriteOp,
 };
 
-use super::WriteScopeProbe;
+use super::{GuardedWriteError, WriteScopeProbe};
 
 /// Canonical SQL backend dialect supported by [`crate::backend::SqlxMultiDbBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -218,19 +218,20 @@ pub(crate) fn validate_write_sql(
     sql: &str,
     expected_table: &str,
     expected_op: SqlWriteOp,
-) -> Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe)> {
+) -> std::result::Result<(QualifiedTableRef, QualifiedTableRef, SqlWriteOp, WriteScopeProbe), GuardedWriteError> {
     let expected_ref = QualifiedTableRef::parse_expected(expected_table, dialect)?;
     let stmts = SqlParser::parse_sql(dialect.sqlparser_dialect(), sql.trim())
-        .map_err(|e| anyhow!("InvalidWriteSQL: {e}"))?;
+        .map_err(|e| GuardedWriteError::InvalidWriteSql(e.to_string()))?;
     if stmts.len() != 1 {
-        bail!("InvalidWriteSQL: expected 1 DML statement, got {}", stmts.len());
+        return Err(GuardedWriteError::InvalidWriteSql(format!("expected 1 DML statement, got {}", stmts.len())));
     }
     let (stmt_ref, parsed_op) = match dialect {
-        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql).map_err(|e| anyhow!(e))?,
+        SqlDialectKind::Sqlite => parse_single_write_qualified_target_and_op(sql)
+            .map_err(|e| { let s = e.to_string(); GuardedWriteError::InvalidWriteSql(s.strip_prefix("InvalidWriteSQL: ").unwrap_or(&s).to_string()) })?,
         SqlDialectKind::Postgres | SqlDialectKind::MySql => extract_dml_target_and_op(&stmts[0], dialect)?,
     };
     if parsed_op != expected_op {
-        bail!("InvalidWriteSQL: statement op is `{parsed_op}`, expected `{expected_op}`");
+        return Err(GuardedWriteError::InvalidWriteSql(format!("statement op is `{parsed_op}`, expected `{expected_op}`")));
     }
     let probe = match &stmts[0] {
         Statement::Insert(_) => WriteScopeProbe::InsertNoPrecheck,
@@ -257,12 +258,19 @@ pub(crate) fn validate_write_sql(
                 WriteScopeProbe::SingleTableWhere { alias, where_sql: del.selection.as_ref().map(ToString::to_string) }
             }
         }
-        other => bail!("InvalidWriteSQL: unsupported DML {other:?}"),
+        other => {
+            return Err(GuardedWriteError::InvalidWriteSql(format!(
+                "unsupported DML {other:?}"
+            )))
+        }
     };
     Ok((stmt_ref, expected_ref, parsed_op, probe))
 }
 
-fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Result<(QualifiedTableRef, SqlWriteOp)> {
+fn extract_dml_target_and_op(
+    stmt: &Statement,
+    dialect: SqlDialectKind,
+) -> std::result::Result<(QualifiedTableRef, SqlWriteOp), GuardedWriteError> {
     match stmt {
         Statement::Insert(ins) => Ok((
             QualifiedTableRef::from_object_name_for_dialect(&ins.table_name, dialect)?,
@@ -273,7 +281,9 @@ fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Resul
                 QualifiedTableRef::from_object_name_for_dialect(name, dialect)?,
                 SqlWriteOp::Update,
             )),
-            _ => bail!("InvalidWriteSQL: unsupported UPDATE relation"),
+            _ => Err(GuardedWriteError::InvalidWriteSql(
+                "unsupported UPDATE relation".to_string(),
+            )),
         },
         Statement::Delete(del) => {
             let mut set = BTreeSet::new();
@@ -287,11 +297,17 @@ fn extract_dml_target_and_op(stmt: &Statement, dialect: SqlDialectKind) -> Resul
                 }
             }
             if set.len() > 1 {
-                bail!("InvalidWriteSQL: multi-target DELETE is not permitted");
+                return Err(GuardedWriteError::InvalidWriteSql(
+                    "multi-target DELETE is not permitted".to_string(),
+                ));
             }
-            let tref = set.into_iter().next().ok_or_else(|| anyhow!("InvalidWriteSQL: missing DELETE target"))?;
+            let tref = set.into_iter().next().ok_or_else(|| {
+                GuardedWriteError::InvalidWriteSql("missing DELETE target".to_string())
+            })?;
             Ok((tref, SqlWriteOp::Delete))
         }
-        other => bail!("InvalidWriteSQL: expected INSERT/UPDATE/DELETE, got {other:?}"),
+        other => Err(GuardedWriteError::InvalidWriteSql(format!(
+            "expected INSERT/UPDATE/DELETE, got {other:?}"
+        ))),
     }
 }

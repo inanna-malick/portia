@@ -34,7 +34,7 @@ use crate::wire::{
     WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use crate::wire_layer::LayerMap;
-use portia_core::{LayerIndex, MountPolicy};
+use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -83,9 +83,9 @@ pub(crate) fn assemble_compiled_circuit(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
 ) -> Result<CompiledCircuit, V2CompilerError> {
-    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
-    let mut mode_grammars = BTreeMap::new();
+    let mut mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec> = BTreeMap::new();
     let mut concolic_lenses = BTreeMap::new();
     let mut deltanet_controls = Vec::new();
     let mut reflex_clamps = Vec::new();
@@ -107,7 +107,10 @@ pub(crate) fn assemble_compiled_circuit(
                 if prev != &grammar {
                     return Err(V2CompilerError::InvalidConfig {
                         context: "compile_circuit(mode_grammars)",
-                        reason: format!("conflicting grammar bindings for mode `{mode_key}`"),
+                        reason: format!(
+                            "conflicting grammar bindings for mode `{}`",
+                            mode_key.as_str()
+                        ),
                     });
                 }
             }
@@ -146,15 +149,18 @@ pub(crate) fn assemble_compiled_circuit(
             concolic_lenses.insert(art.group_name, lens);
         }
 
-        if matches!(art.mount_policy, MountPolicy::PermanentStatic) {
-            permanent_static.entry(layer_key).or_default().push(entry);
-        } else {
-            banks
-                .entry(art.wire_bank_key)
-                .or_default()
-                .entry(layer_key)
-                .or_default()
-                .push(entry);
+        match art.mount_policy {
+            MountPolicy::PermanentStatic => {
+                permanent_static.entry(layer_key).or_default().push(entry);
+            }
+            MountPolicy::DynamicBank(bank) => {
+                banks
+                    .entry(WireBankKey(bank))
+                    .or_default()
+                    .entry(layer_key)
+                    .or_default()
+                    .push(entry);
+            }
         }
     }
 
@@ -208,6 +214,7 @@ pub(crate) fn assemble_compiled_circuit(
             capture_sha256: None,
         }),
         model_id: Some(geom.model_id.clone()),
+        checkpoint_compatibility: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         banks,

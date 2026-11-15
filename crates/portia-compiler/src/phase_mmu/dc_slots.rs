@@ -14,7 +14,7 @@ use crate::wire::{
     CompiledSlotBf16, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use crate::wire_layer::LayerMap;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy, PrefillSegmentKind};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PrefillSegmentKind, WireBankKey};
 use std::collections::BTreeMap;
 
 /// Compile a single Homogeneous DC-Carrier Constant-On SwiGLU slot (`100%` active while its
@@ -56,7 +56,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
     calibration_pre_mlp: &StateMatrix,
     cursor_ref_h: &[f64],
     mean_residual_norm: f64,
-    mode_grammars: BTreeMap<String, GrammarCartridgeSpec>,
+    mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
 ) -> Result<(WireCartridgeManifestJson, JointKvPhaseMmuCodebook), V2CompilerError> {
     if cfg.upstream_mlp_layer >= gqa.layer_idx {
         return Err(V2CompilerError::NonCausalLayerHop {
@@ -86,13 +86,13 @@ pub fn compile_seven_bank_phase_asid_mmu(
     };
     let lk = portia_core::LayerIndex::new(cfg.upstream_mlp_layer);
     let base_m = cfg.base_intermediate_size;
-    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
 
     let mut insert_bank =
-        |policy: MountPolicy, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
+        |bank: CartridgeBank, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
             let entry = WireSlotEntryJson::from_contiguous_slots(&slots, base_m)?;
             banks
-                .entry(policy.wire_key().to_string())
+                .entry(WireBankKey(bank))
                 .or_default()
                 .insert(lk, vec![entry]);
             Ok(())
@@ -113,7 +113,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
         ),
     ] {
         insert_bank(
-            MountPolicy::prefill_segment(seg_pol),
+            CartridgeBank::PrefillSegment(seg_pol),
             vec![mk_slot(
                 0,
                 &codebook.write_key_tags[seg_id as usize],
@@ -127,7 +127,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
         (Mode::Result, PhaseMmuSegment::VerifiedObservation),
     ] {
         insert_bank(
-            MountPolicy::mode_plan(mode),
+            CartridgeBank::ModePlan(mode),
             vec![
                 mk_slot(
                     0,
@@ -142,7 +142,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
             ],
         )?;
         insert_bank(
-            MountPolicy::DynamicBank(CartridgeBank::ModePayload(mode)),
+            CartridgeBank::ModePayload(mode),
             vec![mk_slot(
                 0,
                 &codebook.read_query_selectors[target_seg as usize],
@@ -158,6 +158,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
             capture_sha256: None,
         }),
         model_id: Some(cfg.model_id.clone()),
+        checkpoint_compatibility: None,
         base_intermediate_size: base_m,
         widened_slots: 2,
         banks,

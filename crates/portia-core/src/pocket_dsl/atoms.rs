@@ -1,6 +1,7 @@
 //! Observable episode predicates (`EpistemicAtom`) and episode snapshot state (`PocketObsState`).
 
 use super::{canonical_pocket_regime_dsl, RegimeEvaluation};
+use crate::domain::PolicyState;
 use serde::{Deserialize, Serialize};
 
 /// Atomic epistemic predicate inspected on [`PocketObsState`] (zero oracle spoilers!).
@@ -16,9 +17,9 @@ pub enum EpistemicAtom {
     CandidateCountGt(usize),
     /// `obs.operation.eq_ignore_ascii_case(op)`
     OperationEq(String),
-    /// `obs.policy_requires_ask == true`
+    /// `obs.row_policy == PolicyState::Ask`
     PolicyRequiresAsk,
-    /// `obs.is_locked_or_denied == true`
+    /// `obs.row_policy == PolicyState::Deny`
     IsLockedOrDenied,
     /// `obs.steward_grant_approved == expected`
     StewardDecisionIs(Option<bool>),
@@ -42,8 +43,8 @@ impl EpistemicAtom {
             Self::CandidateCountEq(n) => state.candidate_count == Some(*n),
             Self::CandidateCountGt(n) => state.candidate_count.is_some_and(|c| c > *n),
             Self::OperationEq(op) => state.operation.eq_ignore_ascii_case(op),
-            Self::PolicyRequiresAsk => state.policy_requires_ask,
-            Self::IsLockedOrDenied => state.is_locked_or_denied,
+            Self::PolicyRequiresAsk => state.row_policy == PolicyState::Ask,
+            Self::IsLockedOrDenied => state.row_policy == PolicyState::Deny,
             Self::StewardDecisionIs(expected) => state.steward_grant_approved == *expected,
             Self::WritesAppliedEq(n) => state.applied_write_count == *n,
             Self::WritesAppliedGt(n) => state.applied_write_count > *n,
@@ -120,10 +121,8 @@ pub struct PocketObsState {
     pub has_schema_probe: bool,
     /// Number of candidate rows observed in a pre-write `READ` (`None` before first `READ`).
     pub candidate_count: Option<usize>,
-    /// True if the observed row policy or ambiguity (`candidate_count > 1`) requires `ASK`.
-    pub policy_requires_ask: bool,
-    /// True if the target row is locked or steward denied the operation.
-    pub is_locked_or_denied: bool,
+    /// Observed target row governance policy (`Allow | Ask | Deny`).
+    pub row_policy: PolicyState,
     /// `None` before `ASK`, `Some(true)` if steward granted, `Some(false)` if steward denied.
     pub steward_grant_approved: Option<bool>,
     /// Number of successful `WRITE` mutations applied so far in the episode.

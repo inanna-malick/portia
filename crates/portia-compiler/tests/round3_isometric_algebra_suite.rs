@@ -151,7 +151,8 @@ fn lie_algebra_coalescing_collapses_9_parallel_fk_leaves_to_2_slots_and_cancels_
     let sql_circuit = Circuit::all(leaves).mounted_on(HostSpan::dynamic_bank(CartridgeBank::OrientTrunk)).scoped("sql_9_fk");
     let compiled = compile_circuit(&sql_circuit, &reg, &geom).unwrap();
     assert_eq!(compiled.coalesced_groups.len(), 1);
-    let entries = &compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(14)];
+    let orient_key = portia_core::WireBankKey(CartridgeBank::OrientTrunk);
+    let entries = &compiled.manifest.banks[&orient_key][&LayerIndex::new(14)];
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].slot_hi - entries[0].slot_lo, 2);
 

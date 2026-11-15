@@ -23,7 +23,7 @@ use crate::wire::{
     WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
 use crate::wire_layer::LayerMap;
-use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, MountPolicy, PrefillSegmentKind};
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PrefillSegmentKind, WireBankKey};
 use std::collections::BTreeMap;
 
 /// Intra-phase positive cursor vs. intra-phase non-cursor pre-MLP captures for a single mounted bank.
@@ -156,7 +156,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     cursor_ref_h: &[f64],
     mean_residual_norm: f64,
     solver_cfg: &V2SolverConfig,
-    mode_grammars: BTreeMap<String, GrammarCartridgeSpec>,
+    mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
 ) -> Result<(WireCartridgeManifestJson, JointKvPhaseMmuCodebook), V2CompilerError> {
     if cfg.upstream_mlp_layer >= gqa.layer_idx {
         return Err(V2CompilerError::NonCausalLayerHop {
@@ -208,12 +208,12 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
 
     let lk = portia_core::LayerIndex::new(cfg.upstream_mlp_layer);
     let base_m = cfg.base_intermediate_size;
-    let mut banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
+    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
     let mut insert =
-        |pol: MountPolicy, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
+        |bank: CartridgeBank, slots: Vec<CompiledSlotBf16>| -> Result<(), V2CompilerError> {
             let entry = WireSlotEntryJson::from_contiguous_slots(&slots, base_m)?;
             banks
-                .entry(pol.wire_key().to_string())
+                .entry(WireBankKey(bank))
                 .or_default()
                 .insert(lk, vec![entry]);
             Ok(())
@@ -225,7 +225,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
     let rs = cfg.read_impulse_scale;
 
     insert(
-        MountPolicy::prefill_segment(PrefillSegmentKind::Schema),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
         vec![mk(
             "prefill_schema",
             0,
@@ -235,7 +235,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::prefill_segment(PrefillSegmentKind::User),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
         vec![mk(
             "prefill_user",
             0,
@@ -245,7 +245,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::prefill_segment(PrefillSegmentKind::ToolObs),
+        CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
         vec![mk(
             "prefill_tool_obs",
             0,
@@ -255,7 +255,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::mode_plan(Mode::Read),
+        CartridgeBank::ModePlan(Mode::Read),
         vec![
             mk(
                 "plan_read_w",
@@ -274,7 +274,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         ],
     )?;
     insert(
-        MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read)),
+        CartridgeBank::ModePayload(Mode::Read),
         vec![mk(
             "payload_read_r",
             0,
@@ -284,7 +284,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         )?],
     )?;
     insert(
-        MountPolicy::mode_plan(Mode::Result),
+        CartridgeBank::ModePlan(Mode::Result),
         vec![
             mk(
                 "plan_result_w",
@@ -303,7 +303,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         ],
     )?;
     insert(
-        MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Result)),
+        CartridgeBank::ModePayload(Mode::Result),
         vec![mk("payload_result_r", 0, &captures.payload_result_obs_query, &r[PhaseMmuSegment::VerifiedObservation as usize], rs)?],
     )?;
     let receipt = WireBisimulationReceipt {
@@ -330,6 +330,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
                 capture_sha256: None,
             }),
             model_id: Some(cfg.model_id.clone()),
+            checkpoint_compatibility: None,
             base_intermediate_size: base_m,
             widened_slots: 2,
             banks,

@@ -212,12 +212,34 @@ impl MlpWidenPlan {
     }
 }
 
+/// Physical disposition of an output shard emitted by [`apply_checkpoint_patch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardDisposition {
+    Rewritten,
+    UnmodifiedCopied,
+    UnmodifiedHardlinked,
+}
+
+impl ShardDisposition {
+    #[inline]
+    #[must_use]
+    pub const fn is_modified(self) -> bool {
+        matches!(self, Self::Rewritten)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_hardlinked(self) -> bool {
+        matches!(self, Self::UnmodifiedHardlinked)
+    }
+}
+
 /// Per-shard provenance emitted by [`apply_checkpoint_patch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardReceipt {
     pub filename: String,
-    pub modified: bool,
-    pub hardlinked: bool,
+    pub disposition: ShardDisposition,
     /// Entire input shard size, including its header.
     pub input_bytes: u64,
     /// Entire output shard size, including its header.

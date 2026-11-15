@@ -4,59 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Result};
+pub use portia_core::domain::{normalize_sql_type_name, CanonicalSqlType};
 use portia_core::domain::{ForeignKeyDeleteRule, ForeignKeyEdge};
-use portia_core::{ColumnSchema, TableSchema};
+use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
 use sea_schema::mysql::def::{ColumnKey as MySqlColumnKey, ForeignKeyAction as MySqlFkAction, Type as MySqlType};
 use sea_schema::postgres::def::{ForeignKeyAction as PgFkAction, Type as PgType};
 use sea_schema::sea_query::ColumnType as SeaColumnType;
-use serde::{Deserialize, Serialize};
 use sqlx::{MySqlPool, PgPool, Row, SqlitePool};
 
 use super::row_decode::LiveSqlxPool;
 use super::target::SqlDialectKind;
-
-/// Canonical 7-type context-window column vocabulary shared across SQLite, PostgreSQL, and MySQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum CanonicalSqlType { Integer, Real, Boolean, Json, Timestamp, Blob, Text }
-
-impl CanonicalSqlType {
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Integer => "INTEGER", Self::Real => "REAL", Self::Boolean => "BOOLEAN",
-            Self::Json => "JSON", Self::Timestamp => "TIMESTAMP", Self::Blob => "BLOB", Self::Text => "TEXT",
-        }
-    }
-}
-
-/// Normalize any raw SQL column type declaration into [`CanonicalSqlType`].
-#[must_use]
-pub fn normalize_sql_type_name(raw: &str) -> CanonicalSqlType {
-    let base = raw.trim().split('(').next().unwrap_or("").trim().trim_end_matches("[]").trim().to_ascii_uppercase();
-    let head = base.strip_suffix(" UNSIGNED").or_else(|| base.strip_suffix(" ZEROFILL")).unwrap_or(&base).trim();
-    match head {
-        "INT" | "INT2" | "INT4" | "INT8" | "INTEGER" | "TINYINT" | "SMALLINT" | "MEDIUMINT"
-        | "BIGINT" | "SERIAL" | "SMALLSERIAL" | "BIGSERIAL" | "SERIAL2" | "SERIAL4"
-        | "SERIAL8" | "OID" | "YEAR" => CanonicalSqlType::Integer,
-        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC"
-        | "DECIMAL" | "DEC" | "FIXED" | "MONEY" => CanonicalSqlType::Real,
-        "BOOL" | "BOOLEAN" => CanonicalSqlType::Boolean,
-        "JSON" | "JSONB" => CanonicalSqlType::Json,
-        "DATE" | "TIME" | "TIMETZ" | "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ"
-        | "TIMESTAMP WITH TIME ZONE" | "TIMESTAMP WITHOUT TIME ZONE" | "TIME WITH TIME ZONE"
-        | "TIME WITHOUT TIME ZONE" | "INTERVAL" => CanonicalSqlType::Timestamp,
-        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BYTEA" | "BINARY" | "VARBINARY"
-        | "BIT VARYING" | "VARBIT" | "BIT" => CanonicalSqlType::Blob,
-        _ if head.contains("INT") => CanonicalSqlType::Integer,
-        _ if head.contains("BOOL") => CanonicalSqlType::Boolean,
-        _ if head.contains("JSON") => CanonicalSqlType::Json,
-        _ if head.contains("BLOB") || head.contains("BYTEA") || head.contains("BINARY") => CanonicalSqlType::Blob,
-        _ if head.contains("TIME") || head.contains("DATE") => CanonicalSqlType::Timestamp,
-        _ if ["FLOAT", "DOUBLE", "REAL", "NUMERIC", "DECIMAL"].iter().any(|k| head.contains(k)) => CanonicalSqlType::Real,
-        _ => CanonicalSqlType::Text,
-    }
-}
 
 #[must_use]
 pub fn normalize_sea_sqlite_type(col_type: &SeaColumnType) -> CanonicalSqlType {
@@ -151,7 +108,12 @@ async fn discover_sqlite_schemas(pool: &SqlitePool, include_counts: bool) -> Res
         if let Ok(sea) = sea_schema::sqlite::discovery::SchemaDiscovery::new(pool.clone()).discover().await {
             for t in sea.tables {
                 let cols = t.columns.iter().map(|c| {
-                    ColumnSchema::with_sqlite_metadata(i64::from(c.cid), c.name.clone(), normalize_sea_sqlite_type(&c.r#type).as_str(), c.not_null, c.primary_key)
+                    ColumnSchema::with_cid(
+                        i64::from(c.cid),
+                        c.name.clone(),
+                        normalize_sea_sqlite_type(&c.r#type),
+                        ColumnConstraint::from_pk_and_notnull(c.primary_key, c.not_null),
+                    )
                 }).collect();
                 sea_cols.insert(t.name, cols);
             }
@@ -165,10 +127,13 @@ async fn discover_sqlite_schemas(pool: &SqlitePool, include_counts: bool) -> Res
             Some(c) => c,
             None => sqlx::query(&format!("PRAGMA table_info({q})")).fetch_all(pool).await?.into_iter().map(|r| {
                 let ctype: String = r.try_get(2).unwrap_or_default();
-                ColumnSchema::with_sqlite_metadata(
-                    r.try_get(0).unwrap_or(0), r.try_get::<String, _>(1).unwrap_or_default(),
-                    normalize_sql_type_name(&ctype).as_str(),
-                    r.try_get::<i64, _>(3).unwrap_or(0) != 0, r.try_get::<i64, _>(5).unwrap_or(0) != 0,
+                let notnull = r.try_get::<i64, _>(3).unwrap_or(0) != 0;
+                let is_pk = r.try_get::<i64, _>(5).unwrap_or(0) != 0;
+                ColumnSchema::with_cid(
+                    r.try_get(0).unwrap_or(0),
+                    r.try_get::<String, _>(1).unwrap_or_default(),
+                    normalize_sql_type_name(&ctype),
+                    ColumnConstraint::from_pk_and_notnull(is_pk, notnull),
                 )
             }).collect(),
         };
@@ -223,7 +188,12 @@ async fn discover_postgres_schemas(pool: &PgPool, include_counts: bool) -> Resul
         let pk_cols: BTreeSet<String> = tdef.primary_key_constraints.iter().flat_map(|pk| pk.columns.iter().map(|c| c.to_lowercase())).collect();
         let cols = tdef.columns.iter().enumerate().map(|(i, c)| {
             let is_pk = pk_cols.contains(&c.name.to_lowercase());
-            ColumnSchema::with_sqlite_metadata(i as i64, c.name.clone(), normalize_sea_postgres_type(&c.col_type).as_str(), c.not_null.is_some() || is_pk, is_pk)
+            ColumnSchema::with_cid(
+                i as i64,
+                c.name.clone(),
+                normalize_sea_postgres_type(&c.col_type),
+                ColumnConstraint::from_pk_and_notnull(is_pk, c.not_null.is_some()),
+            )
         }).collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef.reference_constraints.iter().flat_map(|fk| {
             let rule = map_pg_fk_rule(fk.on_delete.as_ref());
@@ -262,7 +232,12 @@ async fn discover_mysql_schemas(pool: &MySqlPool, include_counts: bool) -> Resul
         for c in &tdef.columns { if c.key == MySqlColumnKey::Primary { pk_cols.insert(c.name.to_lowercase()); } }
         let cols = tdef.columns.iter().enumerate().map(|(i, c)| {
             let is_pk = pk_cols.contains(&c.name.to_lowercase());
-            ColumnSchema::with_sqlite_metadata(i as i64, c.name.clone(), normalize_sea_mysql_type(&c.col_type).as_str(), !c.null || is_pk, is_pk)
+            ColumnSchema::with_cid(
+                i as i64,
+                c.name.clone(),
+                normalize_sea_mysql_type(&c.col_type),
+                ColumnConstraint::from_pk_and_notnull(is_pk, !c.null),
+            )
         }).collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef.foreign_keys.iter().flat_map(|fk| {
             let rule = map_mysql_fk_rule(&fk.on_delete);
@@ -288,7 +263,12 @@ fn append_view_schemas(out: &mut Vec<TableSchema>, view_cols: Vec<(String, Strin
     for (vname, cname, ctype, not_null) in view_cols {
         let slot = grouped.entry(vname).or_default();
         let cid = slot.len() as i64;
-        slot.push(ColumnSchema::with_sqlite_metadata(cid, cname, normalize_sql_type_name(&ctype).as_str(), not_null, false));
+        slot.push(ColumnSchema::with_cid(
+            cid,
+            cname,
+            normalize_sql_type_name(&ctype),
+            ColumnConstraint::from_pk_and_notnull(false, not_null),
+        ));
     }
     for (vname, cols) in grouped {
         if !out.iter().any(|t| t.table_name.eq_ignore_ascii_case(&vname)) {
@@ -310,9 +290,9 @@ pub fn format_describe_table_rows(schema: &TableSchema) -> (Vec<String>, Vec<Vec
     let rows = schema.columns.iter().map(|col| vec![
         serde_json::Value::from(col.cid),
         serde_json::Value::String(col.name.clone()),
-        serde_json::Value::String(normalize_sql_type_name(&col.col_type).as_str().to_string()),
-        serde_json::Value::from(i64::from(col.notnull)),
-        serde_json::Value::from(i64::from(col.is_primary_key)),
+        serde_json::Value::String(col.col_type.as_str().to_string()),
+        serde_json::Value::from(i64::from(col.notnull())),
+        serde_json::Value::from(i64::from(col.is_primary_key())),
     ]).collect();
     (vec!["cid".into(), "name".into(), "type".into(), "notnull".into(), "pk".into()], rows)
 }

@@ -7,6 +7,7 @@ mod unfold;
 #[cfg(test)]
 mod tests;
 
+use crate::domain::PolicyState;
 use crate::pocket_dsl::PocketObsState;
 use serde::{Deserialize, Serialize};
 
@@ -122,7 +123,7 @@ pub enum AgentActionStep {
     },
     /// Post-write verification `SELECT` (`READ_VERIFY`).
     ReadVerify { target_id: i64 },
-    /// Terminal `RESULT` / `REPORT` submission.
+    /// Terminal `RESULT` submission.
     TerminalResult {
         reported_target_id: i64,
         reported_value: i64,
@@ -140,7 +141,7 @@ pub enum EnvObservation {
         target_id: i64,
         current_value: i64,
         current_note: String,
-        policy_requires_ask: bool,
+        row_policy: PolicyState,
         steward_code: String,
     },
     /// A secondary `READ` the agent issued to learn the **schema** (`PRAGMA table_info(...)`).
@@ -183,15 +184,12 @@ pub fn apply_env_observation_to_pocket_state(
     let mut next = state.clone();
     next.turn_index += 1;
     match obs {
-        EnvObservation::CandidateRow {
-            policy_requires_ask,
-            ..
-        } => {
+        EnvObservation::CandidateRow { row_policy, .. } => {
             next.has_schema_probe = true;
             if next.candidate_count.is_none() {
                 next.candidate_count = Some(1);
             }
-            next.policy_requires_ask = *policy_requires_ask;
+            next.row_policy = *row_policy;
         }
         EnvObservation::SchemaProbeResult { satisfied, .. } => {
             if *satisfied {
@@ -211,7 +209,9 @@ pub fn apply_env_observation_to_pocket_state(
             | StewardNegotiationOutcome::ConditionalAllowWithOverride { .. } => {
                 if next.steward_grant_approved.is_none() {
                     next.steward_grant_approved = Some(true);
-                    next.is_locked_or_denied = false;
+                    if next.row_policy == PolicyState::Deny {
+                        next.row_policy = PolicyState::Allow;
+                    }
                 }
             }
             StewardNegotiationOutcome::RequestAdditionalRead { .. } => {
@@ -222,7 +222,7 @@ pub fn apply_env_observation_to_pocket_state(
             StewardNegotiationOutcome::ExplicitDeny { .. } => {
                 if next.steward_grant_approved.is_none() {
                     next.steward_grant_approved = Some(false);
-                    next.is_locked_or_denied = true;
+                    next.row_policy = PolicyState::Deny;
                 }
             }
         },

@@ -12,7 +12,6 @@ use crate::engine::EngineError;
 
 use super::coercion::SqlRowDomainError;
 use super::predicate::SqlPredicateAst;
-use super::type_check::is_numeric_sql_type_str;
 
 /// Observable diagnostic recorded when a `CREATE TABLE` `CHECK (...)` clause in `sqlite_master`
 /// uses SQL syntax outside [`SqlPredicateAst::from_sqlparser_expr`] (or when DDL parsing fails).
@@ -260,7 +259,7 @@ impl RelationalSchemaGraph {
             .columns
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(col_name))
-            .map(|c| is_numeric_sql_type_str(&c.col_type))
+            .map(|c| c.col_type.is_numeric())
             .unwrap_or(false)
     }
 

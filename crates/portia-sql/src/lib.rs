@@ -20,14 +20,14 @@ pub use grammar_trie::{
     TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
     UPSTREAM_SQLITE_LARK_GRAMMAR,
 };
-pub use portia_core::{ColumnSchema, TableSchema};
+pub use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
 
 pub use backend::{
     clone_sqlite_via_sqlx_or_backup, format_describe_table_rows, format_show_tables_rows,
     format_sql_blob_cell, normalize_sql_type_name, redact_db_url_credentials, scrub_db_url_error,
-    CanonicalSqlType, DbAccessMode, DbTarget, GuardedWriteOutcome, LiveSqlxPool,
-    ReadonlyQueryOutcome, RedactedDbDisplay, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit,
-    SqlxMultiDbBackend,
+    CanonicalSqlType, DbAccessMode, DbTarget, GuardedWriteError, GuardedWriteOutcome,
+    LiveSqlxPool, ReadonlyQueryOutcome, RedactedDbDisplay, SqlDialectKind, SqlQueryBudget,
+    SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 pub use engine::{
     clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,

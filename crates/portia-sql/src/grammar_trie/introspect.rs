@@ -1,7 +1,7 @@
 //! SQLite `PRAGMA table_info` schema introspection and multi-DB catalog discovery over
 //! [`SqlxMultiDbBackend`], plus opt-in decoy-column classifier re-export.
 
-use portia_core::{ColumnSchema, TableSchema};
+use portia_core::{normalize_sql_type_name, ColumnConstraint, ColumnSchema, TableSchema};
 use sqlx::Row;
 
 use crate::backend::{LiveSqlxPool, SqlxMultiDbBackend};
@@ -34,12 +34,11 @@ pub fn inspect_table_schema(
                 let col_type: String = row.try_get(2)?;
                 let notnull = row.try_get::<i64, _>(3).unwrap_or(0) != 0;
                 let is_primary_key = row.try_get::<i64, _>(5).unwrap_or(0) > 0;
-                cols.push(ColumnSchema::with_sqlite_metadata(
+                cols.push(ColumnSchema::with_cid(
                     cid,
                     name,
-                    col_type,
-                    notnull,
-                    is_primary_key,
+                    normalize_sql_type_name(&col_type),
+                    ColumnConstraint::from_pk_and_notnull(is_primary_key, notnull),
                 ));
             }
             Ok(TableSchema::new(table_name, cols))

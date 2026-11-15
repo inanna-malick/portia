@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use futures::{Stream, StreamExt};
 use portia_core::StewardAuthState;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ mod redaction;
 mod row_decode;
 mod sandbox;
 mod target;
+mod write_error;
 
 #[cfg(test)]
 mod tests;
@@ -125,25 +126,26 @@ impl ProtectedRowMultisetDigest {
 }
 
 impl QualifiedTableRef {
-    pub fn from_object_name_for_dialect(name: &ObjectName, dialect: SqlDialectKind) -> Result<Self> {
+    pub fn from_object_name_for_dialect(name: &ObjectName, dialect: SqlDialectKind) -> std::result::Result<Self, GuardedWriteError> {
+        let map_e = |e: String| GuardedWriteError::InvalidWriteSql(e.strip_prefix("InvalidWriteSQL: ").unwrap_or(&e).to_string());
         match dialect {
-            SqlDialectKind::Sqlite => Self::from_sqlite_object_name(name, "InvalidWriteSQL").map_err(|e| anyhow!(e)),
+            SqlDialectKind::Sqlite => Self::from_sqlite_object_name(name, "InvalidWriteSQL").map_err(map_e),
             SqlDialectKind::Postgres => {
-                let raw = Self::from_object_name(name).map_err(|e| anyhow!(e))?;
+                let raw = Self::from_object_name(name).map_err(map_e)?;
                 let fold = |idx: usize, s: String| if name.0[idx].quote_style.is_none() { s.to_lowercase() } else { s };
                 Ok(match raw.schema {
                     Some(sch) => Self { schema: Some(fold(0, sch)), table: fold(1, raw.table) },
                     None => Self { schema: None, table: fold(0, raw.table) },
                 })
             }
-            SqlDialectKind::MySql => Self::from_object_name(name).map_err(|e| anyhow!(e)),
+            SqlDialectKind::MySql => Self::from_object_name(name).map_err(map_e),
         }
     }
 
-    pub fn parse_expected(expected_table: &str, dialect: SqlDialectKind) -> Result<Self> {
+    pub fn parse_expected(expected_table: &str, dialect: SqlDialectKind) -> std::result::Result<Self, GuardedWriteError> {
         let trimmed = expected_table.trim();
         if trimmed.is_empty() {
-            bail!("InvalidWriteSQL: expected_table must not be empty");
+            return Err(GuardedWriteError::InvalidWriteSql("expected_table must not be empty".to_string()));
         }
         let fold = |s: &str| match dialect {
             SqlDialectKind::Sqlite | SqlDialectKind::Postgres => s.to_lowercase(),
@@ -155,7 +157,7 @@ impl QualifiedTableRef {
         if let Ok(mut p) = SqlParser::new(dialect.sqlparser_dialect()).try_with_sql(trimmed) {
             if let Ok(idents) = p.parse_multipart_identifier() {
                 let obj = ObjectName(idents);
-                let mut qref = Self::from_object_name(&obj).map_err(|e| anyhow!(e))?;
+                let mut qref = Self::from_object_name(&obj).map_err(|e| GuardedWriteError::InvalidWriteSql(e.strip_prefix("InvalidWriteSQL: ").unwrap_or(&e).to_string()))?;
                 if matches!(dialect, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) {
                     if let Some(s) = &mut qref.schema {
                         if obj.0[0].quote_style.is_none() { *s = s.to_lowercase(); }
@@ -171,7 +173,7 @@ impl QualifiedTableRef {
         if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
             return Ok(Self { schema: Some(fold(parts[0])), table: fold(parts[1]) });
         }
-        bail!("InvalidWriteSQL: malformed expected_table `{expected_table}`")
+        Err(GuardedWriteError::InvalidWriteSql(format!("malformed expected_table `{expected_table}`")))
     }
 
     #[must_use]
@@ -212,10 +214,22 @@ pub(crate) fn build_steward_tier_count_sql(
     q
 }
 
-pub(crate) fn enforce_steward_tier_counts(deny_count: i64, ask_count: i64, table: &str, auth: StewardAuthState) -> Result<()> {
-    if deny_count > 0 { bail!("StewardRowDenied: write targets {deny_count} DENY-governed cell(s) in `{table}`"); }
+pub(crate) fn enforce_steward_tier_counts(
+    deny_count: i64,
+    ask_count: i64,
+    table: &str,
+    auth: StewardAuthState,
+) -> std::result::Result<(), GuardedWriteError> {
+    if deny_count > 0 {
+        return Err(GuardedWriteError::StewardRowDenied {
+            table: table.to_string(),
+        });
+    }
     if ask_count > 0 && !auth.is_granted() {
-        bail!("StewardApprovalRequired: write targets {ask_count} ASK-governed cell(s) in `{table}` (auth={})", auth.as_wire_str());
+        return Err(GuardedWriteError::StewardApprovalRequired {
+            table: table.to_string(),
+            auth,
+        });
     }
     Ok(())
 }
@@ -288,3 +302,4 @@ pub use row_decode::{
 };
 pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
 pub use target::{DbTarget, SqlDialectKind};
+pub use write_error::GuardedWriteError;

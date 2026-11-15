@@ -234,7 +234,8 @@ fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_a
     let clean = sample_valid_receipt();
     assert!(clean.compute_acceptance().all_passed());
     let wrap = |rcpt: WireBisimulationReceipt| WireCartridgeManifestJson {
-        header: None, model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()), base_intermediate_size: 3584,
+        header: None, model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+        checkpoint_compatibility: None, base_intermediate_size: 3584,
         widened_slots: 64, banks: BTreeMap::new(), permanent_static: BTreeMap::new(),
         mode_grammars: BTreeMap::new(), bisimulation_receipt: Some(rcpt),
     };

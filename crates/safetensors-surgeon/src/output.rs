@@ -1,6 +1,7 @@
 use crate::checkpoint::{PlannedRewrite, Preflight, Shard};
 use crate::{
-    mmap, tensor, CheckpointPatchPlan, OutputStrategy, PatchReceipt, ShardReceipt, SurgeonError,
+    mmap, tensor, CheckpointPatchPlan, OutputStrategy, PatchReceipt, ShardDisposition,
+    ShardReceipt, SurgeonError,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -103,25 +104,32 @@ fn rewrite(
         .map_err(|e| io_error(dest, e.error))?;
     Ok(hash)
 }
-fn link_or_copy(source: &Path, dest: &Path, hardlink: bool) -> Result<bool, SurgeonError> {
-    link_with(source, dest, hardlink, |a, b| fs::hard_link(a, b))
+fn link_or_copy(
+    source: &Path,
+    dest: &Path,
+    strategy: OutputStrategy,
+) -> Result<ShardDisposition, SurgeonError> {
+    link_with(source, dest, strategy, |a, b| fs::hard_link(a, b))
 }
 fn link_with(
     source: &Path,
     dest: &Path,
-    hardlink: bool,
+    strategy: OutputStrategy,
     hard_link: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<bool, SurgeonError> {
-    if hardlink {
-        let source = fs::canonicalize(source).map_err(|e| io_error(source, e))?;
-        match hard_link(&source, dest) {
-            Ok(()) => return Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-            Err(e) => return Err(io_error(dest, e)),
+) -> Result<ShardDisposition, SurgeonError> {
+    match strategy {
+        OutputStrategy::HardlinkUnmodifiedShards => {
+            let canonical = fs::canonicalize(source).map_err(|e| io_error(source, e))?;
+            match hard_link(&canonical, dest) {
+                Ok(()) => return Ok(ShardDisposition::UnmodifiedHardlinked),
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+                Err(e) => return Err(io_error(dest, e)),
+            }
         }
+        OutputStrategy::CopyUnmodifiedShards => {}
     }
     fs::copy(source, dest).map_err(|e| io_error(dest, e))?;
-    Ok(false)
+    Ok(ShardDisposition::UnmodifiedCopied)
 }
 fn json_file(path: &Path, value: &serde_json::Value) -> Result<(), SurgeonError> {
     let mut file = File::create(path).map_err(|e| io_error(path, e))?;
@@ -144,19 +152,14 @@ pub(crate) fn apply(
     let mut total = 0u64;
     for shard in &pre.shards {
         let dest = stage.path().join(&shard.filename);
-        let modified = shard.rewrite.is_some();
-        let (sha256, payload, hardlinked) = if let Some(planned) = &shard.rewrite {
+        let (sha256, payload, disposition) = if let Some(planned) = &shard.rewrite {
             (
                 rewrite(shard, planned, &dest, plan)?,
                 planned.payload_bytes,
-                false,
+                ShardDisposition::Rewritten,
             )
         } else {
-            let linked = link_or_copy(
-                &shard.path,
-                &dest,
-                plan.output_strategy == OutputStrategy::HardlinkUnmodifiedShards,
-            )?;
+            let disp = link_or_copy(&shard.path, &dest, plan.output_strategy)?;
             (
                 hash_file(&dest)?,
                 shard
@@ -164,7 +167,7 @@ pub(crate) fn apply(
                     .values()
                     .map(|t| (t.data_offsets.1 - t.data_offsets.0) as u64)
                     .sum(),
-                linked,
+                disp,
             )
         };
         total = total
@@ -173,8 +176,7 @@ pub(crate) fn apply(
         let bytes = fs::metadata(&dest).map_err(|e| io_error(&dest, e))?.len();
         receipts.push(ShardReceipt {
             filename: shard.filename.clone(),
-            modified,
-            hardlinked,
+            disposition,
             bytes,
             input_bytes: shard.bytes,
             byte_delta: delta(&dest, bytes, shard.bytes)?,
@@ -330,17 +332,24 @@ mod tests {
         let source = dir.path().join("source");
         let dest = dir.path().join("dest");
         fs::write(&source, b"payload").unwrap();
-        assert!(!link_with(&source, &dest, true, |_, _| Err(io::Error::from(
-            io::ErrorKind::CrossesDevices
-        )))
-        .unwrap());
-        assert_eq!(fs::read(dest).unwrap(), b"payload");
-        assert!(
-            link_with(&source, &dir.path().join("denied"), true, |_, _| Err(
-                io::Error::from(io::ErrorKind::PermissionDenied)
-            ))
-            .is_err()
+        assert_eq!(
+            link_with(
+                &source,
+                &dest,
+                OutputStrategy::HardlinkUnmodifiedShards,
+                |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices))
+            )
+            .unwrap(),
+            ShardDisposition::UnmodifiedCopied
         );
+        assert_eq!(fs::read(dest).unwrap(), b"payload");
+        assert!(link_with(
+            &source,
+            &dir.path().join("denied"),
+            OutputStrategy::HardlinkUnmodifiedShards,
+            |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        )
+        .is_err());
     }
     #[test]
     fn failed_publication_rolls_back() {

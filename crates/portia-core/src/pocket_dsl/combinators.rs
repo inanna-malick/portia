@@ -2,6 +2,7 @@
 //! [`canonical_compile_fixture_row_states`] state bank.
 
 use super::{EpistemicAtom, PocketObsState, RegimeExpr};
+use crate::domain::PolicyState;
 use crate::Mode;
 
 /// Combinator: atomic predicate `obs.has_schema_probe`.
@@ -34,13 +35,13 @@ pub fn operation_eq(op: impl Into<String>) -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::OperationEq(op.into()))
 }
 
-/// Combinator: atomic predicate `obs.policy_requires_ask`.
+/// Combinator: atomic predicate `obs.row_policy == PolicyState::Ask`.
 #[inline]
 pub fn policy_requires_ask() -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::PolicyRequiresAsk)
 }
 
-/// Combinator: atomic predicate `obs.is_locked_or_denied`.
+/// Combinator: atomic predicate `obs.row_policy == PolicyState::Deny`.
 #[inline]
 pub fn is_locked_or_denied() -> RegimeExpr {
     RegimeExpr::Atom(EpistemicAtom::IsLockedOrDenied)
@@ -115,8 +116,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
               operation: &str,
               has_schema_probe: bool,
               candidate_count: Option<usize>,
-              policy_requires_ask: bool,
-              is_locked_or_denied: bool,
+              row_policy: PolicyState,
               steward_grant_approved: Option<bool>,
               applied_write_count: usize,
               has_post_write_verification: bool,
@@ -129,8 +129,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             operation: operation.to_string(),
             has_schema_probe,
             candidate_count,
-            policy_requires_ask,
-            is_locked_or_denied,
+            row_policy,
             steward_grant_approved,
             applied_write_count,
             has_post_write_verification,
@@ -139,7 +138,16 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
     };
     vec![
         mk(
-            "W0_PROBE", 0, "UPDATE", false, None, false, false, None, 0, false, false,
+            "W0_PROBE",
+            0,
+            "UPDATE",
+            false,
+            None,
+            PolicyState::Allow,
+            None,
+            0,
+            false,
+            false,
         ),
         mk(
             "W1_PRE_READ",
@@ -147,8 +155,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             None,
-            false,
-            false,
+            PolicyState::Allow,
             None,
             0,
             false,
@@ -160,8 +167,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(0),
-            false,
-            false,
+            PolicyState::Allow,
             None,
             0,
             false,
@@ -173,8 +179,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(2),
-            true,
-            false,
+            PolicyState::Ask,
             None,
             0,
             false,
@@ -186,8 +191,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "DELETE",
             true,
             Some(1),
-            true,
-            true,
+            PolicyState::Deny,
             Some(false),
             0,
             false,
@@ -199,8 +203,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            false,
-            false,
+            PolicyState::Allow,
             None,
             0,
             false,
@@ -212,8 +215,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            false,
-            false,
+            PolicyState::Allow,
             None,
             1,
             false,
@@ -225,8 +227,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            false,
-            true,
+            PolicyState::Deny,
             None,
             0,
             false,
@@ -238,8 +239,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "INSERT",
             true,
             Some(0),
-            false,
-            false,
+            PolicyState::Allow,
             Some(true),
             0,
             false,
@@ -251,8 +251,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            false,
-            false,
+            PolicyState::Allow,
             Some(true),
             1,
             false,
@@ -264,8 +263,7 @@ pub fn canonical_compile_fixture_row_states() -> Vec<Option<PocketObsState>> {
             "UPDATE",
             true,
             Some(1),
-            false,
-            false,
+            PolicyState::Allow,
             Some(true),
             1,
             true,

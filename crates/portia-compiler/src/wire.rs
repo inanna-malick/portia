@@ -10,7 +10,9 @@ pub use crate::wire_receipt::{
     ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,
 };
 use half::bf16;
-use portia_core::{GrammarCartridgeSpec, Mode, MountPolicy, PenOwner};
+use portia_core::{
+    CheckpointCompatibilityKey, GrammarCartridgeSpec, Mode, MountPolicy, PenOwner, WireBankKey,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -206,10 +208,6 @@ impl WireBisimulationReceipt {
     }
 }
 
-fn default_base_inter() -> usize {
-    3584
-}
-
 /// Complete executable runtime manifest consumed by `portia_qwen_stdio_worker.py` and `portia-cli`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireCartridgeManifestJson {
@@ -217,11 +215,12 @@ pub struct WireCartridgeManifestJson {
     pub header: Option<WireCartridgeHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    #[serde(default = "default_base_inter")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
     #[serde(default, with = "crate::wire_layer::banks_keyed_by_layer")]
-    pub banks: BTreeMap<String, LayerMap<Vec<WireSlotEntryJson>>>,
+    pub banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -229,7 +228,7 @@ pub struct WireCartridgeManifestJson {
     )]
     pub permanent_static: LayerMap<Vec<WireSlotEntryJson>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mode_grammars: BTreeMap<String, GrammarCartridgeSpec>,
+    pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bisimulation_receipt: Option<WireBisimulationReceipt>,
 }
@@ -274,6 +273,11 @@ impl WireCartridgeManifestJson {
     /// Verify bounds, non-overlapping slot intervals, a self-consistent receipt, and a consistent `d`.
     pub fn verify_schema_integrity(&self) -> Result<(), V2CompilerError> {
         self.model_family()?;
+        if let Some(compat) = &self.checkpoint_compatibility {
+            compat
+                .validate()
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        }
         if self.widened_slots == 0 || self.base_intermediate_size == 0 {
             return Err(V2CompilerError::WireIntegrity(
                 "widened_slots and base_intermediate_size must be > 0".to_string(),
@@ -306,7 +310,6 @@ impl WireCartridgeManifestJson {
         }
 
         for (bank_key, layers) in &self.banks {
-            let _ = parse_mount_policy_and_pen(bank_key)?;
             for (l_key, entries) in layers {
                 let mut used = BTreeSet::new();
                 let st_slots = static_by_layer.get(l_key);

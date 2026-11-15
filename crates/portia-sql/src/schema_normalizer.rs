@@ -41,7 +41,7 @@ pub fn classify_fk_cardinality(
     let pk_cols: Vec<&str> = child_schema
         .columns
         .iter()
-        .filter(|c| c.is_primary_key)
+        .filter(|c| c.is_primary_key())
         .map(|c| c.name.as_str())
         .collect();
     if pk_cols.len() == 1 && pk_cols[0].eq_ignore_ascii_case(&edge.child_col) {
@@ -58,20 +58,19 @@ pub fn render_canonical_table_ddl(schema: &TableSchema, outgoing_fks: &[ForeignK
     let pk_cols: Vec<&str> = schema
         .columns
         .iter()
-        .filter(|c| c.is_primary_key)
+        .filter(|c| c.is_primary_key())
         .map(|c| c.name.as_str())
         .collect();
     let composite_pk = pk_cols.len() > 1;
 
     let mut lines: Vec<String> = Vec::with_capacity(schema.columns.len() + outgoing_fks.len() + 1);
     for col in &schema.columns {
-        let col_type = if col.col_type.trim().is_empty() {
-            "ANY"
-        } else {
-            col.col_type.trim()
-        };
-        let mut decl = format!("  {} {}", quote_sqlite_ident_if_needed(&col.name), col_type);
-        if col.is_primary_key && !composite_pk {
+        let mut decl = format!(
+            "  {} {}",
+            quote_sqlite_ident_if_needed(&col.name),
+            col.col_type.as_str()
+        );
+        if col.is_primary_key() && !composite_pk {
             decl.push_str(" PRIMARY KEY");
         } else if !col.nullable() {
             decl.push_str(" NOT NULL");
@@ -123,7 +122,7 @@ pub fn render_compact_table_directory(graph: &RelationalSchemaGraph) -> String {
         let pk_list: Vec<&str> = tschema
             .columns
             .iter()
-            .filter(|c| c.is_primary_key)
+            .filter(|c| c.is_primary_key())
             .map(|c| c.name.as_str())
             .collect();
         let pk_tag = if pk_list.is_empty() {

@@ -154,6 +154,23 @@ pub enum EngineError {
     SchemaIntrospection { detail: String },
 }
 
+impl From<crate::backend::GuardedWriteError> for EngineError {
+    fn from(err: crate::backend::GuardedWriteError) -> Self {
+        match err {
+            crate::backend::GuardedWriteError::Database(sx) => Self::Sqlx(sx),
+            crate::backend::GuardedWriteError::WriteRowCapExceeded {
+                affected,
+                max_write_rows,
+            } => Self::MaxWriteRowsExceeded {
+                rows_affected: affected,
+                max_write_rows,
+                sql: "<guarded_write>".to_string(),
+            },
+            other => Self::Backend(other.to_string()),
+        }
+    }
+}
+
 impl From<anyhow::Error> for EngineError {
     fn from(err: anyhow::Error) -> Self {
         match err.downcast::<EngineError>() {

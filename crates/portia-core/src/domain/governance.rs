@@ -12,11 +12,8 @@ pub enum PolicyState {
     Deny,
 }
 
-/// Type alias for row-level policy decisions observed inside SQLite `<tool_response>` rows.
+/// Type alias for row-level policy decisions observed inside `<tool_response>` rows.
 pub type RowPolicyDecision = PolicyState;
-
-/// Type alias for steward inquiry decisions (`ALLOW` / `ASK` / `DENY`).
-pub type StewardDecision = PolicyState;
 
 impl PolicyState {
     pub const ALL: [PolicyState; 3] = [PolicyState::Allow, PolicyState::Ask, PolicyState::Deny];

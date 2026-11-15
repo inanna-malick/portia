@@ -44,7 +44,6 @@ pub const TOKEN_SPACE_READ: u32 = 18104; // " READ"
 pub const TOKEN_SPACE_AS: u32 = 5574; // " AS"
 pub const TOKEN_SPACE_WRITE: u32 = 37272; // " WRITE"
 pub const TOKEN_SPACE_RESULT: u32 = 27604; // " RESULT"
-pub const TOKEN_SPACE_REPORT: u32 = 42616; // " REPORT" (legacy alias -> Mode::Result)
 pub const TOKEN_SPACE_AB: u32 = 13732; // " AB"
 
 /// Bare (no-leading-space) mode first-token IDs in Qwen3.5 (emitted if model omits space
@@ -55,7 +54,6 @@ pub const TOKEN_BARE_ASK: u32 = 7150; // "ASK"
 pub const TOKEN_BARE_AS: u32 = 1846; // "AS"
 pub const TOKEN_BARE_WRITE: u32 = 31695; // "WRITE"
 pub const TOKEN_BARE_RESULT: u32 = 13694; // "RESULT"
-pub const TOKEN_BARE_REPORT: u32 = 75454; // "REPORT"
 pub const TOKEN_BARE_AB: u32 = 1803; // "AB"
 
 /// Mode continuation token IDs in Qwen3.5.
@@ -131,12 +129,12 @@ pub fn resolve_qwen35_mode_first_token(token_id: u32) -> Option<ModeFirstTokenMa
             had_leading_space: false,
             expected_continuations: &[],
         }),
-        TOKEN_SPACE_RESULT | TOKEN_SPACE_REPORT => Some(ModeFirstTokenMatch {
+        TOKEN_SPACE_RESULT => Some(ModeFirstTokenMatch {
             mode: Mode::Result,
             had_leading_space: true,
             expected_continuations: &[],
         }),
-        TOKEN_BARE_RESULT | TOKEN_BARE_REPORT => Some(ModeFirstTokenMatch {
+        TOKEN_BARE_RESULT => Some(ModeFirstTokenMatch {
             mode: Mode::Result,
             had_leading_space: false,
             expected_continuations: &[],
@@ -244,7 +242,7 @@ pub fn heal_delimiter_crossing(
 }
 
 /// Heal a raw mode header buffer (between `[MODE:` and `]`) into a canonical `Mode`.
-/// Accepts both canonical space-prefixed (`" READ"`, `" PROBE"`) and bare (`"READ"`, `"PROBE"`, `"REPORT"`)
+/// Accepts both canonical space-prefixed (`" READ"`, `" PROBE"`) and bare (`"READ"`, `"PROBE"`)
 /// emissions without failing on missing/extra space around the mode word.
 pub fn heal_mode_label_buffer(label_before_bracket: &str) -> Result<Mode, CoreProtocolError> {
     Mode::parse_flexible(label_before_bracket)
@@ -252,15 +250,13 @@ pub fn heal_mode_label_buffer(label_before_bracket: &str) -> Result<Mode, CorePr
 }
 
 /// Check whether a partial text buffer after `[MODE:` (before `]` has been seen) is still a valid
-/// prefix of at least one canonical or bare mode label (including `"REPORT"`).
+/// prefix of at least one canonical 6-mode label.
 pub fn is_valid_mode_label_prefix(partial: &str) -> bool {
     if partial.is_empty() || partial == " " {
         return true;
     }
     let trimmed = partial.strip_prefix(' ').unwrap_or(partial);
-    const CANDIDATES: [&str; 7] = [
-        "PROBE", "READ", "ASK", "WRITE", "RESULT", "REPORT", "ABSTAIN",
-    ];
+    const CANDIDATES: [&str; 6] = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"];
     CANDIDATES.iter().any(|cand| cand.starts_with(trimmed))
 }
 
@@ -296,17 +292,13 @@ mod tests {
             Mode::Probe
         );
         assert_eq!(
-            resolve_qwen35_mode_first_token(TOKEN_BARE_REPORT)
+            resolve_qwen35_mode_first_token(TOKEN_BARE_RESULT)
                 .unwrap()
                 .mode,
             Mode::Result
         );
-        assert_eq!(
-            resolve_qwen35_mode_first_token(TOKEN_SPACE_REPORT)
-                .unwrap()
-                .mode,
-            Mode::Result
-        );
+        assert_eq!(Mode::parse_flexible("REPORT"), None);
+        assert!(!is_valid_mode_label_prefix("REP"));
     }
 
     #[test]

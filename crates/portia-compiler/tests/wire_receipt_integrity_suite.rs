@@ -30,6 +30,7 @@ fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
     WireCartridgeManifestJson {
         header: None,
         model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+        checkpoint_compatibility: None,
         base_intermediate_size: 3584,
         widened_slots: 64,
         banks: BTreeMap::new(),

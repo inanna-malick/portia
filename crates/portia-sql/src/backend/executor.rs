@@ -24,8 +24,8 @@ use super::row_decode::{
 use super::sandbox::DbAccessMode;
 use super::target::{validate_readonly_sql, validate_write_sql, DbTarget, SqlDialectKind};
 use super::{
-    collect_bounded_stream, GuardedWriteOutcome, ReadonlyQueryOutcome, SqlQueryBudget,
-    SqlStreamLimitHit,
+    collect_bounded_stream, GuardedWriteError, GuardedWriteOutcome, ReadonlyQueryOutcome,
+    SqlQueryBudget, SqlStreamLimitHit,
 };
 
 fn is_pg_statement_timeout(err: &sqlx::Error) -> bool {
@@ -262,12 +262,12 @@ impl SqlxMultiDbBackend {
         steward_policy_cols: &[String],
         steward_auth: StewardAuthState,
         cancel_flag: Option<&AtomicBool>,
-    ) -> Result<GuardedWriteOutcome> {
-        if self.is_read_only() { bail!("ReadOnlyBackend: write refused on read-only database"); }
+    ) -> std::result::Result<GuardedWriteOutcome, GuardedWriteError> {
+        if self.is_read_only() { return Err(GuardedWriteError::ReadOnlyBackend); }
         let max_write_rows = max_write_rows.min(self.access_mode.max_write_rows());
-        if steward_auth == StewardAuthState::Denied { bail!("StewardDenied: write refused after Steward DENY"); }
+        if steward_auth == StewardAuthState::Denied { return Err(GuardedWriteError::StewardDenied); }
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            bail!("SQLQueryCancelled: interrupted by cancel_flag before write");
+            return Err(GuardedWriteError::QueryCancelled);
         }
         let (stmt_ref, expected_ref, parsed_op, scope_probe) =
             validate_write_sql(self.dialect(), sql, target_table, write_op)?;

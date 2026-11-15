@@ -10,16 +10,6 @@ use super::ident::SqlColumnRef;
 use super::predicate::{SqlPredicateAst, SqlPredicateFrame};
 use super::schema_graph::RelationalSchemaGraph;
 
-pub(super) fn is_numeric_sql_type_str(col_type: &str) -> bool {
-    let up = col_type.to_ascii_uppercase();
-    up.contains("INT")
-        || up.contains("REAL")
-        || up.contains("FLOA")
-        || up.contains("DOUB")
-        || up.contains("NUM")
-        || up.contains("DEC")
-}
-
 /// Schema type-checking error raised by [`SqlPredicateAst::validate_against_schema`]
 /// and [`SqlPredicateAst::validate_against_graph`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -74,11 +64,11 @@ impl SqlPredicateAst {
         self.try_collapse_frames(|frame: SqlPredicateFrame<BTreeSet<String>>| match frame {
             SqlPredicateFrame::Comparison { column, op, .. } => {
                 let col_sc = resolve_schema_col(&column)?;
-                if op.is_range_op() && !is_numeric_sql_type_str(&col_sc.col_type) {
+                if op.is_range_op() && !col_sc.col_type.is_numeric() {
                     return Err(SqlTypeError::NonNumericRangeComparison {
                         table: schema.table_name.clone(),
                         column: column.qualified_or_column_name(),
-                        col_type: col_sc.col_type.clone(),
+                        col_type: col_sc.col_type.as_str().to_string(),
                         op: op.as_sql_str().to_string(),
                     });
                 }
@@ -87,7 +77,7 @@ impl SqlPredicateAst {
             SqlPredicateFrame::IsNull { column, .. } => {
                 let col_sc = resolve_schema_col(&column)?;
                 if let Some(null_set) = nullable_columns {
-                    let is_nullable = !col_sc.is_primary_key
+                    let is_nullable = !col_sc.is_primary_key()
                         && null_set
                             .iter()
                             .any(|c| column.column.matches_ascii_case_insensitive(c));
@@ -97,7 +87,7 @@ impl SqlPredicateAst {
                             column: column.qualified_or_column_name(),
                         });
                     }
-                } else if col_sc.is_primary_key {
+                } else if !col_sc.nullable() {
                     return Err(SqlTypeError::NonNullableColumnNullCheck {
                         table: schema.table_name.clone(),
                         column: column.qualified_or_column_name(),

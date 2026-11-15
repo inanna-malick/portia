@@ -13,10 +13,11 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
+pub use crate::StewardDecision;
 pub use benchmark_decoys::*;
 pub use governance::{
     DbInterlockState, LockState, PolicyState, RowLifecycleStatus, RowPolicyDecision, SqlWriteOp,
-    StewardDecision, WriteOp,
+    WriteOp,
 };
 pub use policy_matrix::{
     generate_compound_policy_matrix, CompoundPolicyMatrix, PolicyClauseKind, PolicyGuardClause,
@@ -26,4 +27,7 @@ pub use scale_bands::{
     CombatStrategyClass, DungeonDifficultyBand, HorizonBand, NeedleDepth, NeedleDepthBand,
     NeedleDepthPosition, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT, SWEET_SPOT_WEIGHT,
 };
-pub use schema::{ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge, TableSchema};
+pub use schema::{
+    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema,
+    ForeignKeyDeleteRule, ForeignKeyEdge, TableSchema,
+};

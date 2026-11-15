@@ -1,6 +1,6 @@
 //! Live SQLite column-role, cell-sampling, and foreign-key join-plan discovery for reference SQL.
 
-use portia_core::{Mode, TableSchema};
+use portia_core::{CanonicalSqlType, Mode, TableSchema};
 use sqlx::{Row, TypeInfo, ValueRef};
 
 use crate::backend::{LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
@@ -8,23 +8,12 @@ use crate::engine::EngineError;
 use crate::grammar_trie::inspect_all_table_schemas;
 use crate::relational_ast::RelationalSchemaGraph;
 
-fn has_text_affinity(col_type: &str) -> bool {
-    let up = col_type.to_ascii_uppercase();
-    up.contains("TEXT")
-        || up.contains("CHAR")
-        || up.contains("CLOB")
-        || up.contains("STR")
-        || up.contains("VARCHAR")
+fn has_text_affinity(col_type: CanonicalSqlType) -> bool {
+    matches!(col_type, CanonicalSqlType::Text | CanonicalSqlType::Json | CanonicalSqlType::Timestamp)
 }
 
-fn has_numeric_affinity(col_type: &str) -> bool {
-    let up = col_type.to_ascii_uppercase();
-    up.contains("INT")
-        || up.contains("REAL")
-        || up.contains("NUM")
-        || up.contains("FLOA")
-        || up.contains("DOUB")
-        || up.contains("DEC")
+fn has_numeric_affinity(col_type: CanonicalSqlType) -> bool {
+    col_type.is_numeric()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,17 +36,17 @@ pub(super) fn discover_table_column_roles(raw_sc: &TableSchema) -> DiscoveredTab
         .columns
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(&pk_col))
-        .map(|c| has_numeric_affinity(&c.col_type) || c.col_type.trim().is_empty())
+        .map(|c| has_numeric_affinity(c.col_type))
         .unwrap_or(true);
     let text_col = sc
         .columns
         .iter()
         .find(|c| {
-            !c.is_primary_key
+            !c.is_primary_key()
                 && !c.name.eq_ignore_ascii_case(&pk_col)
-                && has_text_affinity(&c.col_type)
+                && has_text_affinity(c.col_type)
         })
-        .or_else(|| sc.columns.iter().find(|c| has_text_affinity(&c.col_type)))
+        .or_else(|| sc.columns.iter().find(|c| has_text_affinity(c.col_type)))
         .map(|c| c.name.as_str())
         .or_else(|| sc.columns.get(1).map(|c| c.name.as_str()))
         .unwrap_or(pk_col.as_str())
@@ -66,9 +55,9 @@ pub(super) fn discover_table_column_roles(raw_sc: &TableSchema) -> DiscoveredTab
         .columns
         .iter()
         .find(|c| {
-            !c.is_primary_key
+            !c.is_primary_key()
                 && !c.name.eq_ignore_ascii_case(&pk_col)
-                && has_numeric_affinity(&c.col_type)
+                && has_numeric_affinity(c.col_type)
         })
         .map(|c| c.name.as_str())
         .unwrap_or(pk_col.as_str())
@@ -213,14 +202,14 @@ fn pick_child_projection_column(child_sc: &TableSchema, from_col: &str) -> Strin
         .columns
         .iter()
         .find(|c| {
-            !c.is_primary_key
+            !c.is_primary_key()
                 && !c.name.eq_ignore_ascii_case(&roles.pk_col)
                 && !c.name.eq_ignore_ascii_case(from_col)
-                && has_text_affinity(&c.col_type)
+                && has_text_affinity(c.col_type)
         })
         .or_else(|| {
             clean.columns.iter().find(|c| {
-                !c.is_primary_key
+                !c.is_primary_key()
                     && !c.name.eq_ignore_ascii_case(&roles.pk_col)
                     && !c.name.eq_ignore_ascii_case(from_col)
             })
@@ -354,7 +343,7 @@ pub(super) fn discover_join_plan(
                     .iter()
                     .find(|c2| c2.name.eq_ignore_ascii_case(&c1.name))
                 {
-                    let is_pk_in_either = c1.is_primary_key || c2.is_primary_key;
+                    let is_pk_in_either = c1.is_primary_key() || c2.is_primary_key();
                     shared_cols.push((c1.name.as_str(), is_pk_in_either));
                 }
             }

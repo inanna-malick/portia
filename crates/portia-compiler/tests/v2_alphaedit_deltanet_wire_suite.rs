@@ -176,9 +176,10 @@ fn test_alphaedit_plus_slack_and_deltanet_zero_beta_and_v1_wire_roundtrip() {
     let compiled = compile_circuit(&program_circuit, &reg, &geom).unwrap();
     assert_eq!(compiled.allocated[0].rel_slot_lo, 0);
     assert_eq!(compiled.allocated[1].rel_slot_lo, 2);
-    assert!(compiled.manifest.mode_grammars.contains_key("Probe"));
+    assert!(compiled.manifest.mode_grammars.contains_key(&Mode::Probe));
 
-    let low_entry = &compiled.manifest.banks["OrientTrunk"][&LayerIndex::new(22)][1];
+    let orient_key = portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk);
+    let low_entry = &compiled.manifest.banks[&orient_key][&LayerIndex::new(22)][1];
     let g_low_on_high: f64 = low_entry.w_gate[0]
         .iter()
         .zip(&xp)
@@ -188,7 +189,7 @@ fn test_alphaedit_plus_slack_and_deltanet_zero_beta_and_v1_wire_roundtrip() {
 
     let json_str = serde_json::to_string(&compiled.manifest).unwrap();
     let parsed = WireCartridgeManifestJson::from_json_str(&json_str).unwrap();
-    for entries in parsed.banks["OrientTrunk"].values() {
+    for entries in parsed.banks[&orient_key].values() {
         for e in entries {
             e.verify_dimensions(d).unwrap();
         }
