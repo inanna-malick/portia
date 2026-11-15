@@ -119,7 +119,7 @@ fn record_live_user_clarification_and_step_turn_never_invent_blanket_simulated_a
     assert!(nursery_session.approved_crates.is_empty());
 
     let partial =
-        nursery_session.simulate_nursery_steward_ask("Could you clarify the underflow behavior?");
+        nursery_session.simulate_nursery_operator_ask("Could you clarify the underflow behavior?");
     assert!(partial.is_ok());
     assert!(partial
         .tool_response

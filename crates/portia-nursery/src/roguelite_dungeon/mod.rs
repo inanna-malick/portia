@@ -8,25 +8,25 @@ pub mod schema_gen;
 pub mod seed_builder;
 
 pub use portia_core::domain::{
-    BiasedScaleBand, CollisionLocus, CombatStrategyClass, DungeonDifficultyBand, LockState,
-    NeedleDepth, PolicyState, RowLifecycleStatus, RowPolicyDecision, WriteOp,
+    BiasedScaleBand, CollisionLocus, CombatStrategyClass, DungeonDifficultyBand, NeedleDepth,
+    RowLifecycleStatus, WriteOp,
 };
 pub use crate::nursery_scenario::{
     arb_app_type, arb_domain_skin, arb_scenario_coordinate, arb_scenario_language,
-    arb_sql_comparison_operator, arb_sql_query_shape, build_default_steward_agenda, AppType,
+    arb_sql_comparison_operator, arb_sql_query_shape, build_default_operator_agenda, AppType,
     CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, HyloCartridgeLevel,
     HyloCartridgePhase, MaterializedScenarioDomain, RustHyloPipelineStage, RustTodoHoleSpec,
     ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage, ScenarioWipeoutDiagnosis,
-    SqlComparisonOperator, SqlQueryShape, SqlStewardCoordinateVocabulary,
-    UnifiedScenarioTrapModifier, WaveTransitionReceipt,
+    SqlComparisonOperator, SqlCoordinateVocabulary, SqlQueryShape, UnifiedScenarioTrapModifier,
+    WaveTransitionReceipt,
 };
 pub use crate::roguelite_lattice::{
-    arb_biased_three_band_range, arb_needle_depth, generate_compound_policy_matrix,
-    generate_identifier_swarm, roguelite_stress_vector_strategy,
-    shrink_stress_vector_to_irreducible_cliff, CompoundPolicyMatrix, IdentifierSwarm,
-    IntentTrajectoryKind, IrreducibleStressInteractionReceipt, PolicyLockSurfaceIso,
-    PrimaryKeyIsomorphism, RogueliteDimension, RogueliteStressVector, StewardAgendaStep,
-    StressContrastiveLowerCover, StressPosetShrinkFrame, WavePermutation,
+    arb_biased_three_band_range, arb_needle_depth, generate_identifier_swarm,
+    generate_predicate_clause_matrix, roguelite_stress_vector_strategy,
+    shrink_stress_vector_to_irreducible_cliff, IdentifierSwarm, IntentTrajectoryKind,
+    IrreducibleStressInteractionReceipt, OperationalSurfaceIso, OperationalTier, OperatorWriteStep,
+    PredicateClauseMatrix, PrimaryKeyIsomorphism, RogueliteDimension, RogueliteStressVector,
+    SqlFilterClause, StressContrastiveLowerCover, StressPosetShrinkFrame, WavePermutation,
 };
 
 pub use opaque_gibberish::{

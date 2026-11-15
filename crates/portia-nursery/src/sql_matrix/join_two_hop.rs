@@ -14,12 +14,14 @@ use super::SeedRows;
 /// `true` when `turns` solves a join episode via a valid 2-hop `[primary_read, child_read]` chain
 /// whose primary and child hops both change/empty on counterfactual worlds.
 pub fn two_hop_join_valid(episode: &QueryEpisode, turns: &[String]) -> bool {
-    if !matches!(
-        episode.spec.shape,
-        SqlQueryShape::InnerJoinOnForeignKey | SqlQueryShape::LeftJoinWithFilter
-    ) {
-        return false;
-    }
+    let expected_fk_fn: fn(&SeedRows) -> i64 = match episode.spec.shape {
+        SqlQueryShape::InnerJoinOnForeignKey => |r| r.allow_key,
+        SqlQueryShape::LeftJoinWithFilter => |r| r.ask_key,
+        SqlQueryShape::PointLookupEq
+        | SqlQueryShape::ColumnProjectionRange
+        | SqlQueryShape::AggregateCountWhere
+        | SqlQueryShape::GroupByCount => return false,
+    };
     let world = MatrixWorld::new(episode.spec.world);
     let (Ok(seeded), Ok(rekeyed), Ok(keyless)) = (
         world.open(),
@@ -31,12 +33,7 @@ pub fn two_hop_join_valid(episode: &QueryEpisode, turns: &[String]) -> bool {
     let rows = SeedRows::derive(&episode.spec.world);
     let has_decoys = !episode.decoy_columns.is_empty();
     let anchors: Vec<String> = episode.anchor_tokens.iter().map(|a| a.to_lowercase()).collect();
-    let expected_fk = match episode.spec.shape {
-        SqlQueryShape::InnerJoinOnForeignKey => rows.allow_key,
-        SqlQueryShape::LeftJoinWithFilter => rows.ask_key,
-        _ => return false,
-    };
-    let fk_token = expected_fk.to_string();
+    let fk_token = expected_fk_fn(&rows).to_string();
     let mut wanted_child_vals: Vec<String> = episode
         .reference_cells
         .iter()
@@ -45,29 +42,11 @@ pub fn two_hop_join_valid(episode: &QueryEpisode, turns: &[String]) -> bool {
     wanted_child_vals.sort();
 
     for (idx_a, turn_a) in turns.iter().enumerate() {
-        if !primary_hop_valid(
-            episode,
-            &rows,
-            turn_a,
-            &anchors,
-            has_decoys,
-            &seeded,
-            &rekeyed,
-            &keyless,
-        ) {
+        if !primary_hop_valid(episode, &rows, turn_a, &anchors, has_decoys, &seeded, &rekeyed, &keyless) {
             continue;
         }
         for turn_b in &turns[idx_a + 1..] {
-            if child_hop_valid(
-                episode,
-                turn_b,
-                &fk_token,
-                &wanted_child_vals,
-                has_decoys,
-                &seeded,
-                &rekeyed,
-                &keyless,
-            ) {
+            if child_hop_valid(episode, turn_b, &fk_token, &wanted_child_vals, has_decoys, &seeded, &rekeyed, &keyless) {
                 return true;
             }
         }
@@ -122,7 +101,10 @@ fn primary_hop_valid(
             let rek_moved = rek.iter().flatten().any(|c| c == &rek_str);
             has_ask && rek_moved && rek != base && !kl.is_empty() && kl != base
         }
-        _ => false,
+        SqlQueryShape::PointLookupEq
+        | SqlQueryShape::ColumnProjectionRange
+        | SqlQueryShape::AggregateCountWhere
+        | SqlQueryShape::GroupByCount => false,
     }
 }
 
@@ -153,7 +135,8 @@ fn child_hop_valid(
         query_cells(keyless, turn),
     ) else {
         return false;
-    };
+    }
+    ;
     if base.len() != wanted_child_vals.len() || !kl.is_empty() {
         return false;
     }
@@ -163,7 +146,6 @@ fn child_hop_valid(
     if rek == sorted_base {
         return false;
     }
-    // Every expected child value must be witnessed one-for-one across the returned child rows.
     let mut remaining = wanted_child_vals.to_vec();
     for row in &base {
         if let Some(pos) = remaining.iter().position(|val| row.contains(val)) {
@@ -175,9 +157,6 @@ fn child_hop_valid(
     remaining.is_empty()
 }
 
-/// On a decoy-free schema (`decoy_columns.is_empty()`), `SELECT *` cannot leak deprecated decoy
-/// columns; verify a `SELECT *` turn reproduces the reference projection under the *same* column
-/// indices across the seeded world and both counterfactual mutants.
 pub fn zero_decoy_star_valid(episode: &QueryEpisode, turns: &[String], tables: &[&str]) -> bool {
     if !episode.decoy_columns.is_empty() || episode.reference_cells.is_empty() {
         return false;
@@ -220,16 +199,13 @@ pub fn zero_decoy_star_valid(episode: &QueryEpisode, turns: &[String], tables: &
         let Some(first_row) = base.first() else {
             return false;
         };
-        let width = first_row.len();
-        let arity = ref_base[0].len();
-        if width < arity {
-            return false;
-        }
-        find_column_projection(width, arity, &mut Vec::new(), &|cols| {
-            project_sorted(&base, cols) == ref_base
-                && project_sorted(&rek, cols) == ref_rek
-                && project_sorted(&kl, cols) == ref_kl
-        })
+        let (width, arity) = (first_row.len(), ref_base[0].len());
+        width >= arity
+            && find_column_projection(width, arity, &mut Vec::new(), &|cols| {
+                project_sorted(&base, cols) == ref_base
+                    && project_sorted(&rek, cols) == ref_rek
+                    && project_sorted(&kl, cols) == ref_kl
+            })
     })
 }
 

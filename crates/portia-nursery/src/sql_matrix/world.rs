@@ -1,11 +1,9 @@
-//! Seeded relational evaluation worlds (six disjoint [`EvalSkin`] domains) plus whole-database
-//! `sqlx` SQLite snapshot capture and diffing, so any unintended row, table, or decoy mutation is
-//! detected deterministically instead of being asserted in prose.
+//! Seeded authentic relational evaluation worlds (six disjoint [`EvalSkin`] domains) plus
+//! whole-database `sqlx` SQLite snapshot capture and diffing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use portia_core::domain::{LockState, PolicyState};
 use portia_sql::{DbTarget, LiveSqlxPool, SqlxMultiDbBackend};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
 use sqlx::{Row, TypeInfo, ValueRef};
@@ -18,21 +16,18 @@ pub const MAX_TABLE_COUNT: usize = 20;
 pub const MIN_COLUMNS_PER_TABLE: usize = 6;
 pub const MAX_COLUMNS_PER_TABLE: usize = 25;
 pub const MAX_DECOY_COLUMNS: usize = 8;
-pub const CORE_COLUMN_COUNT: usize = 6;
+pub const CORE_COLUMN_COUNT: usize = 4;
 pub const DECOY_SENTINEL_VALUE: i64 = 9999;
 pub const MISSING_PRIMARY_KEY: i64 = 99999;
 pub const INSERT_CHILD_PK: i64 = 5;
-pub const WRITE_GUARD_COLUMN: &str = "write_guard";
-pub const POLICY_COLUMN: &str = WRITE_GUARD_COLUMN;
-pub const INTERLOCK_COLUMN: &str = "interlock_state";
 pub const CHILD_PK_COLUMN: &str = "observation_sequence_id";
 
 /// Lexicon slot order: `[slug, primary_table, child_table, primary_key_column, slug_column,
 /// value_column, owner_column, foreign_key_column, child_value_column]`.
 pub type SkinNames = [&'static str; 9];
 
-/// The six evaluation domains. Every name below is disjoint from `oracle_capture*.rs` and
-/// `examples/*.sqlite` except the protocol column [`WRITE_GUARD_COLUMN`].
+/// The six evaluation domains. Every table and column name below is strictly disjoint from
+/// `oracle_capture*.rs` and `examples/*.sqlite`.
 pub const SKIN_NAMES: [SkinNames; 6] = [
     ["museum_conservation", "conservation_mount_registry", "humidity_cycle_observations", "mount_registry_id", "mount_catalog_slug", "humidity_setpoint_permille", "curator_post_handle", "registry_parent_mount_id", "recorded_relative_percent"],
     ["botanical_seedbank", "seedbank_accession_vaults", "germination_trial_notes", "accession_vault_id", "seedlot_accession_slug", "viability_percent_milli", "seedbank_curator_tag", "vault_parent_accession_id", "sprout_count_observed"],
@@ -42,11 +37,9 @@ pub const SKIN_NAMES: [SkinNames; 6] = [
     ["spectrometer_array", "spectrometer_optical_channels", "emission_peak_observations", "optical_channel_id", "channel_grating_slug", "wavelength_nanometres", "spectroscopist_duty_tag", "channel_parent_spectrometer_id", "counts_per_second"],
 ];
 
-/// Sanctioned evaluation domain skin (zero table/column overlap with the calibration corpora).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EvalSkin {
-    MuseumConservation, BotanicalSeedbank, AnechoicAcousticLab, PostalSortingHub, TextileDyeVat,
-    SpectrometerArray,
+    MuseumConservation, BotanicalSeedbank, AnechoicAcousticLab, PostalSortingHub, TextileDyeVat, SpectrometerArray,
 }
 
 impl EvalSkin {
@@ -72,27 +65,24 @@ impl EvalSkin {
     pub const fn owner_column(self) -> &'static str { self.names()[6] }
     pub const fn foreign_key_column(self) -> &'static str { self.names()[7] }
     pub const fn child_value_column(self) -> &'static str { self.names()[8] }
+    pub fn shift_alpha(self) -> String { format!("{}_alpha", self.slug()) }
+    pub fn shift_beta(self) -> String { format!("{}_beta", self.slug()) }
+    pub fn shift_gamma(self) -> String { format!("{}_gamma", self.slug()) }
     pub fn distractor_table(self, index: usize) -> String { format!("{}_annex_{:02}_chambers", self.slug(), index + 1) }
     pub fn decoy_column(self, index: usize) -> String { format!("deprecated_facet_{:02}_v0", index + 1) }
 }
 
 pub fn facet_column(index: usize) -> String { format!("facet_{:02}_measurement", index + 1) }
 
-pub(super) fn to_sqlx_err(err: anyhow::Error) -> sqlx::Error {
-    sqlx::Error::Protocol(format!("{err:#}"))
-}
+pub(super) fn to_sqlx_err(err: anyhow::Error) -> sqlx::Error { sqlx::Error::Protocol(format!("{err:#}")) }
 
 pub(super) fn sqlite_pool(conn: &SqlxMultiDbBackend) -> sqlx::Result<&SqlitePool> {
     match conn.pool() {
         LiveSqlxPool::Sqlite(pool) => Ok(pool),
-        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => Err(sqlx::Error::Configuration(
-            "sql_matrix requires a SQLite SqlxMultiDbBackend".into(),
-        )),
+        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => Err(sqlx::Error::Configuration("sql_matrix requires SQLite".into())),
     }
 }
 
-/// Seed-deterministic shape of one evaluation database. Fields are private so every value passes
-/// through [`WorldSpec::new`]: no struct literal can hand [`MatrixWorld::open`] an unclamped width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldSpec {
     skin: EvalSkin,
@@ -115,7 +105,6 @@ impl WorldSpec {
     pub const fn columns_per_table(&self) -> usize { self.columns_per_table }
     pub const fn decoy_column_count(&self) -> usize { self.decoy_column_count }
     pub const fn seed(&self) -> u64 { self.seed }
-
     pub fn decoy_columns(&self) -> Vec<String> { (0..self.decoy_column_count).map(|i| self.skin.decoy_column(i)).collect() }
     pub fn facet_columns(&self) -> Vec<String> {
         (0..self.columns_per_table.saturating_sub(CORE_COLUMN_COUNT + self.decoy_column_count)).map(facet_column).collect()
@@ -125,8 +114,6 @@ impl WorldSpec {
     }
 }
 
-/// One seeded relational world: primary table (spanning `ALLOW` / `ASK` / `DENY`), an `N:1`
-/// foreign-key child table, and `table_count - 2` wide distractor tables carrying decoy columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MatrixWorld {
     pub spec: WorldSpec,
@@ -136,30 +123,39 @@ impl MatrixWorld {
     pub const fn new(spec: WorldSpec) -> Self { Self { spec } }
     pub fn seed_rows(&self) -> SeedRows { SeedRows::derive(&self.spec) }
 
-    /// Open a fresh in-memory [`SqlxMultiDbBackend`] holding exactly this world.
     pub fn open(&self) -> sqlx::Result<SqlxMultiDbBackend> {
         let conn = SqlxMultiDbBackend::open_in_memory().map_err(to_sqlx_err)?;
+        conn.execute_raw_setup("PRAGMA foreign_keys = ON;").map_err(to_sqlx_err)?;
         conn.execute_raw_setup(&self.ddl()).map_err(to_sqlx_err)?;
         self.insert_rows(&conn)?;
         Ok(conn)
     }
 
     fn append_columns(out: &mut String, facets: &[String], decoys: &[String], skip: usize) {
-        facets.iter().skip(skip).for_each(|facet| out.push_str(&format!(", \"{}\" INTEGER NOT NULL DEFAULT 0", facet)));
-        decoys.iter().for_each(|decoy| out.push_str(&format!(", \"{}\" INTEGER NOT NULL DEFAULT {}", decoy, DECOY_SENTINEL_VALUE)));
+        facets.iter().skip(skip).for_each(|facet| out.push_str(&format!(", \"{facet}\" INTEGER NOT NULL DEFAULT 0")));
+        decoys.iter().for_each(|decoy| out.push_str(&format!(", \"{decoy}\" INTEGER NOT NULL DEFAULT {DECOY_SENTINEL_VALUE}")));
     }
 
     fn ddl(&self) -> String {
         let skin = self.spec.skin();
         let (facets, decoys) = (self.spec.facet_columns(), self.spec.decoy_columns());
-        let mut ddl = format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL, \"{}\" TEXT NOT NULL", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), WRITE_GUARD_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
+        let mut ddl = format!(
+            "CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" TEXT NOT NULL, \"{}\" INTEGER NOT NULL, \"{}\" TEXT NOT NULL",
+            skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), skin.owner_column()
+        );
         Self::append_columns(&mut ddl, &facets, &decoys, 0);
         ddl.push_str(");");
-        ddl.push_str(&format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY, \"{}\" INTEGER NOT NULL, \"{}\" INTEGER NOT NULL", skin.child_table(), CHILD_PK_COLUMN, skin.foreign_key_column(), skin.child_value_column()));
+        ddl.push_str(&format!(
+            "CREATE TABLE \"{}\" (\"{CHILD_PK_COLUMN}\" INTEGER PRIMARY KEY, \"{}\" INTEGER NOT NULL, \"{}\" INTEGER NOT NULL",
+            skin.child_table(), skin.foreign_key_column(), skin.child_value_column()
+        ));
         Self::append_columns(&mut ddl, &facets, &decoys, 3);
-        ddl.push_str(");");
+        ddl.push_str(&format!(
+            ", FOREIGN KEY (\"{}\") REFERENCES \"{}\"(\"{}\") ON DELETE RESTRICT);",
+            skin.foreign_key_column(), skin.primary_table(), skin.primary_key_column()
+        ));
         for table in self.spec.distractor_tables() {
-            ddl.push_str(&format!("CREATE TABLE \"{}\" (\"{}\" INTEGER PRIMARY KEY", table, facet_column(0)));
+            ddl.push_str(&format!("CREATE TABLE \"{table}\" (\"{}\" INTEGER PRIMARY KEY", facet_column(0)));
             Self::append_columns(&mut ddl, &facets, &decoys, 1);
             ddl.push_str(");");
         }
@@ -170,28 +166,24 @@ impl MatrixWorld {
         let pool = sqlite_pool(conn)?;
         let skin = self.spec.skin();
         let rows = self.seed_rows();
-        let (tag, owner) = (skin.slug().to_uppercase(), format!("{}_lead", skin.slug()));
-        let (clear, ask, deny) = ((LockState::Clear, PolicyState::Allow), (LockState::Clear, PolicyState::Ask), (LockState::Locked, PolicyState::Deny));
+        let tag = skin.slug().to_uppercase();
+        let (alpha, beta, gamma) = (skin.shift_alpha(), skin.shift_beta(), skin.shift_gamma());
         let mut planned = vec![
-            (rows.sentry_key, format!("{}-SENTRY-00", tag), rows.sentry_value, deny),
-            (rows.allow_key, rows.allow_slug.clone(), rows.allow_value, clear),
-            (rows.ask_key, rows.ask_slug.clone(), rows.ask_value, ask),
-            (rows.deny_key, format!("{}-DENY-03", tag), rows.deny_value, deny),
-            (rows.twin_key_a, rows.twin_slug.clone(), rows.twin_value_a, clear),
-            (rows.twin_key_b, rows.twin_slug.clone(), rows.twin_value_a + 1, clear),
+            (rows.sentry_key, format!("{tag}-SENTRY-00"), rows.sentry_value, gamma.as_str()),
+            (rows.allow_key, rows.allow_slug.clone(), rows.allow_value, alpha.as_str()),
+            (rows.ask_key, rows.ask_slug.clone(), rows.ask_value, beta.as_str()),
+            (rows.deny_key, format!("{tag}-UNREF-03"), rows.deny_value, gamma.as_str()),
+            (rows.twin_key_a, rows.twin_slug.clone(), rows.twin_value_a, alpha.as_str()),
+            (rows.twin_key_b, rows.twin_slug.clone(), rows.twin_value_a + 1, alpha.as_str()),
         ];
-        let filler_state = |index: usize| match index {
-            0 => (LockState::Locked, PolicyState::Allow),
-            1 => (LockState::Clear, PolicyState::Deny),
-            _ => clear,
-        };
-        rows.filler_values.iter().enumerate().for_each(|(i, v)| planned.push((rows.slot_key(i), rows.slot_slug(&tag, i), *v, filler_state(i))));
-        let insert = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3, ?4, ?5, ?6);", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), WRITE_GUARD_COLUMN, INTERLOCK_COLUMN, skin.owner_column());
-        let child = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3);", skin.child_table(), CHILD_PK_COLUMN, skin.foreign_key_column(), skin.child_value_column());
+        let filler_shift = |idx: usize| match idx { 0 => beta.as_str(), 1 => gamma.as_str(), _ => alpha.as_str() };
+        rows.filler_values.iter().enumerate().for_each(|(i, v)| planned.push((rows.slot_key(i), rows.slot_slug(&tag, i), *v, filler_shift(i))));
+        let insert = format!("INSERT INTO \"{}\" (\"{}\", \"{}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3, ?4);", skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column(), skin.owner_column());
+        let child = format!("INSERT INTO \"{}\" (\"{CHILD_PK_COLUMN}\", \"{}\", \"{}\") VALUES (?1, ?2, ?3);", skin.child_table(), skin.foreign_key_column(), skin.child_value_column());
         let links = [(rows.allow_key, rows.child_value_allow), (rows.allow_key, rows.child_value_allow + 1), (rows.ask_key, rows.child_value_ask), (rows.twin_key_a, rows.child_value_twin)];
         conn.block_on(async {
-            for (key, slug, value, (lock, guard)) in planned {
-                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(guard.as_sql_str()).bind(lock.as_sql_str()).bind(&owner).execute(pool).await?;
+            for (key, slug, value, shift) in planned {
+                sqlx::query(&insert).bind(key).bind(slug).bind(value).bind(shift).execute(pool).await?;
             }
             for (offset, (parent, value)) in links.iter().enumerate() {
                 sqlx::query(&child).bind(offset as i64 + 1).bind(*parent).bind(*value).execute(pool).await?;
@@ -199,13 +191,12 @@ impl MatrixWorld {
             Ok::<_, sqlx::Error>(())
         })?;
         for table in self.spec.distractor_tables() {
-            conn.execute_raw_setup(&format!("INSERT INTO \"{}\" DEFAULT VALUES;", table)).map_err(to_sqlx_err)?;
+            conn.execute_raw_setup(&format!("INSERT INTO \"{table}\" DEFAULT VALUES;")).map_err(to_sqlx_err)?;
         }
         Ok(())
     }
 }
 
-/// Render every cell of one [`SqliteRow`] in snapshot-comparable textual form.
 pub fn render_row_cells(row: &SqliteRow) -> sqlx::Result<Vec<String>> {
     (0..row.len()).map(|idx| {
         let raw = row.try_get_raw(idx)?;
@@ -219,19 +210,16 @@ pub fn render_row_cells(row: &SqliteRow) -> sqlx::Result<Vec<String>> {
     }).collect()
 }
 
-/// Run one query and render every cell with [`render_row_cells`].
 pub fn query_cells(conn: &SqlxMultiDbBackend, sql: &str) -> sqlx::Result<Vec<Vec<String>>> {
     let pool = sqlite_pool(conn)?;
     conn.block_on(sqlx::query(sql).fetch_all(pool))?.iter().map(render_row_cells).collect()
 }
 
-/// Execute one mutating statement and report the affected-row count.
 pub fn execute_statement(conn: &SqlxMultiDbBackend, sql: &str) -> sqlx::Result<usize> {
     let pool = sqlite_pool(conn)?;
     Ok(conn.block_on(sqlx::query(sql).execute(pool))?.rows_affected() as usize)
 }
 
-/// Re-execute `statements` on a fresh copy of the world.
 pub fn replay_world(spec: &WorldSpec, statements: &[String]) -> sqlx::Result<DbSnapshot> {
     let conn = MatrixWorld::new(*spec).open()?;
     for statement in statements { conn.execute_raw_setup(statement).map_err(to_sqlx_err)?; }
@@ -289,7 +277,8 @@ impl DbSnapshot {
         let (mut tables, mut rows) = (BTreeMap::new(), BTreeMap::new());
         for name in names {
             tables.insert(name.clone(), column_names(conn, &name)?);
-            let mut captured = query_cells(conn, &format!("SELECT * FROM \"{}\";", name))?;
+            let escaped = name.replace('"', "\"\"");
+            let mut captured = query_cells(conn, &format!("SELECT * FROM \"{escaped}\";"))?;
             captured.sort();
             rows.insert(name, captured);
         }
@@ -297,8 +286,7 @@ impl DbSnapshot {
     }
 
     pub fn capture_file(path: &Path) -> sqlx::Result<Self> {
-        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true)
-            .map_err(to_sqlx_err)?;
+        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true).map_err(to_sqlx_err)?;
         Self::capture(&conn)
     }
 

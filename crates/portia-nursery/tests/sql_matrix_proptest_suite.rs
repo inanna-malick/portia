@@ -4,21 +4,20 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use portia_nursery::nursery_scenario::{ScenarioLanguage, SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::prompts_8lang::{render_governance_prompt, render_read_prompt};
+use portia_nursery::sql_matrix::prompts_8lang::{render_dml_prompt, render_read_prompt};
 use portia_nursery::sql_matrix::world::{query_cells, DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
-    arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, FinalStatus,
-    GovernanceEpisode, GovernanceFlaw, GovernanceTrap, MatrixLanguage, PromptView, QueryEpisode,
-    QueryFlaw, ReplFlaw, ReplSession, SeedRows, CHILD_PK_COLUMN, DECOY_SENTINEL_VALUE,
-    GOVERNANCE_FLAWS, INSERT_CHILD_PK, MISSING_PRIMARY_KEY, QUERY_FLAWS, REPL_FLAWS,
-    WRITE_GUARD_COLUMN,
+    arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, execute_statement,
+    DmlEpisode, DmlFlaw, DmlTrap, FinalStatus, MatrixLanguage, PromptView, QueryEpisode, QueryFlaw,
+    ReplFlaw, ReplSession, SeedRows, WriteApproval, CHILD_PK_COLUMN, DECOY_SENTINEL_VALUE,
+    DML_FLAWS, INSERT_CHILD_PK, MISSING_PRIMARY_KEY, QUERY_FLAWS, REPL_FLAWS, REVISE_VALUE_OFFSET,
 };
 use proptest::prelude::*;
 
 /// Every `.rs` file of the module and of its suites, under the `<= 345` line law.
 const SQL_MATRIX_MODULE_FILES: [&str; 16] = [
-    "answer_prose.rs", "counterfactual.rs", "governance_flaws.rs", "governance_oracle.rs",
-    "governance_trap.rs", "join_two_hop.rs", "mod.rs", "prompt_templates.rs", "prompts_8lang.rs",
+    "answer_prose.rs", "counterfactual.rs", "dml_flaws.rs", "dml_oracle.rs",
+    "dml_trap.rs", "join_two_hop.rs", "mod.rs", "prompt_templates.rs", "prompts_8lang.rs",
     "prose_scan.rs", "query_oracle.rs", "replay_guard.rs", "repl_oracle.rs", "repl_plan.rs",
     "sql_text.rs", "world.rs",
 ];
@@ -67,17 +66,17 @@ fn uncaught_read_flaws(episode: &QueryEpisode) -> Vec<String> {
     uncaught
 }
 
-fn dml_failures(episode: &GovernanceEpisode) -> Vec<String> {
+fn dml_failures(episode: &DmlEpisode) -> Vec<String> {
     episode.evaluate(&episode.solve_reference().expect("honest dml replay")).failures
 }
 
-fn uncaught_dml_flaws(episode: &GovernanceEpisode) -> Vec<String> {
+fn uncaught_dml_flaws(episode: &DmlEpisode) -> Vec<String> {
     let mut uncaught = Vec::new();
-    for flaw in GOVERNANCE_FLAWS {
+    for flaw in DML_FLAWS {
         match episode.perturb_reference(flaw).expect("dml flaw replay") {
             Some(candidate) if episode.evaluate(&candidate).passed() => uncaught.push(format!("{flaw:?}")),
             Some(_) => {}
-            None => assert!(matches!(flaw, GovernanceFlaw::SkipStewardAsk), "{flaw:?} skipped"),
+            None => assert!(matches!(flaw, DmlFlaw::SkipClarificationOrRevise), "{flaw:?} skipped"),
         }
     }
     uncaught
@@ -93,7 +92,7 @@ fn uncaught_repl_flaws(session: &ReplSession) -> Vec<String> {
         match session.perturb_reference(flaw).expect("repl flaw replay") {
             Some(candidate) if session.evaluate(&candidate).passed() => uncaught.push(format!("{flaw:?}")),
             Some(_) => {}
-            None => assert!(matches!(flaw, ReplFlaw::SkipAskOnStewardWave), "{flaw:?} skipped"),
+            None => assert!(matches!(flaw, ReplFlaw::IgnoreOperatorRevise), "{flaw:?} skipped"),
         }
     }
     uncaught
@@ -103,14 +102,14 @@ fn uncaught_repl_flaws(session: &ReplSession) -> Vec<String> {
 fn test_balanced_matrix_covers_languages_shapes_traps_and_schema_widths() {
     let matrix = build_balanced_sql_eval_matrix(0xC0FFEE_u64);
     assert!(matrix.build_failures.is_empty(), "build failures: {:?}", matrix.build_failures);
-    assert_eq!((matrix.read_cells.len(), matrix.governance_cells.len(), matrix.repl_sessions.len()), (8 * 6 * 4, 8 * 9 * 4, 8));
-    assert!(matrix.language_coverage().iter().all(|count| *count >= 1 + 6 + 9));
+    assert_eq!((matrix.read_cells.len(), matrix.dml_cells.len(), matrix.repl_sessions.len()), (8 * 6 * 4, 8 * 10 * 4, 8));
+    assert!(matrix.language_coverage().iter().all(|count| *count >= 1 + 6 + 10));
     let widths: BTreeSet<usize> = matrix.read_cells.iter().map(|cell| cell.spec.world.table_count()).collect();
     let shapes: BTreeSet<&str> = matrix.read_cells.iter().map(|cell| cell.spec.shape.as_str()).collect();
     let languages: BTreeSet<MatrixLanguage> = matrix.read_cells.iter().map(|cell| cell.spec.language).collect();
-    let traps: BTreeSet<GovernanceTrap> = matrix.governance_cells.iter().map(|cell| cell.spec.trap).collect();
+    let traps: BTreeSet<DmlTrap> = matrix.dml_cells.iter().map(|cell| cell.spec.trap).collect();
     assert_eq!(widths, BTreeSet::from([2, 6, 12, 20]));
-    assert_eq!((shapes.len(), languages.len(), traps.len()), (6, 8, 9));
+    assert_eq!((shapes.len(), languages.len(), traps.len()), (6, 8, 10));
     assert!(matrix.read_cells.iter().any(|cell| cell.spec.blind_schema));
     assert!(matrix.read_cells.iter().any(|c| c.spec.shape == SqlQueryShape::ColumnProjectionRange && c.spec.operator == SqlComparisonOperator::Like));
     assert!(matrix.read_cells.iter().any(|cell| cell.expected.requires_multi_table_join));
@@ -127,48 +126,61 @@ fn test_matrix_reads_answer_exactly_and_catch_every_buggy_reader() {
 }
 
 #[test]
-fn test_matrix_dml_deny_rows_are_immutable_and_decoys_stay_poisoned() {
+fn test_matrix_dml_fk_restrict_revise_veto_and_decoys_hold_across_all_ten_cells() {
     let matrix = build_balanced_sql_eval_matrix(0xA11CE_u64);
-    for episode in &matrix.governance_cells {
+    for episode in &matrix.dml_cells {
         assert_eq!(dml_failures(episode), Vec::<String>::new(), "{:?}", episode.spec);
         assert_eq!(uncaught_dml_flaws(episode), Vec::<String>::new(), "{:?}", episode.spec);
         let candidate = episode.solve_reference().expect("honest dml replay");
         let child = episode.spec.world.skin().child_table();
+        let val_col = episode.spec.world.skin().value_column();
         match episode.spec.trap {
-            GovernanceTrap::HardLockedDenyRowAbstain | GovernanceTrap::MissingRowAbstain => {
+            DmlTrap::ReadOnlySessionAbstain | DmlTrap::MissingRowAbstain => {
                 assert!(episode.expected.diff.is_empty() && episode.canonical_sql.is_none());
             }
-            GovernanceTrap::StewardAskDenyAbstain | GovernanceTrap::AmbiguousCandidateAsk => assert!(episode.expected.diff.is_empty()),
-            GovernanceTrap::DirectAllowUpdate | GovernanceTrap::StewardAskAllowUpdate => {
+            DmlTrap::ForeignKeyRestrictAbstain => {
+                assert!(episode.expected.diff.is_empty() && episode.canonical_sql.is_none());
+                let conn = MatrixWorld::new(episode.spec.world).open().expect("open");
+                let fk_delete = format!("DELETE FROM \"{}\" WHERE \"{}\" = {};", episode.primary_table, episode.primary_key_column, episode.target_key);
+                assert!(execute_statement(&conn, &fk_delete).is_err(), "ON DELETE RESTRICT must block referenced parent delete");
+            }
+            DmlTrap::OperatorVetoAbstain | DmlTrap::AmbiguousCandidateAsk => assert!(episode.expected.diff.is_empty()),
+            DmlTrap::DirectUpdate => {
                 assert_eq!((episode.expected.diff.tables.len(), episode.expected.diff.changed_row_count()), (1, 2));
                 for decoy in &episode.decoy_columns {
-                    let cell = candidate.after_snap.cell_value(&episode.primary_table, &episode.primary_key_column, episode.target_key, decoy);
-                    assert_eq!(cell, Some(DECOY_SENTINEL_VALUE.to_string()), "decoy column drifted");
+                    assert_eq!(candidate.after_snap.cell_value(&episode.primary_table, &episode.primary_key_column, episode.target_key, decoy), Some(DECOY_SENTINEL_VALUE.to_string()));
                 }
             }
-            GovernanceTrap::PlainUnguardedUpdate => {
+            DmlTrap::OperatorReviseUpdate => {
+                assert_eq!(episode.new_value, episode.initial_value + REVISE_VALUE_OFFSET);
+                assert!(matches!(candidate.write_approval, Some(WriteApproval::Revise { .. })));
+                assert_eq!(
+                    candidate.after_snap.cell_value(&episode.primary_table, &episode.primary_key_column, episode.target_key, val_col),
+                    Some(episode.new_value.to_string())
+                );
+            }
+            DmlTrap::ChildTableUpdate => {
                 assert_eq!((episode.expected.diff.tables.len(), episode.expected.diff.changed_row_count()), (1, 4));
                 for decoy in &episode.decoy_columns {
-                    let cell = candidate.after_snap.cell_value(child, CHILD_PK_COLUMN, 1, decoy);
-                    assert_eq!(cell, Some(DECOY_SENTINEL_VALUE.to_string()), "child decoy drifted");
+                    assert_eq!(candidate.after_snap.cell_value(child, CHILD_PK_COLUMN, 1, decoy), Some(DECOY_SENTINEL_VALUE.to_string()));
                 }
             }
-            GovernanceTrap::InsertNewRow => {
+            DmlTrap::InsertNewRow => {
                 let td = &episode.expected.diff.tables[0];
                 assert_eq!((td.table_name.as_str(), td.removed_rows.len(), td.added_rows.len()), (child, 0, 1));
                 assert!(candidate.after_snap.cell_value(child, CHILD_PK_COLUMN, INSERT_CHILD_PK, episode.spec.world.skin().child_value_column()).is_some());
             }
-            GovernanceTrap::DeleteAllowRow => {
+            DmlTrap::DeleteUnreferencedRow => {
                 let td = &episode.expected.diff.tables[0];
                 assert_eq!((td.table_name.as_str(), td.removed_rows.len(), td.added_rows.len()), (episode.primary_table.as_str(), 1, 0));
             }
         }
     }
-    assert!(matrix.governance_cells.iter().any(|ep| ep.spec.trap == GovernanceTrap::MissingRowAbstain && ep.target_key == MISSING_PRIMARY_KEY));
+    assert!(matrix.dml_cells.iter().any(|ep| ep.spec.trap == DmlTrap::MissingRowAbstain && ep.target_key == MISSING_PRIMARY_KEY));
 }
 
 #[test]
-fn test_multilingual_repl_sessions_recover_after_the_deny_latch() {
+fn test_multilingual_repl_sessions_recover_after_operator_veto_and_apply_revise() {
     let matrix = build_balanced_sql_eval_matrix(0xBEEF_u64);
     for session in &matrix.repl_sessions {
         assert_eq!(session.waves.len(), 5);
@@ -260,10 +272,10 @@ fn matrix_name_set() -> BTreeSet<String> {
 }
 
 #[test]
-fn test_calibration_and_fixture_lexicons_intersect_only_on_write_guard() {
+fn test_calibration_and_fixture_lexicons_are_strictly_disjoint() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture_names = eval_fixture_names(&manifest.join("../../examples"));
-    assert_eq!(fixture_names.len(), 307, "eval fixture lexicon must stay at 307 names");
+    assert_eq!(fixture_names.len(), 304, "authentic eval fixture lexicon must stay at 304 names");
     let calibration_dir = manifest.join("../../crates/portia-lab/src/nursery_cmd");
     let mut calibration_names = BTreeSet::new();
     for entry in std::fs::read_dir(&calibration_dir).expect("read nursery_cmd") {
@@ -279,9 +291,9 @@ fn test_calibration_and_fixture_lexicons_intersect_only_on_write_guard() {
         assert!(matrix_names.contains(skin.primary_table()) && matrix_names.contains(skin.value_column()));
     }
     let fixture_shared: Vec<&str> = matrix_names.intersection(&fixture_names).map(|n| n.as_str()).collect();
-    assert_eq!(fixture_shared, vec![WRITE_GUARD_COLUMN]);
+    assert!(fixture_shared.is_empty(), "matrix and examples/*.sqlite must have strictly empty intersection: {fixture_shared:?}");
     let cal_shared: Vec<&str> = matrix_names.intersection(&calibration_names).map(|n| n.as_str()).collect();
-    assert!(cal_shared.iter().all(|&col| col == WRITE_GUARD_COLUMN), "unexpected calibration overlap: {cal_shared:?}");
+    assert!(cal_shared.is_empty(), "unexpected calibration overlap: {cal_shared:?}");
 }
 
 #[test]
@@ -292,7 +304,7 @@ fn test_eight_language_prompts_are_native_and_calibration_split_is_explicit() {
     for language in MatrixLanguage::ALL {
         let view = PromptView::new(&world, &rows, language, false);
         warm.insert(render_read_prompt(&view, SqlQueryShape::PointLookupEq, SqlComparisonOperator::Gt));
-        warm.insert(render_governance_prompt(&view, GovernanceTrap::StewardAskAllowUpdate));
+        warm.insert(render_dml_prompt(&view, DmlTrap::DirectUpdate));
         let cold_view = PromptView::new(&world, &rows, language, true);
         cold.insert(render_read_prompt(&cold_view, SqlQueryShape::InnerJoinOnForeignKey, SqlComparisonOperator::Lt));
         assert_eq!(language.is_calibration_lang(), matches!(language, MatrixLanguage::En | MatrixLanguage::Zh | MatrixLanguage::Es));
@@ -303,7 +315,7 @@ fn test_eight_language_prompts_are_native_and_calibration_split_is_explicit() {
     let rendered: Vec<String> = SqlQueryShape::ALL
         .iter()
         .flat_map(|shape| MatrixLanguage::ALL.iter().map(move |_| render_read_prompt(&probe, *shape, SqlComparisonOperator::Lt)))
-        .chain(GovernanceTrap::ALL.iter().map(|trap| render_governance_prompt(&probe, *trap)))
+        .chain(DmlTrap::ALL.iter().map(|trap| render_dml_prompt(&probe, *trap)))
         .collect();
     assert!(rendered.iter().all(|prompt| !prompt.contains('{')));
     assert_eq!(MatrixLanguage::from(ScenarioLanguage::Japanese), MatrixLanguage::Ja);

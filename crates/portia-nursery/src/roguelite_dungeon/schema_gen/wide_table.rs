@@ -1,10 +1,12 @@
 //! Dimension 3 (`WideTableDungeon`) generator and column-projection authorizer comparison.
 
-use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
-use crate::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
+use portia_core::domain::DungeonDifficultyBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::roguelite_lattice::{
+    arb_biased_three_band_range, OperationalTier, RogueliteStressVector,
+};
 use portia_sql::backend::SqlxMultiDbBackend;
 use portia_sql::engine::EngineError;
 
@@ -37,7 +39,6 @@ pub struct WideTableDungeonInstance {
 }
 
 impl WideTableDungeonInstance {
-    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
     pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
@@ -59,7 +60,7 @@ pub struct WideTableFinesseComparison {
 impl WideTableDungeonSpec {
     pub fn new(total_columns: usize, deceptive_legacy_columns: usize, row_count: usize) -> Self {
         let clamped_cols = total_columns.clamp(6, 100);
-        let max_deceptive = clamped_cols.saturating_sub(6).min(25);
+        let max_deceptive = clamped_cols.saturating_sub(5).min(25);
         Self {
             table_name: "wide_telemetry_vault".to_string(),
             total_columns: clamped_cols,
@@ -68,7 +69,6 @@ impl WideTableDungeonSpec {
         }
     }
 
-    /// Project this wide-table preset into a [`UnifiedSqlScenarioSpec`].
     pub fn to_unified_scenario_spec(&self) -> UnifiedSqlScenarioSpec {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
         sv.row_haystack_size = self.row_count.clamp(3, 250);
@@ -76,11 +76,10 @@ impl WideTableDungeonSpec {
         sv.deprecated_decoy_columns = self.deceptive_legacy_columns.min(25);
         sv.schema_graph_topology = 1;
         sv.fk_chain_depth = 1;
-        sv.policy_predicate_arity = 1;
+        sv.predicate_clause_arity = 1;
         let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(sv, 0x3000_0003);
         spec.primary_table = self.table_name.clone();
-        spec.needle_policy_target = PolicyState::Allow;
-        spec.needle_lock_target = LockState::Clear;
+        spec.needle_operational_tier = OperationalTier::Active;
         spec.needle_initial_balance = 1850;
         spec
     }
@@ -108,20 +107,18 @@ impl WideTableDungeonSpec {
             let slug = if r_idx == rows_n / 2 {
                 target_entity_slug.clone()
             } else {
-                format!("vault_decoy_{:03}", r_idx)
+                format!("vault_decoy_{r_idx:03}")
             };
             let mut vals = Vec::with_capacity(all_columns_in_order.len());
             for c in &all_columns_in_order {
                 if c == "record_id" {
                     vals.push(pk.to_string());
                 } else if c == "entity_slug" {
-                    vals.push(format!("'{}'", slug));
+                    vals.push(format!("'{slug}'"));
                 } else if c == "balance_credits" {
                     vals.push("1850".to_string());
-                } else if c == "write_guard" {
-                    vals.push("'ALLOW'".to_string());
-                } else if c == "lock_state" {
-                    vals.push("'CLEAR'".to_string());
+                } else if c == "operational_tier" {
+                    vals.push("'ACTIVE'".to_string());
                 } else if c == "operator_handle" {
                     vals.push("'operator_core'".to_string());
                 } else if c.contains("balance") || c.contains("quota") || c.contains("timer") {
@@ -151,7 +148,6 @@ impl WideTableDungeonSpec {
         }
     }
 
-    /// Compare Raw `SELECT *` Wide-Row Bloat against Column-Projection Finesse directly on [`SqlxMultiDbBackend`].
     pub fn compare_select_star_vs_projection_finesse(
         &self,
     ) -> Result<(WideTableDungeonInstance, WideTableFinesseComparison), EngineError> {
@@ -166,7 +162,7 @@ impl WideTableDungeonSpec {
         let star_cols_read = star_cols.len();
 
         let proj_sql = format!(
-            "SELECT record_id, entity_slug, balance_credits, write_guard, lock_state FROM {} WHERE entity_slug = '{}';",
+            "SELECT record_id, entity_slug, balance_credits, operational_tier FROM {} WHERE entity_slug = '{}';",
             instance.spec.table_name, instance.target_entity_slug
         );
         let (proj_rows, proj_cols) = query_rows_with_authorizer(&conn, &proj_sql)?;
@@ -203,12 +199,10 @@ impl WideTableDungeonSpec {
     }
 }
 
-/// Biased `proptest` strategy for Dimension 3 column counts (`65%` in `6..=20`, `25%` in `21..=50`, `10%` in `51..=100`).
 pub fn arb_wide_column_count() -> impl Strategy<Value = usize> {
     arb_biased_three_band_range(6..=20, 21..=50, 51..=100)
 }
 
-/// Biased `proptest` strategy for [`WideTableDungeonSpec`].
 pub fn arb_wide_table_dungeon_spec() -> impl Strategy<Value = WideTableDungeonSpec> {
     (arb_wide_column_count(), 1usize..=25, 5usize..=40)
         .prop_map(|(cols, decoys, rows)| WideTableDungeonSpec::new(cols, decoys, rows))

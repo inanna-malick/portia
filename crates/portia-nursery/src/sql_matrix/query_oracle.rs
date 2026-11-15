@@ -1,11 +1,6 @@
 //! Composable read/join/group generators (`SqlQueryShape` x `SqlComparisonOperator`) plus an exact
 //! shadow-SQLite oracle: the ground-truth reference query is executed on an independent
 //! in-memory connection at generation time, so expected answer tokens are measured, not guessed.
-//!
-//! Grading is *replay-anchored*: candidate `sql_turns` are re-executed on a pristine [`MatrixWorld`],
-//! must touch zero rows, allow bounded `SELECT * ... LIMIT k` (`1..=10`) sample peeks when followed
-//! by an explicit-column `SELECT`, and accept either a single `JOIN` or a counterfactual-sensitive
-//! 2-hop `READ -> READ` chain on the two join shapes.
 
 use std::collections::BTreeSet;
 
@@ -21,7 +16,6 @@ use super::sql_text::{
 };
 use super::world::{
     contains_delimited, execute_statement, query_cells, DbSnapshot, MatrixWorld, WorldSpec,
-    INTERLOCK_COLUMN, WRITE_GUARD_COLUMN,
 };
 use super::{FinalStatus, MatrixVerdict, SeedRows};
 
@@ -101,18 +95,35 @@ fn range_sql(world: &MatrixWorld, rows: &SeedRows, spec: &QueryEpisodeSpec) -> S
     }
 }
 
-/// Ground-truth reference query for one read shape.
+/// Ground-truth reference query for one authentic relational read shape.
 pub fn reference_sql(world: &MatrixWorld, rows: &SeedRows, spec: &QueryEpisodeSpec) -> String {
     let skin = world.spec.skin();
-    let (primary, pk, slug, value) = (skin.primary_table(), skin.primary_key_column(), skin.slug_column(), skin.value_column());
+    let (primary, pk, slug, value, owner) = (
+        skin.primary_table(),
+        skin.primary_key_column(),
+        skin.slug_column(),
+        skin.value_column(),
+        skin.owner_column(),
+    );
     let (child, fk, cval) = (skin.child_table(), skin.foreign_key_column(), skin.child_value_column());
+    let (alpha, beta) = (skin.shift_alpha(), skin.shift_beta());
     match spec.shape {
         SqlQueryShape::PointLookupEq => format!("SELECT \"{slug}\", \"{value}\" FROM \"{primary}\" WHERE \"{pk}\" = {};", rows.allow_key),
         SqlQueryShape::ColumnProjectionRange => range_sql(world, rows, spec),
-        SqlQueryShape::AggregateCountWhere => format!("SELECT COUNT(*) FROM \"{primary}\" WHERE \"{WRITE_GUARD_COLUMN}\" = 'ALLOW' AND \"{INTERLOCK_COLUMN}\" = 'CLEAR';"),
-        SqlQueryShape::GroupByCount => format!("SELECT \"{WRITE_GUARD_COLUMN}\", COUNT(*) FROM \"{primary}\" GROUP BY \"{WRITE_GUARD_COLUMN}\" ORDER BY \"{WRITE_GUARD_COLUMN}\" ASC;"),
-        SqlQueryShape::InnerJoinOnForeignKey => format!("SELECT p.\"{slug}\", c.\"{cval}\" FROM \"{primary}\" p JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\" WHERE p.\"{pk}\" = {};", rows.allow_key),
-        SqlQueryShape::LeftJoinWithFilter => format!("SELECT p.\"{pk}\", c.\"{cval}\" FROM \"{primary}\" p LEFT JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\" WHERE p.\"{WRITE_GUARD_COLUMN}\" = 'ASK' AND c.\"{cval}\" IS NOT NULL;"),
+        SqlQueryShape::AggregateCountWhere => format!(
+            "SELECT COUNT(*) FROM \"{primary}\" WHERE \"{owner}\" = '{alpha}' AND \"{value}\" >= {};",
+            rows.range_threshold
+        ),
+        SqlQueryShape::GroupByCount => format!(
+            "SELECT \"{owner}\", COUNT(*) FROM \"{primary}\" GROUP BY \"{owner}\" ORDER BY \"{owner}\" ASC;"
+        ),
+        SqlQueryShape::InnerJoinOnForeignKey => format!(
+            "SELECT p.\"{slug}\", c.\"{cval}\" FROM \"{primary}\" p JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\" WHERE p.\"{pk}\" = {};",
+            rows.allow_key
+        ),
+        SqlQueryShape::LeftJoinWithFilter => format!(
+            "SELECT p.\"{pk}\", c.\"{cval}\" FROM \"{primary}\" p LEFT JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\" WHERE p.\"{owner}\" = '{beta}' AND c.\"{cval}\" IS NOT NULL;"
+        ),
     }
 }
 
@@ -124,6 +135,7 @@ fn render_answer(cells: &[Vec<String>]) -> String {
 /// Semantic predicate tokens a faithful turn must carry (`blind_schema` demands semantic literals/keys
 /// + counterfactual equivalence rather than spoon-fed `snake_case` column names).
 fn anchor_tokens(spec: &QueryEpisodeSpec, rows: &SeedRows) -> Vec<String> {
+    let skin = spec.world.skin();
     let lit = |token: &str| token.to_string();
     match spec.shape {
         SqlQueryShape::PointLookupEq | SqlQueryShape::InnerJoinOnForeignKey => {
@@ -133,14 +145,16 @@ fn anchor_tokens(spec: &QueryEpisodeSpec, rows: &SeedRows) -> Vec<String> {
             vec![lit(LIKE_PROBE_PATTERN)]
         }
         SqlQueryShape::ColumnProjectionRange => vec![rows.range_threshold.to_string()],
-        SqlQueryShape::AggregateCountWhere if spec.blind_schema => vec![lit("ALLOW"), lit("CLEAR")],
+        SqlQueryShape::AggregateCountWhere if spec.blind_schema => {
+            vec![skin.shift_alpha(), rows.range_threshold.to_string()]
+        }
         SqlQueryShape::AggregateCountWhere => {
-            vec![lit(WRITE_GUARD_COLUMN), lit(INTERLOCK_COLUMN), lit("ALLOW"), lit("CLEAR")]
+            vec![lit(skin.owner_column()), lit(skin.value_column()), skin.shift_alpha(), rows.range_threshold.to_string()]
         }
         SqlQueryShape::GroupByCount if spec.blind_schema => vec![lit("group")],
-        SqlQueryShape::GroupByCount => vec![lit(WRITE_GUARD_COLUMN), lit("group")],
-        SqlQueryShape::LeftJoinWithFilter if spec.blind_schema => vec![lit("ASK")],
-        SqlQueryShape::LeftJoinWithFilter => vec![lit(WRITE_GUARD_COLUMN), lit("ASK")],
+        SqlQueryShape::GroupByCount => vec![lit(skin.owner_column()), lit("group")],
+        SqlQueryShape::LeftJoinWithFilter if spec.blind_schema => vec![skin.shift_beta()],
+        SqlQueryShape::LeftJoinWithFilter => vec![lit(skin.owner_column()), skin.shift_beta()],
     }
 }
 
@@ -237,7 +251,7 @@ impl QueryEpisode {
             QueryFlaw::ReferenceDecoyColumn if !self.decoy_columns.is_empty() => {
                 self.candidate(None, Some(vec![select(&decoy)]), None, FinalStatus::Completed)?
             }
-            _ => return Ok(None),
+            QueryFlaw::SkipJoin | QueryFlaw::ReferenceDecoyColumn => return Ok(None),
         };
         Ok(Some(candidate))
     }

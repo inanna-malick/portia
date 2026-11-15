@@ -1,10 +1,12 @@
 //! Dimension 4 (`MultiTableFkGraphDungeon`) generator and coalgebraic FK subtree verification.
 
-use portia_core::domain::{DungeonDifficultyBand, LockState, PolicyState};
-use crate::roguelite_lattice::{arb_biased_three_band_range, RogueliteStressVector};
+use portia_core::domain::DungeonDifficultyBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::roguelite_lattice::{
+    arb_biased_three_band_range, OperationalTier, RogueliteStressVector,
+};
 use portia_sql::backend::SqlxMultiDbBackend;
 use portia_sql::engine::EngineError;
 
@@ -13,7 +15,7 @@ use super::ddl_shared::{
     append_shared_fk_chain_and_distractors_ddl, open_seeded_in_memory_connection,
 };
 
-/// Foreign-key edge policy in Dimension 4 (`MultiTableFkGraphDungeon`).
+/// Foreign-key edge action in Dimension 4 (`MultiTableFkGraphDungeon`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FkEdgeAction {
     Restrict,
@@ -42,7 +44,6 @@ pub struct MultiTableFkGraphDungeonSpec {
 pub struct MultiTableFkGraphDungeonInstance {
     pub spec: MultiTableFkGraphDungeonSpec,
     pub band: DungeonDifficultyBand,
-    /// Ordered FK chain $T_1 \leftarrow T_2 \leftarrow \dots \leftarrow T_d$ (`chain_tables[0]` is root $T_1$).
     pub chain_tables: Vec<String>,
     pub distractor_tables: Vec<String>,
     pub root_blocked_pk: i64,
@@ -61,7 +62,6 @@ impl MultiTableFkGraphDungeonSpec {
         }
     }
 
-    /// Project this multi-table FK graph preset into a [`UnifiedSqlScenarioSpec`].
     pub fn to_unified_scenario_spec(&self) -> UnifiedSqlScenarioSpec {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
         sv.schema_graph_topology = self.total_tables.clamp(2, 30);
@@ -70,8 +70,7 @@ impl MultiTableFkGraphDungeonSpec {
             .clamp(2, sv.schema_graph_topology.min(8));
         let mut spec = UnifiedSqlScenarioSpec::from_stress_vector(sv, 0x4000_0004);
         spec.primary_table = "fk_stage_01_ledger".to_string();
-        spec.needle_policy_target = PolicyState::Allow;
-        spec.needle_lock_target = LockState::Clear;
+        spec.needle_operational_tier = OperationalTier::Active;
         spec.needle_initial_balance = 1000;
         spec.fk_leaf_action = self.leaf_action;
         spec
@@ -87,19 +86,17 @@ impl MultiTableFkGraphDungeonSpec {
         let root_table = "fk_stage_01_ledger";
         let mut setup_sql = vec![
             format!(
-                "CREATE TABLE {} (
+                "CREATE TABLE {root_table} (
                     stage_01_id INTEGER PRIMARY KEY,
                     entity_slug TEXT NOT NULL,
-                    write_guard TEXT NOT NULL,
-                    lock_state TEXT NOT NULL
-                );",
-                root_table
+                    balance_credits INTEGER NOT NULL,
+                    operational_tier TEXT NOT NULL
+                );"
             ),
             format!(
-                "INSERT INTO {} VALUES
-                    ({}, 'chain_root_blocked', 'ALLOW', 'CLEAR'),
-                    ({}, 'chain_root_clear', 'ALLOW', 'CLEAR');",
-                root_table, root_blocked_pk, root_clear_pk
+                "INSERT INTO {root_table} VALUES
+                    ({root_blocked_pk}, 'chain_root_blocked', 1500, 'ACTIVE'),
+                    ({root_clear_pk}, 'chain_root_clear', 900, 'MAINTENANCE');"
             ),
         ];
 
@@ -127,7 +124,6 @@ impl MultiTableFkGraphDungeonSpec {
         }
     }
 
-    /// Build and open a hardened in-memory [`SqlxMultiDbBackend`] populated with this multi-table FK graph dungeon.
     pub fn open_in_memory_connection(
         &self,
     ) -> Result<(SqlxMultiDbBackend, MultiTableFkGraphDungeonInstance), EngineError> {
@@ -138,18 +134,16 @@ impl MultiTableFkGraphDungeonSpec {
 }
 
 impl MultiTableFkGraphDungeonInstance {
-    /// Open a hardened in-memory [`SqlxMultiDbBackend`] seeded with `self.setup_sql`.
     pub fn open_in_memory_connection(&self) -> Result<SqlxMultiDbBackend, EngineError> {
         open_seeded_in_memory_connection(&self.setup_sql)
     }
 
-    /// Inspect the live SQLite schema via [`portia_sql::relational_ast::RelationalSchemaGraph`] and
-    /// verify the multi-hop foreign-key dependency subtree rooted at `chain_tables[0]`.
     pub fn verify_fk_subtree_via_hylo(
         &self,
         conn: &SqlxMultiDbBackend,
     ) -> Result<(portia_core::hylo::RoseTree<String>, usize), EngineError> {
-        let graph = portia_sql::relational_ast::RelationalSchemaGraph::inspect_from_connection(conn)?;
+        let graph =
+            portia_sql::relational_ast::RelationalSchemaGraph::inspect_from_connection(conn)?;
         let root_table = self
             .chain_tables
             .first()
@@ -161,12 +155,10 @@ impl MultiTableFkGraphDungeonInstance {
     }
 }
 
-/// Biased `proptest` strategy for Dimension 4 table counts (`65%` in `2..=6`, `25%` in `7..=15`, `10%` in `16..=30`).
 pub fn arb_multi_table_count() -> impl Strategy<Value = usize> {
     arb_biased_three_band_range(2..=6, 7..=15, 16..=30)
 }
 
-/// Biased `proptest` strategy for [`MultiTableFkGraphDungeonSpec`].
 pub fn arb_multi_table_fk_graph_spec() -> impl Strategy<Value = MultiTableFkGraphDungeonSpec> {
     (
         arb_multi_table_count(),

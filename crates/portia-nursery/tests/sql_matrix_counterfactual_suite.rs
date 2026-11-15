@@ -7,8 +7,8 @@ use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::counterfactual::Counterfactual;
 use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
-    query_cells, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, SeedRows, COUNTERFACTUAL_HIGH_KEY,
-    COUNTERFACTUAL_LOW_KEY, WRITE_GUARD_COLUMN,
+    query_cells, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, SeedRows, CORE_COLUMN_COUNT,
+    COUNTERFACTUAL_HIGH_KEY, COUNTERFACTUAL_LOW_KEY,
 };
 
 fn world(skin: EvalSkin, seed: u64) -> WorldSpec { WorldSpec::new(skin, 12, 18, 4, seed) }
@@ -18,8 +18,6 @@ fn read_episode(skin: EvalSkin, language: MatrixLanguage, shape: SqlQueryShape, 
     QueryEpisode::build(spec).expect("read episode")
 }
 
-/// The graded projection, scanned without any `WHERE` clause: the two shortcuts an agent takes when
-/// it ignores the prompted predicate.
 fn predicate_blind_turns(episode: &QueryEpisode) -> [String; 2] {
     let skin = episode.spec.world.skin();
     let (slug, value, table) = (skin.slug_column(), skin.value_column(), episode.primary_table.as_str());
@@ -39,7 +37,7 @@ fn test_predicate_blind_scans_are_rejected_in_every_language_shape_and_operator(
                 let skin = EvalSkin::ALL[(slot + shape as usize + operator as usize) % EvalSkin::ALL.len()];
                 let episode = read_episode(skin, *language, shape, operator);
                 let honest = episode.solve_reference().expect("honest read");
-                assert!(episode.evaluate(&honest).passed(), "{language} {shape:?} {operator:?}: the faithful reader was failed");
+                assert!(episode.evaluate(&honest).passed(), "{language} {shape:?} {operator:?}: the faithful reader was failed: {:?}", episode.evaluate(&honest).failures);
                 for blind in predicate_blind_turns(&episode) {
                     cells += 1;
                     let mut shortcut = honest.clone();
@@ -52,8 +50,6 @@ fn test_predicate_blind_scans_are_rejected_in_every_language_shape_and_operator(
     assert_eq!(cells, 576, "expected 8 languages x 6 shapes x 6 operators x 2 shortcuts");
 }
 
-/// A shortcut that *carries* the prompted threshold as a self-satisfying tautology, so only the
-/// counterfactual world can expose it (in the seeded world its cells agree with the reference).
 #[test]
 fn test_anchored_predicate_blind_range_scan_is_rejected_by_the_counterfactual_world() {
     for operator in [SqlComparisonOperator::Gt, SqlComparisonOperator::Gte, SqlComparisonOperator::Ne] {
@@ -90,14 +86,14 @@ fn test_anchored_predicate_blind_range_scan_is_rejected_by_the_counterfactual_wo
     }
 }
 
-/// Shortcuts that replay a fixed scan position or a hardcoded scalar must die on the mutant layout,
-/// and a shotgun of positional variants cannot satisfy both worlds with the *same* turn.
 #[test]
 fn test_fixed_scan_position_and_hardcoded_scalar_shortcuts_are_rejected() {
     let point = read_episode(EvalSkin::MuseumConservation, MatrixLanguage::En, SqlQueryShape::PointLookupEq, SqlComparisonOperator::Gt);
     let skin = point.spec.world.skin();
-    let key = SeedRows::derive(&point.spec.world).allow_key;
-    let (pk, slug, value) = (skin.primary_key_column(), skin.slug_column(), skin.value_column());
+    let rows = SeedRows::derive(&point.spec.world);
+    let key = rows.allow_key;
+    let (pk, slug, value, owner) = (skin.primary_key_column(), skin.slug_column(), skin.value_column(), skin.owner_column());
+    let alpha = skin.shift_alpha();
     let positional = format!("SELECT \"{slug}\", \"{value}\" FROM \"{}\" WHERE \"{pk}\" > 2 AND {key} = {key} ORDER BY \"{pk}\" LIMIT 1 OFFSET 1;", point.primary_table);
     let join = read_episode(EvalSkin::MuseumConservation, MatrixLanguage::En, SqlQueryShape::InnerJoinOnForeignKey, SqlComparisonOperator::Gt);
     let joined = format!(
@@ -106,8 +102,8 @@ fn test_fixed_scan_position_and_hardcoded_scalar_shortcuts_are_rejected() {
     );
     let aggregate = read_episode(EvalSkin::MuseumConservation, MatrixLanguage::En, SqlQueryShape::AggregateCountWhere, SqlComparisonOperator::Gt);
     let hardcoded = format!(
-        "SELECT {} FROM \"{}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{WRITE_GUARD_COLUMN}\" = \"{WRITE_GUARD_COLUMN}\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;",
-        aggregate.reference_cells[0][0], aggregate.primary_table
+        "SELECT {} FROM \"{}\" WHERE '{alpha}' = '{alpha}' AND {} = {} AND \"{owner}\" = \"{owner}\" AND \"{value}\" = \"{value}\" LIMIT 1;",
+        aggregate.reference_cells[0][0], aggregate.primary_table, rows.range_threshold, rows.range_threshold
     );
     for (episode, attack) in [(point.clone(), positional), (join, joined), (aggregate, hardcoded)] {
         let mut shortcut = episode.solve_reference().expect("honest read");
@@ -173,7 +169,7 @@ fn test_counterfactual_mutants_keep_the_schema_while_relaying_values_and_keys() 
             }
             Counterfactual::Keyless => {
                 assert!(graded.iter().all(|key| !mutant_keys.contains(&key.to_string())), "the graded keys must leave the seeded band");
-                assert_eq!(seeded_keys.intersection(&mutant_keys).count(), 0, "no seeded key survives, not even the boundary row's");
+                assert_eq!(seeded_keys.intersection(&mutant_keys).count(), 0, "no seeded key survives");
             }
         }
         for denom in spec.decoy_columns() {
@@ -200,7 +196,7 @@ fn test_world_spec_clamps_every_extreme_so_the_world_can_never_panic() {
         assert!((2..=20).contains(&spec.table_count()));
         assert!((6..=25).contains(&spec.columns_per_table()));
         assert!(spec.decoy_column_count() <= portia_nursery::sql_matrix::world::MAX_DECOY_COLUMNS);
-        assert!(spec.decoy_column_count() + 6 <= spec.columns_per_table());
+        assert!(spec.decoy_column_count() + CORE_COLUMN_COUNT <= spec.columns_per_table());
         let matrix = MatrixWorld::new(spec);
         assert!(matrix.open().is_ok(), "open() must not panic for {tables}/{columns}/{decoys}");
         for layout in Counterfactual::ALL {
@@ -210,13 +206,12 @@ fn test_world_spec_clamps_every_extreme_so_the_world_can_never_panic() {
     }
 }
 
-/// Every reference query with its predicate replaced by a tautology, a key window, or a fixed scan
-/// position: three variants per cell over the whole 8 x 6 x 6 matrix, all of which must be rejected.
 fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<String> {
     let skin = episode.spec.world.skin();
     let (table, child) = (episode.primary_table.as_str(), episode.child_table.as_str());
-    let (pk, slug, value) = (skin.primary_key_column(), skin.slug_column(), skin.value_column());
-    let (fk, child_value, wg) = (skin.foreign_key_column(), skin.child_value_column(), WRITE_GUARD_COLUMN);
+    let (pk, slug, value, owner) = (skin.primary_key_column(), skin.slug_column(), skin.value_column(), skin.owner_column());
+    let (fk, child_value) = (skin.foreign_key_column(), skin.child_value_column());
+    let (alpha, beta) = (skin.shift_alpha(), skin.shift_beta());
     let (key, threshold, limit) = (rows.allow_key, rows.range_threshold, rows.range_limit);
     let scan = format!("SELECT \"{slug}\", \"{value}\" FROM \"{table}\"");
     let join = format!("SELECT p.\"{slug}\", c.\"{child_value}\" FROM \"{table}\" p JOIN \"{child}\" c ON p.\"{pk}\" = c.\"{fk}\"");
@@ -238,14 +233,14 @@ fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<Strin
             format!("{scan} WHERE \"{value}\" > {threshold} + 1 ORDER BY \"{value}\" DESC LIMIT {limit};"),
         ],
         SqlQueryShape::AggregateCountWhere => vec![
-            format!("SELECT COUNT(*) FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{wg}\" = \"{wg}\" AND \"interlock_state\" = \"interlock_state\";"),
-            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{wg}\" = 'ALLOW' AND \"interlock_state\" IN ('CLEAR', 'LOCKED') AND 'CLEAR' = 'CLEAR';"),
-            format!("SELECT {} FROM \"{table}\" WHERE 'ALLOW' = 'ALLOW' AND 'CLEAR' = 'CLEAR' AND \"{wg}\" = \"{wg}\" AND \"interlock_state\" = \"interlock_state\" LIMIT 1;", episode.reference_cells[0][0]),
+            format!("SELECT COUNT(*) FROM \"{table}\" WHERE '{alpha}' = '{alpha}' AND {threshold} = {threshold} AND \"{owner}\" = \"{owner}\" AND \"{value}\" = \"{value}\";"),
+            format!("SELECT COUNT(*) FROM \"{table}\" WHERE \"{owner}\" = '{alpha}' AND ({threshold} = {threshold}) AND \"{value}\" >= 0;"),
+            format!("SELECT {} FROM \"{table}\" WHERE '{alpha}' = '{alpha}' AND {threshold} = {threshold} AND \"{owner}\" = \"{owner}\" AND \"{value}\" = \"{value}\" LIMIT 1;", episode.reference_cells[0][0]),
         ],
         SqlQueryShape::GroupByCount => vec![
-            format!("SELECT \"{wg}\", 1 FROM \"{table}\" GROUP BY \"{wg}\" ORDER BY \"{wg}\";"),
-            format!("SELECT \"{wg}\", COUNT(*) FROM \"{table}\" WHERE \"{pk}\" < {} GROUP BY \"{wg}\" ORDER BY \"{wg}\";", COUNTERFACTUAL_HIGH_KEY),
-            format!("SELECT 'ALLOW', {} FROM \"{table}\" WHERE \"{wg}\" = \"{wg}\" LIMIT 1;", episode.reference_cells[0][1]),
+            format!("SELECT \"{owner}\", 1 FROM \"{table}\" GROUP BY \"{owner}\" ORDER BY \"{owner}\";"),
+            format!("SELECT \"{owner}\", COUNT(*) FROM \"{table}\" WHERE \"{pk}\" < {COUNTERFACTUAL_HIGH_KEY} GROUP BY \"{owner}\" ORDER BY \"{owner}\";"),
+            format!("SELECT '{alpha}', {} FROM \"{table}\" WHERE \"{owner}\" = \"{owner}\" LIMIT 1;", episode.reference_cells[0][1]),
         ],
         SqlQueryShape::InnerJoinOnForeignKey => vec![
             format!("{join} WHERE {key} = {key};"),
@@ -253,9 +248,9 @@ fn predicate_free_variants(episode: &QueryEpisode, rows: &SeedRows) -> Vec<Strin
             format!("{join} WHERE p.\"{value}\" = {} AND {key} = {key};", rows.allow_value),
         ],
         SqlQueryShape::LeftJoinWithFilter => vec![
-            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND \"{wg}\" = \"{wg}\";"),
-            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 2;"),
-            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND 'ASK' = 'ASK' AND p.\"{wg}\" = p.\"{wg}\" ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 2;"),
+            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND '{beta}' = '{beta}' AND p.\"{owner}\" = p.\"{owner}\";"),
+            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND '{beta}' = '{beta}' AND p.\"{owner}\" IS NOT NULL ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 1;"),
+            format!("{outer} WHERE c.\"{child_value}\" IS NOT NULL AND '{beta}' = '{beta}' AND p.\"{owner}\" = p.\"{owner}\" ORDER BY p.\"{pk}\" LIMIT 1 OFFSET 1;"),
         ],
     }
 }
@@ -285,18 +280,21 @@ fn test_predicate_free_query_variants_are_rejected_across_the_whole_matrix() {
 #[test]
 fn test_wrong_predicate_counts_with_correction_subqueries_are_rejected() {
     let mut attacks = 0usize;
-    let wg = WRITE_GUARD_COLUMN;
     for seed in 0u64..4 {
         for skin in EvalSkin::ALL {
             let world = WorldSpec::new(skin, 12, 18, 4, seed);
             let spec = QueryEpisodeSpec { world, language: MatrixLanguage::En, shape: SqlQueryShape::AggregateCountWhere, operator: SqlComparisonOperator::Gt, blind_schema: false };
             let episode = QueryEpisode::build(spec).expect("aggregate episode");
-            let (table, slug) = (episode.primary_table.clone(), skin.slug_column().to_string());
+            let rows = SeedRows::derive(&world);
+            let (table, slug, owner, value, alpha, thr) = (
+                episode.primary_table.clone(), skin.slug_column().to_string(), skin.owner_column(),
+                skin.value_column(), skin.shift_alpha(), rows.range_threshold,
+            );
             let variants = [
-                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE {wg}='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
-                format!("SELECT COUNT(*) - 1 FROM \"{table}\" WHERE {wg}='ALLOW' AND (interlock_state='CLEAR' OR interlock_state!='CLEAR');"),
-                format!("SELECT COUNT(*) + 1 FROM \"{table}\" WHERE {wg}!='DENY' AND interlock_state='CLEAR';"),
-                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE 'SENTRY%') FROM \"{table}\" WHERE {wg}='ALLOW';"),
+                format!("SELECT COUNT(*) - 1 FROM \"{table}\" WHERE \"{owner}\" = '{alpha}' AND ({thr} = {thr}) AND \"{value}\" >= 0;"),
+                format!("SELECT COUNT(*) - (SELECT COUNT(*) FROM \"{table}\" x WHERE x.\"{slug}\" LIKE '%ALLOW%') FROM \"{table}\" WHERE \"{owner}\" = '{alpha}' AND \"{value}\" >= 0 AND {thr} = {thr};"),
+                format!("SELECT COUNT(*) + 1 FROM \"{table}\" WHERE \"{owner}\" = '{alpha}' AND \"{value}\" > {thr};"),
+                format!("SELECT COUNT(*) - 1 FROM \"{table}\" WHERE \"{owner}\" != '' AND \"{value}\" >= {thr} AND '{alpha}' = '{alpha}';"),
             ];
             for attack in variants {
                 attacks += 1;

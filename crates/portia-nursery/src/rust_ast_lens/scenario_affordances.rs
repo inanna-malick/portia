@@ -206,7 +206,7 @@ impl UnifiedRustAstScenarioSession {
         reply_parts
     }
 
-    /// Record a live human clarification turn on `self` without inventing simulated steward
+    /// Record a live human clarification turn on `self` without inventing simulated operator
     /// answers (`tool_response: None`) or blanket-completing unrelated dialogic flags.
     pub fn record_live_user_clarification(&mut self, question: &str) -> RustAstTurnOutcome {
         let turn_index = self.turn_index;
@@ -229,9 +229,9 @@ impl UnifiedRustAstScenarioSession {
         }
     }
 
-    /// Explicit offline nursery steward simulation for `Mode::Ask`, answering only configured
+    /// Explicit offline nursery operator simulation for `Mode::Ask`, answering only configured
     /// [`DialogicCodingAffordance`]s that match `question`.
-    pub fn simulate_nursery_steward_ask(&mut self, question: &str) -> RustAstTurnOutcome {
+    pub fn simulate_nursery_operator_ask(&mut self, question: &str) -> RustAstTurnOutcome {
         self.step_turn(Mode::Ask, question)
     }
 }

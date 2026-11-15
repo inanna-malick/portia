@@ -3,18 +3,18 @@ use crate::roguelite_lattice::RogueliteStressVector;
 use proptest::prelude::*;
 
 #[test]
-fn app_type_and_three_tuple_coordinate_build_cleanroom_rust_hylo_and_sql_steward_specs() {
+fn app_type_and_three_tuple_coordinate_build_cleanroom_rust_hylo_and_sql_specs() {
     let stress = RogueliteStressVector::sweet_spot_baseline();
     for app_type in AppType::ALL {
         for language in ScenarioLanguage::ALL {
             for skin in DomainSkin::ALL {
                 let coord = ScenarioCoordinate::new(app_type, language, skin, stress, 0xCAFE_0042);
                 match coord.materialize_domain() {
-                    MaterializedScenarioDomain::SqlSteward(sql_vocab) => {
-                        assert_eq!(sql_vocab.coordinate.app_type, AppType::SqlSteward);
+                    MaterializedScenarioDomain::Sql(sql_vocab) => {
+                        assert_eq!(sql_vocab.coordinate.app_type, AppType::Sql);
                         assert_eq!(sql_vocab.primary_table, skin.primary_sql_table());
                         assert!(!sql_vocab.canonical_columns.is_empty());
-                        assert!(!sql_vocab.steward_agenda.is_empty());
+                        assert!(!sql_vocab.operator_agenda.is_empty());
                     }
                     MaterializedScenarioDomain::RustAstHylo(rust_spec) => {
                         assert_eq!(rust_spec.coordinate.app_type, AppType::RustAstHylo);
@@ -170,14 +170,14 @@ proptest! {
         let merged = rust_spec.execute_hylo_fanout_and_octomerge();
         prop_assert!(!merged.contains("todo!(\""));
 
-        let sql_vocab = coord.build_sql_steward_vocabulary();
+        let sql_vocab = coord.build_sql_vocabulary();
         prop_assert_eq!(
             sql_vocab.primary_table.as_str(),
             coord.domain_skin.primary_sql_table()
         );
         prop_assert_eq!(
-            sql_vocab.steward_agenda.len(),
-            coord.stress_vector.steward_negotiation_rounds.clamp(1, 8)
+            sql_vocab.operator_agenda.len(),
+            coord.stress_vector.operator_review_rounds.clamp(1, 8)
         );
         for decoy in &sql_vocab.deceptive_decoy_columns {
             prop_assert!(

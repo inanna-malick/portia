@@ -1,5 +1,5 @@
 //! Answer-prose normalization, delimited substring scanning, clause splitting, and foreign-number
-//! detection shared by `answer_prose`, `query_oracle`, `governance_oracle`, and `repl_oracle`.
+//! detection shared by `answer_prose`, `query_oracle`, `dml_oracle`, and `repl_oracle`.
 
 use std::collections::BTreeSet;
 

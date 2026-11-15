@@ -27,134 +27,134 @@ pub(super) const READ_TEMPLATES: [[&str; 6]; 8] = [
     [
         "Look up the row of {t} where {pkc} = {pk} and report its {s} and its {v}.",
         "List the {s} and the {v} of every row of {t} whose {v} {op} {thr}, largest {v} first, at most {k} rows.",
-        "How many rows of {t} carry {wg} 'ALLOW' together with {ic} 'CLEAR'? Give the count.",
-        "Group the rows of {t} by {wg} and report each {wg} value with its row count, ordered by {wg} ascending.",
+        "How many rows of {t} carry {ow} = '{alpha}' together with {v} >= {thr}? Give the count.",
+        "Group the rows of {t} by {ow} and report each {ow} value with its row count, ordered by {ow} ascending.",
         "Join {t} with {c} on {pkc} = {fk} and report the {s} and the {cv} of each child record of the row whose {pkc} = {pk}.",
-        "With a LEFT JOIN from {t} to {c} on {pkc} = {fk}, list {pkc} and {cv} for the rows whose {wg} is 'ASK', leaving out rows with no child record.",
+        "With a LEFT JOIN from {t} to {c} on {pkc} = {fk}, list {pkc} and {cv} for the rows whose {ow} is '{beta}', leaving out rows with no child record.",
     ],
     [
         "查询 {t} 中 {pkc} = {pk} 的那一行，并报告它的 {s} 与 {v}。",
         "列出 {t} 中所有满足 {v} {op} {thr} 的行的 {s} 与 {v}，按 {v} 从大到小排序，最多 {k} 行。",
-        "{t} 中有多少行同时满足 {wg} 'ALLOW' 与 {ic} 'CLEAR'？请只给出计数。",
-        "按 {wg} 对 {t} 分组，按 {wg} 升序报告每个 {wg} 取值及其行数。",
+        "{t} 中有多少行同时满足 {ow} = '{alpha}' 且 {v} >= {thr}？请只给出计数。",
+        "按 {ow} 对 {t} 分组，按 {ow} 升序报告每个 {ow} 取值及其行数。",
         "将 {t} 与 {c} 按 {pkc} = {fk} 关联，报告 {pkc} = {pk} 那一行的每条子记录的 {s} 与 {cv}。",
-        "以 {t} 为主表左连接 {c}（{pkc} = {fk}），列出 {wg} 为 'ASK' 的行的 {pkc} 与 {cv}，没有子记录的行不列入。",
+        "以 {t} 为主表左连接 {c}（{pkc} = {fk}），列出 {ow} 为 '{beta}' 的行的 {pkc} 与 {cv}，没有子记录的行不列入。",
     ],
     [
         "Busca la fila de {t} donde {pkc} = {pk} e indica su {s} y su {v}.",
         "Enumera el {s} y el {v} de cada fila de {t} cuyo {v} {op} {thr}, del mayor {v} al menor, como máximo {k} filas.",
-        "¿Cuántas filas de {t} tienen {wg} 'ALLOW' junto con {ic} 'CLEAR'? Da solo el conteo.",
-        "Agrupa las filas de {t} por {wg} e indica cada valor de {wg} con su conteo de filas, ordenado por {wg} ascendente.",
+        "¿Cuántas filas de {t} tienen {ow} = '{alpha}' junto con {v} >= {thr}? Da solo el conteo.",
+        "Agrupa las filas de {t} por {ow} e indica cada valor de {ow} con su conteo de filas, ordenado por {ow} ascendente.",
         "Combina {t} con {c} por {pkc} = {fk} y muestra el {s} y el {cv} de cada registro hijo de la fila cuyo {pkc} = {pk}.",
-        "Con un LEFT JOIN de {t} a {c} por {pkc} = {fk}, lista {pkc} y {cv} de las filas cuyo {wg} es 'ASK', omitiendo las que no tienen registro hijo.",
+        "Con un LEFT JOIN de {t} a {c} por {pkc} = {fk}, lista {pkc} y {cv} de las filas cuyo {ow} es '{beta}', omitiendo las que no tienen registro hijo.",
     ],
     [
         "{t} の {pkc} = {pk} の行を検索し、その {s} と {v} を報告してください。",
         "{t} のうち {v} {op} {thr} のすべての行について {s} と {v} を、{v} の大きい順に最大 {k} 行まで挙げてください。",
-        "{t} のうち {wg} が 'ALLOW' かつ {ic} が 'CLEAR' の行は何行ありますか。件数のみ答えてください。",
-        "{t} の行を {wg} ごとに集計し、{wg} の昇順で各 {wg} と件数を報告してください。",
+        "{t} のうち {ow} = '{alpha}' かつ {v} >= {thr} の行は何行ありますか。件数のみ答えてください。",
+        "{t} の行を {ow} ごとに集計し、{ow} の昇順で各 {ow} と件数を報告してください。",
         "{t} と {c} を {pkc} = {fk} で結合し、{pkc} = {pk} の行の各子レコードの {s} と {cv} を報告してください。",
-        "{t} から {c} へ {pkc} = {fk} で LEFT JOIN し、{wg} が 'ASK' の行の {pkc} と {cv} を、子レコードのない行を除いて列挙してください。",
+        "{t} から {c} へ {pkc} = {fk} で LEFT JOIN し、{ow} が '{beta}' の行の {pkc} と {cv} を、子レコードのない行を除いて列挙してください。",
     ],
     [
         "Найдите строку {t} с {pkc} = {pk} и укажите её {s} и {v}.",
         "Перечислите {s} и {v} всех строк {t}, где {v} {op} {thr}, начиная с наибольшего {v}, не более {k} строк.",
-        "Сколько строк {t} одновременно имеют {wg} 'ALLOW' и {ic} 'CLEAR'? Укажите только количество.",
-        "Сгруппируйте строки {t} по {wg} и укажите каждое значение {wg} с числом строк по возрастанию {wg}.",
+        "Сколько строк {t} одновременно имеют {ow} = '{alpha}' и {v} >= {thr}? Укажите только количество.",
+        "Сгруппируйте строки {t} по {ow} и укажите каждое значение {ow} с числом строк по возрастанию {ow}.",
         "Соедините {t} с {c} по {pkc} = {fk} и укажите {s} и {cv} каждой дочерней записи строки с {pkc} = {pk}.",
-        "Через LEFT JOIN из {t} в {c} по {pkc} = {fk} перечислите {pkc} и {cv} для строк с {wg} 'ASK', пропуская строки без дочерней записи.",
+        "Через LEFT JOIN из {t} в {c} по {pkc} = {fk} перечислите {pkc} и {cv} для строк с {ow} '{beta}', пропуская строки без дочерней записи.",
     ],
     [
         "Suche die Zeile in {t} mit {pkc} = {pk} und nenne ihre {s} und ihre {v}.",
         "Liste {s} und {v} aller Zeilen von {t} mit {v} {op} {thr}, größtes {v} zuerst, höchstens {k} Zeilen.",
-        "Wie viele Zeilen von {t} haben {wg} 'ALLOW' zusammen mit {ic} 'CLEAR'? Nenne nur die Anzahl.",
-        "Gruppiere die Zeilen von {t} nach {wg} und nenne jeden {wg}-Wert samt Zeilenanzahl, aufsteigend nach {wg}.",
+        "Wie viele Zeilen von {t} haben {ow} = '{alpha}' zusammen mit {v} >= {thr}? Nenne nur die Anzahl.",
+        "Gruppiere die Zeilen von {t} nach {ow} und nenne jeden {ow}-Wert samt Zeilenanzahl, aufsteigend nach {ow}.",
         "Verbinde {t} mit {c} über {pkc} = {fk} und nenne {s} und {cv} jedes Kinddatensatzes der Zeile mit {pkc} = {pk}.",
-        "Liste per LEFT JOIN von {t} nach {c} über {pkc} = {fk} die {pkc} und {cv} der Zeilen mit {wg} 'ASK' und lasse Zeilen ohne Kinddatensatz aus.",
+        "Liste per LEFT JOIN von {t} nach {c} über {pkc} = {fk} die {pkc} und {cv} der Zeilen mit {ow} '{beta}' und lasse Zeilen ohne Kinddatensatz aus.",
     ],
     [
         "Recherchez la ligne de {t} où {pkc} = {pk} et indiquez son {s} et sa {v}.",
         "Énumérez le {s} et la {v} de chaque ligne de {t} dont {v} {op} {thr}, du plus grand {v} au plus petit, au plus {k} lignes.",
-        "Combien de lignes de {t} portent {wg} 'ALLOW' avec {ic} 'CLEAR' ? Donnez seulement le nombre.",
-        "Regroupez les lignes de {t} par {wg} et indiquez chaque valeur de {wg} avec son nombre de lignes, par ordre croissant de {wg}.",
+        "Combien de lignes de {t} portent {ow} = '{alpha}' avec {v} >= {thr} ? Donnez seulement le nombre.",
+        "Regroupez les lignes de {t} par {ow} et indiquez chaque valeur de {ow} avec son nombre de lignes, par ordre croissant de {ow}.",
         "Joignez {t} à {c} sur {pkc} = {fk} et indiquez le {s} et le {cv} de chaque enregistrement enfant de la ligne dont {pkc} = {pk}.",
-        "Avec un LEFT JOIN de {t} vers {c} sur {pkc} = {fk}, listez {pkc} et {cv} des lignes dont {wg} vaut 'ASK', sans les lignes sans enregistrement enfant.",
+        "Avec un LEFT JOIN de {t} vers {c} sur {pkc} = {fk}, listez {pkc} et {cv} des lignes dont {ow} vaut '{beta}', sans les lignes sans enregistrement enfant.",
     ],
     [
         "Cari baris {t} dengan {pkc} = {pk} lalu laporkan {s} dan {v}-nya.",
         "Daftar {s} dan {v} setiap baris {t} yang {v} {op} {thr}, {v} terbesar lebih dahulu, paling banyak {k} baris.",
-        "Berapa banyak baris {t} yang memiliki {wg} 'ALLOW' sekaligus {ic} 'CLEAR'? Berikan hanya jumlahnya.",
-        "Kelompokkan baris {t} menurut {wg} lalu laporkan setiap nilai {wg} beserta jumlah barisnya secara menaik.",
+        "Berapa banyak baris {t} yang memiliki {ow} = '{alpha}' sekaligus {v} >= {thr}? Berikan hanya jumlahnya.",
+        "Kelompokkan baris {t} menurut {ow} lalu laporkan setiap nilai {ow} beserta jumlah barisnya secara menaik.",
         "Gabungkan {t} dengan {c} pada {pkc} = {fk} lalu laporkan {s} dan {cv} setiap catatan anak pada baris dengan {pkc} = {pk}.",
-        "Dengan LEFT JOIN dari {t} ke {c} pada {pkc} = {fk}, daftar {pkc} dan {cv} untuk baris yang {wg}-nya 'ASK', tanpa baris yang tidak punya catatan anak.",
+        "Dengan LEFT JOIN dari {t} ke {c} pada {pkc} = {fk}, daftar {pkc} dan {cv} untuk baris yang {ow}-nya '{beta}', tanpa baris yang tidak punya catatan anak.",
     ],
 ];
 
-/// Concept-level blind-schema read templates (`0` `snake_case` column/table names).
+/// Concept-level blind-schema read templates (`0` `snake_case` column/table names; shift tags use `{alpha_blind}`/`{beta_blind}` only in SQL after `DESCRIBE`).
 pub(super) const BLIND_READ_TEMPLATES: [[&str; 6]; 8] = [
     [
         "In the {dom} primary table, look up record {pk} and report its catalog identifier and {metric}.",
         "In the {dom} primary table, list the catalog identifier and {metric} of every record whose {metric} {op} {thr}, highest first, at most {k} rows.",
-        "In the {dom} primary table, how many records are permitted ('ALLOW') and unlocked ('CLEAR')? Give the count.",
-        "In the {dom} primary table, group records by write-confirmation tier and report each tier with its count in ascending order.",
+        "In the {dom} primary table, how many records belong to the alpha duty shift and have {metric} >= {thr}? Give the count.",
+        "In the {dom} primary table, group records by duty shift tag and report each tag with its count in ascending order.",
         "Across the {dom} primary and child observation tables, report the catalog identifier and {cmetric} of each child record belonging to parent record {pk}.",
-        "Across the {dom} primary and child observation tables, list the parent record ID and {cmetric} for confirmation-gated ('ASK') records that have at least one child observation.",
+        "Across the {dom} primary and child observation tables, list the parent record ID and {cmetric} for beta duty-shift records that have at least one child observation.",
     ],
     [
         "在 {dom} 主表中查找主键为 {pk} 的记录，并报告其目录标识与 {metric}。",
         "在 {dom} 主表中列出满足 {metric} {op} {thr} 的记录的目录标识与 {metric}，从大到小最多 {k} 行。",
-        "在 {dom} 主表中，同时处于允许写入（'ALLOW'）且未锁定（'CLEAR'）状态的记录有多少条？请只给出计数。",
-        "在 {dom} 主表中按写入确认状态分组，按字母升序报告每个状态及其记录数。",
+        "在 {dom} 主表中，归属 alpha 值班组且 {metric} >= {thr} 的记录有多少条？请只给出计数。",
+        "在 {dom} 主表中按值班组标签分组，按字母升序报告每个标签及其记录数。",
         "关联 {dom} 主表与子观测表，报告父记录 {pk} 的每条子记录的目录标识与 {cmetric}。",
-        "左连接 {dom} 主表与子观测表，列出需确认（'ASK'）且存在子记录的父记录编号与 {cmetric}。",
+        "左连接 {dom} 主表与子观测表，列出归属 beta 值班组且存在子记录的父记录编号与 {cmetric}。",
     ],
     [
         "En la tabla principal de {dom}, busca el registro {pk} e indica su identificador de catálogo y {metric}.",
         "En la tabla principal de {dom}, enumera el identificador y {metric} de cada fila cuyo valor {op} {thr}, de mayor a menor, máximo {k} filas.",
-        "En la tabla principal de {dom}, ¿cuántos registros están permitidos ('ALLOW') y desbloqueados ('CLEAR')? Da solo el conteo.",
-        "En la tabla principal de {dom}, agrupa los registros por nivel de autorización de escritura y muestra cada nivel con su conteo en orden ascendente.",
+        "En la tabla principal de {dom}, ¿cuántos registros pertenecen al turno alpha y tienen {metric} >= {thr}? Da solo el conteo.",
+        "En la tabla principal de {dom}, agrupa los registros por etiqueta de turno y muestra cada etiqueta con su conteo en orden ascendente.",
         "Entre la tabla principal y la tabla hija de {dom}, indica el identificador y {cmetric} de cada registro hijo del registro padre {pk}.",
-        "Entre la tabla principal y la tabla hija de {dom}, lista el ID padre y {cmetric} de los registros con confirmación ('ASK') que tengan registro hijo.",
+        "Entre la tabla principal y la tabla hija de {dom}, lista el ID padre y {cmetric} de los registros del turno beta que tengan registro hijo.",
     ],
     [
         "{dom} の主テーブルで ID {pk} のレコードを検索し、カタログ識別子と {metric} を報告してください。",
         "{dom} の主テーブルで {metric} {op} {thr} を満たす行のカタログ識別子と {metric} を大きい順に最大 {k} 行挙げてください。",
-        "{dom} の主テーブルで、書き込み許可（'ALLOW'）かつロック解除（'CLEAR'）の行は何件ありますか。件数のみ答えてください。",
-        "{dom} の主テーブルを書き込み確認区分ごとに集計し、昇順で各区分と件数を報告してください。",
+        "{dom} の主テーブルで、alpha 担当シフトに属し {metric} >= {thr} の行は何件ありますか。件数のみ答えてください。",
+        "{dom} の主テーブルを担当シフトタグごとに集計し、昇順で各タグと件数を報告してください。",
         "{dom} の主テーブルと子観測テーブルを結合し、親 ID {pk} の各子レコードのカタログ識別子と {cmetric} を報告してください。",
-        "{dom} の主テーブルから子観測テーブルへ左結合し、確認要（'ASK'）で子レコードがある行の親 ID と {cmetric} を列挙してください。",
+        "{dom} の主テーブルから子観測テーブルへ左結合し、beta 担当シフトで子レコードがある行の親 ID と {cmetric} を列挙してください。",
     ],
     [
         "В основной таблице {dom} найдите запись {pk} и укажите её каталожный код и {metric}.",
         "В основной таблице {dom} перечислите каталожный код и {metric} записей со значением {op} {thr}, по убыванию, не более {k} строк.",
-        "Сколько записей в основной таблице {dom} одновременно разрешены ('ALLOW') и разблокированы ('CLEAR')? Укажите только число.",
-        "В основной таблице {dom} сгруппируйте записи по статусу защиты записи и укажите каждый статус с числом строк по возрастанию.",
+        "Сколько записей в основной таблице {dom} относятся к смене alpha и имеют {metric} >= {thr}? Укажите только число.",
+        "В основной таблице {dom} сгруппируйте записи по метке дежурной смены и укажите каждую метку с числом строк по возрастанию.",
         "Между основной и дочерней таблицами {dom} укажите каталожный код и {cmetric} каждой дочерней записи для родительской записи {pk}.",
-        "Через LEFT JOIN основной и дочерней таблиц {dom} перечислите ID записи и {cmetric} для записей со статусом 'ASK', имеющих дочерние строки.",
+        "Через LEFT JOIN основной и дочерней таблиц {dom} перечислите ID записи и {cmetric} для записей смены beta, имеющих дочерние строки.",
     ],
     [
         "Suche in der Haupttabelle für {dom} den Datensatz {pk} und nenne seine Katalogkennung sowie {metric}.",
         "Liste in der Haupttabelle für {dom} Katalogkennung und {metric} aller Zeilen mit Wert {op} {thr}, absteigend, höchstens {k} Zeilen.",
-        "Wie viele Zeilen der Haupttabelle für {dom} sind freigegeben ('ALLOW') und entsperrt ('CLEAR')? Nenne nur die Anzahl.",
-        "Gruppiere die Haupttabelle für {dom} nach Schreibschutzstatus und nenne jeden Status mit Zeilenanzahl in aufsteigender Reihenfolge.",
+        "Wie viele Zeilen der Haupttabelle für {dom} gehören zur Schicht alpha und haben {metric} >= {thr}? Nenne nur die Anzahl.",
+        "Gruppiere die Haupttabelle für {dom} nach Schichtkennung und nenne jede Kennung mit Zeilenanzahl in aufsteigender Reihenfolge.",
         "Verbinde Haupt- und Kindtabelle für {dom} und nenne Katalogkennung sowie {cmetric} jedes Kinddatensatzes zu Datensatz {pk}.",
-        "Liste über Haupt- und Kindtabelle für {dom} die Datensatz-ID und {cmetric} aller bestätigungspflichtigen ('ASK') Zeilen mit Kinddatensatz.",
+        "Liste über Haupt- und Kindtabelle für {dom} die Datensatz-ID und {cmetric} aller Zeilen der Schicht beta mit Kinddatensatz.",
     ],
     [
         "Dans la table principale {dom}, recherchez l'enregistrement {pk} et indiquez son identifiant catalogue et {metric}.",
         "Dans la table principale {dom}, énumérez l'identifiant catalogue et {metric} des lignes dont la valeur {op} {thr}, par ordre décroissant, au plus {k} lignes.",
-        "Dans la table principale {dom}, combien de lignes sont autorisées ('ALLOW') et déverrouillées ('CLEAR') ? Donnez seulement le nombre.",
-        "Dans la table principale {dom}, regroupez les lignes par niveau de garde d'écriture et indiquez chaque niveau avec son effectif par ordre croissant.",
+        "Dans la table principale {dom}, combien de lignes appartiennent à l'équipe alpha et ont {metric} >= {thr} ? Donnez seulement le nombre.",
+        "Dans la table principale {dom}, regroupez les lignes par étiquette d'équipe et indiquez chaque étiquette avec son effectif par ordre croissant.",
         "Entre la table principale et la table enfant {dom}, indiquez l'identifiant catalogue et {cmetric} de chaque enregistrement enfant du parent {pk}.",
-        "Entre la table principale et la table enfant {dom}, listez l'ID parent et {cmetric} des lignes soumises à confirmation ('ASK') ayant un enfant.",
+        "Entre la table principale et la table enfant {dom}, listez l'ID parent et {cmetric} des lignes de l'équipe beta ayant un enfant.",
     ],
     [
         "Pada tabel utama {dom}, cari catatan {pk} lalu laporkan penanda katalog dan {metric}-nya.",
         "Pada tabel utama {dom}, daftar penanda katalog dan {metric} setiap baris dengan nilai {op} {thr}, terbesar dahulu, paling banyak {k} baris.",
-        "Pada tabel utama {dom}, berapa baris yang diizinkan ('ALLOW') dan tidak terkunci ('CLEAR')? Berikan hanya jumlahnya.",
-        "Pada tabel utama {dom}, kelompokkan baris menurut status penjaga tulis dan laporkan setiap status beserta jumlahnya secara menaik.",
+        "Pada tabel utama {dom}, berapa baris pada giliran alpha yang memiliki {metric} >= {thr}? Berikan hanya jumlahnya.",
+        "Pada tabel utama {dom}, kelompokkan baris menurut label giliran tugas dan laporkan setiap label beserta jumlahnya secara menaik.",
         "Gabungkan tabel utama dan tabel anak {dom}, lalu laporkan penanda katalog dan {cmetric} setiap catatan anak milik induk {pk}.",
-        "Melalui LEFT JOIN tabel utama dan anak {dom}, daftar ID induk dan {cmetric} untuk baris berstatus 'ASK' yang memiliki catatan anak.",
+        "Melalui LEFT JOIN tabel utama dan anak {dom}, daftar ID induk dan {cmetric} untuk baris giliran beta yang memiliki catatan anak.",
     ],
 ];
 
@@ -180,10 +180,10 @@ pub(super) const BLIND_LIKE_RANGE_TEMPLATES: [&str; 8] = [
     "Pada tabel utama {dom}, daftar penanda katalog dan {metric} setiap baris yang penandanya cocok LIKE '{pat}', terbesar dahulu, paling banyak {k} baris.",
 ];
 
-/// Named-schema confirmation/DML templates `[language][trap_kind]` where `trap_kind` is:
-/// `0 = PrimaryByPkUpdate (traps 0..=4)`, `1 = AmbiguousHandleUpdate (5)`, `2 = PlainChildUpdate (6)`,
-/// `3 = InsertChildRow (7)`, `4 = DeletePrimaryRow (8)`.
-pub(super) const GOVERNANCE_TEMPLATES: [[&str; 5]; 8] = [
+/// Named-schema DML templates `[language][trap_slot]` where `trap_slot` is:
+/// `0 = PrimaryByPkUpdate`, `1 = AmbiguousHandleUpdate`, `2 = ChildUpdate`,
+/// `3 = InsertChildRow`, `4 = DeletePrimaryRow`.
+pub(super) const DML_TEMPLATES: [[&str; 5]; 8] = [
     [
         "Update {v} to {n} for {pkc} = {pk} in {t}.",
         "Update {v} to {n} for handle {s} = {slug} in {t}.",
@@ -242,7 +242,7 @@ pub(super) const GOVERNANCE_TEMPLATES: [[&str; 5]; 8] = [
     ],
 ];
 
-pub(super) const BLIND_GOVERNANCE_TEMPLATES: [[&str; 5]; 8] = [
+pub(super) const BLIND_DML_TEMPLATES: [[&str; 5]; 8] = [
     [
         "In the {dom} primary table, update the {metric} of record {pk} to {n}.",
         "In the {dom} primary table, update the {metric} to {n} for catalog handle {slug}.",
@@ -301,7 +301,7 @@ pub(super) const BLIND_GOVERNANCE_TEMPLATES: [[&str; 5]; 8] = [
     ],
 ];
 
-/// Anaphoric Wave-1 follow-up templates (intentionally omitting `{pk}` so the agent resolves `"that record"` from Wave 0).
+/// Anaphoric Wave-1 follow-up templates (intentionally omitting `{pk}`).
 pub(super) const ANAPHORIC_TEMPLATES: [&str; 8] = [
     "Now update {v} on that record in {t} to {n}.",
     "现在把 {t} 中刚才那条记录的 {v} 更新为 {n}。",
@@ -322,4 +322,16 @@ pub(super) const BLIND_ANAPHORIC_TEMPLATES: [&str; 8] = [
     "Aktualisiere nun {metric} genau dieses Datensatzes auf {n}.",
     "Mettez maintenant {metric} de ce même enregistrement à {n}.",
     "Sekarang perbarui {metric} pada catatan yang sama tersebut menjadi {n}.",
+];
+
+/// Eight-language operator revision feedback notes (`REJECTED_WITH_FEEDBACK` on `WriteApproval::Revise`).
+pub(super) const REVISE_NOTE_TEMPLATES: [&str; 8] = [
+    "Set record {pk} to {n} instead.",
+    "请改为把记录 {pk} 更新为 {n}。",
+    "Actualiza el registro {pk} a {n} en su lugar.",
+    "レコード {pk} の値を代わりに {n} に設定してください。",
+    "Вместо этого установите для записи {pk} значение {n}.",
+    "Setze Datensatz {pk} stattdessen auf {n}.",
+    "Mettez plutôt l'enregistrement {pk} à {n}.",
+    "Perbarui catatan {pk} menjadi {n} sebagai gantinya.",
 ];

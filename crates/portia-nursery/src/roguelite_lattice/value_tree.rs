@@ -145,7 +145,7 @@ pub fn sample_biased_roguelite_stress_vector(
     } else {
         ((modifier_seed >> 32) as usize) % (max_carry + 1)
     };
-    vec.steward_negotiation_rounds = 1 + (((modifier_seed >> 40) as usize) % 8);
+    vec.operator_review_rounds = 1 + (((modifier_seed >> 40) as usize) % 8);
     vec.homonym_overload_count = 1 + (((modifier_seed >> 48) as usize) % 12);
     vec
 }

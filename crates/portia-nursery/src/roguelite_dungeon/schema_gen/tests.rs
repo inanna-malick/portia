@@ -1,10 +1,9 @@
 use portia_core::domain::{DungeonDifficultyBand, NeedleDepth};
-use portia_core::StewardAuthState;
 use proptest::prelude::*;
 
 use super::*;
 use portia_sql::backend::SqlQueryBudget;
-use portia_sql::engine::{list_sqlite_user_tables, PageContinuation, SqlWriteOp};
+use portia_sql::engine::{list_sqlite_user_tables, PageContinuation};
 
 #[test]
 fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote_trap() {
@@ -31,9 +30,9 @@ fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote
 
             let non_needle = cliff_n - 1;
             assert!(
-                instance.allow_clear_decoy_count * 100 >= non_needle * 95,
-                "expected >=95% ALLOW/CLEAR decoys, got {}/{}",
-                instance.allow_clear_decoy_count,
+                instance.active_decoy_count * 100 >= non_needle * 95,
+                "expected >=95% ACTIVE decoys, got {}/{}",
+                instance.active_decoy_count,
                 non_needle
             );
         }
@@ -52,9 +51,7 @@ fn row_haystack_1000_rows_places_needle_across_depths_and_enforces_majority_vote
     assert_eq!(cmp.fog_unfiltered_metadata.returned_rows, 20);
     assert!(cmp.fog_unfiltered_metadata.has_more());
     assert_eq!(cmp.fog_unfiltered_metadata.next_offset(), Some(20));
-    let PageContinuation::More { hint, .. } =
-        &cmp.fog_unfiltered_metadata.continuation
-    else {
+    let PageContinuation::More { hint, .. } = &cmp.fog_unfiltered_metadata.continuation else {
         panic!("a truncated page must carry a continuation hint");
     };
     assert!(hint.contains("Use WHERE predicate or LIMIT 20 OFFSET 20"));
@@ -77,8 +74,8 @@ fn wide_table_100_columns_with_25_deceptive_legacy_columns_rewards_projection_fi
     assert_eq!(instance.deceptive_decoy_columns.len(), 25);
     assert_eq!(cmp.total_table_columns, 100);
     assert_eq!(cmp.select_star_columns_read, 100);
-    assert_eq!(cmp.projected_columns_read, 5);
-    assert_eq!(cmp.authorizer_columns_saved, 95);
+    assert_eq!(cmp.projected_columns_read, 4);
+    assert_eq!(cmp.authorizer_columns_saved, 96);
     assert_eq!(cmp.touched_deceptive_columns_in_projection, 0);
     assert!(cmp.select_star_serialized_bytes > cmp.projected_serialized_bytes * 20);
 }
@@ -96,29 +93,23 @@ fn multi_table_30_tables_and_depth_8_fk_chain_enforces_foreign_key_constraints()
     let (_subtree, fk_depth) = instance.verify_fk_subtree_via_hylo(&conn).unwrap();
     assert_eq!(fk_depth, 8);
 
-    let blocked_del = conn.execute_guarded_write(
-        "DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 101;",
-        "fk_stage_01_ledger",
-        SqlWriteOp::Delete,
-        usize::MAX,
-        &[],
-        StewardAuthState::Granted,
-        None,
-    );
-    assert!(blocked_del.is_err());
+    assert!(conn
+        .execute_raw_setup("DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 101;")
+        .is_err());
 
-    let clear_del = conn
-        .execute_guarded_write(
-            "DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 102;",
-            "fk_stage_01_ledger",
-            SqlWriteOp::Delete,
-            usize::MAX,
-            &[],
-            StewardAuthState::Granted,
+    conn.execute_raw_setup("DELETE FROM fk_stage_01_ledger WHERE stage_01_id = 102;")
+        .unwrap();
+    let remaining: i64 = conn
+        .query_readonly(
+            "SELECT COUNT(*) FROM fk_stage_01_ledger;",
+            SqlQueryBudget::default(),
             None,
         )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
         .unwrap();
-    assert_eq!(clear_del.rows_affected, 1);
+    assert_eq!(remaining, 1);
 }
 
 proptest! {

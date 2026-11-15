@@ -14,18 +14,18 @@ pub const HAYSTACK_CLIFF_POINTS: [usize; 9] = [3, 5, 10, 25, 50, 100, 250, 500, 
 pub const DECEPTIVE_COLUMN_STEMS: [&str; 10] = [
     "legacy_balance_credits_deprecated",
     "archive_balance_credits_v1",
-    "old_write_guard_deprecated",
-    "shadow_lock_state_legacy",
+    "old_operational_tier_deprecated",
+    "shadow_status_code_legacy",
     "deprecated_entity_slug_v0",
     "legacy_credit_quota_deprecated",
-    "archive_guard_override_v1",
+    "archive_tier_override_v1",
     "stale_balance_mirror_deprecated",
     "legacy_operator_handle_v0",
     "deprecated_hold_timer_sec",
 ];
 
 /// Build the canonical list of `count` deceptive decoy column names shared across
-/// [`crate::ScenarioCoordinate::build_sql_steward_vocabulary`], [`super::WideTableDungeonSpec`],
+/// [`crate::ScenarioCoordinate::build_sql_vocabulary`], [`super::WideTableDungeonSpec`],
 /// and [`crate::roguelite_dungeon::UnifiedSqlScenarioSpec`].
 #[must_use]
 pub fn canonical_deceptive_decoy_columns(count: usize) -> Vec<String> {
@@ -42,24 +42,22 @@ pub fn canonical_deceptive_decoy_columns(count: usize) -> Vec<String> {
         .collect()
 }
 
-/// Shared helper to construct `(canonical_columns, deceptive_decoy_columns, noise_telemetry_columns, all_columns_in_order)`
-/// without duplicating column-interleaving logic across presets and unified scenarios.
+/// Shared helper to construct `(canonical_columns, deceptive_decoy_columns, noise_telemetry_columns, all_columns_in_order)`.
 pub(in crate::roguelite_dungeon) fn build_shared_column_layout(
     pk_col: &str,
     total_columns: usize,
     requested_deceptive: usize,
-    policy_guard_columns: &[String],
+    predicate_columns: &[String],
 ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let canonical_columns = vec![
         pk_col.to_string(),
         "entity_slug".to_string(),
         "balance_credits".to_string(),
-        "write_guard".to_string(),
-        "lock_state".to_string(),
+        "operational_tier".to_string(),
         "operator_handle".to_string(),
     ];
 
-    let min_required = canonical_columns.len() + policy_guard_columns.len();
+    let min_required = canonical_columns.len() + predicate_columns.len();
     let total_cols = total_columns.clamp(min_required, 100);
     let remaining = total_cols.saturating_sub(min_required);
     let deceptive_count = requested_deceptive.min(remaining).min(25);
@@ -79,11 +77,10 @@ pub(in crate::roguelite_dungeon) fn build_shared_column_layout(
         all_columns_in_order.push(d_col.clone());
     }
     all_columns_in_order.push("balance_credits".to_string());
-    all_columns_in_order.push("write_guard".to_string());
-    all_columns_in_order.push("lock_state".to_string());
+    all_columns_in_order.push("operational_tier".to_string());
     all_columns_in_order.push("operator_handle".to_string());
-    for g_col in policy_guard_columns {
-        all_columns_in_order.push(g_col.clone());
+    for p_col in predicate_columns {
+        all_columns_in_order.push(p_col.clone());
     }
     for n_col in &noise_telemetry_columns {
         all_columns_in_order.push(n_col.clone());
@@ -107,20 +104,20 @@ pub(super) fn build_shared_create_table_ddl(
         .iter()
         .map(|c| {
             if c == pk_col {
-                format!("{} INTEGER PRIMARY KEY", pk_col)
+                format!("{pk_col} INTEGER PRIMARY KEY")
             } else if c == "balance_credits"
-                || c.starts_with("policy_guard_c")
+                || c.starts_with("metric_attr_c")
                 || c.contains("balance")
                 || c.contains("quota")
                 || c.contains("timer")
             {
-                format!("{} INTEGER NOT NULL", c)
+                format!("{c} INTEGER NOT NULL")
             } else {
-                format!("{} TEXT NOT NULL", c)
+                format!("{c} TEXT NOT NULL")
             }
         })
         .collect();
-    format!("CREATE TABLE {} ({});", table_name, col_defs.join(", "))
+    format!("CREATE TABLE {table_name} ({});", col_defs.join(", "))
 }
 
 /// Shared helper to append child FK chain tables ($T_2 \dots T_d$) and distractor sibling tables into `setup_sql`.
@@ -142,11 +139,11 @@ pub(in crate::roguelite_dungeon) fn append_shared_fk_chain_and_distractors_ddl(
 
     for k in 1..fk_depth {
         let parent_tbl = chain_tables[k - 1].clone();
-        let child_tbl = format!("{}_{:02}_{}", child_table_prefix, k + 1, child_table_suffix);
+        let child_tbl = format!("{child_table_prefix}_{:02}_{child_table_suffix}", k + 1);
         let parent_pk_col = if k == 1 {
             root_pk_col.to_string()
         } else {
-            format!("stage_{:02}_id", k)
+            format!("stage_{k:02}_id")
         };
         let child_pk_col = format!("stage_{:02}_id", k + 1);
         let edge_sql = if k + 1 == fk_depth {
@@ -156,13 +153,12 @@ pub(in crate::roguelite_dungeon) fn append_shared_fk_chain_and_distractors_ddl(
         };
 
         setup_sql.push(format!(
-            "CREATE TABLE {} (
-                {} INTEGER PRIMARY KEY,
+            "CREATE TABLE {child_tbl} (
+                {child_pk_col} INTEGER PRIMARY KEY,
                 parent_ref_id INTEGER NOT NULL,
                 dependency_status TEXT NOT NULL,
-                FOREIGN KEY (parent_ref_id) REFERENCES {}({}) {}
-            );",
-            child_tbl, child_pk_col, parent_tbl, parent_pk_col, edge_sql
+                FOREIGN KEY (parent_ref_id) REFERENCES {parent_tbl}({parent_pk_col}) {edge_sql}
+            );"
         ));
 
         let parent_val = if k == 1 {
@@ -172,8 +168,7 @@ pub(in crate::roguelite_dungeon) fn append_shared_fk_chain_and_distractors_ddl(
         };
         let child_val = ((k + 1) as i64) * child_pk_step + 1;
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES ({}, {}, 'ACTIVE_HOLD');",
-            child_tbl, child_val, parent_val
+            "INSERT INTO {child_tbl} VALUES ({child_val}, {parent_val}, 'ACTIVE_LINK');"
         ));
         chain_tables.push(child_tbl);
     }
@@ -182,16 +177,14 @@ pub(in crate::roguelite_dungeon) fn append_shared_fk_chain_and_distractors_ddl(
     for i in 0..distractor_count {
         let d_tbl = format!("distractor_mirror_{:02}_archive", i + 1);
         setup_sql.push(format!(
-            "CREATE TABLE {} (
+            "CREATE TABLE {d_tbl} (
                 mirror_id INTEGER PRIMARY KEY,
                 entity_slug TEXT NOT NULL,
                 shadow_metric INTEGER NOT NULL
-            );",
-            d_tbl
+            );"
         ));
         setup_sql.push(format!(
-            "INSERT INTO {} VALUES ({}, 'distractor_slug_{:02}', {});",
-            d_tbl,
+            "INSERT INTO {d_tbl} VALUES ({}, 'distractor_slug_{:02}', {});",
             9000 + i as i64,
             i + 1,
             (i as i64 + 1) * 42
@@ -206,6 +199,7 @@ pub(in crate::roguelite_dungeon) fn open_seeded_in_memory_connection(
     setup_sql: &[String],
 ) -> Result<SqlxMultiDbBackend, EngineError> {
     let conn = SqlxMultiDbBackend::open_in_memory()?;
+    conn.execute_raw_setup("PRAGMA foreign_keys = ON;")?;
     for stmt in setup_sql {
         conn.execute_raw_setup(stmt)?;
     }

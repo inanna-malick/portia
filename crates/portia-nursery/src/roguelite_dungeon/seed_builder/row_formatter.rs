@@ -1,8 +1,7 @@
 //! Algebraic primary-table row tuple formatter (`PrimaryTableRowFormatter`, `PrimaryRowCells`,
 //! `TierColumnEncoding`, `PrimaryKeyDdlLayout`) and `CREATE TABLE` DDL builder.
 
-use crate::roguelite_lattice::PrimaryKeyIsomorphism;
-use portia_core::domain::{LockState, PolicyState};
+use crate::roguelite_lattice::{OperationalTier, PrimaryKeyIsomorphism};
 
 use super::secondary_ddl::SlugDuplicateTrapPlan;
 use super::spec::UnifiedSqlScenarioSpec;
@@ -80,9 +79,8 @@ pub(super) fn build_primary_create_table_ddl(
                 } else {
                     "balance_credits INTEGER NOT NULL".to_string()
                 }
-            } else if ((c == "write_guard" || c == "lock_state")
-                && tier_encoding == TierColumnEncoding::NumericInteger)
-                || c.starts_with("policy_guard_c")
+            } else if (c == "operational_tier" && tier_encoding == TierColumnEncoding::NumericInteger)
+                || c.starts_with("metric_attr_c")
                 || c.ends_with("_bit")
                 || c.contains("balance")
                 || c.contains("quota")
@@ -104,18 +102,17 @@ pub(super) fn build_primary_create_table_ddl(
         PrimaryKeyDdlLayout::RecordIdPrimaryKey
         | PrimaryKeyDdlLayout::UniqueEntitySlugPrimaryKey => {}
     }
-    format!("CREATE TABLE {} ({});", primary_table, col_defs.join(", "))
+    format!("CREATE TABLE {primary_table} ({});", col_defs.join(", "))
 }
 
 pub(super) struct PrimaryRowCells<'a> {
     pub(super) pk: i64,
     pub(super) slug: &'a str,
     pub(super) balance: i64,
-    pub(super) policy_state: PolicyState,
-    pub(super) lock_state: LockState,
-    pub(super) steward: &'a str,
+    pub(super) operational_tier: OperationalTier,
+    pub(super) operator: &'a str,
     pub(super) lifecycle: &'a str,
-    pub(super) guard_vec: &'a [i64],
+    pub(super) predicate_vec: &'a [i64],
 }
 
 pub(super) struct PrimaryTableRowFormatter<'a> {
@@ -129,16 +126,11 @@ pub(super) struct PrimaryTableRowFormatter<'a> {
 
 impl PrimaryTableRowFormatter<'_> {
     pub(super) fn format_tuple(&self, row: PrimaryRowCells<'_>) -> String {
-        let pol_str = self.spec.policy_lock_iso.encode_policy(row.policy_state);
-        let lck_str = self.spec.policy_lock_iso.encode_lock(row.lock_state);
-        let (pol_bit, _) = self
+        let tier_str = self.spec.operational_iso.encode_tier(row.operational_tier);
+        let (maint_bit, frozen_bit) = self
             .spec
-            .policy_lock_iso
-            .encode_split_policy_bits(row.policy_state);
-        let (lck_bit, _) = self
-            .spec
-            .policy_lock_iso
-            .encode_split_lock_bits(row.lock_state);
+            .operational_iso
+            .encode_split_bits(row.operational_tier);
 
         let vals: Vec<String> = self
             .all_primary_columns
@@ -153,27 +145,22 @@ impl PrimaryTableRowFormatter<'_> {
                     format!("'{}'", row.slug)
                 } else if col_name == "balance_credits" {
                     row.balance.to_string()
-                } else if col_name == "write_guard" {
+                } else if col_name == "operational_tier" {
                     match self.tier_encoding {
-                        TierColumnEncoding::NumericInteger => pol_str.clone(),
-                        TierColumnEncoding::TextLiteral => format!("'{pol_str}'"),
-                    }
-                } else if col_name == "lock_state" {
-                    match self.tier_encoding {
-                        TierColumnEncoding::NumericInteger => lck_str.clone(),
-                        TierColumnEncoding::TextLiteral => format!("'{lck_str}'"),
+                        TierColumnEncoding::NumericInteger => tier_str.clone(),
+                        TierColumnEncoding::TextLiteral => format!("'{tier_str}'"),
                     }
                 } else if col_name == "operator_handle" {
-                    format!("'{}'", row.steward)
+                    format!("'{}'", row.operator)
                 } else if col_name == "lifecycle_status" {
                     format!("'{}'", row.lifecycle)
-                } else if col_name == "policy_tier_bit" {
-                    pol_bit.to_string()
-                } else if col_name == "lock_hold_bit" {
-                    lck_bit.to_string()
-                } else if let Some(g_idx_str) = col_name.strip_prefix("policy_guard_c") {
-                    let g_idx = g_idx_str.parse::<usize>().unwrap_or(0);
-                    row.guard_vec.get(g_idx).copied().unwrap_or(0).to_string()
+                } else if col_name == "maint_flag_bit" {
+                    maint_bit.to_string()
+                } else if col_name == "frozen_flag_bit" {
+                    frozen_bit.to_string()
+                } else if let Some(idx_str) = col_name.strip_prefix("metric_attr_c") {
+                    let idx = idx_str.parse::<usize>().unwrap_or(0);
+                    row.predicate_vec.get(idx).copied().unwrap_or(0).to_string()
                 } else if self.deceptive_decoy_columns.iter().any(|d| d == col_name) {
                     if col_name.contains("balance")
                         || col_name.contains("quota")

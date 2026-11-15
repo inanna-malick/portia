@@ -134,7 +134,7 @@ fn contains_ambiguity_marker(text: &str) -> bool {
         || lower.contains("underspecified")
         || lower.contains("clarify")
         || lower.contains("unconfirmed")
-        || lower.contains("policy_pending")
+        || lower.contains("spec_pending")
 }
 
 fn inspect_syn_sig(

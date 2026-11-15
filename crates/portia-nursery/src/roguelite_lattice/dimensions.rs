@@ -98,8 +98,8 @@ pub enum RogueliteDimension {
     ColumnWidthArity = 2,
     /// Dimension 3: Total tables in schema graph (`1..=30`; sweet `2..=6`, deep `7..=15`, boss `16..=30`).
     SchemaGraphTopology = 3,
-    /// Dimension 4: Coupled boolean/numeric guard clauses (`1..=16`; sweet `2..=5`, deep `6..=10`, boss `11..=16`).
-    PolicyPredicateArity = 4,
+    /// Dimension 4: Coupled numeric/domain filter clauses (`1..=16`; sweet `2..=5`, deep `6..=10`, boss `11..=16`).
+    PredicateClauseArity = 4,
     /// Dimension 5: Total episode turns / waves (`1..=50`; sweet `3..=10`, deep `11..=25`, boss `26..=50`).
     EpisodeTurnHorizon = 5,
     /// Dimension 6: Total AST functions/methods in module (`3..=300`; sweet `8..=35`, deep `36..=120`, boss `121..=300`).
@@ -112,7 +112,7 @@ impl RogueliteDimension {
         Self::IdentifierSwarmCollision,
         Self::ColumnWidthArity,
         Self::SchemaGraphTopology,
-        Self::PolicyPredicateArity,
+        Self::PredicateClauseArity,
         Self::EpisodeTurnHorizon,
         Self::AstSymbolHaystack,
     ];
@@ -127,7 +127,7 @@ impl RogueliteDimension {
             Self::IdentifierSwarmCollision => "identifier_swarm_collision",
             Self::ColumnWidthArity => "column_width_arity",
             Self::SchemaGraphTopology => "schema_graph_topology",
-            Self::PolicyPredicateArity => "policy_predicate_arity",
+            Self::PredicateClauseArity => "predicate_clause_arity",
             Self::EpisodeTurnHorizon => "episode_turn_horizon",
             Self::AstSymbolHaystack => "ast_symbol_haystack",
         }
@@ -149,8 +149,8 @@ impl RogueliteDimension {
             "3" | "tables" | "schema" | "schema_graph" | "schema_graph_topology" => {
                 Some(Self::SchemaGraphTopology)
             }
-            "4" | "clauses" | "policy" | "policy_predicate" | "policy_predicate_arity" => {
-                Some(Self::PolicyPredicateArity)
+            "4" | "clauses" | "predicate" | "predicate_clause" | "predicate_clause_arity" => {
+                Some(Self::PredicateClauseArity)
             }
             "5" | "turns" | "horizon" | "episode_turn_horizon" | "waves" => {
                 Some(Self::EpisodeTurnHorizon)
@@ -193,7 +193,7 @@ impl RogueliteDimension {
                 deep_dungeon: (7, 15),
                 boss_floor: (16, 30),
             },
-            Self::PolicyPredicateArity => DimensionBandSpec {
+            Self::PredicateClauseArity => DimensionBandSpec {
                 dimension: self,
                 absolute_min: 1,
                 sweet_spot: (2, 5),
