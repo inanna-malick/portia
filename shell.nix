@@ -45,6 +45,7 @@ pkgs.mkShell {
     ''}
     export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sccache}"
     mkdir -p "$SCCACHE_DIR"
+    TMPDIR=/tmp "${pkgs.sccache}/bin/sccache" --start-server >/dev/null 2>&1 || true
     export RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache"
     export TRANSFORMERS_NO_TORCHVISION=1
     export PYTORCH_ENABLE_MPS_FALLBACK=1

@@ -136,7 +136,7 @@ impl SeedRows {
             allow_key: base_key, ask_key: base_key + 1, deny_key: base_key + 2,
             twin_key_a: base_key + 3, twin_key_b: base_key + 4,
             sentry_key: base_key - 1, sentry_value: base - 40,
-            allow_slug: format!("{tag}-ALLOW-01"), ask_slug: format!("{tag}-ASK-02"), twin_slug: format!("{tag}-TWIN-04"),
+            allow_slug: format!("{tag}-ALPHA-01"), ask_slug: format!("{tag}-BETA-02"), twin_slug: format!("{tag}-TWIN-04"),
             allow_value: base, ask_value: base + 37, deny_value: base + 74, twin_value_a: base + 111,
             filler_values: (0..fillers).map(|i| base + 185 + 37 * i as i64).collect(),
             next_allow_value: base + 5, next_ask_value: base + 42, next_deny_value: base + 79, next_twin_value: base + 116,
