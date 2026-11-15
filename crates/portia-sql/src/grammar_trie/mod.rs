@@ -4,6 +4,7 @@
 mod epistemic_cartridge;
 mod epistemic_span_grammar;
 mod introspect;
+mod lark_dml_builder;
 mod lark_numeric;
 mod lark_specialize;
 mod tokenizer_scan;

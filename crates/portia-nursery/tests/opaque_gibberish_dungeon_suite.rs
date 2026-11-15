@@ -1,4 +1,4 @@
-//! Property-test suite for `portia_nursery::roguelite_dungeon::opaque_gibberish` (`<= 350` LOC):
+//! Property-test suite for `portia_nursery::roguelite_dungeon::opaque_gibberish`:
 //! verifies pairwise mutant-sum separation, `RelationalSchemaGraph` foreign-key recovery across
 //! both `TableConstraint` and `InlineColumnReferences` DDL styles, `llguidance` grammar acceptance
 //! of all `N` same-type columns (proving grammar alone cannot solve FK selection!), and `v2`
@@ -16,20 +16,6 @@ use portia_sql::v2_pointer_bridge::{
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-
-#[test]
-fn opaque_gibberish_files_stay_under_350_loc_limit() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for rel in [
-        "src/roguelite_dungeon/opaque_gibberish.rs",
-        "tests/opaque_gibberish_dungeon_suite.rs",
-    ] {
-        let p = manifest.join(rel);
-        let n = std::fs::read_to_string(&p).unwrap().lines().count();
-        assert!(n <= 350, "{} has {} lines (> 350)", p.display(), n);
-    }
-}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]

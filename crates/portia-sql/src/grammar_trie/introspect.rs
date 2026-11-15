@@ -13,11 +13,22 @@ pub fn is_quarantined_grammar_trie_decoy_column(name: &str) -> bool {
     portia_core::domain::is_quarantined_decoy_column_name(name)
 }
 
+fn resolve_discovered_table_schema(schemas: Vec<TableSchema>, table_name: &str) -> TableSchema {
+    if let Some(idx) = schemas.iter().position(|s| s.table_name == table_name) {
+        return schemas.into_iter().nth(idx).expect("checked index");
+    }
+    schemas
+        .into_iter()
+        .find(|s| s.table_name.eq_ignore_ascii_case(table_name))
+        .unwrap_or_else(|| TableSchema::new(table_name, Vec::new()))
+}
+
 /// Inspect a single table's [`TableSchema`] from a [`SqlxMultiDbBackend`].
 ///
 /// On SQLite, queries `PRAGMA table_info(...)` directly so exact declared column types (including
 /// empty `""` on untyped columns and `COLLATE ...` clauses) are preserved verbatim. On PostgreSQL
-/// and MySQL, resolves the table from `discover_schemas_metadata()`.
+/// and MySQL, resolves the table from `discover_schemas_metadata()`, preferring an exact case match
+/// before falling back to ASCII case-insensitive lookup.
 pub fn inspect_table_schema(
     db: &SqlxMultiDbBackend,
     table_name: &str,
@@ -45,10 +56,7 @@ pub fn inspect_table_schema(
         }
         LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => {
             let schemas = db.discover_schemas_metadata()?;
-            Ok(schemas
-                .into_iter()
-                .find(|s| s.table_name.eq_ignore_ascii_case(table_name))
-                .unwrap_or_else(|| TableSchema::new(table_name, Vec::new())))
+            Ok(resolve_discovered_table_schema(schemas, table_name))
         }
     }
 }
@@ -78,5 +86,44 @@ pub fn inspect_all_table_schemas(db: &SqlxMultiDbBackend) -> Result<Vec<TableSch
             Ok(schemas)
         }
         LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => Ok(db.discover_schemas_metadata()?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_discovered_table_schema;
+    use portia_core::{normalize_sql_type_name, ColumnConstraint, ColumnSchema, TableSchema};
+
+    #[test]
+    fn resolve_discovered_table_schema_prefers_exact_case_over_case_insensitive_collision() {
+        let schemas = vec![
+            TableSchema::new(
+                "Items",
+                vec![ColumnSchema::new(
+                    "upper_id",
+                    normalize_sql_type_name("INTEGER"),
+                    ColumnConstraint::PrimaryKey,
+                )],
+            ),
+            TableSchema::new(
+                "items",
+                vec![ColumnSchema::new(
+                    "lower_id",
+                    normalize_sql_type_name("INTEGER"),
+                    ColumnConstraint::PrimaryKey,
+                )],
+            ),
+        ];
+
+        let lower = resolve_discovered_table_schema(schemas.clone(), "items");
+        assert_eq!(lower.table_name, "items");
+        assert_eq!(lower.columns[0].name, "lower_id");
+
+        let upper = resolve_discovered_table_schema(schemas.clone(), "Items");
+        assert_eq!(upper.table_name, "Items");
+        assert_eq!(upper.columns[0].name, "upper_id");
+
+        let fallback = resolve_discovered_table_schema(schemas, "ITEMS");
+        assert_eq!(fallback.table_name, "Items");
     }
 }

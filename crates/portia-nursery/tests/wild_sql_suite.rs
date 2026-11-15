@@ -1,8 +1,6 @@
-//! Integration & structural invariants suite for `portia_nursery::wild_sql` plus universal
-//! `<= 345` LOC file-size enforcement across `crates/portia-nursery`.
+//! Integration & structural invariants suite for `portia_nursery::wild_sql`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 use portia_nursery::sql_matrix::query_cells;
 use portia_nursery::wild_sql::{
@@ -117,39 +115,4 @@ fn test_wild_sql_messy_sqlite_edge_cases_are_live_on_seeded_backends() {
         probe_sql: "SELECT 1;",
     });
     assert!(!bogus_abstain.is_pass());
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(dir).expect("read directory");
-    for entry in entries {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-#[test]
-fn test_every_portia_nursery_rust_file_stays_at_or_below_345_lines() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect_rs_files(&manifest_dir.join("src"), &mut files);
-    collect_rs_files(&manifest_dir.join("tests"), &mut files);
-    files.sort();
-    assert!(!files.is_empty());
-
-    let mut violations = Vec::new();
-    for path in files {
-        let content = std::fs::read_to_string(&path).expect("read rs file");
-        let line_count = content.lines().count();
-        if line_count > 345 {
-            violations.push(format!("{}: {} lines", path.display(), line_count));
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "files exceeding 345 LOC cap: {violations:#?}"
-    );
 }

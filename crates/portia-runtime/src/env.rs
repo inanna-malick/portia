@@ -1,7 +1,7 @@
 //! Prompt-blind (`∀prompt`) `EpistemicDomainEnv` coalgebra, `EpisodeObservation` contract,
 //! interactive `Ask` widget/step dispositions, and fail-closed `CachedTurnGrammar`.
 
-use crate::wire_chunks::ObservationWireChunk;
+use crate::wire::ObservationWireChunk;
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{

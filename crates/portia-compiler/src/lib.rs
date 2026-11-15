@@ -1,7 +1,7 @@
 //! `portia-compiler` — Compositional All-Isometric 6-Organ `Circuit` Algebra & Subspace Weight
 //! Compiler (`faer` + `clarabel`).
 //!
-//! Modular `<= 350 LOC`-per-file architecture (`Define ⊥ Compose ⊥ Link`):
+//! Modular architecture (`Define ⊥ Compose ⊥ Link`):
 //! - [`numerics`]: Math-free `StateMatrix` boundary + `faer` thin-SVD subspaces + `SubmergedFiberFrame` `SO(d)` frames + 1-ULP `bf16` polish + `.safetensors` loaders.
 //! - [`discovery`]: Contextual-secant anti-echo suppressor discovery + role-asymmetric submerged GQA pointer bus + factored 4-axis [`EpistemicCodebook`].
 //! - [`solvers`]: `AlphaEdit` / `AlphaEdit+` conic nullspace policies + 2-slot `SwiGLU` Stiefel rotations + `DeltaNetControl` (`DecayScrub`, `WriteShield`) + contrastive `ReflexGateClamp`.

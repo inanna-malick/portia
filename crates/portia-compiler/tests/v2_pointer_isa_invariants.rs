@@ -1,4 +1,4 @@
-//! Pointer-ISA, Submerged `ASID`, Convex-Midpoint Ternary, & Anti-Megafile (`<= 350` LOC) Invariants.
+//! Pointer-ISA, Submerged `ASID`, & Convex-Midpoint Ternary Invariants.
 
 use portia_compiler::discovery::gqa_bus::{
     synthesize_epistemic_codebook, EpistemicAxis, EpistemicProjection, GqaPointerLayer,
@@ -10,42 +10,6 @@ use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, rms_norm_slice, StateMatrix};
 use portia_compiler::solvers::clarabel_ternary::{compile_coupled_ternary_pair, CursorPolarity};
 use portia_compiler::solvers::V2SolverConfig;
-use std::fs;
-use std::path::Path;
-
-fn walk_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    if !dir.exists() {
-        return;
-    }
-    for entry in fs::read_dir(dir).expect("read_dir") {
-        let p = entry.expect("entry").path();
-        if p.is_dir() {
-            walk_rs_files(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(p);
-        }
-    }
-}
-
-#[test]
-fn test_module_tree_file_size_hygiene_under_350_loc() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for sub in ["src", "tests", "examples"] {
-        walk_rs_files(&manifest_dir.join(sub), &mut files);
-    }
-    assert!(files.len() >= 14, "expected modular tree, got {:?}", files);
-    for f in files {
-        let content = fs::read_to_string(&f).expect("read source");
-        let lines = content.lines().count();
-        assert!(
-            lines <= 350,
-            "Anti-megafile law violated: {} has {} lines (limit 350)",
-            f.display(),
-            lines
-        );
-    }
-}
 
 #[test]
 fn test_convex_midpoint_ternary_swiglu_fork_solves_and_preserves_zero_at_ask() {

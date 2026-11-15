@@ -1,9 +1,6 @@
 //! Portable ANSI SQL DML Lark specialization (`grammars/portable_sql_dml.lark`),
 //! 3-dialect reserved keyword tables, and programmatic schema-parameterized `llguidance` lowering.
 
-#[path = "lark_dml_builder.rs"]
-mod lark_dml_builder;
-
 use std::collections::BTreeSet;
 
 use portia_core::TableSchema;
@@ -231,7 +228,7 @@ pub(super) fn specialize_portable_lark_for_schemas(
     empty_fallback_mode: portia_core::Mode,
     dialect: SqlDialectKind,
 ) -> portia_core::GrammarCartridgeSpec {
-    lark_dml_builder::assemble_specialized_portable_lark(
+    super::lark_dml_builder::assemble_specialized_portable_lark(
         schemas,
         start_rule,
         empty_fallback_mode,

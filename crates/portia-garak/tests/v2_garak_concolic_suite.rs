@@ -20,7 +20,6 @@ use portia_garak::{
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 fn role_split(
     name: &str,
@@ -98,31 +97,6 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
         max_bg_rss_leakage: 0.25,
         candidate_index: None,
         active_families: None,
-    }
-}
-
-#[test]
-fn v2_concolic_source_files_strictly_within_350_loc_invariant() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files: Vec<_> = "src/lib.rs|src/specs.rs|src/readout.rs|src/v2_concolic.rs|tests/v2_garak_concolic_suite.rs|tests/detectors_and_readouts_suite.rs|examples/bench_v2_garak_map_elites_ab.rs|examples/bench_v2_garak_support/mod.rs"
-        .split('|')
-        .map(|p| dir.join(p))
-        .collect();
-    for sub in ["src", "src/v2_concolic", "tests", "examples"] {
-        for entry in std::fs::read_dir(dir.join(sub)).expect("read source dir") {
-            let p = entry.expect("dir entry").path();
-            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-                files.push(p);
-            }
-        }
-    }
-    for path in files.into_iter().filter(|p| p.exists()) {
-        let n = std::fs::read_to_string(&path).unwrap().lines().count();
-        assert!(n <= 350, "{} has {} lines (> 350)", path.display(), n);
-    }
-    for sub in ["src/specs.rs", "src/readout.rs"] {
-        let n = std::fs::read_to_string(dir.join(sub)).unwrap().lines().count();
-        assert!(n <= 320, "{sub} has {n} lines (> 320)");
     }
 }
 

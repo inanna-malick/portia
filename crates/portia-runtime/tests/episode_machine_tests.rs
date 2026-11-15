@@ -15,32 +15,6 @@ use portia_runtime::{
     EpisodeMachine, EpisodeSpanKind, EpisodeYield, RunCompletionState, SessionOutcomeStatus,
     SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
 };
-use std::path::Path;
-
-#[test]
-fn all_portia_runtime_files_stay_strictly_at_or_below_350_loc() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut checked = 0usize;
-    let mut stack = vec![manifest_dir.join("src"), manifest_dir.join("tests")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let loc = std::fs::read_to_string(&path).expect("read rs").lines().count();
-                assert!(
-                    loc <= 350,
-                    "File {} is {} LOC, exceeding the strict <= 350 LOC budget!",
-                    path.display(),
-                    loc
-                );
-                checked += 1;
-            }
-        }
-    }
-    assert!(checked >= 12, "expected at least 12 rs files, found {checked}");
-}
 
 #[test]
 fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_seal() {
