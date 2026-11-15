@@ -33,6 +33,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         match self.config.reset_policy {
             SessionResetPolicy::ResetModelAndEnvSession => {
                 worker.reset_session()?;
+                env.begin_new_task();
                 env.reset_epistemic_session();
             }
             SessionResetPolicy::PreserveWarmSessionKv => {
@@ -189,9 +190,12 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         if completed.mode == Mode::Write && obs.is_ok() && obs.rows_affected() > 0 {
             self.cycles.allow_post_write_verification_reads();
         }
-        if prefill_obs {
-            self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs)?;
-        }
+        let prefill_res = if prefill_obs {
+            Some(self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs))
+        } else {
+            None
+        };
+        let obs_span_recorded = matches!(prefill_res, Some(Ok(())));
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
@@ -201,16 +205,20 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             observation: obs.clone(),
             ask_widget,
         });
-        if completed.mode == Mode::Result && !obs.is_ok() {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
-            bail!("{}", obs.error_message().unwrap_or("[MODE: RESULT] verification failed"));
-        }
         on_event(EpisodeStreamEvent::TurnExecuted {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,
             event: self.events.last().expect("pushed above"),
-            observation_span: self.spans.last().filter(|_| prefill_obs),
+            observation_span: self.spans.last().filter(|_| obs_span_recorded),
         });
+        if let Some(Err(prefill_err)) = prefill_res {
+            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            return Err(prefill_err);
+        }
+        if completed.mode == Mode::Result && !obs.is_ok() {
+            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            bail!("{}", obs.error_message().unwrap_or("[MODE: RESULT] verification failed"));
+        }
         if !prefill_obs {
             self.phase = EpisodePhase::Finished { completion: RunCompletionState::Clean };
             return Ok(Some(EpisodeYield::Finished {

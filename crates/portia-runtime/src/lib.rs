@@ -19,8 +19,10 @@ pub mod relay_driver;
 pub mod replay;
 pub mod spans;
 pub mod stdio_client;
+mod stdio_client_ext;
 mod stdio_pipes;
 pub mod wire_chunks;
+pub mod worker_launch;
 
 pub use calibration::{
     canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
@@ -60,4 +62,9 @@ pub use wire_chunks::{
     format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans, truncate_wire_cell_value,
     ObservationWireChunk, PlannedPrefillSpan, MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS,
     MAX_WIRE_PROBE_ROWS,
+};
+pub use worker_launch::{
+    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
+    resolve_default_worker_argv, resolve_default_worker_command,
+    resolve_explicit_cartridge_against_roots, spawn_configured_worker,
 };

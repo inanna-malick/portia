@@ -14,7 +14,7 @@ pub fn format_human_readable_session_events(events: &[SessionEvent]) -> String {
             .open_tag()
             .trim_matches(|c| c == '<' || c == '>');
         let ask_mode_opt = (ev.mode == portia_core::Mode::Ask).then(|| {
-            ev.ask_interaction_mode.clone().unwrap_or_else(|| {
+            ev.ask_widget.clone().unwrap_or_else(|| {
                 crate::driver::resolve_ask_interaction_mode(
                     &crate::driver::AskObservationState {
                         steward_ask_row_seen: false,

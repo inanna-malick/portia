@@ -10,8 +10,8 @@ use crate::synth_user::{
     OpenAiChatSynthUserEnv,
 };
 use anyhow::Result;
-use portia_cli::model_identity::WorkerLaunchOptions;
-use portia_cli::{resolve_default_cartridge_label_for_model, spawn_configured_worker};
+use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_runtime::{resolve_default_cartridge_label_for_model, spawn_configured_worker};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]

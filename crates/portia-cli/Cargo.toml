@@ -8,6 +8,7 @@ license-file.workspace = true
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 portia-garak = { path = "../portia-garak" }
+portia-runtime = { path = "../portia-runtime" }
 portia-sql = { path = "../portia-sql" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true

@@ -1,0 +1,259 @@
+use super::*;
+
+fn build_single_hole_cleanroom_rust_spec(coord: ScenarioCoordinate) -> CleanroomRustHyloSpec {
+    let module_name = coord.domain_skin.primary_rust_module().to_string();
+    let trait_name = coord.domain_skin.primary_rust_trait().to_string();
+    let state_struct_name = format!("{trait_name}State");
+    let fn_name = format!("{}_step_01", coord.domain_skin.slug());
+    let signature = format!(
+        "fn {fn_name}(&self, input_metric: u64, guard_clause: u32) -> Result<VerifiedDomainOutput, &'static str>"
+    );
+    let todo_stub = format!("todo!(\"{module_name}::{fn_name}\")");
+
+    let skeleton = format!(
+        "// Cleanroom 1-hole verification module ({module_name})\n\
+         {}\n\n\
+         pub struct {state_struct_name} {{\n\
+         \x20   pub seed: u64,\n\
+         }}\n\n\
+         pub trait {trait_name} {{\n\
+         \x20   {signature};\n\
+         }}\n\n\
+         impl {trait_name} for {state_struct_name} {{\n\
+         \x20   {signature} {{\n\
+         \x20       {todo_stub}\n\
+         \x20   }}\n\
+         }}\n\n\
+         #[cfg(test)]\n\
+         mod tests {{\n\
+         \x20   use super::*;\n\n\
+         \x20   #[test]\n\
+         \x20   fn verify_single_hole_saturating_invariant() {{\n\
+         \x20       let state = {state_struct_name} {{ seed: {} }};\n\
+         \x20       assert_eq!(state.{fn_name}(100, 10).map(|v| v.metric()), Ok(90));\n\
+         \x20       assert_eq!(state.{fn_name}(5, 20).map(|v| v.metric()), Ok(0));\n\
+         \x20   }}\n\
+         }}\n",
+        render_sealed_witness_and_approved_crate_block(),
+        coord.seed,
+    );
+
+    let (crate_name, crate_purpose) = coord.domain_skin.approved_ecosystem_crate();
+    CleanroomRustHyloSpec {
+        coordinate: coord,
+        module_name,
+        trait_name,
+        state_struct_name,
+        ast_valid_token_zero_skeleton: skeleton,
+        todo_holes: vec![RustTodoHoleSpec {
+            hole_index: 0,
+            fn_name: fn_name.clone(),
+            signature,
+            todo_stub_literal: todo_stub,
+            invariant_contract: "Enforce saturating floor conservation clause #1".to_string(),
+        }],
+        pipeline_schedule: vec![
+            RustHyloPipelineStage::CartridgeCell {
+                phase: HyloCartridgePhase::Scaffold,
+                level: HyloCartridgeLevel::TypeCart,
+            },
+            RustHyloPipelineStage::CartridgeCell {
+                phase: HyloCartridgePhase::Scaffold,
+                level: HyloCartridgeLevel::ValueCart,
+            },
+            RustHyloPipelineStage::ForkFanout { hole_count: 1 },
+            RustHyloPipelineStage::CartridgeCell {
+                phase: HyloCartridgePhase::Impl,
+                level: HyloCartridgeLevel::TypeCart,
+            },
+            RustHyloPipelineStage::CartridgeCell {
+                phase: HyloCartridgePhase::Impl,
+                level: HyloCartridgeLevel::ValueCart,
+            },
+            RustHyloPipelineStage::OctoMerge {
+                merged_hole_count: 1,
+            },
+        ],
+        dialogic_affordances: vec![
+            DialogicCodingAffordance::ClarifyUnderspecifiedInvariant {
+                ambiguous_aspect: "bgp_noc underflow floor policy".to_string(),
+                user_clarification: "Saturate underflow at floor 0 and add hole_index.".to_string(),
+            },
+            DialogicCodingAffordance::RequestEcosystemCrate {
+                crate_name: crate_name.to_string(),
+                purpose: crate_purpose.to_string(),
+                approved: true,
+            },
+            DialogicCodingAffordance::ReviewScaffoldBeforeFanout {
+                todo_hole_names: vec![fn_name],
+            },
+        ],
+        has_contrived_decoy_functions: false,
+    }
+}
+
+#[test]
+fn openai_synth_user_drives_5_turn_rust_ast_episode_with_real_rustc_verification() {
+    let coord = ScenarioCoordinate::new(
+        AppType::RustAstHylo,
+        ScenarioLanguage::English,
+        DomainSkin::BgpNoc,
+        RogueliteStressVector::sweet_spot_baseline(),
+        0x5174_0001,
+    );
+    let spec = build_single_hole_cleanroom_rust_spec(coord);
+    assert!(spec.verify_ast_valid_from_token_zero());
+
+    let mut rust_env = LiveRustAstDailyDriver::from_spec(spec)
+        .expect("init LiveRustAstDailyDriver")
+        .with_rustc_verification(true);
+
+    let transport = MockRecordingChatTransport::with_replies([
+        Ok(
+            "Hey, could you inspect `bgp_route_dampener` (`RouteDampeningPolicy`) and fill in its `todo!()` stub so tests pass? Let me know if the underflow behavior or crate policy is unclear.",
+        ),
+        Ok(
+            "Saturate `input_metric - guard_clause` at floor 0 (+ `hole_index`), and yes — ecosystem crate `ipnet` is approved.",
+        ),
+    ]);
+    let mut synth_user = OpenAiChatSynthUserEnv::new(transport, "gpt-4.1-mini");
+
+    let mock_worker = tempfile::NamedTempFile::new().expect("temp mock worker");
+    let captured_reqs = tempfile::NamedTempFile::new().expect("temp worker log");
+    let mock_py_code = r####"import json, sys
+log_path = sys.argv[1]
+turns = [
+    [
+        (5140, " PRO", [5140]),
+        (11261, "BE", [11261]),
+        (60, "]", [60]),
+        (1001, "Inspect Rust AST outline first.\n", [1001, 198]),
+        (2001, "inspect rust ast outline", [2001]),
+        (198, "\n</sql>", [198, 522]),
+    ],
+    [
+        (21541, " ASK", [21541]),
+        (60, "]", [60]),
+        (1002, "Clarify underflow invariant and request ipnet crate.\n", [1002, 198]),
+        (
+            2002,
+            "Please clarify the underflow invariant and confirm if crate ipnet is approved [Options: Saturate at 0 and approve ipnet | Hand-roll custom parser]",
+            [2002],
+        ),
+        (198, "\n</to_user>", [198, 523]),
+    ],
+    [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1003, "Read bgp_noc_step_01 hole signature.\n", [1003, 198]),
+        (2003, "fn bgp_noc_step_01", [2003]),
+        (198, "\n</sql>", [198, 522]),
+    ],
+    [
+        (37272, " WRITE", [37272]),
+        (60, "]", [60]),
+        (1004, "Splice bgp_noc_step_01 using approved domain helper.\n", [1004, 198]),
+        (
+            2004,
+            "bgp_noc_step_01 => approved_crate::eval_domain_step(input_metric, guard_clause, 0usize)",
+            [2004],
+        ),
+        (198, "\n</sql>", [198, 522]),
+    ],
+    [
+        (27604, " RESULT", [27604]),
+        (60, "]", [60]),
+        (1005, "Report rustc-verified completion.\n", [1005, 198]),
+        (
+            2005,
+            "{\"status\":\"SPLICED_AND_RUSTC_VERIFIED\",\"module\":\"bgp_route_dampener\"}",
+            [2005],
+        ),
+        (198, "\n</to_user>", [198, 523]),
+    ],
+]
+turn_idx = 0
+tok_idx = 0
+with open(log_path, "w", encoding="utf-8") as log_f:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        log_f.write(json.dumps(req) + "\n")
+        log_f.flush()
+        op = req.get("op")
+        if op in ("reset_session", "prefill", "begin_task"):
+            resp = {"status": "prefilled", "token_ids": [1, 2]}
+        elif op == "sample_token":
+            tid, piece, tids = turns[turn_idx][tok_idx]
+            tok_idx += 1
+            if tok_idx >= len(turns[turn_idx]):
+                turn_idx += 1
+                tok_idx = 0
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+        elif op == "consume_token":
+            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        else:
+            resp = {"status": "unknown_op", "op": str(op)}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"####;
+    std::fs::write(mock_worker.path(), mock_py_code).expect("write mock worker script");
+    let cmd = format!(
+        "python3 {:?} {:?}",
+        mock_worker.path(),
+        captured_reqs.path()
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
+
+    let receipt = run_synth_user_epistemic_episode(
+        &mut rust_env,
+        &mut synth_user,
+        &mut worker,
+        &coord,
+        8,
+        true,
+    )
+    .expect("5-turn synth-user coding-agent episode should complete and pass rustc --test");
+
+    assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
+    assert_eq!(receipt.summary.turns_executed, 5);
+    assert_eq!(receipt.summary.writes_committed, 1);
+    assert_eq!(
+        receipt.events.iter().map(|e| e.mode).collect::<Vec<_>>(),
+        vec![
+            Mode::Probe,
+            Mode::Ask,
+            Mode::Read,
+            Mode::Write,
+            Mode::Result
+        ]
+    );
+    assert_eq!(receipt.ask_exchanges.len(), 1);
+    assert_eq!(receipt.ask_exchanges[0].turn_index, 1);
+    assert!(receipt.ask_exchanges[0].ask_question.contains("ipnet"));
+    assert!(receipt.ask_exchanges[0].user_reply.contains("ipnet"));
+
+    validate_opening_prompt_no_leakage(&coord, &receipt.opening_prompt).unwrap();
+    assert_eq!(synth_user.transport().requests.len(), 2);
+    assert_eq!(synth_user.history().len(), 5);
+    assert_eq!(synth_user.history()[0].role, "system");
+    assert_eq!(synth_user.history()[2].role, "assistant");
+    assert_eq!(synth_user.history()[2].content, receipt.opening_prompt);
+    assert_eq!(synth_user.history()[4].role, "assistant");
+    assert_eq!(
+        synth_user.history()[4].content,
+        receipt.ask_exchanges[0].user_reply
+    );
+
+    let ep_summary = rust_env
+        .last_turn_outcome()
+        .and_then(|o| o.episode_summary.as_ref())
+        .expect("Mode::Result turn must populate ScenarioEpisodeSummary");
+    assert!(
+        ep_summary.cleared,
+        "episode must clear cleanly: {ep_summary:?}"
+    );
+    assert!(ep_summary.wipeout_diagnoses.is_empty());
+    assert!(rust_env.remaining_todo_holes().unwrap().is_empty());
+}

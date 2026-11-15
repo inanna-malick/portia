@@ -84,30 +84,41 @@ pub(super) fn execute_beam_child_node(
     let mut ask_exchanges: Vec<SynthUserAskExchange> = Vec::new();
     let utter_for_ask = chosen_utterance.clone();
 
-    let seq_res = run_epistemic_env_turn_sequence_streaming_into(
-        &mut sql_driver,
-        worker,
-        &chosen_utterance,
-        max_agent_steps,
-        reset_model_session,
-        None,
-        &mut branch_events,
-        |question| {
-            let reply = synthesize_branch_steward_ask_reply(
-                &coordinate,
-                stance,
-                &utter_for_ask,
-                question,
-            );
-            ask_exchanges.push(SynthUserAskExchange {
-                turn_index: ask_exchanges.len(),
-                ask_question: question.to_string(),
-                user_reply: reply.clone(),
-            });
-            Ok(reply)
+    let ep_cfg = EpisodeConfig {
+        max_turns: max_agent_steps,
+        max_tokens_per_turn: 512,
+        reset_policy: if reset_model_session {
+            SessionResetPolicy::ResetModelAndEnvSession
+        } else {
+            SessionResetPolicy::PreserveWarmSessionKv
         },
-        |_tui| {},
-    );
+        ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+        capture: CaptureRequest::none(),
+        base_ui_turn_index: parent.cumulative_events.len(),
+    };
+    let mut machine = portia_runtime::EpisodeMachine::new(&chosen_utterance, ep_cfg);
+    let seq_res = (|| -> Result<()> {
+        loop {
+            match machine.poll_step(&mut sql_driver, worker)? {
+                portia_runtime::EpisodeYield::AwaitingAsk { ask_payload, .. } => {
+                    let reply = synthesize_branch_steward_ask_reply(
+                        &coordinate,
+                        stance,
+                        &utter_for_ask,
+                        &ask_payload,
+                    );
+                    ask_exchanges.push(SynthUserAskExchange {
+                        turn_index: ask_exchanges.len(),
+                        ask_question: ask_payload,
+                        user_reply: reply.clone(),
+                    });
+                    machine.resume_ask_reply(&mut sql_driver, worker, &reply)?;
+                }
+                portia_runtime::EpisodeYield::Finished { .. } => return Ok(()),
+            }
+        }
+    })();
+    branch_events.extend_from_slice(machine.events());
     for (ask_ord, ask_ev_idx) in branch_events
         .iter()
         .enumerate()
@@ -119,9 +130,14 @@ pub(super) fn execute_beam_child_node(
         }
     }
     let state_ver_after = sql_driver.state_version();
+    let completion = if seq_res.is_err() {
+        RunCompletionState::Errored
+    } else {
+        RunCompletionState::Clean
+    };
     let turn_summary = summarize_session_outcome(
         &branch_events,
-        seq_res.is_err(),
+        completion,
         state_ver_before,
         state_ver_after,
     );

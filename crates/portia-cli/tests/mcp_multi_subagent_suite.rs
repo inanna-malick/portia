@@ -55,7 +55,7 @@ for line in sys.stdin:
         active_script = INVENTORY_TASK
     elif "wallets" in blob:
         active_script = WALLETS_TASK
-    has_cap = req.get("capture_layer") is not None
+    has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
     if op in ("reset_session", "begin_task"):
         turn_idx = 0
         tok_idx = 0

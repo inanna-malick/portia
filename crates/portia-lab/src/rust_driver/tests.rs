@@ -1,4 +1,4 @@
-use portia_cli::driver::{
+use portia_sql::session::{
     AskInteractionMode, CoroutineStepEffect, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };
 use portia_core::Mode;

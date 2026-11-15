@@ -2,7 +2,7 @@
 //! for [`LiveRustAstDailyDriver`].
 
 use anyhow::Result;
-use portia_cli::driver::{
+use portia_sql::session::{
     parse_ask_user_reply_for_kind, AskDecision, AskPromptKind, AskUserReply, AstOperation,
     DriverObservation, ObservationOperation, TableName,
 };

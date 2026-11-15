@@ -2,20 +2,14 @@
 //! manifest validation, and worker handshake provenance (`RuntimeProvenance`).
 
 use anyhow::{bail, Context, Result};
+pub use portia_compiler::model_identity::{
+    is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
+};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::relay::BankResolutionPolicy;
-use portia_core::{CartridgeBank, CheckpointCompatibilityKey};
-use serde::{Deserialize, Serialize};
+use portia_core::CartridgeBank;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-
-/// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"`).
-#[must_use]
-pub fn is_unpatched_base_cartridge_sentinel(cartridge: &Path) -> bool {
-    cartridge
-        .to_str()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
-}
 
 /// Explicit cartridge selection policy (`|Type| == |ValidStates|`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,24 +117,4 @@ pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
         )
     })?;
     Ok(())
-}
-
-/// Runtime checkpoint + cartridge provenance handshake record returned by `RuntimeMetadata`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RuntimeProvenance {
-    pub requested_model: String,
-    pub resolved_model_family: Option<String>,
-    pub cartridge_model_family: Option<String>,
-    pub cartridge_sha256: Option<String>,
-    pub cartridge_path: Option<String>,
-    pub model_mismatch_override: bool,
-    pub cartridge_mounted: bool,
-    pub actual_model_loaded: bool,
-    pub checkpoint_revision: Option<String>,
-    pub resolved_model_path: Option<String>,
-    pub device: Option<String>,
-    pub dtype: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compatibility_key: Option<Box<CheckpointCompatibilityKey>>,
 }

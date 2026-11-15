@@ -9,7 +9,7 @@ portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 portia-nursery = { path = "../portia-nursery" }
 portia-sql = { path = "../portia-sql" }
-portia-cli = { path = "../portia-cli" }
+portia-runtime = { path = "../portia-runtime" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

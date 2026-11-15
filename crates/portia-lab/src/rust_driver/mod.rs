@@ -13,7 +13,7 @@ mod tests;
 pub use hylo_fanout::{HyloFanoutExecutionReceipt, HyloLeafExecutionRecord};
 
 use anyhow::{bail, Context, Result};
-use portia_cli::driver::TableName;
+use portia_sql::session::TableName;
 use portia_core::StewardAuthState;
 use portia_nursery::nursery_scenario::{
     AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, HyloCartridgeLevel,

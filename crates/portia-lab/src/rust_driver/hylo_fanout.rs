@@ -31,7 +31,7 @@ pub struct HyloLeafExecutionRecord {
 }
 
 /// Complete execution receipt for the $2 \times 2$ (`Scaffold ⊥ Impl` $\times$ `TypeCart ⊥ ValueCart`)
-/// hylomorphic fanout and octo-merge runner (`portia-cli hylo`).
+/// hylomorphic fanout and octo-merge runner (`portia-lab hylo`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HyloFanoutExecutionReceipt {
     pub coordinate: ScenarioCoordinate,

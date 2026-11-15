@@ -4,7 +4,7 @@
 use super::push_unique_wipeout_diagnosis;
 use super::sql_episode::SqlStewardEpisodeRunner;
 use crate::nursery_cmd::*;
-use portia_cli::driver::DriverObservation;
+use portia_sql::session::DriverObservation;
 
 impl SqlStewardEpisodeRunner {
     pub(super) fn handle_ask_turn(

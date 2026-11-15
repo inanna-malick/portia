@@ -19,7 +19,8 @@ pub struct SessionEvent<Obs> {
     pub observation: Obs,
     #[serde(
         default,
-        alias = "ask_interaction_mode",
+        rename = "ask_interaction_mode",
+        alias = "ask_widget",
         skip_serializing_if = "Option::is_none"
     )]
     pub ask_widget: Option<AskWidgetKind>,

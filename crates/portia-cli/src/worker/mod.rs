@@ -1,11 +1,10 @@
 //! JSON-over-stdio PyTorch Qwen3.5 Worker Bridge (`StdioQwenWorkerClient`, `WorkerRequest`,
-//! `WorkerResponse`), Pretrain-LOTL prompt formatting, and live session runners.
+//! `WorkerResponse`), Pretrain-LOTL prompt formatting, and live session runners backed by
+//! [`portia_runtime::EpisodeMachine`].
 
 pub mod protocol;
+pub(crate) mod session_engine;
 pub mod session_loop;
-pub mod spawn;
-pub mod summary;
-pub mod wire_obs;
 #[cfg(test)]
 mod tests;
 
@@ -18,26 +17,25 @@ pub use crate::driver::{
 };
 pub use crate::model_identity::normalize_model_identifier;
 
+pub use portia_runtime::{
+    attach_session_error, build_lotl_followup_prompt, build_lotl_initial_prompt,
+    emit_session_outcome_stderr, format_lotl_user_prompt_envelope, resolve_default_cartridge_label,
+    resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
+    resolve_default_worker_command, spawn_configured_worker, SessionOutcomeStatus, SessionRunError,
+    SessionSummaryReceipt, StdioQwenWorkerClient, TurnCycleDetector,
+};
 pub use protocol::{
     format_driver_observation_for_worker, format_live_schema_summary,
     format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,
-    validate_explicit_cartridge_path, ActivationState, CaptureBoundary, CartridgeSelection,
-    MountedCartridgeState, ObservationWireChunk, OnPolicyCaptureWithBackground,
-    PayloadActivationRow, WorkerRequest, WorkerResponse, WorkerWeightGeometryPayload,
+    validate_explicit_cartridge_path, CaptureBoundary, CaptureRequest, CaptureValues,
+    CapturedLayerState, CartridgeSelection, MountedCartridgeState, ObservationWireChunk,
+    WorkerRequest, WorkerResponse,
 };
 pub use session_loop::{
     reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,
     run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session,
     run_live_worker_session_into, run_live_worker_session_with_tui, run_live_worker_turn_sequence,
     run_live_worker_turn_sequence_into, run_live_worker_turn_sequence_streaming_cancellable_into,
-    run_live_worker_turn_sequence_streaming_into, CachedTurnGrammar,
-};
-pub use spawn::{
-    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
-    resolve_default_worker_argv, resolve_default_worker_command, StdioQwenWorkerClient,
-};
-pub use summary::{
-    attach_session_error, build_lotl_followup_prompt, build_lotl_initial_prompt,
-    emit_session_outcome_stderr, format_lotl_user_prompt_envelope, summarize_session_outcome,
-    SessionEvent, SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt, TurnCycleDetector,
+    run_live_worker_turn_sequence_streaming_into, summarize_cli_session_outcome as summarize_session_outcome,
+    CachedTurnGrammar, SessionEvent,
 };

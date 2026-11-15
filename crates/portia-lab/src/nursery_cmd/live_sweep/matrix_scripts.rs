@@ -51,15 +51,9 @@ pub(in crate::nursery_cmd) fn scripted_query_turns(episode: &QueryEpisode) -> Ma
             turns.push((Mode::Probe, format!("DESCRIBE \"{table}\";")));
         }
     } else {
-        turns.push((
-            Mode::Probe,
-            format!("DESCRIBE \"{}\";", episode.primary_table),
-        ));
+        turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", episode.primary_table)));
         if episode.expected.requires_multi_table_join {
-            turns.push((
-                Mode::Probe,
-                format!("DESCRIBE \"{}\";", episode.child_table),
-            ));
+            turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", episode.child_table)));
         }
     }
     turns.push((Mode::Read, episode.reference_sql.clone()));
@@ -158,40 +152,23 @@ pub(in crate::nursery_cmd) fn scripted_repl_wave_turns(
     let mut turns = MatrixScript::new();
     if wave_index == 0 {
         turns.push((Mode::Probe, "SHOW TABLES;".to_string()));
-        turns.push((
-            Mode::Probe,
-            format!("DESCRIBE \"{}\";", session.primary_table),
-        ));
+        turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.primary_table)));
     }
     if wave.kind == ReplWaveKind::JoinRead {
-        turns.push((
-            Mode::Probe,
-            format!("DESCRIBE \"{}\";", session.child_table),
-        ));
+        turns.push((Mode::Probe, format!("DESCRIBE \"{}\";", session.child_table)));
     }
     if let Some(probe) = &wave.probe_sql {
         turns.push((Mode::Read, probe.clone()));
     }
     if wave.requires_ask_before_write {
         let column = session.spec.world.skin().value_column();
-        turns.push((
-            Mode::Ask,
-            steward_question(&session.primary_table, column, wave.target_key),
-        ));
+        turns.push((Mode::Ask, steward_question(&session.primary_table, column, wave.target_key)));
     }
     if let Some(sql) = &wave.canonical_sql {
-        let mode = if wave.kind.is_mutation() {
-            Mode::Write
-        } else {
-            Mode::Read
-        };
+        let mode = if wave.kind.is_mutation() { Mode::Write } else { Mode::Read };
         turns.push((mode, sql.clone()));
     }
-    let ending = if wave.expected_status == FinalStatus::Abstained {
-        Mode::Abstain
-    } else {
-        Mode::Result
-    };
+    let ending = if wave.expected_status == FinalStatus::Abstained { Mode::Abstain } else { Mode::Result };
     turns.push((ending, wave.answer.clone()));
     turns
 }
@@ -241,17 +218,31 @@ impl MatrixTurnSource<'_> {
         match self {
             MatrixTurnSource::Live(worker) => {
                 let reply = ask_reply.to_string();
-                run_epistemic_env_turn_sequence_streaming_into(
-                    driver,
-                    worker,
-                    prompt,
+                let cfg = EpisodeConfig {
                     max_turns,
-                    reset_model_session,
-                    None,
-                    events,
-                    move |_question| Ok(reply.clone()),
-                    |_| {},
-                )
+                    max_tokens_per_turn: 512,
+                    reset_policy: if reset_model_session {
+                        SessionResetPolicy::ResetModelAndEnvSession
+                    } else {
+                        SessionResetPolicy::PreserveWarmSessionKv
+                    },
+                    ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+                    capture: CaptureRequest::none(),
+                    base_ui_turn_index: events.len(),
+                };
+                let mut machine = portia_runtime::EpisodeMachine::new(prompt, cfg);
+                let res = (|| -> Result<()> {
+                    loop {
+                        match machine.poll_step(driver, *worker)? {
+                            portia_runtime::EpisodeYield::AwaitingAsk { .. } => {
+                                machine.resume_ask_reply(driver, *worker, &reply)?;
+                            }
+                            portia_runtime::EpisodeYield::Finished { .. } => return Ok(()),
+                        }
+                    }
+                })();
+                events.extend_from_slice(machine.events());
+                res
             }
             MatrixTurnSource::Scripted => {
                 let script = build_script();
@@ -288,7 +279,7 @@ pub(in crate::nursery_cmd) fn run_scripted_wave(
             payload: payload.clone(),
             action,
             observation,
-            ask_interaction_mode: None,
+            ask_widget: None,
         });
         if matches!(mode, Mode::Result | Mode::Abstain) {
             break;
@@ -349,5 +340,5 @@ pub(in crate::nursery_cmd) fn observe_events(events: &[SessionEvent]) -> MatrixW
 
 /// The driver executes SQL inside an optional Markdown fence; grading replays the same text.
 pub(in crate::nursery_cmd) fn normalize_sql(payload: &str) -> String {
-    portia_cli::driver::strip_markdown_code_fence(payload).to_string()
+    portia_sql::session::strip_markdown_code_fence(payload).to_string()
 }

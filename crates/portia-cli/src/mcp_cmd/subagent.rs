@@ -5,7 +5,7 @@ use super::types::{
     SubagentRunState, SubagentRunStatus, SubagentSpawnReceipt,
 };
 use super::workspace::open_mcp_session_driver;
-use crate::driver::{EpistemicDomainEnv, LiveSqlSessionDriver};
+use crate::driver::LiveSqlSessionDriver;
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::spawn_configured_worker;
 use crate::tui::TwoPaneTuiState;

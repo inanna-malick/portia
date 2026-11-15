@@ -8,6 +8,7 @@ pub mod engine;
 pub mod grammar_trie;
 pub mod relational_ast;
 pub mod schema_normalizer;
+pub mod session;
 pub mod table_name;
 pub mod v2_pointer_bridge;
 
@@ -58,4 +59,26 @@ pub use relational_ast::{
     RelationalSchemaGraph, SkippedCheckConstraintDiagnostic, SqlColumnExpr, SqlColumnRef,
     SqlComparisonOp, SqlIdent, SqlPredicateAst, SqlPredicateFrame, SqlRowDomainError,
     SqlScalarValue, SqlTruthValue, SqlTypeError,
+};
+pub use session::{
+    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
+    extract_ask_select_choices, extract_clarification_from_ask_observation,
+    format_ask_context_hint, format_ask_payload_for_display, format_driver_observation_for_worker,
+    format_live_schema_summary, format_observation_wire_chunk, parse_ask_user_reply,
+    parse_ask_user_reply_for_kind, parse_steward_policy_cell, resolve_ask_interaction_mode,
+    resolve_clarification_steward_ask_from_rows,
+    resolve_clarification_steward_ask_from_rows_with_columns,
+    resolve_clarification_steward_ask_from_rows_with_scoped_columns, row_has_steward_ask_policy,
+    row_has_steward_ask_policy_in_columns, row_has_steward_ask_policy_in_scoped_columns,
+    row_has_steward_deny_policy_in_columns, row_has_steward_deny_policy_in_scoped_columns,
+    steward_column_matches, steward_column_matches_in_tables, strip_markdown_code_fence,
+    summarize_candidate_row_choice, AskChitchatPolicy, AskDecision, AskInteractionMode,
+    AskObservationState, AskPromptKind, AskUserReply, AskWidgetKind, AstOperation,
+    CachedTurnGrammar, ColumnSchemaInfo, CoroutineStepEffect, DatabaseSnapshot,
+    DriverInterruptHandle, DriverObservation, EpistemicDomainEnv, EpisodeObservation,
+    LiveSqlSessionDriver, ObservationOperation, ObservationWireChunk, ReadObservation,
+    ReadPreviewSnapshot, ReadPurpose, SqlExecutionBudget, SqlExecutionLimitHit, TableSchemaInfo,
+    TaskEpistemicState, TaskWriteHistory, TurnStepDisposition, ASK_PERMISSION_HEADER_TAG,
+    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
+    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
 };

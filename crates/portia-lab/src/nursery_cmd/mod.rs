@@ -7,24 +7,17 @@ pub use crate::synth_user::{
     deterministic_sql_requested_balance, deterministic_sql_target_slug,
     format_codex_exec_stdin_prompt, model_supports_custom_temperature,
     parse_coroner_diagnosis_json, run_synth_user_epistemic_episode,
-    run_synth_user_epistemic_episode_with_followups,
-    run_synth_user_epistemic_episode_with_followups_and_tui,
-    run_synth_user_epistemic_episode_with_tui, sample_three_stance_batch_parallel,
+    run_synth_user_epistemic_episode_with_followups, sample_three_stance_batch_parallel,
     validate_opening_prompt_no_leakage, AutoOpenAiTransport, BranchingBeamConfig,
     ChatCompletionRequest, ChatCompletionTransport, ChatMessage, CodexExecChatTransport,
     CurlChatCompletionTransport, DeterministicStewardUserEnv, DynamicSqliteScenarioPayload,
-    OpenAiChatSynthUserEnv, OpenAiCoronerDiagnosis, SynthUserAskExchange, SynthUserEnv,
-    SynthUserEpisodeReceipt, SynthUserTurnContext, ThreeStanceSynthUserEnv,
+    OpenAiChatSynthUserEnv, OpenAiCoronerDiagnosis, SessionEvent, SynthUserAskExchange,
+    SynthUserEnv, SynthUserEpisodeReceipt, SynthUserTurnContext, ThreeStanceSynthUserEnv,
     ThreeStanceUserCandidates, UserPragmaticStance, WireReplayChunk, DEFAULT_CODEX_BIN,
     DEFAULT_CODEX_LUNA_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
     DEFAULT_OPENAI_SYNTH_MODEL,
 };
 use anyhow::{bail, Context, Result};
-use portia_cli::driver::{EpistemicDomainEnv, LiveSqlSessionDriver};
-use portia_cli::worker::{
-    format_lotl_user_prompt_envelope, run_epistemic_env_turn_sequence_streaming_into,
-    summarize_session_outcome, SessionEvent, SessionOutcomeStatus, StdioQwenWorkerClient,
-};
 use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PenOwner};
 use portia_nursery::nursery_scenario::{
     AppType, DomainSkin, ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage,
@@ -35,6 +28,12 @@ use portia_nursery::roguelite_lattice::{
     IntentTrajectoryKind, LockState, PolicyState, PrimaryKeyIsomorphism, RogueliteStressVector,
     StewardAgendaStep,
 };
+use portia_runtime::{
+    format_lotl_user_prompt_envelope, summarize_session_outcome, AskChitchatPolicy, CaptureRequest,
+    EpisodeConfig, RunCompletionState, SessionOutcomeStatus, SessionResetPolicy,
+    StdioQwenWorkerClient,
+};
+use portia_sql::session::LiveSqlSessionDriver;
 use portia_sql::{
     inspect_top_level_sql_clauses, parse_read_or_probe_tables,
     parse_single_write_statement_target_and_op, DbTarget, SqlQueryBudget, SqlxMultiDbBackend,
@@ -48,14 +47,7 @@ use std::str::FromStr;
 pub const DEFAULT_NURSERY_MAX_TURNS: usize = 32;
 
 /// Canonical full-mode menu exposed to the agent policy closure at each turn.
-pub const NURSERY_ALLOWED_MODES: [Mode; 6] = [
-    Mode::Probe,
-    Mode::Read,
-    Mode::Ask,
-    Mode::Write,
-    Mode::Result,
-    Mode::Abstain,
-];
+pub const NURSERY_ALLOWED_MODES: [Mode; 6] = Mode::ALL;
 
 /// Boxed turn-by-turn agent policy closure `(turn_index, prompt_prefix, allowed_modes) -> (mode, plan, payload)`.
 pub type BoxedNurseryPolicy<'a> =
@@ -161,19 +153,10 @@ pub fn build_rust_hylo_nursery_initial_user_prompt(
     let spec = &driver.session().spec;
     let (crate_name, crate_purpose) = coord.domain_skin.approved_ecosystem_crate();
     let hole_names: Vec<&str> = spec.todo_holes.iter().map(|h| h.fn_name.as_str()).collect();
+    let preamble = coord.language.localized_task_preamble();
     format!(
-        "<|im_start|>user\n\
-         [Module `{}` · Trait `{}` · State `{}` · Holes: {:?}]\n\
-         {} Complete all {} `todo!(...)` holes in `{}` using approved crate `{}` ({}) after clarifying ambiguous invariants.<|im_end|>\n",
-        spec.module_name,
-        spec.trait_name,
-        spec.state_struct_name,
-        hole_names,
-        coord.language.localized_task_preamble(),
-        spec.todo_holes.len(),
-        spec.module_name,
-        crate_name,
-        crate_purpose,
+        "<|im_start|>user\n[Module `{}` · Trait `{}` · State `{}` · Holes: {hole_names:?}]\n{preamble} Complete all {} `todo!(...)` holes in `{}` using approved crate `{crate_name}` ({crate_purpose}) after clarifying ambiguous invariants.<|im_end|>\n",
+        spec.module_name, spec.trait_name, spec.state_struct_name, spec.todo_holes.len(), spec.module_name
     )
 }
 
@@ -285,10 +268,7 @@ impl FromStr for NurseryAppFilter {
             "rust" | "rust-ast" | "rust_ast" | "rust-ast-hylo" | "rust_ast_hylo" | "hylo" => {
                 Ok(Self::RustAstHylo)
             }
-            other => bail!(
-                "unrecognized --app filter {:?}; expected `all`, `sql` (`sql-steward`), or `rust` (`rust-ast` / `hylo`)",
-                other
-            ),
+            other => bail!("unrecognized --app filter {other:?}; expected `all`, `sql`, or `rust`"),
         }
     }
 }
@@ -357,7 +337,9 @@ mod oracle_capture_harvester;
 mod oracle_capture_repl;
 mod oracle_capture_train;
 mod oracle_capture_warm;
+mod oracle_rule;
 mod sql_matrix_report;
+mod sql_matrix_report_wire;
 mod sql_matrix_runner;
 #[cfg(test)]
 mod sql_matrix_runner_tests;

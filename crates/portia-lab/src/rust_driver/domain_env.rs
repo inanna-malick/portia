@@ -2,14 +2,15 @@
 //! [`EpistemicDomainEnv`] implementation for [`LiveRustAstDailyDriver`].
 
 use anyhow::Result;
-use portia_cli::driver::{
-    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
-    AskInteractionMode, AskPromptKind, CoroutineStepEffect, DriverObservation, EpistemicDomainEnv,
-    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
-};
 use portia_core::relay::TypedTurnAction;
 use portia_core::{Mode, StewardAuthState};
 use portia_nursery::rust_ast_lens::RustAstHoleGrammarCartridge;
+use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
+use portia_sql::session::{
+    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
+    AskInteractionMode, AskPromptKind, CoroutineStepEffect, DriverObservation,
+    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+};
 
 use super::LiveRustAstDailyDriver;
 
@@ -82,6 +83,8 @@ impl LiveRustAstDailyDriver {
 }
 
 impl EpistemicDomainEnv for LiveRustAstDailyDriver {
+    type Observation = DriverObservation;
+
     fn begin_new_task(&mut self) {
         LiveRustAstDailyDriver::begin_new_task(self);
     }
@@ -137,15 +140,30 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
         Ok(hole_cart.span_grammar_cartridge_spec(mode))
     }
 
-    fn classify_step_effect(&self, mode: Mode, payload: &str) -> CoroutineStepEffect {
-        self.classify_coroutine_step_effect(mode, payload)
+    fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition {
+        self.classify_coroutine_step_effect(mode, payload).into()
     }
 
-    fn execute_turn_action(
+    fn execute_action(
         &mut self,
         action: &TypedTurnAction,
         ask_callback: &mut dyn FnMut(&str) -> Result<String>,
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
+    }
+
+    fn chitchat_ask_observation(&self, ui_turn_index: usize) -> DriverObservation {
+        DriverObservation::ok_ask(
+            format!("chitchat-{ui_turn_index:04}"),
+            self.ast_version,
+            self.fn_versions.clone(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            None,
+            None,
+            self.steward_auth,
+        )
+        .with_chat_continuation(true)
     }
 }

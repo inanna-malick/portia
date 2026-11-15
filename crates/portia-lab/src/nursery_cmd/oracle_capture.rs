@@ -3,7 +3,11 @@
 //! Calibration table/column names (`"kiln_glaze_firings"`, `"pipeline_stage_00"`, …) have zero
 //! overlap with `examples/*.sqlite` and `sql_matrix::EvalSkin` except `"policy_decision"`.
 
-pub use super::oracle_capture_harvester::OracleRule;
+pub use super::oracle_rule::{
+    is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
+    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, OracleRule,
+    CALIBRATION_LEXICON_ANCHORS, MAX_ORACLE_TRAIN_EPISODES,
+};
 pub(super) use super::oracle_capture_domains::EXTERNAL_CALIBRATION_DOMAINS;
 #[cfg(test)]
 pub(super) use super::{
@@ -27,89 +31,49 @@ use super::oracle_capture_repl::{
 };
 use super::oracle_capture_train::capture_train_episode_trajectories;
 use super::oracle_capture_warm::capture_external_warm_repl_prompts;
-use portia_cli::compile::{
-    CaptureStatus, CompileCartridgeInputSpec, MountTarget, PipeSlotObligationSpec, SlotRange,
-    TokenReadoutContrastSpec,
-};
-use portia_cli::worker::{CaptureBoundary, StdioQwenWorkerClient};
 use anyhow::{bail, Context, Result};
-use portia_core::{CartridgeBank, Mode, MountPolicy};
-use serde::{Deserialize, Serialize};
+use portia_compiler::cartridge_compile::{
+    CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec, MountTarget,
+    PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
+};
+use portia_compiler::model_identity::normalize_model_identifier;
+use portia_compiler::{
+    find_latest_hf_snapshot, CheckpointGeometryOptions, Qwen35CheckpointConfig,
+};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
+use portia_runtime::StdioQwenWorkerClient;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Maximum `ScenarioCoordinate` index allowed during oracle calibration (`[12..24]` stays held-out).
-pub const MAX_ORACLE_TRAIN_EPISODES: usize = 12;
-
-/// Anchor tuple read by workspace source-lexicon proptests.
-pub const CALIBRATION_LEXICON_ANCHORS: (&str, &str) = ("kiln_glaze_firings", "policy_decision");
-
-#[must_use]
-pub const fn is_compiled_structural_payload_boundary(mode: Mode, boundary: &CaptureBoundary) -> bool {
-    matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
-        || (matches!(mode, Mode::Ask) && matches!(boundary, CaptureBoundary::Field))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OracleCaptureHarvestConfig {
-    pub model_family: String,
-    pub episodes: usize,
-    pub target_layer: Option<usize>,
-    pub max_plan_tokens: usize,
-    pub widened_slots: usize,
-    pub external_domain_limit: Option<usize>,
-}
-
-impl Default for OracleCaptureHarvestConfig {
-    fn default() -> Self {
-        Self {
-            model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-            episodes: MAX_ORACLE_TRAIN_EPISODES,
-            target_layer: None,
-            max_plan_tokens: 160,
-            widened_slots: 128,
-            external_domain_limit: None,
+fn resolve_checkpoint_dir(
+    worker: &StdioQwenWorkerClient,
+    config: &OracleCaptureHarvestConfig,
+    normalized_family: &str,
+) -> Result<PathBuf> {
+    if let Some(ref explicit) = config.checkpoint_dir {
+        if explicit.is_dir() {
+            return Ok(explicit.clone());
+        }
+        bail!("explicit OracleCaptureHarvestConfig.checkpoint_dir {:?} does not exist", explicit);
+    }
+    if let Some(ref resolved) = worker.provenance.resolved_model_path {
+        let p = PathBuf::from(resolved);
+        if p.is_dir() {
+            return Ok(p);
         }
     }
-}
-
-/// Closed status witness for [`OracleCaptureHarvestReceipt`] (`|Type| == |ValidStates|`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OracleCaptureHarvestStatus {
-    #[serde(rename = "ORACLE_CAPTURE_OK")]
-    Ok,
-}
-
-impl OracleCaptureHarvestStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ORACLE_CAPTURE_OK",
-        }
+    let raw_model_path = Path::new(&config.model_family);
+    if raw_model_path.is_dir() {
+        return Ok(raw_model_path.to_path_buf());
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OracleCaptureHarvestReceipt {
-    pub status: OracleCaptureHarvestStatus,
-    pub model_family: String,
-    pub target_layer: usize,
-    pub base_intermediate_size: usize,
-    pub widened_slots: usize,
-    pub external_domains_harvested: usize,
-    pub train_episodes_harvested: usize,
-    pub total_captured_states: usize,
-    pub rule_positive_counts: BTreeMap<OracleRule, usize>,
-    pub payload_positive_counts: BTreeMap<String, usize>,
-    pub rule_distinct_positive_rows: usize,
-    pub payload_distinct_positive_rows: usize,
-    pub output_path: PathBuf,
-}
-
-impl OracleCaptureHarvestReceipt {
-    pub fn to_json_pretty(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).context("failed to serialize OracleCaptureHarvestReceipt")
-    }
+    find_latest_hf_snapshot(normalized_family)
+        .or_else(|| find_latest_hf_snapshot(&config.model_family))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unable to locate local `.safetensors` checkpoint directory for {:?} (pass a local checkpoint path or cache HF snapshot)",
+                config.model_family
+            )
+        })
 }
 
 /// Harvest genuine on-policy `(pre_mlp, residual)` states across external multi-table SQLite
@@ -123,7 +87,7 @@ pub fn run_oracle_capture_harvest(
         .provenance
         .resolved_model_family
         .clone()
-        .unwrap_or_else(|| portia_cli::worker::normalize_model_identifier(&config.model_family));
+        .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     if config.episodes == 0 || config.episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(
@@ -133,12 +97,14 @@ pub fn run_oracle_capture_harvest(
         );
     }
 
-    let (resolved_layer, base_intermediate_size, weight_geometry) = worker
-        .extract_compiler_weight_geometry_for_optional_layer(config.target_layer)
-        .context("failed extracting compiler weight geometry from worker")?;
-    let expected_hidden_dim = weight_geometry.norm_weight.len();
+    let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
+    let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
+        .with_context(|| format!("failed reading Qwen3.5 config from {checkpoint_dir:?}"))?;
+    let resolved_layer = qwen_cfg.resolve_router_layer(config.target_layer)?;
+    let expected_hidden_dim = qwen_cfg.d_model;
+    let base_intermediate_size = qwen_cfg.base_intermediate_size;
     if expected_hidden_dim == 0 {
-        bail!("worker weight geometry returned empty norm_weight (hidden_dim == 0)");
+        bail!("checkpoint config returned hidden_dim == 0 at {checkpoint_dir:?}");
     }
 
     let mut harvester = OnPolicyOracleHarvester::new(
@@ -152,7 +118,6 @@ pub fn run_oracle_capture_harvest(
         .unwrap_or(EXTERNAL_CALIBRATION_DOMAINS.len())
         .clamp(1, EXTERNAL_CALIBRATION_DOMAINS.len());
 
-    // Part A1: External 10-table cold read-only, cold mutating, rollback, and warm REPL workflows.
     for (domain_index, d) in EXTERNAL_CALIBRATION_DOMAINS[..domain_count].iter().enumerate() {
         let explicit_proj = domain_index % 2 == 0;
         for task in COLD_READONLY_TASKS {
@@ -169,7 +134,6 @@ pub fn run_oracle_capture_harvest(
         eprintln!("[oracle-capture] domain={} states={}", d.main_table, harvester.pre_rows.len());
     }
 
-    // Part A2: Wide cold-schema discovery (12-table & 20x25-table single-table Inspect + cold 2-table JOIN).
     for (table_count, cols_per_table) in WIDE_CALIBRATION_SHAPES {
         capture_wide_probed_schema_trajectory(&mut harvester, table_count, cols_per_table)?;
         eprintln!(
@@ -178,10 +142,8 @@ pub fn run_oracle_capture_harvest(
         );
     }
 
-    // Part B: Multilingual `ScenarioCoordinate` train episodes `[0..config.episodes]`.
     let train_episodes_harvested =
         capture_train_episode_trajectories(&mut harvester, config.episodes)?;
-
     let total_rows = harvester.pre_rows.len();
     verify_disjoint_router_rule_rows(&harvester)?;
 
@@ -205,7 +167,8 @@ pub fn run_oracle_capture_harvest(
         let neg_idx = distinct_suppression_rows(&harvester.pre_rows, router_scope_rows.iter().copied(), &pos_keys);
         rule_positive_counts.insert(rule, captured_positives);
         obligations.push(PipeSlotObligationSpec {
-            organ: None, readout_contrast: None,
+            organ: None,
+            readout_contrast: None,
             obligation_id: rule.as_str().to_string(),
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
             layer: resolved_layer,
@@ -246,7 +209,8 @@ pub fn run_oracle_capture_harvest(
         }
         payload_positive_counts.insert(obligation_id.clone(), captured.len());
         obligations.push(PipeSlotObligationSpec {
-            organ: None, readout_contrast: Some(TokenReadoutContrastSpec {
+            organ: None,
+            readout_contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![*target],
                 suppress_token_ids: suppress,
                 suppress_weight: 0.6,
@@ -271,13 +235,18 @@ pub fn run_oracle_capture_harvest(
         *slot_offset += 2;
     }
 
-    eprintln!("[oracle-capture] states={total_rows} obligations={} extracting payload geometry", obligations.len());
-    let (_, _, weight_geometry) = harvester
-        .worker
-        .extract_compiler_weight_geometry_with_tokens(Some(resolved_layer), payload_tokens.into_iter().collect())
-        .context("failed extracting payload token readout geometry")?;
+    let payload_token_vec: Vec<u32> = payload_tokens.into_iter().collect();
+    eprintln!(
+        "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
+        obligations.len()
+    );
+    let weight_geometry = CompilerWeightGeometrySpec::extract_from_checkpoint(
+        &checkpoint_dir,
+        &CheckpointGeometryOptions::new(Some(resolved_layer), &payload_token_vec),
+    )
+    .with_context(|| format!("failed extracting pure-Rust checkpoint geometry from {checkpoint_dir:?}"))?;
 
-    let layer_idx = portia_core::LayerIndex::new(resolved_layer);
+    let layer_idx = LayerIndex::new(resolved_layer);
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations: BTreeMap::from([(layer_idx, harvester.pre_rows)]),

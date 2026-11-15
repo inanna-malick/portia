@@ -10,7 +10,7 @@ use super::{
     deterministic_sql_target_slug, DeterministicStewardUserEnv, NurseryAppFilter,
     NurseryCoordPartition, SynthUserEnv,
 };
-use portia_cli::worker::format_lotl_user_prompt_envelope;
+use portia_runtime::format_lotl_user_prompt_envelope;
 use anyhow::Result;
 use portia_core::Mode;
 

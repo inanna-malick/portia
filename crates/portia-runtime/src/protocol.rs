@@ -94,7 +94,7 @@ const fn is_false(b: &bool) -> bool {
 pub enum WorkerRequest {
     RuntimeMetadata,
     ResetSession,
-    #[serde(alias = "begin_task")]
+    #[serde(rename = "begin_task", alias = "reset_task_state")]
     ResetTaskState,
     Prefill {
         bank: CartridgeBank,

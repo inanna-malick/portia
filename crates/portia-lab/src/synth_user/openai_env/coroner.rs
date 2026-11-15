@@ -58,7 +58,7 @@ pub fn parse_coroner_diagnosis_json(raw: &str) -> Result<OpenAiCoronerDiagnosis>
         bail!("OpenAI Coroner returned empty response");
     }
 
-    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
+    let unfenced = strip_markdown_code_fence(trimmed);
 
     if let Ok(diag) = serde_json::from_str::<OpenAiCoronerDiagnosis>(unfenced) {
         return Ok(diag);

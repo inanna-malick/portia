@@ -1,0 +1,221 @@
+//! Local HF snapshot provenance & 3-way compatibility checks (`capture <-> cartridge <-> runtime`).
+
+use super::{is_unpatched_base_cartridge_sentinel, resolve_model_family, ModelIdentityError};
+use crate::error::V2CompilerError;
+use crate::wire::WireCartridgeManifestJson;
+use anyhow::{Context, Result};
+use portia_core::{
+    ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype, ProvenanceError,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+pub use super::shard_hash::compute_snapshot_compatibility_key;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeProvenance {
+    pub requested_model: String,
+    pub resolved_model_family: Option<String>,
+    pub cartridge_model_family: Option<String>,
+    pub cartridge_sha256: Option<String>,
+    pub cartridge_path: Option<String>,
+    pub model_mismatch_override: bool,
+    pub cartridge_mounted: bool,
+    pub actual_model_loaded: bool,
+    pub checkpoint_revision: Option<String>,
+    pub resolved_model_path: Option<String>,
+    pub device: Option<String>,
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_key: Option<Box<CheckpointCompatibilityKey>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotProvenanceError {
+    #[error("checkpoint snapshot directory does not exist: {0}")]
+    MissingSnapshotDir(PathBuf),
+    #[error("missing required checkpoint config.json in {0}")]
+    MissingConfigJson(PathBuf),
+    #[error("missing required weight metadata (model.safetensors.index.json or model.safetensors) in {0}")]
+    MissingWeightMetadata(PathBuf),
+    #[error("invalid model.safetensors.index.json at {path}: {detail}")]
+    InvalidWeightIndex { path: PathBuf, detail: String },
+    #[error("missing safetensors weight shard {shard:?} referenced by {index_path}")]
+    MissingWeightShard { index_path: PathBuf, shard: String },
+    #[error("missing required tokenizer metadata (tokenizer.json or tokenizer_config.json) in {0}")]
+    MissingTokenizerMetadata(PathBuf),
+    #[error("malformed safetensors shard at {path}: {detail}")]
+    InvalidSafetensorsHeader { path: PathBuf, detail: String },
+    #[error("capture <-> cartridge compatibility failure: {0}")]
+    CaptureCartridgeMismatch(#[source] ProvenanceError),
+    #[error("cartridge <-> runtime compatibility failure: {0}")]
+    CartridgeRuntimeMismatch(#[source] ProvenanceError),
+    #[error("capture <-> runtime compatibility failure: {0}")]
+    CaptureRuntimeMismatch(#[source] ProvenanceError),
+    #[error("cartridge checkpoint_revision {cartridge_rev:?} mismatches runtime snapshot revision {runtime_rev:?} at {path}")]
+    CartridgeRevisionMismatch {
+        runtime_rev: String,
+        cartridge_rev: String,
+        path: String,
+    },
+}
+
+/// Optional provenance attestation fields layered alongside [`WireCartridgeManifestJson`].
+#[derive(Deserialize)]
+struct CartridgeCompatibilityEnvelope {
+    #[serde(default)]
+    provenance_record: Option<ArtifactProvenanceRecord>,
+}
+
+fn infer_snapshot_revision(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?.file_name()?.to_str()?;
+    (parent == "snapshots" && name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| name.to_ascii_lowercase())
+}
+
+pub fn inspect_runtime_provenance(
+    model: &str,
+    cartridge: &Path,
+    options: &super::WorkerLaunchOptions,
+) -> Result<RuntimeProvenance> {
+    let family = resolve_model_family(model, options.model_family.as_deref())?;
+    let model_path = Path::new(model);
+    let local_revision = infer_snapshot_revision(model_path);
+    let compat_res = model_path.is_dir().then(|| {
+        compute_snapshot_compatibility_key(
+            model_path,
+            family.as_deref(),
+            ComputeDtype::Bfloat16,
+            None,
+        )
+    });
+    let mut result = RuntimeProvenance {
+        requested_model: model.to_string(),
+        resolved_model_family: family.clone(),
+        model_mismatch_override: options.allow_cartridge_model_mismatch,
+        checkpoint_revision: local_revision.clone(),
+        resolved_model_path: model_path.is_dir().then(|| model.to_string()),
+        ..Default::default()
+    };
+    if is_unpatched_base_cartridge_sentinel(cartridge) {
+        result.compatibility_key = compat_res.and_then(Result::ok).map(Box::new);
+        return Ok(result);
+    }
+    let bytes = std::fs::read(cartridge)
+        .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
+    let raw_str = std::str::from_utf8(&bytes)
+        .with_context(|| format!("cartridge {} is not valid UTF-8", cartridge.display()))?;
+    let manifest = WireCartridgeManifestJson::from_json_str(raw_str)
+        .with_context(|| format!("invalid cartridge manifest at {}", cartridge.display()))?;
+    let probe: CartridgeCompatibilityEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+        V2CompilerError::WireIntegrity(format!(
+            "Failed to deserialize cartridge provenance envelope at {}: {e}",
+            cartridge.display()
+        ))
+    })?;
+    let has_compat_attestation =
+        probe.provenance_record.is_some() || manifest.checkpoint_compatibility.is_some();
+    result.compatibility_key = match compat_res {
+        Some(Ok(key)) => Some(Box::new(key)),
+        Some(Err(err)) if !options.allow_cartridge_model_mismatch && has_compat_attestation => {
+            return Err(err);
+        }
+        Some(Err(err))
+            if !options.allow_cartridge_model_mismatch
+                && matches!(
+                    err.downcast_ref::<SnapshotProvenanceError>(),
+                    Some(
+                        SnapshotProvenanceError::InvalidSafetensorsHeader { .. }
+                            | SnapshotProvenanceError::InvalidWeightIndex { .. }
+                            | SnapshotProvenanceError::MissingWeightShard { .. }
+                    )
+                ) =>
+        {
+            return Err(err);
+        }
+        Some(Err(_)) | None => None,
+    };
+    let artifact_family = manifest.model_family()?.map(str::to_string);
+    if !options.allow_cartridge_model_mismatch {
+        if family.is_none() {
+            return Err(ModelIdentityError::UnknownModelFamily {
+                model: model.into(),
+            }
+            .into());
+        }
+        if artifact_family != family {
+            return Err(ModelIdentityError::CartridgeModelMismatch {
+                requested: family,
+                cartridge: artifact_family,
+                path: cartridge.display().to_string(),
+            }
+            .into());
+        }
+        if let (Some(runtime_rev), Some(cart_rev)) = (
+            local_revision.as_deref(),
+            manifest
+                .header
+                .as_ref()
+                .and_then(|h| h.checkpoint_revision.as_deref()),
+        ) {
+            if !cart_rev.trim().is_empty() && !runtime_rev.eq_ignore_ascii_case(cart_rev.trim()) {
+                return Err(SnapshotProvenanceError::CartridgeRevisionMismatch {
+                    runtime_rev: runtime_rev.to_string(),
+                    cartridge_rev: cart_rev.to_string(),
+                    path: cartridge.display().to_string(),
+                }
+                .into());
+            }
+        }
+        if let Some(runtime_key) = result.compatibility_key.as_deref() {
+            if let Some(record) = &probe.provenance_record {
+                let cart_key = record
+                    .attestation()
+                    .require_compatibility()
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+                cart_key
+                    .verify_compatible_with(runtime_key)
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+            } else if let Some(cart_key) = &manifest.checkpoint_compatibility {
+                cart_key
+                    .verify_compatible_with(runtime_key)
+                    .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+            }
+        }
+    }
+    result.cartridge_path = Some(cartridge.display().to_string());
+    result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+    result.cartridge_model_family = artifact_family;
+    Ok(result)
+}
+
+pub fn verify_capture_cartridge_runtime_compatibility(
+    capture: &CheckpointCompatibilityKey,
+    cartridge: &CheckpointCompatibilityKey,
+    runtime: &CheckpointCompatibilityKey,
+) -> Result<(), SnapshotProvenanceError> {
+    capture
+        .verify_compatible_with(cartridge)
+        .map_err(SnapshotProvenanceError::CaptureCartridgeMismatch)?;
+    cartridge
+        .verify_compatible_with(runtime)
+        .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
+    capture
+        .verify_compatible_with(runtime)
+        .map_err(SnapshotProvenanceError::CaptureRuntimeMismatch)
+}
+
+pub fn verify_provenance_records_compatible(
+    capture: &ArtifactProvenanceRecord,
+    cartridge: &ArtifactProvenanceRecord,
+    runtime: &CheckpointCompatibilityKey,
+) -> Result<(), anyhow::Error> {
+    Ok(verify_capture_cartridge_runtime_compatibility(
+        capture.attestation().require_compatibility()?,
+        cartridge.attestation().require_compatibility()?,
+        runtime,
+    )?)
+}

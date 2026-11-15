@@ -1,4 +1,4 @@
-//! Unit suite for `portia-cli sql-matrix` (nursery_cmd): self-check end-to-end grading + JSON
+//! Unit suite for `portia-lab sql-matrix` (nursery_cmd): self-check end-to-end grading + JSON
 //! aggregation, the widened `table_count + 6` turn budget on 20-table cold episodes, REPL wave
 //! boundary session resets, persistent worker-pool reuse over a mock stdio worker, and the
 //! deliberately un-laundered `outcome_passed` vs `strict_oracle_passed` split.
@@ -13,7 +13,7 @@ use super::sql_matrix_report::{
     LANGUAGE_LABELS, OPERATOR_LABELS, QUERY_SHAPE_LABELS, SCHEMA_WIDTH_LABELS,
 };
 use super::sql_matrix_runner::{run_sql_matrix, SqlMatrixRunConfig};
-use portia_cli::driver::LiveSqlSessionDriver;
+use portia_sql::session::LiveSqlSessionDriver;
 use portia_core::Mode;
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
 use portia_nursery::sql_matrix::world::{EvalSkin, MatrixWorld, WorldSpec};
@@ -230,7 +230,7 @@ fn worker_slots_never_exceed_the_scheduled_work_item_count() {
 
 #[test]
 fn omitted_cartridge_resolves_unpatched_trunk_only_argv() {
-    let Ok((_, args)) = portia_cli::worker::resolve_default_worker_argv("Qwen/Qwen3.5-2B-Base", Some(std::path::Path::new("none"))) else {
+    let Ok((_, args)) = portia_runtime::resolve_default_worker_argv("Qwen/Qwen3.5-2B-Base", Some(std::path::Path::new("none"))) else {
         return; // environment without the Python worker script / venv
     };
     let index = args.iter().position(|arg| arg == "--cartridge-json").expect("cartridge argument");

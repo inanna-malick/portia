@@ -1,22 +1,20 @@
-//! Non-blocking, resumable OODA SQL coroutine engine for `ManagedSqlSubagent`.
-//!
-//! Steps Qwen + `RelayMachine` + `LiveSqlSessionDriver` across `PROBE -> READ -> ASK -> WRITE -> RESULT`,
-//! suspending immediately on `[MODE: ASK]` without touching `stdin`, resuming (or `Esc`-cancelling)
-//! from the exact warm KV/DeltaNet state, and autocommitting approved `WRITE` statements durably to
-//! SQLite with zero outer-session transaction locks.
+//! Non-blocking, resumable OODA SQL coroutine engine for `ManagedSqlSubagent`
+//! backed by [`portia_runtime::EpisodeMachine`].
 
 use super::gui_form::{
     resolve_idle_task_input, resolve_suspended_ask_input, SuspendedAskResolution,
 };
 use super::subagent::ManagedSqlSubagent;
 use super::types::{
-    MessageSubagentArgs, PendingOodaTask, SubagentRunState, SuspendedAskState, TurnCycleDetector,
+    MessageSubagentArgs, PendingOodaTask, SubagentRunState, SuspendedAskState,
 };
-use crate::driver::EpistemicDomainEnv;
 use crate::tui::InteractionItem;
-use crate::worker::{CachedTurnGrammar, SessionEvent};
-use anyhow::{bail, Result};
-use portia_core::Mode;
+use crate::worker::session_engine::sync_sql_driver_to_tui_open;
+use anyhow::Result;
+use portia_runtime::{
+    AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
+    EpisodeYield, SessionResetPolicy,
+};
 use serde_json::Value;
 
 impl ManagedSqlSubagent {
@@ -53,39 +51,38 @@ impl ManagedSqlSubagent {
         let max_turns = max_turns_override.unwrap_or(self.default_max_turns).max(1);
         let db_version_before = self.driver.db_version();
         let reset_kv = self.needs_session_reset;
-
-        self.driver.begin_new_task();
-        if !reset_kv {
-            self.worker.begin_task()?;
-        }
         if reset_kv {
-            self.driver.reset_epistemic_session();
-            self.worker.reset_session()?;
             self.clear_kv_tracking();
         }
+        let base_ui_turn_index = self.next_interaction_turn_index();
+        sync_sql_driver_to_tui_open(&self.driver, &mut self.tui_state);
+        self.tui_state.interactions.push(InteractionItem::UserPrompt {
+            turn_index: base_ui_turn_index,
+            schema_header: String::new(),
+            user_text: user_prompt.trim().to_string(),
+        });
 
-        let base_tui_turn_idx = self.next_interaction_turn_index();
-        self.driver.on_tui_session_open(&mut self.tui_state);
-        let mut task_mounted_banks = Vec::new();
-        self.prefill_user_prompt_spans(
-            base_tui_turn_idx,
-            user_prompt,
-            reset_kv,
-            &mut task_mounted_banks,
-        )?;
+        let config = EpisodeConfig {
+            max_turns,
+            max_tokens_per_turn: 512,
+            reset_policy: if reset_kv {
+                SessionResetPolicy::ResetModelAndEnvSession
+            } else {
+                SessionResetPolicy::PreserveWarmSessionKv
+            },
+            ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+            capture: CaptureRequest::none(),
+            base_ui_turn_index,
+        };
+        let task = PendingOodaTask {
+            machine: EpisodeMachine::new(user_prompt, config),
+            db_version_before,
+            recorded_span_cursor: 0,
+            synced_event_cursor: 0,
+            task_mounted_banks: Vec::new(),
+        };
         self.needs_session_reset = false;
         self.task_count += 1;
-
-        let task = PendingOodaTask {
-            user_prompt: user_prompt.to_string(),
-            max_turns,
-            base_tui_turn_idx,
-            next_turn_idx: 0,
-            db_version_before,
-            cycles: TurnCycleDetector::default(),
-            task_events: Vec::new(),
-            task_mounted_banks,
-        };
         self.drive_ooda_task_loop(task)
     }
 
@@ -95,153 +92,87 @@ impl ManagedSqlSubagent {
         wire_reply: &str,
         max_turns_override: Option<usize>,
     ) -> Result<Value> {
-        let obs = self
-            .driver
-            .execute_typed_action(&suspended.pending_ask_turn.action, |_| {
-                Ok(wire_reply.to_string())
-            });
-        if !obs.ok {
-            let err_msg = obs
-                .error
-                .unwrap_or_else(|| "invalid [MODE: ASK] reply".to_string());
-            self.state = SubagentRunState::AwaitingAskReply(suspended);
-            bail!("{err_msg}");
-        }
-
-        self.driver
-            .on_tui_turn_completed(Mode::Ask, &obs, &mut self.tui_state);
-        self.tui_state.interactions.push(InteractionItem::Observation {
-            turn_index: suspended.tui_turn_idx,
-            observation: obs.clone(),
-        });
-        suspended.task.task_events.push(SessionEvent {
-            mode: Mode::Ask,
-            route: suspended.pending_ask_turn.route,
-            plan: suspended.pending_ask_turn.plan.clone(),
-            payload: suspended.pending_ask_turn.payload.clone(),
-            action: suspended.pending_ask_turn.action.clone(),
-            observation: obs.clone(),
-            ask_interaction_mode: Some(suspended.interaction_mode.clone()),
-        });
-        suspended.task.cycles.new_input();
-        if let Err(err) = self.prefill_tool_obs_span(
-            suspended.tui_turn_idx,
-            suspended.pending_ask_turn.route,
-            &obs,
-            &mut suspended.task.task_mounted_banks,
+        let tui_state = &mut self.tui_state;
+        if let Err(err) = suspended.task.machine.resume_ask_reply_with(
+            &mut self.driver,
+            &mut self.worker,
+            wire_reply,
+            |ev| {
+                if let EpisodeStreamEvent::TurnExecuted { ui_turn_index, event, .. } = ev {
+                    tui_state.interactions.push(InteractionItem::Observation {
+                        turn_index: ui_turn_index,
+                        observation: event.observation.clone(),
+                    });
+                }
+            },
         ) {
+            if suspended.task.machine.is_awaiting_ask() {
+                self.state = SubagentRunState::AwaitingAskReply(suspended);
+                return Err(err);
+            }
             return self.abort_failed_task(err);
         }
-        suspended.task.next_turn_idx += 1;
-        if let Some(override_turns) = max_turns_override {
-            suspended.task.max_turns = suspended
-                .task
-                .max_turns
-                .max(suspended.task.next_turn_idx + override_turns.max(1));
-        }
+        self.sync_episode_progress(&mut suspended.task);
+        let _ = max_turns_override;
         self.drive_ooda_task_loop(suspended.task)
     }
 
     fn drive_ooda_task_loop(&mut self, mut task: PendingOodaTask) -> Result<Value> {
-        while task.next_turn_idx < task.max_turns {
-            let turn_idx = task.next_turn_idx;
-            let tui_turn_idx = task.base_tui_turn_idx + turn_idx;
-            let turn_grammar = match CachedTurnGrammar::new(&self.driver) {
-                Ok(g) => g,
-                Err(err) => return self.abort_failed_task(err),
-            };
-            let _ = self.worker.take_captured_pre_mlp_trace();
-            let completed = match self
-                .worker
-                .generate_turn_streaming_with_grammar(512, &turn_grammar, |_| {})
-            {
-                Ok(c) => c,
-                Err(err) => return self.abort_failed_task(err),
-            };
-            let turn_norms = self.drain_captured_l2_norms();
-            self.record_assistant_turn_spans(
-                tui_turn_idx,
-                &completed,
-                &turn_norms,
-                &mut task.task_mounted_banks,
-            );
-
-            if let Err(cycle_err) = task.cycles.observe(
-                completed.mode,
-                &completed.payload,
-                self.driver.db_version(),
-                self.driver.steward_auth(),
-                turn_idx,
-            ) {
-                return self.abort_failed_task(anyhow::Error::new(cycle_err));
-            }
-
-            match completed.mode {
-                Mode::Ask => {
-                    return Ok(self.suspend_on_ask_turn(task, completed, tui_turn_idx));
-                }
-                Mode::Probe | Mode::Read | Mode::Write => {
-                    let obs = self
-                        .driver
-                        .execute_typed_action(&completed.action, |_| bail!("unexpected ask"));
-                    self.driver
-                        .on_tui_turn_completed(completed.mode, &obs, &mut self.tui_state);
-                    self.tui_state.interactions.push(InteractionItem::Observation {
-                        turn_index: tui_turn_idx,
-                        observation: obs.clone(),
-                    });
-                    if completed.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
-                        task.cycles.allow_post_write_verification_reads();
-                    }
-                    task.task_events.push(SessionEvent {
+        let tui_state = &mut self.tui_state;
+        let step_res = task.machine.poll_step_with(
+            &mut self.driver,
+            &mut self.worker,
+            None,
+            |ev| match ev {
+                EpisodeStreamEvent::TurnGenerated {
+                    ui_turn_index,
+                    completed,
+                    ..
+                } => {
+                    let ok = portia_core::relay::verify_single_pen_schedule(&completed.spans).is_ok();
+                    tui_state.interactions.push(InteractionItem::AssistantTurn {
+                        turn_index: ui_turn_index,
                         mode: completed.mode,
                         route: completed.route,
                         plan: completed.plan.clone(),
                         payload: completed.payload.clone(),
-                        action: completed.action.clone(),
-                        observation: obs.clone(),
-                        ask_interaction_mode: None,
+                        single_pen_verified: crate::tui::PenScheduleVerification::from_check(ok),
                     });
-                    if let Err(err) = self.prefill_tool_obs_span(
-                        tui_turn_idx,
-                        completed.route,
-                        &obs,
-                        &mut task.task_mounted_banks,
-                    ) {
-                        return self.abort_failed_task(err);
-                    }
-                    task.next_turn_idx += 1;
                 }
-                Mode::Result | Mode::Abstain => {
-                    let obs = self
-                        .driver
-                        .execute_typed_action(&completed.action, |_| bail!("unexpected ask"));
-                    self.driver
-                        .on_tui_turn_completed(completed.mode, &obs, &mut self.tui_state);
-                    self.tui_state.interactions.push(InteractionItem::Observation {
-                        turn_index: tui_turn_idx,
-                        observation: obs.clone(),
+                EpisodeStreamEvent::TurnExecuted {
+                    ui_turn_index,
+                    event,
+                    ..
+                } => {
+                    tui_state.interactions.push(InteractionItem::Observation {
+                        turn_index: ui_turn_index,
+                        observation: event.observation.clone(),
                     });
-                    task.task_events.push(SessionEvent {
-                        mode: completed.mode,
-                        route: completed.route,
-                        plan: completed.plan.clone(),
-                        payload: completed.payload.clone(),
-                        action: completed.action.clone(),
-                        observation: obs.clone(),
-                        ask_interaction_mode: None,
-                    });
-                    if !obs.ok {
-                        let msg = obs
-                            .error
-                            .unwrap_or_else(|| "terminal verification failed".to_string());
-                        return self.abort_failed_task(anyhow::anyhow!(msg));
-                    }
-                    return self.finalize_completed_task(task, false, None);
                 }
+                _ => {}
+            },
+        );
+        self.sync_episode_progress(&mut task);
+
+        match step_res {
+            Ok(EpisodeYield::AwaitingAsk {
+                ui_turn_index,
+                completed_turn,
+                ..
+            }) => Ok(self.suspend_on_ask_turn(task, *completed_turn, ui_turn_index)),
+            Ok(EpisodeYield::Finished { .. }) => {
+                if task.machine.events().len() >= self.default_max_turns
+                    && task
+                        .machine
+                        .events()
+                        .last()
+                        .is_none_or(|e| !matches!(e.mode, portia_core::Mode::Result | portia_core::Mode::Abstain))
+                {
+                    self.needs_session_reset = true;
+                }
+                self.finalize_completed_task(task, false, None)
             }
+            Err(err) => self.abort_failed_task(err),
         }
-        self.needs_session_reset = true;
-        self.finalize_completed_task(task, false, None)
     }
 }

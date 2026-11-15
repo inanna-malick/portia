@@ -1,7 +1,41 @@
-use portia_cli::{
-    run_live_worker_turn_sequence_into, LiveSqlSessionDriver, StdioQwenWorkerClient,
-};
 use portia_core::Mode;
+use portia_runtime::{
+    drive_episode_with_worker, AskChitchatPolicy, CaptureRequest, EpisodeConfig, SessionEvent,
+    SessionResetPolicy, StdioQwenWorkerClient,
+};
+use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
+use proptest::prelude::*;
+
+fn run_sql_wave(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut StdioQwenWorkerClient,
+    prompt: &str,
+    max_turns: usize,
+    reset_session: bool,
+) -> anyhow::Result<Vec<SessionEvent<DriverObservation>>> {
+    let cfg = EpisodeConfig {
+        max_turns,
+        max_tokens_per_turn: 512,
+        reset_policy: if reset_session {
+            SessionResetPolicy::ResetModelAndEnvSession
+        } else {
+            SessionResetPolicy::PreserveWarmSessionKv
+        },
+        ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+        capture: CaptureRequest::none(),
+        base_ui_turn_index: 0,
+    };
+    let (events, _, _) = drive_episode_with_worker(
+        driver,
+        worker,
+        prompt,
+        cfg,
+        None,
+        |_, _| Ok("ALLOW".to_string()),
+        |_| {},
+    )?;
+    Ok(events)
+}
 
 fn spawn_test_stdio_worker_for_turns(turns: &[(Mode, &str, &str)]) -> StdioQwenWorkerClient {
     let mut py_turns = Vec::with_capacity(turns.len());
@@ -29,7 +63,7 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     op = req.get("op")
-    if op in ("reset_session", "prefill"):
+    if op in ("reset_session", "prefill", "begin_task"):
         resp = {{"status": "prefilled", "token_ids": [1, 2]}}
     elif op == "sample_token":
         if turn_idx >= len(turns):
@@ -59,9 +93,6 @@ for line in sys.stdin:
     let cmd = format!("python3 {:?}", script_path);
     StdioQwenWorkerClient::spawn_shell(&cmd).unwrap()
 }
-
-
-use proptest::prelude::*;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
@@ -115,7 +146,6 @@ proptest! {
         let update_report = format!(
             "{{\"status\":\"APPLIED\",\"record_id\":{needle_pk},\"balance_credits\":{new_bal}}}"
         );
-
         let ask_json = format!(
             "{{\"select\":\"Authorize balance_credits update for record {needle_pk}?\",\"options\":[\"ALLOW\",\"DENY\"]}}"
         );
@@ -132,47 +162,28 @@ proptest! {
             (Mode::Result, "Report verified needle update.", &update_report),
         ]);
 
-        let mut ev1 = Vec::new();
-        run_live_worker_turn_sequence_into(
-            &mut driver,
-            &mut worker,
-            "Explain the roguelite database schema.",
-            4,
-            true,
-            None,
-            &mut ev1,
-            |_| Ok("ALLOW".to_string()),
-        )
-        .unwrap();
+        let ev1 = run_sql_wave(&mut driver, &mut worker, "Explain the roguelite database schema.", 4, true).unwrap();
         prop_assert_eq!(ev1.len(), 2);
         prop_assert_eq!(driver.db_version(), 0);
 
-        let mut ev2 = Vec::new();
-        run_live_worker_turn_sequence_into(
+        let ev2 = run_sql_wave(
             &mut driver,
             &mut worker,
             &format!("Look around for entity {needle_slug}."),
             4,
             false,
-            None,
-            &mut ev2,
-            |_| Ok("ALLOW".to_string()),
         )
         .unwrap();
         prop_assert_eq!(ev2.len(), 2);
         prop_assert_eq!(ev2[0].observation.rows.len(), 1);
         prop_assert_eq!(driver.db_version(), 0);
 
-        let mut ev3 = Vec::new();
-        run_live_worker_turn_sequence_into(
+        let ev3 = run_sql_wave(
             &mut driver,
             &mut worker,
             &format!("Update balance_credits for {needle_slug}."),
             6,
             false,
-            None,
-            &mut ev3,
-            |_| Ok("ALLOW".to_string()),
         )
         .unwrap();
         prop_assert_eq!(ev3.len(), 5);
@@ -183,5 +194,3 @@ proptest! {
         prop_assert_eq!(driver.db_version(), 1);
     }
 }
-
-

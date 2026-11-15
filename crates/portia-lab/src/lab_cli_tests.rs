@@ -14,25 +14,13 @@ fn flexible_skin_and_lang_parsers_resolve_canonical_coordinates() {
         parse_scenario_language_flexible("ja").unwrap(),
         portia_nursery::nursery_scenario::ScenarioLanguage::Japanese
     );
-    assert!(
-        portia_cli::Cli::try_parse_from(["portia-cli", "hylo"]).is_err(),
-        "top-level stub `hylo` subcommand must be removed"
-    );
-    assert!(
-        portia_cli::Cli::try_parse_from(["portia-cli", "nursery"]).is_err(),
-        "`nursery` moved out of portia-cli into portia-lab"
-    );
-    assert!(
-        portia_cli::Cli::try_parse_from(["portia-cli", "sql-matrix"]).is_err(),
-        "`sql-matrix` moved out of portia-cli into portia-lab"
-    );
 }
 
 #[test]
 fn cli_nursery_subcommand_parses_backwards_compatible_defaults_and_live_openai_flags() {
     use crate::nursery_cmd::{NurseryAppFilter, NurserySynthMode};
 
-    // 1. Default invocation (`portia-cli nursery --episodes 8` -> SQL-first `--app sql`):
+    // 1. Default invocation (`portia-lab nursery --episodes 8` -> SQL-first `--app sql`):
     let default_cli = LabCli::try_parse_from(["portia-lab", "nursery", "--episodes", "8"])
         .expect("parse default nursery");
     match default_cli.command {

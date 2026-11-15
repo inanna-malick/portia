@@ -2,7 +2,7 @@
 //! builders (`open_external_domain_driver`, `open_train_episode_driver`) with zero table/column
 //! name overlap against `examples/*.sqlite` and `sql_matrix::EvalSkin` except `policy_decision`.
 
-use portia_cli::driver::LiveSqlSessionDriver;
+use portia_sql::session::LiveSqlSessionDriver;
 use anyhow::Result;
 
 fn sql_str(s: &str) -> String {

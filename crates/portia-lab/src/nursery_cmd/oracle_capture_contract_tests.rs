@@ -13,8 +13,8 @@ use super::{
     build_nursery_sweep_coordinates, deterministic_sql_requested_balance,
     deterministic_sql_target_slug, NurseryAppFilter, NurseryCoordPartition,
 };
-use portia_cli::driver::{LiveSqlSessionDriver, ObservationOperation, ReadPurpose};
-use portia_cli::worker::CaptureBoundary;
+use portia_runtime::CaptureBoundary;
+use portia_sql::session::{LiveSqlSessionDriver, ObservationOperation, ReadPurpose};
 use portia_core::{Mode, StewardAuthState};
 
 #[test]
@@ -263,7 +263,7 @@ fn rollback_calibration_uses_real_sqlite_and_keeps_the_pending_permission() {
 
 #[test]
 fn chatml_role_alternation_and_orient_bracket_contracts_hold() {
-    use portia_cli::worker::format_lotl_user_prompt_envelope;
+    use portia_runtime::format_lotl_user_prompt_envelope;
     use portia_core::bpe::{canonical_mode_header_tokens_under_orient, TOKEN_CLOSE_BRACKET};
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 

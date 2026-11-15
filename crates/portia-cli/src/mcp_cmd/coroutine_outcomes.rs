@@ -7,9 +7,7 @@ use super::types::{
     ask_interaction_mode_slug, ask_prompt_kind_wire_str, PendingOodaTask, SubagentRunState,
     SubagentRunStatus, SubagentTurnTraceEntry, SuspendedAskState,
 };
-use crate::driver::{
-    classify_ask_prompt_kind, AskInteractionMode, AskPromptKind, EpistemicDomainEnv,
-};
+use crate::driver::{classify_ask_prompt_kind, AskInteractionMode, AskPromptKind};
 use crate::tui::InteractionItem;
 use crate::worker::{attach_session_error, summarize_session_outcome};
 use anyhow::Result;
@@ -47,13 +45,13 @@ impl ManagedSqlSubagent {
         };
         let context_hint = build_ask_context_hint(&self.driver, &self.tui_state);
         let gui_form = McpAskGuiForm::from_interaction_mode(&interaction_mode);
-        let sql_trace: Vec<SubagentTurnTraceEntry> = task
-            .task_events
+        let events = task.machine.events();
+        let sql_trace: Vec<SubagentTurnTraceEntry> = events
             .iter()
             .enumerate()
             .map(|(idx, ev)| SubagentTurnTraceEntry::from_session_event(idx, ev))
             .collect();
-        let turns_so_far = task.task_events.len() + 1;
+        let turns_so_far = events.len() + 1;
         let raw_payload = completed.payload.trim().to_string();
 
         self.state = SubagentRunState::AwaitingAskReply(Box::new(SuspendedAskState {
@@ -132,15 +130,15 @@ impl ManagedSqlSubagent {
                 self.tui_state.tables = fresh_tables;
             }
         }
+        let events = task.machine.events();
         let mut receipt = summarize_session_outcome(
-            &task.task_events,
+            events,
             had_error,
             task.db_version_before,
             self.driver.db_version(),
         );
         attach_session_error(&mut receipt, err_ref);
-        let turns: Vec<SubagentTurnTraceEntry> = task
-            .task_events
+        let turns: Vec<SubagentTurnTraceEntry> = events
             .iter()
             .enumerate()
             .map(|(idx, ev)| SubagentTurnTraceEntry::from_session_event(idx, ev))

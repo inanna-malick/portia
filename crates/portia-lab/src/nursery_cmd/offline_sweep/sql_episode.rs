@@ -4,7 +4,7 @@
 
 use super::push_unique_wipeout_diagnosis;
 use crate::nursery_cmd::*;
-use portia_cli::driver::DriverObservation;
+use portia_sql::session::DriverObservation;
 
 pub(super) struct SqlStewardEpisodeRunner {
     pub(super) coord: ScenarioCoordinate,

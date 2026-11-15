@@ -12,8 +12,8 @@ use super::oracle_capture_harvester::{
     execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
     OnPolicyOracleHarvester, OracleRule,
 };
-use portia_cli::driver::{DriverObservation, LiveSqlSessionDriver};
-use portia_cli::worker::format_lotl_user_prompt_envelope;
+use portia_runtime::format_lotl_user_prompt_envelope;
+use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
 use anyhow::{bail, Result};
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;

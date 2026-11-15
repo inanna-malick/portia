@@ -2404,6 +2404,7 @@ dependencies = [
  "portia-compiler",
  "portia-core",
  "portia-garak",
+ "portia-runtime",
  "portia-sql",
  "proptest",
  "rustyline",
@@ -2427,17 +2428,21 @@ dependencies = [
 name = "portia-compiler"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "clarabel",
  "faer",
  "half",
+ "memmap2",
  "portia-core",
  "proptest",
  "rayon",
  "recursion",
+ "safetensors",
  "safetensors-surgeon",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2475,10 +2480,10 @@ dependencies = [
  "anyhow",
  "clap",
  "half",
- "portia-cli",
  "portia-compiler",
  "portia-core",
  "portia-nursery",
+ "portia-runtime",
  "portia-sql",
  "proptest",
  "serde",
@@ -2532,12 +2537,14 @@ name = "portia-sql"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "futures",
  "half",
  "lark-bpe-proptest",
  "percent-encoding",
  "portia-compiler",
  "portia-core",
+ "portia-runtime",
  "proptest",
  "recursion",
  "safetensors",

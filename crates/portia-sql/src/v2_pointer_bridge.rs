@@ -13,8 +13,6 @@
 
 mod dual_span;
 mod fk_route;
-mod gqa_eval;
-mod qwen_loader;
 
 pub use dual_span::{
     build_bank_foreign_key_pointer_route_intent, build_dual_span_plan_and_sql_pointer_program,
@@ -24,10 +22,10 @@ pub use fk_route::{
     build_foreign_key_pointer_route_intent, build_relational_schema_pointer_program,
     synthesize_fk_passthrough_query_delta, validate_fk_edge_in_schema,
 };
-pub use gqa_eval::{apply_partial_rope_in_place, GqaCandidateForwardResult, Qwen35GqaEvalBlock};
-pub use qwen_loader::{
-    find_latest_hf_snapshot, load_qwen35_gqa_eval_block, load_selective_bf16_rows,
-    rotate_chordal_submerged,
+pub use portia_compiler::{
+    apply_partial_rope_in_place, find_latest_hf_snapshot, load_qwen35_gqa_eval_block,
+    load_selective_bf16_rows, rotate_chordal_submerged, GqaCandidateForwardResult,
+    Qwen35GqaEvalBlock,
 };
 
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;

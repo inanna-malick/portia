@@ -82,7 +82,7 @@ pub fn parse_dynamic_sqlite_scenario_json(raw: &str) -> Result<DynamicSqliteScen
     if trimmed.is_empty() {
         bail!("dynamic SQLite scenario generator returned empty response");
     }
-    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
+    let unfenced = strip_markdown_code_fence(trimmed);
     let parsed: DynamicSqliteScenarioPayload = if let Ok(p) = serde_json::from_str(unfenced) {
         p
     } else if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {

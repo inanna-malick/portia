@@ -6,8 +6,8 @@ use super::oracle_capture_harvester::{
     execute_expected_steward_rollback, execute_verified_driver_step, OnPolicyOracleHarvester,
     OracleRule,
 };
-use portia_cli::driver::{DriverObservation, ObservationOperation, ReadPurpose};
-use portia_cli::worker::format_lotl_user_prompt_envelope;
+use portia_runtime::format_lotl_user_prompt_envelope;
+use portia_sql::session::{DriverObservation, ObservationOperation, ReadPurpose};
 use anyhow::{bail, Context, Result};
 use portia_core::{Mode, StewardAuthState};
 

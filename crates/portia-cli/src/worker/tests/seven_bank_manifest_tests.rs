@@ -1,0 +1,185 @@
+#![allow(unused_imports)]
+use super::*;
+use crate::driver::{DriverObservation, LiveSqlSessionDriver};
+use crate::model_identity::ModelIdentityError;
+use crate::tui::{InteractionItem, TwoPaneTuiState};
+use portia_core::relay::{RelayMachine, RelayPhase, RelayStreamEvent, TypedTurnAction};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, StewardAuthState};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+#[test]
+fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallback() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        5,
+    )
+    .unwrap();
+
+    let manifest_file = tempfile::NamedTempFile::new().unwrap();
+    let manifest_json = serde_json::json!({
+        "base_intermediate_size": 3584,
+        "widened_slots": 128,
+        "banks": {
+            "Prefill:Schema": {},
+            "Prefill:User": {},
+            "Prefill:ToolObs": {},
+            "ModePlan:Probe": {},
+            "ModePayload:Probe": {}
+        },
+        "mode_grammars": {}
+    });
+    std::fs::write(
+        manifest_file.path(),
+        serde_json::to_string_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let mock_worker = tempfile::NamedTempFile::new().unwrap();
+    let captured_reqs = tempfile::NamedTempFile::new().unwrap();
+    let mock_py_code = r####"import json, sys
+log_path = sys.argv[1]
+turns = [
+    [
+        (5140, " PROBE", [5140]),
+        (60, "]", [60]),
+        (1001, "Inspect docs schema.\n", [1001, 198]),
+        (2001, "DESCRIBE docs;", [2001]),
+        (198, "\n</sql>", [198, 523]),
+    ],
+    [
+        (27604, " RESULT", [27604]),
+        (60, "]", [60]),
+        (1002, "Summarize docs.\n", [1002, 198]),
+        (2002, "{\"ok\":true}", [2002]),
+        (198, "\n</to_user>", [198, 523]),
+    ],
+]
+turn_idx = 0
+tok_idx = 0
+with open(log_path, "w", encoding="utf-8") as log_f:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        log_f.write(json.dumps(req) + "\n")
+        log_f.flush()
+        op = req.get("op")
+        if op in ("reset_session", "prefill", "begin_task"):
+            resp = {"status": "prefilled", "token_ids": [1, 2]}
+        elif op == "sample_token":
+            tid, piece, tids = turns[turn_idx][tok_idx]
+            tok_idx += 1
+            if tok_idx >= len(turns[turn_idx]):
+                turn_idx += 1
+                tok_idx = 0
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+        elif op == "consume_token":
+            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+        else:
+            resp = {"status": "unknown_op", "op": str(op)}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"####;
+    std::fs::write(mock_worker.path(), mock_py_code).unwrap();
+    let cmd = format!(
+        "python3 {:?} {:?}",
+        mock_worker.path(),
+        captured_reqs.path()
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
+    worker
+        .load_manifest_from_cartridge_path(manifest_file.path())
+        .unwrap();
+
+    let prompt_with_schema =
+        "<schema>CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);</schema>\nList docs.";
+    let mut events = Vec::new();
+    run_epistemic_env_turn_sequence_streaming_into(
+        &mut driver,
+        &mut worker,
+        prompt_with_schema,
+        4,
+        true,
+        None,
+        &mut events,
+        |_| Ok("ALLOW".to_string()),
+        |_| {},
+    )
+    .unwrap();
+
+    let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
+    let logged: Vec<serde_json::Value> = raw_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // 1. `<schema>...</schema>` prefilled under `Prefill:Schema`, surrounding user envelope under `Prefill:User`:
+    let schema_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<schema>") && s.ends_with("</schema>"))
+        })
+        .expect("expected dedicated <schema>...</schema> prefill chunk");
+    assert_eq!(
+        schema_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "Schema"})
+    );
+
+    let user_body_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("List docs."))
+        })
+        .expect("expected user prompt body prefill chunk");
+    assert_eq!(
+        user_body_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "User"})
+    );
+
+    // 2. Turn 0 (`PROBE`): `ModePlan:Probe` active during `PlanBody`, swapped at `</think>` to `ModePayload:Probe`:
+    let plan_samples: Vec<&serde_json::Value> = logged
+        .iter()
+        .filter(|r| r["op"] == "sample_token" && r["phase"] == "PlanBody")
+        .collect();
+    assert_eq!(plan_samples.len(), 2);
+    assert_eq!(
+        plan_samples[0]["bank"],
+        serde_json::json!({"ModePlan": "Probe"})
+    );
+    // Turn 1 (`RESULT`) omits `ModePlan:Result` in manifest -> falls back cleanly to `Base`!
+    assert_eq!(plan_samples[1]["bank"], serde_json::json!("Base"));
+
+    let payload_samples: Vec<&serde_json::Value> = logged
+        .iter()
+        .filter(|r| r["op"] == "sample_token" && r["phase"] == "PayloadBody")
+        .collect();
+    assert_eq!(
+        payload_samples[0]["bank"],
+        serde_json::json!({"ModePayload": "Probe"})
+    );
+
+    // 3. `<tool_response>` observation prefilled under `Prefill:ToolObs`:
+    let tool_obs_prefill = logged
+        .iter()
+        .find(|r| {
+            r["op"] == "prefill"
+                && r["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("<tool_response>"))
+        })
+        .expect("expected <tool_response> observation prefill");
+    assert_eq!(
+        tool_obs_prefill["bank"],
+        serde_json::json!({"PrefillSegment": "ToolObs"})
+    );
+}
+

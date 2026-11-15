@@ -21,8 +21,7 @@ use portia_runtime::{
     replay_wire_spans_into_worker, truncate_wire_cell_value, AskChitchatPolicy, AskWidgetKind,
     CalibrationPlanMode, CaptureBoundary, CaptureRequest, EpisodeConfig, EpisodeMachine,
     EpisodeSpanKind, EpisodeYield, ForcedPayloadSpec, RunCompletionState, SessionOutcomeStatus,
-    SessionResetPolicy, SessionRunError, StdioQwenWorkerClient, WorkerTransport,
-    MAX_WORKER_LINE_BYTES,
+    SessionResetPolicy, SessionRunError, StdioQwenWorkerClient, MAX_WORKER_LINE_BYTES,
 };
 use std::collections::BTreeSet;
 use std::path::Path;

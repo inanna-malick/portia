@@ -3,10 +3,10 @@
 //! `offline_sweep`, `live_sweep`, and `beam_tree` (`ΔConcepts < 0`).
 
 use super::{HarvestedCounterexampleState, NURSERY_ALLOWED_MODES};
-use portia_cli::driver::DriverObservation;
-use portia_cli::worker::{format_observation_wire_chunk, StdioQwenWorkerClient};
 use portia_core::{CartridgeBank, LegalModeSet, Mode, PenOwner};
 use portia_nursery::nursery_scenario::{ScenarioCoordinate, ScenarioWipeoutDiagnosis};
+use portia_runtime::StdioQwenWorkerClient;
+use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
 
 /// Canonical Pretrain-LOTL assistant turn opening suffix (`<|im_start|>assistant\n<think>\n[MODE:`).
 pub const TURN_OPEN_SUFFIX: &str = "<|im_start|>assistant\n<think>\n[MODE:";

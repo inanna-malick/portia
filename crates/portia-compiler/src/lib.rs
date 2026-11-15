@@ -9,11 +9,14 @@
 //! - [`lowering`]: Self-located [`CaptureRegistry`] linker + Lie-algebra $\mathfrak{so}(d)$ coalescer + Kleisli `compile_circuit_staged` emitting [`wire::WireCartridgeManifestJson`].
 //! - [`concolic`]: White-box `MAP-Elites` cliff-margin & `ker(w_gate) ∩ Ω_dark` diversity explorer.
 
+pub mod cartridge_compile;
 pub mod concolic;
 pub mod discovery;
 pub mod error;
+pub mod export_safetensors;
 pub mod ir;
 pub mod lowering;
+pub mod model_identity;
 pub mod numerics;
 pub mod phase_mmu;
 pub mod solvers;
@@ -24,6 +27,8 @@ pub mod wire_receipt;
 
 #[cfg(test)]
 mod wave6_unit_tests;
+
+pub use cartridge_compile::bisimulation;
 
 pub use discovery::epistemic_ops::IntoEpistemicProjection;
 pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights};

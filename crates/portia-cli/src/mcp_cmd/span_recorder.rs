@@ -1,20 +1,13 @@
-//! Exact `CartridgeBank` & BPE span recording into `TwoPaneTuiState` for `ManagedSqlSubagent`.
-//!
-//! Tracks `Prefill:Schema`, `Prefill:User`, `OrientTrunk`, `ModePlan:<M>`, `ModePayload:<M>`,
-//! `Prefill:ToolObs`, and `Base` spans alongside optional pre-MLP activation L2 norms.
+//! Exact `CartridgeBank` & BPE span projection from [`portia_runtime::EpisodeWireSpan`]
+//! into [`TwoPaneTuiState`] for `ManagedSqlSubagent`.
 
 use super::subagent::ManagedSqlSubagent;
-use super::types::CapturedSpanSample;
-use crate::driver::DriverObservation;
+use super::types::{CapturedSpanSample, PendingOodaTask};
 use crate::tui::state::ContextSpanKind;
 use crate::tui::InteractionItem;
-use crate::worker::{format_lotl_user_prompt_envelope, format_observation_wire_chunk};
-use anyhow::Result;
-use portia_core::relay::{CompletedRelayTurn, RelayPhase};
-use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
-    RouteTag,
-};
+use crate::worker::session_engine::sync_sql_driver_to_tui_turn;
+use portia_core::{CartridgeBank, PenOwner};
+use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
 
 pub(super) fn record_unique_bank(banks: &mut Vec<String>, bank: CartridgeBank) {
     let key = bank.wire_key();
@@ -23,20 +16,14 @@ pub(super) fn record_unique_bank(banks: &mut Vec<String>, bank: CartridgeBank) {
     }
 }
 
-impl ManagedSqlSubagent {
-    pub fn drain_captured_l2_norms(&mut self) -> Vec<f64> {
-        self.worker
-            .take_captured_pre_mlp_trace()
-            .into_iter()
-            .map(|vec| {
-                vec.iter()
-                    .map(|&v| (v as f64) * (v as f64))
-                    .sum::<f64>()
-                    .sqrt()
-            })
-            .collect()
-    }
+fn span_captured_norms(span: &EpisodeWireSpan) -> Vec<f64> {
+    span.captured_layers
+        .values()
+        .map(portia_runtime::CapturedLayerState::pre_mlp_l2_norm)
+        .collect()
+}
 
+impl ManagedSqlSubagent {
     #[allow(clippy::too_many_arguments)]
     pub fn push_recorded_span(
         &mut self,
@@ -83,187 +70,62 @@ impl ManagedSqlSubagent {
             .unwrap_or(0)
     }
 
-    pub(super) fn prefill_user_prompt_spans(
-        &mut self,
-        turn_index: usize,
-        user_prompt: &str,
-        reset_kv: bool,
-        mounted_banks: &mut Vec<String>,
-    ) -> Result<()> {
-        let envelope = format_lotl_user_prompt_envelope(user_prompt);
-        self.tui_state.interactions.push(InteractionItem::UserPrompt {
-            turn_index,
-            schema_header: String::new(),
-            user_text: user_prompt.trim().to_string(),
-        });
-        let init_disp = if reset_kv {
-            KvPrefillDisposition::ResetSessionKv
-        } else {
-            KvPrefillDisposition::PreserveStatefulSessionKv
-        };
-        let schema_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
-        let user_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-        let schema_mounted = self.worker.resolve_runtime_bank(schema_phase);
-        let user_mounted = self.worker.resolve_runtime_bank(user_phase);
-
-        if let (Some(s_open), Some(s_close_rel)) = (
-            envelope.find("<schema>"),
-            envelope
-                .find("<schema>")
-                .and_then(|i| envelope[i..].find("</schema>")),
-        ) {
-            let s_end = s_open + s_close_rel + "</schema>".len();
-            let mut cur_disp = init_disp;
-            for (phase_bank, mount_bank, seg_str) in [
-                (user_phase, user_mounted, &envelope[..s_open]),
-                (schema_phase, schema_mounted, &envelope[s_open..s_end]),
-                (user_phase, user_mounted, &envelope[s_end..]),
-            ] {
-                if !seg_str.is_empty() {
-                    let _ = self.worker.take_captured_pre_mlp_trace();
-                    let tids = self.worker.prefill_chunk_typed(
-                        mount_bank,
-                        PenOwner::HarnessPen,
-                        LotlNormalizedWireChunk::from_user_prompt_envelope(seg_str),
-                        cur_disp,
-                    )?;
-                    let norms = self.drain_captured_l2_norms();
-                    record_unique_bank(mounted_banks, mount_bank);
-                    self.push_recorded_span(
-                        ContextSpanKind::UserPromptEnvelope { turn_index },
-                        PenOwner::HarnessPen,
-                        None,
-                        mount_bank,
-                        phase_bank,
-                        seg_str.to_string(),
-                        tids,
-                        norms,
-                    );
-                    cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
+    /// Flush newly appended [`EpisodeMachine`] wire spans & executed observations into `tui_state`.
+    pub(super) fn sync_episode_progress(&mut self, task: &mut PendingOodaTask) {
+        let spans = task.machine.spans();
+        for span in &spans[task.recorded_span_cursor..] {
+            let kind = match &span.kind {
+                EpisodeSpanKind::UserPromptSegment { turn_index, .. } => {
+                    ContextSpanKind::UserPromptEnvelope {
+                        turn_index: *turn_index,
+                    }
                 }
-            }
-        } else {
-            let _ = self.worker.take_captured_pre_mlp_trace();
-            let tids = self.worker.prefill_chunk_typed(
-                user_mounted,
-                PenOwner::HarnessPen,
-                LotlNormalizedWireChunk::from_user_prompt_envelope(&envelope),
-                init_disp,
-            )?;
-            let norms = self.drain_captured_l2_norms();
-            record_unique_bank(mounted_banks, user_mounted);
-            self.push_recorded_span(
-                ContextSpanKind::UserPromptEnvelope { turn_index },
-                PenOwner::HarnessPen,
-                None,
-                user_mounted,
-                user_phase,
-                envelope,
-                tids,
-                norms,
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn prefill_tool_obs_span(
-        &mut self,
-        turn_index: usize,
-        route: RouteTag,
-        obs: &DriverObservation,
-        mounted_banks: &mut Vec<String>,
-    ) -> Result<()> {
-        let obs_chunk = format_observation_wire_chunk(obs)?;
-        let raw_chunk = obs_chunk.as_str().to_string();
-        let obs_phase = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let obs_mounted = self.worker.resolve_runtime_bank(obs_phase);
-        let _ = self.worker.take_captured_pre_mlp_trace();
-        let tids = self.worker.prefill_chunk_typed(
-            obs_mounted,
-            PenOwner::HarnessPen,
-            obs_chunk.into_lotl(),
-            KvPrefillDisposition::AppendIntraTurnKv,
-        )?;
-        let norms = self.drain_captured_l2_norms();
-        record_unique_bank(mounted_banks, obs_mounted);
-        self.push_recorded_span(
-            ContextSpanKind::ToolResponseEnvelope {
-                turn_index,
-                event_id: obs.event_id.clone(),
-                route,
-            },
-            PenOwner::HarnessPen,
-            None,
-            obs_mounted,
-            obs_phase,
-            raw_chunk,
-            tids,
-            norms,
-        );
-        Ok(())
-    }
-
-    pub(super) fn record_assistant_turn_spans(
-        &mut self,
-        turn_index: usize,
-        turn: &CompletedRelayTurn,
-        turn_norms: &[f64],
-        mounted_banks: &mut Vec<String>,
-    ) {
-        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans).is_ok();
-        self.tui_state
-            .interactions
-            .push(InteractionItem::AssistantTurn {
-                turn_index,
-                mode: turn.mode,
-                route: turn.route,
-                plan: turn.plan.clone(),
-                payload: turn.payload.clone(),
-                single_pen_verified: crate::tui::PenScheduleVerification::from_check(single_pen_ok),
-            });
-        let last_idx = turn.spans.len().saturating_sub(1);
-        for (idx, span) in turn.spans.iter().enumerate() {
-            let phase_bank = match span.phase {
-                RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-                RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
-                    CartridgeBank::ModePlan(turn.mode)
-                }
-                RelayPhase::PostPlanPrefill => CartridgeBank::ModePayload(turn.mode),
-                RelayPhase::PayloadBody => span.consumer_bank,
-                RelayPhase::TurnComplete => CartridgeBank::Base,
-            };
-            let actual_mounted = match span.phase {
-                RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => {
-                    self.worker.resolve_runtime_bank(CartridgeBank::OrientTrunk)
-                }
-                RelayPhase::PostModePrefill | RelayPhase::PlanBody => self
-                    .worker
-                    .resolve_runtime_bank(CartridgeBank::ModePlan(turn.mode)),
-                RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody => {
-                    self.worker.resolve_runtime_bank(span.consumer_bank)
-                }
-                RelayPhase::TurnComplete => CartridgeBank::Base,
-            };
-            record_unique_bank(mounted_banks, actual_mounted);
-            let norms = if idx == last_idx {
-                turn_norms.to_vec()
-            } else {
-                Vec::new()
-            };
-            self.push_recorded_span(
-                ContextSpanKind::RelayPenSpan {
+                EpisodeSpanKind::AssistantRelaySpan {
                     turn_index,
-                    span_index: idx,
-                    phase: span.phase,
+                    span_index,
+                    phase,
+                } => ContextSpanKind::RelayPenSpan {
+                    turn_index: *turn_index,
+                    span_index: *span_index,
+                    phase: *phase,
                 },
+                EpisodeSpanKind::AssistantCollapsedSpan {
+                    turn_index,
+                    collapsed_index,
+                } => ContextSpanKind::RelayPenSpan {
+                    turn_index: *turn_index,
+                    span_index: *collapsed_index,
+                    phase: portia_core::relay::RelayPhase::TurnComplete,
+                },
+                EpisodeSpanKind::ToolObservation {
+                    turn_index,
+                    event_id,
+                    route,
+                } => ContextSpanKind::ToolResponseEnvelope {
+                    turn_index: *turn_index,
+                    event_id: event_id.clone(),
+                    route: *route,
+                },
+            };
+            record_unique_bank(&mut task.task_mounted_banks, span.resolved_bank);
+            let norms = span_captured_norms(span);
+            self.push_recorded_span(
+                kind,
                 span.pen,
                 span.producer_bank,
-                actual_mounted,
-                phase_bank,
+                span.resolved_bank,
+                span.requested_bank,
                 span.text.clone(),
                 span.token_ids.clone(),
                 norms,
             );
         }
+        task.recorded_span_cursor = spans.len();
+
+        let events = task.machine.events();
+        for ev in &events[task.synced_event_cursor..] {
+            sync_sql_driver_to_tui_turn(&self.driver, ev.mode, &ev.observation, &mut self.tui_state);
+        }
+        task.synced_event_cursor = events.len();
     }
 }

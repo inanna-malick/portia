@@ -9,8 +9,8 @@ use crate::nursery_cmd::{
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use portia_cli::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_cli::{resolve_default_cartridge_label, spawn_configured_worker};
+use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
+use portia_runtime::{resolve_default_cartridge_label, spawn_configured_worker};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -166,6 +166,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                         .resolved_model_family
                         .clone()
                         .unwrap_or_else(|| normalize_model_identifier(&model)),
+                    checkpoint_dir: std::path::Path::new(&model)
+                        .is_dir()
+                        .then(|| PathBuf::from(&model)),
                     episodes: episodes.max(1),
                     target_layer,
                     ..OracleCaptureHarvestConfig::default()

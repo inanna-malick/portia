@@ -2,68 +2,12 @@
 
 use super::WorkerRuntimeArgs;
 use crate::driver::{AskDecision, LiveSqlSessionDriver};
-use crate::model_identity::{normalize_model_identifier, RuntimeProvenance, WorkerLaunchOptions};
+use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::tui::TwoPaneTuiState;
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
-use std::io::Write;
 
-pub fn spawn_configured_worker(
-    model: &str,
-    cartridge: Option<&std::path::Path>,
-    worker_cmd: Option<&str>,
-    cartridge_label: &str,
-    read_only: bool,
-    options: &WorkerLaunchOptions,
-) -> Result<StdioQwenWorkerClient> {
-    eprintln!(
-        "[portia-cli] status=starting_worker model={} worker=stdio cartridge={} read_only={}",
-        model.trim(),
-        cartridge_label,
-        read_only
-    );
-    let startup_provenance = RuntimeProvenance {
-        requested_model: model.to_string(),
-        model_mismatch_override: options.allow_cartridge_model_mismatch,
-        ..Default::default()
-    };
-    let startup_trace = |event: &str, error: Option<String>| -> Result<()> {
-        if let Some(path) = &options.trace_jsonl {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            serde_json::to_writer(
-                &mut file,
-                &serde_json::json!({
-                    "event": event, "provenance": startup_provenance, "error": error,
-                }),
-            )?;
-            file.write_all(b"\n")?;
-        }
-        Ok(())
-    };
-    startup_trace("worker_starting", None)?;
-    let result = (|| {
-        if let Some(custom_cmd) = worker_cmd {
-            let mut worker = StdioQwenWorkerClient::spawn_shell(custom_cmd)?;
-            worker.provenance = startup_provenance.clone();
-            if let Some(path) = &options.trace_jsonl {
-                worker.set_trace_jsonl(path)?;
-            }
-            Ok(worker)
-        } else {
-            let mut worker =
-                StdioQwenWorkerClient::spawn_default_with_options(model, cartridge, options)?;
-            worker.reset_session()?;
-            Ok(worker)
-        }
-    })();
-    if let Err(error) = &result {
-        startup_trace("worker_initialization_failed", Some(format!("{error:#}")))?;
-    }
-    result
-}
+pub use portia_runtime::spawn_configured_worker;
 
 pub(super) struct InitializedSqlSession {
     pub driver: LiveSqlSessionDriver,

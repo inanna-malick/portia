@@ -299,3 +299,12 @@ fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_
         }
     }
 }
+
+#[test]
+fn v2_pointer_bridge_reexports_canonical_portia_compiler_gqa_and_rope_primitives() {
+    let mut head = [3.0_f64, 4.0, 5.0, 6.0];
+    let mut expected = head;
+    portia_sql::v2_pointer_bridge::apply_partial_rope_in_place(&mut head, 2, 3, 10_000.0);
+    portia_compiler::apply_partial_rope_in_place(&mut expected, 2, 3, 10_000.0);
+    assert_eq!(head, expected);
+}

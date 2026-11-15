@@ -1,16 +1,18 @@
 //! Algebraic state types, wire DTOs, and cycle detection for `portia-cli mcp`.
 //!
 //! Models subagent coroutine suspension (`Idle` vs `AwaitingAskReply`) and database workspace
-//! isolation (`Direct` vs `IsolatedCopy`) as closed sum types so invalid combinations are
-//! unrepresentable (`|Type| == |ValidStates|`).
+//! isolation (`Direct` vs `IsolatedCopy`) as closed sum types (`|Type| == |ValidStates|`).
 
 use super::gui_form::McpAskGuiForm;
-use crate::driver::{AskInteractionMode, AskPromptKind, SqlExecutionLimitHit, TableSchemaInfo};
+use crate::driver::{
+    AskInteractionMode, AskPromptKind, DriverObservation, SqlExecutionLimitHit, TableSchemaInfo,
+};
 use crate::worker::protocol::{MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS};
-pub use crate::worker::{CartridgeSelection, MountedCartridgeState, TurnCycleDetector};
 use crate::worker::SessionEvent;
+pub use crate::worker::{CartridgeSelection, MountedCartridgeState, TurnCycleDetector};
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_runtime::EpisodeMachine;
 use portia_sql::RedactedDbDisplay;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,16 +67,13 @@ pub struct McpServerCliArgs {
 
 pub use super::workspace::redact_db_url_credentials;
 
-/// Active multi-turn OODA task state held across turns and `[MODE: ASK]` suspensions.
+/// Active multi-turn OODA task state backed by [`EpisodeMachine<DriverObservation>`].
 #[derive(Debug)]
 pub struct PendingOodaTask {
-    pub user_prompt: String,
-    pub max_turns: usize,
-    pub base_tui_turn_idx: usize,
-    pub next_turn_idx: usize,
+    pub machine: EpisodeMachine<DriverObservation>,
     pub db_version_before: u64,
-    pub cycles: TurnCycleDetector,
-    pub task_events: Vec<SessionEvent>,
+    pub recorded_span_cursor: usize,
+    pub synced_event_cursor: usize,
     pub task_mounted_banks: Vec<String>,
 }
 
@@ -92,7 +91,6 @@ pub struct SuspendedAskState {
     pub gui_form: McpAskGuiForm,
 }
 
-/// Typestate of a managed SQL subagent (`Idle` vs paused on `[MODE: ASK]`).
 /// Serializable wire status of a managed SQL subagent (`"idle"` vs `"awaiting_ask_reply"`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -69,38 +69,22 @@ pub(super) fn append_turn_events_to_wire_history(
         raw_text: format_lotl_user_prompt_envelope(user_utterance),
     });
 
+    let bank_policy = portia_core::relay::BankResolutionPolicy::UnpatchedBaseTrunk;
     for (ev_idx, ev) in turn_events.iter().enumerate() {
-        // 1. `<|im_start|>assistant\n<think>\n[MODE: <MODE>]` (`OrientTrunk`)
-        wire_history.push(WireReplayChunk {
-            bank: CartridgeBank::OrientTrunk,
-            pen: PenOwner::HarnessPen,
-            inferred_mode: None,
-            raw_text: format!("{TURN_OPEN_SUFFIX} {}]", ev.mode.as_str()),
-        });
-        let route = ev.mode.route_tag();
-        let clean_plan = ev.plan.trim();
-        let plan_sep = if clean_plan.is_empty() { "" } else { " " };
-        // 2. `\nPlan: <clean_plan>\n` (`ModePlan(ev.mode)`, resolved to `ModePlan` if mounted else `Base`)
-        wire_history.push(WireReplayChunk {
-            bank: CartridgeBank::ModePlan(ev.mode),
-            pen: PenOwner::PayloadPen,
-            inferred_mode: Some(ev.mode),
-            raw_text: format!("\nPlan:{plan_sep}{clean_plan}\n"),
-        });
-        // 3. `</think>\n<{sql|to_user}>\n<payload>\n` strictly before closing tag (`ModePayload(ev.mode)`)
-        wire_history.push(WireReplayChunk {
-            bank: CartridgeBank::ModePayload(ev.mode),
-            pen: PenOwner::PayloadPen,
-            inferred_mode: Some(ev.mode),
-            raw_text: format!("</think>\n{}\n{}\n", route.open_tag(), ev.payload.trim()),
-        });
-        // 4. `<close_tag><|im_end|>\n` (`Base`)
-        wire_history.push(WireReplayChunk {
-            bank: CartridgeBank::Base,
-            pen: PenOwner::HarnessPen,
-            inferred_mode: Some(ev.mode),
-            raw_text: format!("{}<|im_end|>\n", route.close_tag()),
-        });
+        for span in portia_runtime::emit_replay_spans_for_turn(
+            ev_idx,
+            ev.mode,
+            &ev.plan,
+            &ev.payload,
+            &bank_policy,
+        ) {
+            wire_history.push(WireReplayChunk {
+                bank: span.requested_bank,
+                pen: span.pen,
+                inferred_mode: span.inferred_mode,
+                raw_text: span.text,
+            });
+        }
 
         let is_last = ev_idx + 1 == turn_events.len();
         let yielded_without_obs = is_last
@@ -260,7 +244,7 @@ pub(super) fn detect_sql_branch_turn_divergence(
 mod tests {
     use super::*;
     use crate::nursery_cmd::oracle_capture_harvester::make_session_event;
-    use portia_cli::driver::DriverObservation;
+    use portia_sql::session::DriverObservation;
     use portia_core::StewardAuthState;
 
     #[test]

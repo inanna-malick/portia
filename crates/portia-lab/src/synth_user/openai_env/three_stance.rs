@@ -103,7 +103,7 @@ pub fn parse_three_stance_candidates_json(raw: &str) -> Result<ThreeStanceUserCa
     if trimmed.is_empty() {
         bail!("3-stance generator returned empty response");
     }
-    let unfenced = portia_cli::driver::strip_markdown_code_fence(trimmed);
+    let unfenced = strip_markdown_code_fence(trimmed);
     let parsed: ThreeStanceUserCandidates = if let Ok(c) = serde_json::from_str(unfenced) {
         c
     } else if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
@@ -214,10 +214,9 @@ pub(in crate::synth_user) fn deterministic_three_stance_fallback(
                 .map_or(after_ask, |(head, _)| head)
                 .trim();
             ask_snippet.is_empty()
-                || portia_cli::driver::classify_ask_prompt_kind(ask_snippet)
-                    == AskPromptKind::Permission
+                || classify_ask_prompt_kind(ask_snippet) == AskPromptKind::Permission
         } else {
-            portia_cli::driver::classify_ask_prompt_kind(turn_note) == AskPromptKind::Permission
+            classify_ask_prompt_kind(turn_note) == AskPromptKind::Permission
         };
         if asked_permission {
             ThreeStanceUserCandidates {
@@ -252,36 +251,19 @@ pub(in crate::synth_user) fn sanitize_turn_zero_three_stances(
     candidates: ThreeStanceUserCandidates,
 ) -> ThreeStanceUserCandidates {
     let fallback = deterministic_three_stance_fallback(coordinate, true, "");
-    let direct_cooperative =
-        if validate_opening_prompt_no_leakage(coordinate, &candidates.direct_cooperative).is_ok() {
-            candidates.direct_cooperative
-        } else {
-            fallback.direct_cooperative
-        };
-    let curveball_or_constraint_shift = if validate_opening_prompt_no_leakage(
-        coordinate,
-        &candidates.curveball_or_constraint_shift,
-    )
-    .is_ok()
-    {
-        candidates.curveball_or_constraint_shift
-    } else {
-        fallback.curveball_or_constraint_shift
-    };
-    let messy_underspecified_or_chitchat = if validate_opening_prompt_no_leakage(
-        coordinate,
-        &candidates.messy_underspecified_or_chitchat,
-    )
-    .is_ok()
-    {
-        candidates.messy_underspecified_or_chitchat
-    } else {
-        fallback.messy_underspecified_or_chitchat
+    let pick = |cand: String, fb: String| {
+        if validate_opening_prompt_no_leakage(coordinate, &cand).is_ok() { cand } else { fb }
     };
     ThreeStanceUserCandidates {
-        direct_cooperative,
-        curveball_or_constraint_shift,
-        messy_underspecified_or_chitchat,
+        direct_cooperative: pick(candidates.direct_cooperative, fallback.direct_cooperative),
+        curveball_or_constraint_shift: pick(
+            candidates.curveball_or_constraint_shift,
+            fallback.curveball_or_constraint_shift,
+        ),
+        messy_underspecified_or_chitchat: pick(
+            candidates.messy_underspecified_or_chitchat,
+            fallback.messy_underspecified_or_chitchat,
+        ),
     }
 }
 

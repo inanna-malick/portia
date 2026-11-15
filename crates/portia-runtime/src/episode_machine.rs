@@ -18,7 +18,7 @@ use crate::protocol::{CaptureRequest, WorkerTransport};
 use crate::replay::emit_replay_spans_for_turn;
 use crate::spans::EpisodeWireSpan;
 use anyhow::{bail, Result};
-use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction};
+use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::Mode;
 use std::sync::atomic::AtomicBool;
 
@@ -178,7 +178,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         if obs.has_ask_reply() {
             self.cycles.new_input();
         }
-        self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs)?;
+        let prefill_res = self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs);
+        let obs_span_recorded = prefill_res.is_ok();
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
@@ -192,10 +193,55 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,
             event: self.events.last().expect("pushed above"),
-            observation_span: self.spans.last(),
+            observation_span: self.spans.last().filter(|_| obs_span_recorded),
         });
+        if let Err(prefill_err) = prefill_res {
+            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            return Err(prefill_err);
+        }
         self.phase = EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 };
         Ok(obs)
+    }
+
+    /// Record a failed interactive `[MODE: ASK]` callback in `self.events`, emit `TurnExecuted`,
+    /// transition to `Finished(Errored)`, and return the surfaced error.
+    pub fn abort_suspended_ask_with<E>(
+        &mut self,
+        env: &mut E,
+        ask_err: anyhow::Error,
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
+    ) -> anyhow::Error
+    where
+        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+    {
+        let EpisodePhase::SuspendedAsk { turn_index, ui_turn_index, widget, completed } = &self.phase else {
+            return ask_err;
+        };
+        let (turn_idx, ui_turn_idx, widget, completed) =
+            (*turn_index, *ui_turn_index, widget.clone(), (**completed).clone());
+        let msg = format!("{ask_err:#}");
+        let obs = env.execute_action(&completed.action, &mut |_q| Err(anyhow::anyhow!("{msg}")));
+        let surfaced = anyhow::anyhow!(
+            "{}",
+            obs.error_message().unwrap_or("Interactive [MODE: ASK] failed without steward reply")
+        );
+        self.events.push(SessionEvent {
+            mode: completed.mode,
+            route: completed.route,
+            plan: completed.plan,
+            payload: completed.payload,
+            action: completed.action,
+            observation: obs,
+            ask_widget: Some(widget),
+        });
+        on_event(EpisodeStreamEvent::TurnExecuted {
+            turn_index: turn_idx,
+            ui_turn_index: ui_turn_idx,
+            event: self.events.last().expect("pushed above"),
+            observation_span: None,
+        });
+        self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+        surfaced
     }
 
     #[must_use]
@@ -254,11 +300,7 @@ where
                 let reply = match ask_handler(&widget, &ask_payload) {
                     Ok(r) => r,
                     Err(ask_err) => {
-                        let obs = env.execute_action(
-                            &TypedTurnAction::AskSteward { question: ask_payload },
-                            &mut |_q| Err(anyhow::anyhow!("{ask_err:#}")),
-                        );
-                        bail!("{}", obs.error_message().unwrap_or("Interactive [MODE: ASK] failed"));
+                        return Err(machine.abort_suspended_ask_with(env, ask_err, &mut on_event));
                     }
                 };
                 machine.resume_ask_reply_with(env, worker, &reply, &mut on_event)?;

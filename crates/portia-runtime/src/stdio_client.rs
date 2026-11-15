@@ -130,8 +130,9 @@ impl StdioQwenWorkerClient {
             self.manifest_mode_grammars.clear();
             return Ok(());
         }
-        validate_explicit_cartridge_path(cartridge_path)?;
-        let (grammars, banks) = load_manifest_mode_grammars_and_banks(cartridge_path)?;
+        let resolved = crate::worker_launch::resolve_explicit_cartridge_against_roots(cartridge_path);
+        validate_explicit_cartridge_path(&resolved)?;
+        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
         self.manifest_mode_grammars = grammars;
         self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks: banks };
         Ok(())
@@ -149,6 +150,8 @@ impl StdioQwenWorkerClient {
     pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> { &self.manifest_mode_grammars }
     pub fn set_rpc_timeout(&mut self, timeout: Duration) { self.rpc_timeout = timeout; }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) { self.default_capture = capture; }
+    #[must_use]
+    pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] { &self.captured_layer_trace }
     pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> {
         std::mem::take(&mut self.captured_layer_trace)
     }

@@ -1,9 +1,10 @@
-use portia_cli::{
-    run_epistemic_env_turn_sequence_streaming_into, summarize_session_outcome, EpistemicDomainEnv,
-    SessionOutcomeStatus, StdioQwenWorkerClient, TwoPaneTuiState,
-};
 use portia_core::Mode;
 use portia_lab::LiveRustAstDailyDriver;
+use portia_runtime::{
+    drive_episode_with_worker, summarize_session_outcome, AskChitchatPolicy, CaptureRequest,
+    EpisodeConfig, EpistemicDomainEnv, RunCompletionState, SessionOutcomeStatus,
+    SessionResetPolicy, StdioQwenWorkerClient,
+};
 
 #[test]
 fn epistemic_env_turn_sequence_drives_live_rust_ast_driver_probe_read_write_result_over_os_pipes() {
@@ -103,26 +104,25 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         captured_reqs.path()
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
-    let mut tui_state = TwoPaneTuiState::new(
-        "clamped_metric_mod.rs",
-        "Qwen/Qwen3.5-0.8B-Base",
-        "portia_v3_unified_cartridge_08b.json",
-        vec![],
-    );
 
-    let mut events = Vec::new();
-    let mut frame_count = 0usize;
-    run_epistemic_env_turn_sequence_streaming_into(
+    let mut stream_event_count = 0usize;
+    let cfg = EpisodeConfig {
+        max_turns: 6,
+        max_tokens_per_turn: 512,
+        reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+        ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+        capture: CaptureRequest::none(),
+        base_ui_turn_index: 0,
+    };
+    let (events, _, _) = drive_episode_with_worker(
         &mut rust_env,
         &mut worker,
         "Implement compute_clamped_metric so tests pass.",
-        6,
-        true,
-        Some(&mut tui_state),
-        &mut events,
-        |_| Ok("ALLOW".to_string()),
-        |_tui| {
-            frame_count += 1;
+        cfg,
+        None,
+        |_, _| Ok("ALLOW".to_string()),
+        |_ev| {
+            stream_event_count += 1;
         },
     )
     .unwrap();
@@ -135,19 +135,23 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert!(events.iter().all(|e| e.observation.ok));
     assert_eq!(rust_env.state_version(), 1);
     assert!(rust_env.remaining_todo_holes().unwrap().is_empty());
-    assert!(frame_count >= 20);
+    assert!(stream_event_count >= 16);
 
     let synced_disk = std::fs::read_to_string(synced_rs.path()).unwrap();
     assert!(synced_disk.contains("metric.max(floor).saturating_add(delta)"));
     assert!(!synced_disk.contains("todo!"));
 
-    let receipt = summarize_session_outcome(&events, false, 0, rust_env.state_version());
+    let receipt = summarize_session_outcome(
+        &events,
+        RunCompletionState::Clean,
+        0,
+        rust_env.state_version(),
+    );
     assert_eq!(receipt.status, SessionOutcomeStatus::Completed);
     assert_eq!(receipt.turns_executed, 4);
     assert_eq!(receipt.writes_attempted, 1);
     assert_eq!(receipt.writes_committed, 1);
 
-    // Verify prompt-blind causal ModeLabel & PayloadBody SpanCartridge grammars across all 4 turns:
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
     let step_reqs: Vec<serde_json::Value> = raw_log
         .lines()
@@ -161,22 +165,18 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .filter(|r| r["phase"] == "ModeLabel" && r["grammar_spec"].is_object())
         .collect();
     assert_eq!(mode_grammar_reqs.len(), 4);
-    // Turn 0 (unprobed): only PROBE, ASK, ABSTAIN are epistemically legal:
     assert_eq!(
         mode_grammar_reqs[0]["grammar_spec"]["spec"],
         serde_json::json!([" PROBE]", " ASK]", " ABSTAIN]"])
     );
-    // Turn 1 (probed, 1 hole remaining): READ & WRITE unlocked, RESULT gated:
     assert_eq!(
         mode_grammar_reqs[1]["grammar_spec"]["spec"],
         serde_json::json!([" PROBE]", " READ]", " ASK]", " WRITE]", " ABSTAIN]"])
     );
-    // Turn 2 (probed, 1 hole remaining): WRITE still active, RESULT still gated:
     assert_eq!(
         mode_grammar_reqs[2]["grammar_spec"]["spec"],
         serde_json::json!([" PROBE]", " READ]", " ASK]", " WRITE]", " ABSTAIN]"])
     );
-    // Turn 3 (probed, 0 holes remaining): WRITE gated out, RESULT unlocked:
     assert_eq!(
         mode_grammar_reqs[3]["grammar_spec"]["spec"],
         serde_json::json!([" PROBE]", " READ]", " ASK]", " RESULT]", " ABSTAIN]"])
@@ -204,4 +204,3 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .unwrap()
         .contains("\\n</to_user>"));
 }
-
