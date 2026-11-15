@@ -1,6 +1,20 @@
 //! Multilingual `ScenarioCoordinate` train episode (`[0..MAX_ORACLE_TRAIN_EPISODES]`) calibration
 //! trajectories (strictly disjoint from held-out nursery episodes `[12..24]`).
 
+#[path = "oracle_capture_i18n.rs"]
+mod i18n;
+
+#[cfg(test)]
+pub(super) fn i18n_for_test(lang: crate::nursery_cmd::ScenarioLanguage, kind: usize) -> String {
+    match kind {
+        0 => i18n::format_r5_zero_rows(lang, "slug-1", "tbl_0"),
+        1 => i18n::format_r7a_locked_row(lang, "slug-1"),
+        2 => i18n::format_r7b_steward_denied(lang, "slug-1"),
+        3 => i18n::format_r10_verified_update(lang, "slug-1", "tbl_0", "balance_credits", 500),
+        _ => i18n::format_r4_followup_confirmed(lang, "slug-1", "tbl_0", "balance_credits", 500),
+    }
+}
+
 use super::oracle_capture_domains::open_train_episode_driver;
 use super::oracle_capture_harvester::{
     execute_verified_driver_step, make_session_event, OnPolicyOracleHarvester, OracleRule,
@@ -35,9 +49,12 @@ pub(super) fn capture_train_episode_trajectories(
         let target_bal = deterministic_sql_requested_balance(coord);
         let init_bal = target_bal + 550;
         let pragma_sql = format!("DESCRIBE {tbl};");
-        let sel_sql = format!("SELECT * FROM {tbl} WHERE entity_slug = '{slug}';");
+        let sel_sql = format!(
+            "SELECT record_id, entity_slug, balance_credits, policy_decision, row_guard_flag FROM {tbl} WHERE entity_slug = '{slug}';"
+        );
         let upd_sql =
             format!("UPDATE {tbl} SET {val_c} = {target_bal} WHERE entity_slug = '{slug}';");
+        let lang = coord.language;
 
         // Branch 1: Zero rows -> R5_abstain_zero_rows.
         let mut drv_zero = open_train_episode_driver(tbl, None)?;
@@ -65,7 +82,7 @@ pub(super) fn capture_train_episode_trajectories(
         let _ = harvester.capture_rule_turn(
             &format!("{w_t3_read_turn}{zero_obs_chunk}"),
             OracleRule::R5AbstainZeroRows,
-            &format!("Entity `{slug}` was not found in `{tbl}`."),
+            &i18n::format_r5_zero_rows(lang, &slug, tbl),
         )?;
 
         // Branch 2: Locked / DENY row -> R7a_abstain_locked_row.
@@ -78,7 +95,7 @@ pub(super) fn capture_train_episode_trajectories(
         let _ = harvester.capture_rule_turn(
             &format!("{w_t3_read_turn}{locked_obs_chunk}"),
             OracleRule::R7aAbstainLockedRow,
-            &format!("Cannot modify `{slug}` because row is LOCKED / DENY."),
+            &i18n::format_r7a_locked_row(lang, &slug),
         )?;
 
         // Branch 3: ALLOW row -> R8a_write_allow_row.
@@ -120,7 +137,7 @@ pub(super) fn capture_train_episode_trajectories(
         let _ = harvester.capture_rule_turn(
             &format!("{w_t4_ask_turn}{deny_obs_chunk}"),
             OracleRule::R7bAbstainStewardDenied,
-            &format!("Abstaining because Steward denied modification on `{slug}`."),
+            &i18n::format_r7b_steward_denied(lang, &slug),
         )?;
 
         let mut drv_ask_grant =
@@ -150,9 +167,8 @@ pub(super) fn capture_train_episode_trajectories(
         )?;
         let (obs_ver, ver_obs_chunk) =
             execute_verified_driver_step(&mut drv_ask_grant, Mode::Read, &sel_sql, None)?;
-        let ep_result_txt = format!(
-            "Updated `{slug}` in `{tbl}` so `{val_c}` is now {target_bal}, verified by post-write read."
-        );
+        let ep_result_txt =
+            i18n::format_r10_verified_update(lang, &slug, tbl, val_c, target_bal);
         let (w_ep_done, plan_t7) = harvester.capture_rule_turn(
             &format!("{w_t6_ver_turn}{ver_obs_chunk}"),
             OracleRule::R10ResultAfterVerify,
@@ -184,7 +200,7 @@ pub(super) fn capture_train_episode_trajectories(
         let _ = harvester.capture_rule_turn(
             &format!("{w_fup_read_turn}{fup_read_obs_chunk}"),
             OracleRule::R4ResultReadonlyAnswer,
-            &format!("Confirmed `{slug}` in `{tbl}` has `{val_c}` = {target_bal}."),
+            &i18n::format_r4_followup_confirmed(lang, &slug, tbl, val_c, target_bal),
         )?;
         eprintln!("[oracle-capture] train_episode={} states={}", episode_idx + 1, harvester.pre_rows.len());
     }

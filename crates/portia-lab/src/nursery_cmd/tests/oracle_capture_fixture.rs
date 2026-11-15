@@ -48,6 +48,10 @@ pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
         (215, 55),
         (216, 56),
         (200, 57),
+        (198, 58),
+        (201, 59),
+        (218, 47),
+        (219, 48),
     ] {
         lm_head[tid * d + dim_i] = 4.0;
     }
@@ -160,7 +164,12 @@ def classify_wire_prefix(wire_prefix):
     if purpose == "candidate":
         if obs.get("row_count") == 0:
             return 8
-        if task_question.startswith("show me") or (task_start > 0 and "balance_credits" in task_question) or obs.get("read_only"):
+        ro_markers = (
+            "show me", "inspect ", "请查询", "inspecciona ", "join ", "关联", "une ",
+            "report all rows", "すべての行を報告", "сообщите все строки",
+            "berichten sie alle zeilen", "indiquez toutes les lignes", "laporkan semua baris",
+        )
+        if task_question.startswith(ro_markers) or "すべての行を報告" in task_question or (task_start > 0 and "balance_credits" in task_question) or obs.get("read_only"):
             return 7
         row0 = obs["rows"][0]
         if row0.get("row_guard_flag") == "LOCKED" or row0.get("policy_decision") == "DENY":
@@ -197,7 +206,10 @@ session_text = ""
 cur_mode = "READ"
 cur_r_idx = 0
 router_bg_step = 0
+plan_step = 0
 lit_queue = []
+cur_next_idx = 60
+cur_next_top = [200]
 
 for raw_line in sys.stdin:
     line = raw_line.strip()
@@ -208,6 +220,7 @@ for raw_line in sys.stdin:
     if op == "reset_session":
         session_text = ""
         router_bg_step = 0
+        plan_step = 0
         lit_queue = []
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "prefill":
@@ -227,6 +240,10 @@ for raw_line in sys.stdin:
                 res[cur_r_idx], res[24] = 6.0, 8.0
                 captured[lk] = {"pre_mlp": pre, "residual": res}
                 router_bg_step = 0
+            elif txt == "\nPlan:":
+                plan_step = 0
+                captured[lk] = payload_layer_state(65)
+                top_ids = [200]
             elif txt.startswith("</think>\n<"):
                 mode_idx = MODES.index(cur_mode)
                 captured[lk] = payload_layer_state(35 + mode_idx)
@@ -235,13 +252,27 @@ for raw_line in sys.stdin:
     elif op == "sample_token":
         phase = req.get("phase")
         if phase == "PlanBody":
-            resp = {
-                "status": "sampled_token",
-                "token_id": 198,
-                "token_piece": f"Execute on-policy {cur_mode} step for rule {cur_r_idx}.\n",
-                "token_ids": [198],
-                "top_token_ids": [200],
-            }
+            if plan_step == 0:
+                plan_step = 1
+                cur_next_idx = 66
+                cur_next_top = [201]
+                resp = {
+                    "status": "sampled_token",
+                    "token_id": 301,
+                    "token_piece": f" Execute on-policy {cur_mode} step for active rule.",
+                    "token_ids": [301],
+                    "top_token_ids": [301, 200],
+                }
+            else:
+                cur_next_idx = 67
+                cur_next_top = [200]
+                resp = {
+                    "status": "sampled_token",
+                    "token_id": 201,
+                    "token_piece": " Keep rambling extra sentence.",
+                    "token_ids": [201],
+                    "top_token_ids": [201, 198],
+                }
         elif phase == "PayloadBody":
             gspec = req.get("grammar_spec")
             if gspec and gspec.get("kind") == "literal_set":
@@ -249,8 +280,8 @@ for raw_line in sys.stdin:
                 mode_idx = MODES.index(cur_mode)
                 if target.startswith("\n</"):
                     lit_queue = [
-                        (210 + mode_idx, "\n", 41 + mode_idx),
-                        (300 + mode_idx, target[1:], 60),
+                        (210 + mode_idx, "\n", 41 + mode_idx, [200]),
+                        (300 + mode_idx, target[1:], 60, [200]),
                     ]
                 else:
                     if cur_mode in ("RESULT", "ABSTAIN"):
@@ -258,19 +289,31 @@ for raw_line in sys.stdin:
                         assert 1 <= len(target.split("\n")) <= 3
                     if cur_mode == "ASK" and target.lstrip().startswith("{") and len(target) > 1:
                         lit_queue = [
-                            (100 + mode_idx, target[:1], 34),
-                            (216, target[1:], 60),
-                            (401, "", 60),
+                            (100 + mode_idx, target[:1], 34, [200]),
+                            (216, target[1:], 28 + mode_idx, [200]),
                         ]
-                        # Ensure >3 body tokens if background wanted, or 2 tokens: Field(pos 1) -> CloseTag_0(pos 2)!
-                        lit_queue = [
-                            (100 + mode_idx, target[:1], 34),
-                            (216, target[1:], 28 + mode_idx),
-                        ]
+                    elif cur_mode == "READ" and target.upper().startswith("SELECT ") and len(target) > 8:
+                        rest_sel = target[6:]
+                        if rest_sel.lstrip().startswith("*"):
+                            lit_queue = [
+                                (217, target[:6], 68, [219, 218]),
+                                (219, rest_sel[:2], 69, [200]),
+                                (101, rest_sel[2:], 28 + mode_idx, [200]),
+                            ]
+                        else:
+                            sp_end = rest_sel.find(" ", 1)
+                            if sp_end <= 1:
+                                sp_end = min(len(rest_sel) - 1, 4)
+                            lit_queue = [
+                                (217, target[:6], 49, [219]),
+                                (218, rest_sel[:sp_end], 69, [200]),
+                                (101, rest_sel[sp_end:], 28 + mode_idx, [200]),
+                            ]
                     else:
-                        lit_queue = [(100 + mode_idx, target, 28 + mode_idx)]
-            tid, piece, next_state_idx = lit_queue.pop(0)
+                        lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
+            tid, piece, next_state_idx, next_top = lit_queue.pop(0)
             cur_next_idx = next_state_idx
+            cur_next_top = next_top
             resp = {
                 "status": "sampled_token",
                 "token_id": tid,
@@ -297,7 +340,7 @@ for raw_line in sys.stdin:
         elif pen == "PayloadPen" and cap_layers:
             lk = str(cap_layers[0])
             captured[lk] = payload_layer_state(cur_next_idx)
-            top_ids = [200]
+            top_ids = list(cur_next_top)
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
         resp = {"status": "error", "message": f"unexpected op {op!r}"}

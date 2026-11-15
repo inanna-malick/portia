@@ -85,7 +85,7 @@ pub(super) fn execute_beam_child_node(
 
     let ep_cfg = EpisodeConfig {
         max_turns: max_agent_steps,
-        max_tokens_per_turn: 512,
+        max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy: if reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
         } else {

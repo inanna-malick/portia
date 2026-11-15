@@ -19,13 +19,15 @@ mod typestate;
 mod wire_spec;
 
 #[cfg(test)]
+mod plan_lark_tests;
+#[cfg(test)]
 mod tests;
 
 pub const TURN_OPEN_PREFILL: &str = "<|im_start|>assistant\n<think>\n[MODE:";
 pub const LEGACY_RESEARCHER_TURN_OPEN_PREFILL: &str = "<|im_start|>researcher\n<think>\n[MODE:";
 pub const POST_MODE_FRAMING: &str = "\nPlan:";
 pub const TURN_CLOSE_SUFFIX: &str = "<|im_end|>\n";
-pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]*[A-Za-z0-9][^\\r\\n]{2,}\\n/";
+pub const PLAN_BODY_SINGLE_LINE_LARK: &str = "start: / [^\\r\\n]*[^ \\t\\r\\n][^\\r\\n]{2,}\\n/";
 
 /// Format the canonical assistant turn prefix up to the payload body (`<{sql|to_user}>\n`) and
 /// the canonical closing tag (`\n</{sql|to_user}>` or `</{sql|to_user}>`) using the exact same

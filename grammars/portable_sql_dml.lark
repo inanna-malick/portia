@@ -2,7 +2,7 @@
 // spoken identically across SQLite, PostgreSQL, and MySQL (ANSI_QUOTES).
 //
 // Specialized per turn by portia-sql::grammar_trie to bind table_name, column_name,
-// and dialect-valid CAST target types strictly to discovered TableSchema identifiers.
+// numeric vs non-numeric column partitions, and dialect-valid CAST target types.
 
 start		: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) ";"?
 
@@ -17,7 +17,8 @@ compound_operator : K_UNION K_ALL? | K_INTERSECT | K_EXCEPT
 
 insert_stmt	: K_INSERT K_INTO table_name ( "(" column_name ( "," column_name )* ")" )? ( K_VALUES "(" expr ( "," expr )* ")" ( "," "(" expr ( "," expr )* ")" )* | select_stmt )
 
-update_stmt	: K_UPDATE table_name K_SET column_name "=" expr ( "," column_name "=" expr )* ( K_WHERE expr )?
+update_stmt	: K_UPDATE table_name K_SET update_assign ( "," update_assign )* ( K_WHERE expr )?
+update_assign	: non_num_column_name "=" expr
 
 delete_stmt	: K_DELETE K_FROM table_name ( K_WHERE expr )?
 
@@ -30,30 +31,22 @@ cte_body_stmt	: with_clause? select_core_cte ( compound_operator select_core_cte
 ordering_term	: expr ( K_ASC | K_DESC )?
 
 // Prefix-disjoint non-literal projection rules banning degenerate bare-literal SELECT 1,
-// SELECT 'ok', SELECT NULL, SELECT TRUE, SELECT -1, SELECT (1), and SELECT 1 + 2
-// while preserving *, t.*, alias.*, columns, functions/aggregates, CASE, CAST, subqueries,
-// (col + 1), col + 1, and 1 + col with zero Earley ambiguity.
+// SELECT 'ok', SELECT NULL, SELECT TRUE, SELECT -1, SELECT (1), and SELECT 1 + 2.
 result_column	: "*" | qual_name "." "*" | proj_expr ( K_AS? column_alias )?
 proj_expr	: proj_or_expr | proj_lit_lhs ( "*" | "/" | "%" | "+" | "-" | "||" ) proj_expr
 proj_lit_lhs	: ( "-" | "+" )* literal_value
 proj_or_expr	: proj_and_expr ( K_OR and_expr )*
 proj_and_expr	: proj_not_expr ( K_AND not_expr )*
 proj_not_expr	: K_NOT proj_not_expr | proj_cmp_expr
-proj_cmp_expr	: proj_add_expr ( ( "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ) add_expr
-                | IS_PRED
-                | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )?
-                | K_NOT? K_BETWEEN add_expr K_AND add_expr
-                | K_NOT? K_IN "(" ( select_stmt | expr ( "," expr )* ) ")" )?
-proj_add_expr	: proj_mul_expr ( ( "+" | "-" | "||" ) mul_expr )*
-proj_mul_expr	: proj_unary_expr ( ( "*" | "/" | "%" ) unary_expr )*
+proj_cmp_expr	: proj_gen_add gen_cmp_tail?
+proj_op_add	: ( "-" | "+" ) proj_unary_expr ( ( "*" | "/" | "%" ) arith_unary )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
+                | proj_atom ( "*" | "/" | "%" ) arith_unary ( ( "*" | "/" | "%" ) arith_unary )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
+                | proj_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
+                | proj_atom ( "||" concat_lhs )+
+proj_gen_add	: proj_op_add | proj_other_atom
 proj_unary_expr	: ( "-" | "+" ) proj_unary_expr | proj_atom
-proj_atom	: function_call
-                | ( qual_name "." )? column_name
-                | "(" proj_expr ")"
-                | K_CAST "(" expr K_AS type_name ")"
-                | K_EXISTS "(" select_stmt ")"
-                | "(" select_stmt ")"
-                | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+proj_other_atom	: function_call | non_num_col_ref | "(" proj_expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" select_stmt ")" | "(" select_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+proj_atom	: proj_other_atom
 
 table_or_subquery : table_name ( K_AS? table_alias )?
                   | "(" ( table_or_subquery ( "," table_or_subquery )* | join_clause ) ")" ( K_AS? table_alias )?
@@ -75,22 +68,40 @@ expr : or_expr
 or_expr : and_expr ( K_OR and_expr )*
 and_expr : not_expr ( K_AND not_expr )*
 not_expr : K_NOT not_expr | cmp_expr
-cmp_expr : add_expr ( ( "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ) add_expr
-                    | IS_PRED
-                    | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )?
-                    | K_NOT? K_BETWEEN add_expr K_AND add_expr
-                    | K_NOT? K_IN "(" ( select_stmt | expr ( "," expr )* ) ")" )?
-add_expr : mul_expr ( ( "+" | "-" | "||" ) mul_expr )*
-mul_expr : unary_expr ( ( "*" | "/" | "%" ) unary_expr )*
-unary_expr : ( "-" | "+" ) unary_expr | atom_expr
+non_str_expr : non_str_or
+non_str_or : non_str_and ( K_OR and_expr )*
+non_str_and : non_str_not ( K_AND not_expr )*
+non_str_not : K_NOT not_expr | non_str_cmp
+cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
+gen_cmp_tail : cmp_op add_expr | IS_PRED | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN add_expr K_AND add_expr | K_NOT? K_IN "(" ( select_stmt | expr ( "," expr )* ) ")"
+num_cmp_tail : cmp_op non_str_add | IS_PRED | K_NOT? K_BETWEEN non_str_add K_AND non_str_add | K_NOT? K_IN "(" ( select_stmt | non_str_expr ( "," non_str_expr )* ) ")"
+str_cmp_tail : cmp_op non_num_add | IS_PRED | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN non_num_add K_AND non_num_add | K_NOT? K_IN "(" ( select_stmt | expr ( "," expr )* ) ")"
+cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?
+non_str_cmp : gen_non_str gen_cmp_tail?
+arith_op_expr : ( "-" | "+" ) arith_unary ( ( "*" | "/" | "%" ) arith_unary )* ( ( "+" | "-" ) arith_mul )*
+              | arith_atom ( "*" | "/" | "%" ) arith_unary ( ( "*" | "/" | "%" ) arith_unary )* ( ( "+" | "-" ) arith_mul )*
+              | arith_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )*
+arith_mul : arith_unary ( ( "*" | "/" | "%" ) arith_unary )*
+arith_unary : ( "-" | "+" ) arith_unary | arith_atom
+arith_atom : non_str_literal | function_call | col_ref | "(" expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" select_stmt ")" | "(" select_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+other_atom : non_str_literal | function_call | non_num_col_ref | "(" expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" select_stmt ")" | "(" select_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+gen_non_str : arith_op_expr | other_atom
+concat_lhs : arith_op_expr | atom_expr
+concat_expr : concat_lhs ( "||" concat_lhs )+
+str_val_expr : STRING_LITERAL | concat_expr
+non_str_add : gen_non_str
+non_num_add : str_val_expr | gen_non_str
+add_expr : non_num_add
 atom_expr : literal_value
           | function_call
-          | ( qual_name "." )? column_name
+          | col_ref
           | "(" expr ")"
           | K_CAST "(" expr K_AS type_name ")"
           | K_EXISTS "(" select_stmt ")"
           | "(" select_stmt ")"
           | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+col_ref : non_num_col_ref
+non_num_col_ref : ( qual_name "." )? non_num_column_name
 
 function_call	: "COUNT"i "(" ( "*" | K_DISTINCT? expr ) ")"
                 | ( "SUM"i | "AVG"i | "MIN"i | "MAX"i ) "(" K_DISTINCT? expr ")"
@@ -103,17 +114,12 @@ function_call	: "COUNT"i "(" ( "*" | K_DISTINCT? expr ) ")"
 
 type_name	: CAST_TYPE
 
-literal_value	: NUMERIC_LITERAL
-                | STRING_LITERAL
-                | K_TRUE
-                | K_FALSE
-                | K_NULL
-                | K_CURRENT_DATE
-                | K_CURRENT_TIME
-                | K_CURRENT_TIMESTAMP
+non_str_literal	: NUMERIC_LITERAL | K_TRUE | K_FALSE | K_NULL | K_CURRENT_DATE | K_CURRENT_TIME | K_CURRENT_TIMESTAMP
+literal_value	: STRING_LITERAL | non_str_literal
 
 table_name	: any_name
 column_name	: any_name
+non_num_column_name : column_name
 qual_name	: table_name | IDENTIFIER
 cte_name	: IDENTIFIER
 table_alias	: IDENTIFIER

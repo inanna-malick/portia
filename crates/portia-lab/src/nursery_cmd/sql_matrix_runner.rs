@@ -233,16 +233,37 @@ impl Draft<'_> {
     }
 }
 
+pub(in crate::nursery_cmd) fn worker_slot_trace_jsonl(
+    base: Option<&std::path::Path>,
+    slot: usize,
+    jobs: usize,
+) -> Option<PathBuf> {
+    let base = base?;
+    if jobs <= 1 {
+        return Some(base.to_path_buf());
+    }
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("trace");
+    let file_name = match base.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}.worker{slot}.{ext}"),
+        _ => format!("{stem}.worker{slot}.jsonl"),
+    };
+    Some(base.with_file_name(file_name))
+}
+
 /// Spawn one persistent worker slot. An omitted `--cartridge` spawns unpatched trunk-only (`none`), so
 /// Base and post-trained checkpoints are benchmarked with zero Portia-patched weights.
-fn spawn_matrix_worker(config: &SqlMatrixRunConfig) -> Result<StdioQwenWorkerClient> {
+fn spawn_matrix_worker(
+    config: &SqlMatrixRunConfig,
+    slot: usize,
+    jobs: usize,
+) -> Result<StdioQwenWorkerClient> {
     let model = normalize_model_identifier(&config.model);
     let cartridge = config.cartridge.clone().unwrap_or_else(|| PathBuf::from("none"));
     let label = resolve_default_cartridge_label_for_model(&model, config.cartridge.as_deref());
     let options = WorkerLaunchOptions {
         model_family: None,
         allow_cartridge_model_mismatch: false,
-        trace_jsonl: config.trace_jsonl.clone(),
+        trace_jsonl: worker_slot_trace_jsonl(config.trace_jsonl.as_deref(), slot, jobs),
     };
     spawn_configured_worker(&model, Some(cartridge.as_path()), config.worker_cmd.as_deref(), &label, false, &options)
 }
@@ -264,7 +285,7 @@ pub fn run_sql_matrix(config: &SqlMatrixRunConfig) -> Result<SqlMatrixReport> {
                 let mut worker = if config.self_check {
                     None
                 } else {
-                    match spawn_matrix_worker(config) {
+                    match spawn_matrix_worker(config, slot, jobs) {
                         Ok(worker) => Some(worker),
                         Err(error) => {
                             *spawn_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!("{error:#}"));

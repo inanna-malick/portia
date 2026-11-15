@@ -18,13 +18,14 @@ pub(super) use super::{
     },
 };
 
+#[path = "oracle_capture_obligations.rs"]
+mod obligations;
+
 use super::oracle_capture_cold::{
     capture_external_cold_trajectory, capture_external_rollback_trajectory, COLD_MUTATING_TASKS,
     COLD_READONLY_TASKS,
 };
-use super::oracle_capture_harvester::{
-    activation_key, distinct_rows, distinct_suppression_rows, OnPolicyOracleHarvester,
-};
+use super::oracle_capture_harvester::{activation_key, OnPolicyOracleHarvester};
 use super::oracle_capture_repl::{
     capture_warm_repl_task_boundary_trajectory, capture_wide_probed_schema_trajectory,
     WIDE_CALIBRATION_SHAPES,
@@ -32,18 +33,18 @@ use super::oracle_capture_repl::{
 use super::oracle_capture_train::capture_train_episode_trajectories;
 use super::oracle_capture_warm::capture_external_warm_repl_prompts;
 use anyhow::{bail, Context, Result};
+use obligations::assemble_oracle_obligations;
 use portia_compiler::cartridge_compile::{
-    CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec, MountTarget,
-    PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
+    CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
 use portia_compiler::model_identity::normalize_model_identifier;
 use portia_compiler::{
     find_latest_hf_snapshot, write_f64_row_matrices_sidecar, CheckpointGeometryOptions,
     Qwen35CheckpointConfig,
 };
-use portia_core::{CartridgeBank, Mode, MountPolicy};
+use portia_core::Mode;
 use portia_runtime::StdioQwenWorkerClient;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn resolve_checkpoint_dir(
@@ -120,12 +121,11 @@ pub fn run_oracle_capture_harvest(
         .clamp(1, EXTERNAL_CALIBRATION_DOMAINS.len());
 
     for (domain_index, d) in EXTERNAL_CALIBRATION_DOMAINS[..domain_count].iter().enumerate() {
-        let explicit_proj = domain_index % 2 == 0;
         for task in COLD_READONLY_TASKS {
-            capture_external_cold_trajectory(&mut harvester, d, domain_index, task, true, explicit_proj)?;
+            capture_external_cold_trajectory(&mut harvester, d, domain_index, task, true, true)?;
         }
         for task in COLD_MUTATING_TASKS {
-            capture_external_cold_trajectory(&mut harvester, d, domain_index, task, false, explicit_proj)?;
+            capture_external_cold_trajectory(&mut harvester, d, domain_index, task, false, true)?;
         }
         for reply in ["ALLOW", "DENY"] {
             capture_external_rollback_trajectory(&mut harvester, d, reply)?;
@@ -148,95 +148,18 @@ pub fn run_oracle_capture_harvest(
     let total_rows = harvester.pre_rows.len();
     verify_disjoint_router_rule_rows(&harvester)?;
 
-    let mut obligations = Vec::with_capacity(OracleRule::ALL.len());
-    let mut rule_positive_counts = BTreeMap::new();
-    let mut distinct_router_positives = 0usize;
-    let mut distinct_payload_positives = 0usize;
-    let router_scope_rows: BTreeSet<usize> = harvester.groups.values().flatten().copied().collect();
-    let router_bg = distinct_rows(&harvester.pre_rows, harvester.router_background_rows.iter().copied());
-
-    for (idx, rule) in OracleRule::ALL.into_iter().enumerate() {
-        let mode = rule.expected_mode();
-        let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
-        if pos_raw.is_empty() {
-            bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
-        }
-        let captured_positives = pos_raw.len();
-        let pos_idx = distinct_rows(&harvester.pre_rows, pos_raw.into_iter());
-        distinct_router_positives += pos_idx.len();
-        let pos_keys: BTreeSet<Vec<u64>> = pos_idx.iter().map(|i| activation_key(&harvester.pre_rows[*i])).collect();
-        let neg_idx = distinct_suppression_rows(&harvester.pre_rows, router_scope_rows.iter().copied(), &pos_keys);
-        rule_positive_counts.insert(rule, captured_positives);
-        obligations.push(PipeSlotObligationSpec {
-            organ: None,
-            readout_contrast: None,
-            obligation_id: rule.as_str().to_string(),
-            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
-            layer: resolved_layer,
-            slots: SlotRange::pair(base_intermediate_size + 2 * idx),
-            positive_prompt_indices: pos_idx,
-            negative_prompt_indices: neg_idx,
-            background_prompt_indices: router_bg.clone(),
-            v_target: Vec::new(),
-            theta_rad: 0.95,
-            gate_target: 3.5,
-            gate_neg_target: -8.5,
-            expected_mode: Some(mode),
-        });
-    }
-
-    let payload_slot_base = 2 * OracleRule::ALL.len();
-    let mut payload_positive_counts = BTreeMap::new();
-    let mut payload_tokens = BTreeSet::new();
-    let mut next_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
-    for ((mode, boundary, target), rows) in &harvester.payload_groups {
-        let obligation_id = format!("payload_{}_{boundary}_{target}", mode.as_str().to_lowercase());
-        let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
-        let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
-        distinct_payload_positives += distinct.len();
-        let pos_keys: BTreeSet<Vec<u64>> = distinct.iter().map(|i| activation_key(&harvester.pre_rows[*i])).collect();
-        let suppress: Vec<u32> = rows
-            .iter()
-            .map(|(_, tid)| *tid)
-            .filter(|tid| tid != target)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        payload_tokens.insert(*target);
-        payload_tokens.extend(&suppress);
-        let slot_offset = next_slot_by_mode.entry(*mode).or_insert(payload_slot_base);
-        if *slot_offset + 2 > config.widened_slots {
-            bail!("payload obligations for {mode:?} exceed widened slot capacity");
-        }
-        payload_positive_counts.insert(obligation_id.clone(), captured.len());
-        obligations.push(PipeSlotObligationSpec {
-            organ: None,
-            readout_contrast: Some(TokenReadoutContrastSpec {
-                promote_token_ids: vec![*target],
-                suppress_token_ids: suppress,
-                suppress_weight: 0.6,
-            }),
-            obligation_id,
-            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePayload(*mode))),
-            layer: resolved_layer,
-            slots: SlotRange::pair(base_intermediate_size + *slot_offset),
-            positive_prompt_indices: distinct,
-            negative_prompt_indices: distinct_suppression_rows(
-                &harvester.pre_rows,
-                harvester.payload_scope_rows[mode].iter().copied(),
-                &pos_keys,
-            ),
-            background_prompt_indices: Vec::new(),
-            v_target: Vec::new(),
-            theta_rad: 0.35,
-            gate_target: 3.5,
-            gate_neg_target: -8.5,
-            expected_mode: Some(*mode),
-        });
-        *slot_offset += 2;
-    }
-
-    let payload_token_vec: Vec<u32> = payload_tokens.into_iter().collect();
+    let assembled = assemble_oracle_obligations(
+        &harvester,
+        resolved_layer,
+        base_intermediate_size,
+        config.widened_slots,
+    )?;
+    let obligations = assembled.obligations;
+    let rule_positive_counts = assembled.rule_positive_counts;
+    let payload_positive_counts = assembled.payload_positive_counts;
+    let distinct_router_positives = assembled.distinct_router_positives;
+    let distinct_payload_positives = assembled.distinct_payload_positives;
+    let payload_token_vec = assembled.payload_token_vec;
     eprintln!(
         "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
         obligations.len()

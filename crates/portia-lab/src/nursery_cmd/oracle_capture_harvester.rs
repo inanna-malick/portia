@@ -7,6 +7,7 @@ pub use portia_runtime::validate_alternating_chatml_roles;
 use super::oracle_capture::is_compiled_structural_payload_boundary;
 use crate::synth_user::SessionEvent;
 use anyhow::{bail, Context, Result};
+use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{CartridgeBank, LayerIndex, Mode, StewardAuthState, WireBankKey};
 use portia_runtime::{
@@ -188,7 +189,10 @@ pub(super) struct OnPolicyOracleHarvester<'a> {
     pub(super) pre_rows: Vec<Vec<f64>>,
     pub(super) res_rows: Vec<Vec<f64>>,
     pub(super) groups: BTreeMap<OracleRule, Vec<usize>>,
+    pub(super) plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
+    pub(super) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(super) payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
+    pub(super) read_after_select_rows: Vec<(usize, u32, u32)>,
     pub(super) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(super) row_banks: Vec<WireBankKey>,
     pub(super) router_background_rows: Vec<usize>,
@@ -211,7 +215,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             pre_rows: Vec::new(),
             res_rows: Vec::new(),
             groups,
+            plan_positive_rows: BTreeMap::new(),
+            plan_scope_rows: BTreeMap::new(),
             payload_groups: BTreeMap::new(),
+            read_after_select_rows: Vec::new(),
             payload_scope_rows: BTreeMap::new(),
             row_banks: Vec::new(),
             router_background_rows: Vec::new(),
@@ -273,6 +280,27 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
         }
 
+        let plan_bank = WireBankKey(CartridgeBank::ModePlan(oracle_mode));
+        for row in turn_cap.plan_rows {
+            let (pl_pre, pl_res) = extract_layer_pair(
+                &row.preceding_layers,
+                self.target_layer,
+                self.expected_hidden_dim,
+                &format!("{rule}/plan_step/{}", row.step_index),
+            )?;
+            let idx = self.pre_rows.len();
+            self.pre_rows.push(pl_pre);
+            self.res_rows.push(pl_res);
+            self.row_banks.push(plan_bank);
+            self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
+            if row.is_close_boundary && row.target_token_id == TOKEN_NEWLINE {
+                self.plan_positive_rows
+                    .entry(oracle_mode)
+                    .or_default()
+                    .push((idx, row.competitor_token_id));
+            }
+        }
+
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in turn_cap.payload_rows {
             let (p_pre, p_res) = extract_layer_pair(
@@ -290,10 +318,15 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 .or_default()
                 .insert(idx);
             if is_compiled_structural_payload_boundary(oracle_mode, &row.boundary) {
-                self.payload_groups
-                    .entry((oracle_mode, row.boundary, row.target_token_id))
-                    .or_default()
-                    .push((idx, row.competitor_token_id));
+                if oracle_mode == Mode::Read && row.boundary == CaptureBoundary::AfterSelect {
+                    self.read_after_select_rows
+                        .push((idx, row.target_token_id, row.competitor_token_id));
+                } else {
+                    self.payload_groups
+                        .entry((oracle_mode, row.boundary, row.target_token_id))
+                        .or_default()
+                        .push((idx, row.competitor_token_id));
+                }
             }
         }
 

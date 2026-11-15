@@ -79,7 +79,7 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     assert_eq!(receipt.rule_positive_counts.len(), OracleRule::ALL.len());
     assert_eq!(
         receipt.rule_positive_counts[&OracleRule::R1ProbeCatalogInitial],
-        receipt.external_domains_harvested * 19
+        receipt.external_domains_harvested * 20
             + 2 * crate::nursery_cmd::oracle_capture_repl::WIDE_CALIBRATION_SHAPES.len()
             + receipt.train_episodes_harvested
     );
@@ -101,10 +101,20 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         assert!(count > 0, "rule {rule} must have non-empty positive examples");
     }
 
-    assert_eq!(receipt.payload_positive_counts.len(), 7);
+    assert_eq!(receipt.payload_positive_counts.len(), 14);
+    assert!(receipt.payload_positive_counts.contains_key("payload_read_explicit_proj"));
+    for mode in Mode::ALL {
+        let plan_key = format!("plan_{}_close_0_198", mode.as_str().to_lowercase());
+        assert!(
+            receipt.payload_positive_counts.get(&plan_key).copied().unwrap_or(0) > 0,
+            "missing ModePlan positive counts for {plan_key}"
+        );
+    }
     for key in receipt.payload_positive_counts.keys() {
         assert!(
-            key.contains("_close_0_") || key.starts_with("payload_ask_field_"),
+            key.contains("_close_0_")
+                || key.starts_with("payload_ask_field_")
+                || key == "payload_read_explicit_proj",
             "unexpected non-structural payload obligation {key}"
         );
         assert!(!key.contains("_opener_"));
@@ -154,9 +164,24 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         .all(|e| e.slot_lo >= 32 && e.slot_hi <= expected_payload_slot_floor));
 
     for mode in Mode::ALL {
-        let bank_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
-        let bank = &compiled_bundle.banks[&bank_key];
-        assert!(bank.values().flatten().all(|entry| {
+        let payload_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
+        let payload_bank = &compiled_bundle.banks[&payload_key];
+        if mode == Mode::Read {
+            assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 2);
+        }
+        assert!(payload_bank.values().flatten().all(|entry| {
+            entry.slot_lo >= 32
+                && [&entry.w_gate, &entry.w_up, &entry.w_down]
+                    .iter()
+                    .all(|matrix| matrix.iter().flatten().any(|v| *v != 0.0))
+        }));
+        let plan_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePlan(mode));
+        let plan_bank = compiled_bundle
+            .banks
+            .get(&plan_key)
+            .expect("compiled ModePlan bank for every Mode");
+        assert!(!plan_bank.is_empty());
+        assert!(plan_bank.values().flatten().all(|entry| {
             entry.slot_lo >= 32
                 && [&entry.w_gate, &entry.w_up, &entry.w_down]
                     .iter()

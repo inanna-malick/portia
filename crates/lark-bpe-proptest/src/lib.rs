@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
+mod plan_and_sql_tests;
+#[cfg(test)]
 mod properties;
 pub mod strategies;
 #[cfg(test)]
