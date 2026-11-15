@@ -55,7 +55,7 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 ## 3. Co-Compiled Harness Rails & Multi-Scale Base Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`)
 
 None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/epistemic_cartridge.rs)), and deterministic causal rails do real work alongside the weights:
-- `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and masks `Write` while a write-confirmation `ASK` breakpoint is pending;
+- `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and seals `Write`/`Ask`/`Result` once an operator vetoes a proposed write (`WriteConfirmState::OperatorVetoed`);
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
@@ -74,9 +74,9 @@ Shipping pre-compiled Base cartridges across **`0.8B-Base`**, **`2B-Base`**, and
 
 *\*[`artifacts/portia_v3_unified_cartridge_08b_base.json`](../artifacts/portia_v3_unified_cartridge_08b_base.json) ships the `15`-rule `0.8B-Base` calibration (`9/16` stress pass); [`artifacts/sql_multiscale_frontier_summary.json`](../artifacts/sql_multiscale_frontier_summary.json) records the matched `16`-rule sweep across all three scales.*
 
-- **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn confirmation workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out confirmed writes.
-- **What stays bounded by calibration coverage:** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"requesting confirmation first if the row requires approval"` on write-protected rows—expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
-- **Composable `sql-matrix` sweep:** Run `portia-lab sql-matrix` (`8 languages × 5 query shapes / 6 write-guard traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) to generate fresh multi-scale comparison JSONs across Base and post-trained checkpoints.
+- **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German multi-turn confirmation workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out writes.
+- **What stays bounded by calibration coverage:** Phrasing variants absent from a given `oracle_capture` calibration set expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
+- **Composable `sql-matrix` & `wild-sql` sweeps:** Run `portia-lab sql-matrix` (`8 languages × 6 query shapes / 10 DML traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) and `portia-lab wild-sql` (`24` messy real-world SQLite episodes: `WITHOUT ROWID` composite PKs, quoted reserved words, `NULL`/`COALESCE`/`REAL` drifts, `ON DELETE RESTRICT` joins) to generate multi-scale comparison JSONs across Base and post-trained checkpoints.
 
 ---
 
@@ -138,14 +138,15 @@ uv sync --locked
 cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/video_demo.sqlite
 
-# Run ALLOW and write-confirmation ASK -> ALLOW transactions (`--db <sqlite_path | postgres://... | mysql://...>`, `--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
-./target/release/portia-cli run --db /tmp/video_demo.sqlite --confirm-col write_guard \
+# Run auto-approved (`--yolo`) and interactive write-confirmation (`--ask-reply ALLOW`) transactions (`--db <sqlite_path | postgres://... | mysql://...>`, `--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
+./target/release/portia-cli run --db /tmp/video_demo.sqlite --yolo \
   --prompt "Check incident 101 in bgp_incidents and update drop_rate_bps to 50."
-./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --confirm-col write_guard --ask-reply ALLOW \
-  --prompt "Check incident 102 in bgp_incidents and update drop_rate_bps to 500, requesting confirmation first if the row requires approval."
+./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --ask-reply ALLOW \
+  --prompt "Update incident 102 in bgp_incidents to set drop_rate_bps to 500."
 
-# Smoke-check or run the composable SQL scenario matrix & nursery crèche:
+# Smoke-check or run the composable SQL scenario matrix, messy wild-SQL suite, & nursery crèche:
 ./target/release/portia-lab sql-matrix --self-check
+./target/release/portia-lab wild-sql --self-check
 ./target/release/portia-lab nursery --help
 ```
 

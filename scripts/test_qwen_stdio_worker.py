@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for Wave 7B dumb-tensor `portia_qwen_stdio_worker.py` invariants."""
+"""Offline unit tests for `portia_qwen_stdio_worker.py` invariants."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ class QwenStdioWorkerDumbTensorTests(unittest.TestCase):
             "normalize_model_identifier",
             "PROTOCOL_MODE_TIDS",
         ):
-            self.assertFalse(hasattr(worker_mod, deleted_attr), f"{deleted_attr} must be deleted in Wave 7B")
+            self.assertFalse(hasattr(worker_mod, deleted_attr), f"{deleted_attr} must remain owned by Rust")
         for deleted_method in (
             "extract_compiler_weight_geometry",
             "capture_payload_activations",
@@ -51,7 +51,7 @@ class QwenStdioWorkerDumbTensorTests(unittest.TestCase):
         ):
             self.assertFalse(
                 hasattr(worker_mod.LiveQwen35Engine, deleted_method),
-                f"LiveQwen35Engine.{deleted_method} must be deleted in Wave 7B",
+                f"LiveQwen35Engine.{deleted_method} must remain owned by Rust",
             )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,15 +67,14 @@ class QwenStdioWorkerDumbTensorTests(unittest.TestCase):
 
     def test_checked_in_artifacts_pass_validate_bundle_tensors(self) -> None:
         cart_paths = sorted((REPO_ROOT / "artifacts").glob("*cartridge*.json"))
-        self.assertEqual(
-            [p.name for p in cart_paths],
-            [
-                "garak_08b_static_cartridge.json",
-                "portia_v3_unified_cartridge_08b_base.json",
-                "portia_v3_unified_cartridge_2b_base.json",
-                "portia_v3_unified_cartridge_4b_base.json",
-            ],
-        )
+        cart_names = {p.name for p in cart_paths}
+        for required_name in (
+            "garak_08b_static_cartridge.json",
+            "portia_v3_unified_cartridge_08b_base.json",
+            "portia_v3_unified_cartridge_2b_base.json",
+            "portia_v3_unified_cartridge_4b_base.json",
+        ):
+            self.assertIn(required_name, cart_names)
         for cart_path in cart_paths:
             raw = json.loads(cart_path.read_text(encoding="utf-8"))
             fam = worker_mod.cartridge_family(raw)

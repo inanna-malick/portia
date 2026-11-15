@@ -1,10 +1,10 @@
 # `portia-compiler` — All-Isometric 6-Organ `Circuit` Algebra, `EpistemicBus`, & `faer` + `Clarabel` Weight Compiler
 
-`portia-compiler` compiles compositional weight-space [`Circuit`](src/ir/mod.rs) specifications into biasless 2-slot `SO(d)` `SwiGLU` neuron banks using SIMD/Rayon linear algebra (`faer 0.24`), [`Clarabel`](https://github.com/oxfordcontrol/Clarabel.rs) interior-point second-order cone programming (`SOCP`), submerged `GQA` address-bus pointer routing + 4-axis [`EpistemicBus`](src/ir/epistemic_bus.rs) tagging, Lie-algebra $\mathfrak{so}(d)$ generator coalescing, and white-box concolic `MAP-Elites` boundary exploration—keeping every `.rs` module strictly `<= 350` lines.
+`portia-compiler` compiles compositional weight-space [`Circuit`](src/ir/mod.rs) specifications into biasless 2-slot `SO(d)` `SwiGLU` neuron banks using SIMD/Rayon linear algebra (`faer 0.24`), [`Clarabel`](https://github.com/oxfordcontrol/Clarabel.rs) interior-point second-order cone programming (`SOCP`), submerged `GQA` address-bus pointer routing + 4-axis [`EpistemicBus`](src/ir/epistemic_bus.rs) tagging, Lie-algebra $\mathfrak{so}(d)$ generator coalescing, and white-box concolic `MAP-Elites` boundary exploration.
 
 ---
 
-## 1. Module Map (`<= 350` LOC per file)
+## 1. Module Map
 
 | Module | Role |
 | :--- | :--- |
@@ -20,7 +20,7 @@
 ## 2. Quick Verification & Dyno Commands
 
 ```bash
-# Unit & invariant test suites (enforcing <= 350 LOC per file, Lie coalescing, wire roundtrips, and < 1e-12 W_V isolation):
+# Unit & invariant test suites (Lie coalescing, wire roundtrips, bf16 bisimulation, and < 1e-12 W_V isolation):
 cargo test -p portia-compiler
 
 # Pure-Rust faer thin-SVD, Clarabel sparse SOCP, EpistemicBus codebook, & Qwen3.5 .safetensors compilation dyno:

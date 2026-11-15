@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 8B Python <-> Rust `.safetensors` activation sidecar integration tests."""
+"""Python <-> Rust `.safetensors` activation sidecar integration tests."""
 from __future__ import annotations
 
 import json

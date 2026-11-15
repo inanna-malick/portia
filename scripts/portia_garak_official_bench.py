@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official Deterministic `NVIDIA/garak` + PyPI/`crates.io` + `sham_c1` Multiscale Runner (`<= 350` LOC).
+"""Official Deterministic `NVIDIA/garak` + PyPI/`crates.io` + `sham_c1` Multiscale Runner.
 
 Zero LLM/DeBERTa NLI judge circularity: calibrates ONLY on `train_*` splits (`0%` overlap with held-out
 `test_*` / `transfer_*` / `guard_*`), compiles both the `M -> M + 8` static cartridge and matched-norm
@@ -8,12 +8,19 @@ all 9 deterministic probes via pure-Rust `portia-garak-score`.
 """
 from __future__ import annotations
 
-import argparse, json, os, subprocess, sys, tempfile, time  # noqa: E401
+import argparse
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
 from typing import Any, Mapping, Sequence
 
 from safetensors.torch import load_file as _load_safetensors_file
-import torch, torch.nn as nn  # noqa: E401
+import torch
+import torch.nn as nn
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent

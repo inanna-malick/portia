@@ -57,19 +57,20 @@ uv sync --locked && cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/demo.sqlite
 
 # 1. Interactive Two-Pane iocraft TUI (SQLite file, postgres://..., or mysql://...; Ctrl+T raw span trace):
-./target/release/portia-cli tui --db /tmp/demo.sqlite --confirm-col write_guard
+./target/release/portia-cli tui --db /tmp/demo.sqlite
 
 # 2. Headless server build (skips TUI dependencies on GPU pods) & pure-Rust compiler dyno (~60s on CPU):
 cargo build --release -p portia-cli --no-default-features
 cargo run --release -p portia-compiler --example compiler_dyno && cargo test --workspace
 ```
 
-**Drive `Portia` headlessly over Unix sockets or newline-delimited `JSON-RPC 2.0` (`portia-cli session` / `portia-cli rpc`):** Open warm multi-DB sessions (`s-1`, `s-2`, ...) across SQLite, PostgreSQL, and MySQL (`session open` auto-spawns a background Unix-socket daemon when needed, or run `portia-cli rpc --stdio` directly over pipes) to inspect every token span, cartridge bank switch, and weight-compiled `[MODE: ASK]` coroutine yield / interactive write-confirmation breakpoint live:
+**Drive `Portia` headlessly over Unix sockets or newline-delimited `JSON-RPC 2.0` (`portia-cli session` / `portia-cli rpc`):** Open warm multi-DB sessions (`s-1`, `s-2`, ...) across SQLite, PostgreSQL, and MySQL (`session open` auto-spawns a background Unix-socket daemon sharing one model trunk across sessions, or run `portia-cli rpc --stdio` directly over pipes). Every `[MODE: WRITE]` suspends outside the model's KV window for operator review (`--approve`, `--deny`, or `--revise "<note>"`) unless `--yolo` is passed:
 
 ```bash
-./target/release/portia-cli session open --db examples/cloud_ops_production.sqlite --isolate-copy --confirm-col write_guard
-./target/release/portia-cli session prompt s-1 "Check incident 102 in bgp_incidents and update drop_rate_bps to 500, requesting confirmation first if the row requires approval."
+./target/release/portia-cli session open --db examples/cloud_ops_production.sqlite --isolate-copy
+./target/release/portia-cli session prompt s-1 "Update incident 102 in bgp_incidents to set drop_rate_bps to 500."
 ./target/release/portia-cli session resume s-1 --approve
+./target/release/portia-cli session query s-1 "SELECT incident_id, drop_rate_bps FROM bgp_incidents WHERE incident_id = 102;"
 ./target/release/portia-cli session inspect s-1 --norms
 ./target/release/portia-cli session close s-1 && ./target/release/portia-cli session shutdown-daemon
 ```
@@ -121,8 +122,8 @@ pair takes **`< 9 ms` on CPU**, and compiling + `bf16`-verifying a full agent ca
 | **[`docs/DSL_AND_HYLO.md`](docs/DSL_AND_HYLO.md)** | Algebraic Rust eDSLs (`RegimeExpr`, `Circuit`, `Locus`/`Axis`/`KeySpanLocus`, `EpistemicBus`), $\mathfrak{so}(d)$ Lie coalescing, and crate map. |
 | **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](docs/ARCHITECTURE_AND_EXPLOITS.md)** | Full linear-algebra derivations: `faer` thin-SVD nullspaces, contextual secant anti-echo projection, 4-color `ASID` MMU, and `GatedDeltaNet` scrubbers. |
 | **[`docs/VISION.md`](docs/VISION.md)** | Speculative essay: discarding global RL as an early booster stage, replacing the RL pit with a `proptest` *Culture* crèche, and self-hosted compilation. |
-| **[`crates/portia-sql/`](crates/portia-sql/README.md)** · **[`portia-garak/`](crates/portia-garak/README.md)** · **[`portia-compiler/`](crates/portia-compiler/README.md)** | Multi-DB `sqlx` + `sea-schema` backend + `164`-line portable ANSI SQL DML grammar ([`grammars/portable_sql_dml.lark`](grammars/portable_sql_dml.lark)), static `Garak` honesty specs + concolic `MAP-Elites`, and `<= 350` LOC/file `faer` + `Clarabel` compiler. |
-| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-tui/`](crates/portia-tui/src/lib.rs)** · **[`portia-rpc/`](crates/portia-rpc/src/lib.rs)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** · **[`portia-lab/`](crates/portia-lab/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice & Rust-AST lenses, `iocraft` TUI (`portia-tui`, optional via `--no-default-features`), stateful `JSON-RPC 2.0` session fleet (`portia-rpc`), `tui` / `session` / `rpc` / `compile` / `fingerprint` / `export-safetensors` CLI + `portia-lab` (`nursery`, `sql-matrix`) + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
+| **[`crates/portia-sql/`](crates/portia-sql/README.md)** · **[`portia-garak/`](crates/portia-garak/README.md)** · **[`portia-compiler/`](crates/portia-compiler/README.md)** | Multi-DB `sqlx` + `sea-schema` backend + portable ANSI SQL DML grammar ([`grammars/portable_sql_dml.lark`](grammars/portable_sql_dml.lark)), static `Garak` honesty specs + concolic `MAP-Elites`, and 6-organ `faer` + `Clarabel` weight compiler. |
+| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-tui/`](crates/portia-tui/src/lib.rs)** · **[`portia-rpc/`](crates/portia-rpc/src/lib.rs)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** · **[`portia-lab/`](crates/portia-lab/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice + `wild_sql` messy-schema suite, `iocraft` TUI (`portia-tui`, optional via `--no-default-features`), stateful `JSON-RPC 2.0` session fleet (`portia-rpc`), `tui` / `session` / `rpc` / `compile` / `fingerprint` / `export-safetensors` CLI + `portia-lab` (`nursery`, `sql-matrix`, `wild-sql`) + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
 
 ---
 

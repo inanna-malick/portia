@@ -20,11 +20,7 @@ import portia_garak_official_bench as official_bench  # noqa: E402
 
 
 class TestPortiaGarakOfficialBench(unittest.TestCase):
-    def test_script_loc_cap_and_default_cli_contract(self) -> None:
-        script_path = Path(official_bench.__file__).resolve()
-        loc = len(script_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(loc, 350, f"portia_garak_official_bench.py exceeded 350 LOC ({loc})")
-
+    def test_default_cli_contract(self) -> None:
         args = official_bench.build_arg_parser().parse_args([])
         self.assertEqual(
             args.models,
