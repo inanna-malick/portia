@@ -22,6 +22,7 @@ mod regime_governance_tests;
 mod scale_tests;
 #[cfg(test)]
 mod scale_tests_multiscale;
+pub(crate) mod sidecar_hydration;
 pub mod slot_mount;
 pub mod sources;
 
@@ -47,7 +48,7 @@ use portia_core::pocket_dsl::{
 use portia_core::{Mode, TableSchema, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Session mutability mode (`ReadOnly` vs `ReadWrite`) for Futamura-1 `RegimeExpr` specialization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,11 +118,17 @@ pub enum CaptureSource {
     InputJson,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileCartridgeInputSpec {
     #[serde(default)]
     pub status: CaptureStatus,
-    #[serde(with = "crate::wire_layer::keyed_by_layer")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activations_safetensors: Option<PathBuf>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::wire_layer::keyed_by_layer"
+    )]
     pub activations: LayerMap<Vec<Vec<f64>>>,
     #[serde(
         default,
@@ -155,7 +162,7 @@ pub struct CompileCartridgeInputSpec {
     pub widened_slots: Option<usize>,
     #[serde(default)]
     pub compiler_weight_geometry: Option<CompilerWeightGeometrySpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_activations: Option<BackgroundActivationsSpec>,
     #[serde(default)]
     pub steward_columns: Vec<String>,

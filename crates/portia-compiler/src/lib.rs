@@ -61,8 +61,9 @@ pub use numerics::safetensors_io::{
     resolve_hf_hub_cache_root, stream_safetensor_2d_chunks_f64,
 };
 pub use numerics::{
-    apply_qwen35_rmsnorm_1p_weight, qwen35_rmsnorm_1p_scale, rms_norm_qwen35_1p,
-    rotate_chordal_submerged,
+    apply_qwen35_rmsnorm_1p_weight, qwen35_rmsnorm_1p_scale, read_activation_sidecar,
+    rms_norm_qwen35_1p, rotate_chordal_submerged, write_f64_activation_sidecar,
+    write_f64_row_matrices_sidecar,
 };
 pub use solvers::clarabel_ternary::{CursorPolarity, TernaryPolarity};
 pub use solvers::deltanet_control::{DeltaNetControlAudit, DeltaNetControlAuditKind};

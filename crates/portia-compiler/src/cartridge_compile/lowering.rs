@@ -11,7 +11,6 @@ use crate::numerics::normalize_unit_vec;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson};
 use anyhow::{bail, Context, Result};
 use portia_core::{CartridgeBank, MountPolicy, TableSchema};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -57,13 +56,12 @@ pub(crate) fn compile_cartridge_with_governance(
     }
 
     let resolved_target_dirs = compiled.resolved_target_dirs;
-    let capture_sha256 = format!("{:x}", Sha256::digest(prep.raw_json.as_bytes()));
     let mut cartridge = compiled.manifest;
     cartridge.mode_grammars = BTreeMap::new();
     cartridge.header = Some(WireCartridgeHeader {
         model_family: prep.model_family.clone(),
         checkpoint_revision: prep.checkpoint_revision.clone(),
-        capture_sha256: Some(capture_sha256),
+        capture_sha256: Some(prep.capture_sha256.clone()),
     });
     cartridge.model_id = Some(prep.model_family.clone());
     cartridge

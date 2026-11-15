@@ -108,6 +108,7 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
     let layer_idx = LayerIndex::new(LAYER);
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        activations_safetensors: None,
         activations: BTreeMap::from([(layer_idx, rows)]),
         residuals: Some(BTreeMap::from([(layer_idx, residuals)])),
         row_states: None,

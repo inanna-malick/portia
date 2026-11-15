@@ -38,9 +38,10 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_compiler::model_identity::normalize_model_identifier;
 use portia_compiler::{
-    find_latest_hf_snapshot, CheckpointGeometryOptions, Qwen35CheckpointConfig,
+    find_latest_hf_snapshot, write_f64_row_matrices_sidecar, CheckpointGeometryOptions,
+    Qwen35CheckpointConfig,
 };
-use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
+use portia_core::{CartridgeBank, Mode, MountPolicy};
 use portia_runtime::StdioQwenWorkerClient;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -246,11 +247,29 @@ pub fn run_oracle_capture_harvest(
     )
     .with_context(|| format!("failed extracting pure-Rust checkpoint geometry from {checkpoint_dir:?}"))?;
 
-    let layer_idx = LayerIndex::new(resolved_layer);
+    let out_file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid oracle capture output_path {output_path:?}: missing filename")
+        })?;
+    let sidecar_file_name = format!("{out_file_name}.activations.safetensors");
+    let sidecar_path = output_path.with_file_name(&sidecar_file_name);
+    write_f64_row_matrices_sidecar(
+        &sidecar_path,
+        &BTreeMap::from([
+            (format!("activations.{resolved_layer}"), harvester.pre_rows.as_slice()),
+            (format!("residuals.{resolved_layer}"), harvester.res_rows.as_slice()),
+        ]),
+    )
+    .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
+
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
-        activations: BTreeMap::from([(layer_idx, harvester.pre_rows)]),
-        residuals: Some(BTreeMap::from([(layer_idx, harvester.res_rows)])),
+        activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
+        activations: BTreeMap::new(),
+        residuals: None,
         row_states: None,
         obligations: Some(obligations),
         mode_target_vectors: None,

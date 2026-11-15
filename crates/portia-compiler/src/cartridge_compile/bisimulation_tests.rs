@@ -96,6 +96,7 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
 
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        activations_safetensors: None,
         model_family: Some("Qwen/Qwen3.5-0.8B".to_string()),
         checkpoint_revision: None,
         base_intermediate_size: Some(64),

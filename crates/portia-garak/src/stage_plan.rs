@@ -6,11 +6,13 @@
 //! They now live only inside [`GarakStagePlan::TwoStage`], and the JSON boundary adapter below
 //! classifies the flat wire keys exactly once.
 
+use crate::sidecar_wire::hydrate_garak_sidecar;
 use crate::specs::{GarakCircuitTopology, GarakGqaLayerSpec, GarakRoleSplit, GarakSolverError};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::path::PathBuf;
 
 /// Calibration inputs of one stance stage.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -82,6 +84,8 @@ impl GarakStagePlan {
 struct StagePlanWire {
     #[serde(default)]
     circuit_topology: GarakCircuitTopology,
+    #[serde(default)]
+    activations_safetensors: Option<PathBuf>,
     splits: Vec<GarakRoleSplit>,
     #[serde(default)]
     x_lang_nuisance: Option<Vec<Vec<f64>>>,
@@ -103,7 +107,32 @@ fn invalid(name: &str, reason: String) -> GarakSolverError {
 impl TryFrom<StagePlanWire> for GarakStagePlan {
     type Error = GarakSolverError;
 
-    fn try_from(wire: StagePlanWire) -> Result<Self, Self::Error> {
+    fn try_from(mut wire: StagePlanWire) -> Result<Self, Self::Error> {
+        if let Some(ref sidecar_path) = wire.activations_safetensors {
+            hydrate_garak_sidecar(
+                sidecar_path,
+                &mut wire.splits,
+                &mut wire.x_lang_nuisance,
+                &mut wire.upstream_splits,
+                &mut wire.upstream_x_lang_nuisance,
+            )?;
+        }
+        for (i, sp) in wire.splits.iter().enumerate() {
+            if sp.x.is_empty() {
+                return Err(invalid(
+                    &format!("splits[{i}].x"),
+                    format!("split `{}` has empty `x` activation rows", sp.name),
+                ));
+            }
+        }
+        for (i, sp) in wire.upstream_splits.iter().enumerate() {
+            if sp.x.is_empty() {
+                return Err(invalid(
+                    &format!("upstream_splits[{i}].x"),
+                    format!("upstream split `{}` has empty `x` activation rows", sp.name),
+                ));
+            }
+        }
         if wire.x_lang_nuisance.as_ref().is_some_and(Vec::is_empty) {
             return Err(invalid(
                 "x_lang_nuisance",

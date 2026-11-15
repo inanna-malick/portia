@@ -21,7 +21,7 @@ use std::path::Path;
 const DEFAULT_TRUNK_WIDENING: usize = 2;
 
 pub(crate) struct PreparedV2CompileSpec {
-    pub raw_json: String,
+    pub capture_sha256: String,
     pub capture: TensorPipeCaptureResponse,
     pub hidden_dim: usize,
     pub model_family: String,
@@ -52,8 +52,10 @@ pub(crate) fn prepare_v2_compile_inputs(
 ) -> Result<PreparedV2CompileSpec> {
     let raw_json =
         std::fs::read_to_string(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
-    let spec: CompileCartridgeInputSpec =
+    let mut spec: CompileCartridgeInputSpec =
         serde_json::from_str(&raw_json).with_context(|| format!("failed to parse {input_json:?}"))?;
+    super::sidecar_hydration::hydrate_sql_sidecar_if_present(&mut spec, input_json)?;
+    let capture_sha256 = super::sidecar_hydration::compute_canonical_capture_sha256(&mut spec)?;
 
     let mut eff_gov = governance.clone();
     for c in &spec.steward_columns {
@@ -89,6 +91,7 @@ pub(crate) fn prepare_v2_compile_inputs(
     };
 
     let d = capture.infer_hidden_dim()?;
+    super::sidecar_hydration::validate_hydrated_capture_dimensions(&spec, d, input_json)?;
     let def = DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE;
     if spec.base_intermediate_size.is_none() && def < DEFAULT_TRUNK_WIDENING * d {
         bail!(
@@ -221,7 +224,7 @@ pub(crate) fn prepare_v2_compile_inputs(
     }
 
     Ok(PreparedV2CompileSpec {
-        raw_json,
+        capture_sha256,
         capture,
         hidden_dim: d,
         model_family: spec

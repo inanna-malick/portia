@@ -7,7 +7,7 @@
 //! nullspace polish, and emits a certified [`GarakShamC1Audit`].
 
 use crate::specs::{
-    GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError, DEFAULT_GARAK_MAX_BG_LEAKAGE,
+    GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError,
 };
 use crate::ActiveFamilySet;
 pub use crate::v2_concolic::bus_sham_audit::compile_and_audit_sham_c1_request;
@@ -68,11 +68,10 @@ pub struct GarakShamC1Audit {
 }
 
 /// Standalone CLI JSON envelope for generating and Cold-Seam-Auditing `sham_c1`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GarakShamC1Request {
     pub reference_manifest: WireCartridgeManifestJson,
     pub replay_slots: Vec<GarakSlotReplayMeta>,
-    #[serde(default = "default_sham_seed")]
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_layer_idx: Option<usize>,
@@ -86,12 +85,8 @@ pub struct GarakShamC1Request {
     pub upstream_x_lang_nuisance: Option<Vec<Vec<f64>>>,
     #[serde(default, rename = "active_rule_mask", skip_serializing_if = "Option::is_none")]
     pub active_families: Option<ActiveFamilySet>,
-    #[serde(default = "default_sham_max_bg_leakage")]
     pub max_bg_rss_leakage: f64,
 }
-
-const fn default_sham_seed() -> u64 { DEFAULT_SHAM_C1_SEED }
-const fn default_sham_max_bg_leakage() -> f64 { DEFAULT_GARAK_MAX_BG_LEAKAGE }
 
 struct SplitMix64 {
     state: u64,

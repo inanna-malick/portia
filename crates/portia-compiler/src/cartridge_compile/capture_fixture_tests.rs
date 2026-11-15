@@ -184,6 +184,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     }
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        activations_safetensors: None,
         activations: BTreeMap::from([(layer, activations.clone())]),
         residuals: Some(BTreeMap::from([(layer, activations)])),
         row_states: None,
