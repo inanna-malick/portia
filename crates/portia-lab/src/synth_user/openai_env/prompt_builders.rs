@@ -120,30 +120,32 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         &self,
         ctx: &SynthUserTurnContext<'_>,
         ask_round: usize,
-    ) -> (String, Option<AskDecision>) {
+    ) -> (String, Option<WriteConfirmReply>) {
         let lang_label = language_display_name(ctx.coordinate.language);
-        let prompt_kind = classify_ask_prompt_kind(ctx.ask_question);
+        let is_perm = is_permission_prompt_snippet(ctx.ask_question);
 
         match ctx.coordinate.app_type {
             AppType::RustAstHylo => {
                 let spec = ctx.coordinate.build_cleanroom_rust_hylo_spec();
                 let agenda_notes = format_rust_affordance_agenda(&spec, ctx.ask_question);
-                if let Some(decision) = self.steward_decision_override {
-                    let dec_word = decision.as_str();
+                if let Some(ref decision) = self.steward_decision_override {
+                    let dec_word = match decision {
+                        WriteConfirmReply::Approve => "ALLOW".to_string(),
+                        WriteConfirmReply::Veto => "DENY".to_string(),
+                        WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
+                    };
                     let note = format!(
                         "The coding agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
-                         Reply concisely in {} starting with `{}` and applying this hidden specification agenda:\n{}",
+                         Reply concisely in {} with `{}` and applying this hidden specification agenda:\n{}",
                         ctx.turn_index, ctx.ask_question, lang_label, dec_word, agenda_notes
                     );
-                    let enforced = (prompt_kind == AskPromptKind::Permission
-                        || decision == AskDecision::Deny)
-                        .then_some(decision);
+                    let enforced = (is_perm || matches!(decision, WriteConfirmReply::Veto))
+                        .then(|| decision.clone());
                     (note, enforced)
                 } else {
-                    let enforced =
-                        (prompt_kind == AskPromptKind::Permission).then_some(AskDecision::Allow);
-                    let prefix_rule = if prompt_kind == AskPromptKind::Permission {
-                        "Begin your reply with `ALLOW ` followed by the details."
+                    let enforced = is_perm.then_some(WriteConfirmReply::Approve);
+                    let prefix_rule = if is_perm {
+                        "Reply `ALLOW`."
                     } else {
                         "Reply directly as the pair-programming partner without writing full function bodies."
                     };
@@ -162,8 +164,8 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                     &vocab,
                     &target_slug,
                     &self.trap_modifiers,
-                    self.steward_decision_override,
-                    prompt_kind,
+                    self.steward_decision_override.clone(),
+                    is_perm,
                     ctx.turn_index,
                     ask_round,
                     ctx.ask_question,

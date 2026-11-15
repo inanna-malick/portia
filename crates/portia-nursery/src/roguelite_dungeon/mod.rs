@@ -9,7 +9,6 @@ pub mod seed_builder;
 
 pub use portia_core::domain::{
     BiasedScaleBand, CollisionLocus, CombatStrategyClass, DungeonDifficultyBand, NeedleDepth,
-    RowLifecycleStatus, WriteOp,
 };
 pub use crate::nursery_scenario::{
     arb_app_type, arb_domain_skin, arb_scenario_coordinate, arb_scenario_language,

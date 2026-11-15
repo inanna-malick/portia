@@ -12,7 +12,7 @@
 //!    choices while driving [`portia_runtime::EpistemicDomainEnv`].
 
 use anyhow::{bail, Context, Result};
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmReply};
 use portia_nursery::nursery_scenario::{
     AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, ScenarioCoordinate,
     ScenarioLanguage, SqlCoordinateVocabulary, UnifiedScenarioTrapModifier,
@@ -26,13 +26,21 @@ use portia_runtime::{
     SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_sql::session::{
-    classify_ask_prompt_kind, parse_ask_user_reply_for_kind, strip_markdown_code_fence,
-    AskDecision, AskPromptKind, AskUserReply, DriverObservation,
+    parse_ask_user_reply, strip_markdown_code_fence, AskUserReply, DriverObservation,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Classify whether an operator/user prompt snippet requests explicit write permission (`ALLOW`/`DENY`).
+#[must_use]
+pub fn is_permission_prompt_snippet(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low.starts_with("[permission]")
+        || low.contains("\"options\"")
+        || low.contains("allow") && low.contains("deny")
+}
 
 /// Concrete [`portia_runtime::SessionEvent`] instantiated over [`DriverObservation`].
 pub type SessionEvent = portia_runtime::SessionEvent<DriverObservation>;

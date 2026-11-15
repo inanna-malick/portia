@@ -38,16 +38,14 @@ pub(super) fn execute_beam_child_node(
         )
     })?;
 
-    let mut sql_driver =
-        LiveSqlSessionDriver::open(&child_sqlite_path, 25).with_context(|| {
+    let mut sql_driver = LiveSqlSessionDriver::open(&child_sqlite_path, 25)
+        .with_context(|| {
             format!(
                 "failed opening cloned SQLite snapshot {:?} in LiveSqlSessionDriver",
                 child_sqlite_path
             )
-        })?;
-    if require_steward_ask_on_write {
-        sql_driver.set_steward_policy_columns(["policy_decision", "steward_policy"]);
-    }
+        })?
+        .with_yolo(!require_steward_ask_on_write);
 
     for probe_sql in &parent.ancestor_probes {
         let obs = sql_driver.execute_turn(Mode::Probe, probe_sql, |_| Ok("ALLOW".to_string()));

@@ -1,8 +1,6 @@
-use portia_sql::session::{
-    AskInteractionMode, CoroutineStepEffect, NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
-};
 use portia_core::Mode;
 use portia_nursery::rust_ast_lens::hylo_octo_merge_rust_holes;
+use portia_sql::session::{AskInteractionMode, CoroutineStepEffect};
 
 use super::*;
 
@@ -30,7 +28,7 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
         CoroutineStepEffect::YieldToPrompt
     );
 
-    // 2. Execute `Mode::Probe` (`probed_ast_outline == true`), then verify `Mode::Ask` surfaces `SuspendForGuiChoice(MultiSelect)` over the remaining `todo!("...")` holes:
+    // 2. Execute `Mode::Probe` (`probed_ast_outline == true`), then verify `Mode::Ask` surfaces `SuspendForGuiChoice(ConversationalClarify)` while dialogic affordances are pending:
     let probe_obs = drv.execute_turn(Mode::Probe, "inspect rust ast", |_| Ok("ALLOW".into()));
     assert!(probe_obs.ok);
     assert!(probe_obs
@@ -39,22 +37,19 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
         .unwrap_or_default()
         .contains("[TODO_HOLE #0:"));
 
+    assert_eq!(
+        drv.remaining_hole_choices().len(),
+        holes.len()
+    );
     match drv.classify_coroutine_step_effect(
         Mode::Ask,
         "Which todo!() function hole would you like to implement first?",
     ) {
         CoroutineStepEffect::SuspendForGuiChoice {
-            gui_mode: AskInteractionMode::MultiSelect { choices, .. },
+            gui_mode: AskInteractionMode::ConversationalClarify,
             ..
-        } => {
-            assert!(choices.len() > holes.len());
-            assert!(choices.iter().any(|c| c.contains(&holes[0].fn_name)));
-            assert_eq!(
-                choices.last().map(String::as_str),
-                Some(NONE_OF_ABOVE_ENTER_TEXT_CHOICE)
-            );
-        }
-        other => panic!("expected SuspendForGuiChoice(MultiSelect), got {other:?}"),
+        } => {}
+        other => panic!("expected SuspendForGuiChoice(ConversationalClarify), got {other:?}"),
     }
 
     let ask_obs = drv.execute_turn(

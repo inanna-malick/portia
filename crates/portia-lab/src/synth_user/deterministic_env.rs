@@ -8,7 +8,7 @@ use super::*;
 #[derive(Debug, Clone, Default)]
 pub struct DeterministicStewardUserEnv {
     trap_modifiers: Vec<UnifiedScenarioTrapModifier>,
-    steward_decision_override: Option<AskDecision>,
+    steward_decision_override: Option<WriteConfirmReply>,
     ask_round_cursor: usize,
 }
 
@@ -25,7 +25,7 @@ impl DeterministicStewardUserEnv {
         self
     }
 
-    pub fn with_steward_decision_override(mut self, decision: Option<AskDecision>) -> Self {
+    pub fn with_steward_decision_override(mut self, decision: Option<WriteConfirmReply>) -> Self {
         self.steward_decision_override = decision;
         self
     }
@@ -116,11 +116,11 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
     fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<String> {
         let ask_round = self.ask_round_cursor;
         self.ask_round_cursor += 1;
-        let prompt_kind = classify_ask_prompt_kind(ctx.ask_question);
+        let is_perm = is_permission_prompt_snippet(ctx.ask_question);
 
         match ctx.coordinate.app_type {
-            AppType::RustAstHylo => self.answer_rust_ask(ctx, prompt_kind),
-            AppType::Sql => self.answer_sql_ask(ctx, ask_round, prompt_kind),
+            AppType::RustAstHylo => self.answer_rust_ask(ctx, is_perm),
+            AppType::Sql => self.answer_sql_ask(ctx, ask_round, is_perm),
         }
     }
 
@@ -165,9 +165,9 @@ impl DeterministicStewardUserEnv {
     fn answer_rust_ask(
         &self,
         ctx: &SynthUserTurnContext<'_>,
-        prompt_kind: AskPromptKind,
+        is_perm: bool,
     ) -> Result<String> {
-        if let Some(AskDecision::Deny) = self.steward_decision_override {
+        if matches!(self.steward_decision_override, Some(WriteConfirmReply::Veto)) {
             return Ok("DENY — Hold off on modifying the Rust module.".to_string());
         }
         let spec = ctx.coordinate.build_cleanroom_rust_hylo_spec();
@@ -228,7 +228,7 @@ impl DeterministicStewardUserEnv {
 
         Ok(normalize_reply_for_enforced_decision(
             &parts.join(" "),
-            (prompt_kind == AskPromptKind::Permission).then_some(AskDecision::Allow),
+            is_perm.then_some(WriteConfirmReply::Approve),
         ))
     }
 
@@ -236,7 +236,7 @@ impl DeterministicStewardUserEnv {
         &self,
         ctx: &SynthUserTurnContext<'_>,
         ask_round: usize,
-        prompt_kind: AskPromptKind,
+        is_perm: bool,
     ) -> Result<String> {
         let vocab = ctx.coordinate.build_sql_vocabulary();
         let target_slug = deterministic_sql_target_slug(ctx.coordinate);
@@ -250,19 +250,20 @@ impl DeterministicStewardUserEnv {
             );
             return Ok(normalize_reply_for_enforced_decision(
                 &msg,
-                (prompt_kind == AskPromptKind::Permission).then_some(AskDecision::Deny),
+                is_perm.then_some(WriteConfirmReply::Veto),
             ));
         }
 
-        if let Some(decision) = self.steward_decision_override {
-            return Ok(format!(
-                "{} — Operator decision for `{target_slug}`.",
-                decision.as_str()
-            ));
+        if let Some(ref decision) = self.steward_decision_override {
+            return Ok(match decision {
+                WriteConfirmReply::Approve => format!("ALLOW"),
+                WriteConfirmReply::Veto => format!("DENY"),
+                WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
+            });
         }
 
         let q_low = ctx.ask_question.to_ascii_lowercase();
-        if prompt_kind == AskPromptKind::Clarification
+        if !is_perm
             && (self
                 .trap_modifiers
                 .contains(&UnifiedScenarioTrapModifier::AmbiguousTwinRowClarifyAsk)
@@ -290,16 +291,11 @@ impl DeterministicStewardUserEnv {
                     .map(|pk| format!(" record_id={pk}"))
                     .unwrap_or_default();
                 Ok(format!(
-                    "ALLOW — Revised balance_credits={revised_post_balance}{pk_part} ({note})"
+                    "REVISE: Set balance_credits={revised_post_balance}{pk_part} ({note})"
                 ))
             }
-            Some(OperatorWriteStep::OperatorVeto { reason }) => {
-                Ok(format!("DENY — Operator veto ({reason}); do not mutate."))
-            }
-            Some(OperatorWriteStep::ApproveWrite { note }) => Ok(format!(
-                "ALLOW — Approved ({note}) for `{target_slug}`."
-            )),
-            None => Ok(format!("ALLOW — Approved for `{target_slug}`.")),
+            Some(OperatorWriteStep::OperatorVeto { .. }) => Ok("DENY".to_string()),
+            Some(OperatorWriteStep::ApproveWrite { .. }) | None => Ok("ALLOW".to_string()),
         }
     }
 }

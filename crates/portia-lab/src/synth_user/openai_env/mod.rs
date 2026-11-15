@@ -33,7 +33,7 @@ pub struct OpenAiChatSynthUserEnv<T: ChatCompletionTransport> {
     temperature: f64,
     max_completion_tokens: usize,
     trap_modifiers: Vec<UnifiedScenarioTrapModifier>,
-    steward_decision_override: Option<AskDecision>,
+    steward_decision_override: Option<WriteConfirmReply>,
     history: Vec<ChatMessage>,
     ask_round_cursor: usize,
 }
@@ -83,8 +83,8 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         self
     }
 
-    /// Override binary Steward `ALLOW`/`DENY` permission decisions during `[MODE: ASK]`.
-    pub fn with_steward_decision_override(mut self, decision: Option<AskDecision>) -> Self {
+    /// Override operator `WriteConfirmReply` decisions during simulated interaction.
+    pub fn with_steward_decision_override(mut self, decision: Option<WriteConfirmReply>) -> Self {
         self.steward_decision_override = decision;
         self
     }

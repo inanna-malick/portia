@@ -213,10 +213,9 @@ pub(in crate::synth_user) fn deterministic_three_stance_fallback(
                 .split_once(" -> [MODE:")
                 .map_or(after_ask, |(head, _)| head)
                 .trim();
-            ask_snippet.is_empty()
-                || classify_ask_prompt_kind(ask_snippet) == AskPromptKind::Permission
+            ask_snippet.is_empty() || is_permission_prompt_snippet(ask_snippet)
         } else {
-            classify_ask_prompt_kind(turn_note) == AskPromptKind::Permission
+            is_permission_prompt_snippet(turn_note)
         };
         if asked_permission {
             ThreeStanceUserCandidates {

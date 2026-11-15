@@ -5,7 +5,7 @@
 use super::matrix_scripts::normalize_sql;
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, StewardAuthState};
+use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState};
 use portia_nursery::sql_matrix::{FinalStatus, TraceMode, WriteApproval};
 use portia_runtime::{
     EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk, SessionEvent, TurnStepDisposition,
@@ -145,8 +145,8 @@ impl EpistemicDomainEnv for MatrixSqlEnv {
         self.driver.state_version()
     }
 
-    fn steward_auth(&self) -> StewardAuthState {
-        self.driver.steward_auth()
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        self.driver.write_confirm_state()
     }
 
     fn legal_modes(&self) -> Result<LegalModeSet> {

@@ -13,8 +13,8 @@ mod tests;
 pub use hylo_fanout::{HyloFanoutExecutionReceipt, HyloLeafExecutionRecord};
 
 use anyhow::{bail, Context, Result};
+use portia_core::WriteConfirmState;
 use portia_sql::session::TableName;
-use portia_core::StewardAuthState;
 use portia_nursery::nursery_scenario::{
     AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, HyloCartridgeLevel,
     HyloCartridgePhase, RustHyloPipelineStage, RustTodoHoleSpec, ScenarioCoordinate,
@@ -75,7 +75,7 @@ pub struct LiveRustAstDailyDriver {
     pub(super) fn_versions: BTreeMap<TableName, u64>,
     pub(super) task_reads_executed: u64,
     pub(super) task_writes_committed: u64,
-    pub(super) steward_auth: StewardAuthState,
+    pub(super) write_confirm: WriteConfirmState,
     pub(super) last_turn_outcome: Option<RustAstTurnOutcome>,
 }
 
@@ -98,7 +98,7 @@ impl LiveRustAstDailyDriver {
             fn_versions,
             task_reads_executed: 0,
             task_writes_committed: 0,
-            steward_auth: StewardAuthState::NotRequired,
+            write_confirm: WriteConfirmState::Ready,
             last_turn_outcome: None,
         })
     }
@@ -205,11 +205,11 @@ impl LiveRustAstDailyDriver {
     pub fn begin_new_task(&mut self) {
         self.task_reads_executed = 0;
         self.task_writes_committed = 0;
-        self.steward_auth = StewardAuthState::NotRequired;
+        self.write_confirm = WriteConfirmState::Ready;
     }
 
-    pub const fn steward_auth(&self) -> StewardAuthState {
-        self.steward_auth
+    pub const fn write_confirm_state(&self) -> WriteConfirmState {
+        self.write_confirm
     }
 
     /// Current live Rust source code (including all spliced `todo!("...")` holes so far).

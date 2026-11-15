@@ -3,13 +3,11 @@
 
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 use portia_nursery::rust_ast_lens::RustAstHoleGrammarCartridge;
 use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
 use portia_sql::session::{
-    classify_ask_prompt_kind, ensure_none_of_above_escape_choice, extract_ask_interaction_mode,
-    AskInteractionMode, AskPromptKind, CoroutineStepEffect, DriverObservation,
-    NONE_OF_ABOVE_ENTER_TEXT_CHOICE,
+    extract_ask_interaction_mode, AskInteractionMode, CoroutineStepEffect, DriverObservation,
 };
 
 use super::LiveRustAstDailyDriver;
@@ -34,29 +32,7 @@ impl LiveRustAstDailyDriver {
     /// Determine the [`AskInteractionMode`] for `question` purely from AST session state and
     /// structured JSON widget syntax (`∀prompt`: zero `user_prompt` or `plan` peeking).
     pub fn classify_ask_interaction_mode(&self, question: &str) -> AskInteractionMode {
-        if let Some(mode) = extract_ask_interaction_mode(question) {
-            return mode;
-        }
-        if self.steward_auth.requires_ask()
-            || classify_ask_prompt_kind(question) == AskPromptKind::Permission
-        {
-            return AskInteractionMode::StewardPermissionChoice {
-                question: question.trim().to_string(),
-                choices: vec![
-                    "ALLOW — Approve Rust AST operation / ecosystem crate".to_string(),
-                    "DENY  — Reject and cancel operation".to_string(),
-                    NONE_OF_ABOVE_ENTER_TEXT_CHOICE.to_string(),
-                ],
-            };
-        }
-        let hole_choices = self.remaining_hole_choices();
-        if self.session.probed_ast_outline && hole_choices.len() >= 2 {
-            return AskInteractionMode::MultiSelect {
-                question: question.trim().to_string(),
-                choices: ensure_none_of_above_escape_choice(hole_choices),
-            };
-        }
-        AskInteractionMode::ConversationalClarify
+        extract_ask_interaction_mode(question).unwrap_or(AskInteractionMode::ConversationalClarify)
     }
 
     /// Classify a completed turn into its [`CoroutineStepEffect`] (`AutoContinueDb`,
@@ -68,14 +44,22 @@ impl LiveRustAstDailyDriver {
             Mode::Ask => {
                 let gui_mode = self.classify_ask_interaction_mode(payload);
                 match gui_mode {
-                    AskInteractionMode::StewardPermissionChoice { .. }
-                    | AskInteractionMode::MultiSelect { .. } => {
+                    AskInteractionMode::WriteSqlConfirm { .. } => {
                         CoroutineStepEffect::SuspendForGuiChoice {
                             lead_in_prose: payload.trim().to_string(),
                             gui_mode,
                         }
                     }
-                    AskInteractionMode::ConversationalClarify => CoroutineStepEffect::YieldToPrompt,
+                    AskInteractionMode::ConversationalClarify => {
+                        if self.session.probed_ast_outline && self.has_pending_dialogic_affordances() {
+                            CoroutineStepEffect::SuspendForGuiChoice {
+                                lead_in_prose: payload.trim().to_string(),
+                                gui_mode: AskInteractionMode::ConversationalClarify,
+                            }
+                        } else {
+                            CoroutineStepEffect::YieldToPrompt
+                        }
+                    }
                 }
             }
         }
@@ -100,8 +84,8 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
         self.ast_version
     }
 
-    fn steward_auth(&self) -> StewardAuthState {
-        self.steward_auth
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        self.write_confirm
     }
 
     fn legal_modes(&self) -> Result<portia_core::LegalModeSet> {
@@ -162,7 +146,7 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
             0,
             None,
             None,
-            self.steward_auth,
+            self.write_confirm,
         )
         .with_chat_continuation(true)
     }

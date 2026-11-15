@@ -18,8 +18,8 @@ mod tests;
 
 pub use portia_core::domain::{
     sample_biased_three_band_u64, BiasedScaleBand, CollisionLocus, CombatStrategyClass,
-    DungeonDifficultyBand, NeedleDepth, NeedleDepthBand, RowLifecycleStatus, WriteOp,
-    BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT, SWEET_SPOT_WEIGHT,
+    DungeonDifficultyBand, NeedleDepth, NeedleDepthBand, BOSS_FLOOR_WEIGHT, DEEP_DUNGEON_WEIGHT,
+    SWEET_SPOT_WEIGHT,
 };
 
 pub use cliff_sweep::{

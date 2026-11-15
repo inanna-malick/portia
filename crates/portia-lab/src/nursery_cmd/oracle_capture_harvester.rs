@@ -11,8 +11,8 @@ use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
 use portia_runtime::{
-    drive_teacher_forced_or_on_policy_capture_turn, CalibrationPlanMode, CaptureBoundary,
-    CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
+    drive_teacher_forced_or_on_policy_capture_turn, CalibrationHistoryEntry, CalibrationPlanMode,
+    CaptureBoundary, CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
 };
 use portia_sql::session::{
     format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, ObservationWireChunk,
@@ -177,6 +177,55 @@ fn extract_layer_pair(
     Ok((state.pre_mlp.clone(), residual))
 }
 
+fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHistoryEntry>> {
+    validate_alternating_chatml_roles(prefix_wire)?;
+    let Some(without_final_end) = prefix_wire.strip_suffix("<|im_end|>\n") else {
+        bail!("calibration prefix_wire must end with `<|im_end|>\\n`");
+    };
+    let mut entries = Vec::new();
+    for raw_block in without_final_end.split("<|im_end|>\n") {
+        if let Some(user_body) = raw_block.strip_prefix("<|im_start|>user\n") {
+            if user_body.starts_with("<tool_response>\n")
+                && user_body.ends_with("\n</tool_response>")
+            {
+                let full_obs = format!("{raw_block}<|im_end|>\n");
+                entries.push(CalibrationHistoryEntry::ToolObs(
+                    ObservationWireChunk::normalize(&full_obs, Mode::Read),
+                ));
+            } else {
+                entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
+            }
+        } else if let Some(asst_body) = raw_block.strip_prefix("<|im_start|>assistant\n<think>\n[MODE: ") {
+            let (mode_str, after_mode) = asst_body
+                .split_once("]\nPlan:")
+                .ok_or_else(|| anyhow::anyhow!("malformed assistant header in calibration history"))?;
+            let mode: Mode = mode_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("unknown Mode {mode_str:?} in calibration history"))?;
+            let (plan_raw, after_think) = after_mode
+                .split_once("\n</think>\n")
+                .ok_or_else(|| anyhow::anyhow!("missing `</think>` in calibration history"))?;
+            let plan = plan_raw.strip_prefix(' ').unwrap_or(plan_raw).to_string();
+            let route = mode.route_tag();
+            let open_prefix = format!("{}\n", route.open_tag());
+            let close_suffix = format!("\n{}", route.close_tag());
+            let payload = after_think
+                .strip_prefix(&open_prefix)
+                .and_then(|s| s.strip_suffix(&close_suffix))
+                .ok_or_else(|| anyhow::anyhow!("malformed payload tags for {mode:?} in calibration history"))?
+                .to_string();
+            entries.push(CalibrationHistoryEntry::AssistantTurn {
+                mode,
+                plan,
+                payload,
+            });
+        } else {
+            bail!("unrecognized ChatML block in calibration history: {raw_block:?}");
+        }
+    }
+    Ok(entries)
+}
+
 pub(super) struct OnPolicyOracleHarvester<'a> {
     pub(super) worker: &'a mut StdioQwenWorkerClient,
     pub(super) target_layer: usize,
@@ -228,7 +277,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         rule: OracleRule,
         payload_body: &str,
     ) -> Result<(String, String)> {
-        validate_alternating_chatml_roles(prefix_wire)
+        let history = parse_chatml_history_entries(prefix_wire)
             .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
         let oracle_mode = rule.expected_mode();
         if matches!(oracle_mode, Mode::Result | Mode::Abstain) {
@@ -240,7 +289,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let turn_cap = drive_teacher_forced_or_on_policy_capture_turn(
             self.worker,
             turn_idx,
-            prefix_wire,
+            &history,
             oracle_mode,
             CalibrationPlanMode::OnPolicy {
                 max_plan_tokens: self.max_plan_tokens,
@@ -251,6 +300,10 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             &capture_req,
         )
         .with_context(|| format!("failed dumb-tensor calibration capture for {rule}"))?;
+        anyhow::ensure!(
+            turn_cap.full_turn_wire.starts_with(prefix_wire),
+            "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
+        );
 
         let (pre_mlp, residual) = extract_layer_pair(
             &turn_cap.router_decision_layers,

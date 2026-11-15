@@ -2,13 +2,13 @@
 //! for [`LiveRustAstDailyDriver`].
 
 use anyhow::Result;
-use portia_sql::session::{
-    parse_ask_user_reply_for_kind, AskDecision, AskPromptKind, AskUserReply, AstOperation,
-    DriverObservation, ObservationOperation, TableName,
-};
 use portia_core::relay::TypedTurnAction;
-use portia_core::Mode;
+use portia_core::{Mode, WriteConfirmReply, WriteConfirmState};
 use portia_nursery::rust_ast_lens::UnifiedRustAstScenarioSession;
+use portia_sql::session::{
+    parse_ask_user_reply, AskUserReply, AstOperation, DriverObservation, ObservationOperation,
+    TableName,
+};
 
 use super::LiveRustAstDailyDriver;
 
@@ -27,7 +27,7 @@ impl LiveRustAstDailyDriver {
             TypedTurnAction::WriteMutation { sql } => {
                 self.execute_turn(Mode::Write, sql, ask_callback)
             }
-            TypedTurnAction::AskSteward { question } => {
+            TypedTurnAction::AskUser { question } => {
                 self.execute_turn(Mode::Ask, question, ask_callback)
             }
             TypedTurnAction::SubmitResult { report_json } => {
@@ -67,7 +67,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         cols,
                         rows,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_message(Some(outline))
                     .with_operation(op)
@@ -84,7 +84,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         err,
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_columns_and_rows(cols, vec![])
                 }
@@ -108,7 +108,7 @@ impl LiveRustAstDailyDriver {
                         cols,
                         rows,
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_message(Some(window))
                 } else {
@@ -124,7 +124,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         err,
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_columns_and_rows(cols, vec![])
                 }
@@ -142,20 +142,13 @@ impl LiveRustAstDailyDriver {
                             self.fn_versions.clone(),
                             e.to_string(),
                             op,
-                            self.steward_auth,
+                            self.write_confirm,
                         );
                     }
                 };
-                let parsed_decision =
-                    parse_ask_user_reply_for_kind(AskPromptKind::Permission, &user_reply).ok();
-                if let Some(AskUserReply::Decision {
-                    decision: AskDecision::Deny,
-                    raw_reply,
-                }) = parsed_decision
-                {
-                    self.steward_auth = self
-                        .steward_auth
-                        .record_decision(portia_core::StewardDecision::Deny);
+                if matches!(WriteConfirmReply::parse(&user_reply), Ok(WriteConfirmReply::Veto)) {
+                    self.write_confirm = WriteConfirmState::OperatorVetoed;
+                    let raw_reply = user_reply.trim().to_string();
                     return DriverObservation::ok_ask(
                         event_id,
                         self.ast_version,
@@ -166,25 +159,11 @@ impl LiveRustAstDailyDriver {
                             serde_json::Value::String("DENIED".to_string()),
                         ]],
                         0,
-                        Some(raw_reply.clone()),
-                        Some(AskUserReply::Decision {
-                            decision: AskDecision::Deny,
-                            raw_reply,
-                        }),
-                        self.steward_auth,
+                        Some(raw_reply),
+                        Some(AskUserReply::WriteVetoed),
+                        self.write_confirm,
                     )
                     .with_operation(op);
-                }
-                if matches!(
-                    parsed_decision,
-                    Some(AskUserReply::Decision {
-                        decision: AskDecision::Allow,
-                        ..
-                    })
-                ) {
-                    self.steward_auth = self
-                        .steward_auth
-                        .record_decision(portia_core::StewardDecision::Allow);
                 }
                 let outcome = if self.is_live_workspace_file {
                     self.session.record_live_user_clarification(question)
@@ -202,11 +181,11 @@ impl LiveRustAstDailyDriver {
                 } else {
                     format!("{} ({})", user_reply.trim(), sim_msg)
                 };
-                let parsed_ask =
-                    parse_ask_user_reply_for_kind(AskPromptKind::Permission, &user_reply)
-                        .unwrap_or_else(|_| AskUserReply::Clarification {
-                            clarification: combined_reply.clone(),
-                        });
+                let parsed_ask = parse_ask_user_reply(&combined_reply).unwrap_or(
+                    AskUserReply::Clarification {
+                        clarification: combined_reply.clone(),
+                    },
+                );
                 DriverObservation::ok_ask(
                     event_id,
                     self.ast_version,
@@ -219,7 +198,7 @@ impl LiveRustAstDailyDriver {
                     1,
                     Some(combined_reply),
                     Some(parsed_ask),
-                    self.steward_auth,
+                    self.write_confirm,
                 )
                 .with_operation(op)
             }
@@ -246,7 +225,7 @@ impl LiveRustAstDailyDriver {
                                     path, io_err
                                 ),
                                 op,
-                                self.steward_auth,
+                                self.write_confirm,
                             );
                         }
                     }
@@ -270,7 +249,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         1,
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_columns_and_rows(
                         cols,
@@ -288,7 +267,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         err.unwrap_or_else(|| "AST splice failed".to_string()),
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_columns_and_rows(cols, vec![])
                     .with_message(msg)
@@ -318,7 +297,7 @@ impl LiveRustAstDailyDriver {
                         self.ast_version,
                         self.fn_versions.clone(),
                         msg,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_operation(op)
                 } else {
@@ -329,7 +308,7 @@ impl LiveRustAstDailyDriver {
                         self.fn_versions.clone(),
                         err.unwrap_or_else(|| "AST terminal validation failed".to_string()),
                         op,
-                        self.steward_auth,
+                        self.write_confirm,
                     )
                     .with_message(msg)
                 }

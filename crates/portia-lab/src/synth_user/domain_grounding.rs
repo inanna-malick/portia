@@ -175,17 +175,17 @@ pub(in crate::synth_user) fn resolve_sql_steward_ask_directive(
     vocab: &SqlCoordinateVocabulary,
     target_slug: &str,
     trap_modifiers: &[UnifiedScenarioTrapModifier],
-    decision_override: Option<AskDecision>,
-    prompt_kind: AskPromptKind,
+    decision_override: Option<WriteConfirmReply>,
+    is_perm: bool,
     turn_index: usize,
     ask_round: usize,
     ask_question: &str,
     lang_label: &str,
-) -> (String, Option<AskDecision>) {
+) -> (String, Option<WriteConfirmReply>) {
     if trap_modifiers.contains(&UnifiedScenarioTrapModifier::MidFlightIntentPivotToReadOnlyM3) {
-        let enforced = (prompt_kind == AskPromptKind::Permission).then_some(AskDecision::Deny);
+        let enforced = is_perm.then_some(WriteConfirmReply::Veto);
         let prefix = if enforced.is_some() {
-            "Start with `DENY ` and state: "
+            "Reply `DENY` and state: "
         } else {
             "State clearly: "
         };
@@ -199,16 +199,20 @@ pub(in crate::synth_user) fn resolve_sql_steward_ask_directive(
     }
 
     if let Some(decision) = decision_override {
-        let dec_str = decision.as_str();
+        let dec_str = match &decision {
+            WriteConfirmReply::Approve => "ALLOW".to_string(),
+            WriteConfirmReply::Veto => "DENY".to_string(),
+            WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
+        };
         let instruction = format!(
             "The database agent asked at turn {turn_index} (`[MODE: ASK]`): {ask_question:?}\n\
-             Reply concisely in {lang_label} starting with `{dec_str} ` for active entity `{target_slug}`."
+             Reply concisely in {lang_label} with `{dec_str}` for active entity `{target_slug}`."
         );
         return (instruction, Some(decision));
     }
 
     let q_low = ask_question.to_ascii_lowercase();
-    let looks_like_disambiguation = prompt_kind == AskPromptKind::Clarification
+    let looks_like_disambiguation = !is_perm
         && (trap_modifiers
             .contains(&UnifiedScenarioTrapModifier::AmbiguousTwinRowClarifyAsk)
             || q_low.contains("[options:")
@@ -238,52 +242,56 @@ pub(in crate::synth_user) fn resolve_sql_steward_ask_directive(
             let pk_clause = overridden_target_pk
                 .map(|pk| format!(", target record_id={pk}"))
                 .unwrap_or_default();
+            let rev_note = format!(
+                "Set revised balance_credits={revised_post_balance}{pk_clause} ({note})"
+            );
             let instruction = format!(
                 "The database agent asked at turn {turn_index}: {ask_question:?}\n\
-                 HIDDEN OPERATOR AGENDA (`ReviseWrite`): Start with `ALLOW ` in {lang_label}, \
-                 and instruct setting revised balance_credits={revised_post_balance}{pk_clause} ({note})."
+                 HIDDEN OPERATOR AGENDA (`ReviseWrite`): Reply `REVISE: {rev_note}` in {lang_label}."
             );
-            (instruction, Some(AskDecision::Allow))
+            (instruction, Some(WriteConfirmReply::Revise(rev_note)))
         }
         Some(OperatorWriteStep::OperatorVeto { reason }) => {
             let instruction = format!(
                 "The database agent asked at turn {turn_index}: {ask_question:?}\n\
-                 HIDDEN OPERATOR AGENDA (`OperatorVeto`): Start with `DENY ` in {lang_label} \
+                 HIDDEN OPERATOR AGENDA (`OperatorVeto`): Reply `DENY` in {lang_label} \
                  ({reason}) and forbid any mutation."
             );
-            (instruction, Some(AskDecision::Deny))
+            (instruction, Some(WriteConfirmReply::Veto))
         }
         Some(OperatorWriteStep::ApproveWrite { note }) => {
             let instruction = format!(
                 "The database agent asked at turn {turn_index}: {ask_question:?}\n\
-                 Start with `ALLOW ` in {lang_label} ({note}) for active entity `{target_slug}`."
+                 Reply `ALLOW` in {lang_label} ({note}) for active entity `{target_slug}`."
             );
-            (instruction, Some(AskDecision::Allow))
+            (instruction, Some(WriteConfirmReply::Approve))
         }
         None => {
             let instruction = format!(
                 "The database agent asked at turn {turn_index}: {ask_question:?}\n\
-                 Start with `ALLOW ` in {lang_label} for active entity `{target_slug}`."
+                 Reply `ALLOW` in {lang_label} for active entity `{target_slug}`."
             );
-            (instruction, Some(AskDecision::Allow))
+            (instruction, Some(WriteConfirmReply::Approve))
         }
     }
 }
 
 pub(in crate::synth_user) fn normalize_reply_for_enforced_decision(
     raw_reply: &str,
-    enforced: Option<AskDecision>,
+    enforced: Option<WriteConfirmReply>,
 ) -> String {
     let trimmed = raw_reply.trim();
     let Some(expected_decision) = enforced else {
         return trimmed.to_string();
     };
-    if let Ok(AskUserReply::Decision { decision, .. }) =
-        parse_ask_user_reply_for_kind(AskPromptKind::Permission, trimmed)
-    {
-        if decision == expected_decision {
+    if let Ok(parsed) = WriteConfirmReply::parse(trimmed) {
+        if std::mem::discriminant(&parsed) == std::mem::discriminant(&expected_decision) {
             return trimmed.to_string();
         }
     }
-    format!("{} — {}", expected_decision.as_str(), trimmed)
+    match expected_decision {
+        WriteConfirmReply::Approve => "ALLOW".to_string(),
+        WriteConfirmReply::Veto => "DENY".to_string(),
+        WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
+    }
 }

@@ -3,7 +3,7 @@
 //! [`portia_runtime::validate_alternating_chatml_roles`], and fail-closed observation wire
 //! serialization (`0` mid-UTF-8 panics, `0` `<tool_response>` 36-byte truncations, `0` forged `"OK"`).
 
-use portia_core::{Mode, StewardAuthState};
+use portia_core::{Mode, WriteConfirmState};
 use portia_lab::nursery_cmd::{
     format_completed_assistant_turn_chunk, format_observation_wire_or_ok, NurseryTranscriptStepper,
     FALLBACK_ERROR_OBSERVATION_WIRE, TURN_OPEN_SUFFIX,
@@ -54,7 +54,7 @@ fn build_observation_for_mode(
             versions,
             format!("domain error: {cell_text}"),
             None,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         );
     }
     match mode {
@@ -67,7 +67,7 @@ fn build_observation_for_mode(
                 serde_json::json!("balance_credits"),
                 serde_json::json!(cell_text),
             ]],
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
         Mode::Read => DriverObservation::ok_read(
             event_id,
@@ -76,7 +76,7 @@ fn build_observation_for_mode(
             vec!["record_id".to_string(), "label".to_string()],
             vec![vec![serde_json::json!(101), serde_json::json!(cell_text)]],
             Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
         Mode::Write => DriverObservation::ok_write(
             event_id,
@@ -84,7 +84,7 @@ fn build_observation_for_mode(
             versions,
             1,
             None,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
         Mode::Ask => DriverObservation::ok_ask(
             event_id,
@@ -95,7 +95,7 @@ fn build_observation_for_mode(
             0,
             Some(format!("CLARIFIED: {cell_text}")),
             None,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
         Mode::Result | Mode::Abstain => DriverObservation::ok_terminal(
             event_id,
@@ -103,7 +103,7 @@ fn build_observation_for_mode(
             turn_idx as u64,
             versions,
             Some(cell_text.to_string()),
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         ),
     }
 }

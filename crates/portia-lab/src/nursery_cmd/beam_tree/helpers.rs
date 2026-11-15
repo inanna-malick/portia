@@ -219,7 +219,7 @@ pub(super) fn detect_sql_branch_turn_divergence(
 mod tests {
     use super::*;
     use crate::nursery_cmd::oracle_capture_harvester::make_session_event;
-    use portia_core::{CartridgeBank, PrefillSegmentKind, StewardAuthState};
+    use portia_core::{CartridgeBank, PrefillSegmentKind, WriteConfirmState};
     use portia_sql::session::DriverObservation;
 
     #[test]
@@ -230,7 +230,7 @@ mod tests {
             BTreeMap::new(),
             vec!["table_name".to_string()],
             vec![vec![serde_json::json!("accounts")]],
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         );
         let result_obs = DriverObservation::ok_terminal(
             "res-0002".to_string(),
@@ -238,7 +238,7 @@ mod tests {
             1,
             BTreeMap::new(),
             None,
-            StewardAuthState::NotRequired,
+            WriteConfirmState::Ready,
         );
         let events = vec![
             make_session_event(

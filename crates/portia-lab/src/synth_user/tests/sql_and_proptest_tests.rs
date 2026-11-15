@@ -169,10 +169,12 @@ proptest! {
         prop_assert_eq!(env.ask_rounds_answered(), 1);
 
         if coord.app_type == AppType::Sql {
-            let parsed = parse_ask_user_reply_for_kind(AskPromptKind::Permission, &reply)
-                .expect("SQL permission reply must parse cleanly as AskUserReply::Decision");
-            let is_decision = matches!(parsed, AskUserReply::Decision { .. });
-            prop_assert!(is_decision);
+            let parsed = WriteConfirmReply::parse(&reply)
+                .expect("SQL permission reply must parse cleanly as WriteConfirmReply");
+            prop_assert!(matches!(
+                parsed,
+                WriteConfirmReply::Approve | WriteConfirmReply::Veto | WriteConfirmReply::Revise(_)
+            ));
         } else {
             let (crate_name, _) = coord.domain_skin.approved_ecosystem_crate();
             prop_assert!(reply.contains(crate_name));
