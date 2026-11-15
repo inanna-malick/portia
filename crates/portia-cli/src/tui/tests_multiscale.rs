@@ -11,7 +11,7 @@ use super::{
 use crate::driver::ObservationOperation;
 use crate::{DriverObservation, TableSchemaInfo};
 use portia_core::bpe::TOKEN_IM_START;
-use portia_core::domain::ColumnSchema;
+use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
 use serde_json::json;
@@ -22,8 +22,13 @@ fn minimal_schema() -> Vec<TableSchemaInfo> {
     vec![TableSchemaInfo::new(
         "wallets",
         vec![
-            ColumnSchema::with_sqlite_metadata(0, "wallet_id", "INTEGER", true, true),
-            ColumnSchema::with_sqlite_metadata(1, "holder", "TEXT", true, false),
+            ColumnSchema::with_cid(
+                0,
+                "wallet_id",
+                CanonicalSqlType::Integer,
+                ColumnConstraint::PrimaryKey,
+            ),
+            ColumnSchema::with_cid(1, "holder", CanonicalSqlType::Text, ColumnConstraint::NotNull),
         ],
     )
     .with_row_count(8)]

@@ -11,16 +11,7 @@ use portia_sql::SqlColumnRef;
 /// `"FORBIDDEN"`), and numeric tiers (`0` -> `Allow`, `1` -> `Ask`, `2` -> `Deny`).
 #[must_use]
 pub fn parse_steward_policy_cell(cell: &serde_json::Value) -> Option<PolicyState> {
-    match cell {
-        serde_json::Value::String(s) => PolicyState::parse_flexible(s),
-        serde_json::Value::Number(n) => match n.as_i64() {
-            Some(0) => Some(PolicyState::Allow),
-            Some(1) => Some(PolicyState::Ask),
-            Some(2) => Some(PolicyState::Deny),
-            _ => None,
-        },
-        _ => None,
-    }
+    PolicyState::from_json_cell(cell)
 }
 
 /// Shared `context_hint` formatter used identically by `portia-cli tui` and `portia-cli mcp`.

@@ -1,7 +1,7 @@
 //! Executable-slot coverage: every compiled entry must be claimed by an obligation.
 
 use anyhow::{bail, Result};
-use portia_compiler::wire::{parse_mount_policy_and_pen, WireCartridgeManifestJson};
+use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::{LayerIndex, MountPolicy};
 use std::collections::BTreeSet;
 
@@ -36,8 +36,8 @@ pub(super) fn audit_entries_covered(
             }
         }
     }
-    for (bank_name, layer_map) in &cartridge.banks {
-        let (_, mp, _) = parse_mount_policy_and_pen(bank_name)?;
+    for (bank_key, layer_map) in &cartridge.banks {
+        let mp = MountPolicy::DynamicBank(bank_key.bank());
         for (layer_idx, entries) in layer_map {
             for entry in entries {
                 if !covered.contains(&(
@@ -47,7 +47,7 @@ pub(super) fn audit_entries_covered(
                     entry.slot_hi,
                 )) {
                     bail!(
-                        "Unaccounted executable slot entry [{}..{}) in bank {bank_name:?} layer {layer_idx:?}",
+                        "Unaccounted executable slot entry [{}..{}) in bank {bank_key:?} layer {layer_idx:?}",
                         entry.slot_lo,
                         entry.slot_hi
                     );

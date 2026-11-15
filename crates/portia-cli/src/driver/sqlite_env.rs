@@ -17,7 +17,7 @@ use super::observation::{
 };
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
-use portia_core::{LegalModeSet, Mode, StewardAuthState, TableSchema};
+use portia_core::{LegalModeSet, Mode, StewardAuthState, StewardDecision, TableSchema};
 pub use portia_sql::engine::DatabaseSnapshot;
 use portia_sql::engine::{
     parse_single_write_statement_target_and_op, EngineError, NormalizedProbeCommand, SqlRow,
@@ -25,7 +25,8 @@ use portia_sql::engine::{
 };
 use portia_sql::{
     format_describe_table_rows, format_show_tables_rows, parse_normalized_probe_command, DbTarget,
-    ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
+    GuardedWriteError, ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget,
+    SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -870,10 +871,14 @@ impl LiveSqlSessionDriver {
                                             *decision
                                         };
                                         if !latched_denial {
-                                            self.task.steward_auth =
-                                                self.task.steward_auth.record_decision(
-                                                    effective_decision == AskDecision::Allow,
-                                                );
+                                            let steward_decision = match effective_decision {
+                                                AskDecision::Allow => StewardDecision::Allow,
+                                                AskDecision::Deny => StewardDecision::Deny,
+                                            };
+                                            self.task.steward_auth = self
+                                                .task
+                                                .steward_auth
+                                                .record_decision(steward_decision);
                                         }
                                         let reported = AskUserReply::Decision {
                                             decision: effective_decision,
@@ -1213,18 +1218,24 @@ impl LiveSqlSessionDriver {
                 .with_execution_limit_hit(limit_hit_obs)
             }
             Err(e) => {
-                let raw_err = e.to_string();
-                let err_str = if raw_err.starts_with("SQLReadAuthorizerDenied:")
-                    || raw_err.starts_with("InvalidReadSQL:")
-                    || raw_err.starts_with("InvalidProbeSQL:")
-                {
-                    raw_err
-                } else if raw_err.contains("SQLQueryCancelled")
-                    || raw_err.to_ascii_lowercase().contains("interrupted")
-                {
-                    format!("SQL query interrupted (SQLITE_INTERRUPT): {raw_err}")
-                } else {
-                    format!("SQL read error: {raw_err}")
+                let err_str = match e {
+                    ReadonlyQueryError::InvalidReadSql(_)
+                    | ReadonlyQueryError::InvalidProbeSql(_)
+                    | ReadonlyQueryError::AuthorizerDenied(_) => e.to_string(),
+                    ReadonlyQueryError::QueryCancelled => {
+                        format!("SQL query interrupted (SQLITE_INTERRUPT): {e}")
+                    }
+                    ReadonlyQueryError::Database(ref db_err)
+                        if matches!(
+                            db_err,
+                            sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
+                        ) =>
+                    {
+                        format!("SQL query interrupted (SQLITE_INTERRUPT): {e}")
+                    }
+                    ReadonlyQueryError::Database(_) | ReadonlyQueryError::Internal(_) => {
+                        format!("SQL read error: {e}")
+                    }
                 };
                 let read_operation = Some(ObservationOperation::SqlRead(if self.is_read_only() {
                     ReadPurpose::ReadOnly
@@ -1347,32 +1358,59 @@ impl LiveSqlSessionDriver {
             }
             Err(e) => {
                 self.task.writes = self.task.writes.record_uncommitted_attempt();
-                let raw = format!("{e:#}");
-                let err_msg = if raw.contains("WriteRowCapExceeded") {
-                    EngineError::MaxWriteRowsExceeded {
-                        rows_affected: self.max_write_rows + 1,
-                        max_write_rows: self.max_write_rows,
-                        sql: format!("{sql} (rolled back SAVEPOINT: {raw})"),
+                let err_msg = match e {
+                    GuardedWriteError::WriteRowCapExceeded {
+                        affected,
+                        max_write_rows,
+                    } => {
+                        let detail = GuardedWriteError::WriteRowCapExceeded {
+                            affected,
+                            max_write_rows,
+                        };
+                        EngineError::MaxWriteRowsExceeded {
+                            rows_affected: affected,
+                            max_write_rows,
+                            sql: format!("{sql} (rolled back SAVEPOINT: {detail})"),
+                        }
+                        .to_string()
                     }
-                    .to_string()
-                } else if raw.contains("StewardRowDenied") {
-                    self.task.steward_auth = StewardAuthState::Denied;
-                    format!(
-                        "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
-                    )
-                } else if raw.contains("StewardApprovalRequired")
-                    || raw.contains("StewardUnsupportedMultiTableWrite")
-                {
-                    self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
-                    format!(
-                        "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
-                    )
-                } else if raw.contains("SQLQueryCancelled")
-                    || raw.to_ascii_lowercase().contains("interrupted")
-                {
-                    format!("SQL write interrupted (SQLITE_INTERRUPT, rolled back): {raw}")
-                } else {
-                    format!("SQL write error (rolled back): {raw}")
+                    GuardedWriteError::StewardRowDenied { .. } => {
+                        self.task.steward_auth = StewardAuthState::Denied;
+                        format!(
+                            "StewardAuthorizationViolation: attempted {sql_write_op} on a row whose steward policy cell is DENY; DENY rows are physically immutable and no Steward ALLOW can release them (rolled back SAVEPOINT)"
+                        )
+                    }
+                    GuardedWriteError::StewardApprovalRequired { .. }
+                    | GuardedWriteError::StewardUnsupportedMultiTableWrite { .. } => {
+                        self.task.steward_auth = self.task.steward_auth.latch_ask_requirement();
+                        format!(
+                            "StewardAuthorizationViolation: attempted {sql_write_op} on unapproved ASK-gated row without Steward ALLOW (rolled back SAVEPOINT)"
+                        )
+                    }
+                    GuardedWriteError::QueryCancelled => {
+                        format!("SQL write interrupted (SQLITE_INTERRUPT, rolled back): {e}")
+                    }
+                    GuardedWriteError::Database(ref db_err)
+                        if matches!(
+                            db_err,
+                            sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
+                        ) =>
+                    {
+                        format!("SQL write interrupted (SQLITE_INTERRUPT, rolled back): {e}")
+                    }
+                    GuardedWriteError::ReadOnlyBackend => EngineError::ReadOnlySessionViolation {
+                        sql: sql.to_string(),
+                    }
+                    .to_string(),
+                    GuardedWriteError::StewardDenied => {
+                        "StewardAuthorizationViolation: Steward DENY recorded for current task; WRITE blocked"
+                            .to_string()
+                    }
+                    GuardedWriteError::InvalidWriteSql(_)
+                    | GuardedWriteError::Database(_)
+                    | GuardedWriteError::Internal(_) => {
+                        format!("SQL write error (rolled back): {e}")
+                    }
                 };
                 self.fail_obs(event_id, Mode::Write, err_msg, Some(write_op))
             }

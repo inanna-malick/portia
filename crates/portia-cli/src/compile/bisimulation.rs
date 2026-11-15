@@ -88,35 +88,27 @@ pub fn verify_wire_cartridge_bisimulation(
                 spec.v_target.len()
             );
         }
-        let norm_bank_key = spec.mount.wire_key().to_string();
         let mount_policy = spec.mount.policy();
         let (abs_lo, abs_hi) = spec.resolve_physical_slot_bounds(base_inter, cap)?;
 
         let (source_key, target_entries) = match mount_policy {
             MountPolicy::PermanentStatic => {
-                if let Some(entries) = cartridge.permanent_static.get(&layer_idx) {
-                    (CoveredEntrySource::PermanentStaticMap, entries)
-                } else {
-                    let legacy = cartridge
-                        .banks
-                        .get(&norm_bank_key)
-                        .and_then(|m| m.get(&layer_idx))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Missing permanent_static layer {layer_idx:?} in WireCartridgeManifestJson"
-                            )
-                        })?;
-                    (CoveredEntrySource::BankMap(mount_policy), legacy)
-                }
+                let entries = cartridge.permanent_static.get(&layer_idx).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Missing permanent_static layer {layer_idx:?} in WireCartridgeManifestJson"
+                    )
+                })?;
+                (CoveredEntrySource::PermanentStaticMap, entries)
             }
-            MountPolicy::DynamicBank(_) => {
+            MountPolicy::DynamicBank(bank) => {
+                let bank_key = portia_core::WireBankKey(bank);
                 let entries = cartridge
                     .banks
-                    .get(&norm_bank_key)
+                    .get(&bank_key)
                     .and_then(|m| m.get(&layer_idx))
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "Missing bank {norm_bank_key:?} layer {layer_idx:?} in WireCartridgeManifestJson"
+                            "Missing bank {bank_key:?} layer {layer_idx:?} in WireCartridgeManifestJson"
                         )
                     })?;
                 (CoveredEntrySource::BankMap(mount_policy), entries)

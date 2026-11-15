@@ -329,7 +329,11 @@ fn compile_v2_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     assert!(cartridge.permanent_static.contains_key(&LayerIndex::new(14)));
     assert!(cartridge.permanent_static.contains_key(&LayerIndex::new(18)));
     assert_eq!(cartridge.permanent_static[&LayerIndex::new(20)][0].slot_span(), 2);
-    assert_eq!(cartridge.banks["OrientTrunk"][&LayerIndex::new(22)].len(), 2);
+    assert_eq!(
+        cartridge.banks[&portia_core::WireBankKey(CartridgeBank::OrientTrunk)][&LayerIndex::new(22)]
+            .len(),
+        2
+    );
 
     // Verify L14 SubmergedPointerRoute tangential w_down lies strictly in ker(W_V) ∩ ker(W_U_top):
     let l14_entry = &cartridge.permanent_static[&LayerIndex::new(14)][0];

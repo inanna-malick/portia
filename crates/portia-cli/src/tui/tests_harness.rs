@@ -16,7 +16,7 @@ use crate::{
 };
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
-use portia_core::domain::ColumnSchema;
+use portia_core::domain::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::StewardAuthState;
 use portia_sql::backend::SqlQueryBudget;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
@@ -87,8 +87,11 @@ fn wait_until_idle_snapshot(
 fn non_lethal_esc_hierarchy_clears_draft_closes_drawer_and_never_exits_tui() {
     let tables = vec![TableSchemaInfo::new(
         "campaigns",
-        vec![ColumnSchema::with_sqlite_metadata(
-            0, "id", "INTEGER", true, true,
+        vec![ColumnSchema::with_cid(
+            0,
+            "id",
+            CanonicalSqlType::Integer,
+            ColumnConstraint::PrimaryKey,
         )],
     )
     .with_row_count(5)];

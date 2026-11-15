@@ -1563,7 +1563,7 @@ for raw_line in sys.stdin:
     assert_eq!(compiled_bundle.base_intermediate_size, 32);
     let orient_layer_entries = compiled_bundle
         .banks
-        .get("OrientTrunk")
+        .get(&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk))
         .and_then(|layers| layers.get(&LayerIndex::new(22)))
         .expect("OrientTrunk layer 22 entries");
     let total_orient_slots: usize = orient_layer_entries
@@ -1579,8 +1579,8 @@ for raw_line in sys.stdin:
         "OrientTrunk slots must stay inside [32..{expected_payload_slot_floor})"
     );
     for mode in Mode::ALL {
-        let bank_key = portia_core::CartridgeBank::ModePayload(mode).wire_key();
-        let bank = &compiled_bundle.banks[bank_key];
+        let bank_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
+        let bank = &compiled_bundle.banks[&bank_key];
         assert!(
             bank.values().flatten().all(|entry| {
                 entry.slot_lo >= 32

@@ -7,7 +7,9 @@ use crate::{DriverObservation, TableSchemaInfo};
 use futures::stream::{self, StreamExt};
 use iocraft::prelude::*;
 use portia_core::bpe::TOKEN_IM_START;
-use portia_core::domain::{ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge};
+use portia_core::domain::{
+    CanonicalSqlType, ColumnConstraint, ColumnSchema, ForeignKeyDeleteRule, ForeignKeyEdge,
+};
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, Mode, PenOwner, StewardAuthState};
 use serde_json::{json, Value};
@@ -70,8 +72,13 @@ fn sample_schema() -> Vec<TableSchemaInfo> {
     let campaigns = TableSchemaInfo::new(
         "campaigns",
         vec![
-            ColumnSchema::with_sqlite_metadata(0, "campaign_id", "INTEGER", true, true),
-            ColumnSchema::with_sqlite_metadata(1, "slug", "TEXT", true, false),
+            ColumnSchema::with_cid(
+                0,
+                "campaign_id",
+                CanonicalSqlType::Integer,
+                ColumnConstraint::PrimaryKey,
+            ),
+            ColumnSchema::with_cid(1, "slug", CanonicalSqlType::Text, ColumnConstraint::NotNull),
         ],
     )
     .with_row_count(3);
@@ -79,11 +86,36 @@ fn sample_schema() -> Vec<TableSchemaInfo> {
     let ledger = TableSchemaInfo::new(
         "ledger_entries",
         vec![
-            ColumnSchema::with_sqlite_metadata(0, "entry_id", "INTEGER", true, true),
-            ColumnSchema::with_sqlite_metadata(1, "campaign_id", "INTEGER", true, false),
-            ColumnSchema::with_sqlite_metadata(2, "amount_cents", "INTEGER", true, false),
-            ColumnSchema::with_sqlite_metadata(3, "policy_decision", "TEXT", true, false),
-            ColumnSchema::with_sqlite_metadata(4, "lock_state", "TEXT", true, false),
+            ColumnSchema::with_cid(
+                0,
+                "entry_id",
+                CanonicalSqlType::Integer,
+                ColumnConstraint::PrimaryKey,
+            ),
+            ColumnSchema::with_cid(
+                1,
+                "campaign_id",
+                CanonicalSqlType::Integer,
+                ColumnConstraint::NotNull,
+            ),
+            ColumnSchema::with_cid(
+                2,
+                "amount_cents",
+                CanonicalSqlType::Integer,
+                ColumnConstraint::NotNull,
+            ),
+            ColumnSchema::with_cid(
+                3,
+                "policy_decision",
+                CanonicalSqlType::Text,
+                ColumnConstraint::NotNull,
+            ),
+            ColumnSchema::with_cid(
+                4,
+                "lock_state",
+                CanonicalSqlType::Text,
+                ColumnConstraint::NotNull,
+            ),
         ],
     )
     .with_row_count(42)

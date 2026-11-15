@@ -527,7 +527,9 @@ impl LiveRustAstDailyDriver {
                     raw_reply,
                 }) = parsed_decision
                 {
-                    self.steward_auth = self.steward_auth.record_decision(false);
+                    self.steward_auth = self
+                        .steward_auth
+                        .record_decision(portia_core::StewardDecision::Deny);
                     return DriverObservation::ok_ask(
                         event_id,
                         self.ast_version,
@@ -554,7 +556,9 @@ impl LiveRustAstDailyDriver {
                         ..
                     })
                 ) {
-                    self.steward_auth = self.steward_auth.record_decision(true);
+                    self.steward_auth = self
+                        .steward_auth
+                        .record_decision(portia_core::StewardDecision::Allow);
                 }
                 let outcome = if self.is_live_workspace_file {
                     self.session.record_live_user_clarification(question)

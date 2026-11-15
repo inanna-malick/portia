@@ -43,6 +43,7 @@ fn snapshot_key_detects_in_place_weight_mutation_and_runtime_cartridge_drift() {
         &cart_ok,
         serde_json::json!({
             "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": 3584,
             "widened_slots": 4,
             "banks": {},
             "checkpoint_compatibility": key_mut
@@ -54,6 +55,7 @@ fn snapshot_key_detects_in_place_weight_mutation_and_runtime_cartridge_drift() {
         &cart_stale,
         serde_json::json!({
             "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": 3584,
             "widened_slots": 4,
             "banks": {},
             "checkpoint_compatibility": key_a
@@ -78,7 +80,7 @@ fn snapshot_key_detects_in_place_weight_mutation_and_runtime_cartridge_drift() {
     let cart_bad = dir_a.path().join("bad_manifest.json");
     std::fs::write(
         &cart_bad,
-        r#"{"model_id":"Qwen/Qwen3.5-0.8B","widened_slots":0,"banks":{}}"#,
+        r#"{"model_id":"Qwen/Qwen3.5-0.8B","base_intermediate_size":3584,"widened_slots":0,"banks":{}}"#,
     )
     .unwrap();
     assert!(inspect_runtime_provenance(
@@ -182,6 +184,7 @@ print(json.dumps(fp))
         &cart,
         serde_json::json!({
             "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": 3584,
             "widened_slots": 4,
             "banks": {},
             "checkpoint_compatibility": parsed

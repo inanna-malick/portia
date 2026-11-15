@@ -222,8 +222,11 @@ pub fn export_cartridge_to_safetensors_dir(
     for (lk, entries) in &cart.permanent_static {
         by_layer.entry(lk.get()).or_default().extend(entries.iter());
     }
-    for bank in include_banks {
-        let bank_map = cart.banks.get(bank).ok_or_else(|| {
+    for raw_bank in include_banks {
+        let bank = portia_core::CartridgeBank::from_wire_key(raw_bank)
+            .map(portia_core::WireBankKey)
+            .ok_or_else(|| anyhow::anyhow!("invalid --include-bank wire key {raw_bank:?}"))?;
+        let bank_map = cart.banks.get(&bank).ok_or_else(|| {
             anyhow::anyhow!("requested --include-bank {bank:?} not found in cartridge")
         })?;
         for (lk, entries) in bank_map {
@@ -347,6 +350,7 @@ mod tests {
         let cart = WireCartridgeManifestJson {
             header: None,
             model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+            checkpoint_compatibility: None,
             base_intermediate_size: 6,
             widened_slots: 2,
             banks: BTreeMap::new(),

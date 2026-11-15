@@ -1441,7 +1441,9 @@ mod stateful_proptests {
                         );
                         prop_assert!(obs.ok, "step {step_idx} AskStewardAllow failed: {:?}", obs.error);
                         if ask_still_legal {
-                            shadow.steward_auth = shadow.steward_auth.record_decision(true);
+                            shadow.steward_auth = shadow
+                                .steward_auth
+                                .record_decision(portia_core::StewardDecision::Allow);
                             prop_assert_eq!(obs.rows[0][1].as_str(), Some("ALLOW"));
                         } else {
                             prop_assert_eq!(shadow.steward_auth, StewardAuthState::Denied);
@@ -1457,7 +1459,9 @@ mod stateful_proptests {
                         );
                         prop_assert!(obs.ok, "step {step_idx} AskStewardDeny failed: {:?}", obs.error);
                         prop_assert_eq!(obs.rows[0][1].as_str(), Some("DENY"));
-                        shadow.steward_auth = shadow.steward_auth.record_decision(false);
+                        shadow.steward_auth = shadow
+                            .steward_auth
+                            .record_decision(portia_core::StewardDecision::Deny);
                     }
                     DriverTestOp::AskClarifyCandidate { pick_ask_row } => {
                         let reply = if *pick_ask_row {

@@ -602,9 +602,13 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE
     );
     assert_eq!(cartridge.widened_slots, TOTAL_RESERVED_SLOTS);
-    assert!(cartridge.banks.contains_key("OrientTrunk"));
+    assert!(cartridge
+        .banks
+        .contains_key(&portia_core::WireBankKey(CartridgeBank::OrientTrunk)));
     assert!(
-        !cartridge.banks.contains_key("ModePayload:Read"),
+        !cartridge.banks.contains_key(&portia_core::WireBankKey(
+            CartridgeBank::ModePayload(Mode::Read)
+        )),
         "ModePayload obligations must not be synthesized when payload_target_vectors is None"
     );
 
@@ -756,10 +760,11 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     assert!(valid_summary.min_positive_chordal_cosine > 0.8);
     assert!(valid_summary.max_negative_swiglu_leak_l2 < 0.05);
 
+    let orient_key = portia_core::WireBankKey(CartridgeBank::OrientTrunk);
     let mut zeroed_w_down_cart = valid_cart.clone();
     for down_pair in &mut zeroed_w_down_cart
         .banks
-        .get_mut("OrientTrunk")
+        .get_mut(&orient_key)
         .unwrap()
         .get_mut(&LayerIndex::new(22))
         .unwrap()[0]
@@ -781,7 +786,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let mut negated_w_down_cart = valid_cart.clone();
     for down_pair in &mut negated_w_down_cart
         .banks
-        .get_mut("OrientTrunk")
+        .get_mut(&orient_key)
         .unwrap()
         .get_mut(&LayerIndex::new(22))
         .unwrap()[0]
@@ -804,7 +809,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     // (`slot_lo: 3598, slot_hi: 3600`) with identical `w_gate`/`w_up` and negated `w_down`
     // so `delta_h + (-delta_h) == 0`; the composed verifier must reject it!
     let mut cancelling_cart = valid_cart;
-    let mut cancel_entry = cancelling_cart.banks["OrientTrunk"][&LayerIndex::new(22)][0].clone();
+    let mut cancel_entry = cancelling_cart.banks[&orient_key][&LayerIndex::new(22)][0].clone();
     cancel_entry.slot_lo = 3598;
     cancel_entry.slot_hi = 3600;
     for down_pair in &mut cancel_entry.w_down {
@@ -813,7 +818,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     }
     cancelling_cart
         .banks
-        .get_mut("OrientTrunk")
+        .get_mut(&orient_key)
         .unwrap()
         .get_mut(&LayerIndex::new(22))
         .unwrap()
@@ -2210,13 +2215,14 @@ for line in sys.stdin:
             assert_ne!(eval_a == Some(Mode::Read), eval_b == Some(Mode::Read));
         }
     }
+    let orient_key = portia_core::WireBankKey(CartridgeBank::OrientTrunk);
     assert_ne!(
-        cart_a.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_gate,
-        cart_b.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_gate
+        cart_a.banks[&orient_key][&LayerIndex::new(22)][0].w_gate,
+        cart_b.banks[&orient_key][&LayerIndex::new(22)][0].w_gate
     );
     assert_ne!(
-        cart_a.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_down,
-        cart_b.banks["OrientTrunk"][&LayerIndex::new(22)][0].w_down
+        cart_a.banks[&orient_key][&LayerIndex::new(22)][0].w_down,
+        cart_b.banks[&orient_key][&LayerIndex::new(22)][0].w_down
     );
 
     // 5. Passing `--regime-json` with pre-baked `obligations` in `--input-json` but no `row_states`

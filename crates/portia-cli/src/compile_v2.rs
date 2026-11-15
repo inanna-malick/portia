@@ -108,8 +108,8 @@ pub fn compile_cartridge_v2_with_governance(
     cartridge.bisimulation_receipt = Some(bisim_receipt.clone());
 
     for &mode in &prep.required_payload_modes {
-        let bank = CartridgeBank::ModePayload(mode).wire_key();
-        let has_exec = cartridge.banks.get(bank).is_some_and(|layers| {
+        let bank = portia_core::WireBankKey(CartridgeBank::ModePayload(mode));
+        let has_exec = cartridge.banks.get(&bank).is_some_and(|layers| {
             layers.values().flatten().any(|e| {
                 [&e.w_gate, &e.w_up, &e.w_down]
                     .iter()
@@ -172,9 +172,9 @@ pub(crate) fn bisimulation_obligations_from_compile(
             let layer_key = portia_core::LayerIndex::new(alloc.host_mlp_layer);
             let entries = match alloc.span.mount {
                 MountPolicy::PermanentStatic => cartridge.permanent_static.get(&layer_key),
-                MountPolicy::DynamicBank(_) => cartridge
+                MountPolicy::DynamicBank(bank) => cartridge
                     .banks
-                    .get(&alloc.wire_bank_key)
+                    .get(&portia_core::WireBankKey(bank))
                     .and_then(|m| m.get(&layer_key)),
             };
             if let Some(entry) = entries.and_then(|es| {

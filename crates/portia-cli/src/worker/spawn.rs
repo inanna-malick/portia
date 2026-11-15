@@ -109,18 +109,6 @@ pub struct StdioQwenWorkerClient {
     pub provenance: RuntimeProvenance,
 }
 
-fn parse_manifest_mode_key(raw_key: &str) -> Option<Mode> {
-    let tail = raw_key
-        .trim()
-        .trim_end_matches(')')
-        .rsplit([':', '('])
-        .next()
-        .unwrap_or(raw_key)
-        .trim()
-        .to_ascii_uppercase();
-    Mode::parse_flexible(&tail)
-}
-
 fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
 ) -> Result<(
@@ -140,18 +128,8 @@ fn load_manifest_mode_grammars_and_banks(
                 cartridge_path.display()
             )
         })?;
-    let mut grammars = BTreeMap::new();
-    for (raw_mode, spec) in bundle.mode_grammars {
-        if let Some(mode) = parse_manifest_mode_key(&raw_mode) {
-            grammars.insert(mode, spec);
-        }
-    }
-    let banks = bundle
-        .banks
-        .keys()
-        .filter_map(|k| CartridgeBank::from_wire_key(k))
-        .collect();
-    Ok((grammars, banks))
+    let banks = bundle.banks.keys().map(|k| k.bank()).collect();
+    Ok((bundle.mode_grammars, banks))
 }
 
 fn apply_runtime_ld_library_path(cmd: &mut Command) {

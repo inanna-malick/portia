@@ -2515,6 +2515,7 @@ dependencies = [
  "anyhow",
  "futures",
  "lark-bpe-proptest",
+ "percent-encoding",
  "portia-compiler",
  "portia-core",
  "portia-nursery",
@@ -2529,6 +2530,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]

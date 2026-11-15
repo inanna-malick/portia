@@ -64,8 +64,6 @@ pub enum SnapshotProvenanceError {
 struct CartridgeCompatibilityEnvelope {
     #[serde(default)]
     provenance_record: Option<ArtifactProvenanceRecord>,
-    #[serde(default)]
-    checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
 }
 
 fn infer_snapshot_revision(path: &Path) -> Option<String> {
@@ -142,7 +140,7 @@ pub fn inspect_runtime_provenance(
             if let Some(record) = &probe.provenance_record {
                 let cart_key = record.attestation().require_compatibility().map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
                 cart_key.verify_compatible_with(runtime_key).map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
-            } else if let Some(cart_key) = &probe.checkpoint_compatibility {
+            } else if let Some(cart_key) = &manifest.checkpoint_compatibility {
                 cart_key.verify_compatible_with(runtime_key).map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
             }
         }
