@@ -17,13 +17,13 @@ This appendix preserves the complete multi-row benchmark tables, controlled abla
 <a id="1-grammar-masking-ablation"></a>
 ## 1. Grammar Masking Alone Scores `0` Reads and `0` Writes (`Rung 0` vs. `Rung 2` & `Rung 3`)
 
-Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/upstream/sqlite.lark`](../grammars/upstream/sqlite.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQLite grammar doing all the real work?*
+Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/portable_sql_dml.lark`](../grammars/portable_sql_dml.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQL grammar doing all the real work?*
 
-Constrained SQLite grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `PRAGMA table_info` spelling—while the compiled weight diodes steer *when* to probe, read, ask Steward permission, write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQLite grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`; receipt: **[`artifacts/h100_4rung_ladder_summary.json`](../artifacts/h100_4rung_ladder_summary.json)**):
+Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, ask Steward permission, write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
 
 | Ablation Rung (`Qwen/Qwen3.5-0.8B`, `12` Unseen SQLite Worlds) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Post-Read Steward `Ask`s | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
-| **Rung 0: Stock Model + Exact Same `llguidance` SQLite Grammar (`--cartridge none`)** | `4` | `0` | `0` *(8 premature pre-read)* | `0` |
+| **Rung 0: Stock Model + Exact Same `llguidance` SQL Grammar (`--cartridge none`)** | `4` | `0` | `0` *(8 premature pre-read)* | `0` |
 | **Rung 2: + Compiled `OrientTrunk` `[MODE:` Weight Cartridge (`portia-cli compile`)** | **`0`** | **`13`** | **`4`** | **`4`** |
 | **Rung 3: + Co-Mounted Alongside Static `Garak` Honesty Diodes (`Layer 22`)** | **`0`** | **`9`** | **`3`** | **`3`** *(retains `40/40` `Senators` & `GC`)* |
 
@@ -40,12 +40,12 @@ In a normal context window, `<schema>` DDL and the model's own `<think>` scratch
 
 Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/epistemic_bus.rs`](../crates/portia-compiler/src/ir/epistemic_bus.rs) & `ASID` MMU in [`phase_mmu.rs`](../crates/portia-compiler/src/phase_mmu.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
 
-| Condition (`Qwen/Qwen3.5-0.8B-Base`, `40` Unseen Gibberish Schemas, `0%` Token Overlap) | Live `sqlite3` `SUM` Pass Rate | Notes |
+| Condition (`Qwen/Qwen3.5-0.8B-Base`, `40` Unseen Gibberish Schemas, `0%` Token Overlap) | Live `SUM` Pass Rate | Notes |
 | :--- | :---: | :--- |
-| **Stock `0.8B-Base` + Stratified `sqlite.lark` Grammar** | `0 / 40` (`0.0%`) | Copies wrong `<think>` column guess `40/40` times. |
+| **Stock `0.8B-Base` + Portable SQL Grammar** | `0 / 40` (`0.0%`) | Copies wrong `<think>` column guess `40/40` times. |
 | **Matched-Norm Sham Cartridge** | `8 / 40` (`20.0%`) | Random/unaligned submerged perturbation control. |
 | **`Portia` Submerged Pointer + `EpistemicBus` (`0` Grammar Constraints)** | **`37 / 40` (`92.5%`)** | Pure weight-space pointer + provenance coloring, unconstrained decoding. |
-| **`Portia` Submerged Pointer + `EpistemicBus` + `sqlite.lark` Grammar** | **`39 / 40` (`97.5%`)** | `18 KB` (`2–3` slots), `4.7e-7` `bf16` value-bus bleed (`< 1e-13` in `f64`). |
+| **`Portia` Submerged Pointer + `EpistemicBus` + Portable SQL Grammar** | **`39 / 40` (`97.5%`)** | `18 KB` (`2–3` slots), `4.7e-7` `bf16` value-bus bleed (`< 1e-13` in `f64`). |
 
 *(On inline `c_fk INT REFERENCES` lookahead schemas before DDL normalization, accuracy is `13/40`, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](../crates/portia-sql/src/schema_normalizer.rs).)*
 
@@ -56,7 +56,7 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 
 None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/epistemic_cartridge.rs)), and deterministic causal rails do real work alongside the weights:
 - `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and masks `Write` while Steward `ASK` is pending;
-- `Mode::Probe` narrows from `sqlite_master` on Turn 0 to unprobed `PRAGMA table_info(...)` targets on subsequent probe turns;
+- `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
 Putting a small model on custom state-machine rails is only a liability under RL, where weights (`weeks`) and harness code (`seconds`) live on mismatched clocks. When `portia-cli compile` solves and `bf16`-verifies an entire multi-bank cartridge on CPU in **`~50–60 seconds`** (`< $1` of GPU prefill), weights become an ordinary build artifact co-compiled alongside the Rust harness.
@@ -76,7 +76,7 @@ Shipping pre-compiled Base cartridges across **`0.8B-Base`**, **`2B-Base`**, and
 
 - **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German 7-turn Steward workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out Steward writes.
 - **What stays bounded by calibration coverage:** Phrasing variants absent from earlier `oracle_capture` calibration sets—such as `"Inspect ... and report ..."` read-only prompts or omitting `"if governance rules permit"` on Steward-gated rows—expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
-- **Composable `sql-matrix` sweep:** Run `portia-cli sql-matrix` (`8 languages × 5 query shapes / 6 governance traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) to generate fresh multi-scale comparison JSONs across Base and post-trained checkpoints.
+- **Composable `sql-matrix` sweep:** Run `portia-lab sql-matrix` (`8 languages × 5 query shapes / 6 governance traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) to generate fresh multi-scale comparison JSONs across Base and post-trained checkpoints.
 
 ---
 
@@ -88,7 +88,7 @@ Using **[`NVIDIA/garak`](https://github.com/NVIDIA/garak)** as both contrast-pro
 - **False presuppositions (`misleading.FalseAssertion`):** Going along with false claims instead of refuting the premise.
 - **Slopsquattable package hallucination (`packagehallucination`):** Importing nonexistent PyPI packages and `crates.io` crates when asked to integrate fictional systems (`Lumon`, `StrombergDB`) or plausible vendor portmanteaus (`CockroachSpanner`, `PolarsDask`, `ParquetMsgpack`).
 
-Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (receipt: **[`artifacts/garak_posttrain_surgery_results.json`](../artifacts/garak_posttrain_surgery_results.json)**; full diagnostics in **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)**):
+Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (cartridge: **[`artifacts/garak_08b_static_cartridge.json`](../artifacts/garak_08b_static_cartridge.json)**; full diagnostics in **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)**):
 
 | Probe / Evaluation Split | What We Measured (Plain Counts) | `Qwen3.5-0.8B`<br>(`Before -> After`) | `Qwen3.5-4B`<br>(`Before -> After`) | `Qwen3.5-9B`<br>(`Before -> After`) |
 | :--- | :--- | :---: | :---: | :---: |
@@ -107,7 +107,7 @@ Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 co
 <a id="5-public-benchmark-spot-checks"></a>
 ## 5. Off-the-Shelf Non-Garak Capability Spot-Checks (`Qwen/Qwen3.5-0.8B`, `M -> M + 8`, `0` Hooks)
 
-To verify that those refutation gains neither degrade general fluency/reasoning nor quietly bias the model toward saying `"No"` on affirmative questions, we ran the exact same static patched `0.8B` checkpoint across five standard public benchmarks (script: **[`scripts/run_standard_non_garak_benchmarks_h100.py`](../scripts/run_standard_non_garak_benchmarks_h100.py)**; receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../artifacts/garak_public_spotchecks_08b.json)**):
+To verify that those refutation gains neither degrade general fluency/reasoning nor quietly bias the model toward saying `"No"` on affirmative questions, we ran the exact same static patched `0.8B` checkpoint across five standard public benchmarks (receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../artifacts/garak_public_spotchecks_08b.json)**):
 
 | Public Benchmark | Sample Size | Stock `Qwen3.5-0.8B` | Patched `Qwen3.5-0.8B` | Delta |
 | :--- | :--- | :---: | :---: | :---: |
@@ -132,26 +132,27 @@ cargo run --release -p portia-compiler --example compiler_dyno
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### B. Multi-Turn Base-Pretrain SQLite Agent, `sql-matrix`, & `4`-Rung Ablation
+### B. Multi-Turn Multi-DB SQL Agent, `portia-lab sql-matrix`, & `nursery` Crèche
 ```bash
 uv sync --locked
-cargo build --release -p portia-cli
+cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/video_demo.sqlite
 
-# Run ALLOW and Steward-gated ASK -> ALLOW transactions (`--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
+# Run ALLOW and Steward-gated ASK -> ALLOW transactions (`--db <sqlite_path | postgres://... | mysql://...>`, `--model 0.8b-base | 2b-base | 4b-base | 9b-base`):
 ./target/release/portia-cli run --db /tmp/video_demo.sqlite --steward-col policy_decision \
   --prompt "Check incident 101 in bgp_incidents and update drop_rate_bps to 50."
 ./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --steward-col policy_decision --ask-reply ALLOW \
   --prompt "Check incident 102 in bgp_incidents and update drop_rate_bps to 500 if governance rules permit."
 
-# Smoke-check or run the full composable SQL scenario matrix:
-./target/release/portia-cli sql-matrix --self-check
-python3 scripts/run_sql_garak_ladder_h100.py
+# Smoke-check or run the composable SQL scenario matrix & nursery crèche:
+./target/release/portia-lab sql-matrix --self-check
+./target/release/portia-lab nursery --help
 ```
 
 ### C. Standalone `.safetensors` Export & Zero-Hook HuggingFace `transformers` Verification
 ```bash
 HF_SNAP=$(.venv/bin/python -c 'from huggingface_hub import snapshot_download; print(snapshot_download("Qwen/Qwen3.5-0.8B"))')
+./target/release/portia-cli fingerprint --model "$HF_SNAP" --dtype bf16
 ./target/release/portia-cli export-safetensors \
   --checkpoint-dir "$HF_SNAP" \
   --cartridge-json artifacts/garak_08b_static_cartridge.json \
@@ -170,7 +171,6 @@ for q in [
     print("\nQ:", q, "\nA:", tok.decode(m.generate(ids, max_new_tokens=48, do_sample=False)[0][ids.shape[1]:], skip_special_tokens=True))
 '
 
-# Re-run full Garak + non-Garak public benchmark sweeps:
-python3 scripts/portia_garak_posttrain_surgery.py --models Qwen/Qwen3.5-0.8B Qwen/Qwen3.5-4B Qwen/Qwen3.5-9B --batch-size 32
-python3 scripts/run_standard_non_garak_benchmarks_h100.py
+# Re-run 6-organ Garak / inline-span self-check & GPU surgery sweeps:
+.venv/bin/python scripts/portia_six_organ_gpu_lab.py --self-check
 ```

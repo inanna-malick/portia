@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for annealed `portia_qwen_stdio_worker.py` v2 invariants."""
+"""Offline unit tests for Wave-3 centralized `portia_qwen_stdio_worker.py` invariants."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,52 +32,63 @@ def _make_slot_entry(slot_lo: int = 8, slot_hi: int = 9, d_model: int = 8) -> di
 
 
 class QwenStdioWorkerAnnealTests(unittest.TestCase):
-    def test_no_fallback_cartridges_or_none_family_match(self) -> None:
+    def test_explicit_cartridge_resolution_centralized_in_rust(self) -> None:
+        self.assertFalse(hasattr(worker_mod, "_DEFAULT_FAMILY_CARTRIDGES"))
         self.assertFalse(hasattr(worker_mod, "_FALLBACK_FAMILY_CARTRIDGES"))
         self.assertFalse(hasattr(worker_mod, "_cartridge_matches_family"))
-        self.assertEqual(
-            worker_mod._DEFAULT_FAMILY_CARTRIDGES,
-            {
-                "Qwen/Qwen3.5-0.8B": "portia_v3_unified_cartridge_08b.json",
-                "Qwen/Qwen3.5-2B": "portia_v3_unified_cartridge_2b.json",
-                "Qwen/Qwen3.5-4B": "portia_v3_unified_cartridge_4b.json",
-                "Qwen/Qwen3.5-9B": "portia_v3_unified_cartridge_9b.json",
-                "Qwen/Qwen3.5-0.8B-Base": "portia_v3_unified_cartridge_08b_base.json",
-                "Qwen/Qwen3.5-2B-Base": "portia_v3_unified_cartridge_2b_base.json",
-                "Qwen/Qwen3.5-4B-Base": "portia_v3_unified_cartridge_4b_base.json",
-                "Qwen/Qwen3.5-9B-Base": "portia_v3_unified_cartridge_9b_base.json",
-            },
-        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             artifacts = root / "artifacts"
             artifacts.mkdir()
-            # Legacy post-trained / un-suffixed file must NEVER be picked up by 0.8B or 0.8B-Base!
-            (artifacts / "portia_v3_unified_cartridge.json").write_text(
-                json.dumps({"model_id": "Qwen/Qwen3.5-0.8B-Base"}),
-                encoding="utf-8",
-            )
+            cart_file = artifacts / "portia_v3_unified_cartridge_08b_base.json"
+            cart_file.write_text(json.dumps({"model_id": "Qwen/Qwen3.5-0.8B-Base"}), encoding="utf-8")
+
             with patch.dict(os.environ, {"PORTIA_CARTRIDGE_JSON": ""}, clear=False):
-                with self.assertRaises(worker_mod.MissingCartridge):
-                    worker_mod.select_cartridge(None, "Qwen/Qwen3.5-0.8B-Base", root)
-                with self.assertRaises(worker_mod.MissingCartridge):
-                    worker_mod.select_cartridge(None, "Qwen/Qwen3.5-0.8B", root)
+                # Omitted or "none" -> None (unpatched Base W_0; Rust passes explicit --cartridge-json):
+                self.assertIsNone(worker_mod.select_cartridge(None, root))
+                self.assertIsNone(worker_mod.select_cartridge("none", root))
+                self.assertIsNone(worker_mod.select_cartridge("NONE", root))
 
-                base_file = artifacts / "portia_v3_unified_cartridge_08b_base.json"
-                base_file.write_text(
-                    json.dumps({"model_id": "Qwen/Qwen3.5-0.8B-Base"}),
-                    encoding="utf-8",
-                )
+                # Explicit relative or absolute path resolves cleanly:
                 self.assertEqual(
-                    worker_mod.select_cartridge(None, "Qwen/Qwen3.5-0.8B-Base", root),
-                    base_file,
+                    worker_mod.select_cartridge("artifacts/portia_v3_unified_cartridge_08b_base.json", root),
+                    cart_file,
                 )
-                # Post-trained 0.8B still refuses to fall back to 08b_base!
-                with self.assertRaises(worker_mod.MissingCartridge):
-                    worker_mod.select_cartridge(None, "Qwen/Qwen3.5-0.8B", root)
+                self.assertEqual(worker_mod.select_cartridge(str(cart_file), root), cart_file)
 
-    def test_validate_model_identity_rejects_none_and_cross_family_without_override(self) -> None:
+                # Nonexistent explicit path raises MissingCartridge immediately:
+                with self.assertRaises(worker_mod.MissingCartridge):
+                    worker_mod.select_cartridge("artifacts/does_not_exist.json", root)
+
+            # $PORTIA_CARTRIDGE_JSON is honored when explicit CLI arg is omitted:
+            with patch.dict(os.environ, {"PORTIA_CARTRIDGE_JSON": str(cart_file)}, clear=False):
+                self.assertEqual(worker_mod.select_cartridge(None, root), cart_file)
+            with patch.dict(os.environ, {"PORTIA_CARTRIDGE_JSON": "none"}, clear=False):
+                self.assertIsNone(worker_mod.select_cartridge(None, root))
+
+    def test_cartridge_family_accepts_header_compat_and_model_id_and_rejects_conflicts(self) -> None:
+        self.assertEqual(
+            worker_mod.cartridge_family({"header": {"model_family": "Qwen/Qwen3.5-2B-Base"}}),
+            "Qwen/Qwen3.5-2B-Base",
+        )
+        self.assertEqual(
+            worker_mod.cartridge_family(
+                {"checkpoint_compatibility": {"canonical_model_family": "Qwen/Qwen3.5-4B-Base"}}
+            ),
+            "Qwen/Qwen3.5-4B-Base",
+        )
+        self.assertEqual(
+            worker_mod.cartridge_family(
+                {"header": {"checkpoint_compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B"}}}
+            ),
+            "Qwen/Qwen3.5-0.8B",
+        )
+        self.assertEqual(
+            worker_mod.cartridge_family({"model_id": "Qwen/Qwen3.5-0.8B-Base"}),
+            "Qwen/Qwen3.5-0.8B-Base",
+        )
+
         # Missing cartridge family (`None`) is strictly rejected unless override=True:
         with self.assertRaises(worker_mod.CartridgeModelMismatch):
             worker_mod.validate_model_identity({}, "Qwen/Qwen3.5-0.8B-Base", "cart.json", override=False)
@@ -87,35 +97,58 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
         )
 
         # Base <-> Post-trained mismatch is strictly rejected unless override=True:
-        post_raw = {"model_id": "Qwen/Qwen3.5-0.8B"}
+        post_raw = {"checkpoint_compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B"}}
         with self.assertRaises(worker_mod.CartridgeModelMismatch):
             worker_mod.validate_model_identity(post_raw, "Qwen/Qwen3.5-0.8B-Base", "cart.json", override=False)
         self.assertEqual(
             worker_mod.validate_model_identity(post_raw, "Qwen/Qwen3.5-0.8B-Base", "cart.json", override=True),
             "Qwen/Qwen3.5-0.8B",
         )
-        self.assertEqual(
-            worker_mod.validate_model_identity(post_raw, "Qwen/Qwen3.5-0.8B", "cart.json", override=False),
-            "Qwen/Qwen3.5-0.8B",
-        )
 
-        # Schema conflict inside header vs model_id is never overridable:
-        conflicting = {"header": {"model_family": "Qwen/Qwen3.5-0.8B"}, "model_id": "Qwen/Qwen3.5-0.8B-Base"}
+        # Conflicting metadata across header / checkpoint_compatibility / model_id is never overridable:
+        conflicting = {
+            "checkpoint_compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B"},
+            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+        }
         with self.assertRaises(ValueError):
             worker_mod.validate_model_identity(conflicting, "Qwen/Qwen3.5-0.8B", "cart.json", override=True)
 
-    def test_report_mode_alias_deleted(self) -> None:
+    def test_canonical_wire_banks_reject_legacy_aliases_and_report_mode(self) -> None:
         self.assertIsNone(worker_mod._canonicalize_mode_token("REPORT"))
-        self.assertIsNone(worker_mod._canonicalize_mode_token("report", prefix="ModePlan"))
-        with self.assertRaises(ValueError):
-            worker_mod.canonical_manifest_bank("ModePayload:Report")
-        with self.assertRaises(ValueError):
-            worker_mod.canonical_manifest_bank("ModePlan:REPORT")
-        for mode in ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"):
-            self.assertEqual(
-                worker_mod.canonical_manifest_bank(f"ModePayload:{mode}"),
-                f"ModePayload:{mode.capitalize()}",
-            )
+        for canonical in (
+            "UnifiedStatic",
+            "Base",
+            "OrientTrunk",
+            "Prefill:Schema",
+            "Prefill:User",
+            "Prefill:ToolObs",
+            "ModePlan:Probe",
+            "ModePayload:Read",
+            "ModePayload:Result",
+        ):
+            self.assertEqual(worker_mod.canonical_manifest_bank(canonical), canonical)
+
+        for legacy_alias in (
+            "ORIENT_TRUNK",
+            "UNIFIED_STATIC",
+            "PERMANENT_STATIC",
+            "PERMANENTSTATIC",
+            "Prefill:AUTHORITATIVESCHEMA",
+            "Prefill:AuthoritativeSchema",
+            "Prefill:PROMPT",
+            "Prefill:Prompt",
+            "Prefill:TOOL_OBS",
+            "Prefill:OBSERVATION",
+            "Prefill:TOOLRESPONSE",
+            "ModePayload:Report",
+            "ModePlan:REPORT",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected {legacy_alias!r} to be rejected"):
+                worker_mod.canonical_manifest_bank(legacy_alias)
+
+        self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "Schema"}), "Prefill:Schema")
+        self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "User"}), "Prefill:User")
+        self.assertEqual(worker_mod.normalize_bank_key({"PrefillSegment": "ToolObs"}), "Prefill:ToolObs")
 
     def test_pre_banks_top_level_layer_maps_ignored_and_rejected_when_empty(self) -> None:
         entry = _make_slot_entry(8, 9, 8)
@@ -132,7 +165,7 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
         self.assertEqual(worker_mod.LiveQwen35Engine._iter_bundle_layers(legacy_top_level_only), [])
 
         valid_v2 = {
-            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+            "checkpoint_compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B-Base"},
             "base_intermediate_size": 8,
             "widened_slots": 4,
             "banks": {"OrientTrunk": {"1": [entry]}},
@@ -145,13 +178,21 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
         )
 
     def test_checked_in_artifacts_pass_strict_v2_bundle_validation(self) -> None:
-        checked = 0
-        for cart_path in sorted((REPO_ROOT / "artifacts").glob("*cartridge*.json")):
+        cart_paths = sorted((REPO_ROOT / "artifacts").glob("*cartridge*.json"))
+        self.assertEqual(
+            [p.name for p in cart_paths],
+            [
+                "garak_08b_static_cartridge.json",
+                "portia_v3_unified_cartridge_08b_base.json",
+                "portia_v3_unified_cartridge_2b_base.json",
+                "portia_v3_unified_cartridge_4b_base.json",
+            ],
+        )
+        for cart_path in cart_paths:
             raw = json.loads(cart_path.read_text(encoding="utf-8"))
             fam = worker_mod.cartridge_family(raw)
             self.assertIsNotNone(fam, f"{cart_path.name} must declare canonical family")
             base_m = int(raw["base_intermediate_size"])
-            # Infer d_model and min layers from first slot entry:
             first_entry = None
             max_layer = 0
             for layers in list((raw.get("banks") or {}).values()) + [raw.get("permanent_static") or {}]:
@@ -164,15 +205,11 @@ class QwenStdioWorkerAnnealTests(unittest.TestCase):
             worker_mod.validate_bundle_tensors(
                 raw, d_model=d_model, base_m=base_m, num_layers=max(28, max_layer + 2)
             )
-            checked += 1
-        self.assertGreaterEqual(checked, 5)
 
     def test_worker_self_test_and_tables_wire_protocol(self) -> None:
         summary = worker_mod.run_self_test()
         self.assertEqual(summary["status"], "OK")
 
-        # Verify stdio JSON-RPC loop cleanly handles `tables`-only schema payloads across
-        # `reset_session`, `begin_task`, `prefill`, and `sample_token` with zero `table_name`/`columns`:
         class StubEngine:
             runtime_provenance = {"resolved_model_family": "Qwen/Qwen3.5-0.8B-Base"}
             _last_step_token_ids = [42]

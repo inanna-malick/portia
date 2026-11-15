@@ -147,9 +147,21 @@ def resolve_model_family(model: str, explicit: str | None = None) -> str | None:
 
 def cartridge_family(raw: dict[str, Any]) -> str | None:
     header = raw.get("header") or {}
-    identities = [v for v in (header.get("model_family"), raw.get("model_id")) if v is not None]
+    header_compat = header.get("checkpoint_compatibility") if isinstance(header, dict) else None
+    top_compat = raw.get("checkpoint_compatibility")
+    candidates = (
+        header.get("model_family") if isinstance(header, dict) else None,
+        header_compat.get("canonical_model_family") if isinstance(header_compat, dict) else None,
+        top_compat.get("canonical_model_family") if isinstance(top_compat, dict) else None,
+        raw.get("model_family"),
+        raw.get("model_id"),
+    )
+    identities = [v for v in candidates if v is not None]
     if any(not isinstance(v, str) or not v.strip() for v in identities) or len(set(identities)) > 1:
-        raise ValueError("Conflicting or empty cartridge identities: header.model_family, model_id")
+        raise ValueError(
+            "Conflicting or empty cartridge identities: header.model_family, "
+            "checkpoint_compatibility.canonical_model_family, model_family, model_id"
+        )
     return identities[0] if identities else None
 
 
@@ -168,68 +180,36 @@ def validate_model_identity(raw: dict[str, Any], family: str | None, path: str, 
     return artifact_family
 
 
-_DEFAULT_FAMILY_CARTRIDGES: dict[str, str] = {
-    "Qwen/Qwen3.5-0.8B": "portia_v3_unified_cartridge_08b.json",
-    "Qwen/Qwen3.5-2B": "portia_v3_unified_cartridge_2b.json",
-    "Qwen/Qwen3.5-4B": "portia_v3_unified_cartridge_4b.json",
-    "Qwen/Qwen3.5-9B": "portia_v3_unified_cartridge_9b.json",
-    "Qwen/Qwen3.5-0.8B-Base": "portia_v3_unified_cartridge_08b_base.json",
-    "Qwen/Qwen3.5-2B-Base": "portia_v3_unified_cartridge_2b_base.json",
-    "Qwen/Qwen3.5-4B-Base": "portia_v3_unified_cartridge_4b_base.json",
-    "Qwen/Qwen3.5-9B-Base": "portia_v3_unified_cartridge_9b_base.json",
-}
-
-
-def select_cartridge(explicit: str | None, family: str | None, root: Path) -> Path | None:
-    selected = explicit
+def select_cartridge(explicit: str | None, root: Path) -> Path | None:
+    selected = explicit if explicit is not None else os.environ.get("PORTIA_CARTRIDGE_JSON")
     if selected is None:
-        selected = os.environ.get("PORTIA_CARTRIDGE_JSON", "").strip() or None
-    if selected is not None and selected.strip().lower() == "none":
         return None
-    if selected is not None:
-        exp_path = Path(selected)
-        if not exp_path.is_file() and not exp_path.is_absolute():
-            root_cand = root / exp_path
-            if root_cand.is_file():
-                selected = str(root_cand)
-    expected_default_rel: str | None = None
-    if selected is None and family in _DEFAULT_FAMILY_CARTRIDGES:
-        expected_default_rel = f"artifacts/{_DEFAULT_FAMILY_CARTRIDGES[family]}"
-        cand = root / expected_default_rel
-        if cand.is_file():
-            selected = str(cand)
-    if selected is None or not Path(selected).is_file():
-        hint = (
-            f"expected {expected_default_rel!r} under {str(root)!r} (compile or download it first), "
-            if expected_default_rel is not None and explicit is None
-            else ""
-        )
-        raise MissingCartridge(
-            f"MissingCartridge: model={family!r}, path={selected!r}; {hint}"
-            "pass --cartridge <path> or --cartridge none for unpatched Base W_0 (direct worker: --cartridge-json)"
-        )
-    return Path(selected)
+    selected = selected.strip()
+    if not selected or selected.lower() == "none":
+        return None
+    exp_path = Path(selected)
+    if not exp_path.is_absolute():
+        root_cand = root / exp_path
+        if root_cand.is_file():
+            return root_cand
+    if exp_path.is_file():
+        return exp_path
+    raise MissingCartridge(
+        f"MissingCartridge: cartridge file not found at {selected!r}; "
+        "pass --cartridge-json <path> or --cartridge-json none for unpatched Base W_0"
+    )
 
 
 _SIMPLE_BANKS = {
-    "BASE": "Base",
-    "ORIENTTRUNK": "OrientTrunk",
-    "ORIENT_TRUNK": "OrientTrunk",
-    "UNIFIEDSTATIC": "UnifiedStatic",
-    "UNIFIED_STATIC": "UnifiedStatic",
-    "PERMANENTSTATIC": "UnifiedStatic",
-    "PERMANENT_STATIC": "UnifiedStatic",
+    "Base": "Base",
+    "OrientTrunk": "OrientTrunk",
+    "UnifiedStatic": "UnifiedStatic",
 }
 _CANONICAL_MODES = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
 _PREFILL_BANKS = {
-    "SCHEMA": "Prefill:Schema",
-    "AUTHORITATIVESCHEMA": "Prefill:Schema",
-    "USER": "Prefill:User",
-    "PROMPT": "Prefill:User",
-    "TOOLOBS": "Prefill:ToolObs",
-    "TOOL_OBS": "Prefill:ToolObs",
-    "OBSERVATION": "Prefill:ToolObs",
-    "TOOLRESPONSE": "Prefill:ToolObs",
+    "Schema": "Prefill:Schema",
+    "User": "Prefill:User",
+    "ToolObs": "Prefill:ToolObs",
 }
 
 
@@ -239,17 +219,17 @@ def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str 
 
 
 def canonical_manifest_bank(name: str) -> str:
-    """Match Rust MountPolicy::from_wire_key for serialized weight bank names."""
+    """Match Rust MountPolicy::from_wire_key strictly on canonical serialized weight bank names."""
     text = name.strip()
-    if text.upper() in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[text.upper()]
+    if text in _SIMPLE_BANKS:
+        return _SIMPLE_BANKS[text]
     for prefix in ("ModePayload", "ModePlan"):
         if text.startswith(f"{prefix}:"):
             resolved = _canonicalize_mode_token(text.split(":", 1)[1], prefix=prefix)
             if resolved is not None:
                 return resolved
     if text.startswith("Prefill:"):
-        seg = text.split(":", 1)[1].strip().upper()
+        seg = text.split(":", 1)[1].strip()
         if seg in _PREFILL_BANKS:
             return _PREFILL_BANKS[seg]
     raise ValueError(f"Unsupported cartridge bank {name!r}")
@@ -262,16 +242,16 @@ def normalize_bank_key(bank: Any) -> str:
                 raw_mode = str(bank[prefix])
                 return _canonicalize_mode_token(raw_mode, prefix=prefix) or f"{prefix}:{raw_mode.strip().capitalize()}"
         if "PrefillSegment" in bank:
-            seg = str(bank["PrefillSegment"]).strip().upper()
-            return _PREFILL_BANKS.get(seg, f"Prefill:{seg.capitalize()}")
+            seg = str(bank["PrefillSegment"]).strip()
+            return _PREFILL_BANKS.get(seg, f"Prefill:{seg}")
     s = str(bank).strip()
-    if s.upper() in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[s.upper()]
+    if s in _SIMPLE_BANKS:
+        return _SIMPLE_BANKS[s]
     if s.startswith("ModePlan:"):
         resolved = _canonicalize_mode_token(s.split(":", 1)[1], prefix="ModePlan")
         return resolved if resolved is not None else s
     if s.startswith("Prefill:"):
-        seg = s.split(":", 1)[1].strip().upper()
+        seg = s.split(":", 1)[1].strip()
         return _PREFILL_BANKS.get(seg, s)
     candidate = s.split(":", 1)[1] if s.startswith("ModePayload:") else s
     resolved = _canonicalize_mode_token(candidate, prefix="ModePayload")
@@ -433,7 +413,7 @@ class LiveQwen35Engine:
         resolved = self._resolve_model_path(model_path)
         family = resolve_model_family(model_path, model_family)
         family = resolve_model_family(resolved, family)
-        cpath = select_cartridge(cartridge_json, family, Path(__file__).resolve().parent.parent)
+        cpath = select_cartridge(cartridge_json, Path(__file__).resolve().parent.parent)
         cartridge_bytes = cpath.read_bytes() if cpath is not None else None
         raw_bundle = json.loads(cartridge_bytes) if cartridge_bytes is not None else None
         artifact_family = (

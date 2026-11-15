@@ -21,30 +21,30 @@ appreciate people checking my work and telling me where the catch is.
 
 ![Portia Two-Pane TUI](docs/assets/portia_tui_screenshot.png)
 
-*([`portia-cli tui`](crates/portia-cli/src/tui.rs): `iocraft` SQLite workspace with aligned result tables & Steward diff cards, `/model` hot-switching across Base scales, `SAVEPOINT` `/undo`, and raw span/cartridge trace on `Ctrl+T`.)*
+*([`portia-cli tui`](crates/portia-cli/src/tui.rs): `iocraft` multi-DB SQL workspace across SQLite, PostgreSQL, and MySQL with aligned result tables, Steward diff cards, `/rows` / `/x` / `/export` / `/tokens` / `/status` / `/reset`, and raw span/cartridge trace on `/trace` or `Ctrl+T`.)*
 
 Each **[`SpanCartridge`](crates/portia-core/src/relay/mod.rs)** hot-swaps a compact weight bank
 (`2–32` neuron slots) alongside a prompt-blind [`llguidance`](https://github.com/guidance-ai/llguidance)
-SQLite grammar across syntax spans (`[MODE:`, `<sql> ... </sql>`, `<to_user> ... </to_user>`)—like
+portable ANSI SQL DML grammar ([`grammars/portable_sql_dml.lark`](grammars/portable_sql_dml.lark)) across syntax spans (`[MODE:`, `<sql> ... </sql>`, `<to_user> ... </to_user>`)—like
 bank-switching ROM cartridges on a Game Boy—detaching cleanly on the closing tag while
 `GatedDeltaNet` recurrent states and `GQA` KV-caches stay warm (**[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)**):
 
 - **Grammar masking alone scores `0` reads and `0` writes:** With the Rust harness and `llguidance`
-  SQLite grammar held 100% identical on `12` held-out SQLite worlds, unpatched `Qwen3.5-0.8B`
+  SQL grammar held 100% identical on `12` held-out SQLite worlds, unpatched `Qwen3.5-0.8B`
   (`--cartridge none`) executes `0` valid `SELECT`s and `0` `UPDATE`s; mounting `OrientTrunk` lifts
   that to **`13` reads, `4` post-read Steward `ASK`s, and `4` committed `UPDATE`s** with `0` false
   abstentions (**[ablation table](docs/EVAL_APPENDIX.md#1-grammar-masking-ablation)** · **[`portia-sql`](crates/portia-sql/README.md)**).
 - **Hardware provenance tags (`EpistemicBus`) fix gibberish schemas (`0/40` $\to$ `39/40`):** `75%`
   of `Qwen3.5`'s attention query wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads.
   Coloring `<schema>` vs. `<think>` guesses on those spare wires (`18 KB`, `4.7e-7` value bleed)
-  lifts live `sqlite3` `SUM` on `40` unseen gibberish schemas (`t_efe.c_ddd`) from **`0/40` to
+  lifts live `SUM` execution on `40` unseen gibberish schemas (`t_efe.c_ddd`) from **`0/40` to
   `39/40` (`97.5%`—and `37/40` = `92.5%` with zero grammar)** (**[pointer breakdown](docs/EVAL_APPENDIX.md#2-gibberish-schema-pointer-tagging)**).
 - **Weight surgery gets *easier* as base models scale (`0.8B` $\to$ `4B` $\to$ `9B`):** Wider hidden
   streams give the convex solver `3.36×` more collision-free nullspace (`594` $\to$ `1,994` free
   dims from `0.8B` to `4B`), eliminating vacuous `SELECT 1` reads (`24.2% -> 0.0%`) and completing
   `11/12` 6-language Steward workflows (**[multi-scale frontier](docs/EVAL_APPENDIX.md#3-multiscale-base-frontier)**).
 - **An IR written for inhuman minds:** Every crate in the stack (`faer`, `Clarabel`, `llguidance`,
-  `tree-sitter`, `proptest`, `recursion`, `rusqlite`) is standard systems engineering pointed at a
+  `tree-sitter`, `proptest`, `recursion`, `sqlx`, `sea-schema`) is standard systems engineering pointed at a
   floating-point weird machine—so [`Circuit`](crates/portia-compiler/src/ir/mod.rs) is an algebraic
   Rust eDSL optimized for LLM sight-reading (**[`docs/DSL_AND_HYLO.md`](docs/DSL_AND_HYLO.md)**).
 
@@ -53,10 +53,10 @@ bank-switching ROM cartridges on a Game Boy—detaching cleanly on the closing t
 ## 2. Try It Live (Interactive TUI & Headless Codex / Claude MCP Subagents)
 
 ```bash
-uv sync --locked && cargo build --release -p portia-cli
+uv sync --locked && cargo build --release -p portia-cli -p portia-lab
 cp examples/cloud_ops_production.sqlite /tmp/demo.sqlite
 
-# 1. Interactive Two-Pane iocraft TUI (`/model 2b-base | 4b-base`, `/undo`, `Ctrl+T` raw span trace):
+# 1. Interactive Two-Pane iocraft TUI (SQLite file, postgres://..., or mysql://...; Ctrl+T raw span trace):
 ./target/release/portia-cli tui --db /tmp/demo.sqlite --steward-col policy_decision
 
 # 2. Pure-Rust compiler dyno & test suite (~60s on any laptop CPU, zero GPU):
@@ -64,9 +64,10 @@ cargo run --release -p portia-compiler --example compiler_dyno && cargo test --w
 ```
 
 **Drive `Portia` headlessly from Codex CLI or Claude Code (`portia-cli mcp`):** Register `portia-cli`
-once and let any skeptical frontier LLM spawn multiple stateful Base-model SQL subagents, handle
-`[MODE: ASK]` Steward turns, and call `dump_context_window` to inspect every token and cartridge
-bank switch live:
+once to expose a 6-tool autocommit JSON-GUI MCP server (`spawn_subagent`, `message_subagent`,
+`dump_context_window`, `list_subagents`, `reset_subagent`, `kill_subagent`) across SQLite, PostgreSQL,
+and MySQL—so any skeptical frontier LLM can spawn stateful Base-model SQL subagents, resolve
+`[MODE: ASK]` Steward turns, and inspect every token and cartridge bank switch live:
 
 ```bash
 codex mcp add portia -- ./target/release/portia-cli mcp --default-model 0.8b-base
@@ -91,6 +92,7 @@ hallucinations in stock `.generate()`, `vLLM`, or `llama.cpp`—with zero capabi
 
 ```bash
 HF_SNAP=$(.venv/bin/python -c 'from huggingface_hub import snapshot_download; print(snapshot_download("Qwen/Qwen3.5-0.8B"))')
+./target/release/portia-cli fingerprint --model "$HF_SNAP" --dtype bf16
 ./target/release/portia-cli export-safetensors \
   --checkpoint-dir "$HF_SNAP" --cartridge-json artifacts/garak_08b_static_cartridge.json \
   --out-dir /tmp/Qwen3.5-0.8B-garak
@@ -119,8 +121,8 @@ pair takes **`< 9 ms` on CPU**, and compiling + `bf16`-verifying a full agent ca
 | **[`docs/DSL_AND_HYLO.md`](docs/DSL_AND_HYLO.md)** | Algebraic Rust eDSLs (`RegimeExpr`, `Circuit`, `Locus`/`Axis`/`KeySpanLocus`, `EpistemicBus`), $\mathfrak{so}(d)$ Lie coalescing, and crate map. |
 | **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](docs/ARCHITECTURE_AND_EXPLOITS.md)** | Full linear-algebra derivations: `faer` thin-SVD nullspaces, contextual secant anti-echo projection, 4-color `ASID` MMU, and `GatedDeltaNet` scrubbers. |
 | **[`docs/VISION.md`](docs/VISION.md)** | Speculative essay: discarding global RL as an early booster stage, replacing the RL pit with a `proptest` *Culture* crèche, and self-hosted compilation. |
-| **[`crates/portia-sql/`](crates/portia-sql/README.md)** · **[`portia-garak/`](crates/portia-garak/README.md)** · **[`portia-compiler/`](crates/portia-compiler/README.md)** | Prompt-blind SQLite grammars + bytecode authorizers, static `Garak` honesty specs + concolic `MAP-Elites`, and `<= 350` LOC/file `faer` + `Clarabel` compiler. |
-| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice & Rust-AST lenses, and `tui` / `mcp` / `compile` / `export-safetensors` CLI + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
+| **[`crates/portia-sql/`](crates/portia-sql/README.md)** · **[`portia-garak/`](crates/portia-garak/README.md)** · **[`portia-compiler/`](crates/portia-compiler/README.md)** | Multi-DB `sqlx` + `sea-schema` backend + `164`-line portable ANSI SQL DML grammar ([`grammars/portable_sql_dml.lark`](grammars/portable_sql_dml.lark)), static `Garak` honesty specs + concolic `MAP-Elites`, and `<= 350` LOC/file `faer` + `Clarabel` compiler. |
+| **[`crates/portia-core/`](crates/portia-core/src/lib.rs)** · **[`portia-nursery/`](crates/portia-nursery/README.md)** · **[`portia-cli/`](crates/portia-cli/src/main.rs)** · **[`portia-lab/`](crates/portia-lab/src/main.rs)** | Typestate `RelayMachine` & `RegimeExpr` kernel, 7-axis `proptest` shrink lattice & Rust-AST lenses, `tui` / `mcp` / `compile` / `fingerprint` / `export-safetensors` CLI + `portia-lab` (`nursery`, `sql-matrix`) + [`safetensors-surgeon`](crates/safetensors-surgeon/src/lib.rs). |
 
 ---
 
