@@ -1,9 +1,6 @@
 //! Canonical relational schema descriptors (`CanonicalSqlType`, `ColumnConstraint`, `ColumnSchema`,
 //! `TableSchema`, `ForeignKeyDeleteRule`, `ForeignKeyEdge`).
 
-//! Canonical relational schema primitives (`CanonicalSqlType`, `ColumnConstraint`,
-//! `ColumnSchema`, `TableSchema`).
-
 use super::benchmark_decoys::{is_quarantined_decoy_column_name, ColumnAliasClass};
 use super::foreign_key::ForeignKeyEdge;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -241,7 +238,7 @@ impl ColumnSchema {
     }
 }
 
-/// Canonical physical SQLite table schema descriptor.
+/// Canonical physical table schema descriptor across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub table_name: String,
@@ -250,6 +247,8 @@ pub struct TableSchema {
     pub row_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<ForeignKeyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_constraints: Vec<String>,
 }
 
 impl TableSchema {
@@ -260,6 +259,7 @@ impl TableSchema {
             columns,
             row_count: 0,
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         }
     }
 
@@ -272,6 +272,12 @@ impl TableSchema {
     #[must_use]
     pub fn with_foreign_keys(mut self, foreign_keys: Vec<ForeignKeyEdge>) -> Self {
         self.foreign_keys = foreign_keys;
+        self
+    }
+
+    #[must_use]
+    pub fn with_check_constraints(mut self, check_constraints: Vec<String>) -> Self {
+        self.check_constraints = check_constraints;
         self
     }
 
@@ -325,6 +331,7 @@ impl TableSchema {
             columns,
             row_count: self.row_count,
             foreign_keys: self.foreign_keys.clone(),
+            check_constraints: self.check_constraints.clone(),
         }
     }
 }

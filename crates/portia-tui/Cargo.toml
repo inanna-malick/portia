@@ -20,6 +20,7 @@ crossterm.workspace = true
 csv.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -22,7 +22,6 @@ const fn default_oracle_capture_jobs() -> usize {
 #[must_use]
 pub const fn is_compiled_structural_payload_boundary(mode: Mode, boundary: &CaptureBoundary) -> bool {
     matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
-        || (matches!(mode, Mode::Ask) && matches!(boundary, CaptureBoundary::Field))
         || (matches!(mode, Mode::Read) && matches!(boundary, CaptureBoundary::AfterSelect))
         || (matches!(mode, Mode::Write) && matches!(boundary, CaptureBoundary::Opener))
 }

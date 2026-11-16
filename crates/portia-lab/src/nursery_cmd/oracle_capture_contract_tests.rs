@@ -54,10 +54,7 @@ fn structural_payload_boundary_filter_includes_write_opener_and_excludes_values(
         );
         assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Value));
         assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Background));
-        assert_eq!(
-            is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Field),
-            mode == Mode::Ask
-        );
+        assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Field));
         assert_eq!(
             is_compiled_structural_payload_boundary(mode, &CaptureBoundary::AfterSelect),
             mode == Mode::Read
