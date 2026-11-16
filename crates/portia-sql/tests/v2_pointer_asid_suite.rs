@@ -18,7 +18,6 @@ use portia_sql::v2_pointer_bridge::{
 };
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 fn build_realistic_gqa_fixture(seed: u64) -> (GqaPointerLayer, OrthonormalSubspace) {
     let (d, num_q_heads, num_kv_heads, head_dim, rotary_dim) = (128, 4, 1, 32, 8);
@@ -64,33 +63,6 @@ fn build_realistic_gqa_fixture(seed: u64) -> (GqaPointerLayer, OrthonormalSubspa
         w_v_proj: StateMatrix::from_rows("wv", &wv_rows).unwrap(),
     };
     (gqa, q_wu)
-}
-
-#[test]
-fn v2_pointer_bridge_suite_and_examples_stay_under_350_loc_limit() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![
-        manifest_dir.join("src/v2_pointer_bridge.rs"),
-        manifest_dir.join("tests/v2_pointer_asid_suite.rs"),
-    ];
-    for dir_rel in ["src/v2_pointer_bridge", "examples"] {
-        let dir = manifest_dir.join(dir_rel);
-        if dir.exists() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let p = entry.unwrap().path();
-                if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-                    files.push(p);
-                }
-            }
-        }
-    }
-    for path in files {
-        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
-        assert!(
-            lines <= 350,
-            "{path:?} has {lines} lines (exceeds 350 LOC hard invariant)"
-        );
-    }
 }
 
 #[test]

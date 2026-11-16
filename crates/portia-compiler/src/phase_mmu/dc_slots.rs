@@ -13,7 +13,7 @@ use crate::phase_mmu::{
 use crate::wire::{
     CompiledSlotBf16, WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PrefillSegmentKind, WireBankKey};
 use std::collections::BTreeMap;
 

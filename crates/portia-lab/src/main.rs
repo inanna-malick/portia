@@ -1,4 +1,4 @@
-//! `portia-lab` binary entry point (`nursery` & `sql-matrix`).
+//! `portia-lab` binary entry point (`nursery`, `sql-matrix`, and `wild-sql`).
 
 use anyhow::Result;
 use clap::Parser;

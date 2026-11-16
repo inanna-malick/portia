@@ -1,5 +1,5 @@
 //! Closed algebraic domain types (`BoundSqlStatement`, `QualifiedTableRef`, `WriteScopeProbe`,
-//! `SqlBindError`, `SqlAstError`) for single-pass SQL binding (`Stụd #122`).
+//! `SqlBindError`, `SqlAstError`) for single-pass SQL binding ().
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -13,7 +13,7 @@ use crate::TableName;
 
 use super::expr_binder::is_reserved_unquoted_for_dialect;
 
-/// Closed structural error for `[schema.]table` identifier validation (`Stụd #122`).
+/// Closed structural error for `[schema.]table` identifier validation ().
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqlObjectNameError {
     #[error("empty table identifier")]
@@ -28,7 +28,7 @@ pub enum SqlObjectNameError {
     SystemTableNotWritable(String),
 }
 
-/// Closed algebraic error domain for AST-level `READ`, `PROBE`, and `WRITE` callers (`Stụd #122`).
+/// Closed algebraic error domain for AST-level `READ`, `PROBE`, and `WRITE` callers ().
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqlAstError {
     #[error("InvalidReadSQL: {0}")]
@@ -53,7 +53,7 @@ impl SqlAstError {
     }
 }
 
-/// Unified single-pass SQL parse, bind, and schema-validation error (`Stụd #122`).
+/// Unified single-pass SQL parse, bind, and schema-validation error ().
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqlBindError {
     #[error("Empty SQL statement")]
@@ -107,7 +107,7 @@ impl SqlBindError {
 }
 
 /// Schema-aware SQL relation reference (`[schema.]table`) preserving schema qualification across
-/// `READ`, `INSERT`, `UPDATE`, and `DELETE` queries (`Stụd #122`).
+/// `READ`, `INSERT`, `UPDATE`, and `DELETE` queries ().
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct QualifiedTableRef {
     pub schema: Option<String>,
@@ -242,7 +242,7 @@ impl fmt::Display for SqlWriteOp {
     }
 }
 
-/// Algebraic classification of a validated `WRITE` statement's target scope (`Stụd #122`).
+/// Algebraic classification of a validated `WRITE` statement's target scope ().
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteScopeProbe {
     InsertNoPrecheck,

@@ -1,6 +1,6 @@
 //! Seam B three-recognizer SQL differential `proptest` (`Lark Grammar` <-> `BoundSqlStatement`
 //! <-> live `SQLite` execution & bytecode authorizer provenance) across `Mode::Probe`,
-//! `Mode::Read`, and `Mode::Write` (`<= 350` LOC).
+//! `Mode::Read`, and `Mode::Write` ().
 
 use lark_bpe_proptest::{
     strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},

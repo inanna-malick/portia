@@ -7,7 +7,7 @@ use portia_compiler::numerics::{dot_f64, silu_f64};
 use portia_compiler::wire::WireSlotEntryJson;
 use portia_core::LayerIndex;
 use portia_garak::GarakProbeFamily;
-use portia_garak::v2_concolic::compile_garak_v2_cartridge;
+use portia_garak::concolic::compile_garak_v2_cartridge;
 use portia_garak::{
     ActiveFamilySet, GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,
     GarakPartition, GarakReadoutSpec, GarakRoleSplit, GarakSolverError, GarakStagePlan, StageInput,

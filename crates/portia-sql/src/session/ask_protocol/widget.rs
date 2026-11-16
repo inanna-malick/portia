@@ -1,4 +1,4 @@
-//! Conversational `[MODE: ASK]` wire payload display formatting (`<= 350` LOC).
+//! Conversational `[MODE: ASK]` wire payload display formatting ().
 
 use super::AskInteractionMode;
 use serde::Deserialize;

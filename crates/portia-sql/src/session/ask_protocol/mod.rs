@@ -1,5 +1,5 @@
 //! Interactive `[MODE: ASK]` conversational clarification and out-of-context `[MODE: WRITE]`
-//! confirmation reply types (`AskUserReply`, `CoroutineStepEffect`, `<= 350` LOC).
+//! confirmation reply types (`AskUserReply`, `CoroutineStepEffect`).
 
 pub mod widget;
 #[cfg(test)]

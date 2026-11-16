@@ -10,7 +10,7 @@ pub use crate::synth_user::{
     run_synth_user_epistemic_episode_with_followups, sample_three_stance_batch_parallel,
     validate_opening_prompt_no_leakage, AutoOpenAiTransport, BranchingBeamConfig,
     ChatCompletionRequest, ChatCompletionTransport, ChatMessage, CodexExecChatTransport,
-    CurlChatCompletionTransport, DeterministicStewardUserEnv, DynamicSqliteScenarioPayload,
+    DeterministicStewardUserEnv, DynamicSqliteScenarioPayload, HttpChatCompletionTransport,
     OpenAiChatSynthUserEnv, OpenAiCoronerDiagnosis, SessionEvent, SynthUserAskExchange,
     SynthUserEnv, SynthUserEpisodeReceipt, SynthUserTurnContext, ThreeStanceSynthUserEnv,
     ThreeStanceUserCandidates, UserPragmaticStance, DEFAULT_CODEX_BIN,
@@ -314,35 +314,21 @@ pub use self::beam_tree::*;
 pub use self::live_sweep::*;
 pub use self::offline_sweep::*;
 pub use self::oracle_capture::*;
-pub use self::sql_matrix_report::*;
-pub use self::sql_matrix_runner::*;
+pub use self::sql_matrix::*;
 use self::sql_token_scan::{
     sql_tokens_reference_identifier_ci, sql_tokens_reference_integer_literal,
     sql_tokens_reference_string_literal_ci,
 };
 pub use self::turn_step::*;
-pub use self::wild_sql_runner::*;
+pub use self::wild_sql::*;
 
 mod beam_tree;
 mod live_sweep;
 mod offline_sweep;
 mod oracle_capture;
-mod oracle_capture_cold;
-#[cfg(test)]
-mod oracle_capture_contract_tests;
-mod oracle_capture_domains;
-mod oracle_capture_harvester;
-mod oracle_capture_repl;
-mod oracle_capture_train;
-mod oracle_capture_warm;
-mod oracle_rule;
-mod sql_matrix_report;
-mod sql_matrix_report_wire;
-mod sql_matrix_runner;
-#[cfg(test)]
-mod sql_matrix_runner_tests;
+mod sql_matrix;
 mod sql_token_scan;
 #[cfg(test)]
 mod tests;
 mod turn_step;
-pub mod wild_sql_runner;
+pub mod wild_sql;

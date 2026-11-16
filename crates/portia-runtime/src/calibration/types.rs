@@ -292,7 +292,16 @@ pub fn classify_payload_capture_boundaries(
                 .or_insert(CaptureBoundary::Background);
         }
     }
-    if body_tokens.len() > 3 {
+    if body_tokens.len() > 2 {
+        let interior_len = body_tokens.len() - 1;
+        let stride = (interior_len / 8).max(1);
+        let mut pos = 1usize;
+        while pos < body_tokens.len() {
+            positions
+                .entry(pos)
+                .or_insert(CaptureBoundary::Background);
+            pos += stride;
+        }
         positions
             .entry(body_tokens.len() / 2)
             .or_insert(CaptureBoundary::Background);

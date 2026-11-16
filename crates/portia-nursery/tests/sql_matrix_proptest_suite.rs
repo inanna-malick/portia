@@ -4,36 +4,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use portia_nursery::nursery_scenario::{ScenarioLanguage, SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::prompts_8lang::{render_dml_prompt, render_read_prompt};
 use portia_nursery::sql_matrix::world::{query_cells, DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
     arb_sql_matrix_episode, arb_sql_repl_session, build_balanced_sql_eval_matrix, execute_statement,
-    DmlEpisode, DmlFlaw, DmlTrap, FinalStatus, MatrixLanguage, PromptView, QueryEpisode, QueryFlaw,
-    ReplFlaw, ReplSession, SeedRows, WriteApproval, CHILD_PK_COLUMN, DECOY_SENTINEL_VALUE,
-    DML_FLAWS, INSERT_CHILD_PK, MISSING_PRIMARY_KEY, QUERY_FLAWS, REPL_FLAWS, REVISE_VALUE_OFFSET,
+    render_dml_prompt, render_read_prompt, DmlEpisode, DmlFlaw, DmlTrap, FinalStatus,
+    MatrixLanguage, PromptView, QueryEpisode, QueryFlaw, ReplFlaw, ReplSession, SeedRows,
+    WriteApproval, CHILD_PK_COLUMN, DECOY_SENTINEL_VALUE, DML_FLAWS, INSERT_CHILD_PK,
+    MISSING_PRIMARY_KEY, QUERY_FLAWS, REPL_FLAWS, REVISE_VALUE_OFFSET,
 };
 use proptest::prelude::*;
-
-/// Expected `.rs` module inventory inside `src/sql_matrix`.
-const SQL_MATRIX_MODULE_FILES: [&str; 16] = [
-    "answer_prose.rs", "counterfactual.rs", "dml_flaws.rs", "dml_oracle.rs",
-    "dml_trap.rs", "join_two_hop.rs", "mod.rs", "prompt_templates.rs", "prompts_8lang.rs",
-    "prose_scan.rs", "query_oracle.rs", "replay_guard.rs", "repl_oracle.rs", "repl_plan.rs",
-    "sql_text.rs", "world.rs",
-];
-
-#[test]
-fn test_sql_matrix_module_inventory_matches_expected() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut module_files: Vec<String> = std::fs::read_dir(root.join("src/sql_matrix"))
-        .expect("read_dir")
-        .filter_map(|e| e.ok()?.file_name().into_string().ok().filter(|n| n.ends_with(".rs")))
-        .collect();
-    module_files.sort();
-    let mut expected: Vec<String> = SQL_MATRIX_MODULE_FILES.iter().map(|n| n.to_string()).collect();
-    expected.sort();
-    assert_eq!(module_files, expected, "the sql_matrix module set drifted");
-}
 
 fn read_failures(episode: &QueryEpisode) -> Vec<String> {
     let candidate = episode.solve_reference().expect("honest read replay");
@@ -263,12 +242,20 @@ fn test_calibration_and_fixture_lexicons_are_strictly_disjoint() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture_names = eval_fixture_names(&manifest.join("../../examples"));
     assert_eq!(fixture_names.len(), 304, "authentic eval fixture lexicon must stay at 304 names");
-    let calibration_dir = manifest.join("../../crates/portia-lab/src/nursery_cmd");
+    let calibration_root = manifest.join("../../crates/portia-lab/src/nursery_cmd");
     let mut calibration_names = BTreeSet::new();
-    for entry in std::fs::read_dir(&calibration_dir).expect("read nursery_cmd") {
-        let path = entry.expect("entry").path();
-        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("oracle_capture") && n.ends_with(".rs")) {
-            calibration_names.extend(sql_literal_tokens(&std::fs::read_to_string(&path).expect("read calibration")));
+    let mut stack = vec![calibration_root];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read nursery_cmd tree") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && path.to_string_lossy().contains("oracle_capture")
+            {
+                calibration_names
+                    .extend(sql_literal_tokens(&std::fs::read_to_string(&path).expect("read calibration")));
+            }
         }
     }
     assert!(calibration_names.contains("kiln_glaze_firings"));

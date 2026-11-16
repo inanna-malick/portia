@@ -1,6 +1,6 @@
 //! `DeltaNet` decay-gate weights and background activation batches (`cartridge_compile::input_specs`).
 
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +40,7 @@ pub struct DeltaNetLayerWeightSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BackgroundActivationsSpec {
-    ByLayer(#[serde(with = "crate::wire_layer::keyed_by_layer")] LayerMap<Vec<Vec<f64>>>),
+    ByLayer(#[serde(with = "crate::wire::layer::keyed_by_layer")] LayerMap<Vec<Vec<f64>>>),
     Flat(Vec<Vec<f64>>),
 }
 

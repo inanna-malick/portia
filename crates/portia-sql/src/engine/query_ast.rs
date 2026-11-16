@@ -1,4 +1,4 @@
-//! Thin compatibility projections delegating 100% to [`crate::bound_sql`] (`Stụds #122–#124`).
+//! Thin compatibility projections delegating 100% to [`crate::bound_sql`].
 
 use std::collections::BTreeSet;
 

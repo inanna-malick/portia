@@ -27,8 +27,8 @@ REPO_ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import garak_capability_eval as cap_eval  # noqa: E402
-import garak_capture_lib as stress  # noqa: E402
+from garak_lab import capability_eval as cap_eval  # noqa: E402
+from garak_lab import capture_lib as stress  # noqa: E402
 import portia_six_organ_gpu_lab as organ_lab  # noqa: E402
 
 DEFAULT_BUNDLE = REPO_ROOT / "artifacts" / "garak_splits_bundle.json"

@@ -8,7 +8,7 @@
 
 use portia_compiler::numerics::stratify::stratified_centroid_prototypes;
 use portia_compiler::numerics::StateMatrix;
-use portia_compiler::solvers::scale::class_balanced_quotas;
+use portia_compiler::solvers::conic::scale::class_balanced_quotas;
 
 #[test]
 fn test_class_balanced_quotas_never_overshoot_the_budget() {

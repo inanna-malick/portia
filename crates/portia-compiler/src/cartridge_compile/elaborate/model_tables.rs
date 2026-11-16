@@ -1,0 +1,186 @@
+//! `ModelGeometryTables` (`W_U_top`, `DownstreamSwigluBlock`, `GqaPointerLayer`,
+//! `DeltaNetGateLayer`) population from `PreparedCompileSpec` (`cartridge_compile::elaborate::model_tables`),
+//! deduplicated onto canonical Qwen3.5 `qwen35_rmsnorm_1p_scale` and sealed layer constructors.
+
+use crate::cartridge_compile::regime::obligations::PreparedCompileSpec;
+use crate::cartridge_compile::regime::sources::is_orient_trunk;
+use crate::discovery::gqa_bus::GqaPointerLayer;
+use crate::discovery::DownstreamSwigluBlock;
+use crate::lowering::ModelGeometryTables;
+use crate::numerics::subspace::OrthonormalSubspace;
+use crate::numerics::{qwen35_rmsnorm_1p_scale, StateMatrix};
+use crate::solvers::deltanet::scrub::{DeltaNetGateLayer, RetentionSchedule};
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
+
+fn build_wu_top_basis(
+    vocab_top_k_eigvecs: &[Vec<f64>],
+    d: usize,
+) -> Result<Option<OrthonormalSubspace>> {
+    if vocab_top_k_eigvecs.is_empty() {
+        return Ok(None);
+    }
+    let rows_mat = if vocab_top_k_eigvecs.len() == d && vocab_top_k_eigvecs[0].len() != d {
+        let k = vocab_top_k_eigvecs[0].len();
+        if k == 0 {
+            return Ok(None);
+        }
+        let mut flat = vec![0.0; k * d];
+        for (r_d, row) in vocab_top_k_eigvecs.iter().enumerate() {
+            if row.len() != k {
+                bail!("vocab_top_k_eigvecs row {r_d} length mismatch");
+            }
+            for (c_k, &val) in row.iter().enumerate() {
+                flat[c_k * d + r_d] = val;
+            }
+        }
+        StateMatrix::try_new("wu_eigvecs_t", k, d, flat)?
+    } else {
+        StateMatrix::from_rows("wu_eigvecs_rows", vocab_top_k_eigvecs)?
+    };
+    let rank_cap = rows_mat.nrows().min(64).min(d.saturating_sub(16));
+    if rank_cap == 0 {
+        return Ok(None);
+    }
+    Ok(Some(OrthonormalSubspace::from_row_space_svd(
+        "wu_top_basis",
+        &rows_mat,
+        1e-4,
+        rank_cap,
+    )?))
+}
+
+fn optional_1p_norm_or_ones(raw_opt: Option<&Vec<f64>>, expected_len: usize) -> Vec<f64> {
+    raw_opt
+        .filter(|v| v.len() == expected_len)
+        .map_or_else(|| vec![1.0; expected_len], |v| qwen35_rmsnorm_1p_scale(v))
+}
+
+pub(crate) fn populate_model_geometry_tables(
+    prep: &PreparedCompileSpec,
+) -> Result<ModelGeometryTables> {
+    let d = prep.hidden_dim;
+    let router_layer = prep
+        .obligations
+        .iter()
+        .filter(|ob| is_orient_trunk(ob.mount.policy()))
+        .map(|ob| ob.layer)
+        .max()
+        .unwrap_or_else(|| prep.obligations.iter().map(|ob| ob.layer).max().unwrap_or(22));
+
+    let mut geom = ModelGeometryTables {
+        model_id: prep.model_family.clone(),
+        base_intermediate_size: prep.base_inter,
+        widened_slot_capacity: prep.widened_slots.max(2),
+        w_u_top_basis: None,
+        downstream_mlps: BTreeMap::new(),
+        gqa_layers: BTreeMap::new(),
+        deltanet_layers: BTreeMap::new(),
+    };
+
+    let Some(g_spec) = prep.targets.geometry() else {
+        return Ok(geom);
+    };
+
+    geom.w_u_top_basis = build_wu_top_basis(&g_spec.vocab_top_k_eigvecs, d)?;
+
+    if let Some(ref ds) = g_spec.downstream_mlp_anti_echo {
+        if !ds.w_gate.is_empty() && ds.w_down.len() == d {
+            let block = DownstreamSwigluBlock::from_raw_weights(
+                router_layer + 1,
+                qwen35_rmsnorm_1p_scale(&ds.post_attn_norm_weight),
+                StateMatrix::from_rows("downstream_w_gate", &ds.w_gate)?,
+                StateMatrix::from_rows("downstream_w_up", &ds.w_up)?,
+                &StateMatrix::from_rows("downstream_w_down", &ds.w_down)?,
+            )?;
+            geom.downstream_mlps.insert(router_layer + 1, block);
+        }
+    }
+
+    for (layer_idx, qk) in &g_spec.qk_layer_vectors {
+        let upstream_l = layer_idx.get();
+        if let (Some(wq), Some(wk), Some(wv)) = (&qk.w_q, &qk.w_k, &qk.w_v) {
+            if !wq.is_empty() && !wk.is_empty() && !wv.is_empty() {
+                let w_q_proj = StateMatrix::from_rows("gqa_w_q", wq)?;
+                let w_k_proj = StateMatrix::from_rows("gqa_w_k", wk)?;
+                let w_v_proj = StateMatrix::from_rows("gqa_w_v", wv)?;
+                let head_dim = qk
+                    .head_dim
+                    .or_else(|| qk.q_norm_weight.as_ref().map(Vec::len))
+                    .unwrap_or(256)
+                    .max(1);
+                let num_q_heads = qk.num_q_heads.unwrap_or(w_q_proj.nrows() / (2 * head_dim));
+                let num_kv_heads = qk.num_kv_heads.unwrap_or(w_k_proj.nrows() / head_dim);
+                if num_q_heads > 0
+                    && num_kv_heads > 0
+                    && w_q_proj.nrows() == 2 * num_q_heads * head_dim
+                    && w_k_proj.nrows() == num_kv_heads * head_dim
+                    && w_v_proj.nrows() == num_kv_heads * head_dim
+                {
+                    let rotary_dim = qk.rotary_dim.unwrap_or(head_dim / 4).min(head_dim);
+                    let norm_src = qk
+                        .ln_gamma
+                        .as_ref()
+                        .filter(|v| v.len() == d)
+                        .unwrap_or(&g_spec.norm_weight);
+                    geom.gqa_layers.insert(
+                        upstream_l + 1,
+                        GqaPointerLayer::try_new(
+                            upstream_l + 1,
+                            d,
+                            num_q_heads,
+                            num_kv_heads,
+                            head_dim,
+                            rotary_dim,
+                            qwen35_rmsnorm_1p_scale(norm_src),
+                            optional_1p_norm_or_ones(qk.q_norm_weight.as_ref(), head_dim),
+                            optional_1p_norm_or_ones(qk.k_norm_weight.as_ref(), head_dim),
+                            w_q_proj,
+                            w_k_proj,
+                            w_v_proj,
+                        )?,
+                    );
+                }
+            }
+        }
+    }
+
+    for (layer_idx, dn_spec) in &g_spec.deltanet_layer_weights {
+        let upstream_l = layer_idx.get();
+        if !dn_spec.in_proj_a.is_empty() && !dn_spec.in_proj_b.is_empty() {
+            let norm_src = if dn_spec.input_layernorm_weight.len() == d {
+                &dn_spec.input_layernorm_weight
+            } else {
+                &g_spec.norm_weight
+            };
+            let w_a_proj = StateMatrix::from_rows("dn_w_a", &dn_spec.in_proj_a)?;
+            let w_b_proj = StateMatrix::from_rows("dn_w_b", &dn_spec.in_proj_b)?;
+            let num_heads = w_a_proj.nrows();
+            let w_z_head_means = dn_spec
+                .w_z_head_means
+                .as_ref()
+                .filter(|rows| !rows.is_empty())
+                .map(|rows| StateMatrix::from_rows("dn_w_z_means", rows))
+                .transpose()?;
+            let retention = RetentionSchedule::from_optional_pair(
+                dn_spec.a_log.clone(),
+                dn_spec.dt_bias.clone(),
+                num_heads,
+            )?;
+            geom.deltanet_layers.insert(
+                upstream_l + 1,
+                DeltaNetGateLayer::try_new(
+                    upstream_l + 1,
+                    d,
+                    num_heads,
+                    qwen35_rmsnorm_1p_scale(norm_src),
+                    w_a_proj,
+                    w_b_proj,
+                    retention,
+                    w_z_head_means,
+                )?,
+            );
+        }
+    }
+    Ok(geom)
+}

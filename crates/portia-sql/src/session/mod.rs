@@ -4,10 +4,8 @@
 
 pub mod ask_protocol;
 pub mod observation;
-pub mod observation_ops;
 pub mod sql_session;
-pub mod table_name;
-pub mod wire_obs;
+
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +15,7 @@ pub use crate::engine::{
     parse_single_write_statement_target_and_op, parse_single_write_target_table, EngineError,
     SqlWriteOp,
 };
+pub use crate::table_name::{IdentifierCaseSemantics, TableName};
 
 pub use ask_protocol::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,
@@ -24,9 +23,10 @@ pub use ask_protocol::{
     AskInteractionMode, AskUserReply, CoroutineStepEffect, WriteConfirmReply, WriteConfirmState,
 };
 pub use observation::{
-    strip_markdown_code_fence, AstOperation, ColumnSchemaInfo, DriverObservation,
-    EpistemicDomainEnv, EpisodeObservation, ObservationOperation, ReadPurpose, TableName,
-    TableSchemaInfo,
+    format_driver_observation_for_worker, format_live_schema_summary,
+    format_observation_wire_chunk, strip_markdown_code_fence, AstOperation, ColumnSchemaInfo,
+    DriverObservation, EpistemicDomainEnv, EpisodeObservation, ObservationOperation, ReadPurpose,
+    TableSchemaInfo, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
 pub use portia_runtime::{
     allocate_unique_json_column_keys, truncate_wire_cell_value, AskChitchatPolicy, AskWidgetKind,
@@ -37,9 +37,4 @@ pub use sql_session::{
     DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
     SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory,
     DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
-};
-pub use table_name::IdentifierCaseSemantics;
-pub use wire_obs::{
-    format_driver_observation_for_worker, format_live_schema_summary,
-    format_observation_wire_chunk, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };

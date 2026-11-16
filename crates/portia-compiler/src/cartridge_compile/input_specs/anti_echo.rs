@@ -1,6 +1,6 @@
 //! Downstream (`L_total - 1`) MLP anti-echo slice (`cartridge_compile::input_specs`).
 
-use crate::numerics::qwen_checkpoint::ExtractedAntiEchoSlice;
+use crate::numerics::checkpoint::qwen_geometry::ExtractedAntiEchoSlice;
 use serde::{Deserialize, Serialize};
 
 fn default_top_k_anti_echo() -> usize {

@@ -2,12 +2,14 @@
 //!
 //! Enforces strict `JSON-RPC 2.0` wire framing (`jsonrpc == "2.0"`, absent `"id"` notification vs
 //! explicit `"id": null` request, scalar `id` validation, batch array framing, and structured
-//! `-32600` / `-32700` error responses on oversized or invalid-UTF-8 frames).
+//! `-32600` / `-32700` error responses on oversized or invalid-UTF-8 frames) across both
+//! synchronous (`stdio` / client) and `tokio` asynchronous (`UnixStream`) transports.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -153,6 +155,29 @@ pub fn parse_jsonrpc_request_object(
     })
 }
 
+fn decode_frame_buffer(buf: &mut Vec<u8>) -> Option<RpcFrameReadOutcome> {
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    if buf.len() > MAX_RPC_FRAME_BYTES {
+        return Some(RpcFrameReadOutcome::OversizedFrame {
+            limit_bytes: MAX_RPC_FRAME_BYTES,
+        });
+    }
+    let Ok(raw_str) = std::str::from_utf8(buf) else {
+        return Some(RpcFrameReadOutcome::InvalidUtf8);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(RpcFrameReadOutcome::Frame(trimmed.to_string()))
+    }
+}
+
 fn drain_until_newline(reader: &mut dyn BufRead) -> std::io::Result<()> {
     loop {
         let available = reader.fill_buf()?;
@@ -168,8 +193,23 @@ fn drain_until_newline(reader: &mut dyn BufRead) -> std::io::Result<()> {
     }
 }
 
-/// Read the next newline-delimited frame, classifying oversized (`> MAX_RPC_FRAME_BYTES`) and
-/// invalid-UTF-8 lines explicitly so servers can emit `-32600` / `-32700` JSON-RPC errors cleanly.
+async fn drain_until_newline_async<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+/// Read the next newline-delimited frame synchronously, classifying oversized (`> MAX_RPC_FRAME_BYTES`)
+/// and invalid-UTF-8 lines explicitly so servers can emit `-32600` / `-32700` JSON-RPC errors cleanly.
 pub fn read_next_rpc_frame(reader: &mut dyn BufRead) -> Result<RpcFrameReadOutcome> {
     let mut buf = Vec::new();
     loop {
@@ -199,8 +239,7 @@ pub fn read_next_rpc_frame(reader: &mut dyn BufRead) -> Result<RpcFrameReadOutco
             let chunk_len = available.len();
             if buf.len().saturating_add(chunk_len) > MAX_RPC_FRAME_BYTES {
                 reader.consume(chunk_len);
-                drain_until_newline(reader)
-                    .context("failed draining oversized JSON-RPC frame")?;
+                drain_until_newline(reader).context("failed draining oversized JSON-RPC frame")?;
                 return Ok(RpcFrameReadOutcome::OversizedFrame {
                     limit_bytes: MAX_RPC_FRAME_BYTES,
                 });
@@ -209,25 +248,59 @@ pub fn read_next_rpc_frame(reader: &mut dyn BufRead) -> Result<RpcFrameReadOutco
             reader.consume(chunk_len);
         }
 
-        if buf.ends_with(b"\n") {
-            buf.pop();
-            if buf.ends_with(b"\r") {
-                buf.pop();
+        if let Some(outcome) = decode_frame_buffer(&mut buf) {
+            return Ok(outcome);
+        }
+    }
+}
+
+/// Asynchronously read the next newline-delimited frame with identical bounded-memory and UTF-8 semantics.
+pub async fn read_next_rpc_frame_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<RpcFrameReadOutcome> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        loop {
+            let available = reader
+                .fill_buf()
+                .await
+                .context("failed reading async JSON-RPC frame stream")?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(RpcFrameReadOutcome::Eof);
+                }
+                break;
             }
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                let take_len = nl_pos + 1;
+                if buf.len().saturating_add(nl_pos) > MAX_RPC_FRAME_BYTES {
+                    reader.consume(take_len);
+                    return Ok(RpcFrameReadOutcome::OversizedFrame {
+                        limit_bytes: MAX_RPC_FRAME_BYTES,
+                    });
+                }
+                buf.extend_from_slice(&available[..take_len]);
+                reader.consume(take_len);
+                break;
+            }
+            let chunk_len = available.len();
+            if buf.len().saturating_add(chunk_len) > MAX_RPC_FRAME_BYTES {
+                reader.consume(chunk_len);
+                drain_until_newline_async(reader)
+                    .await
+                    .context("failed draining oversized async JSON-RPC frame")?;
+                return Ok(RpcFrameReadOutcome::OversizedFrame {
+                    limit_bytes: MAX_RPC_FRAME_BYTES,
+                });
+            }
+            buf.extend_from_slice(available);
+            reader.consume(chunk_len);
         }
-        if buf.len() > MAX_RPC_FRAME_BYTES {
-            return Ok(RpcFrameReadOutcome::OversizedFrame {
-                limit_bytes: MAX_RPC_FRAME_BYTES,
-            });
+
+        if let Some(outcome) = decode_frame_buffer(&mut buf) {
+            return Ok(outcome);
         }
-        let Ok(raw_str) = std::str::from_utf8(&buf) else {
-            return Ok(RpcFrameReadOutcome::InvalidUtf8);
-        };
-        let trimmed = raw_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        return Ok(RpcFrameReadOutcome::Frame(trimmed.to_string()));
     }
 }
 
@@ -245,6 +318,15 @@ pub fn read_jsonl_rpc_message(reader: &mut dyn BufRead) -> Result<Option<String>
     }
 }
 
+fn serialize_wire_reply_line(reply: &RpcWireReply) -> Result<String> {
+    let single_line = match reply {
+        RpcWireReply::Single(resp) => serde_json::to_string(resp)?,
+        RpcWireReply::Batch(items) => serde_json::to_string(items)?,
+    };
+    debug_assert!(!single_line.contains('\n') && !single_line.contains('\r'));
+    Ok(single_line)
+}
+
 /// Write a single-line `JSON-RPC 2.0` response terminated by `\n` and flush immediately.
 pub fn write_jsonl_rpc_response(
     writer: &mut dyn Write,
@@ -260,17 +342,36 @@ pub fn write_jsonl_rpc_response(
 
 /// Write either a single `JsonRpcResponse` or a batch JSON array terminated by `\n` and flush.
 pub fn write_jsonl_rpc_wire_reply(writer: &mut dyn Write, reply: &RpcWireReply) -> Result<()> {
-    match reply {
-        RpcWireReply::Single(resp) => write_jsonl_rpc_response(writer, resp),
-        RpcWireReply::Batch(items) => {
-            let single_line = serde_json::to_string(items)?;
-            debug_assert!(!single_line.contains('\n') && !single_line.contains('\r'));
-            writer.write_all(single_line.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-            Ok(())
-        }
-    }
+    let single_line = serialize_wire_reply_line(reply)?;
+    writer.write_all(single_line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Asynchronously write a single-line `JSON-RPC 2.0` response terminated by `\n` and flush.
+pub async fn write_jsonl_rpc_response_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &JsonRpcResponse,
+) -> Result<()> {
+    let single_line = serde_json::to_string(response)?;
+    debug_assert!(!single_line.contains('\n') && !single_line.contains('\r'));
+    writer.write_all(single_line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Asynchronously write either a single `JsonRpcResponse` or a batch JSON array terminated by `\n` and flush.
+pub async fn write_jsonl_rpc_wire_reply_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    reply: &RpcWireReply,
+) -> Result<()> {
+    let single_line = serialize_wire_reply_line(reply)?;
+    writer.write_all(single_line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -306,11 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn read_jsonl_rpc_message_rejects_oversized_and_recovers_next_frame() {
+    fn read_jsonl_rpc_message_rejects_oversized_and_recovers_next_frame_sync_and_async() {
         let mut payload = vec![b'a'; MAX_RPC_FRAME_BYTES + 16];
         payload.push(b'\n');
+        payload.extend_from_slice(&[0xff, 0xfe, b'\n']);
         payload.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
-        let mut cursor = std::io::Cursor::new(payload);
+
+        let mut cursor = std::io::Cursor::new(payload.clone());
         assert_eq!(
             read_next_rpc_frame(&mut cursor).unwrap(),
             RpcFrameReadOutcome::OversizedFrame {
@@ -319,7 +422,35 @@ mod tests {
         );
         assert_eq!(
             read_next_rpc_frame(&mut cursor).unwrap(),
+            RpcFrameReadOutcome::InvalidUtf8
+        );
+        assert_eq!(
+            read_next_rpc_frame(&mut cursor).unwrap(),
             RpcFrameReadOutcome::Frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".into())
         );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut async_cursor = std::io::Cursor::new(payload);
+            assert_eq!(
+                read_next_rpc_frame_async(&mut async_cursor).await.unwrap(),
+                RpcFrameReadOutcome::OversizedFrame {
+                    limit_bytes: MAX_RPC_FRAME_BYTES
+                }
+            );
+            assert_eq!(
+                read_next_rpc_frame_async(&mut async_cursor).await.unwrap(),
+                RpcFrameReadOutcome::InvalidUtf8
+            );
+            assert_eq!(
+                read_next_rpc_frame_async(&mut async_cursor).await.unwrap(),
+                RpcFrameReadOutcome::Frame(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".into()
+                )
+            );
+        });
     }
 }

@@ -1,7 +1,7 @@
 //! Differential bisimulation & determinism tests for:
 //! 1. Diagonal-`P` + Orthonormal Row-Space (`w = U z`) `solve_conic_linear_vector` vs. reference
 //!    dense-`P` full-space `Clarabel` across both reduced (`m_cand <= 2d/3`) and full-space (`m_cand > 2d/3`) regimes,
-//! 2. Multi-core `std::thread::scope` deterministic `WireCartridgeManifestJson` emission in `lowering`.
+//! 2. Rayon parallel (`par_iter`) deterministic `WireCartridgeManifestJson` emission in `lowering`.
 
 use clarabel::solver::{
     DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
@@ -13,7 +13,7 @@ use portia_compiler::lowering::{
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{l2_norm, StateMatrix};
-use portia_compiler::solvers::conic_qp::solve_conic_linear_vector;
+use portia_compiler::solvers::conic::qp::solve_conic_linear_vector;
 use portia_compiler::solvers::{dense_row_major_to_csc, NullspacePolicy, V2SolverConfig};
 use portia_compiler::wire::ResidualSource;
 use portia_core::{CartridgeBank, LayerIndex};
@@ -219,7 +219,7 @@ proptest! {
 }
 
 #[test]
-fn parallel_thread_scope_lowering_is_byte_exact_deterministic() {
+fn parallel_rayon_lowering_is_byte_exact_deterministic() {
     let d = 64usize;
     let mut reg = CaptureRegistry::new();
     let mut expr_opt: Option<Circuit> = None;
@@ -307,7 +307,7 @@ fn parallel_thread_scope_lowering_is_byte_exact_deterministic() {
 #[test]
 fn lowering_chordal_push_audit_can_fail_on_an_inverted_target() {
     use portia_compiler::lowering::min_positive_chordal_push_cosine;
-    use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
+    use portia_compiler::solvers::swiglu::ternary::CursorPolarity;
     use portia_compiler::wire::WireSlotEntryJson;
 
     let d = 8usize;

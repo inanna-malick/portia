@@ -1,5 +1,10 @@
 //! Unified Multi-Database SQL Backend (`SQLite` + `PostgreSQL` + `MySQL`) powered by
 //! `sqlx 0.8.6` and `sea-schema 0.16.2`.
+//!
+//! Organized into three conceptual rooms:
+//! - [`connection`]: `DbTarget`, `SqlDialectKind`, `RedactedDbDisplay`, `DbAccessMode`, & `VACUUM INTO` sandboxing
+//! - [`discovery`]: Single canonical 3-dialect `TableSchema` discovery (`columns` + `foreign_keys` + `check_constraints`)
+//! - [`execution`]: `SqlxMultiDbBackend` streaming read budgets, lossless cell decoding, & guarded write transactions
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,22 +19,12 @@ use sqlparser::tokenizer::Token;
 
 use crate::engine::SqlWriteOp;
 
-mod discovery;
-mod executor;
-mod redaction;
-mod row_decode;
-mod sandbox;
-mod sqlite_epoch;
-mod target;
-mod write_error;
-mod write_tx;
+pub(crate) mod connection;
+pub(crate) mod discovery;
+pub(crate) mod execution;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod budget_tests;
-#[cfg(test)]
-mod session_tests;
 
 /// Streaming resource budget enforced across [`SqlxMultiDbBackend::query_readonly`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +174,11 @@ impl QualifiedTableRef {
     pub fn quoted(&self, dialect: SqlDialectKind) -> String {
         match &self.schema {
             Some(s) if !s.is_empty() => {
-                format!("{}.{}", dialect.quote_ident(s), dialect.quote_ident(&self.table))
+                format!(
+                    "{}.{}",
+                    dialect.quote_ident(s),
+                    dialect.quote_ident(&self.table)
+                )
             }
             Some(_) | None => dialect.quote_ident(&self.table),
         }
@@ -295,18 +294,16 @@ where
 }
 
 pub use crate::engine::QualifiedTableRef;
+pub use connection::{
+    clone_sqlite_via_sqlx_or_backup, redact_db_url_credentials, scrub_db_url_error, DbAccessMode,
+    DbTarget, RedactedDbDisplay, SqlDialectKind, SqliteEpochSnapshot,
+};
 pub use discovery::{
     format_describe_table_rows, format_show_tables_rows, normalize_sea_mysql_type,
     normalize_sea_postgres_type, normalize_sea_sqlite_type, normalize_sql_type_name,
     CanonicalSqlType,
 };
-pub use executor::SqlxMultiDbBackend;
-pub use redaction::{redact_db_url_credentials, scrub_db_url_error, RedactedDbDisplay};
-pub use row_decode::{
+pub use execution::{
     decode_mysql_row_cells, decode_postgres_row_cells, decode_sqlite_row_cells,
-    format_sql_blob_cell, LiveSqlxPool,
+    format_sql_blob_cell, GuardedWriteError, LiveSqlxPool, ReadonlyQueryError, SqlxMultiDbBackend,
 };
-pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
-pub use sqlite_epoch::SqliteEpochSnapshot;
-pub use target::{DbTarget, SqlDialectKind};
-pub use write_error::{GuardedWriteError, ReadonlyQueryError};

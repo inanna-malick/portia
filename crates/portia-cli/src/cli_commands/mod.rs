@@ -1,12 +1,8 @@
 //! Top-level CLI argument AST (`Cli`, `Commands`, `WorkerRuntimeArgs`) and subcommand modules.
 
 pub mod compile_cmds;
-pub mod line_input;
-pub mod ooda_format;
-#[cfg(feature = "tui")]
-pub mod repl_controller;
-pub mod repl_tui;
-pub mod run_repl;
+pub mod interactive;
+pub mod run_cmd;
 pub mod session_cmd;
 pub mod session_init;
 
@@ -17,15 +13,17 @@ pub use compile_cmds::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
     fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
 };
-pub use line_input::{
+pub use interactive::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
-    read_interactive_ask_reply_from_reader_with_mode, LineInputFrontend, ReplCommand,
+    read_interactive_ask_reply_from_reader_with_mode, repl_subcommand, tui_subcommand,
+    LineInputFrontend, ReplCommand,
 };
-pub use ooda_format::format_human_readable_session_events;
 #[cfg(feature = "tui")]
-pub use repl_controller::{execute_session_command, SessionRenderMode};
-pub use repl_tui::{repl_subcommand, tui_subcommand};
-pub use run_repl::{inspect_subcommand, run_subcommand};
+pub use interactive::{execute_session_command, SessionRenderMode};
+pub use portia_rpc::{
+    format_human_readable_session_events, sanitize_terminal_single_line, sanitize_terminal_text,
+};
+pub use run_cmd::{inspect_subcommand, run_subcommand};
 pub use session_cmd::{session_subcommand, SessionSubcommand};
 pub use session_init::spawn_configured_worker;
 
@@ -219,7 +217,7 @@ pub enum Commands {
     #[command(name = "rpc")]
     Rpc {
         /// Serve newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (default when `--unix-socket` is omitted).
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "unix_socket")]
         stdio: bool,
         /// Bind a local Unix domain socket for concurrent/sequential `JSON-RPC 2.0` client connections.
         #[arg(long)]

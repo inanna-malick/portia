@@ -3,8 +3,8 @@
 //! Models session coroutine suspension (`Idle` vs `AwaitingAskReply`) and disjoint RPC method
 //! payloads (`PromptSessionArgs` vs `ResumeSessionArgs`) as closed sum types (`|Type| == |ValidStates|`).
 
-use super::breakpoint::AskBreakpointView;
-pub use super::workspace::redact_db_url_credentials;
+use crate::session::breakpoint::AskBreakpointView;
+pub use crate::session::workspace::redact_db_url_credentials;
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
 use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
 pub use portia_runtime::{

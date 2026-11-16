@@ -16,23 +16,16 @@ portia-runtime = { path = "../portia-runtime" }
 portia-sql = { path = "../portia-sql" }
 portia-rpc = { path = "../portia-rpc" }
 portia-tui = { path = "../portia-tui", optional = true }
-safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
-thiserror.workspace = true
+clap.workspace = true
+rustyline = "17.0.2"
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-clap.workspace = true
-sqlx.workspace = true
-sea-schema.workspace = true
-tokio.workspace = true
-sqlparser.workspace = true
-safetensors.workspace = true
-memmap2.workspace = true
-rustyline = "17.0.2"
-tempfile = "3.10"
 
 [dev-dependencies]
 half.workspace = true
 proptest.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 unicode-width.workspace = true

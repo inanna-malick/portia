@@ -14,14 +14,14 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 iocraft.workspace = true
-smol.workspace = true
-futures.workspace = true
 crossterm.workspace = true
 csv.workspace = true
+sqlparser.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

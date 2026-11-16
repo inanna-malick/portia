@@ -188,6 +188,10 @@ impl LiveSqlSessionDriver {
                     rows,
                     self.task.write_confirm,
                 )
+                .with_table_constraints(
+                    schema.foreign_keys.clone(),
+                    schema.check_constraints.clone(),
+                )
             }
         }
     }

@@ -5,12 +5,12 @@ use crate::driver::LiveSqlSessionDriver;
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
-use portia_rpc::workspace::open_rpc_session_driver;
+use portia_rpc::open_rpc_session_driver;
 use portia_sql::{DbAccessMode, RedactedDbDisplay};
 
 pub use portia_runtime::spawn_configured_worker;
 
-pub(super) struct HeadlessSqlSession {
+pub(in crate::cli_commands) struct HeadlessSqlSession {
     pub driver: LiveSqlSessionDriver,
     pub worker: StdioQwenWorkerClient,
     pub redacted_db: RedactedDbDisplay,
@@ -22,7 +22,7 @@ pub(super) struct HeadlessSqlSession {
     pub ask_reply: Option<String>,
 }
 
-pub(super) fn init_headless_sql_worker_session(
+pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     db: &str,
     runtime: WorkerRuntimeArgs,
 ) -> Result<HeadlessSqlSession> {
@@ -80,7 +80,7 @@ pub(super) fn init_headless_sql_worker_session(
 }
 
 #[cfg(feature = "tui")]
-pub(super) struct InitializedSqlSession {
+pub(in crate::cli_commands) struct InitializedSqlSession {
     pub driver: LiveSqlSessionDriver,
     pub tui_state: crate::tui::TwoPaneTuiState,
     pub worker: StdioQwenWorkerClient,
@@ -90,7 +90,7 @@ pub(super) struct InitializedSqlSession {
 }
 
 #[cfg(feature = "tui")]
-pub(super) fn init_sql_worker_session(
+pub(in crate::cli_commands) fn init_sql_worker_session(
     db: &str,
     runtime: WorkerRuntimeArgs,
 ) -> Result<InitializedSqlSession> {

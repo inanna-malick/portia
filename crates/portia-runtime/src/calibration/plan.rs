@@ -10,12 +10,12 @@ use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};
 
-/// Returns `true` when `raw_plan` has accumulated `>= 24` Unicode scalar values and just finished
+/// Returns `true` when `raw_plan` has accumulated `>= 14` Unicode scalar values and just finished
 /// a complete sentence ending in `.`, `。`, `!`, or `?` preceded by `>= 3` alphabetic/CJK chars
 /// (excluding numbered list/decimal prefixes such as `"1."`, `"2."`, or `"v1.2."`).
 #[must_use]
 pub fn plan_ended_complete_sentence(raw_plan: &str) -> bool {
-    if raw_plan.chars().count() < 24 {
+    if raw_plan.chars().count() < 14 {
         return false;
     }
     let Some(stripped) = raw_plan.strip_suffix(['.', '。', '!', '?']) else {

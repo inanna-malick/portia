@@ -4,14 +4,14 @@ use super::anti_echo::DownstreamMlpAntiEchoSpec;
 use super::qk_vectors::QkLayerVectorsSpec;
 use super::weights::DeltaNetLayerWeightSpec;
 use super::TokenReadoutContrastSpec;
-use crate::numerics::qwen_checkpoint::{
+use crate::numerics::checkpoint::qwen_geometry::{
     extract_compiler_weight_geometry_with_options, CheckpointGeometryOptions,
     ExtractedCompilerWeightGeometry,
 };
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{apply_qwen35_rmsnorm_1p_weight, dot_f64, normalize_unit_vec, StateMatrix};
-use crate::solvers::deltanet_scrub::RetentionSchedule;
-use crate::wire_layer::LayerMap;
+use crate::solvers::deltanet::scrub::RetentionSchedule;
+use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
 use portia_core::{LayerIndex, Mode};
 use serde::{Deserialize, Serialize};
@@ -43,13 +43,13 @@ pub struct CompilerWeightGeometrySpec {
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire_layer::keyed_by_layer"
+        with = "crate::wire::layer::keyed_by_layer"
     )]
     pub qk_layer_vectors: LayerMap<QkLayerVectorsSpec>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire_layer::keyed_by_layer"
+        with = "crate::wire::layer::keyed_by_layer"
     )]
     pub deltanet_layer_weights: LayerMap<DeltaNetLayerWeightSpec>,
     #[serde(default)]

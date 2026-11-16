@@ -1,19 +1,19 @@
 //! Kleisli multi-stage `compile_circuit_staged` runner & asymmetric `EpistemicBus` codebook
 //! prebuilder (`lowering::staged`).
 
-use crate::discovery::epistemic_codebook::synthesize_epistemic_codebook_asymmetric;
+use crate::discovery::epistemic::synthesize_epistemic_codebook_asymmetric;
 use crate::discovery::gqa_bus::EpistemicAxis;
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::{
     allocate_neural_registers_with_kv_groups, AllocatedCoalescedGroup, RegisterAllocationPlan,
 };
 use crate::ir::{CaptureStageSpec, Circuit, EpistemicBus, Organ};
-use crate::lowering::chordal_audit::verify_seq_causality_and_provenance;
-use crate::lowering::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
+use crate::lowering::audit::chordal::verify_seq_causality_and_provenance;
+use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
 use crate::lowering::tables::{CaptureRegistry, CompiledCircuit, ModelGeometryTables};
 use crate::lowering::{assemble_compiled_circuit, compile_groups_parallel, verify_group_triggers_linked};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;

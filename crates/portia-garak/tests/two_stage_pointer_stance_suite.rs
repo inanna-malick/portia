@@ -6,7 +6,7 @@
 use portia_compiler::numerics::safetensors_io::load_qwen35_gqa_pointer_layer;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{l2_norm, StateMatrix};
-use portia_garak::v2_concolic::{
+use portia_garak::concolic::{
     compile_garak_v2_cartridge, compile_garak_v2_with_geometry, GarakV2GeometryExtras,
     GARAK_POINTER_RULE_NAMES,
 };

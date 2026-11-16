@@ -2,8 +2,11 @@
 //! identifiers, `SKIN_NAMES`, and all calibration schemas) plus `sql-matrix` worker-pool tests.
 
 use super::*;
-use crate::nursery_cmd::sql_matrix_report::MatrixSection;
-use crate::nursery_cmd::sql_matrix_runner::{
+use crate::nursery_cmd::sql_matrix::report::MatrixSection;
+use crate::nursery_cmd::sql_matrix::scripts::{
+    scripted_governance_turns, scripted_query_turns, scripted_repl_wave_turns,
+};
+use crate::nursery_cmd::sql_matrix::{
     build_work_items, run_sql_matrix as run_sql_matrix_sweep, SqlMatrixRunConfig as MatrixRunConfig,
     Work as MatrixWork,
 };
@@ -13,15 +16,15 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn calibration_eval_fixture_and_skin_name_lexicons_are_strictly_disjoint() {
+    use crate::nursery_cmd::oracle_capture::domains::TrainEpisodeSeed;
+    use crate::nursery_cmd::oracle_capture::trajectories::repl::{
+        open_wide_calibration_driver, WIDE_CALIBRATION_SHAPES,
+    };
+    use crate::nursery_cmd::oracle_capture::trajectories::train::build_calibration_train_sql_coordinates;
     use crate::nursery_cmd::oracle_capture::{
         open_external_domain_driver, open_plain_unguarded_domain_driver, open_train_episode_driver,
         CALIBRATION_LEXICON_ANCHORS, EXTERNAL_CALIBRATION_DOMAINS, MAX_ORACLE_TRAIN_EPISODES,
     };
-    use crate::nursery_cmd::oracle_capture_domains::TrainEpisodeSeed;
-    use crate::nursery_cmd::oracle_capture_repl::{
-        open_wide_calibration_driver, WIDE_CALIBRATION_SHAPES,
-    };
-    use crate::nursery_cmd::oracle_capture_train::build_calibration_train_sql_coordinates;
 
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut fixture_paths: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
@@ -128,12 +131,17 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
         })
         .sum();
     let turns = mock_script(&items);
+    let mock_dir = tempfile::Builder::new()
+        .prefix("portia_sql_matrix_mock_")
+        .tempdir()
+        .expect("mock worker tempdir");
+    let log_path = mock_dir.path().join("mock.log");
     let config = MatrixRunConfig {
-        worker_cmd: Some(mock_worker_command(&turns)),
+        worker_cmd: Some(mock_worker_command(mock_dir.path(), &log_path, &turns)),
         ..config
     };
     let report = run_sql_matrix_sweep(&config).expect("live mock sweep");
-    let log = std::fs::read_to_string(mock_log_path()).expect("mock op log");
+    let log = std::fs::read_to_string(&log_path).expect("mock op log");
     let ops: Vec<&str> = log.lines().collect();
     assert_eq!(ops.iter().filter(|op| **op == "startup").count(), 1);
     assert_eq!(ops.iter().filter(|op| **op == "reset_session").count(), items.len());
@@ -161,9 +169,6 @@ fn live_worker_pool_reuses_one_process_across_episodes_and_warm_waves() {
         .per_episode
         .iter()
         .all(|receipt| receipt.observed_status != portia_nursery::sql_matrix::FinalStatus::Failed));
-    for path in [mock_log_path(), mock_script_path(), mock_worker_path()] {
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 fn mock_script(items: &[MatrixWork]) -> Vec<Vec<(u32, String)>> {
@@ -202,22 +207,13 @@ fn mock_turn_tokens(mode: Mode, payload: &str) -> Vec<(u32, String)> {
     ]
 }
 
-fn mock_log_path() -> PathBuf {
-    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.log", std::process::id()))
-}
-
-fn mock_script_path() -> PathBuf {
-    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.json", std::process::id()))
-}
-
-fn mock_worker_path() -> PathBuf {
-    std::env::temp_dir().join(format!("portia_sql_matrix_mock_{}.py", std::process::id()))
-}
-
-fn mock_worker_command(turns: &[Vec<(u32, String)>]) -> String {
-    let (script_path, worker_path, log_path) =
-        (mock_script_path(), mock_worker_path(), mock_log_path());
-    let _ = std::fs::remove_file(&log_path);
+fn mock_worker_command(
+    dir: &Path,
+    log_path: &Path,
+    turns: &[Vec<(u32, String)>],
+) -> String {
+    let script_path = dir.join("mock_script.json");
+    let worker_path = dir.join("mock_worker.py");
     let script = serde_json::json!({
         "turns": turns.iter().map(|turn| turn.iter().map(|(id, piece)| serde_json::json!([id, piece])).collect::<Vec<_>>()).collect::<Vec<_>>()
     });

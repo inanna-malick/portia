@@ -71,7 +71,7 @@ pub enum SessionSubcommand {
         #[arg(long, value_name = "NOTE", conflicts_with_all = ["approve", "deny", "decision"])]
         revise: Option<String>,
         /// Explicit decision string (`ALLOW` or `DENY`).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["approve", "deny", "revise"])]
         decision: Option<String>,
         /// Free-form clarification or revision reply text.
         #[arg(long = "text")]

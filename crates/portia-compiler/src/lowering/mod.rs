@@ -2,17 +2,14 @@
 //! [`CaptureRegistry`], coalesces $\mathfrak{so}(d)$ Lie equivalence classes, and emits a verified
 //! [`WireCartridgeManifestJson`].
 
+pub(crate) mod audit;
 pub mod captures;
-mod chordal_audit;
-mod coalesce;
-mod organ_audit;
-mod pointer_worker;
-mod rule_worker;
+pub(crate) mod extract;
 mod staged;
 pub mod tables;
 
-pub use chordal_audit::min_positive_chordal_push_cosine;
-pub use coalesce::build_union_forbidden_subspace;
+pub use audit::chordal::min_positive_chordal_push_cosine;
+pub use extract::coalesce::build_union_forbidden_subspace;
 pub use staged::compile_circuit_staged;
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
@@ -26,15 +23,15 @@ use crate::ir::regalloc::{
 };
 use crate::ir::scope_types::{CartridgeScope, ScopedCircuit};
 use crate::ir::{Circuit, EpistemicBridgeAudit, Organ, TriggerHandle};
-use crate::lowering::chordal_audit::verify_seq_causality_and_provenance;
-use crate::lowering::coalesce::compile_coalesced_group;
-use crate::lowering::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
+use crate::lowering::audit::chordal::verify_seq_causality_and_provenance;
+use crate::lowering::extract::coalesce::compile_coalesced_group;
+use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
 use crate::lowering::staged::{prebuild_bus_codebooks, PrebuiltBusMap};
 use crate::wire::{
     DEFAULT_SWIGLU_LEAK_CEILING, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
     WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -143,13 +140,35 @@ pub(crate) fn assemble_compiled_circuit(
         max_neg_leak_l2 = max_neg_leak_l2.max(art.max_neg_leak_l2);
         let layer_key = LayerIndex::new(art.host_mlp_layer);
         let cap = registry.resolve(art.trigger, layer_key)?;
-        let rule_cos = min_positive_chordal_push_cosine(
+        let mut rule_cos = min_positive_chordal_push_cosine(
             &entry,
             &cap.polarities,
             &cap.on_cursor_pre_mlp,
             &art.target_hat,
             None,
         );
+        if !cap.solver_config.extra_on_cursor_rows.is_empty()
+            && cap
+                .polarities
+                .iter()
+                .all(|&p| p == crate::solvers::swiglu::polarity::CursorPolarity::PlusOne)
+        {
+            let ext_mat = crate::numerics::StateMatrix::from_rows(
+                "extra_on_audit",
+                &cap.solver_config.extra_on_cursor_rows,
+            )?;
+            let ext_pol = vec![
+                crate::solvers::swiglu::polarity::CursorPolarity::PlusOne;
+                ext_mat.nrows()
+            ];
+            rule_cos = rule_cos.min(min_positive_chordal_push_cosine(
+                &entry,
+                &ext_pol,
+                &ext_mat,
+                &art.target_hat,
+                None,
+            ));
+        }
         min_pos_cos = min_pos_cos.min(rule_cos);
         for member_lbl in &art.member_labels {
             resolved_target_dirs.insert(member_lbl.clone(), art.resolved_unit_omega.clone());
@@ -318,4 +337,122 @@ pub fn compile_intent_program(
     geom: &ModelGeometryTables,
 ) -> Result<CompiledProgramV2, V2CompilerError> {
     compile_circuit(circuit, registry, geom)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compile_circuit, compile_scoped_circuit, CaptureRegistry, ModelGeometryTables,
+        RuleCaptureData,
+    };
+    use crate::discovery::gqa_bus::GqaPointerLayer;
+    use crate::error::V2CompilerError;
+    use crate::ir::scope_types::{ScopedCircuit, StaticPermanentScope};
+    use crate::ir::{DeltaNetActuation, DeltaNetWindow, Locus, Organ};
+    use crate::numerics::sod::ChordalAngleRad;
+    use crate::numerics::StateMatrix;
+    use crate::solvers::deltanet::scrub::{DeltaNetGateLayer, RetentionSchedule};
+    use crate::solvers::V2SolverConfig;
+    use portia_core::LayerIndex;
+
+    #[test]
+    fn scoped_circuit_threads_leak_ceiling_and_rejects_cancelled_audited_organ() {
+        let d = 64usize;
+        let hd = 8usize;
+        let mut wq = vec![vec![0.0; d]; 2 * 2 * hd];
+        let mut wk = vec![vec![0.0; d]; hd];
+        let mut wv = vec![vec![0.0; d]; hd];
+        for i in 0..hd {
+            wv[i][i] = 1.0;
+            wq[i][16 + i] = 1.2;
+            wk[i][16 + i] = 1.2;
+        }
+        let gqa = GqaPointerLayer::try_new(
+            15,
+            d,
+            2,
+            1,
+            hd,
+            0,
+            vec![1.0; d],
+            vec![1.0; hd],
+            vec![1.0; hd],
+            StateMatrix::from_rows("wq", &wq).unwrap(),
+            StateMatrix::from_rows("wk", &wk).unwrap(),
+            StateMatrix::from_rows("wv", &wv).unwrap(),
+        )
+        .unwrap();
+        let mut geom = ModelGeometryTables {
+            model_id: "Qwen/Qwen3.5-0.8B".into(),
+            base_intermediate_size: 256,
+            widened_slot_capacity: 16,
+            ..Default::default()
+        };
+        geom.gqa_layers.insert(15, gqa);
+
+        let mk_vec = |idx: usize, val: f64| {
+            let mut v = vec![0.0; d];
+            v[idx] = val;
+            v
+        };
+        let (loc_a, loc_b) = (Locus::new(), Locus::new());
+        let mut reg = CaptureRegistry::new();
+        for (loc, c_on) in [(loc_a, 40usize), (loc_b, 41usize)] {
+            let mut off_v = mk_vec(42, 4.0);
+            off_v[c_on] = 0.5;
+            reg.bind_locus_slice(
+                loc,
+                LayerIndex::new(14),
+                RuleCaptureData::standard_positive(
+                    StateMatrix::from_rows("on", &[mk_vec(c_on, 5.0)]).unwrap(),
+                    StateMatrix::from_rows("res", &[mk_vec(48, 20.0)]).unwrap(),
+                    StateMatrix::from_rows("off", &[off_v]).unwrap(),
+                    V2SolverConfig::default(),
+                ),
+            );
+        }
+
+        let rot = loc_a.drives(Organ::ResidualRotation {
+            layer: LayerIndex::new(14),
+            target_dir: mk_vec(50, 1.0),
+            angle: ChordalAngleRad::new(0.25),
+        });
+        let scoped_ok = ScopedCircuit::<StaticPermanentScope>::new_static(rot.clone(), 0.08);
+        let compiled_ok = compile_scoped_circuit(&scoped_ok, &reg, &geom).unwrap();
+        assert_eq!(
+            compiled_ok.manifest.bisimulation_receipt.as_ref().unwrap().leak_ceiling,
+            0.08
+        );
+        let scoped_impossible = ScopedCircuit::<StaticPermanentScope>::new_static(rot, 1e-18);
+        assert!(compile_scoped_circuit(&scoped_impossible, &reg, &geom).is_err());
+
+        let dn = DeltaNetGateLayer::try_new(
+            15,
+            d,
+            2,
+            vec![1.0; d],
+            StateMatrix::from_rows("wa", &[mk_vec(30, 1.0), mk_vec(31, 1.0)]).unwrap(),
+            StateMatrix::from_rows("wb", &[mk_vec(32, 1.0), mk_vec(33, 1.0)]).unwrap(),
+            RetentionSchedule::Uniform,
+            None,
+        )
+        .unwrap();
+        geom.deltanet_layers.insert(15, dn);
+        let dn_win = DeltaNetWindow::before_deltanet(LayerIndex::new(15)).unwrap();
+        let dn_pos = loc_a.drives(Organ::DeltaNetControl {
+            window: dn_win,
+            actuation: DeltaNetActuation::WriteShield { shield_heads: vec![0] },
+            angle: ChordalAngleRad::new(0.25),
+        });
+        let dn_neg = loc_a.drives(Organ::DeltaNetControl {
+            window: dn_win,
+            actuation: DeltaNetActuation::WriteShield { shield_heads: vec![0] },
+            angle: ChordalAngleRad::new(-0.25),
+        });
+        assert!(matches!(
+            compile_circuit(&dn_pos.and(dn_neg), &reg, &geom),
+            Err(V2CompilerError::DegenerateProjectedTarget { .. })
+        ));
+    }
 }

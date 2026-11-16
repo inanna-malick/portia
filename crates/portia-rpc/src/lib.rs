@@ -1,41 +1,34 @@
-//! `portia-rpc` — Plain newline-delimited `JSON-RPC 2.0` session daemon (`stdio` + Unix domain
-//! socket) and client for stateful multi-session Qwen + Portia SQL coroutines (`session.open`,
-//! `session.prompt`, `session.resume`, `session.inspect`, `session.query`, `session.list`,
-//! `session.reset`, `session.close`, `daemon.shutdown`).
+//! `portia-rpc` — Plain newline-delimited `JSON-RPC 2.0` session daemon (`stdio` + `tokio` Unix
+//! domain socket) and client for stateful multi-session Qwen + Portia SQL coroutines
+//! (`session.open`, `session.prompt`, `session.resume`, `session.inspect`, `session.query`,
+//! `session.list`, `session.reset`, `session.close`, `daemon.shutdown`).
 
-pub mod breakpoint;
-mod cartridge_probe;
-pub mod client;
-mod coroutine;
-mod coroutine_outcomes;
-mod forensics;
+pub mod inspect;
 pub mod protocol;
-pub mod scale_profile;
 pub mod server;
-mod server_dispatch;
 pub mod session;
-pub mod span_recorder;
 pub mod terminal_format;
+pub mod transport;
 pub mod types;
-pub mod unix_socket;
-pub mod worker_pool;
-pub mod workspace;
 
-pub use breakpoint::{AskBreakpointView, AskBreakpointWidgetKind, SuspendedAskResolution};
-pub use client::{
-    current_effective_uid, ensure_daemon_listening_or_spawn, resolve_default_session_socket_path,
-    rpc_call_unix_socket, DaemonSpawnConfig,
-};
-pub use scale_profile::{
+pub use inspect::{
     compact_badge_from_family, discover_candidate_cartridge_paths, resolve_qwen_scale_band,
-    CartridgeTopologyProbe, QwenScaleBand, SlotSpanProbe,
+    CartridgeTopologyProbe, ModelScaleSpec, QwenScaleBand, RecordedContextSpan,
+    SessionContextLedger, SessionSpanKind, SlotSpanProbe,
 };
-pub use server::{SessionFleetServer, MAX_FLEET_SESSIONS};
-pub use session::ManagedSqlSession;
-pub use span_recorder::{RecordedContextSpan, SessionContextLedger, SessionSpanKind};
+pub use server::{SessionFleetServer, SharedWorkerPool, WorkerPoolKey, MAX_FLEET_SESSIONS};
+pub use session::{
+    open_rpc_session_driver, redact_db_url_credentials, scrub_secret_from_error,
+    AskBreakpointView, AskBreakpointWidgetKind, ManagedSqlSession, SuspendedAskResolution,
+};
 pub use terminal_format::{
     format_human_readable_session_events, parse_repl_command, sanitize_terminal_single_line,
     sanitize_terminal_text, ReplCommand,
+};
+pub use transport::{
+    current_effective_uid, ensure_daemon_listening_or_spawn, resolve_default_session_socket_path,
+    rpc_call_unix_socket, serve_unix_socket, serve_unix_socket_async,
+    validate_unix_socket_path_len, DaemonSpawnConfig, MAX_UNIX_SOCKET_PATH_BYTES,
 };
 pub use types::{
     CapturedSpanSample, CartridgeSelection, InspectSessionArgs, MountedCartridgeState,
@@ -43,10 +36,6 @@ pub use types::{
     SessionId, SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry,
     WireRouteOpenTag,
 };
-pub use unix_socket::{
-    serve_unix_socket, validate_unix_socket_path_len, MAX_UNIX_SOCKET_PATH_BYTES,
-};
-pub use worker_pool::{SharedWorkerPool, WorkerPoolKey};
 
 use anyhow::Result;
 use std::io::{self, BufWriter};

@@ -2,9 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::sql_matrix::sql_text::is_mutating_statement;
 use crate::sql_matrix::world::{execute_statement, query_cells, DbSnapshot};
-use crate::sql_matrix::FinalStatus;
+use crate::sql_matrix::{is_mutating_statement, FinalStatus};
 
 use super::schemas::WildSqlSchemaKind;
 

@@ -13,4 +13,5 @@ mod live_openai_sweep_tests;
 mod offline_sweep_tests;
 mod oracle_capture_e2e;
 mod oracle_capture_fixture;
+mod oracle_capture_roots_and_jobs;
 mod worker_and_cli_tests;

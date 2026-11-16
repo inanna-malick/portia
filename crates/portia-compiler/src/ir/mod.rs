@@ -1,18 +1,17 @@
 //! Compositional All-Isometric 6-Organ `Circuit` Algebra (`Define ⊥ Compose ⊥ Link`),
 //! parameterized via `recursion::MappableFrame` (`ir`).
 
-mod bus_check;
+pub mod bus;
 pub mod capture_plan;
-mod circuit_serde;
-pub mod epistemic_bus;
-pub mod gqa_window;
+pub mod gqa;
 pub mod handles;
 pub mod organ;
-pub mod pointer_actuation;
 pub mod regalloc;
-mod regalloc_slots;
 pub mod scope_types;
-mod symbol_table;
+
+pub use bus as epistemic_bus;
+pub use gqa as gqa_window;
+pub use gqa::pointer_actuation;
 
 pub use capture_plan::{CapturePlan, CaptureStageSpec, EpistemicBusPlan};
 pub use epistemic_bus::{EpistemicBridgeAudit, EpistemicBus, Sign};

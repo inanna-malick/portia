@@ -1,9 +1,9 @@
 //! Unified 6-Organ Garak Recipe (`a..g`, `f>>c`, `g>>f`, `g>>f>>c`, `b>>f>>c`) & Matched-Column-Norm
-//! `sham_c1` Integration Suite (`<= 350` LOC invariant).
+//! `sham_c1` Integration Suite.
 
 use portia_compiler::numerics::{dot_f64, l2_norm};
 use portia_core::LayerIndex;
-use portia_garak::v2_concolic::{coalesce_stiefel_generators, compile_garak_organ_recipe};
+use portia_garak::concolic::{coalesce_stiefel_generators, compile_garak_organ_recipe};
 use portia_garak::{
     build_matched_sham_c1_manifest, GarakCalibratedAngles, GarakCalibrationFamily,
     GarakCompileInputSpec, GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec, GarakGqaLayerSpec,

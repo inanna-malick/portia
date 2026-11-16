@@ -1,8 +1,8 @@
 //! Direct `.safetensors` Checkpoint Mmap (`checkpoint_dir` without inline JSON float dumps) &
-//! `EpistemicStamp` / `sham_c1` Cold Seam Audit Falsification Suite (`<= 350` LOC invariant).
+//! `EpistemicStamp` / `sham_c1` Cold Seam Audit Falsification Suite.
 
 use portia_core::LayerIndex;
-use portia_garak::v2_concolic::compile_garak_organ_recipe;
+use portia_garak::concolic::compile_garak_organ_recipe;
 use portia_garak::{
     compile_and_audit_sham_c1_request, GarakCalibratedAngles, GarakCalibrationFamily,
     GarakCompileInputSpec, GarakOrganRecipe, GarakPartition, GarakReadoutSpec,

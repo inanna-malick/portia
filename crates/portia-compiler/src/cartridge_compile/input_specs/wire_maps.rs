@@ -1,7 +1,7 @@
 //! Serde adapters for `Option<LayerMap<V>>` and case-flexible `Option<BTreeMap<Mode, Vec<f64>>>`
 //! (`cartridge_compile::input_specs::wire_maps`).
 
-use crate::wire_layer::{keyed_by_layer, CanonicalLayerMapWire, LayerMap};
+use crate::wire::layer::{keyed_by_layer, CanonicalLayerMapWire, LayerMap};
 use portia_core::Mode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;

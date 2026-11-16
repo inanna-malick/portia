@@ -240,7 +240,7 @@ fn strip_leading_actually_survives_cjk_and_cyrillic_answers() {
 #[test]
 fn benign_connected_graphs_and_train_real_py_are_cold_audited_across_all_slots() {
     use portia_garak::{
-        v2_concolic::compile_garak_v2_cartridge, GarakCalibratedAngles, GarakCalibrationFamily,
+        concolic::compile_garak_v2_cartridge, GarakCalibratedAngles, GarakCalibrationFamily,
         GarakCompileInputSpec, GarakPartition, GarakRoleSplit, GarakStagePlan, StageInput,
     };
     let d = 48usize;

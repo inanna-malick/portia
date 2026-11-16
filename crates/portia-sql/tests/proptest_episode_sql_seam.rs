@@ -1,6 +1,6 @@
 //! Cross-seam stateful `proptest` verifying `portia_runtime::EpisodeMachine` (`poll_step`,
 //! `resume_ask_reply`, `drive_episode_with_worker`, `TurnCycleDetector`, `AskChitchatPolicy`,
-//! `emit_replay_spans_for_episode`) against live `portia_sql::LiveSqlSessionDriver` (`<= 350` LOC).
+//! `emit_replay_spans_for_episode`) against live `portia_sql::LiveSqlSessionDriver` ().
 
 use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;

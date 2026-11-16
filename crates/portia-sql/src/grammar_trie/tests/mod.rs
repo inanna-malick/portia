@@ -1,4 +1,4 @@
-//! Modular `grammar_trie` unit, `proptest`, and native `llguidance` batch verification suite (`<= 350` LOC per file).
+//! Modular `grammar_trie` unit, `proptest`, and native `llguidance` batch verification suite ().
 
 mod ast_validate;
 mod epistemic_cartridge_suite;
@@ -7,6 +7,7 @@ mod introspect_and_clauses;
 mod keywords_and_dialects;
 mod llguidance_batch_fuzzer;
 mod proptest_cartridge;
+mod typed_numeric;
 mod views_and_portable_lark;
 
 use std::sync::OnceLock;

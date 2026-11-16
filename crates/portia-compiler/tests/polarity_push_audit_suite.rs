@@ -6,7 +6,7 @@
 
 use portia_compiler::lowering::min_positive_chordal_push_cosine;
 use portia_compiler::numerics::StateMatrix;
-use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
+use portia_compiler::solvers::swiglu::ternary::CursorPolarity;
 use portia_compiler::wire::WireSlotEntryJson;
 
 const D: usize = 8;

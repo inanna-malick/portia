@@ -2,12 +2,10 @@
 //! Synthetic User Coalgebras (`oracle`, `deterministic`, `luna`, `openai`), & `LiveRustAstDailyDriver`.
 
 pub mod lab_cli;
-mod lab_cli_runner;
-#[cfg(test)]
-mod lab_cli_tests;
 pub mod nursery_cmd;
 pub mod rust_driver;
 pub mod synth_user;
+pub(crate) mod worker_pool;
 
 pub use lab_cli::{execute_lab_command, LabCli, LabCommands};
 pub use nursery_cmd::{

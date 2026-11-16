@@ -4,7 +4,7 @@
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::StateMatrix;
-use crate::solvers::clarabel_ternary::CursorPolarity;
+use crate::solvers::swiglu::ternary::CursorPolarity;
 use crate::solvers::V2SolverConfig;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};

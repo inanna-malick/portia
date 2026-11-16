@@ -10,7 +10,7 @@ use crate::specs::{
     GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError,
 };
 use crate::ActiveFamilySet;
-pub use crate::v2_concolic::audit::compile_and_audit_sham_c1_request;
+pub use crate::concolic::audit::compile_and_audit_sham_c1_request;
 use portia_compiler::numerics::sod::{
     quantize_and_polish_bf16_nullspace, ChordalAngleRad, SubmergedFiberFrame,
 };

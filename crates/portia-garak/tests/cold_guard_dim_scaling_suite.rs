@@ -4,7 +4,7 @@
 //! `d <= 1024` (`0.8B`).
 
 use portia_core::LayerIndex;
-use portia_garak::v2_concolic::{cold_guard_ceiling, cold_guard_dim_scale, compile_garak_v2_cartridge};
+use portia_garak::concolic::{cold_guard_ceiling, cold_guard_dim_scale, compile_garak_v2_cartridge};
 use portia_garak::{GarakStagePlan, StageInput};
 use portia_garak::{
     GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,

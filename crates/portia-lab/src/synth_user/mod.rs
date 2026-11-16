@@ -27,9 +27,9 @@ use portia_runtime::{
 };
 use portia_sql::session::{strip_markdown_code_fence, DriverObservation};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::process::Stdio;
+use std::time::Duration;
 
 /// Classify whether an operator/user prompt snippet requests explicit write permission (`ALLOW`/`DENY`).
 #[must_use]
@@ -56,8 +56,8 @@ pub const DEFAULT_CODEX_LUNA_MODEL: &str = "gpt-6-luna";
 /// never exhaust completion headroom inside hidden reasoning tokens and return empty `content`.
 pub const DEFAULT_OPENAI_MAX_COMPLETION_TOKENS: usize = 4096;
 
-/// Default per-request `curl --max-time` timeout in seconds.
-pub const DEFAULT_CURL_TIMEOUT_SECS: u64 = 60;
+/// Default per-request HTTP timeout in seconds.
+pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 
 /// Default `codex` CLI binary name when `$PORTIA_CODEX_BIN` is unset.
 pub const DEFAULT_CODEX_BIN: &str = "codex";
@@ -154,7 +154,7 @@ pub struct BranchingBeamConfig {
     pub max_agent_steps_per_user_turn: usize,
     /// Hard safety ceiling on total explored branch nodes across the episode (default `750`).
     pub max_total_nodes: usize,
-    /// Number of concurrent `gpt-6-luna` sampling workers per tree level via `std::thread::scope` (default `8`).
+    /// Number of concurrent `gpt-6-luna` sampling workers per tree level on Tokio (default `8`).
     pub luna_concurrency: usize,
 }
 
@@ -269,7 +269,7 @@ mod openai_env;
 #[cfg(test)]
 mod tests;
 mod transport_codex;
-mod transport_curl;
+mod transport_http;
 
 pub use self::deterministic_env::*;
 pub use self::domain_grounding::{
@@ -283,4 +283,4 @@ pub(in crate::synth_user) use self::domain_grounding::{
 pub use self::episode_runner::*;
 pub use self::openai_env::*;
 pub use self::transport_codex::*;
-pub use self::transport_curl::*;
+pub use self::transport_http::*;

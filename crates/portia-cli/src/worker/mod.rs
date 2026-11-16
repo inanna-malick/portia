@@ -3,23 +3,28 @@
 //! [`portia_runtime::EpisodeMachine`].
 
 pub mod headless_loop;
-pub mod protocol;
 #[cfg(test)]
 mod tests;
 
 pub use crate::driver::{
-    extract_ask_interaction_mode, format_ask_payload_for_display, parse_ask_user_reply,
+    extract_ask_interaction_mode, format_ask_payload_for_display, format_driver_observation_for_worker,
+    format_live_schema_summary, format_observation_wire_chunk, parse_ask_user_reply,
     parse_clarification_reply, AskInteractionMode, AskUserReply, AskWidgetKind, AstOperation,
     CoroutineStepEffect, ObservationOperation, ReadPurpose,
 };
 pub use crate::model_identity::normalize_model_identifier;
 
 pub use portia_runtime::{
-    attach_session_error, build_lotl_followup_prompt, build_lotl_initial_prompt,
-    emit_session_outcome_stderr, format_lotl_user_prompt_envelope, resolve_default_cartridge_label,
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, CachedTurnGrammar,
+    allocate_unique_json_column_keys, attach_session_error, build_lotl_followup_prompt,
+    build_lotl_initial_prompt, emit_session_outcome_stderr, format_lotl_user_prompt_envelope,
+    is_unpatched_base_cartridge_sentinel, resolve_default_cartridge_label,
+    resolve_default_cartridge_label_for_model, spawn_configured_worker, truncate_wire_cell_value,
+    validate_explicit_cartridge_path, CachedTurnGrammar, CaptureBoundary, CaptureRequest,
+    CaptureValues, CapturedLayerState, CartridgeSelection, ConsumeTokenOutcome,
+    MountedCartridgeState, ObservationWireChunk, PrefillOutcome, SampledTokenOutcome,
     SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
-    TurnCycleDetector,
+    TurnCycleDetector, WorkerRequest, WorkerResponse, WorkerTransport, MAX_WIRE_CELL_CHARS,
+    MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 
 /// Resolve default Python worker `(python_bin, argv)` with `.venv/bin/python` auto-discovery
@@ -51,9 +56,10 @@ pub fn resolve_default_worker_argv(
 #[must_use]
 pub fn posix_shell_quote(arg: &str) -> String {
     if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+'))
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=' | b'+')
+        })
     {
         return arg.to_string();
     }
@@ -72,14 +78,6 @@ pub fn resolve_default_worker_command(
     }
     Ok(parts.join(" "))
 }
-
-pub use protocol::{
-    format_driver_observation_for_worker, format_live_schema_summary,
-    format_observation_wire_chunk, is_unpatched_base_cartridge_sentinel,
-    validate_explicit_cartridge_path, CaptureBoundary, CaptureRequest, CaptureValues,
-    CapturedLayerState, CartridgeSelection, MountedCartridgeState, ObservationWireChunk,
-    WorkerRequest, WorkerResponse,
-};
 
 pub use headless_loop::{
     run_headless_epistemic_turn_sequence_into,

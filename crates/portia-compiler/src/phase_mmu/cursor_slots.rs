@@ -16,13 +16,13 @@ use crate::phase_mmu::{
     synthesize_joint_kv_4color_codebook, JointKvPhaseMmuCodebook, PhaseMmuCompileConfig,
     PhaseMmuSegment,
 };
-use crate::solvers::conic_qp::solve_conic_linear_vector;
+use crate::solvers::conic::qp::solve_conic_linear_vector;
 use crate::solvers::V2SolverConfig;
 use crate::wire::{
     CompiledSlotBf16, ModeDecodeAudit, ResidualSource, WireBisimulationReceipt,
     WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson,
 };
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PrefillSegmentKind, WireBankKey};
 use std::collections::BTreeMap;
 

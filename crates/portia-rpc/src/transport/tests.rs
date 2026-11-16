@@ -1,0 +1,171 @@
+use super::super::client::rpc_call_unix_socket;
+use super::super::flock::{socket_sidecar_lock_path, MAX_UNIX_SOCKET_PATH_BYTES};
+use super::*;
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
+use serde_json::json;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn short_tmp_socket_path(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!("/tmp/prt-{}-{}-{n}.sock", std::process::id(), tag));
+    assert!(
+        path.as_os_str().as_encoded_bytes().len() <= 60,
+        "test socket path must be <= 60 bytes for macOS TMPDIR parity: {:?}",
+        path
+    );
+    path
+}
+
+fn wait_for_socket_ready(sock: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(pong) = rpc_call_unix_socket(sock, "ping", json!({})) {
+            assert_eq!(pong, json!({"pong": true}));
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Unix socket listener at {:?}",
+            sock
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn unix_socket_server_handles_requests_protects_regular_files_and_validates_sun_len() {
+    let long_path = PathBuf::from(format!("/tmp/{}.sock", "x".repeat(110)));
+    let len_err = serve_unix_socket(
+        &long_path,
+        RpcServerCliArgs {
+            default_model: "0.8b-base".to_string(),
+            default_cartridge: None,
+            worker_cmd: None,
+            model_family: None,
+            allow_cartridge_model_mismatch: false,
+        },
+    )
+    .expect_err("path > 103 bytes must fail Darwin SUN_LEN check");
+    assert!(format!("{len_err:#}").contains("SUN_LEN"));
+
+    let td = tempfile::tempdir().unwrap();
+    let precious_db = td.path().join("my.sqlite");
+    std::fs::write(&precious_db, b"SQLite format 3\0precious-data").unwrap();
+    if precious_db.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        let reg_err = serve_unix_socket(
+            &precious_db,
+            RpcServerCliArgs {
+                default_model: "0.8b-base".to_string(),
+                default_cartridge: None,
+                worker_cmd: None,
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            },
+        )
+        .expect_err("must refuse to unlink regular file");
+        assert!(format!("{reg_err:#}").contains("refusing to unlink"));
+        assert!(precious_db.is_file(), "regular file must never be deleted");
+    }
+
+    let sock = short_tmp_socket_path("srv");
+    let _ = std::fs::remove_file(&sock);
+    let sock_bg = sock.clone();
+    let handle = std::thread::spawn(move || {
+        serve_unix_socket(
+            &sock_bg,
+            RpcServerCliArgs {
+                default_model: "0.8b-base".to_string(),
+                default_cartridge: None,
+                worker_cmd: None,
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            },
+        )
+        .unwrap();
+    });
+
+    wait_for_socket_ready(&sock);
+
+    let listed = rpc_call_unix_socket(&sock, "session.list", json!({})).unwrap();
+    assert_eq!(listed, json!({"count": 0, "sessions": []}));
+
+    let shut = rpc_call_unix_socket(&sock, "daemon.shutdown", json!({})).unwrap();
+    assert_eq!(shut["status"], json!("shutting_down"));
+    handle.join().unwrap();
+    assert!(!sock.exists(), "socket file must be unlinked on shutdown");
+    let _ = std::fs::remove_file(socket_sidecar_lock_path(&sock, ".lock"));
+}
+
+#[test]
+fn unix_socket_tokio_loop_serves_sqlx_sessions_and_wakes_idle_clients_on_shutdown() {
+    let td = tempfile::tempdir().unwrap();
+    let db_path = td.path().join("sock_db.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO items VALUES (1, 'anchor'), (2, 'keel');",
+        )
+        .unwrap();
+    let worker_py = td.path().join("noop_worker.py");
+    std::fs::write(
+        &worker_py,
+        "import json, sys\nfor l in sys.stdin:\n  if l.strip(): print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
+    )
+    .unwrap();
+
+    let sock = short_tmp_socket_path("sqlx");
+    let _ = std::fs::remove_file(&sock);
+    let sock_bg = sock.clone();
+    let worker_cmd = format!("python3 -u {}", worker_py.display());
+    let handle = std::thread::spawn(move || {
+        serve_unix_socket(
+            &sock_bg,
+            RpcServerCliArgs {
+                default_model: "0.8b-base".to_string(),
+                default_cartridge: None,
+                worker_cmd: Some(worker_cmd),
+                model_family: None,
+                allow_cartridge_model_mismatch: false,
+            },
+        )
+        .unwrap();
+    });
+
+    wait_for_socket_ready(&sock);
+
+    // Keep an open persistent idle client socket connected while another client drives SQLite + shutdown.
+    let mut idle_peer = StdUnixStream::connect(&sock).unwrap();
+    idle_peer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        .unwrap();
+    idle_peer.flush().unwrap();
+
+    let opened = rpc_call_unix_socket(
+        &sock,
+        "session.open",
+        json!({ "db": db_path.display().to_string(), "cartridge": "none" }),
+    )
+    .unwrap();
+    assert_eq!(opened["session_id"], json!("s-1"));
+
+    let queried = rpc_call_unix_socket(
+        &sock,
+        "session.query",
+        json!({ "session_id": "s-1", "sql": "SELECT name FROM items ORDER BY id" }),
+    )
+    .unwrap();
+    assert_eq!(queried["rows"], json!([["anchor"], ["keel"]]));
+
+    let shut = rpc_call_unix_socket(&sock, "daemon.shutdown", json!({})).unwrap();
+    assert_eq!(shut["status"], json!("shutting_down"));
+    assert_eq!(shut["closed_sessions"], json!(1));
+
+    // Daemon must terminate promptly even while `idle_peer` has not explicitly closed yet.
+    handle.join().unwrap();
+    drop(idle_peer);
+    assert!(!sock.exists(), "socket file must be unlinked on shutdown");
+    let _ = std::fs::remove_file(socket_sidecar_lock_path(&sock, ".lock"));
+}

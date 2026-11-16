@@ -1,5 +1,5 @@
 //! Transactional SQL `Mode::Write` execution, single-pass `BoundSqlStatement` validation
-//! (`Stụd #125`), out-of-context operator confirmation (`Approve | Veto | Revise(note)` + `yolo`),
+//! (), out-of-context operator confirmation (`Approve | Veto | Revise(note)` + `yolo`),
 //! and multi-table epoch advancement.
 
 use super::LiveSqlSessionDriver;

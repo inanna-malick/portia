@@ -11,8 +11,8 @@ use portia_compiler::lowering::{
 use portia_compiler::numerics::sod::ChordalAngleRad;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::StateMatrix;
-use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
-use portia_compiler::solvers::deltanet_scrub::DeltaNetGateLayer;
+use portia_compiler::solvers::swiglu::ternary::CursorPolarity;
+use portia_compiler::solvers::deltanet::scrub::DeltaNetGateLayer;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_core::{CartridgeBank, LayerIndex, Mode};
 

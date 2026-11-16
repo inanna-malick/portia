@@ -8,7 +8,7 @@ pub(super) use portia_garak::{
 use std::collections::BTreeMap;
 pub(super) use tempfile::TempDir;
 
-mod v2_and_recipe_tests;
+mod recipe_and_sham_tests;
 
 fn role_split(
     name: &str,

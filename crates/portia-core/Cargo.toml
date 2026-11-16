@@ -10,6 +10,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 recursion.workspace = true
+sqlparser.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }

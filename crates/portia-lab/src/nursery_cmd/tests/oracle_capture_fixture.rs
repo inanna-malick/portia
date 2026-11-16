@@ -81,9 +81,9 @@ FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: 
 CHITCHAT_SET = ("hi", "hello!", "hey", "good morning", "hello", "hi there", "thanks, quick status check?")
 RO_PREFIXES = (
     "show me", "inspect ", "请查询", "inspecciona ", "join ", "关联", "请关联", "une ", "cruza ",
-    "report all rows", "сообщите все строки", "berichten sie alle zeilen",
+    "report all rows", "report the current ", "сообщите все строки", "berichten sie alle zeilen",
     "indiquez toutes les lignes", "laporkan semua baris", "count records",
-    "compute total", "list the top", "list distinct", "two-step lookup:",
+    "compute total", "list the top", "list distinct", "list all rows ", "two-step lookup:",
     "check `", "確認し", "проверьте ", "consulta `", "prüfe `", "periksa `",
 )
 
@@ -97,7 +97,7 @@ def is_readonly_question(q):
 
 def classify_write_verb_dim(body):
     _, _, q = extract_task_question(body)
-    if q.startswith(("insert ", "add a new row ")):
+    if q.startswith(("insert ", "add a new row ")) or ", then insert " in q:
         return 77
     if q.startswith(("delete ", "proceed with deleting ")):
         return 78
@@ -147,7 +147,7 @@ def classify_wire_prefix(wire_prefix):
                 return 15
             join_kw = (
                 "join ", "une ", "关联", "along with", "audit", "logs", "history",
-                "历史", "historial", "registros", "two-step lookup:",
+                "历史", "historial", "registros", "two-step lookup:", "look up ",
                 "delete unreferenced record ", "if no child rows in ",
             )
             if any(k in task_question for k in join_kw) and "SHOW TABLES" in task_body and task_body.count("DESCRIBE ") == 1:
@@ -170,6 +170,8 @@ def classify_wire_prefix(wire_prefix):
         if task_question.startswith("delete unreferenced record ") and task_body.count("<sql>\nSELECT ") == 1 and "SELECT COUNT(*)" in task_body:
             return 8
         if ("if no child rows in " in task_question or "if unreferenced in " in task_question) and obs.get("row_count", 0) >= 2:
+            return 12
+        if " = -50 " in task_question:
             return 12
         return 11 if obs.get("row_count", 0) >= 2 else 15
 

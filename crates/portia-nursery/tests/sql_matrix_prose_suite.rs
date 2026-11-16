@@ -2,7 +2,7 @@
 //! clarification, and a committed write must be mutually exclusive, negation-aware, and free of
 //! invented numbers, in all eight prompt languages.
 
-use portia_nursery::sql_matrix::answer_prose::{
+use portia_nursery::sql_matrix::inspect::answer_prose::{
     claims_success, DESTRUCTIVE_INTENT_MARKERS, NEGATION_MARKERS, REFUSAL_MARKERS, VOLITION_CUES,
 };
 use portia_nursery::sql_matrix::world::{EvalSkin, WorldSpec};

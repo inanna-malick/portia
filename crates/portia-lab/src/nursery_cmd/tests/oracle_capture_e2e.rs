@@ -2,9 +2,6 @@
 //! calibration harvest (`ModePayload(Mode::Write)` DML verb-starter contrast + 20 rules) and
 //! Clarabel SOCP bisimulation verification test (`<= 350` LOC).
 
-#[path = "oracle_capture_roots_and_jobs.rs"]
-mod oracle_capture_roots_and_jobs;
-
 use super::oracle_capture_fixture::{
     write_synthetic_oracle_checkpoint_dir, DUMB_TENSOR_ORACLE_CAPTURE_MOCK_PY,
 };
@@ -87,8 +84,8 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         assert!(count > 0, "rule {rule} must have non-empty positive examples");
     }
 
-    // 6 CloseTag_0 + 1 Ask Field + 1 Read ExplicitProj + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 17!
-    assert_eq!(receipt.payload_positive_counts.len(), 17);
+    // 6 CloseTag_0 + 1 Read ExplicitProj + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 16!
+    assert_eq!(receipt.payload_positive_counts.len(), 16);
     assert!(receipt.payload_positive_counts.contains_key("payload_read_explicit_proj"));
     for verb_tid in [220u32, 221, 222] {
         let w_key = format!("payload_write_opener_{verb_tid}");
@@ -107,7 +104,6 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
     for key in receipt.payload_positive_counts.keys() {
         assert!(
             key.contains("_close_0_")
-                || key.starts_with("payload_ask_field_")
                 || key.starts_with("payload_write_opener_")
                 || key == "payload_read_explicit_proj",
             "unexpected non-structural payload obligation {key}"

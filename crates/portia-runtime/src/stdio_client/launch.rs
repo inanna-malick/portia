@@ -57,8 +57,13 @@ fn ensure_pinned_worker_venv_if_needed() {
             "[portia-cli] syncing pinned Python environment (.venv) from {:?}/uv.lock via `uv sync --locked`...",
             root
         );
-        if !run_uv_sync_redirecting_stdout_to_stderr(&root, true) {
-            let _ = run_uv_sync_redirecting_stdout_to_stderr(&root, false);
+        if !run_uv_sync_redirecting_stdout_to_stderr(&root, true)
+            && !run_uv_sync_redirecting_stdout_to_stderr(&root, false)
+        {
+            eprintln!(
+                "[portia-cli] warning: `uv sync` failed in {:?}; set PORTIA_PYTHON explicitly if worker startup fails",
+                root
+            );
         }
     }
 }

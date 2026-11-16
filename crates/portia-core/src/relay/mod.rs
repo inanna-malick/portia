@@ -57,8 +57,8 @@ pub fn format_assistant_turn_payload_framing(
 
 pub use machine::RelayMachine;
 pub use scanners::{
-    find_unquoted_sql_char, has_completed_close_tag_outside_literals, json_has_unclosed_string,
-    normalize_lotl_wire_chunk, sql_has_unclosed_quote, sql_has_unquoted_where,
+    has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_lotl_wire_chunk,
+    sql_has_unclosed_quote,
 };
 pub use types::{
     BankMount, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep,

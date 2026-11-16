@@ -1,4 +1,4 @@
-//! Real-World Gnarly SQLite Integration Suite (`workmanlike_real_sqlite_suite`, `<= 350` LOC).
+//! Real-World Gnarly SQLite Integration Suite (`workmanlike_real_sqlite_suite`).
 //!
 //! Exercises `portia-sql` (`compile_sqlite_lark_grammar_for_schemas`, `discover_schemas_metadata`,
 //! `parse_read_or_probe_tables`, `parse_single_write_target_table`, `validate_completed_sql_against_schemas`)

@@ -1,13 +1,13 @@
 //! Unified 6-Organ All-Isometric 2-Slot `SO(d)` [`Organ`] Algebra & [`HostSpan`] Scopes (`ir::organ`).
 //!
 //! Every [`Organ`] denotes a tangent generator in $T_{\mathbf{h}} S^{d-1}$ lowered via a 2-slot
-//! isometric `SO(d)` Stiefel rotation, so both unipolar [`Locus`] (`0 / +θ`) and bipolar [`Axis`]
-//! (`-θ / 0 / +θ`) drive all 6 organs uniformly (`|WireLeaf| == |ValidStates|`).
+//! isometric `SO(d)` Stiefel rotation, so both unipolar [`Locus`] (`0 / +θ`) and bipolar
+//! [`Axis`](crate::ir::Axis) (`-θ / 0 / +θ`) drive all 6 organs uniformly (`|WireLeaf| == |ValidStates|`).
 
 use crate::discovery::gqa_bus::{EpistemicAxis, EpistemicProjection};
 use crate::error::V2CompilerError;
-use crate::ir::epistemic_bus::{EpistemicBus, Sign};
-use crate::ir::gqa_window::{GqaWindow, PointerActuation};
+use crate::ir::bus::{EpistemicBus, Sign};
+use crate::ir::gqa::{GqaWindow, PointerActuation};
 use crate::ir::handles::Locus;
 use crate::numerics::sod::ChordalAngleRad;
 use portia_core::{

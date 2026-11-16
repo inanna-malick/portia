@@ -225,7 +225,7 @@ impl LiveSqlSessionDriver {
                     out.columns
                         .iter()
                         .cloned()
-                        .zip(vals.into_iter().map(json_cell_to_sql_value))
+                        .zip(vals.into_iter().map(|v| SqlValue::from_json_value(&v)))
                         .collect()
                 })
                 .collect();
@@ -266,22 +266,3 @@ impl LiveSqlSessionDriver {
     }
 }
 
-fn json_cell_to_sql_value(val: serde_json::Value) -> SqlValue {
-    match val {
-        serde_json::Value::Null => SqlValue::Null,
-        serde_json::Value::Bool(b) => SqlValue::Integer(i64::from(b)),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                SqlValue::Integer(i)
-            } else if let Some(f) = n.as_f64() {
-                SqlValue::Real(if f == -0.0 { 0.0 } else { f })
-            } else {
-                SqlValue::Text(n.to_string())
-            }
-        }
-        serde_json::Value::String(s) => SqlValue::Text(s),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            SqlValue::Text(val.to_string())
-        }
-    }
-}

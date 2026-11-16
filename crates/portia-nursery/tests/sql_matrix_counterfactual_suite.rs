@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::counterfactual::Counterfactual;
+use portia_nursery::sql_matrix::world::counterfactual::Counterfactual;
 use portia_nursery::sql_matrix::world::{DbSnapshot, EvalSkin, MatrixWorld, WorldSpec};
 use portia_nursery::sql_matrix::{
     query_cells, MatrixLanguage, QueryEpisode, QueryEpisodeSpec, SeedRows, CORE_COLUMN_COUNT,

@@ -73,7 +73,7 @@ pub fn run_sql_branching_beam_tree_episode<U>(
     dynamic_scenario: Option<(String, Vec<String>)>,
 ) -> Result<BranchingTreeEpisodeReceipt>
 where
-    U: ThreeStanceSynthUserEnv + Clone + Send,
+    U: ThreeStanceSynthUserEnv + Clone + Send + 'static,
 {
     let temp_dir = tempfile::Builder::new()
         .prefix("portia_luna_beam_tree_")
@@ -100,7 +100,7 @@ pub fn run_sql_branching_beam_tree_episode_in_dir<U>(
     snapshot_dir: &Path,
 ) -> Result<BranchingTreeEpisodeReceipt>
 where
-    U: ThreeStanceSynthUserEnv + Clone + Send,
+    U: ThreeStanceSynthUserEnv + Clone + Send + 'static,
 {
     coordinate.app_type = AppType::Sql;
     std::fs::create_dir_all(snapshot_dir).with_context(|| {
@@ -247,7 +247,7 @@ pub fn run_live_sql_beam_tree_sweep<U, D>(
     mut dynamic_schema_fn: D,
 ) -> Result<LiveBeamTreeSweepSummary>
 where
-    U: ThreeStanceSynthUserEnv + Clone + Send,
+    U: ThreeStanceSynthUserEnv + Clone + Send + 'static,
     D: FnMut(usize, &ScenarioCoordinate, &mut U) -> Result<Option<(String, Vec<String>)>>,
 {
     let mut episode_receipts = Vec::with_capacity(coords.len());

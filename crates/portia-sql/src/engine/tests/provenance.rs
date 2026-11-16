@@ -142,7 +142,7 @@ fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
 }
 
 #[test]
-fn wave6_dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
+fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
     assert_eq!(
         parse_normalized_probe_command_for_dialect("DESCRIBE \"Items\";", SqlDialectKind::Postgres)
             .unwrap(),

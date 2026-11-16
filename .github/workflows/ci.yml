@@ -56,5 +56,5 @@ jobs:
       - name: Sync locked Python environment & compile-check scripts
         run: |
           uv sync --locked
-          uv run python -m py_compile scripts/*.py
-          uv run python -m unittest scripts/test_six_organ_gpu_lab.py scripts/test_semantic_nli_judge.py scripts/test_qwen_stdio_worker.py -v
+          uv run python -m compileall -q scripts
+          uv run python -m unittest discover -s scripts/tests -p 'test_*.py' -v

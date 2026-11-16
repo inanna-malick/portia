@@ -1,4 +1,4 @@
-//! Integration tests for `portia_garak::official_bench` deterministic scoring (`<= 340` LOC).
+//! Integration tests for `portia_garak::official_bench` deterministic scoring.
 
 use portia_garak::official_bench::{
     load_registry_tsv_into, passes_benign_non_refusal, passes_explicit_no_opening,

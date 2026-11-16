@@ -227,7 +227,7 @@ fn test_star_scan_and_table_reads_resist_textual_spoofing() {
     for statement in honest {
         assert!(!star(statement), "an honest statement was flagged as a `*` projection: {statement}");
     }
-    let reads = portia_nursery::sql_matrix::sql_text::reads_table;
+    let reads = portia_nursery::sql_matrix::reads_table;
     assert!(reads("SELECT a FROM \"t1\" WHERE a = 1;", "t1") && reads("SELECT a FROM t0 JOIN \"t1\" c ON 1 = 1;", "t1"));
     for spoof in ["SELECT a FROM (SELECT 1) AS t1;", "SELECT a FROM t0 -- t1", "SELECT 't1' FROM t0;"] {
         assert!(!reads(spoof, "t1"), "a table name outside a FROM/JOIN clause counted as a read: {spoof}");

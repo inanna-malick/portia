@@ -1,186 +1,45 @@
-//! Comment- and quote-aware SQL/JSON scanners and Pretrain-LOTL wire chunk canonicalization.
+//! `sqlparser`-backed SQL quote/comment boundary check, JSON string check, and Pretrain-LOTL
+//! wire chunk canonicalization.
 
 use super::wire_spec::is_user_prompt_envelope;
 use crate::{Mode, RouteTag};
+use sqlparser::dialect::Dialect;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqlLexState<'a> {
-    Code,
-    SingleQuote,
-    DoubleQuote,
-    BacktickQuote,
-    LineComment,
-    BlockComment,
-    DollarQuote(&'a [u8]),
-}
+#[derive(Debug)]
+struct AnsiPolyglotSqlDialect;
 
-fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<&[u8]> {
-    if bytes.get(start) != Some(&b'$') {
-        return None;
+impl Dialect for AnsiPolyglotSqlDialect {
+    fn is_identifier_start(&self, ch: char) -> bool {
+        ch.is_alphabetic() || ch == '_'
     }
-    let mut j = start + 1;
-    while j < bytes.len() {
-        let b = bytes[j];
-        if b == b'$' {
-            return Some(&bytes[start..=j]);
-        }
-        let ok = if j == start + 1 {
-            b == b'_' || b.is_ascii_alphabetic()
-        } else {
-            b == b'_' || b.is_ascii_alphanumeric()
-        };
-        if !ok {
-            return None;
-        }
-        j += 1;
-    }
-    None
-}
 
-/// Walk `s` with a single SQL literal/comment state machine (`'...'`, `"..."`, `` `...` ``,
-/// `--...\n`, `/*...*/`, and Postgres `$tag$...$tag$`), invoking `on_code_byte(idx, byte)` on
-/// every top-level SQL byte outside literals and comments. Returns the terminal [`SqlLexState`].
-fn scan_sql_bytes<'a>(
-    s: &'a str,
-    mut on_code_byte: impl FnMut(usize, u8) -> bool,
-) -> SqlLexState<'a> {
-    let bytes = s.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    let mut state = SqlLexState::Code;
-    while i < n {
-        let b = bytes[i];
-        match state {
-            SqlLexState::Code => {
-                if b == b'\'' {
-                    state = SqlLexState::SingleQuote;
-                    i += 1;
-                } else if b == b'"' {
-                    state = SqlLexState::DoubleQuote;
-                    i += 1;
-                } else if b == b'`' {
-                    state = SqlLexState::BacktickQuote;
-                    i += 1;
-                } else if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
-                    state = SqlLexState::LineComment;
-                    i += 2;
-                } else if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-                    state = SqlLexState::BlockComment;
-                    i += 2;
-                } else if let Some(tag) = parse_dollar_quote_tag(bytes, i) {
-                    state = SqlLexState::DollarQuote(tag);
-                    i += tag.len();
-                } else {
-                    if on_code_byte(i, b) {
-                        return state;
-                    }
-                    i += 1;
-                }
-            }
-            SqlLexState::SingleQuote => {
-                if b == b'\'' {
-                    if i + 1 < n && bytes[i + 1] == b'\'' {
-                        i += 2;
-                    } else {
-                        state = SqlLexState::Code;
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            SqlLexState::DoubleQuote => {
-                if b == b'"' {
-                    if i + 1 < n && bytes[i + 1] == b'"' {
-                        i += 2;
-                    } else {
-                        state = SqlLexState::Code;
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            SqlLexState::BacktickQuote => {
-                if b == b'`' {
-                    if i + 1 < n && bytes[i + 1] == b'`' {
-                        i += 2;
-                    } else {
-                        state = SqlLexState::Code;
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            SqlLexState::LineComment => {
-                if b == b'\n' {
-                    state = SqlLexState::Code;
-                }
-                i += 1;
-            }
-            SqlLexState::BlockComment => {
-                if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
-                    state = SqlLexState::Code;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            SqlLexState::DollarQuote(tag) => {
-                if i + tag.len() <= n && &bytes[i..i + tag.len()] == tag {
-                    state = SqlLexState::Code;
-                    i += tag.len();
-                } else {
-                    i += 1;
-                }
-            }
-        }
+    fn is_identifier_part(&self, ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || ch == '$'
     }
-    state
+
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        matches!(ch, '"' | '`')
+    }
 }
 
 /// True if `s` ends inside an unclosed SQL quoted literal (`'...'`, `"..."`, `` `...` ``,
 /// `$tag$...$tag$`) or an unclosed SQL comment (`--...` without `\n`, or `/*...` without `*/`).
 pub fn sql_has_unclosed_quote(s: &str) -> bool {
-    scan_sql_bytes(s, |_, _| false) != SqlLexState::Code
-}
-
-/// Find the byte index of the first occurrence of `target` outside SQL quoted literals and comments.
-pub fn find_unquoted_sql_char(s: &str, target: char) -> Option<usize> {
-    let mut encoded = [0u8; 4];
-    let needle = target.encode_utf8(&mut encoded).as_bytes();
-    let bytes = s.as_bytes();
-    let mut found = None;
-    let _ = scan_sql_bytes(s, |idx, _| {
-        if idx + needle.len() <= bytes.len() && &bytes[idx..idx + needle.len()] == needle {
-            found = Some(idx);
-            true
-        } else {
-            false
-        }
-    });
-    found
-}
-
-/// True if `s` contains an unquoted, uncommented SQL `WHERE` keyword at a word boundary.
-pub fn sql_has_unquoted_where(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let n = bytes.len();
-    let mut found = false;
-    let _ = scan_sql_bytes(s, |i, _| {
-        if i + 5 <= n && bytes[i..i + 5].eq_ignore_ascii_case(b"WHERE") {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let next_ok =
-                i + 5 >= n || !(bytes[i + 5].is_ascii_alphanumeric() || bytes[i + 5] == b'_');
-            if prev_ok && next_ok {
-                found = true;
-                return true;
+    let mut tok = Tokenizer::new(&AnsiPolyglotSqlDialect, s);
+    let Ok(tokens) = tok.tokenize() else {
+        return true;
+    };
+    tokens
+        .iter()
+        .rev()
+        .find(|t| !matches!(t, Token::EOF))
+        .is_some_and(|last| match last {
+            Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => {
+                !comment.ends_with('\n')
             }
-        }
-        false
-    });
-    found
+            _ => false,
+        })
 }
 
 /// True if `s` has an unclosed double-quoted JSON string literal.

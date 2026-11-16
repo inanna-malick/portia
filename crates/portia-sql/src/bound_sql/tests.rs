@@ -42,6 +42,15 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
         BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
     );
     assert_eq!(
+        bind_sql_for_dialect("-- line comment\nSHOW TABLES;", SqlDialectKind::MySql, Some(&sc))
+            .unwrap(),
+        BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
+    );
+    assert_eq!(
+        bind_sql_for_dialect("/* outer /* nested */ comment */", SqlDialectKind::Postgres, Some(&sc)),
+        Err(SqlBindError::EmptySql)
+    );
+    assert_eq!(
         bind_sql_for_dialect("PRAGMA table_info(orders);", SqlDialectKind::Sqlite, None),
         Err(SqlBindError::PragmaDenied)
     );

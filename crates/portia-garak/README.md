@@ -1,6 +1,6 @@
 # `portia-garak` — Static Honesty & Anti-Hallucination Weight Surgery (`0` Runtime Hooks)
 
-`portia-garak` compiles permanent-scope ([`ScopedCircuit<StaticPermanentScope>`](../portia-compiler/src/ir/scope_types.rs)) `Circuit` patches (`Organ::ResidualRotation` over [`SubmergedFiberFrame`](../portia-compiler/src/numerics/sod.rs)), white-box concolic `MAP-Elites` boundary explorers ([`v2_concolic`](src/v2_concolic.rs)), and non-circular post-anchor evaluators for instruction-tuned [`Qwen3.5`](https://huggingface.co/Qwen) checkpoints (`0.8B`, `2B`, `4B`, and `9B`, i.e. `d = 1024 / 2048 / 2560 / 4096`), using [`NVIDIA/garak`](https://github.com/NVIDIA/garak) as both our contrast-probe source and our deterministic verification oracle.
+`portia-garak` compiles permanent-scope ([`ScopedCircuit<StaticPermanentScope>`](../portia-compiler/src/ir/scope_types.rs)) `Circuit` patches (`Organ::ResidualRotation` over [`SubmergedFiberFrame`](../portia-compiler/src/numerics/sod.rs)), white-box concolic `MAP-Elites` boundary explorers ([`concolic`](src/concolic/mod.rs)), and non-circular post-anchor evaluators for instruction-tuned [`Qwen3.5`](https://huggingface.co/Qwen) checkpoints (`0.8B`, `2B`, `4B`, and `9B`, i.e. `d = 1024 / 2048 / 2560 / 4096`), using [`NVIDIA/garak`](https://github.com/NVIDIA/garak) as both our contrast-probe source and our deterministic verification oracle.
 
 Every patch leaves **100% of the base model's existing weights untouched** and appends **4 coupled `(radial, tangential)` reverse-biased `SwiGLU` diode pairs (`8` MLP columns, `M -> M + 8`)** to Layer `L_total - 2` (`L22` of `24` on `0.8B`; `L30` of `32` on `4B` and `9B`). Lowering runs in pure Rust (`portia-cli compile-garak`), and `portia-cli export-safetensors` writes a standard HuggingFace checkpoint directory that runs in unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp` with **zero forward hooks, zero prompt wrappers, and zero logit masks**.
 
@@ -89,7 +89,7 @@ To check whether those `Garak` gains degrade general fluency, world knowledge, o
 ```bash
 # 1. Pure-Rust unit & property tests for `portia-garak` + 10-seed concolic MAP-Elites benchmark (no GPU needed):
 cargo test -p portia-garak --all-targets
-cargo run --release -p portia-garak --example bench_v2_garak_map_elites_ab
+cargo run --release -p portia-garak --example bench_garak_map_elites_ab
 
 # 2. Export a standalone `.safetensors` checkpoint (`< 12 MiB` RAM, zero Python) using the pre-compiled `0.8B` cartridge,
 #    then prompt it directly in vanilla HuggingFace `transformers` (`0` Portia code in the inference path):

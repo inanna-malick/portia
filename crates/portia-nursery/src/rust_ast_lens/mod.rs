@@ -3,19 +3,15 @@
 //!
 //! Splits general-purpose `tree-sitter-rust` + `syn` hole extraction, window slicing,
 //! and AST-verified splicing (`span`, `cst_extract`, `splice_merge`, `grammar`) from
-//! the interactive `UnifiedRustAstScenarioSession` state machine (`scenario_session`).
+//! the interactive `UnifiedRustAstScenarioSession` state machine (`scenario`).
 
 pub mod cst_extract;
 pub mod grammar;
 pub mod outline;
-mod scenario_affordances;
-pub mod scenario_session;
-mod scenario_write;
+pub mod scenario;
 pub mod span;
 pub mod splice_merge;
 
-#[cfg(test)]
-mod grammar_tests;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +20,7 @@ pub use cst_extract::{
     slice_rust_fn_window, verify_balanced_rust_delimiters,
 };
 pub use grammar::RustAstHoleGrammarCartridge;
-pub use scenario_session::{
+pub use scenario::{
     RustAstHyloSession, RustAstTurnOutcome, RustAstTurnStatus, UnifiedRustAstScenarioSession,
 };
 pub use span::{ByteSpan, ExtractedRustTodoHole};

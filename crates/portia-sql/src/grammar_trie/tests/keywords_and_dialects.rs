@@ -144,7 +144,7 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_compact_and_three_d
 }
 
 #[test]
-fn wave6_mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope() {
+fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope() {
     let upper_items = TableSchema::new(
         "Items",
         vec![
@@ -235,7 +235,7 @@ fn wave6_mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical
     };
 
     verify_lark_suite(
-        "wave6_mysql_read",
+        "mysql_mixed_case_read",
         mysql_read_lark,
         vec![
             "SELECT id, CAST(id AS SIGNED), CAST(id AS UNSIGNED), CAST(id AS CHAR) FROM users;".into(),
@@ -257,7 +257,7 @@ fn wave6_mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical
     );
 
     verify_lark_suite(
-        "wave6_pg_read",
+        "pg_mixed_case_read",
         pg_read_lark,
         vec![
             "SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into(),

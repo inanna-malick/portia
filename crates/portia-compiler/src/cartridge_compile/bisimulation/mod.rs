@@ -5,7 +5,7 @@ mod coverage;
 mod mode_decode;
 
 use super::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureResponse};
-use super::on_cursor::OrientTrunkModeSets;
+use super::elaborate::on_cursor::OrientTrunkModeSets;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::{
     ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,

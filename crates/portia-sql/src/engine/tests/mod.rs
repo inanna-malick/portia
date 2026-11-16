@@ -1,5 +1,5 @@
 //! Unit tests for SQLite VDBE `EXPLAIN` authorizer provenance, shadow relational diffing, and
-//! recursive/non-recursive CTE lexical scoping (`<= 350` LOC).
+//! recursive/non-recursive CTE lexical scoping ().
 
 mod provenance;
 

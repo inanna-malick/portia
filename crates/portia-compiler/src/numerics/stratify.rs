@@ -7,7 +7,7 @@
 //!
 //! This module reduces a raw `(n, d)` state block to at most `budget` **stratum prototypes**:
 //! for each class (stratum) a quota is assigned by
-//! [`class_balanced_quotas`](crate::solvers::scale::class_balanced_quotas), the class rows are
+//! [`crate::solvers::conic::scale::class_balanced_quotas`], the class rows are
 //! rank-stratified along their own dominant direction, and each contiguous block is replaced by
 //! its **norm-preserving centroid** — an actual `d`-vector along the block's systematic direction
 //! whose length equals the block's mean row length.
@@ -31,7 +31,7 @@
 
 use crate::error::V2CompilerError;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
-use crate::solvers::scale::class_balanced_quotas;
+use crate::solvers::conic::scale::class_balanced_quotas;
 use std::collections::BTreeMap;
 
 /// Result of a stratified prototype compression pass.

@@ -14,8 +14,8 @@ pub use geometry::{
 pub use qk_vectors::QkLayerVectorsSpec;
 pub use weights::{BackgroundActivationsSpec, DeltaNetLayerWeightSpec};
 
-use super::slot_mount::{MountTarget, SlotRange};
-use crate::wire_layer::LayerMap;
+use super::regime::slot_mount::{MountTarget, SlotRange};
+use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
 use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub enum CaptureStatus {
 pub struct TensorPipeCaptureResponse {
     #[serde(default)]
     pub status: CaptureStatus,
-    #[serde(with = "crate::wire_layer::keyed_by_layer")]
+    #[serde(with = "crate::wire::layer::keyed_by_layer")]
     pub activations: LayerMap<Vec<Vec<f64>>>,
     #[serde(
         default,

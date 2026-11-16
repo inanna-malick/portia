@@ -218,7 +218,7 @@ pub(super) fn detect_sql_branch_turn_divergence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nursery_cmd::oracle_capture_harvester::make_session_event;
+    use crate::nursery_cmd::oracle_capture::harvester::make_session_event;
     use portia_core::{CartridgeBank, PrefillSegmentKind, WriteConfirmState};
     use portia_sql::session::DriverObservation;
 

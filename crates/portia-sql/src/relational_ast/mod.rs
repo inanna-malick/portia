@@ -1,30 +1,26 @@
 //! Relational predicate ASTs, structured SQL identifiers, Kleene three-valued row evaluation,
-//! single-bug AST mutant diagnostics, and live SQLite `PRAGMA` / `CHECK` schema graphs.
+//! single-bug AST mutant diagnostics, and multi-DB [`RelationalSchemaGraph`]s.
+//!
+//! Organized into three conceptual rooms:
+//! - [`predicate`]: Structured identifiers, scalar literals/ops, `SqlPredicateAst`, EDSL, & `sqlparser` lowering
+//! - [`eval`]: Kleene 3-valued row evaluation, SQLite affinity coercion, schema type-checking, & AST mutant diagnosis
+//! - [`schema`]: `RelationalSchemaGraph`, FK reachability coalgebras, & `CHECK` constraint AST import
 
-mod check_import;
-mod coercion;
-mod edsl;
-mod ident;
-mod mutant_diag;
+mod eval;
 mod predicate;
-mod row_eval;
-mod scalar_ops;
-mod schema_graph;
-mod schema_introspect;
-mod sql_lowering;
-mod type_check;
+mod schema;
 
 #[cfg(test)]
 mod tests;
 
 pub use portia_core::{ColumnSchema, TableSchema};
 
-pub use check_import::validate_check_predicate_against_table_schema;
-pub use coercion::SqlRowDomainError;
-pub use edsl::{col, qualified_col, SqlColumnExpr};
-pub use ident::{SqlColumnRef, SqlIdent};
-pub use mutant_diag::{MutantMatchBasis, MutantMatchDiagnosis};
-pub use predicate::{SqlPredicateAst, SqlPredicateFrame, SqlTruthValue};
-pub use scalar_ops::{SqlComparisonOp, SqlScalarValue};
-pub use schema_graph::{ForeignKeyEdge, RelationalSchemaGraph, SkippedCheckConstraintDiagnostic};
-pub use type_check::SqlTypeError;
+pub use eval::{MutantMatchBasis, MutantMatchDiagnosis, SqlRowDomainError, SqlTypeError};
+pub use predicate::{
+    col, qualified_col, SqlColumnExpr, SqlColumnRef, SqlComparisonOp, SqlIdent, SqlPredicateAst,
+    SqlPredicateFrame, SqlScalarValue, SqlTruthValue,
+};
+pub use schema::{
+    validate_check_predicate_against_table_schema, ForeignKeyEdge, RelationalSchemaGraph,
+    SkippedCheckConstraintDiagnostic,
+};

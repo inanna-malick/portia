@@ -152,7 +152,7 @@ pub(super) fn detect_rust_ast_live_divergence(
 mod tests {
     use super::*;
     use crate::nursery_cmd::beam_tree::seed_sql_steward_root_database_file;
-    use crate::nursery_cmd::live_sweep::matrix_verdicts::{capture_snapshot, changed_decoy_column};
+    use crate::nursery_cmd::sql_matrix::verdicts::{capture_snapshot, changed_decoy_column};
     use portia_core::relay::TypedTurnAction;
 
     #[test]

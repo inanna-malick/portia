@@ -6,11 +6,11 @@
 
 use crate::discovery::gqa_bus::EpistemicAxis;
 use crate::error::V2CompilerError;
-use crate::ir::epistemic_bus::EpistemicBus;
-use crate::ir::gqa_window::GqaWindow;
+use crate::ir::bus::EpistemicBus;
+use crate::ir::gqa::GqaWindow;
 use crate::ir::handles::{KeySpanLocus, Locus, TriggerHandle};
 use crate::ir::organ::Organ;
-use crate::ir::pointer_actuation::PointerActuation;
+use crate::ir::gqa::pointer_actuation::PointerActuation;
 use crate::ir::regalloc::allocate_neural_registers;
 use crate::ir::{Circuit, CircuitFrame};
 use portia_core::hylo::CollapsibleExt;

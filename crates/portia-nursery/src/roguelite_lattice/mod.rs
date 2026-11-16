@@ -1,18 +1,10 @@
 //! Multi-dimensional Roguelite stress lattice, biased band samplers, identifier swarms,
 //! cliff sweepers, surface isomorphisms, and hylomorphic multi-axis shrinkers.
 
-pub mod bpe_counter;
-pub mod cliff_sweep;
-pub mod dimensions;
-pub mod hylo_shrinker;
-pub mod isomorphisms;
-pub mod proptest_support;
-pub mod stress_vector;
-pub mod swarm;
-pub mod value_tree;
+pub mod model;
+pub mod sampling;
+pub mod shrinking;
 
-#[cfg(test)]
-mod proptest_tests;
 #[cfg(test)]
 mod tests;
 
@@ -22,29 +14,29 @@ pub use portia_core::domain::{
     SWEET_SPOT_WEIGHT,
 };
 
-pub use cliff_sweep::{
-    find_exact_wipeout_cliff, find_multi_axis_ray_wipeout_cliff, interpolate_stress_ray,
-    log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
-};
-pub use dimensions::{
+pub use model::dimensions::{
     arb_biased_three_band_range, arb_needle_depth, DimensionBandSpec, RogueliteDimension,
     NUM_ROGUELITE_DIMENSIONS,
 };
-pub use hylo_shrinker::{
-    shrink_stress_vector_to_irreducible_cliff, IrreducibleStressInteractionReceipt,
-    StressContrastiveLowerCover, StressPosetShrinkFrame,
+pub use model::stress_vector::{
+    count_empirical_json_bpe_tokens, CombatStrategyAssessment, DeltaNetWashoutRisk,
+    GqaCollisionRisk, RogueliteStressVector,
 };
-pub use isomorphisms::{
+pub use sampling::isomorphisms::{
     generate_predicate_clause_matrix, IntentTrajectoryKind, OperationalSurfaceIso, OperationalTier,
     OperatorWriteStep, PredicateClauseMatrix, PrimaryKeyIsomorphism, SqlFilterClause,
     WavePermutation,
 };
-pub use proptest_support::{
+pub use sampling::proptest_support::{
     dimension_biased_strategy, roguelite_stress_vector_strategy, RogueliteStressStrategy,
 };
-pub use stress_vector::{
-    count_empirical_json_bpe_tokens, CombatStrategyAssessment, DeltaNetWashoutRisk,
-    GqaCollisionRisk, RogueliteStressVector,
+pub use sampling::swarm::{char_hamming_distance, generate_identifier_swarm, IdentifierSwarm};
+pub use sampling::value_tree::{sample_biased_roguelite_stress_vector, RogueliteValueTree};
+pub use shrinking::cliff_sweep::{
+    find_exact_wipeout_cliff, find_multi_axis_ray_wipeout_cliff, interpolate_stress_ray,
+    log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
 };
-pub use swarm::{char_hamming_distance, generate_identifier_swarm, IdentifierSwarm};
-pub use value_tree::{sample_biased_roguelite_stress_vector, RogueliteValueTree};
+pub use shrinking::hylo_shrinker::{
+    shrink_stress_vector_to_irreducible_cliff, IrreducibleStressInteractionReceipt,
+    StressContrastiveLowerCover, StressPosetShrinkFrame,
+};

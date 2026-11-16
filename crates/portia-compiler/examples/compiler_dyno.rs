@@ -2,7 +2,7 @@
 //! 1. Benchmarks `faer` thin-SVD subspace extraction across `0.8B`..`27B` widths (`d = 1024..5120`),
 //! 2. Benchmarks `Clarabel` sparse diagonal-`P` & orthonormal row-space (`w = U z`) conic solves,
 //! 3. Compiles and verifies a `12`-leaf compositional `Circuit` (`SignedTernaryFork`,
-//!    `SubmergedPointer`, `EpistemicBridge`, `regalloc`, multi-core `std::thread::scope` lowering,
+//!    `SubmergedPointer`, `EpistemicBus`, `regalloc`, Rayon parallel (`par_iter`) lowering,
 //!    and `WireCartridgeManifestJson` bisimulation),
 //! 4. Inspects cached `Qwen3.5-0.8B` / `Qwen3.5-0.8B-Base` `.safetensors` GQA, DeltaNet, & MLP geometry.
 
@@ -15,12 +15,12 @@ use portia_compiler::discovery::gqa_bus::{
 };
 use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::lowering::compile_circuit;
-use portia_compiler::numerics::safetensors_io::{
+use portia_compiler::numerics::checkpoint::io::{
     load_qwen35_deltanet_layer, load_qwen35_downstream_swiglu_block, load_qwen35_gqa_pointer_layer,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, rms_norm_slice, StateMatrix};
-use portia_compiler::solvers::conic_qp::solve_conic_linear_vector;
+use portia_compiler::solvers::conic::qp::solve_conic_linear_vector;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use std::path::{Path, PathBuf};

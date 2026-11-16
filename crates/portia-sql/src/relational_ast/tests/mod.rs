@@ -1,5 +1,5 @@
 //! Unit tests for [`RelationalSchemaGraph`] introspection, [`SqlPredicateAst`] catamorphisms,
-//! and single-bug AST mutant diagnostics (`<= 350` LOC).
+//! and single-bug AST mutant diagnostics ().
 
 mod roundtrip;
 

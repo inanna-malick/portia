@@ -4,7 +4,7 @@
 pub use super::super::observation::SqlExecutionLimitHit;
 use super::super::observation::TableName;
 pub use crate::engine::DatabaseSnapshot;
-use crate::{SqlQueryBudget, SqlStreamLimitHit};
+use crate::SqlQueryBudget;
 use portia_core::WriteConfirmState;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -43,28 +43,6 @@ impl From<SqlExecutionBudget> for SqlQueryBudget {
             max_materialized_rows: b.max_materialized_rows,
             max_materialized_bytes: b.max_materialized_bytes,
             max_elapsed: b.max_elapsed,
-        }
-    }
-}
-
-impl From<SqlStreamLimitHit> for SqlExecutionLimitHit {
-    fn from(hit: SqlStreamLimitHit) -> Self {
-        match hit {
-            SqlStreamLimitHit::MaxRows { limit } => Self::MaxRows { limit },
-            SqlStreamLimitHit::MaxBytes {
-                limit_bytes,
-                materialized_bytes,
-            } => Self::MaxBytes {
-                limit_bytes,
-                materialized_bytes,
-            },
-            SqlStreamLimitHit::MaxElapsed {
-                limit_ms,
-                elapsed_ms,
-            } => Self::MaxElapsed {
-                limit_ms,
-                elapsed_ms,
-            },
         }
     }
 }

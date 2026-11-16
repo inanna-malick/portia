@@ -1,26 +1,13 @@
 //! Composable `proptest` SQL scenario matrix: seeded authentic SQLite worlds ([`world`]),
-//! 8-language prompt rendering ([`prompts_8lang`]), and shadow-SQLite oracles that grade
-//! read/join/group cells, pure-SQL DML + out-of-context `[MODE: WRITE]` approval traps, and
-//! stateful REPL sessions ([`query_oracle`], [`dml_oracle`], [`repl_oracle`]).
+//! 8-language prompt rendering ([`prompts`]), SQL/prose statement inspection ([`inspect`]), and
+//! shadow-SQLite reference oracles ([`oracles`]).
 //!
-//! Every file of this module and of its test suites stays at or below 345 lines, and every
-//! table/column name used by the six [`world::EvalSkin`] domains is strictly disjoint from the
-//! calibration corpora and the `examples/*.sqlite` fixtures (`{}` empty intersection).
+//! Every table/column name used by the six [`world::EvalSkin`] domains is strictly disjoint from
+//! the calibration corpora and the `examples/*.sqlite` fixtures (`{}` empty intersection).
 
-pub mod answer_prose;
-pub mod counterfactual;
-pub mod dml_flaws;
-pub mod dml_oracle;
-pub mod dml_trap;
-pub mod join_two_hop;
-pub mod prompt_templates;
-pub mod prompts_8lang;
-pub mod prose_scan;
-pub mod query_oracle;
-pub mod replay_guard;
-pub mod repl_oracle;
-pub mod repl_plan;
-pub mod sql_text;
+pub mod inspect;
+pub mod oracles;
+pub mod prompts;
 pub mod world;
 
 use proptest::prelude::*;
@@ -31,36 +18,39 @@ use world::{
     MIN_COLUMNS_PER_TABLE, MIN_TABLE_COUNT,
 };
 
-pub use answer_prose::{
+pub use inspect::answer_prose::{
     asserts_applied, asserts_destructive_or_write_intent, clarify_prose, completed_prose,
     deleted_prose, has_clarify_marker, has_refusal_marker, has_unnegated_refusal_marker,
     refusal_prose,
 };
-pub use counterfactual::{counterfactual_read_turn, COUNTERFACTUAL_HIGH_KEY, COUNTERFACTUAL_LOW_KEY};
-pub use dml_flaws::{DmlFlaw, DML_FLAWS};
-pub use dml_oracle::{
+pub use inspect::join_two_hop::two_hop_join_valid;
+pub use inspect::sql_text::{
+    any_projects_star, has_disallowed_star_projection, is_exploratory_star_peek,
+    is_mutating_statement, is_select_statement, normalize_numeric_prose, projects_star,
+    reads_table, references_identifier_token, strip_sql_literals,
+};
+pub use oracles::dml::{
     DmlCandidate, DmlEpisode, DmlEpisodeSpec, DmlTrap, ExpectedOutcome, WriteApproval,
     REVISE_VALUE_OFFSET,
 };
-pub use join_two_hop::two_hop_join_valid;
-pub use prompts_8lang::{
-    arb_matrix_language, render_anaphoric_update_prompt, render_dml_prompt, render_revise_note,
-    MatrixLanguage, PromptView, LIKE_PROBE_PATTERN,
-};
-pub use query_oracle::{
+pub use oracles::dml_flaws::{DmlFlaw, DML_FLAWS};
+pub use oracles::query::{
     ExpectedReadOracle, QueryCandidate, QueryEpisode, QueryEpisodeSpec, QueryFlaw, QUERY_FLAWS,
 };
-pub use replay_guard::{
-    causal_read_turn, describes_table, replay_turns, replay_turns_filtered, turn_matching_cells,
-    turn_matching_cells_in, TurnReplay,
-};
-pub use repl_oracle::{
+pub use oracles::repl::{
     ReplCandidate, ReplFlaw, ReplSession, ReplSessionSpec, ReplWave, ReplWaveKind, ReplWaveOutcome,
     REPL_FLAWS,
 };
-pub use sql_text::{
-    any_projects_star, has_disallowed_star_projection, is_exploratory_star_peek,
-    is_mutating_statement, is_select_statement, projects_star, strip_sql_literals,
+pub use prompts::{
+    arb_matrix_language, render_anaphoric_update_prompt, render_dml_prompt, render_read_prompt,
+    render_revise_note, MatrixLanguage, PromptView, LIKE_PROBE_PATTERN,
+};
+pub use world::counterfactual::{
+    counterfactual_read_turn, Counterfactual, COUNTERFACTUAL_HIGH_KEY, COUNTERFACTUAL_LOW_KEY,
+};
+pub use world::replay_guard::{
+    causal_read_turn, describes_table, replay_turns, replay_turns_filtered, turn_matching_cells,
+    turn_matching_cells_in, TurnReplay,
 };
 pub use world::{
     execute_statement, query_cells, render_row_cells, DbSnapshot as Snapshot, TableDiff,

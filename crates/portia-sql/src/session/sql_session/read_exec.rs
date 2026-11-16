@@ -1,9 +1,7 @@
 //! Streaming `Mode::Read` (`SELECT` / `WITH`) execution, single-pass `BoundSqlStatement`
-//! validation (`Stụd #125`), and bounded read preview capture for [`LiveSqlSessionDriver`].
+//! validation (), and bounded read preview capture for [`LiveSqlSessionDriver`].
 
-use super::{
-    LiveSqlSessionDriver, ReadPreviewSnapshot, SqlExecutionLimitHit, MAX_PREVIEW_READ_ROWS,
-};
+use super::{LiveSqlSessionDriver, ReadPreviewSnapshot, MAX_PREVIEW_READ_ROWS};
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlBindError};
 use crate::session::observation::{
     strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose,
@@ -94,7 +92,7 @@ impl LiveSqlSessionDriver {
                 } else {
                     ReadPurpose::Candidate
                 }));
-                let limit_hit_obs = limit_hit.map(SqlExecutionLimitHit::from);
+                let limit_hit_obs = limit_hit;
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;

@@ -5,17 +5,17 @@
 //! `&[f32]`, or `&[bf16]` slices, keeping internal numerical backends 100% swappable.
 
 pub mod activation_sidecar;
-pub mod deltanet_eval;
-pub mod gqa_eval;
-pub mod hf_cache;
-pub mod qwen_checkpoint;
-pub mod qwen_config;
-pub mod safetensors_io;
-pub mod safetensors_rows;
+pub mod checkpoint;
+pub mod eval;
 pub mod sod;
 pub mod stratify;
 pub mod subspace;
-pub mod wu_svd;
+
+pub use checkpoint::{
+    hf_cache, io as safetensors_io, qwen_config, qwen_geometry as qwen_checkpoint,
+    rows as safetensors_rows, wu_svd,
+};
+pub use eval::{deltanet as deltanet_eval, gqa as gqa_eval};
 
 use crate::error::V2CompilerError;
 pub use crate::numerics::activation_sidecar::{

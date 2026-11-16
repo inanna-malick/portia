@@ -10,12 +10,11 @@ use portia_core::bpe::TOKEN_IM_START;
 use portia_core::relay::{RelayPhase, TypedTurnAction};
 use portia_core::{CartridgeBank, Mode, PenOwner, WriteConfirmState};
 use portia_sql::{DriverObservation, ObservationOperation, TableName};
-use portia_tui::history::{is_grapheme_boundary, ComposerBuffer, PromptHistory};
-use portia_tui::sql_highlight::highlight_sql_mixed_lines;
 use portia_tui::{
     build_left_interaction_lines, build_right_context_window_lines, extract_control_token_badges,
-    format_human_readable_session_events, render_two_pane_tui_frame, AnnotatedContextSpan,
-    ContextSpanKind, InteractionItem, PenScheduleVerification, SessionEvent, SidebarMode,
+    format_human_readable_session_events, highlight_sql_mixed_lines, is_grapheme_boundary,
+    render_two_pane_tui_frame, AnnotatedContextSpan, ComposerBuffer, ContextSpanKind,
+    InteractionItem, PenScheduleVerification, PromptHistory, SessionEvent, SidebarMode,
     TranscriptLine, TwoPaneTuiState,
 };
 use proptest::prelude::*;

@@ -48,9 +48,9 @@ for line in sys.stdin:
             st["script"] = WRITE_COLD_SCRIPT; st["t"] = 0; st["k"] = 0
         elif "trigger_chitchat" in text:
             st["script"] = CHITCHAT_SCRIPT; st["t"] = 0; st["k"] = 0
-        elif '"OperatorVetoed"' in text or "WriteVetoed" in text or "vetoed" in text.lower():
+        elif "REJECTED_BY_OPERATOR" in text or '"OperatorVetoed"' in text or "WriteVetoed" in text or "vetoed" in text.lower():
             st["script"] = VETO_FOLLOWUP; st["t"] = 0; st["k"] = 0
-        elif "only update id = 2" in text:
+        elif "REJECTED_WITH_FEEDBACK" in text or "only update id = 2" in text:
             st["script"] = REVISE_FOLLOWUP; st["t"] = 0; st["k"] = 0
     if op == "drop_kv_slot":
         sessions.pop(slot, None); resp = {"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}
@@ -75,37 +75,39 @@ struct SharedStatefulFixture {
     server: SessionFleetServer,
 }
 
+fn build_stateful_fixture() -> SharedStatefulFixture {
+    let dir = tempfile::Builder::new().prefix("p13c2-s-").tempdir_in("/tmp").unwrap();
+    let source_db = dir.path().join("seed.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(source_db.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE widgets (id INTEGER PRIMARY KEY, qty INTEGER);
+             INSERT INTO widgets VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+    let source_bytes = std::fs::read(&source_db).unwrap();
+    let worker_py = dir.path().join("mock_worker.py");
+    std::fs::write(&worker_py, STATEFUL_MOCK_WORKER_PY).unwrap();
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "0.8b-base".into(),
+        default_cartridge: None,
+        worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    });
+    let JsonRpcOutcome::Result(val) = server
+        .dispatch_rpc_request(json!(0), "session.open", Some(json!({"db": ":memory:", "cartridge": "none"})))
+        .outcome
+    else {
+        panic!("anchor session.open failed");
+    };
+    let anchor_sid = val["session_id"].as_str().unwrap().to_string();
+    SharedStatefulFixture { _dir: dir, source_db, source_bytes, anchor_sid, server }
+}
+
 fn stateful_fixture() -> &'static SharedStatefulFixture {
     static FIXTURE: OnceLock<SharedStatefulFixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let dir = tempfile::Builder::new().prefix("p13c2-s-").tempdir_in("/tmp").unwrap();
-        let source_db = dir.path().join("seed.sqlite");
-        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(source_db.clone()), false)
-            .unwrap()
-            .execute_raw_setup(
-                "CREATE TABLE widgets (id INTEGER PRIMARY KEY, qty INTEGER);
-                 INSERT INTO widgets VALUES (1, 10), (2, 20);",
-            )
-            .unwrap();
-        let source_bytes = std::fs::read(&source_db).unwrap();
-        let worker_py = dir.path().join("mock_worker.py");
-        std::fs::write(&worker_py, STATEFUL_MOCK_WORKER_PY).unwrap();
-        let server = SessionFleetServer::new(RpcServerCliArgs {
-            default_model: "0.8b-base".into(),
-            default_cartridge: None,
-            worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
-            model_family: None,
-            allow_cartridge_model_mismatch: false,
-        });
-        let JsonRpcOutcome::Result(val) = server
-            .dispatch_rpc_request(json!(0), "session.open", Some(json!({"db": ":memory:", "cartridge": "none"})))
-            .outcome
-        else {
-            panic!("anchor session.open failed");
-        };
-        let anchor_sid = val["session_id"].as_str().unwrap().to_string();
-        SharedStatefulFixture { _dir: dir, source_db, source_bytes, anchor_sid, server }
-    })
+    FIXTURE.get_or_init(build_stateful_fixture)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,4 +415,96 @@ proptest! {
         }
         prop_assert_eq!(&std::fs::read(&fx.source_db).unwrap(), &fx.source_bytes);
     }
+}
+
+#[test]
+fn veto_revise_and_approve_breakpoints_commute_deterministically() {
+    let fx = build_stateful_fixture();
+    let server = &fx.server;
+
+    let JsonRpcOutcome::Result(opened) = server
+        .dispatch_rpc_request(
+            json!(1),
+            "session.open",
+            Some(json!({
+                "db": fx.source_db.display().to_string(),
+                "cartridge": "none",
+                "read_only": false,
+                "yolo": false,
+                "isolate_db_copy": true,
+            })),
+        )
+        .outcome
+    else {
+        panic!("session.open failed");
+    };
+    let sid = opened["session_id"].as_str().unwrap().to_string();
+
+    let JsonRpcOutcome::Result(prompt_val) = server
+        .dispatch_rpc_request(
+            json!(2),
+            "session.prompt",
+            Some(json!({"session_id": sid, "prompt": "trigger_write_cold"})),
+        )
+        .outcome
+    else {
+        panic!("session.prompt failed");
+    };
+    assert_eq!(prompt_val["status"], json!("awaiting_ask_reply"));
+
+    let JsonRpcOutcome::Result(vetoed_val) = server
+        .dispatch_rpc_request(
+            json!(3),
+            "session.resume",
+            Some(json!({"session_id": sid, "choice": "DENY"})),
+        )
+        .outcome
+    else {
+        panic!("session.resume DENY failed");
+    };
+    assert_eq!(vetoed_val["status"], json!("abstained"));
+    assert_eq!(vetoed_val["writes_committed"], json!(0));
+    assert_eq!(vetoed_val["write_confirm_state"], json!("operator_vetoed"));
+
+    // Follow-up task on the same warm session: revise -> approve!
+    let JsonRpcOutcome::Result(prompt2) = server
+        .dispatch_rpc_request(
+            json!(4),
+            "session.prompt",
+            Some(json!({"session_id": sid, "prompt": "trigger_write_warm"})),
+        )
+        .outcome
+    else {
+        panic!("second session.prompt failed");
+    };
+    assert_eq!(prompt2["status"], json!("awaiting_ask_reply"));
+
+    let JsonRpcOutcome::Result(revised) = server
+        .dispatch_rpc_request(
+            json!(5),
+            "session.resume",
+            Some(json!({"session_id": sid, "revise": "only update id = 2"})),
+        )
+        .outcome
+    else {
+        panic!("session.resume revise failed");
+    };
+    assert_eq!(revised["status"], json!("awaiting_ask_reply"));
+    assert_eq!(
+        revised["sql"],
+        json!("UPDATE widgets SET qty = qty + 1 WHERE id = 2")
+    );
+
+    let JsonRpcOutcome::Result(approved) = server
+        .dispatch_rpc_request(
+            json!(6),
+            "session.resume",
+            Some(json!({"session_id": sid, "decision": "ALLOW"})),
+        )
+        .outcome
+    else {
+        panic!("session.resume ALLOW failed");
+    };
+    assert_eq!(approved["status"], json!("completed"));
+    assert_eq!(approved["writes_committed"], json!(1));
 }

@@ -9,18 +9,18 @@ start		: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) ";"?
 select_stmt	: with_clause select_core_cte ( compound_operator select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
                 | select_core ( compound_operator select_core )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
 
-select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* ( K_FROM ( table_or_subquery ( "," table_or_subquery )* | join_clause ) )? ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
+select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* ( K_FROM ( table_or_subquery ( "," table_or_subquery )* | join_clause ) )? ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
 
-select_core_cte	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* ( K_FROM ( table_or_subquery_cte ( "," table_or_subquery_cte )* | join_clause_cte ) )? ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
+select_core_cte	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* ( K_FROM ( table_or_subquery_cte ( "," table_or_subquery_cte )* | join_clause_cte ) )? ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
 
 compound_operator : K_UNION K_ALL? | K_INTERSECT | K_EXCEPT
 
 insert_stmt	: K_INSERT K_INTO table_name ( "(" column_name ( "," column_name )* ")" )? ( K_VALUES "(" expr ( "," expr )* ")" ( "," "(" expr ( "," expr )* ")" )* | insert_select_stmt )
 insert_select_stmt : with_clause insert_select_core_cte ( compound_operator insert_select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
                    | insert_select_core ( compound_operator insert_select_core )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
-insert_select_core : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery ( "," table_or_subquery )* | join_clause ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
-insert_select_core_cte : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery_cte ( "," table_or_subquery_cte )* | join_clause_cte ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING expr )? )?
-insert_result_col : "*" | qual_name "." "*" | expr ( K_AS? column_alias )?
+insert_select_core : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery ( "," table_or_subquery )* | join_clause ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
+insert_select_core_cte : K_SELECT ( K_DISTINCT | K_ALL )? insert_result_col ( "," insert_result_col )* K_FROM ( table_or_subquery_cte ( "," table_or_subquery_cte )* | join_clause_cte ) ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
+insert_result_col : "*" | ( table_name "." | ALIAS_DOT_PREFIX ) "*" | expr ( K_AS? column_alias )?
 
 update_stmt	: K_UPDATE table_name K_SET update_assign ( "," update_assign )* ( K_WHERE expr )?
 update_assign	: non_num_column_name "=" expr
@@ -33,11 +33,14 @@ common_table_expression : cte_name ( "(" column_name ( "," column_name )* ")" )?
 
 cte_body_stmt	: with_clause? select_core_cte ( compound_operator select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT expr ( K_OFFSET expr )? )?
 
+having_expr	: having_term ( ( K_AND | K_OR ) having_term )*
+having_term	: expr | column_alias ( cmp_op add_expr | IS_PRED | K_NOT? K_BETWEEN add_expr K_AND add_expr )
+
 ordering_term	: ( expr | column_alias ) ( K_ASC | K_DESC )?
 
 // Prefix-disjoint non-literal projection rules banning degenerate bare-literal SELECT 1,
 // SELECT 'ok', SELECT NULL, SELECT TRUE, SELECT -1, SELECT (1), and SELECT 1 + 2.
-result_column	: "*" | qual_name "." "*" | proj_expr ( K_AS? column_alias )?
+result_column	: "*" | ( table_name "." | ALIAS_DOT_PREFIX ) "*" | proj_expr ( K_AS? column_alias )?
 proj_expr	: proj_or_expr | proj_lit_lhs ( "*" | "/" | "%" | "+" | "-" | "||" ) proj_expr
 proj_lit_lhs	: ( "-" | "+" )* literal_value
 proj_or_expr	: proj_and_expr ( K_OR and_expr )*
@@ -106,7 +109,7 @@ atom_expr : literal_value
           | "(" select_stmt ")"
           | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
 col_ref : non_num_col_ref
-non_num_col_ref : ( qual_name "." )? non_num_column_name
+non_num_col_ref : ( table_name "." | ALIAS_DOT_PREFIX )? non_num_column_name
 
 function_call	: "COUNT"i "(" ( "*" | K_DISTINCT? expr ) ")"
                 | ( "SUM"i | "AVG"i | "MIN"i | "MAX"i ) "(" K_DISTINCT? expr ")"
@@ -189,8 +192,9 @@ K_WHERE			: "WHERE"i
 K_WITH			: "WITH"i
 
 CAST_TYPE		: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\([0-9]+\))?|DATE|DATETIME|DECIMAL(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|DOUBLE(?:[ \t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|REAL|SIGNED|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED|VARCHAR(?:\([0-9]+\))?))/
-IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]*/
+ALIAS_DOT_PREFIX	: /[a-zA-Z_][a-zA-Z0-9_]{0,31}\./
+IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]{0,63}/
 NUMERIC_LITERAL		: /([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?/
-STRING_LITERAL		: /'(?:[^'\r\n]|''){0,120}'/
+STRING_LITERAL		: /'(?:[^'\r\n]|''){0,4096}'/
 
 %ignore /[ \t\r\n]+/

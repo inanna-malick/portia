@@ -1,9 +1,10 @@
 use super::*;
+use std::process::Command;
 
 #[test]
-fn curl_chat_completion_transport_posts_headers_stdin_body_and_surfaces_api_errors_over_loopback() {
+fn http_chat_completion_transport_posts_headers_json_body_and_surfaces_api_errors_over_loopback() {
     let missing_err =
-        CurlChatCompletionTransport::new("http://127.0.0.1:9/v1", "   ", "gpt-4.1-mini", 5)
+        HttpChatCompletionTransport::new("http://127.0.0.1:9/v1", "   ", "gpt-4.1-mini", 5)
             .expect_err("blank API key must fail closed");
     assert!(missing_err.to_string().contains("API key"));
 
@@ -94,13 +95,13 @@ httpd.handle_request()
     };
 
     let base_url = format!("http://127.0.0.1:{port}/v1/");
-    let mut transport = CurlChatCompletionTransport::new(
+    let mut transport = HttpChatCompletionTransport::new(
         &base_url,
         "sk-test-loopback-secret-99",
         "gpt-4.1-mini",
         10,
     )
-    .expect("init CurlChatCompletionTransport");
+    .expect("init HttpChatCompletionTransport");
     assert_eq!(
         transport.chat_completions_endpoint(),
         format!("http://127.0.0.1:{port}/v1/chat/completions")
@@ -269,16 +270,4 @@ with open(log_path, "w", encoding="utf-8") as lf:
     let serialized_diag = serde_json::to_value(&diag).unwrap();
     assert_eq!(serialized_diag["observed_mode"], "WRITE");
     assert_eq!(serialized_diag["expected_mode"], "ASK");
-}
-
-#[test]
-fn parse_curl_stdout_and_status_fails_closed_on_missing_or_corrupt_trailers() {
-    use crate::synth_user::transport_curl::parse_curl_stdout_and_status;
-
-    assert!(parse_curl_stdout_and_status("{\"choices\":[]}").is_err());
-    assert!(parse_curl_stdout_and_status("{\"choices\":[]}\nnot_a_number").is_err());
-    assert!(parse_curl_stdout_and_status("{\"choices\":[]}\n000").is_err());
-    let (body, code) = parse_curl_stdout_and_status("{\"ok\":true}\n200").expect("valid 200");
-    assert_eq!(body, "{\"ok\":true}");
-    assert_eq!(code, 200);
 }

@@ -63,16 +63,9 @@ proptest! {
     ) {
         let s_single = format!("SELECT '{quoted_mid};WHERE)</sql>' FROM {prefix_ident}");
         prop_assert!(!sql_has_unclosed_quote(&s_single));
-        prop_assert_eq!(find_unquoted_sql_char(&s_single, ';'), None);
-        prop_assert!(!sql_has_unquoted_where(&s_single));
         prop_assert!(!has_completed_close_tag_outside_literals(&s_single, Mode::Read));
 
         let s_with_semi_and_where = format!("{s_single} WHERE {prefix_ident} = 1;\n</sql>");
-        prop_assert_eq!(
-            find_unquoted_sql_char(&s_with_semi_and_where, ';'),
-            Some(s_single.len() + format!(" WHERE {prefix_ident} = 1").len())
-        );
-        prop_assert!(sql_has_unquoted_where(&s_with_semi_and_where));
         prop_assert!(has_completed_close_tag_outside_literals(&s_with_semi_and_where, Mode::Read));
 
         let json_unclosed = format!("{{\"k\": \"{quoted_mid}</to_user>");

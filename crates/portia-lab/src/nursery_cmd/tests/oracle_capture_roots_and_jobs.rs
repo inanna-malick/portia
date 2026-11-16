@@ -2,11 +2,11 @@
 //! `ModePayload(Mode::Write)` DML verb-starter (`UPDATE` vs `INSERT` vs `DELETE`) contrast,
 //! and `--jobs = 3` vs `--jobs = 1` byte-exact parallel harvest parity tests (`<= 350` LOC).
 
-use super::super::oracle_capture_fixture::{
+use super::oracle_capture_fixture::{
     write_synthetic_oracle_checkpoint_dir, DUMB_TENSOR_ORACLE_CAPTURE_MOCK_PY,
 };
 use crate::nursery_cmd::oracle_capture::obligations::NON_WILDCARD_SELECT_STARTER_TOKEN_IDS;
-use crate::nursery_cmd::oracle_capture::realworld::repair::{
+use crate::nursery_cmd::oracle_capture::trajectories::repair::{
     append_unharvested_sql_error_turn, execute_expected_sql_error_step,
 };
 use crate::nursery_cmd::oracle_capture::{
@@ -21,6 +21,7 @@ use portia_core::Mode;
 use portia_runtime::{format_lotl_user_prompt_envelope, StdioQwenWorkerClient};
 use portia_sql::session::{ObservationOperation, ReadPurpose};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[test]
 fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest_as_jobs_1() {
@@ -48,10 +49,12 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         external_domain_limit: Some(2),
         jobs: 1,
     };
-    let spawned_j1 = AtomicUsize::new(0);
-    let receipt_j1 = run_oracle_capture_harvest_with_factory(&cfg_j1, &out_j1, |_slot, _jobs| {
-        spawned_j1.fetch_add(1, Ordering::SeqCst);
-        StdioQwenWorkerClient::spawn_shell(&cmd)
+    let spawned_j1 = Arc::new(AtomicUsize::new(0));
+    let spawned_j1_probe = Arc::clone(&spawned_j1);
+    let cmd_j1 = cmd.clone();
+    let receipt_j1 = run_oracle_capture_harvest_with_factory(&cfg_j1, &out_j1, move |_slot, _jobs| {
+        spawned_j1_probe.fetch_add(1, Ordering::SeqCst);
+        StdioQwenWorkerClient::spawn_shell(&cmd_j1)
     })
     .expect("jobs=1 harvest");
     assert_eq!(spawned_j1.load(Ordering::SeqCst), 1);
@@ -60,10 +63,12 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         jobs: 3,
         ..cfg_j1.clone()
     };
-    let spawned_j3 = AtomicUsize::new(0);
-    let receipt_j3 = run_oracle_capture_harvest_with_factory(&cfg_j3, &out_j3, |_slot, _jobs| {
-        spawned_j3.fetch_add(1, Ordering::SeqCst);
-        StdioQwenWorkerClient::spawn_shell(&cmd)
+    let spawned_j3 = Arc::new(AtomicUsize::new(0));
+    let spawned_j3_probe = Arc::clone(&spawned_j3);
+    let cmd_j3 = cmd;
+    let receipt_j3 = run_oracle_capture_harvest_with_factory(&cfg_j3, &out_j3, move |_slot, _jobs| {
+        spawned_j3_probe.fetch_add(1, Ordering::SeqCst);
+        StdioQwenWorkerClient::spawn_shell(&cmd_j3)
     })
     .expect("jobs=3 harvest");
     assert_eq!(spawned_j3.load(Ordering::SeqCst), 3);
@@ -192,7 +197,7 @@ fn plain_crud_zero_row_delete_verify_and_sql_error_self_repair_contracts_hold() 
         let ins_obs = drv.execute_turn(
             Mode::Write,
             &format!(
-                "INSERT INTO {mt} ({pk}, {slug}, {status}, {val}, {owner}, calib_memo_text) \
+                "INSERT INTO {mt} ({pk}, {slug}, {status}, {val}, {owner}, intake_memo_text) \
                  VALUES (990, '{}-TMP', '{}', {}, 'ops_tmp', NULL);",
                 domain.slug1, domain.active_val, domain.v1_new
             ),

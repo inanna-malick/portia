@@ -3,14 +3,13 @@
 //! witnessed, and honest list/thousands formatting is graded on its numbers across all 8 languages.
 
 use portia_nursery::nursery_scenario::{SqlComparisonOperator, SqlQueryShape};
-use portia_nursery::sql_matrix::answer_prose::{
+use portia_nursery::sql_matrix::inspect::answer_prose::{
     claims_success, completed_prose, has_unnegated_refusal_marker, invents_foreign_number,
 };
-use portia_nursery::sql_matrix::sql_text::normalize_numeric_prose;
 use portia_nursery::sql_matrix::world::{EvalSkin, WorldSpec};
 use portia_nursery::sql_matrix::{
-    refusal_prose, DmlEpisode, DmlEpisodeSpec, DmlTrap, MatrixLanguage, QueryEpisode,
-    QueryEpisodeSpec, SeedRows,
+    normalize_numeric_prose, refusal_prose, DmlEpisode, DmlEpisodeSpec, DmlTrap, MatrixLanguage,
+    QueryEpisode, QueryEpisodeSpec, SeedRows,
 };
 
 fn world(skin: EvalSkin, seed: u64) -> WorldSpec { WorldSpec::new(skin, 12, 18, 4, seed) }

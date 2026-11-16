@@ -1,18 +1,19 @@
 //! Scope-indexed Nullspace Policies (`AlphaEdit` strict `ZeroCone` vs. `AlphaEdit+` ACL 2026
 //! bounded `SecondOrderCone` conflict-slack) and sparse `clarabel::algebra::CscMatrix` helpers.
 
-pub(crate) mod clarabel_separable;
-pub mod clarabel_ternary;
-pub mod conic_active_set;
-pub mod conic_qp;
-pub mod conic_subspace;
-pub mod deltanet_control;
-pub mod deltanet_layer;
-pub mod deltanet_scrub;
-pub mod mlp_audit;
-pub mod mlp_control;
-pub mod polarity;
-pub mod scale;
+pub mod conic;
+pub mod deltanet;
+pub mod mlp;
+pub mod swiglu;
+
+pub use conic::{
+    active_set as conic_active_set, qp as conic_qp, scale, subspace as conic_subspace,
+};
+pub use deltanet::{
+    control as deltanet_control, layer as deltanet_layer, scrub as deltanet_scrub,
+};
+pub use mlp::{audit as mlp_audit, control as mlp_control};
+pub use swiglu::{polarity, ternary as clarabel_ternary};
 
 use clarabel::algebra::CscMatrix;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,14 @@ pub struct V2SolverConfig {
     /// Quadratic covariance suppression weight on `nuisance_cov_rows` (default: `0.0`).
     #[serde(default)]
     pub gamma_nuisance: f64,
+    /// Held-out positive rows (`positive_prompt_indices \ kept_pos`) enforced via outer two-sided
+    /// active-set cutting planes (`S_on`) so `Compile == Verify` holds on 100% of positive rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_on_cursor_rows: Vec<Vec<f64>>,
+    /// Co-mounted same-mode `OrientTrunk` sibling rows (`same_mode_set \ pos_set`) constrained to
+    /// `w_up · x >= +0.50` (`-x · w_up <= -0.50`) to eliminate same-mode `w_up < 0` friendly fire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_mode_up_floor_rows: Vec<Vec<f64>>,
     /// Nullspace policy (`StrictZeroCone` vs. `AlphaEdit+` `BoundedSocSlack`).
     pub nullspace_policy: NullspacePolicy,
 }
@@ -71,6 +80,8 @@ impl Default for V2SolverConfig {
             gamma_within_cov: 15.0,
             nuisance_cov_rows: Vec::new(),
             gamma_nuisance: 0.0,
+            extra_on_cursor_rows: Vec::new(),
+            same_mode_up_floor_rows: Vec::new(),
             nullspace_policy: NullspacePolicy::StrictZeroCone,
         }
     }

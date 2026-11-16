@@ -9,15 +9,17 @@ import unittest
 
 import torch
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1]
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = TESTS_DIR.parent
+for _p in (str(SCRIPTS_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import portia_six_organ_gpu_lab as organ_lab  # noqa: E402
-import test_six_organ_gpu_lab as lab_tests  # noqa: E402
+import six_organ_test_support as lab_tests  # noqa: E402
 
 
-class TestWave8SafetensorsActivationSidecar(unittest.TestCase):
+class TestSafetensorsActivationSidecar(unittest.TestCase):
     def test_pack_role_splits_omits_inline_floats_and_matches_inline_rust_compile(self) -> None:
         inline_payload = lab_tests._synthetic_rust_recipe_payload("b>>f>>c")
         # Snap split floats to a k / 1024 dyadic grid so `serde_json` decimal parsing

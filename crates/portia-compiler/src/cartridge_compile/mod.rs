@@ -2,31 +2,12 @@
 //! Futamura-1 `RegimeExpr` schema specialization, and `half::bf16` SwiGLU bisimulation verification.
 
 pub mod bisimulation;
-#[cfg(test)]
-mod bisimulation_tests;
-#[cfg(test)]
-mod capture_fixture_tests;
-pub(crate) mod derive_bindings;
+pub(crate) mod elaborate;
 pub mod input_specs;
-pub(crate) mod lowering;
-pub(crate) mod lowering_geometry;
+pub(crate) mod pipeline;
+pub mod regime;
 #[cfg(test)]
-mod lowering_tests;
-pub(crate) mod model_tables;
-#[cfg(test)]
-mod mode_union_tests;
-pub(crate) mod obligations;
-pub(crate) mod on_cursor;
-#[cfg(test)]
-mod regime_binding_tests;
-#[cfg(test)]
-mod scale_tests;
-#[cfg(test)]
-mod scale_tests_multiscale;
-pub mod schema_bindings;
-pub(crate) mod sidecar_hydration;
-pub mod slot_mount;
-pub mod sources;
+mod tests;
 
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use input_specs::{
@@ -36,13 +17,13 @@ pub use input_specs::{
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-pub use schema_bindings::SchemaColumnBindings;
-pub use sidecar_hydration::compute_canonical_capture_sha256;
-pub use slot_mount::{MountTarget, SlotRange, SlotSpan};
-pub use sources::ObligationSource;
+pub use regime::{
+    compute_canonical_capture_sha256, schema_bindings, slot_mount, sources, MountTarget,
+    ObligationSource, SchemaColumnBindings, SlotRange, SlotSpan,
+};
 
 use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
-use crate::wire_layer::LayerMap;
+use crate::wire::layer::LayerMap;
 use anyhow::{Context, Result};
 use portia_core::pocket_dsl::{
     canonical_pocket_regime_dsl, GuardedModeRule, GuardedRuleStateBinding, PocketObsState,
@@ -130,7 +111,7 @@ pub struct CompileCartridgeInputSpec {
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire_layer::keyed_by_layer"
+        with = "crate::wire::layer::keyed_by_layer"
     )]
     pub activations: LayerMap<Vec<Vec<f64>>>,
     #[serde(
@@ -334,7 +315,7 @@ pub fn compile_cartridge_for_tables_with_bindings(
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    lowering::compile_cartridge_with_bindings(
+    pipeline::compile_cartridge_with_bindings(
         input_json,
         discovered_tables,
         regime_json,

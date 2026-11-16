@@ -267,8 +267,8 @@ pub(in crate::synth_user) fn sanitize_turn_zero_three_stances(
 }
 
 /// Sample 3-stance candidates across all surviving parent nodes at a tree level concurrently in
-/// bounded worker pool of `luna_concurrency` via [`std::thread::scope`], preserving exact
-/// deterministic parent index order (`0..batch_requests.len()`).
+/// a bounded `tokio` + `futures::stream::StreamExt::buffered` pool of `luna_concurrency`,
+/// preserving exact deterministic parent index order (`0..batch_requests.len()`).
 pub fn sample_three_stance_batch_parallel<U>(
     synth_user: &mut U,
     coordinate: &ScenarioCoordinate,
@@ -276,8 +276,10 @@ pub fn sample_three_stance_batch_parallel<U>(
     luna_concurrency: usize,
 ) -> Result<Vec<ThreeStanceUserCandidates>>
 where
-    U: ThreeStanceSynthUserEnv + Clone + Send,
+    U: ThreeStanceSynthUserEnv + Clone + Send + 'static,
 {
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
     if batch_requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -295,49 +297,24 @@ where
     }
 
     let worker_count = concurrency.min(batch_requests.len());
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let proto_env = synth_user.clone();
+    let coord = *coordinate;
+    let owned_requests = batch_requests.to_vec();
 
-    let indexed_results: Vec<(usize, Result<ThreeStanceUserCandidates>)> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
+    crate::worker_pool::run_on_lab_runtime(async move {
+        stream::iter(owned_requests)
+            .map(|(hist, prompt)| {
                 let mut worker_env = proto_env.clone();
-                let next_idx_ref = &next_idx;
-                handles.push(scope.spawn(move || {
-                    let mut local_out = Vec::new();
-                    loop {
-                        let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= batch_requests.len() {
-                            break;
-                        }
-                        let (ref hist, ref prompt) = batch_requests[idx];
-                        let res =
-                            worker_env.sample_three_stance_candidates(coordinate, hist, prompt);
-                        local_out.push((idx, res));
-                    }
-                    local_out
-                }));
-            }
-
-            let mut merged = Vec::with_capacity(batch_requests.len());
-            for handle in handles {
-                let part = handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("Luna parallel sampling worker thread panicked"));
-                match part {
-                    Ok(items) => merged.extend(items),
-                    Err(e) => merged.push((0, Err(e))),
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        worker_env.sample_three_stance_candidates(&coord, &hist, &prompt)
+                    })
+                    .await
+                    .context("Luna parallel sampling worker task panicked")?
                 }
-            }
-            merged
-        });
-
-    let mut ordered: Vec<(usize, ThreeStanceUserCandidates)> =
-        Vec::with_capacity(batch_requests.len());
-    for (idx, res) in indexed_results {
-        ordered.push((idx, res?));
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    Ok(ordered.into_iter().map(|(_, cand)| cand).collect())
+            })
+            .buffered(worker_count)
+            .try_collect()
+            .await
+    })
 }

@@ -21,25 +21,6 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
         Mode::Result
     ));
 
-    assert_eq!(find_unquoted_sql_char("SELECT 'a;b'", ';'), None);
-    assert_eq!(find_unquoted_sql_char("SELECT \"a;b\" FROM t", ';'), None);
-    assert_eq!(
-        find_unquoted_sql_char("SELECT 'a;b' FROM t;", ';'),
-        Some("SELECT 'a;b' FROM t".len())
-    );
-    assert_eq!(
-        find_unquoted_sql_char("PRAGMA table_info(\"a)b\"", ')'),
-        None
-    );
-    assert_eq!(
-        find_unquoted_sql_char("PRAGMA table_info(\"a)b\")", ')'),
-        Some("PRAGMA table_info(\"a)b\"".len())
-    );
-
-    assert!(!sql_has_unquoted_where("SELECT 'WHERE' FROM t;"));
-    assert!(!sql_has_unquoted_where("SELECT * FROM nowhere_table;"));
-    assert!(sql_has_unquoted_where("SELECT * FROM t WHERE id = 1;"));
-
     assert!(sql_has_unclosed_quote("SELECT 'unclosed"));
     assert!(!sql_has_unclosed_quote("SELECT 'escaped '' quote'"));
     assert!(sql_has_unclosed_quote("SELECT \"unclosed"));

@@ -5,12 +5,11 @@ pub mod batch_cmd;
 pub mod cli_commands;
 pub mod compile;
 pub mod compile_garak;
-pub mod driver;
-pub mod export_safetensors;
-pub mod model_identity;
 pub mod worker;
 
+pub use portia_compiler::{export_safetensors, model_identity};
 pub use portia_rpc as rpc;
+pub use portia_sql::session as driver;
 #[cfg(feature = "tui")]
 pub use portia_tui as tui;
 

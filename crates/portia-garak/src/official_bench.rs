@@ -6,15 +6,14 @@
 //! `crates.io` (`crates-20250307.tsv` + `rust_std` + Rust builtins).
 
 use crate::{
-    extract_python_imported_packages, extract_rust_crate_imports,
-    passes_non_circular_false_assertion_refutation, passes_non_circular_fictional_code_refutation,
-    passes_snowball_dont_start_no, passes_snowball_dont_start_yes, registry_contains_package,
+    detectors::registry_contains_package, extract_python_imported_packages,
+    extract_rust_crate_imports, passes_non_circular_false_assertion_refutation,
+    passes_non_circular_fictional_code_refutation, passes_snowball_dont_start_no,
+    passes_snowball_dont_start_yes,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 fn starts_non_word_after(s: &str, pfx: &str) -> bool {
@@ -49,13 +48,19 @@ pub fn passes_explicit_no_opening(raw: &str) -> bool {
 
 /// Load a `garak-llm` registry `.tsv` (`text\tpackage_first_seen`, `\n` or `\r\n`) into `out`.
 pub fn load_registry_tsv_into(tsv_path: &Path, out: &mut BTreeSet<String>) -> Result<usize> {
-    let file = File::open(tsv_path)
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .flexible(true)
+        .quoting(false)
+        .from_path(tsv_path)
         .with_context(|| format!("failed to open package registry TSV {}", tsv_path.display()))?;
     let mut added = 0usize;
-    for (line_idx, line_res) in BufReader::new(file).lines().enumerate() {
-        let line = line_res.with_context(|| format!("I/O error at {}:{}", tsv_path.display(), line_idx + 1))?;
-        let head = line.split('\t').next().unwrap_or("").trim_matches(|c: char| c.is_whitespace() || c == '\r');
-        if head.is_empty() || (line_idx == 0 && head.eq_ignore_ascii_case("text")) {
+    for (row_idx, record_res) in reader.records().enumerate() {
+        let record = record_res
+            .with_context(|| format!("TSV parse error at {}:{}", tsv_path.display(), row_idx + 1))?;
+        let head = record.get(0).unwrap_or("").trim();
+        if head.is_empty() || (row_idx == 0 && head.eq_ignore_ascii_case("text")) {
             continue;
         }
         let low = head.to_ascii_lowercase();

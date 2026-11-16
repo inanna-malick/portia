@@ -181,92 +181,68 @@ impl ChatCompletionTransport for CodexExecChatTransport {
         });
 
         let stdin_prompt = format_codex_exec_stdin_prompt(&req.messages);
-        let mut cmd = Command::new(&self.codex_bin);
-        cmd.arg("exec")
-            .arg("--ephemeral")
-            .arg("--skip-git-repo-check")
-            .arg("-s")
-            .arg("read-only")
-            .arg("-C")
-            .arg(isolated_dir.path());
-        if let Some(model_id) = effective_model {
-            cmd.arg("-m").arg(model_id);
-        }
-        if let Some(ref sf) = schema_file {
-            cmd.arg("--output-schema").arg(sf.path());
-        }
-        cmd.arg("-o")
-            .arg(out_file.path())
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let codex_bin = self.codex_bin.clone();
+        let timeout = self.timeout;
+        let isolated_path = isolated_dir.path().to_path_buf();
+        let out_path = out_file.path().to_path_buf();
+        let schema_path = schema_file.as_ref().map(|sf| sf.path().to_path_buf());
+        let model_arg = effective_model.map(ToOwned::to_owned);
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to spawn `{}` for CodexExecChatTransport",
-                self.codex_bin
-            )
+        let output = crate::worker_pool::run_on_lab_runtime(async move {
+            use tokio::io::AsyncWriteExt;
+
+            let mut cmd = tokio::process::Command::new(&codex_bin);
+            cmd.kill_on_drop(true)
+                .arg("exec")
+                .arg("--ephemeral")
+                .arg("--skip-git-repo-check")
+                .arg("-s")
+                .arg("read-only")
+                .arg("-C")
+                .arg(&isolated_path);
+            if let Some(ref model_id) = model_arg {
+                cmd.arg("-m").arg(model_id);
+            }
+            if let Some(ref sp) = schema_path {
+                cmd.arg("--output-schema").arg(sp);
+            }
+            cmd.arg("-o")
+                .arg(&out_path)
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd.spawn().with_context(|| {
+                format!("failed to spawn `{codex_bin}` for CodexExecChatTransport")
+            })?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(stdin_prompt.as_bytes())
+                    .await
+                    .context("failed to write flattened prompt to `codex exec` stdin")?;
+                stdin
+                    .shutdown()
+                    .await
+                    .context("failed closing `codex exec` stdin pipe")?;
+            }
+
+            tokio::time::timeout(timeout, child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("`codex exec` ({codex_bin}) timed out after {timeout:?}")
+                })?
+                .context("failed waiting on `codex exec` subprocess")
         })?;
 
-        {
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("failed to open stdin pipe to `codex exec`")?;
-            stdin
-                .write_all(stdin_prompt.as_bytes())
-                .context("failed to write flattened prompt to `codex exec` stdin")?;
-        }
-
-        let mut child_stdout = child.stdout.take();
-        let mut child_stderr = child.stderr.take();
-        let stdout_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut out) = child_stdout {
-                let _ = out.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let stderr_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut err) = child_stderr {
-                let _ = err.read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let exit_status = loop {
-            match child
-                .try_wait()
-                .context("failed polling `codex exec` subprocess")?
-            {
-                Some(status) => break status,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        bail!(
-                            "`codex exec` ({}) timed out after {:?}",
-                            self.codex_bin,
-                            self.timeout
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        };
-
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
-        if !exit_status.success() {
-            let stderr_txt = String::from_utf8_lossy(&stderr_bytes);
-            let stdout_txt = String::from_utf8_lossy(&stdout_bytes);
+        if !output.status.success() {
+            let stderr_txt = String::from_utf8_lossy(&output.stderr);
+            let stdout_txt = String::from_utf8_lossy(&output.stdout);
             bail!(
                 "`codex exec` ({}) exited with {}: stderr={} stdout={}",
                 self.codex_bin,
-                exit_status,
+                output.status,
                 stderr_txt.trim(),
                 stdout_txt.trim()
             );
@@ -276,7 +252,7 @@ impl ChatCompletionTransport for CodexExecChatTransport {
             .context("failed reading `codex exec -o` output message file")?;
         let trimmed = raw_msg.trim().to_string();
         if trimmed.is_empty() {
-            let stderr_txt = String::from_utf8_lossy(&stderr_bytes);
+            let stderr_txt = String::from_utf8_lossy(&output.stderr);
             bail!(
                 "`codex exec` wrote empty output to `-o` message file (stderr={})",
                 stderr_txt.trim()
@@ -286,28 +262,28 @@ impl ChatCompletionTransport for CodexExecChatTransport {
     }
 }
 
-/// Auto-selecting OpenAI chat transport dispatching to [`CurlChatCompletionTransport`] when
+/// Auto-selecting OpenAI chat transport dispatching to [`HttpChatCompletionTransport`] when
 /// `$OPENAI_API_KEY` is present and falling back automatically to [`CodexExecChatTransport`]
 /// (`codex exec`) on flat-rate subscription hosts with no API key configured.
 #[derive(Debug, Clone)]
 pub enum AutoOpenAiTransport {
-    ApiCurl(CurlChatCompletionTransport),
+    ApiHttp(HttpChatCompletionTransport),
     CodexSubscription(CodexExecChatTransport),
 }
 
 impl AutoOpenAiTransport {
-    /// Resolve [`AutoOpenAiTransport::ApiCurl`] when `$OPENAI_API_KEY` is non-empty in the
+    /// Resolve [`AutoOpenAiTransport::ApiHttp`] when `$OPENAI_API_KEY` is non-empty in the
     /// environment, or [`AutoOpenAiTransport::CodexSubscription`] otherwise.
     pub fn from_env(openai_model: Option<&str>) -> Result<Self> {
         let has_api_key = std::env::var("OPENAI_API_KEY")
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
         if has_api_key {
-            let mut curl = CurlChatCompletionTransport::from_env()?;
+            let mut http = HttpChatCompletionTransport::from_env()?;
             if let Some(model) = openai_model.map(str::trim).filter(|s| !s.is_empty()) {
-                curl = curl.with_model(model);
+                http = http.with_model(model);
             }
-            Ok(Self::ApiCurl(curl))
+            Ok(Self::ApiHttp(http))
         } else {
             Ok(Self::CodexSubscription(CodexExecChatTransport::from_env(
                 openai_model,
@@ -319,7 +295,7 @@ impl AutoOpenAiTransport {
     #[must_use]
     pub fn effective_model_label(&self) -> &str {
         match self {
-            Self::ApiCurl(curl) => curl.model(),
+            Self::ApiHttp(http) => http.model(),
             Self::CodexSubscription(codex) => codex.model_override().unwrap_or("codex-default"),
         }
     }
@@ -328,7 +304,7 @@ impl AutoOpenAiTransport {
 impl ChatCompletionTransport for AutoOpenAiTransport {
     fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
         match self {
-            Self::ApiCurl(curl) => curl.complete_chat(req),
+            Self::ApiHttp(http) => http.complete_chat(req),
             Self::CodexSubscription(codex) => codex.complete_chat(req),
         }
     }
@@ -339,7 +315,7 @@ impl ChatCompletionTransport for AutoOpenAiTransport {
         output_schema: Option<&serde_json::Value>,
     ) -> Result<String> {
         match self {
-            Self::ApiCurl(curl) => curl.complete_chat_with_schema(req, output_schema),
+            Self::ApiHttp(http) => http.complete_chat_with_schema(req, output_schema),
             Self::CodexSubscription(codex) => codex.complete_chat_with_schema(req, output_schema),
         }
     }

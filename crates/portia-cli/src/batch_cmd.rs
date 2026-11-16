@@ -11,7 +11,7 @@ use crate::{
     read_interactive_ask_reply_from_reader_with_mode, spawn_configured_worker, WorkerRuntimeArgs,
 };
 use anyhow::{bail, Context, Result};
-use portia_rpc::workspace::open_rpc_session_driver;
+use portia_rpc::open_rpc_session_driver;
 use portia_sql::{scrub_db_url_error, DbAccessMode};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};

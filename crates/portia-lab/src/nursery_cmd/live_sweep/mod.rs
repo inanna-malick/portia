@@ -1,35 +1,13 @@
 //! Live Simulated-User `EpistemicDomainEnv` Sweep Runners & Worker Policy Adapter.
 
+use super::sql_matrix::verdicts::{capture_snapshot, changed_decoy_column};
 use super::*;
 
 mod divergence;
-mod matrix_env;
-mod matrix_episodes;
-mod matrix_scripts;
-mod matrix_verdicts;
 
 use self::divergence::{
     detect_rust_ast_live_divergence, detect_sql_steward_live_divergence,
     materialize_live_sql_steward_temp_db,
-};
-pub(super) use self::matrix_env::{
-    observe_events, MatrixObservation, MatrixSqlEnv, MatrixWaveObservation,
-};
-pub use self::matrix_episodes::{episode_turn_budget, wave_reset_model_session};
-pub(super) use self::matrix_episodes::{
-    run_governance_episode, run_query_episode, run_repl_episode,
-};
-pub(super) use self::matrix_scripts::{
-    normalize_sql, MatrixScript, MatrixTurnSource, MATRIX_MAX_WRITE_ROWS,
-};
-#[cfg(test)]
-pub(super) use self::matrix_scripts::{
-    run_scripted_wave, scripted_governance_turns, scripted_query_turns, scripted_repl_wave_turns,
-};
-use self::matrix_verdicts::{capture_snapshot, changed_decoy_column};
-#[cfg(test)]
-pub(super) use self::matrix_verdicts::{
-    decoy_columns_unchanged, lenient_governance_reasons, lenient_query_reasons, temp_world,
 };
 
 /// Build a live-worker [`WorkerTurnDecisionSource`] wrapping [`StdioQwenWorkerClient`] so

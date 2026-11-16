@@ -7,7 +7,7 @@ use portia_core::{CoreProtocolError, Mode};
 use serde::{Deserialize, Serialize};
 
 use super::cst_extract::extract_rust_todo_holes;
-use super::scenario_affordances::format_write_body_lark_rule;
+use super::scenario::affordances::format_write_body_lark_rule;
 
 /// Context-specific `H = 0` Rust AST typed-hole grammar cartridge implementing
 /// [`PayloadGrammarAutomaton`].
