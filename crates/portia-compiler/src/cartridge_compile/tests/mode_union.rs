@@ -134,10 +134,8 @@ fn orient_trunk_same_mode_subcones_preserve_midpoint_push_and_cross_mode_suppres
     let out_path = tmp.path().join("mode_union_out.json");
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = compile_cartridge_for_tables(
+    let (cartridge, prov) = compile_cartridge(
         &in_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,

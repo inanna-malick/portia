@@ -139,7 +139,7 @@ pub enum Commands {
         #[arg(long, value_name = "DB_TARGET")]
         db: String,
     },
-    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` and `RegimeExpr` schema specialization.
+    /// Compile a weight-cartridge JSON bundle in pure Rust via Clarabel SOCP + `SO(d)` circuit lowering.
     #[command(name = "compile")]
     Compile {
         #[arg(long)]
@@ -147,11 +147,7 @@ pub enum Commands {
         #[arg(long, value_name = "DB_TARGET")]
         db: Option<String>,
         #[arg(long)]
-        regime_json: Option<PathBuf>,
-        #[arg(long)]
         read_only: bool,
-        #[arg(long, default_value_t = false)]
-        schema_disclosed: bool,
         #[arg(long, default_value_t = false)]
         allow_synthetic_fixture_targets: bool,
         #[arg(long, default_value = "v2")]

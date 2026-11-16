@@ -1,20 +1,16 @@
-//! Input validation and `RegimeExpr` schema column-binding specialization for
-//! `cartridge_compile` (`cartridge_compile::regime::obligations`).
+//! Input validation, sidecar hydration, and mutability-scoped obligation preparation
+//! (`cartridge_compile::prepare::obligations`).
 
-use super::derive_bindings::{
-    checked_mode_target, derive_obligations_from_bindings, derive_orient_trunk_obligations,
-};
 use super::sources::{is_orient_trunk, ObligationSource, TargetSource};
 use crate::cartridge_compile::{
-    specialize_regime_and_columns_with_tables, BackgroundActivationsSpec, CaptureSource,
-    CompileCartridgeInputSpec, CompileSessionMutability, PipeSlotObligationSpec, RegimeSource,
-    SchemaColumnBindings, SpecializedRegimeSummary, TargetReadoutPolicy, TensorPipeCaptureResponse,
+    BackgroundActivationsSpec, CaptureSource, CompileCartridgeInputSpec, CompileSessionMutability,
+    PipeSlotObligationSpec, TargetReadoutPolicy, TensorPipeCaptureResponse,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-use crate::wire::TOTAL_RESERVED_SLOTS;
+use crate::wire::{canonical_mode_readout_vector, TOTAL_RESERVED_SLOTS};
 use anyhow::{bail, Context, Result};
-use portia_core::pocket_dsl::{GuardedModeRule, GuardedRuleStateBinding};
-use portia_core::{CartridgeBank, Mode, MountPolicy, TableSchema, WireBankKey};
+use portia_core::{CartridgeBank, Mode, MountPolicy, WireBankKey};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Minimum trunk widening (`base_intermediate_size / hidden_dim`) of the shipped `Qwen3.5` MLP tables.
@@ -32,57 +28,42 @@ pub(crate) struct PreparedCompileSpec {
     pub background_activations: Option<BackgroundActivationsSpec>,
     pub required_payload_modes: Vec<Mode>,
     pub obligations: Vec<PipeSlotObligationSpec>,
-    pub regime_source: RegimeSource,
     pub capture_source: CaptureSource,
     pub obligation_source: ObligationSource,
-    pub matched_confirm_columns: Vec<String>,
-    pub matched_lock_columns: Vec<String>,
     pub active_modes: Vec<Mode>,
-    pub guarded_rules: Vec<GuardedModeRule>,
-    pub rule_state_bindings: Vec<GuardedRuleStateBinding>,
+}
+
+fn checked_mode_target(
+    map: &BTreeMap<Mode, Vec<f64>>,
+    mode: Mode,
+    d: usize,
+) -> Result<Option<&Vec<f64>>> {
+    let Some(v) = map.get(&mode) else {
+        return Ok(None);
+    };
+    if v.len() != d {
+        bail!(
+            "mode_target_vectors[{:?}] length ({}) does not match hidden_dim ({d})",
+            mode.as_str(),
+            v.len()
+        );
+    }
+    Ok(Some(v))
 }
 
 pub(crate) fn prepare_compile_inputs(
     input_json: &Path,
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
     mutability: CompileSessionMutability,
-    bindings: &SchemaColumnBindings,
     cli_target_policy: TargetReadoutPolicy,
 ) -> Result<PreparedCompileSpec> {
-    let raw_json =
-        std::fs::read_to_string(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
-    let mut spec: CompileCartridgeInputSpec =
-        serde_json::from_str(&raw_json).with_context(|| format!("failed to parse {input_json:?}"))?;
+    let raw_json = std::fs::read_to_string(input_json)
+        .with_context(|| format!("failed to read {input_json:?}"))?;
+    let mut spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_json)
+        .with_context(|| format!("failed to parse {input_json:?}"))?;
     super::sidecar_hydration::hydrate_sql_sidecar_if_present(&mut spec, input_json)?;
     let capture_sha256 = super::sidecar_hydration::compute_canonical_capture_sha256(&mut spec)?;
 
-    let mut eff_bindings = bindings.clone();
-    for c in &spec.confirm_columns {
-        if !eff_bindings.confirm_columns.contains(c) {
-            eff_bindings.confirm_columns.push(c.clone());
-        }
-    }
-    for c in &spec.lock_columns {
-        if !eff_bindings.lock_columns.contains(c) {
-            eff_bindings.lock_columns.push(c.clone());
-        }
-    }
-    eff_bindings.schema_disclosed |= spec.schema_disclosed;
-
-    let SpecializedRegimeSummary {
-        specialized_regime,
-        active_modes,
-        guarded_rules,
-        matched_confirm_columns,
-        matched_lock_columns,
-        regime_source,
-    } = specialize_regime_and_columns_with_tables(
-        discovered_tables,
-        regime_json,
-        mutability,
-        &eff_bindings,
-    )?;
+    let active_modes = mutability.active_modes();
 
     let capture = TensorPipeCaptureResponse {
         status: spec.status,
@@ -95,26 +76,15 @@ pub(crate) fn prepare_compile_inputs(
     let def = DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE;
     if spec.base_intermediate_size.is_none() && def < DEFAULT_TRUNK_WIDENING * d {
         bail!(
-            "capture hidden_dim {d} omits `base_intermediate_size`; the Qwen3.5-0.8B default {def} \
-             is not >= {DEFAULT_TRUNK_WIDENING} x {d} — pass the real MLP width explicitly"
+            "capture hidden_dim {d} omits `base_intermediate_size`; the Qwen3.5-0.8B default {def}              is not >= {DEFAULT_TRUNK_WIDENING} x {d} — pass the real MLP width explicitly"
         );
     }
     let base_inter = spec.base_intermediate_size.unwrap_or(def);
-    let first_layer_idx = capture
-        .activations
-        .keys()
-        .copied()
-        .max()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "capture {input_json:?} carries no layer entry in `activations`; cannot infer the calibration layer"
-            )
-        })?;
-    let first_layer = first_layer_idx.get();
-    let num_rows = capture
-        .activations
-        .get(&first_layer_idx)
-        .map_or(0, Vec::len);
+    if capture.activations.is_empty() {
+        bail!(
+            "capture {input_json:?} carries no layer entry in `activations`; cannot infer the calibration layer"
+        );
+    }
 
     let target_policy =
         if cli_target_policy.allows_synthetic() || spec.allow_synthetic_fixture_targets {
@@ -122,50 +92,9 @@ pub(crate) fn prepare_compile_inputs(
         } else {
             TargetReadoutPolicy::ProductionCheckpointOnly
         };
-    let obligation_source = ObligationSource::classify(&spec, regime_json, input_json)?;
+    let obligation_source = ObligationSource::classify(&spec, input_json)?;
     let targets = TargetSource::resolve(&spec, target_policy, input_json)?;
-
-    let rule_state_bindings = match spec.row_states {
-        Some(states) => {
-            if states.len() != num_rows {
-                bail!(
-                    "`row_states` length ({}) != captured row count ({num_rows}) at layer {first_layer}",
-                    states.len()
-                );
-            }
-            specialized_regime.bind_capture_row_states(&states)
-        }
-        None => Vec::new(),
-    };
-
-    let raw_obs = match obligation_source {
-        ObligationSource::ReboundFromRowStates => {
-            let mut rebound = derive_orient_trunk_obligations(
-                d,
-                first_layer,
-                &active_modes,
-                &rule_state_bindings,
-                targets.mode_targets(),
-                target_policy,
-            )?;
-            for ob in spec.obligations.clone().unwrap_or_default() {
-                if !is_orient_trunk(ob.mount.policy()) {
-                    rebound.push(ob);
-                }
-            }
-            rebound
-        }
-        ObligationSource::Explicit => spec.obligations.clone().unwrap_or_default(),
-        ObligationSource::DerivedFromRowStates => derive_obligations_from_bindings(
-            d,
-            first_layer,
-            &active_modes,
-            &rule_state_bindings,
-            targets.mode_targets(),
-            spec.payload_target_vectors.as_ref(),
-            target_policy,
-        )?,
-    };
+    let raw_obs = spec.obligations.clone().unwrap_or_default();
 
     let mut obligations = Vec::with_capacity(raw_obs.len());
     for mut ob in raw_obs {
@@ -203,14 +132,18 @@ pub(crate) fn prepare_compile_inputs(
                         ob.v_target = v_ov.clone();
                     }
                 }
+            } else if ob.v_target.is_empty()
+                && matches!(targets, TargetSource::SyntheticFixture)
+            {
+                if let Some(mode) = ob.expected_mode {
+                    ob.v_target = canonical_mode_readout_vector(mode, d)?;
+                }
             }
         }
         obligations.push(ob);
     }
     if obligations.is_empty() {
-        bail!(
-            "no active obligations remain after active_modes={active_modes:?} specialization"
-        );
+        bail!("no active obligations remain after active_modes={active_modes:?} filtering");
     }
     let required_payload_modes: Vec<Mode> = spec
         .required_payload_modes
@@ -242,20 +175,9 @@ pub(crate) fn prepare_compile_inputs(
         background_activations: spec.background_activations,
         required_payload_modes,
         obligations,
-        regime_source,
         capture_source: CaptureSource::InputJson,
         obligation_source,
-        matched_confirm_columns,
-        matched_lock_columns,
         active_modes,
-        guarded_rules: if obligation_source == ObligationSource::Explicit
-            && rule_state_bindings.is_empty()
-        {
-            Vec::new()
-        } else {
-            guarded_rules
-        },
-        rule_state_bindings,
     })
 }
 
@@ -285,11 +207,15 @@ fn validate_mount_scopes_and_payload_coverage(
                 .chain(&ob.background_prompt_indices)
             {
                 let allowed = match mp {
-                    MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(seg)) => match capture_row_banks.get(*idx) {
-                        Some(WireBankKey(CartridgeBank::Base)) => true,
-                        Some(WireBankKey(CartridgeBank::PrefillSegment(actual))) => *actual == seg,
-                        Some(WireBankKey(_)) | None => false,
-                    },
+                    MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(seg)) => {
+                        match capture_row_banks.get(*idx) {
+                            Some(WireBankKey(CartridgeBank::Base)) => true,
+                            Some(WireBankKey(CartridgeBank::PrefillSegment(actual))) => {
+                                *actual == seg
+                            }
+                            Some(WireBankKey(_)) | None => false,
+                        }
+                    }
                     MountPolicy::DynamicBank(bank) => {
                         capture_row_banks.get(*idx) == Some(&WireBankKey(bank))
                     }

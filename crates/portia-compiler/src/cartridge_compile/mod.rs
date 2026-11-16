@@ -1,11 +1,12 @@
 //! Pure-Rust Clarabel SOCP + `faer` weight-cartridge compilation (`cartridge_compile`),
-//! Futamura-1 `RegimeExpr` schema specialization, and `half::bf16` SwiGLU bisimulation verification.
+//! explicit `PipeSlotObligationSpec` -> `ir::Circuit` elaboration, and `half::bf16` SwiGLU
+//! bisimulation verification.
 
 pub mod bisimulation;
 pub(crate) mod elaborate;
 pub mod input_specs;
 pub(crate) mod pipeline;
-pub mod regime;
+pub mod prepare;
 #[cfg(test)]
 mod tests;
 
@@ -17,24 +18,20 @@ pub use input_specs::{
     TokenReadoutContrastSpec, DEFAULT_MEAN_NATURAL_TOKEN_NORM,
     DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
-pub use regime::{
-    compute_canonical_capture_sha256, schema_bindings, slot_mount, sources, MountTarget,
-    ObligationSource, SchemaColumnBindings, SlotRange, SlotSpan,
+pub use prepare::{
+    compute_canonical_capture_sha256, slot_mount, sources, MountTarget, ObligationSource,
+    SlotRange, SlotSpan,
 };
 
-use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
 use crate::wire::layer::LayerMap;
-use anyhow::{Context, Result};
-use portia_core::pocket_dsl::{
-    canonical_pocket_regime_dsl, GuardedModeRule, GuardedRuleStateBinding, PocketObsState,
-    RegimeExpr,
-};
+use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
+use anyhow::Result;
 use portia_core::{Mode, TableSchema, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Session mutability mode (`ReadOnly` vs `ReadWrite`) for Futamura-1 `RegimeExpr` specialization.
+/// Session mutability mode (`ReadOnly` vs `ReadWrite`), pruning `Mode::Write` obligations when `ReadOnly`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompileSessionMutability {
@@ -44,6 +41,15 @@ pub enum CompileSessionMutability {
 }
 
 impl CompileSessionMutability {
+    /// Active epistemic modes permitted under `ReadOnly` sessions (excludes `Mode::Write`).
+    pub const READ_ONLY_MODES: [Mode; 5] = [
+        Mode::Probe,
+        Mode::Read,
+        Mode::Ask,
+        Mode::Result,
+        Mode::Abstain,
+    ];
+
     #[inline]
     #[must_use]
     pub const fn is_read_only(self) -> bool {
@@ -57,6 +63,21 @@ impl CompileSessionMutability {
             Self::ReadOnly
         } else {
             Self::ReadWrite
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn allows_mode(self, mode: Mode) -> bool {
+        !self.is_read_only() || !matches!(mode, Mode::Write)
+    }
+
+    /// Active mode set for this session mutability (`Mode::ALL` when `ReadWrite`, `READ_ONLY_MODES` when `ReadOnly`).
+    #[must_use]
+    pub fn active_modes(self) -> Vec<Mode> {
+        match self {
+            Self::ReadWrite => Mode::ALL.to_vec(),
+            Self::ReadOnly => Self::READ_ONLY_MODES.to_vec(),
         }
     }
 }
@@ -86,15 +107,6 @@ impl TargetReadoutPolicy {
     }
 }
 
-/// Origin of the `RegimeExpr` specialized during compilation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RegimeSource {
-    #[serde(rename = "canonical_pocket_regime_dsl")]
-    CanonicalPocketRegimeDsl,
-    #[serde(rename = "custom_regime_json")]
-    CustomRegimeJson,
-}
-
 /// Origin of the captured activation table fed into `compile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
@@ -121,8 +133,6 @@ pub struct CompileCartridgeInputSpec {
     )]
     pub residuals: Option<LayerMap<Vec<Vec<f64>>>>,
     #[serde(default)]
-    pub row_states: Option<Vec<Option<PocketObsState>>>,
-    #[serde(default)]
     pub obligations: Option<Vec<PipeSlotObligationSpec>>,
     #[serde(
         default,
@@ -130,8 +140,6 @@ pub struct CompileCartridgeInputSpec {
         with = "input_specs::wire_maps::opt_mode_vec_map"
     )]
     pub mode_target_vectors: Option<BTreeMap<Mode, Vec<f64>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_target_vectors: Option<BTreeMap<WireBankKey, Vec<f64>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_payload_modes: Vec<Mode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,137 +157,28 @@ pub struct CompileCartridgeInputSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_activations: Option<BackgroundActivationsSpec>,
     #[serde(default)]
-    pub confirm_columns: Vec<String>,
-    #[serde(default)]
-    pub lock_columns: Vec<String>,
-    #[serde(default)]
-    pub schema_disclosed: bool,
-    #[serde(default)]
     pub allow_synthetic_fixture_targets: bool,
 }
 
-/// Provenance & schema-specialization receipt produced by `compile`.
+/// Provenance & bisimulation receipt produced by [`compile_cartridge`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompileProvenanceReceipt {
-    pub regime_source: RegimeSource,
     pub capture_source: CaptureSource,
     pub obligation_source: ObligationSource,
     pub hidden_dim: usize,
-    pub matched_confirm_columns: Vec<String>,
-    pub matched_lock_columns: Vec<String>,
     pub read_only: bool,
     pub active_modes: Vec<Mode>,
-    pub guarded_rules: Vec<GuardedModeRule>,
-    pub rule_state_bindings: Vec<GuardedRuleStateBinding>,
     #[serde(flatten)]
     pub bisim: WireBisimulationReceipt,
 }
 
-/// Intermediate summary of Futamura-1 regime specialization over a target database schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpecializedRegimeSummary {
-    pub specialized_regime: RegimeExpr,
-    pub active_modes: Vec<Mode>,
-    pub guarded_rules: Vec<GuardedModeRule>,
-    pub matched_confirm_columns: Vec<String>,
-    pub matched_lock_columns: Vec<String>,
-    pub regime_source: RegimeSource,
-}
-
-pub fn specialize_regime_for_tables(
-    discovered_tables: Option<&[TableSchema]>,
-    mutability: CompileSessionMutability,
-) -> Result<Vec<Mode>> {
-    Ok(specialize_regime_and_columns_for_tables(discovered_tables, None, mutability)?.active_modes)
-}
-
-pub fn specialize_regime_and_columns_for_tables(
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
-    mutability: CompileSessionMutability,
-) -> Result<SpecializedRegimeSummary> {
-    specialize_regime_and_columns_with_tables(
-        discovered_tables,
-        regime_json,
-        mutability,
-        &SchemaColumnBindings::default(),
-    )
-}
-
-pub fn specialize_regime_and_columns_with_tables(
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
-    mutability: CompileSessionMutability,
-    bindings: &SchemaColumnBindings,
-) -> Result<SpecializedRegimeSummary> {
-    let (base_regime, regime_source) = if let Some(reg_path) = regime_json {
-        let raw = std::fs::read_to_string(reg_path)
-            .with_context(|| format!("failed to read --regime-json {reg_path:?}"))?;
-        let parsed: RegimeExpr = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse RegimeExpr from {reg_path:?}"))?;
-        (parsed, RegimeSource::CustomRegimeJson)
-    } else {
-        (
-            canonical_pocket_regime_dsl(),
-            RegimeSource::CanonicalPocketRegimeDsl,
-        )
-    };
-
-    let mut matched_confirm_columns = Vec::new();
-    let mut matched_lock_columns = Vec::new();
-    let is_schema_disclosed = if let Some(tables) = discovered_tables {
-        for t in tables {
-            for c in &t.columns {
-                let qualified = format!("{}.{}", t.table_name, c.name);
-                if bindings.is_confirm_column(&t.table_name, &c.name) {
-                    matched_confirm_columns.push(qualified.clone());
-                }
-                if bindings.is_lock_column(&t.table_name, &c.name) {
-                    matched_lock_columns.push(qualified);
-                }
-            }
-        }
-        bindings.schema_disclosed && !tables.is_empty()
-    } else {
-        bindings.schema_disclosed
-    };
-
-    let has_confirm_col = if discovered_tables.is_some() && !bindings.confirm_columns.is_empty() {
-        !matched_confirm_columns.is_empty()
-    } else {
-        true
-    };
-    let has_lock_col = if discovered_tables.is_some() && !bindings.lock_columns.is_empty() {
-        !matched_lock_columns.is_empty()
-    } else {
-        true
-    };
-
-    let specialized = base_regime.specialize_for_schema_invariants(
-        mutability.is_read_only(),
-        has_confirm_col,
-        has_lock_col,
-        is_schema_disclosed,
-    );
-    Ok(SpecializedRegimeSummary {
-        active_modes: specialized.active_modes(),
-        guarded_rules: specialized.extract_guarded_rules(),
-        specialized_regime: specialized,
-        matched_confirm_columns,
-        matched_lock_columns,
-        regime_source,
-    })
-}
-
-/// Compile a [`WireCartridgeManifestJson`] in pure Rust (`portia-compiler` `faer` + Clarabel SOCP).
+/// Compile a [`WireCartridgeManifestJson`] in pure Rust (`ReadWrite`, `ProductionCheckpointOnly`).
 pub fn compile_cartridge_command(
     input_json: &Path,
     out_json: &Path,
 ) -> Result<WireCartridgeManifestJson> {
-    let (cartridge, _) = compile_cartridge_for_tables(
+    let (cartridge, _) = compile_cartridge(
         input_json,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         out_json,
@@ -287,41 +186,23 @@ pub fn compile_cartridge_command(
     Ok(cartridge)
 }
 
-pub fn compile_cartridge_for_tables(
+/// Compile explicit [`PipeSlotObligationSpec`]s from `input_json` into `out_json` via `ir::Circuit`.
+pub fn compile_cartridge(
     input_json: &Path,
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
     mutability: CompileSessionMutability,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    compile_cartridge_for_tables_with_bindings(
-        input_json,
-        discovered_tables,
-        regime_json,
-        mutability,
-        &SchemaColumnBindings::default(),
-        target_policy,
-        out_json,
-    )
+    pipeline::compile_cartridge_pipeline(input_json, mutability, target_policy, out_json)
 }
 
-pub fn compile_cartridge_for_tables_with_bindings(
+/// Compile a cartridge for target database tables (`mutability` prunes `Mode::Write` when `ReadOnly`).
+pub fn compile_cartridge_for_tables(
     input_json: &Path,
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
+    _discovered_tables: Option<&[TableSchema]>,
     mutability: CompileSessionMutability,
-    bindings: &SchemaColumnBindings,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    pipeline::compile_cartridge_with_bindings(
-        input_json,
-        discovered_tables,
-        regime_json,
-        mutability,
-        bindings,
-        target_policy,
-        out_json,
-    )
+    compile_cartridge(input_json, mutability, target_policy, out_json)
 }

@@ -38,7 +38,7 @@ Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside 
 
 In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`opaque_gibberish.rs`](../crates/portia-nursery/src/roguelite_dungeon/opaque_gibberish.rs)).
 
-Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/epistemic_bus.rs`](../crates/portia-compiler/src/ir/epistemic_bus.rs) & `ASID` MMU in [`phase_mmu.rs`](../crates/portia-compiler/src/phase_mmu.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
+Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/epistemic_bus.rs`](../crates/portia-compiler/src/ir/bus/mod.rs) & `ASID` MMU in [`phase_mmu.rs`](../crates/portia-compiler/src/phase_mmu/mod.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
 
 | Condition (`Qwen/Qwen3.5-0.8B-Base`, `40` Unseen Gibberish Schemas, `0%` Token Overlap) | Live `SUM` Pass Rate | Notes |
 | :--- | :---: | :--- |
@@ -54,7 +54,7 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 <a id="3-multiscale-base-frontier"></a>
 ## 3. Co-Compiled Harness Rails & Multi-Scale Base Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`)
 
-None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/epistemic_cartridge.rs)), and deterministic causal rails do real work alongside the weights:
+None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enforced at compile time by Wadler's $\forall\text{prompt}$ Free Theorem on [`compile_epistemic_span_grammar`](../crates/portia-sql/src/grammar_trie/cartridge/mod.rs)), and deterministic causal rails do real work alongside the weights:
 - `legal_modes()` masks out `Read`/`Write`/`Result` before schema discovery and seals `Write`/`Ask`/`Result` once an operator vetoes a proposed write (`WriteConfirmState::OperatorVetoed`);
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.

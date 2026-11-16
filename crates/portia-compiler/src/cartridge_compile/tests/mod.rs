@@ -5,5 +5,5 @@ mod capture_fixture;
 mod mode_union;
 mod multiscale;
 mod pipeline;
-mod regime_binding;
+mod prepare_and_geometry;
 mod scale;

@@ -16,7 +16,6 @@ fn compile_compiles_real_captured_qwen35_08b_astra_verification_payload() {
     let in_path = if cfg!(debug_assertions) {
         let raw = std::fs::read_to_string(real_path).unwrap();
         let mut spec: CompileCartridgeInputSpec = serde_json::from_str(&raw).unwrap();
-        spec.row_states = None;
         spec.capture_row_banks.clear();
         spec.required_payload_modes.clear();
         if let Some(ref mut obs) = spec.obligations {
@@ -73,12 +72,9 @@ fn compile_compiles_real_captured_qwen35_08b_astra_verification_payload() {
         real_path.to_path_buf()
     };
     let out_path = tmp.path().join("v2_real_08b_cartridge.json");
-    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
+    let (cartridge, prov) = compile_cartridge(
         &in_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )
@@ -187,10 +183,8 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
         activations_safetensors: None,
         activations: BTreeMap::from([(layer, activations.clone())]),
         residuals: Some(BTreeMap::from([(layer, activations)])),
-        row_states: None,
         obligations: Some(obligations),
         mode_target_vectors: None,
-        payload_target_vectors: None,
         required_payload_modes: Mode::ALL.to_vec(),
         capture_row_banks: row_banks,
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
@@ -208,19 +202,14 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
             downstream_mlp_anti_echo: None,
         }),
         background_activations: None,
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
         allow_synthetic_fixture_targets: false,
     };
     let tmp = tempfile::tempdir().unwrap();
     let in_path = tmp.path().join("explicit_6mode.json");
     let out_path = tmp.path().join("readonly_cart.json");
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
-    let (cartridge, prov) = compile_cartridge_for_tables(
+    let (cartridge, prov) = compile_cartridge(
         &in_path,
-        None,
-        None,
         CompileSessionMutability::ReadOnly,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,

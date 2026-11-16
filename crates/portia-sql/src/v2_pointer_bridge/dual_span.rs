@@ -11,7 +11,6 @@ use crate::v2_pointer_bridge::{
 use portia_compiler::discovery::gqa_bus::EpistemicAxis;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
 use portia_compiler::V2CompilerError;
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, TableSchema};
 use std::collections::BTreeMap;
 
@@ -88,8 +87,6 @@ pub fn build_dual_span_plan_and_sql_pointer_program(
     schema: &RelationalSchemaGraph,
     config: &SqlPointerBridgeConfig,
     fk_passthrough_deltas: &BTreeMap<ForeignKeyEdge, Vec<f64>>,
-    plan_guard: RegimeExpr,
-    read_guard: RegimeExpr,
 ) -> Result<(Circuit, DualSpanSqlHandles), V2CompilerError> {
     config.validate()?;
     let handles = DualSpanSqlHandles::mint();
@@ -100,7 +97,6 @@ pub fn build_dual_span_plan_and_sql_pointer_program(
         compile_sqlite_lark_grammar_for_schemas(&tables_vec, config.read_mode)
     };
 
-    let _ = plan_guard;
     let bus = config.mint_epistemic_bus()?;
     let plan_reader = bus
         .read(
@@ -134,7 +130,6 @@ pub fn build_dual_span_plan_and_sql_pointer_program(
             edge,
             config,
             delta.clone(),
-            read_guard.clone(),
             GrammarCartridgeSpec::Unconstrained,
         )?;
         prog = prog.and(plan_fk).and(sql_fk);
@@ -148,11 +143,8 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
     schema: &RelationalSchemaGraph,
     config: &SqlPointerBridgeConfig,
     fk_passthrough_deltas: &BTreeMap<ForeignKeyEdge, Vec<f64>>,
-    plan_guard: RegimeExpr,
-    read_guard: RegimeExpr,
 ) -> Result<PerModeThinkAndSqlPrograms, V2CompilerError> {
     config.validate()?;
-    let _ = plan_guard;
     let payload_handles = SqlBridgeHandles::mint();
     let user_boundary_stamp = Locus::new();
     let think_cursor = Locus::new();
@@ -230,7 +222,6 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
             edge,
             config,
             delta.clone(),
-            read_guard.clone(),
             GrammarCartridgeSpec::Unconstrained,
         )?;
         think_program = think_program.and(think_fk);

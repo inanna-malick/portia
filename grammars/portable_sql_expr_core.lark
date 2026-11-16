@@ -167,9 +167,9 @@ K_WHEN			: "WHEN"i
 K_WHERE			: "WHERE"i
 K_WITH			: "WITH"i
 
-ALIAS_DOT_PREFIX	: /[a-zA-Z_][a-zA-Z0-9_]{0,31}\./
-IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]{0,63}/
+ALIAS_DOT_PREFIX	: /[a-zA-Z_][a-zA-Z0-9_]*\./
+IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]*/
 NUMERIC_LITERAL		: /([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?/
-STRING_LITERAL		: /'(?:[^'\r\n]|''){0,4096}'/
+STRING_LITERAL		: /'(?:[^'\r\n]|'')*'/
 
 %ignore /[ \t\r\n]+/

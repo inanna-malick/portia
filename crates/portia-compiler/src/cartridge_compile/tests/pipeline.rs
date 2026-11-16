@@ -4,7 +4,6 @@
 use crate::cartridge_compile::*;
 use crate::wire::ResidualSource;
 use crate::wire::layer::LayerMap;
-use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
 use portia_core::{CartridgeBank, LayerIndex, Mode};
 use std::collections::BTreeMap;
 
@@ -23,10 +22,8 @@ fn empty_input_spec(
         activations_safetensors: None,
         activations,
         residuals: None,
-        row_states: None,
         obligations: None,
         mode_target_vectors: None,
-        payload_target_vectors: None,
         required_payload_modes: Vec::new(),
         capture_row_banks: Vec::new(),
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
@@ -35,9 +32,6 @@ fn empty_input_spec(
         widened_slots: Some(64),
         compiler_weight_geometry: None,
         background_activations: None,
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
         allow_synthetic_fixture_targets: allow_synthetic,
     }
 }
@@ -46,8 +40,7 @@ fn empty_input_spec(
 fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     let tmp = tempfile::tempdir().unwrap();
     let d = 16usize;
-    let row_states = canonical_compile_fixture_row_states();
-    let mut rows = vec![vec![0.0; d]; row_states.len()];
+    let mut rows = vec![vec![0.0; d]; 8];
     for (i, r) in rows.iter_mut().enumerate() {
         r[0] = 2.0;
         r[1 + (i % 6)] = if i % 2 == 0 { 2.4 } else { -1.2 };
@@ -58,35 +51,44 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     let p_empty = tmp.path().join("empty.json");
     let out = tmp.path().join("out.json");
     std::fs::write(&p_empty, serde_json::to_string(&empty_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_bindings(
+    assert!(compile_cartridge(
         &p_empty,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::AllowSyntheticFixtures,
         &out,
     )
     .is_err());
 
     let mut no_geom_spec = empty_spec;
-    no_geom_spec.row_states = Some(row_states);
+    no_geom_spec.obligations = Some(vec![PipeSlotObligationSpec {
+        organ: None,
+        readout_contrast: None,
+        obligation_id: "orient_read".to_string(),
+        mount: MountTarget::parse("OrientTrunk").unwrap(),
+        expected_mode: Some(Mode::Read),
+        layer: 22,
+        slots: SlotRange::pair(0),
+        positive_prompt_indices: vec![0, 2],
+        negative_prompt_indices: vec![1, 3],
+        background_prompt_indices: vec![4, 5],
+        v_target: Vec::new(),
+        theta_rad: 0.6,
+        gate_target: 3.4,
+        gate_neg_target: -8.0,
+    }]);
     no_geom_spec.allow_synthetic_fixture_targets = false;
     let p_nogeom = tmp.path().join("nogeom.json");
     std::fs::write(&p_nogeom, serde_json::to_string(&no_geom_spec).unwrap()).unwrap();
-    let err = compile_cartridge_for_tables_with_bindings(
+    let err = compile_cartridge(
         &p_nogeom,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
     .unwrap_err();
     assert!(err.to_string().contains("compiler_weight_geometry"));
 
-    // With mode_target_vectors supplied, omitting `residuals` when `!allow_synthetic` MUST fail closed:
+    // With mode_target_vectors supplied, omitting `residuals` MUST fail closed:
     let mut no_res_spec = no_geom_spec;
     no_res_spec.mode_target_vectors = Some(
         Mode::ALL
@@ -97,12 +99,9 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     );
     let p_nores = tmp.path().join("nores.json");
     std::fs::write(&p_nores, serde_json::to_string(&no_res_spec).unwrap()).unwrap();
-    let err_res = compile_cartridge_for_tables_with_bindings(
+    let err_res = compile_cartridge(
         &p_nores,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out,
     )
@@ -117,11 +116,10 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
 fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     let tmp = tempfile::tempdir().unwrap();
     let d = 64usize;
-    let row_states = canonical_compile_fixture_row_states();
     let mut activations = BTreeMap::new();
     let mut residuals = BTreeMap::new();
     for l_idx in [14, 18, 20, 22] {
-        let mut rows = vec![vec![0.0; d]; row_states.len()];
+        let mut rows = vec![vec![0.0; d]; 8];
         for (idx, row) in rows.iter_mut().enumerate() {
             row[0] = 2.0;
             row[1] = if idx < 2 {
@@ -267,7 +265,6 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
 
     let mut spec = empty_input_spec(activations, false);
     spec.residuals = Some(residuals);
-    spec.row_states = Some(row_states);
     spec.obligations = Some(explicit_obs);
     spec.compiler_weight_geometry = Some(CompilerWeightGeometrySpec {
         vocab_top_k_eigvecs,
@@ -290,12 +287,9 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     unguessed.obligations.as_mut().unwrap()[2].organ = None;
     let unguessed_in = tmp.path().join("v2_no_organ_guess.json");
     std::fs::write(&unguessed_in, serde_json::to_string(&unguessed).unwrap()).unwrap();
-    let err = compile_cartridge_for_tables_with_bindings(
+    let err = compile_cartridge(
         &unguessed_in,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("unused.json"),
     )
@@ -306,12 +300,9 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     let out_path = tmp.path().join("v2_multilayer_out.json");
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
+    let (cartridge, prov) = compile_cartridge(
         &in_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )

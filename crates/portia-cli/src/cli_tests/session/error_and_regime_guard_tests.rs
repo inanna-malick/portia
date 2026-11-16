@@ -1,7 +1,7 @@
-use super::{spawn_test_stdio_worker_for_turns, write_test_capture_json};
+use super::spawn_test_stdio_worker_for_turns;
+use crate::compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
 use crate::*;
-use portia_core::pocket_dsl::{candidates_observed, canonical_compile_fixture_row_states, emit_mode};
-use portia_core::{CartridgeBank, LayerIndex, Mode};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::SessionMutability;
 
 #[test]
@@ -160,7 +160,6 @@ for line in sys.stdin:
     let compile_err = compile_cartridge_for_target(
         tmp_in.path(),
         None,
-        None,
         SessionMutability::ReadOnly,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         tmp_out.path(),
@@ -170,82 +169,96 @@ for line in sys.stdin:
         .to_string()
         .contains("no active obligations remain after active_modes="));
 
-    // 4. Changing a guard (`P` vs `!P`) in `--regime-json` rebinds captured states via `RegimeExpr::bind_capture_row_states`:
-    let states_in = tempfile::NamedTempFile::new().unwrap();
-    write_test_capture_json(states_in.path());
-    let regime_a = (candidates_observed() >> Mode::Read) | emit_mode(Mode::Result);
-    let regime_b = (!candidates_observed() >> Mode::Read) | emit_mode(Mode::Result);
-    let reg_file_a = tempfile::NamedTempFile::new().unwrap();
-    let reg_file_b = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        reg_file_a.path(),
-        serde_json::to_string_pretty(&regime_a).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        reg_file_b.path(),
-        serde_json::to_string_pretty(&regime_b).unwrap(),
-    )
-    .unwrap();
+    // 4. Flipping positive/negative prompt index partitions across explicit `PipeSlotObligationSpec`
+    // fixtures produces distinct compiled `OrientTrunk` gates & down-projections that both satisfy bisimulation:
+    let rows = vec![
+        vec![2.0, 2.5, -1.2, -0.8, 0.1, 0.0, 0.0, 0.0],
+        vec![2.0, 2.5, -1.2, -0.8, -0.1, 0.0, 0.0, 0.0],
+        vec![2.0, -1.2, 2.5, -0.8, 0.1, 0.0, 0.0, 0.0],
+        vec![2.0, -1.2, 2.5, -0.8, -0.1, 0.0, 0.0, 0.0],
+        vec![2.0, -1.3, -1.3, 1.8, -0.2, 0.0, 0.0, 0.0],
+        vec![2.0, -1.3, -1.3, 1.6, -0.3, 0.0, 0.0, 0.0],
+    ];
+    let residuals: Vec<Vec<f64>> = rows
+        .iter()
+        .map(|r| r.iter().map(|&v| v * 4.0).collect())
+        .collect();
+    let make_partition_spec = |read_pos: Vec<usize>, res_pos: Vec<usize>| {
+        serde_json::json!({
+            "status": "activations",
+            "activations": { "22": rows },
+            "residuals": { "22": residuals },
+            "obligations": [
+                PipeSlotObligationSpec {
+                    organ: None,
+                    readout_contrast: None,
+                    obligation_id: "orient_read".to_string(),
+                    mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
+                    expected_mode: Some(Mode::Read),
+                    layer: 22,
+                    slots: SlotRange::pair(0),
+                    positive_prompt_indices: read_pos.clone(),
+                    negative_prompt_indices: res_pos.clone(),
+                    background_prompt_indices: vec![4, 5],
+                    v_target: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    theta_rad: 0.65,
+                    gate_target: 3.4,
+                    gate_neg_target: -8.0,
+                },
+                PipeSlotObligationSpec {
+                    organ: None,
+                    readout_contrast: None,
+                    obligation_id: "orient_result".to_string(),
+                    mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
+                    expected_mode: Some(Mode::Result),
+                    layer: 22,
+                    slots: SlotRange::pair(1),
+                    positive_prompt_indices: res_pos,
+                    negative_prompt_indices: read_pos,
+                    background_prompt_indices: vec![4, 5],
+                    v_target: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    theta_rad: 0.65,
+                    gate_target: 3.4,
+                    gate_neg_target: -8.0,
+                }
+            ]
+        })
+    };
+
+    let in_a = tempfile::NamedTempFile::new().unwrap();
+    let in_b = tempfile::NamedTempFile::new().unwrap();
     let out_a = tempfile::NamedTempFile::new().unwrap();
     let out_b = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        in_a.path(),
+        serde_json::to_string_pretty(&make_partition_spec(vec![0, 1], vec![2, 3])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        in_b.path(),
+        serde_json::to_string_pretty(&make_partition_spec(vec![2, 3], vec![0, 1])).unwrap(),
+    )
+    .unwrap();
+
     let (cart_a, prov_a) = compile_cartridge_for_target(
-        states_in.path(),
+        in_a.path(),
         None,
-        Some(reg_file_a.path()),
         SessionMutability::ReadOnly,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         out_a.path(),
     )
     .unwrap();
     let (cart_b, prov_b) = compile_cartridge_for_target(
-        states_in.path(),
+        in_b.path(),
         None,
-        Some(reg_file_b.path()),
         SessionMutability::ReadOnly,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         out_b.path(),
     )
     .unwrap();
-    assert_eq!(prov_a.active_modes, vec![Mode::Read, Mode::Result]);
-    assert_eq!(prov_b.active_modes, vec![Mode::Read, Mode::Result]);
-    assert_eq!(
-        prov_a.rule_state_bindings[0].positive_prompt_indices,
-        vec![2, 3, 4, 5, 6, 7, 8, 9, 10]
-    );
-    assert_eq!(
-        prov_a.rule_state_bindings[0].negative_prompt_indices,
-        vec![0, 1]
-    );
-    assert_eq!(
-        prov_b.rule_state_bindings[0].positive_prompt_indices,
-        vec![0, 1]
-    );
-    assert_eq!(
-        prov_b.rule_state_bindings[0].negative_prompt_indices,
-        vec![2, 3, 4, 5, 6, 7, 8, 9, 10]
-    );
+    assert!(prov_a.bisim.bisimulation_holds());
+    assert!(prov_b.bisim.bisimulation_holds());
 
-    let fixture_states = canonical_compile_fixture_row_states();
-    for (row_idx, state_opt) in fixture_states.iter().enumerate() {
-        if let Some(obs) = state_opt {
-            let eval_a = regime_a.evaluate(obs).selected_mode;
-            let eval_b = regime_b.evaluate(obs).selected_mode;
-            assert_eq!(
-                prov_a.rule_state_bindings[0]
-                    .positive_prompt_indices
-                    .contains(&row_idx),
-                eval_a == Some(Mode::Read)
-            );
-            assert_eq!(
-                prov_b.rule_state_bindings[0]
-                    .positive_prompt_indices
-                    .contains(&row_idx),
-                eval_b == Some(Mode::Read)
-            );
-            assert_ne!(eval_a == Some(Mode::Read), eval_b == Some(Mode::Read));
-        }
-    }
     let orient_key = portia_core::WireBankKey(CartridgeBank::OrientTrunk);
     assert_ne!(
         cart_a.banks[&orient_key][&LayerIndex::new(22)][0].w_gate,
@@ -255,18 +268,4 @@ for line in sys.stdin:
         cart_a.banks[&orient_key][&LayerIndex::new(22)][0].w_down,
         cart_b.banks[&orient_key][&LayerIndex::new(22)][0].w_down
     );
-
-    // 5. Passing `--regime-json` with pre-baked `obligations` in `--input-json` but no `row_states` must be rejected:
-    let conflict_err = compile_cartridge_for_target(
-        tmp_in.path(),
-        None,
-        Some(reg_file_a.path()),
-        SessionMutability::ReadWrite,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        tmp_out.path(),
-    )
-    .unwrap_err();
-    assert!(conflict_err
-        .to_string()
-        .contains("cannot rebind pre-baked `obligations`"));
 }

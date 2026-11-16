@@ -111,7 +111,6 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
         activations_safetensors: None,
         activations: BTreeMap::from([(layer_idx, rows)]),
         residuals: Some(BTreeMap::from([(layer_idx, residuals)])),
-        row_states: None,
         obligations: Some(vec![
             obligation(
                 "read_then_write",
@@ -124,7 +123,6 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
             obligation("schema_probe", Mode::Probe, 2, probe_pos, Vec::new(), bg),
         ]),
         mode_target_vectors: Some(mode_target_vectors),
-        payload_target_vectors: None,
         required_payload_modes: Vec::new(),
         capture_row_banks: Vec::new(),
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
@@ -133,9 +131,6 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
         widened_slots: Some(64),
         compiler_weight_geometry: None,
         background_activations: None,
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
         allow_synthetic_fixture_targets: false,
     }
 }
@@ -151,12 +146,9 @@ fn compile_geometry_preserves_imbalanced_negatives_for_exact_kkt_active_set() {
     let tmp = tempfile::tempdir().unwrap();
     let spec = episode_spec(1024, 600);
     let path = write_spec(tmp.path(), "imbalanced.json", &spec);
-    let prep = crate::cartridge_compile::regime::prepare_compile_inputs(
+    let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
         &path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
@@ -236,12 +228,9 @@ fn compile_geometry_keeps_rare_on_cursor_sub_stratum_rows_verbatim() {
     let n_probe = 200usize;
     let spec = merged_episode_spec(d, n_probe);
     let path = write_spec(tmp.path(), "merged_on_cursor.json", &spec);
-    let prep = crate::cartridge_compile::regime::prepare_compile_inputs(
+    let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
         &path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .expect("prepare inputs");
@@ -298,12 +287,9 @@ fn compile_end_to_end_imbalanced_episode_holds_diode_bisimulation() {
     let spec = episode_spec(d, 40);
     let in_path = write_spec(tmp.path(), "e2e_imbalanced.json", &spec);
     let out_path = tmp.path().join("e2e_imbalanced_out.json");
-    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
+    let (cartridge, prov) = compile_cartridge(
         &in_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out_path,
     )

@@ -9,7 +9,7 @@
 //! - [`phase_mmu`]: Deterministic host-phase 4-color `ASID` MMU multiplexing 7 phase banks into 2 physical `SwiGLU` slots.
 //! - [`lowering`]: Backend [`CaptureRegistry`] linker, Lie-algebra $\mathfrak{so}(d)$ coalescer (`lowering::extract`), post-`bf16` organ audits (`lowering::audit`), and Kleisli [`compile_circuit_staged`].
 //! - [`wire`]: Runtime JSON cartridge manifest (`wire::manifest`), canonical [`wire::LayerMap`] serde (`wire::layer`), and sealed [`wire::WireBisimulationReceipt`] (`wire::receipt`).
-//! - [`cartridge_compile`]: Futamura-1 `RegimeExpr` schema specialization (`cartridge_compile::regime`), obligation-to-`Circuit` frontend elaboration, and `bf16` [`bisimulation`] verification.
+//! - [`cartridge_compile`]: Mutability-scoped obligation preparation (`cartridge_compile::prepare`), obligation-to-`Circuit` frontend elaboration, and `bf16` [`bisimulation`] verification.
 //! - [`concolic`], [`model_identity`], & [`export_safetensors`]: White-box `MAP-Elites` cliff explorer, checkpoint provenance attestation, and bounded-memory streaming `.safetensors` exporter.
 
 pub mod cartridge_compile;
@@ -78,9 +78,9 @@ mod downstream_api_witness {
     use crate::{
         apply_partial_rope_in_place,
         cartridge_compile::{
-            compile_cartridge_command, verify_wire_cartridge_bisimulation, MountTarget,
-            ObligationSource, PipeSlotObligationSpec, SchemaColumnBindings, SlotRange,
-            TargetReadoutPolicy, TokenReadoutContrastSpec,
+            compile_cartridge, compile_cartridge_command, verify_wire_cartridge_bisimulation,
+            CompileSessionMutability, MountTarget, ObligationSource, PipeSlotObligationSpec,
+            SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
         },
         concolic::{ConcolicDiodeLens, ConcolicMapElitesArchive},
         discovery::{

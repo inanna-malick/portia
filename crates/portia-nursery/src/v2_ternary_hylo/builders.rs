@@ -14,7 +14,6 @@ use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::{CompiledSlotBf16, WireSlotEntryJson};
 use portia_compiler::V2CompilerError;
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +25,6 @@ pub struct SignedTernaryForkSpec {
     pub branch_axis_dir: Vec<f64>,
     pub angle: ChordalAngleRad,
     pub mount_policy: MountPolicy,
-    pub guard: RegimeExpr,
     pub grammar: GrammarCartridgeSpec,
 }
 
@@ -45,7 +43,6 @@ impl SignedTernaryForkSpec {
             branch_axis_dir,
             angle: ChordalAngleRad::new(angle_rad),
             mount_policy: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
-            guard: RegimeExpr::ConstBool(true),
             grammar: GrammarCartridgeSpec::Unconstrained,
         }
     }
@@ -155,7 +152,6 @@ pub struct DeltaNetRollbackScrubSpec {
     pub lock_heads: Vec<usize>,
     pub a_drive: f64,
     pub mount_policy: MountPolicy,
-    pub guard: RegimeExpr,
 }
 
 /// Partition `Qwen3_5GatedDeltaNet` heads by baseline zero-input retention

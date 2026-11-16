@@ -11,7 +11,6 @@ use portia_compiler::solvers::deltanet_scrub::compile_deltanet_head_partition_sc
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::CompiledSlotBf16;
 use portia_compiler::Qwen35GatedDeltaNetLayer;
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use portia_nursery::v2_ternary_hylo::{
     build_deltanet_rollback_scrub_intent, build_rust_ast_ternary_world,
@@ -33,7 +32,6 @@ fn test_non_causal_deltanet_hop_is_rejected_by_register_allocator() {
         lock_heads: vec![0, 2],
         a_drive: 4.5,
         mount_policy: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
-        guard: RegimeExpr::ConstBool(true),
     };
     let res = build_deltanet_rollback_scrub_intent(Locus::new(), &bad_spec);
     assert!(
@@ -256,7 +254,6 @@ proptest! {
             lock_heads: lock_heads.clone(),
             a_drive,
             mount_policy: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
-            guard: RegimeExpr::ConstBool(true),
         };
         let scrub_locus = Locus::new();
         let fork22_axis = Axis::new();

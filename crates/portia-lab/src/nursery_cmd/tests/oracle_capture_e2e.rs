@@ -7,7 +7,7 @@ use super::oracle_capture_fixture::{
 };
 use super::*;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_for_tables, CompileSessionMutability, TargetReadoutPolicy,
+    compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_runtime::{resolve_default_worker_argv, validate_explicit_cartridge_path};
 use std::path::Path;
@@ -138,10 +138,8 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         }
     }
 
-    let (compiled_bundle, provenance) = compile_cartridge_for_tables(
+    let (compiled_bundle, provenance) = compile_cartridge(
         &capture_json_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
@@ -196,10 +194,8 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         .unwrap()
         .push(serde_json::json!(payload_row));
     std::fs::write(&capture_json_path, serde_json::to_string(&input).unwrap()).unwrap();
-    let scope_error = compile_cartridge_for_tables(
+    let scope_error = compile_cartridge(
         &capture_json_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,
@@ -213,10 +209,8 @@ fn oracle_capture_harvest_drives_real_sqlite_over_stdio_and_compiles_bisimulatio
         .unwrap()
         .retain(|ob| ob["bank_name"] != "ModePayload:Ask");
     std::fs::write(&capture_json_path, serde_json::to_string(&input).unwrap()).unwrap();
-    let error = compile_cartridge_for_tables(
+    let error = compile_cartridge(
         &capture_json_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &compiled_cartridge_path,

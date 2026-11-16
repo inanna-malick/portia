@@ -3,13 +3,12 @@
 
 use half::{bf16, f16};
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_for_tables_with_bindings, BackgroundActivationsSpec, CaptureStatus,
+    compile_cartridge, BackgroundActivationsSpec, CaptureStatus,
     CompileCartridgeInputSpec, CompileSessionMutability, CompilerWeightGeometrySpec,
     ExplicitObligationOrgan, MountTarget, PipeSlotObligationSpec, QkLayerVectorsSpec,
-    SchemaColumnBindings, SlotRange, TargetReadoutPolicy,
+    SlotRange, TargetReadoutPolicy,
 };
 use portia_compiler::{read_activation_sidecar, write_f64_row_matrices_sidecar};
-use portia_core::pocket_dsl::canonical_compile_fixture_row_states;
 use portia_core::{LayerIndex, Mode};
 use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use std::collections::BTreeMap;
@@ -23,11 +22,10 @@ fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
 
 fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     let d = 32usize;
-    let row_states = canonical_compile_fixture_row_states();
     let mut activations = BTreeMap::new();
     let mut residuals = BTreeMap::new();
     for l_idx in [18usize, 22usize] {
-        let mut rows = vec![vec![0.0; d]; row_states.len()];
+        let mut rows = vec![vec![0.0; d]; 8];
         for (idx, row) in rows.iter_mut().enumerate() {
             row[0] = 2.1;
             row[1] = if idx < 2 { 2.6 + 0.05 * (idx as f64) } else { -1.15 };
@@ -110,14 +108,12 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
         activations_safetensors: None,
         activations,
         residuals: Some(residuals),
-        row_states: Some(row_states),
         obligations: Some(vec![
             mk_ob("pre_gqa_l18", "UnifiedStatic", None, 18, vec![0, 1], vec![2, 3], None),
             mk_ob("orient_read_l22", "OrientTrunk", Some(Mode::Read), 22, vec![0, 1], vec![2, 3], None),
             mk_ob("orient_ask_l22", "OrientTrunk", Some(Mode::Ask), 22, vec![2, 3], vec![0, 1], None),
         ]),
         mode_target_vectors: None,
-        payload_target_vectors: None,
         required_payload_modes: Vec::new(),
         capture_row_banks: Vec::new(),
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
@@ -135,9 +131,6 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             downstream_mlp_anti_echo: None,
         }),
         background_activations: Some(BackgroundActivationsSpec::ByLayer(background_activations)),
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
         allow_synthetic_fixture_targets: false,
     }
 }
@@ -154,12 +147,9 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     // (`serde_json` without `float_roundtrip` can shift non-dyadic base-10 literals by 1 ULP on text parse).
     let parsed_inline_spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
 
-    let (manifest_inline, prov_inline) = compile_cartridge_for_tables_with_bindings(
+    let (manifest_inline, prov_inline) = compile_cartridge(
         &inline_in,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &inline_out,
     )
@@ -196,12 +186,9 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let sidecar_out = dir.path().join("sidecar_manifest.json");
     std::fs::write(&sidecar_in, &sidecar_json).unwrap();
 
-    let (manifest_sidecar, prov_sidecar) = compile_cartridge_for_tables_with_bindings(
+    let (manifest_sidecar, prov_sidecar) = compile_cartridge(
         &sidecar_in,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &sidecar_out,
     )
@@ -300,12 +287,9 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     missing_spec.activations.clear();
     let missing_in = dir.path().join("missing_sc.json");
     std::fs::write(&missing_in, serde_json::to_string(&missing_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_bindings(
+    assert!(compile_cartridge(
         &missing_in,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &dir.path().join("unused.json"),
     )
@@ -328,12 +312,9 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     mis_spec.residuals = None;
     let mis_in = dir.path().join("mis_in.json");
     std::fs::write(&mis_in, serde_json::to_string(&mis_spec).unwrap()).unwrap();
-    assert!(compile_cartridge_for_tables_with_bindings(
+    assert!(compile_cartridge(
         &mis_in,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &dir.path().join("unused2.json"),
     )

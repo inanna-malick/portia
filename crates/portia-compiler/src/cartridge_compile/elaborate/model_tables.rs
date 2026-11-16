@@ -2,8 +2,8 @@
 //! `DeltaNetGateLayer`) population from `PreparedCompileSpec` (`cartridge_compile::elaborate::model_tables`),
 //! deduplicated onto canonical Qwen3.5 `qwen35_rmsnorm_1p_scale` and sealed layer constructors.
 
-use crate::cartridge_compile::regime::obligations::PreparedCompileSpec;
-use crate::cartridge_compile::regime::sources::is_orient_trunk;
+use crate::cartridge_compile::prepare::obligations::PreparedCompileSpec;
+use crate::cartridge_compile::prepare::sources::is_orient_trunk;
 use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::discovery::DownstreamSwigluBlock;
 use crate::lowering::ModelGeometryTables;

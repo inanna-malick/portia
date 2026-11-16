@@ -16,12 +16,9 @@ fn compile_multiscale_episode_reverifies_from_the_written_manifest() {
         let in_path = super::scale::write_spec(tmp.path(), "multiscale.json", &spec);
         let out_path = tmp.path().join("multiscale_out.json");
 
-        let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
+        let (cartridge, prov) = compile_cartridge(
             &in_path,
-            None,
-            None,
             CompileSessionMutability::ReadWrite,
-            &SchemaColumnBindings::default(),
             TargetReadoutPolicy::ProductionCheckpointOnly,
             &out_path,
         )
@@ -44,12 +41,9 @@ fn compile_multiscale_episode_reverifies_from_the_written_manifest() {
             WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&out_path).unwrap())
                 .expect("written manifest must round-trip");
         let stamp = emitted.bisimulation_receipt.as_ref().unwrap().clone();
-        let prep = crate::cartridge_compile::regime::prepare_compile_inputs(
+        let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
             &in_path,
-            None,
-            None,
             CompileSessionMutability::ReadWrite,
-            &SchemaColumnBindings::default(),
             TargetReadoutPolicy::ProductionCheckpointOnly,
         )
         .expect("prepare inputs");
@@ -85,17 +79,12 @@ fn compile_multiscale_episode_reverifies_from_the_written_manifest() {
 #[test]
 fn compile_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
     let tmp = tempfile::tempdir().unwrap();
-    let bindings = SchemaColumnBindings::default();
-
     let mut wide = super::scale::episode_spec(2048, 8);
     wide.base_intermediate_size = None;
     let wide_path = super::scale::write_spec(tmp.path(), "wide_no_base_inter.json", &wide);
-    let err = compile_cartridge_for_tables_with_bindings(
+    let err = compile_cartridge(
         &wide_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &bindings,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("wide_out.json"),
     )
@@ -108,12 +97,9 @@ fn compile_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
     let mut narrow = super::scale::episode_spec(1024, 8);
     narrow.base_intermediate_size = None;
     let narrow_path = super::scale::write_spec(tmp.path(), "narrow_no_base_inter.json", &narrow);
-    let (cartridge, prov) = compile_cartridge_for_tables_with_bindings(
+    let (cartridge, prov) = compile_cartridge(
         &narrow_path,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
-        &bindings,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &tmp.path().join("narrow_out.json"),
     )

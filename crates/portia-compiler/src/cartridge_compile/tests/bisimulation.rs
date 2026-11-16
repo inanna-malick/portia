@@ -1,12 +1,11 @@
-//! Row-state rebinding, contextual anti-echo population, and fail-closed bisimulation tests
-//! (`cartridge_compile::bisimulation_tests`).
+//! Geometry mode-target resolution, contextual anti-echo population, and fail-closed bisimulation tests
+//! (`cartridge_compile::tests::bisimulation`).
 
 use crate::cartridge_compile::*;
 use crate::wire::{
     ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,
     WireSlotEntryJson,
 };
-use portia_core::pocket_dsl::{canonical_compile_fixture_row_states, canonical_pocket_regime_dsl};
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
 use std::collections::BTreeMap;
 
@@ -17,11 +16,10 @@ fn unit_vec(d: usize, idx: usize) -> Vec<f64> {
 }
 
 #[test]
-fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_anti_echo() {
+fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
     let tmp = tempfile::tempdir().unwrap();
     let d = 16usize;
-    let states = canonical_compile_fixture_row_states();
-    let n = states.len();
+    let n = 8usize;
     let activations: BTreeMap<LayerIndex, Vec<Vec<f64>>> = [(
         LayerIndex::new(22),
         (0..n)
@@ -59,11 +57,11 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
         }),
     };
 
-    let prebaked_obs = vec![
+    let explicit_obs = vec![
         PipeSlotObligationSpec {
             organ: None,
             readout_contrast: None,
-            obligation_id: "stale_orient_l22".to_string(),
+            obligation_id: "orient_write_l22".to_string(),
             mount: MountTarget::parse("OrientTrunk").unwrap(),
             expected_mode: Some(Mode::Write),
             layer: 22,
@@ -71,7 +69,7 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
             positive_prompt_indices: vec![0],
             negative_prompt_indices: vec![1],
             background_prompt_indices: vec![2],
-            v_target: unit_vec(d, 7),
+            v_target: Vec::new(),
             theta_rad: 0.6,
             gate_target: 3.4,
             gate_neg_target: -8.0,
@@ -96,62 +94,32 @@ fn rebound_from_row_states_preserves_synthesized_orient_trunk_and_contextual_ant
 
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
-        activations_safetensors: None,
         model_family: Some("Qwen/Qwen3.5-0.8B".to_string()),
-        checkpoint_revision: None,
         base_intermediate_size: Some(64),
         widened_slots: Some(64),
         activations,
         residuals: Some(residuals),
         compiler_weight_geometry: Some(geom),
-        background_activations: None,
-        mode_target_vectors: None,
-        payload_target_vectors: None,
-        allow_synthetic_fixture_targets: false,
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
-        capture_row_banks: Vec::new(),
-        required_payload_modes: Vec::new(),
-        row_states: Some(states),
-        obligations: Some(prebaked_obs),
+        obligations: Some(explicit_obs),
+        ..CompileCartridgeInputSpec::default()
     };
-    let in_path = tmp.path().join("rebind_in.json");
+    let in_path = tmp.path().join("explicit_in.json");
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let custom_regime = canonical_pocket_regime_dsl();
-    let reg_path = tmp.path().join("regime.json");
-    std::fs::write(&reg_path, serde_json::to_string(&custom_regime).unwrap()).unwrap();
-
-    let prep = crate::cartridge_compile::regime::prepare_compile_inputs(
+    let prep = crate::cartridge_compile::prepare::prepare_compile_inputs(
         &in_path,
-        None,
-        Some(&reg_path),
         CompileSessionMutability::ReadWrite,
-        &SchemaColumnBindings::default(),
         TargetReadoutPolicy::ProductionCheckpointOnly,
     )
     .unwrap();
-    assert_eq!(
-        prep.obligation_source,
-        sources::ObligationSource::ReboundFromRowStates
-    );
-    let orient_count = prep
-        .obligations
-        .iter()
-        .filter(|ob| sources::is_orient_trunk(ob.mount.policy()))
-        .count();
-    assert!(orient_count > 0);
-    assert!(!prep
-        .obligations
-        .iter()
-        .any(|ob| ob.obligation_id == "stale_orient_l22"));
-    assert!(prep
-        .obligations
-        .iter()
-        .any(|ob| ob.obligation_id == "kept_payload_read_l22"));
+    assert_eq!(prep.obligation_source, sources::ObligationSource::Explicit);
+    assert_eq!(prep.obligations.len(), 2);
+    assert!(!prep.obligations[0].v_target.is_empty(), "OrientTrunk mode target derived from geometry");
+    assert_eq!(prep.obligations[1].v_target, unit_vec(d, 10));
 
-    let tables = crate::cartridge_compile::elaborate::model_tables::populate_model_geometry_tables(&prep).unwrap();
+    let tables =
+        crate::cartridge_compile::elaborate::model_tables::populate_model_geometry_tables(&prep)
+            .unwrap();
     assert!(tables.downstream_mlps.contains_key(&23));
 }
 

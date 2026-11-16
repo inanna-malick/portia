@@ -8,7 +8,6 @@ use portia_compiler::lowering::{
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, l2_norm, StateMatrix};
 use portia_compiler::solvers::{NullspacePolicy, V2SolverConfig};
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, LayerIndex, Mode};
 use portia_sql::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
 use portia_sql::v2_pointer_bridge::{
@@ -110,33 +109,16 @@ fn dual_span_and_per_mode_programs_lower_with_disjoint_static_dynamic_slots_and_
     .unwrap();
 
     let fk_deltas = BTreeMap::from([(edge, q_delta)]);
-    let (single_expr, _) = build_relational_schema_pointer_program(
-        &schema,
-        &cfg,
-        &fk_deltas,
-        RegimeExpr::ConstBool(true),
-    )
-    .unwrap();
+    let (single_expr, _) =
+        build_relational_schema_pointer_program(&schema, &cfg, &fk_deltas).unwrap();
     let single_plan = allocate_neural_registers(&single_expr, 64).unwrap();
     assert_eq!(single_plan.allocated_wires.len(), 4);
     assert_eq!(single_plan.coalesced_groups.len(), 3);
 
-    let (dual_expr, handles) = build_dual_span_plan_and_sql_pointer_program(
-        &schema,
-        &cfg,
-        &fk_deltas,
-        RegimeExpr::ConstBool(true),
-        RegimeExpr::ConstBool(true),
-    )
-    .unwrap();
-    let per_mode = build_per_mode_think_and_sql_pointer_programs(
-        &schema,
-        &cfg,
-        &fk_deltas,
-        RegimeExpr::ConstBool(true),
-        RegimeExpr::ConstBool(true),
-    )
-    .unwrap();
+    let (dual_expr, handles) =
+        build_dual_span_plan_and_sql_pointer_program(&schema, &cfg, &fk_deltas).unwrap();
+    let per_mode =
+        build_per_mode_think_and_sql_pointer_programs(&schema, &cfg, &fk_deltas).unwrap();
     let think_plan = allocate_neural_registers(&per_mode.think_program, 64).unwrap();
     let sql_plan = allocate_neural_registers(&per_mode.payload_program, 64).unwrap();
     assert_eq!(think_plan.allocated_wires.len(), 5);

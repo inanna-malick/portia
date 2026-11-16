@@ -2,7 +2,7 @@
 //! same-mode union vs. cross-mode suppression partitioning (`cartridge_compile::elaborate::on_cursor`).
 
 use crate::cartridge_compile::input_specs::PipeSlotObligationSpec;
-use crate::cartridge_compile::regime::obligations::PreparedCompileSpec;
+use crate::cartridge_compile::prepare::obligations::PreparedCompileSpec;
 use crate::solvers::conic::scale::class_balanced_quotas;
 use portia_core::{CartridgeBank, Mode, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,36 +175,17 @@ pub(crate) fn sibling_strata_by_mount_layer(
     Ok(out)
 }
 
-/// Row -> rule sub-stratum, from the `row_states` regime bindings.
-#[must_use]
-pub(crate) fn rule_strata_by_row(prep: &PreparedCompileSpec) -> BTreeMap<usize, usize> {
-    let mut out: BTreeMap<usize, usize> = BTreeMap::new();
-    for (idx, binding) in prep.rule_state_bindings.iter().enumerate() {
-        for &row in &binding.positive_prompt_indices {
-            out.entry(row).or_insert(STRATUM_POS_RULE_BASE + idx);
-        }
-    }
-    out
-}
-
 /// Positive-row stratum labels for one `(MountPolicy, layer)` scope.
 #[must_use]
 pub(crate) fn positive_strata_for_scope(
     sibling_mode_strata: &BTreeMap<(MountPolicy, usize), BTreeMap<usize, usize>>,
-    rule_strata: &BTreeMap<usize, usize>,
     mount_policy: MountPolicy,
     layer: usize,
 ) -> BTreeMap<usize, usize> {
-    let mut out = sibling_mode_strata
+    sibling_mode_strata
         .get(&(mount_policy, layer))
         .cloned()
-        .unwrap_or_default();
-    for (row, &class) in rule_strata {
-        if out.contains_key(row) {
-            out.insert(*row, class);
-        }
-    }
-    out
+        .unwrap_or_default()
 }
 
 /// Deterministic even stride over `members` (capture order) that keeps both endpoints.

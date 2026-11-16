@@ -1,76 +1,39 @@
-//! Boundary classification of the two `CompileCartridgeInputSpec` option-bags
-//! (`cartridge_compile::regime::sources`).
+//! Boundary classification of `CompileCartridgeInputSpec` obligation and target sources
+//! (`cartridge_compile::prepare::sources`).
 
-use crate::cartridge_compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec, TargetReadoutPolicy};
+use crate::cartridge_compile::{
+    CompileCartridgeInputSpec, CompilerWeightGeometrySpec, TargetReadoutPolicy,
+};
 use anyhow::{bail, Context, Result};
-use portia_core::pocket_dsl::PocketObsState;
 use portia_core::{Mode, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The only three worlds a capture can put the obligation resolver in.
+/// Origin of the [`crate::cartridge_compile::PipeSlotObligationSpec`] list compiled into an `ir::Circuit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObligationSource {
-    /// Obligations pre-baked in the capture JSON, used verbatim.
+    /// Explicit obligations supplied directly in the capture JSON.
     #[serde(rename = "input_json")]
     Explicit,
-    /// Rebound from `row_states` against the specialized `RegimeExpr` (keeps non-`OrientTrunk`
-    /// pre-baked obligations).
-    #[serde(rename = "rebound_from_regime_over_input_row_states")]
-    ReboundFromRowStates,
-    /// Synthesized purely from `row_states` + regime.
-    #[serde(rename = "derived_from_regime_over_input_row_states")]
-    DerivedFromRowStates,
 }
 
 impl ObligationSource {
-    /// Classify `(obligations, row_states, regime_json)` once, with no unreachable arm.
-    pub fn classify(
-        spec: &CompileCartridgeInputSpec,
-        regime_json: Option<&Path>,
-        input_json: &Path,
-    ) -> Result<Self> {
-        match (spec.obligations.is_some(), spec.row_states.is_some()) {
-            (false, false) => bail!(
-                "External capture {input_json:?} omits both `obligations` and `row_states`"
-            ),
-            (true, false) if regime_json.is_some() => bail!(
-                "--regime-json cannot rebind pre-baked `obligations` in {input_json:?} without `row_states`"
-            ),
-            (true, true) if regime_json.is_some() => Ok(Self::ReboundFromRowStates),
-            (true, _) => Ok(Self::Explicit),
-            (false, true) => Ok(Self::DerivedFromRowStates),
-        }
-    }
-
-    /// Whether the obligations came from the capture JSON (`Explicit` / `Rebound`).
-    #[must_use]
-    pub const fn is_preexisting(self) -> bool {
-        matches!(self, Self::Explicit | Self::ReboundFromRowStates)
-    }
-
-    /// The `row_states` this source rebinds, if it rebinds any.
-    #[must_use]
-    pub fn row_states(
-        self,
-        spec: &CompileCartridgeInputSpec,
-    ) -> Option<&Vec<Option<PocketObsState>>> {
-        match self {
-            Self::Explicit => None,
-            Self::ReboundFromRowStates | Self::DerivedFromRowStates => spec.row_states.as_ref(),
+    /// Validate that `spec` carries a non-empty `obligations` list.
+    pub fn classify(spec: &CompileCartridgeInputSpec, input_json: &Path) -> Result<Self> {
+        match spec.obligations.as_deref() {
+            Some(obs) if !obs.is_empty() => Ok(Self::Explicit),
+            Some(_) => bail!("capture {input_json:?} carries an empty `obligations` array"),
+            None => bail!("capture {input_json:?} omits required `obligations`"),
         }
     }
 }
 
 impl std::fmt::Display for ObligationSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Explicit => "input_json",
-            Self::ReboundFromRowStates => "rebound_from_regime_over_input_row_states",
-            Self::DerivedFromRowStates => "derived_from_regime_over_input_row_states",
-        };
-        f.write_str(s)
+        match self {
+            Self::Explicit => f.write_str("input_json"),
+        }
     }
 }
 
@@ -90,7 +53,7 @@ pub enum TargetSource {
 }
 
 impl TargetSource {
-    /// Resolve once at the boundary; the illegal combination becomes an error here, not a later bail.
+    /// Resolve once at the boundary; invalid production combinations fail closed here.
     pub fn resolve(
         spec: &CompileCartridgeInputSpec,
         target_policy: TargetReadoutPolicy,

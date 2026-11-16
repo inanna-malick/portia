@@ -56,21 +56,21 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         else {
             panic!("expected Probe LarkGrammar");
         };
-        let mut probe_valid = vec![
-            format!("DESCRIBE \"{tbl_a}\";\n</sql>"),
-            format!("DESCRIBE {tbl_b};\n</sql>"),
-        ];
-        if !catalog_discovered {
-            probe_valid.push("SHOW TABLES;\n</sql>".into());
-            probe_valid.push("show tables;\n</sql>".into());
-        }
+        let mut probe_valid = Vec::new();
         let mut probe_invalid = vec![
             "DESCRIBE hallucinated_tbl;\n</sql>".into(),
             format!("DESCRIBE `{tbl_a}`;\n</sql>"),
             format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
         ];
         if catalog_discovered {
+            probe_valid.push(format!("DESCRIBE \"{tbl_a}\";\n</sql>"));
+            probe_valid.push(format!("DESCRIBE {tbl_b};\n</sql>"));
             probe_invalid.push("SHOW TABLES;\n</sql>".into());
+        } else {
+            probe_valid.push("SHOW TABLES;\n</sql>".into());
+            probe_valid.push("show tables;\n</sql>".into());
+            probe_invalid.push(format!("DESCRIBE \"{tbl_a}\";\n</sql>"));
+            probe_invalid.push(format!("DESCRIBE {tbl_b};\n</sql>"));
         }
         if is_portable_sql_reserved_keyword(&tbl_a) {
             probe_invalid.push(format!("DESCRIBE {tbl_a};\n</sql>"));

@@ -10,7 +10,6 @@ use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
 use portia_compiler::V2CompilerError;
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, TableSchema};
 use std::collections::BTreeMap;
 
@@ -109,7 +108,6 @@ pub fn build_foreign_key_pointer_route_intent(
     edge: &ForeignKeyEdge,
     config: &SqlPointerBridgeConfig,
     query_passthrough_delta: Vec<f64>,
-    guard: RegimeExpr,
     grammar: GrammarCartridgeSpec,
 ) -> Result<Circuit, V2CompilerError> {
     config.validate()?;
@@ -123,7 +121,6 @@ pub fn build_foreign_key_pointer_route_intent(
         "fk_ptr_{}_{}_to_{}_{}",
         edge.child_table, edge.child_col, edge.parent_table, edge.parent_col
     );
-    let _ = guard;
     let mut span = HostSpan::dynamic_bank(CartridgeBank::ModePayload(config.read_mode));
     if grammar.is_constrained() {
         span = span.with_mode_grammar(config.read_mode, grammar);
@@ -168,7 +165,6 @@ pub fn build_relational_schema_pointer_program(
     schema: &RelationalSchemaGraph,
     config: &SqlPointerBridgeConfig,
     fk_passthrough_deltas: &BTreeMap<ForeignKeyEdge, Vec<f64>>,
-    read_guard: RegimeExpr,
 ) -> Result<(Circuit, SqlBridgeHandles), V2CompilerError> {
     config.validate()?;
     let handles = SqlBridgeHandles::mint();
@@ -196,7 +192,6 @@ pub fn build_relational_schema_pointer_program(
             edge,
             config,
             delta.clone(),
-            read_guard.clone(),
             GrammarCartridgeSpec::Unconstrained,
         )?;
         prog = prog.and(fk_wire);

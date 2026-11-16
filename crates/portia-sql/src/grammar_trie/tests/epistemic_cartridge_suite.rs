@@ -191,10 +191,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i (PROBE_TABLE_IDENT)) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents|bgp_incidents_audit_log)|\\\"(?:bgp_incidents|bgp_incidents_audit_log)\\\"))/"
-                .to_string()
-        )
+        GrammarCartridgeSpec::LarkGrammar("start: \"SHOW TABLES\"i \";\\n</sql>\"".to_string())
     );
 
     let probed_bgp_only = [bgp_schema.clone()];

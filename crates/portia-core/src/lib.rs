@@ -1,5 +1,5 @@
 //! `portia-core` — Canonical Wire Protocol, Single-Pen Automaton,
-//! Hylomorphism Frame (`MappableFrame`), & Epistemic Regime Combinators.
+//! & Hylomorphism Frame (`MappableFrame`).
 //!
 //! Enforces zero vocabulary drift across all crates:
 //! - One canonical 6-mode epistemic action vocabulary (`Mode`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`)
@@ -15,7 +15,6 @@ pub mod bpe;
 pub mod domain;
 pub mod hylo;
 mod mount_policy;
-pub mod pocket_dsl;
 pub mod provenance;
 pub mod relay;
 mod slot_types;

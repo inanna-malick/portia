@@ -2,37 +2,26 @@
 //! (`cartridge_compile::pipeline`).
 
 use super::{
-    elaborate, regime, verify_wire_cartridge_bisimulation, CompileProvenanceReceipt,
-    CompileSessionMutability, PipeSlotObligationSpec, SchemaColumnBindings, SlotRange,
-    TargetReadoutPolicy,
+    elaborate, prepare, verify_wire_cartridge_bisimulation, CompileProvenanceReceipt,
+    CompileSessionMutability, PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy,
 };
 use crate::ir::regalloc::AllocatedWireLeaf;
 use crate::lowering::compile_circuit;
 use crate::numerics::normalize_unit_vec;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson};
 use anyhow::{bail, Context, Result};
-use portia_core::{CartridgeBank, MountPolicy, TableSchema};
+use portia_core::{CartridgeBank, MountPolicy};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Compile a [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`] via `portia-compiler`.
-pub(crate) fn compile_cartridge_with_bindings(
+pub(crate) fn compile_cartridge_pipeline(
     input_json: &Path,
-    discovered_tables: Option<&[TableSchema]>,
-    regime_json: Option<&Path>,
     mutability: CompileSessionMutability,
-    bindings: &SchemaColumnBindings,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    let prep = regime::prepare_compile_inputs(
-        input_json,
-        discovered_tables,
-        regime_json,
-        mutability,
-        bindings,
-        target_policy,
-    )?;
+    let prep = prepare::prepare_compile_inputs(input_json, mutability, target_policy)?;
 
     let mut elaborated = elaborate::elaborate_circuit_and_geometry(&prep)?;
     let compiled = compile_circuit(&elaborated.circuit, &elaborated.registry, &elaborated.geom)
@@ -45,9 +34,7 @@ pub(crate) fn compile_cartridge_with_bindings(
         .context("portia-compiler emitted no bisimulation_receipt")?;
     if !compiler_rcpt.bisimulation_holds() {
         bail!(
-            "portia-compiler strict prototype audit failed (bisimulation_holds=false): \
-             min_pos_gate={:.3} (>= 0.5), max_neg_gate={:.3} (<= -7.95), \
-             min_pos_chordal_cosine={:.4} (>= 0.5), positive_rows={}, negative_rows={}",
+            "portia-compiler strict prototype audit failed (bisimulation_holds=false):              min_pos_gate={:.3} (>= 0.5), max_neg_gate={:.3} (<= -7.95),              min_pos_chordal_cosine={:.4} (>= 0.5), positive_rows={}, negative_rows={}",
             compiler_rcpt.min_positive_gate_pre_silu,
             compiler_rcpt.max_negative_gate_pre_silu,
             compiler_rcpt.min_positive_chordal_cosine,
@@ -108,16 +95,11 @@ pub(crate) fn compile_cartridge_with_bindings(
         .with_context(|| format!("failed to write compiled cartridge to {out_json:?}"))?;
 
     let provenance = CompileProvenanceReceipt {
-        regime_source: prep.regime_source,
         capture_source: prep.capture_source,
         obligation_source: prep.obligation_source,
         hidden_dim: prep.hidden_dim,
-        matched_confirm_columns: prep.matched_confirm_columns,
-        matched_lock_columns: prep.matched_lock_columns,
         read_only: mutability.is_read_only(),
         active_modes: prep.active_modes,
-        guarded_rules: prep.guarded_rules,
-        rule_state_bindings: prep.rule_state_bindings,
         bisim: bisim_receipt,
     };
 
@@ -125,7 +107,7 @@ pub(crate) fn compile_cartridge_with_bindings(
 }
 
 pub(crate) fn bisimulation_obligations_from_compile(
-    prep: &regime::PreparedCompileSpec,
+    prep: &prepare::PreparedCompileSpec,
     elaborated: &mut elaborate::ElaboratedCircuitInputs,
     allocated: &[AllocatedWireLeaf],
     resolved_target_dirs: &BTreeMap<String, Vec<f64>>,

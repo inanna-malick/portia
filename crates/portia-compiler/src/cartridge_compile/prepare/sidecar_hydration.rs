@@ -1,5 +1,5 @@
 //! `.safetensors` activation sidecar hydration, dimension consistency validation, and zero-ferry
-//! canonical `capture_sha256` digest computation (`cartridge_compile::regime::sidecar_hydration`).
+//! canonical `capture_sha256` digest computation (`cartridge_compile::prepare::sidecar_hydration`).
 
 use crate::cartridge_compile::{BackgroundActivationsSpec, CompileCartridgeInputSpec};
 use crate::numerics::activation_sidecar::{canonicalize_zero_f64, read_activation_sidecar};

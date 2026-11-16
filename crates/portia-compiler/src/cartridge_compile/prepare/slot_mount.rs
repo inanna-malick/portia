@@ -1,5 +1,5 @@
 //! Mount-target and slot-span newtypes parsed **once** at the JSON boundary
-//! (`cartridge_compile::regime::slot_mount`).
+//! (`cartridge_compile::prepare::slot_mount`).
 
 use crate::wire::parse_mount_policy_and_pen;
 use portia_core::{MountPolicy, PenOwner};

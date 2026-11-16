@@ -14,7 +14,7 @@ pub use geometry::{
 pub use qk_vectors::QkLayerVectorsSpec;
 pub use weights::{BackgroundActivationsSpec, DeltaNetLayerWeightSpec};
 
-use super::regime::slot_mount::{MountTarget, SlotRange};
+use super::prepare::slot_mount::{MountTarget, SlotRange};
 use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
 use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex};

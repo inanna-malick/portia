@@ -40,18 +40,14 @@ fn main() -> Result<()> {
         Commands::Compile {
             input_json,
             db,
-            regime_json,
             read_only,
-            schema_disclosed,
             allow_synthetic_fixture_targets,
             compiler_engine,
             out_json,
         } => compile_subcommand(
             &input_json,
             db.as_deref(),
-            regime_json.as_deref(),
             read_only,
-            schema_disclosed,
             allow_synthetic_fixture_targets,
             &compiler_engine,
             &out_json,

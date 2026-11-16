@@ -15,7 +15,7 @@ use crate::nursery_cmd::oracle_capture::{
 };
 use crate::nursery_cmd::{OracleCaptureHarvestConfig, OracleRule};
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_for_tables, CompileSessionMutability, TargetReadoutPolicy,
+    compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_core::Mode;
 use portia_runtime::{format_lotl_user_prompt_envelope, StdioQwenWorkerClient};
@@ -122,19 +122,15 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         "wildcard competitor token 219 must still be suppressed: {suppress_ids:?}"
     );
 
-    let (_, prov_j1) = compile_cartridge_for_tables(
+    let (_, prov_j1) = compile_cartridge(
         &out_j1,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &cart_j1,
     )
     .expect("compile jobs=1");
-    let (_, prov_j3) = compile_cartridge_for_tables(
+    let (_, prov_j3) = compile_cartridge(
         &out_j3,
-        None,
-        None,
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &cart_j3,

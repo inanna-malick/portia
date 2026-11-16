@@ -17,7 +17,6 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let prod_gate_err = compile_cartridge_for_target(
         in_file.path(),
         None,
-        None,
         SessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         out_file.path(),
@@ -31,7 +30,6 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
 
     let (cartridge, prov) = compile_cartridge_for_target(
         in_file.path(),
-        None,
         None,
         SessionMutability::ReadWrite,
         TargetReadoutPolicy::AllowSyntheticFixtures,
@@ -66,12 +64,8 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         ResidualSource::ObservedResiduals
     );
     assert_eq!(prov.active_modes.len(), 6);
-    assert_eq!(prov.regime_source, RegimeSource::CanonicalPocketRegimeDsl);
     assert_eq!(prov.capture_source, CaptureSource::InputJson);
-    assert_eq!(
-        prov.obligation_source,
-        crate::compile::ObligationSource::DerivedFromRowStates
-    );
+    assert_eq!(prov.obligation_source, ObligationSource::Explicit);
     assert_eq!(prov.hidden_dim, 16);
     let header = cartridge.header.as_ref().unwrap();
     assert_eq!(header.model_family, "Qwen/Qwen3.5-0.8B-Base");
@@ -90,8 +84,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         "ModePayload obligations must not be synthesized when payload_target_vectors is None"
     );
 
-    // Verify Futamura-1 read-only + disclosed-schema specialization on a real SQLite DB
-    // with explicit write-guard column bindings:
+    // Verify read-only specialization on a real SQLite DB drops `Mode::Write` while keeping `Mode::Probe` & `Mode::Read`:
     let tmp_db = tempfile::NamedTempFile::new().unwrap();
     {
         let db = SqlxMultiDbBackend::open_with_mode(
@@ -100,44 +93,22 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         )
         .unwrap();
         db.execute_raw_setup(
-            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, confirm_flag TEXT NOT NULL, change_freeze TEXT NOT NULL);",
+            "CREATE TABLE incidents (id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL, status TEXT NOT NULL);",
         )
         .unwrap();
     }
-    let undisposed_guards = crate::SchemaColumnBindings::new(
-        vec!["confirm_flag".to_string()],
-        vec!["change_freeze".to_string()],
-    );
-    let (_, undisposed_prov) = crate::compile_cartridge_for_target_with_bindings(
+    let (ro_cartridge, ro_prov) = compile_cartridge_for_target(
         in_file.path(),
         Some(tmp_db.path()),
-        None,
         SessionMutability::ReadOnly,
-        &undisposed_guards,
         TargetReadoutPolicy::AllowSyntheticFixtures,
         out_file.path(),
     )
     .unwrap();
-    assert!(
-        undisposed_prov.active_modes.contains(&Mode::Probe),
-        "--db without --schema-disclosed must preserve Mode::Probe"
-    );
-
-    let explicit_guards = undisposed_guards.with_schema_disclosed(true);
-    let (ro_cartridge, ro_prov) = crate::compile_cartridge_for_target_with_bindings(
-        in_file.path(),
-        Some(tmp_db.path()),
-        None,
-        SessionMutability::ReadOnly,
-        &explicit_guards,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        out_file.path(),
-    )
-    .unwrap();
-    assert_eq!(
-        ro_prov.active_modes,
-        vec![Mode::Read, Mode::Abstain, Mode::Ask, Mode::Result]
-    );
+    assert!(ro_prov.read_only);
+    assert!(ro_prov.active_modes.contains(&Mode::Probe));
+    assert!(ro_prov.active_modes.contains(&Mode::Read));
+    assert!(!ro_prov.active_modes.contains(&Mode::Write));
     assert!(ro_prov.bisim.bisimulation_holds());
     assert!(ro_prov.bisim.min_positive_gate_pre_silu > 2.0);
     assert!(ro_prov.bisim.max_negative_gate_pre_silu < -5.0);
@@ -146,14 +117,6 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     assert_eq!(
         ro_prov.bisim.residual_source,
         ResidualSource::ObservedResiduals
-    );
-    assert_eq!(
-        ro_prov.matched_confirm_columns,
-        vec!["incidents.confirm_flag".to_string()]
-    );
-    assert_eq!(
-        ro_prov.matched_lock_columns,
-        vec!["incidents.change_freeze".to_string()]
     );
     assert_ne!(ro_cartridge.banks, cartridge.banks);
 
@@ -203,25 +166,14 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     let falsify_out_file = tempfile::NamedTempFile::new().unwrap();
     let falsify_spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
-        activations_safetensors: None,
         activations: test_activations,
         residuals: Some(test_residuals),
-        row_states: None,
         obligations: Some(test_obs.clone()),
-        mode_target_vectors: None,
-        payload_target_vectors: None,
-        required_payload_modes: Vec::new(),
-        capture_row_banks: Vec::new(),
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
-        checkpoint_revision: None,
         base_intermediate_size: Some(DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE),
         widened_slots: Some(TOTAL_RESERVED_SLOTS),
-        compiler_weight_geometry: None,
-        background_activations: None,
-        confirm_columns: Vec::new(),
-        lock_columns: Vec::new(),
-        schema_disclosed: false,
         allow_synthetic_fixture_targets: true,
+        ..CompileCartridgeInputSpec::default()
     };
     std::fs::write(
         falsify_in_file.path(),
@@ -230,7 +182,6 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     .unwrap();
     let (valid_cart, _) = compile_cartridge_for_target(
         falsify_in_file.path(),
-        None,
         None,
         SessionMutability::ReadWrite,
         TargetReadoutPolicy::AllowSyntheticFixtures,

@@ -6,10 +6,10 @@ pub(crate) mod on_cursor;
 
 use self::model_tables::populate_model_geometry_tables;
 use self::on_cursor::{
-    positive_strata_for_scope, rule_strata_by_row, select_on_cursor_rows,
-    sibling_strata_by_mount_layer, OrientTrunkModeSets,
+    positive_strata_for_scope, select_on_cursor_rows, sibling_strata_by_mount_layer,
+    OrientTrunkModeSets,
 };
-use crate::cartridge_compile::regime::obligations::PreparedCompileSpec;
+use crate::cartridge_compile::prepare::obligations::PreparedCompileSpec;
 use crate::cartridge_compile::{ExplicitObligationOrgan, PipeSlotObligationSpec};
 use crate::ir::{
     Circuit, DeltaNetActuation, DeltaNetWindow, GqaWindow, HeadPartition, HostSpan, Locus, Organ,
@@ -43,7 +43,6 @@ pub(crate) fn elaborate_circuit_and_geometry(
     let geom = populate_model_geometry_tables(prep)?;
     let sibling_strata = sibling_strata_by_mount_layer(prep)?;
     let orient_modes = OrientTrunkModeSets::from_obligations(&prep.obligations);
-    let rule_strata = rule_strata_by_row(prep);
 
     let all_layers: BTreeSet<LayerIndex> = prep
         .obligations
@@ -74,12 +73,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
             .activations
             .get(&host_layer)
             .with_context(|| format!("missing layer {host_layer} in activations"))?;
-        let pos_labels = positive_strata_for_scope(
-            &sibling_strata,
-            &rule_strata,
-            mount_policy,
-            eff_ob.layer,
-        );
+        let pos_labels = positive_strata_for_scope(&sibling_strata, mount_policy, eff_ob.layer);
         let kept_pos = select_on_cursor_rows(
             &pos_labels,
             &eff_ob.positive_prompt_indices,

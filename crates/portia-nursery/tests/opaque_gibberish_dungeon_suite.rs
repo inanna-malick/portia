@@ -6,7 +6,6 @@
 
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_compiler::ir::regalloc::allocate_neural_registers;
-use portia_core::pocket_dsl::RegimeExpr;
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
@@ -101,7 +100,6 @@ proptest! {
             &schema_graph,
             &cfg,
             &fk_deltas,
-            RegimeExpr::ConstBool(true),
         )
         .unwrap();
         let allocated = allocate_neural_registers(&prog, 64).unwrap();

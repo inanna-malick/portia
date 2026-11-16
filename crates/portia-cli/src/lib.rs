@@ -22,11 +22,9 @@ pub use cli_commands::{
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};
 pub use compile::{
-    compile_cartridge_command, compile_cartridge_for_target,
-    compile_cartridge_for_target_with_bindings, specialize_regime_and_columns_for_compile_target,
-    specialize_regime_and_columns_with_bindings, specialize_regime_for_compile_target,
+    active_modes_for_compile_target, compile_cartridge_command, compile_cartridge_for_target,
     verify_wire_cartridge_bisimulation, CaptureSource, CompileProvenanceReceipt, ObligationSource,
-    RegimeSource, SchemaColumnBindings, TargetReadoutPolicy,
+    TargetReadoutPolicy,
 };
 pub use driver::{
     extract_ask_interaction_mode, parse_ask_user_reply, parse_clarification_reply,

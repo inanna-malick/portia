@@ -226,6 +226,8 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     for removed in [
         vec!["portia-cli", "run", "--db", ":memory:", "--confirm-col", "g", "--prompt", "x"],
         vec!["portia-cli", "run", "--db", ":memory:", "--disambiguate-candidates", "--prompt", "x"],
+        vec!["portia-cli", "compile", "--input-json", "/tmp/in.json", "--regime-json", "/tmp/r.json", "--out-json", "/tmp/out.json"],
+        vec!["portia-cli", "compile", "--input-json", "/tmp/in.json", "--schema-disclosed", "--out-json", "/tmp/out.json"],
         vec!["portia-cli", "session", "open", "--db", ":memory:", "--isolate-db-copy"],
         vec!["portia-cli", "session", "resume", "s-1", "--select", "0"],
         vec!["portia-cli", "session", "resume", "s-1", "--choice", "ALLOW"],
