@@ -70,7 +70,7 @@ fn obligation(
         obligation_id: id.to_string(),
         mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
         expected_mode: Some(mode),
-        layer: LAYER,
+        layer: LayerIndex::new(LAYER),
         slots: SlotRange::pair(slot_lo),
         positive_prompt_indices: pos,
         negative_prompt_indices: neg,

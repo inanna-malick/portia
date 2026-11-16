@@ -10,7 +10,7 @@ use crate::lowering::compile_circuit;
 use crate::numerics::normalize_unit_vec;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson};
 use anyhow::{bail, Context, Result};
-use portia_core::{CartridgeBank, MountPolicy};
+use portia_core::{CartridgeBank, MountPolicy, SpanGrammarSource};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -45,7 +45,12 @@ pub(crate) fn compile_cartridge_pipeline(
 
     let resolved_target_dirs = compiled.resolved_target_dirs;
     let mut cartridge = compiled.manifest;
-    cartridge.mode_grammars = BTreeMap::new();
+    // Schema-agnostic dynamic cartridges pair with a turn-time `PayloadGrammarAutomaton`
+    // (`SpanGrammarSource::TurnStatefulAutomaton`, e.g. `EpistemicSqlGrammarCartridge`) so the
+    // compiled weight manifest works across arbitrary databases without embedding one static schema.
+    if !SpanGrammarSource::TurnStatefulAutomaton.embeds_in_manifest() {
+        cartridge.mode_grammars = BTreeMap::new();
+    }
     cartridge.header = Some(WireCartridgeHeader {
         model_family: prep.model_family.clone(),
         checkpoint_revision: prep.checkpoint_revision.clone(),

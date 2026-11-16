@@ -99,7 +99,7 @@ fn orient_trunk_same_mode_subcones_preserve_midpoint_push_and_cross_mode_suppres
             obligation_id: id.to_string(),
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
             expected_mode: Some(mode),
-            layer,
+            layer: LayerIndex::new(layer),
             slots: SlotRange::pair(slot_lo),
             positive_prompt_indices: pos,
             // Intentionally include all other router rows (including same-mode sibling rows!)

@@ -10,7 +10,7 @@ use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
 };
 use portia_core::bpe::TOKEN_NEWLINE;
-use portia_core::{CartridgeBank, Mode, MountPolicy};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
 use portia_runtime::CaptureBoundary;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,7 +85,7 @@ pub(super) fn assemble_oracle_obligations(
             readout_contrast: None,
             obligation_id: format!("orient_{}", mode.as_str().to_lowercase()),
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
-            layer: resolved_layer,
+            layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + 2 * mode_idx),
             positive_prompt_indices: pos_idx,
             negative_prompt_indices: neg_idx,
@@ -123,13 +123,13 @@ pub(super) fn assemble_oracle_obligations(
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
-                promote_token_ids: vec![*target],
-                suppress_token_ids: suppress,
+                promote_token_ids: vec![TokenId::new(*target)],
+                suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
                 suppress_weight: 0.6,
             }),
             obligation_id,
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePayload(*mode))),
-            layer: resolved_layer,
+            layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + *slot_offset),
             positive_prompt_indices: distinct,
             negative_prompt_indices: distinct_suppression_rows(
@@ -259,13 +259,13 @@ fn append_read_explicit_proj_obligation(
     obligations.push(PipeSlotObligationSpec {
         organ: None,
         readout_contrast: Some(TokenReadoutContrastSpec {
-            promote_token_ids: promote,
-            suppress_token_ids: suppress,
+            promote_token_ids: promote.into_iter().map(TokenId::new).collect(),
+            suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
             suppress_weight: 0.6,
         }),
         obligation_id,
         mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read))),
-        layer: resolved_layer,
+        layer: LayerIndex::new(resolved_layer),
         slots: SlotRange::pair(base_intermediate_size + *slot_offset),
         positive_prompt_indices: distinct,
         negative_prompt_indices: distinct_suppression_rows(
@@ -327,13 +327,13 @@ fn append_mode_plan_obligations(
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
-                promote_token_ids: vec![TOKEN_NEWLINE],
-                suppress_token_ids: suppress,
+                promote_token_ids: vec![TokenId::new(TOKEN_NEWLINE)],
+                suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
                 suppress_weight: 0.6,
             }),
             obligation_id,
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode))),
-            layer: resolved_layer,
+            layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + payload_slot_base),
             positive_prompt_indices: distinct,
             negative_prompt_indices: distinct_suppression_rows(

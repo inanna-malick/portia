@@ -71,5 +71,5 @@ pub use typestate::{
 pub use wire_spec::{
     EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
     LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, SpanCartridge,
-    UnconstrainedGrammarCartridge, WireModeLabel,
+    SpanGrammarSource, UnconstrainedGrammarCartridge, WireModeLabel,
 };

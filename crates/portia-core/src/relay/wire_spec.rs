@@ -227,6 +227,35 @@ impl GrammarCartridgeSpec {
     }
 }
 
+/// Staging source of the `H = 0` [`GrammarCartridgeSpec`] paired with a [`CartridgeBank`] inside a [`SpanCartridge`].
+///
+/// Portia splits weight steering and output syntax into **two stages** sharing the same
+/// [`CartridgeBank`] / [`Mode`] phase spine:
+/// - **Stage 1 — Compile-Time Weight Circuits (`ir::Circuit` -> `ΔW` slots):** Schema-agnostic
+///   residual rotations compiled once per base checkpoint (`0.8B / 2B / 4B / 9B`).
+/// - **Stage 2 — Turn-Time Grammar Masks (`PayloadGrammarAutomaton` -> `Lark`):** Either computed
+///   dynamically per turn over live environment state (`TurnStatefulAutomaton`, e.g. progressive
+///   SQL `SHOW TABLES;` -> `DESCRIBE <table>;` discovery) or embedded statically in the manifest
+///   (`StaticEmbeddedManifest`, via `HostSpan::with_mode_grammar`) for fixed-grammar circuits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanGrammarSource {
+    /// Grammar is synthesized per turn by a [`PayloadGrammarAutomaton`], keeping the compiled
+    /// weight manifest schema-agnostic (`mode_grammars` empty).
+    #[default]
+    TurnStatefulAutomaton,
+    /// Fixed per-mode grammar is embedded directly into `WireCartridgeManifestJson::mode_grammars`.
+    StaticEmbeddedManifest,
+}
+
+impl SpanGrammarSource {
+    #[inline]
+    #[must_use]
+    pub const fn embeds_in_manifest(self) -> bool {
+        matches!(self, Self::StaticEmbeddedManifest)
+    }
+}
+
 /// A coupled Portia Span Cartridge: `H > 0` Weight Surgery paired with an optional `H = 0`
 /// Context-Specific Constrained Grammar (`llguidance` Lark EBNF / JSON Schema).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -37,8 +37,8 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
     let d = 8usize;
     let rows = vec![
         vec![2.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        vec![2.0, -1.5, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0],
-        vec![-2.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![2.0, -2.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![-2.0, -1.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0],
     ];
     let with_obs_spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
@@ -51,7 +51,7 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
                 obligation_id: "orient_read".into(),
                 mount: MountTarget::parse("OrientTrunk").unwrap(),
                 expected_mode: Some(Mode::Read),
-                layer: 22,
+                layer: LayerIndex::new(22),
                 slots: SlotRange::pair(0),
                 positive_prompt_indices: vec![0],
                 negative_prompt_indices: vec![1],
@@ -67,7 +67,7 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
                 obligation_id: "orient_write".into(),
                 mount: MountTarget::parse("OrientTrunk").unwrap(),
                 expected_mode: Some(Mode::Write),
-                layer: 22,
+                layer: LayerIndex::new(22),
                 slots: SlotRange::pair(2),
                 positive_prompt_indices: vec![1],
                 negative_prompt_indices: vec![0],
@@ -174,7 +174,7 @@ fn prefill_segment_obligations_accept_both_base_and_matching_prefill_segment_row
                 CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
             )),
             expected_mode: None,
-            layer: 22,
+            layer: LayerIndex::new(22),
             slots: SlotRange::pair(0),
             positive_prompt_indices: vec![0],
             negative_prompt_indices: vec![1],

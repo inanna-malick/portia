@@ -91,7 +91,7 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             obligation_id: id.to_string(),
             mount: MountTarget::parse(bank).expect("known bank"),
             expected_mode: mode,
-            layer,
+            layer: portia_core::LayerIndex::new(layer),
             slots: SlotRange::try_new(0, 2).expect("legal span"),
             positive_prompt_indices: pos,
             negative_prompt_indices: neg,

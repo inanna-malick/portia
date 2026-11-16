@@ -152,7 +152,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         obligation_id: "falsify_w_down_test".to_string(),
         mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
         expected_mode: None,
-        layer: 22,
+        layer: portia_core::LayerIndex::new(22),
         slots: SlotRange::pair(0),
         positive_prompt_indices: vec![0, 1],
         negative_prompt_indices: vec![2],

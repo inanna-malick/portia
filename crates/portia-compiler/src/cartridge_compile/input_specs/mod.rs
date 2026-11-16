@@ -17,7 +17,7 @@ pub use weights::{BackgroundActivationsSpec, DeltaNetLayerWeightSpec};
 use super::prepare::slot_mount::{MountTarget, SlotRange};
 use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
-use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex};
+use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex, TokenId};
 use serde::{Deserialize, Serialize};
 
 /// Default base intermediate MLP width $M$ for `Qwen/Qwen3.5-0.8B-Base` (`3584`).
@@ -149,11 +149,11 @@ impl TensorPipeCaptureResponse {
     }
 }
 
-/// Natural vocabulary BPE token contrast specification (model vocabulary IDs).
+/// Natural vocabulary BPE token contrast specification (strongly-typed [`TokenId`]s).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenReadoutContrastSpec {
-    pub promote_token_ids: Vec<u32>,
-    pub suppress_token_ids: Vec<u32>,
+    pub promote_token_ids: Vec<TokenId>,
+    pub suppress_token_ids: Vec<TokenId>,
     pub suppress_weight: f64,
 }
 
@@ -186,7 +186,7 @@ pub struct PipeSlotObligationSpec {
     pub obligation_id: String,
     #[serde(rename = "bank_name")]
     pub mount: MountTarget,
-    pub layer: usize,
+    pub layer: LayerIndex,
     #[serde(flatten)]
     pub slots: SlotRange,
     pub positive_prompt_indices: Vec<usize>,

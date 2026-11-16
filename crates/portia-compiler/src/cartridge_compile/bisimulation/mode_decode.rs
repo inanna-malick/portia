@@ -92,7 +92,7 @@ pub(super) fn mode_readout_bases(
         let Some(unit) = normalize_unit_vec(&spec.v_target) else {
             continue;
         };
-        out.entry((mount_policy, LayerIndex::new(spec.layer)))
+        out.entry((mount_policy, spec.layer))
             .or_default()
             .entry(mode)
             .or_insert(unit);

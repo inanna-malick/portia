@@ -13,7 +13,7 @@ use crate::numerics::{apply_qwen35_rmsnorm_1p_weight, dot_f64, normalize_unit_ve
 use crate::solvers::deltanet::scrub::RetentionSchedule;
 use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
-use portia_core::{LayerIndex, Mode};
+use portia_core::{LayerIndex, Mode, TokenId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -210,7 +210,7 @@ impl CompilerWeightGeometrySpec {
             bail!("token contrast needs a promoted token");
         }
         let d = self.norm_weight.len();
-        let token_ids: Vec<u32> = contrast
+        let token_ids: Vec<TokenId> = contrast
             .promote_token_ids
             .iter()
             .chain(&contrast.suppress_token_ids)
@@ -231,7 +231,7 @@ impl CompilerWeightGeometrySpec {
             }
             rows.push(row.clone());
         }
-        let remap = |ids: &[u32]| -> Vec<usize> {
+        let remap = |ids: &[TokenId]| -> Vec<usize> {
             ids.iter()
                 .map(|tid| token_ids.binary_search(tid).expect("collected token"))
                 .collect()

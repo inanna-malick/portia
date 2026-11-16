@@ -53,7 +53,7 @@ pub fn verify_wire_cartridge_bisimulation(
     for spec in obligations {
         let mp = spec.mount.policy();
         union_pos_by_mount_layer
-            .entry((mp, LayerIndex::new(spec.layer)))
+            .entry((mp, spec.layer))
             .or_default()
             .extend(spec.positive_prompt_indices.iter().copied());
     }
@@ -71,7 +71,7 @@ pub fn verify_wire_cartridge_bisimulation(
     let (mut decode_matches, mut decode_checked) = (0usize, 0usize);
 
     for spec in obligations {
-        let layer_idx = LayerIndex::new(spec.layer);
+        let layer_idx = spec.layer;
         if !capture.has_observed_residuals(layer_idx) {
             bail!(
                 "verify_wire_cartridge_bisimulation requires observed pre-RMSNorm `residuals` at layer {layer_idx}"

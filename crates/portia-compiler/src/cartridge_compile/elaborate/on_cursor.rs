@@ -4,7 +4,7 @@
 use crate::cartridge_compile::input_specs::PipeSlotObligationSpec;
 use crate::cartridge_compile::prepare::obligations::PreparedCompileSpec;
 use crate::solvers::conic::scale::class_balanced_quotas;
-use portia_core::{CartridgeBank, Mode, MountPolicy};
+use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Stratum label for a positive row with no rule/mode identity available.
@@ -39,15 +39,15 @@ const fn optional_mode_stratum_class(mode: Option<Mode>) -> usize {
 /// `Some(my_mode)` form a convex union without carving `-8.5` friendly-fire trenches at midpoints,
 /// while preserving `-8.5` suppression on all `expected_mode != Some(my_mode)` and background rows.
 pub(crate) struct OrientTrunkModeSets {
-    by_layer_mode: BTreeMap<(usize, Mode), BTreeSet<usize>>,
-    by_layer_untyped: BTreeMap<usize, BTreeSet<usize>>,
+    by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>>,
+    by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>>,
 }
 
 impl OrientTrunkModeSets {
     #[must_use]
     pub(crate) fn from_obligations(obligations: &[PipeSlotObligationSpec]) -> Self {
-        let mut by_layer_mode: BTreeMap<(usize, Mode), BTreeSet<usize>> = BTreeMap::new();
-        let mut by_layer_untyped: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>> = BTreeMap::new();
+        let mut by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>> = BTreeMap::new();
         for ob in obligations {
             if ob.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
                 match ob.expected_mode {
@@ -77,7 +77,7 @@ impl OrientTrunkModeSets {
     pub(crate) fn same_mode_positive_rows(
         &self,
         mount_policy: MountPolicy,
-        layer: usize,
+        layer: LayerIndex,
         expected_mode: Option<Mode>,
     ) -> Option<&BTreeSet<usize>> {
         if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
@@ -92,7 +92,7 @@ impl OrientTrunkModeSets {
     #[must_use]
     pub(crate) fn cross_mode_positive_rows(
         &self,
-        layer: usize,
+        layer: LayerIndex,
         my_mode: Mode,
     ) -> Vec<(usize, usize)> {
         let same_mode = self.by_layer_mode.get(&(layer, my_mode));
@@ -158,8 +158,8 @@ impl OrientTrunkModeSets {
 /// `(MountPolicy, layer)`-scoped index of sibling positive rows mapped to their obligation stratum.
 pub(crate) fn sibling_strata_by_mount_layer(
     prep: &PreparedCompileSpec,
-) -> anyhow::Result<BTreeMap<(MountPolicy, usize), BTreeMap<usize, usize>>> {
-    let mut out: BTreeMap<(MountPolicy, usize), BTreeMap<usize, usize>> = BTreeMap::new();
+) -> anyhow::Result<BTreeMap<(MountPolicy, LayerIndex), BTreeMap<usize, usize>>> {
+    let mut out: BTreeMap<(MountPolicy, LayerIndex), BTreeMap<usize, usize>> = BTreeMap::new();
     for (ob_idx, ob) in prep.obligations.iter().enumerate() {
         let mp = ob.mount.policy();
         let class = if mp == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
@@ -178,9 +178,9 @@ pub(crate) fn sibling_strata_by_mount_layer(
 /// Positive-row stratum labels for one `(MountPolicy, layer)` scope.
 #[must_use]
 pub(crate) fn positive_strata_for_scope(
-    sibling_mode_strata: &BTreeMap<(MountPolicy, usize), BTreeMap<usize, usize>>,
+    sibling_mode_strata: &BTreeMap<(MountPolicy, LayerIndex), BTreeMap<usize, usize>>,
     mount_policy: MountPolicy,
-    layer: usize,
+    layer: LayerIndex,
 ) -> BTreeMap<usize, usize> {
     sibling_mode_strata
         .get(&(mount_policy, layer))

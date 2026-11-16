@@ -12,6 +12,7 @@ use crate::ir::handles::Locus;
 use crate::numerics::sod::ChordalAngleRad;
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, PrefillSegmentKind,
+    SpanGrammarSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -306,6 +307,12 @@ impl HostSpan {
         Self::dynamic_bank(CartridgeBank::ModePayload(mode))
     }
 
+    /// Attach a **static embedded** [`GrammarCartridgeSpec`] (`SpanGrammarSource::StaticEmbeddedManifest`)
+    /// directly into `WireCartridgeManifestJson::mode_grammars` for fixed-vocabulary standalone circuits.
+    ///
+    /// Note: schema-agnostic cartridges (such as `portia-sql` / `oracle-capture`) intentionally use
+    /// [`portia_core::SpanGrammarSource::TurnStatefulAutomaton`] instead so one compiled weight
+    /// manifest works across any database while `EpistemicSqlGrammarCartridge` specializes Lark per turn.
     #[must_use]
     pub fn with_mode_grammar(mut self, mode: Mode, grammar: GrammarCartridgeSpec) -> Self {
         self.mode_grammar = if grammar.is_constrained() {
@@ -314,5 +321,17 @@ impl HostSpan {
             None
         };
         self
+    }
+
+    /// Return whether this [`HostSpan`] embeds a fixed grammar directly into `mode_grammars`
+    /// ([`SpanGrammarSource::StaticEmbeddedManifest`]) or defers to a turn-time
+    /// [`portia_core::PayloadGrammarAutomaton`] ([`SpanGrammarSource::TurnStatefulAutomaton`]).
+    #[must_use]
+    pub const fn grammar_source(&self) -> SpanGrammarSource {
+        if self.mode_grammar.is_some() {
+            SpanGrammarSource::StaticEmbeddedManifest
+        } else {
+            SpanGrammarSource::TurnStatefulAutomaton
+        }
     }
 }

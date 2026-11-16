@@ -1,6 +1,19 @@
-# Algebraic Rust eDSLs, 6-Organ `Circuit` Algebra, & Hylomorphic Compilation
+# Two-Stage `SpanCartridge` Architecture, 6-Organ `Circuit` Algebra, & Hylomorphic Compilation
 
 > Back to **[`README.md`](../README.md)** · See also: **[`docs/HOW_IT_WORKS.md`](HOW_IT_WORKS.md)** · **[`docs/EVAL_APPENDIX.md`](EVAL_APPENDIX.md)** · **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](ARCHITECTURE_AND_EXPLOITS.md)** · **[`docs/VISION.md`](VISION.md)**
+
+---
+
+## 0. Why Two Stages Instead of One Monolithic DSL (`Compile-Time Circuit ⋉ Turn-Time Automaton`)
+
+A [`SpanCartridge`](../crates/portia-core/src/relay/wire_spec.rs) pairs continuous residual-stream steering (`ΔW` slots) with discrete BPE logit masking (`llguidance` Lark / `LiteralSet`). Those two halves share **one** vocabulary and phase-addressing spine in [`portia-core`](../crates/portia-core/src/lib.rs)—[`Mode`](../crates/portia-core/src/lib.rs), [`RouteTag`](../crates/portia-core/src/lib.rs), [`CartridgeBank`](../crates/portia-core/src/mount_policy.rs) (`OrientTrunk`, `ModePlan(m)`, `ModePayload(m)`, `PrefillSegment(s)`), [`LayerIndex`](../crates/portia-core/src/slot_types.rs), [`TokenId`](../crates/portia-core/src/slot_types.rs), and [`SpanGrammarSource`](../crates/portia-core/src/relay/wire_spec.rs)—while staging compilation across **two distinct times**:
+
+| Stage | Authoring Surface | Output Artifact | When It Runs | Why It Lives at This Stage |
+| :--- | :--- | :--- | :--- | :--- |
+| **Stage 1 — Continuous Weight Space (`H > 0`)** | [`portia_compiler::ir::Circuit`](../crates/portia-compiler/src/ir/mod.rs) (`Locus` / `Axis` $\to$ `Organ` $\to$ `HostSpan`) | `WireCartridgeManifestJson` (`bf16` `(w_gate, w_up, w_down)` slot banks) | **Once per base checkpoint** (`CompileTime`: `0.8B`, `2B`, `4B`, `9B`) | **Schema-agnostic:** semantic routing (`OrientTrunk`), concise single-sentence planning (`ModePlan`), and DML verb/close-tag commitment (`ModePayload`) depend on model geometry, *not* table names—so one compiled cartridge works on **any** SQLite/Postgres/MySQL database with zero per-DB weight compilation. |
+| **Stage 2 — Discrete Token Boundary (`H = 0`)** | [`PayloadGrammarAutomaton`](../crates/portia-core/src/relay/wire_spec.rs) + [`portable_sql_expr_core.lark`](../grammars/portable_sql_expr_core.lark) (e.g. [`EpistemicSqlGrammarCartridge`](../crates/portia-sql/src/grammar_trie/cartridge/automaton.rs)) | [`GrammarCartridgeSpec`](../crates/portia-core/src/relay/wire_spec.rs) (`toktrie` BPE bitmask) | **Every turn (`< 2 ms` `TurnTime`)** — or statically via `HostSpan::with_mode_grammar` ([`SpanGrammarSource`](../crates/portia-core/src/relay/wire_spec.rs)) | **Turn-stateful:** legal modes, discovered tables, and typed column partitions change *inside* a live session as `SHOW TABLES;`, `DESCRIBE <table>;`, and operator `--approve / --revise / --deny` breakpoints advance. |
+
+At runtime, [`RelayMachine`](../crates/portia-core/src/relay/machine.rs) welds Stage 1 and Stage 2 on the **exact same BPE token cursor** (`|ActivePen(t)| == 1`): opening `<sql>\n` simultaneously mounts `CartridgeBank::ModePayload(Read)` at Layer 22 and activates `Mode::Read`'s specialized Lark grammar at `lm_head`, and `\n</sql>` detaches both together (`0` context tokens consumed, `0` DeltaNet washout). Fusing both into a single static compile-time file would force Clarabel weight re-compilation every time a user pointed `portia-cli` at a new database.
 
 ---
 

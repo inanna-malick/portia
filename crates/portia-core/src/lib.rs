@@ -1,11 +1,19 @@
-//! `portia-core` — Canonical Wire Protocol, Single-Pen Automaton,
-//! & Hylomorphism Frame (`MappableFrame`).
+//! `portia-core` — Shared Vocabulary, Phase-Bank Spine, Single-Pen Automaton, & Hylomorphism Kernel.
 //!
-//! Enforces zero vocabulary drift across all crates:
-//! - One canonical 6-mode epistemic action vocabulary (`Mode`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`)
-//! - Exact Qwen3.5 BPE first-token IDs (`5140`, `18104`, `5574`, `37272`, `27604`, `13732`)
-//! - Canonical route tags (`RouteTag`: `<sql>` vs `<to_user>`)
-//! - Single-Pen handoff law (`|ActivePen(t)| == 1`: `HarnessPen(H=0) -> RouterPen -> PayloadPen`)
+//! ## Two-Stage `SpanCartridge` Architecture (`Compile-Time Circuit ⋉ Turn-Time Automaton`)
+//!
+//! Portia pairs continuous weight-space steering (`portia_compiler::ir::Circuit` $\to \Delta W$) with
+//! discrete BPE logit masking ([`PayloadGrammarAutomaton`] $\to$ [`GrammarCartridgeSpec`]) across one
+//! shared set of phase and coordinate newtypes:
+//! - **Shared Phase & Coordinate Spine:** [`Mode`], [`RouteTag`], [`CartridgeBank`], [`MountPolicy`],
+//!   [`PenOwner`], [`LayerIndex`], [`TokenId`], [`BaseIntermediateSize`], [`PhysicalSlotIndex`], and
+//!   [`LotlNormalizedWireChunk`].
+//! - **Why Two Stages ([`SpanGrammarSource`]):** Weight circuits (`ir::Circuit`) are compiled **once
+//!   per base checkpoint** (`CompileTime`) and remain **schema-agnostic** across any database, whereas
+//!   relational grammars (`EpistemicSqlGrammarCartridge`) evolve **per turn** (`TurnTime`, `< 2 ms`)
+//!   as `SHOW TABLES;` and `DESCRIBE <table>;` progressively unlock live [`TableSchema`]s.
+//!   At runtime, [`relay::RelayMachine`] mounts `CartridgeBank` slots and activates `GrammarCartridgeSpec`
+//!   masks on the exact same BPE token boundaries (`|ActivePen(t)| == 1`).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -31,7 +39,7 @@ pub use provenance::{
 pub use relay::{
     EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
     LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, PlannedTrunkStep,
-    SpanCartridge, UnconstrainedGrammarCartridge, WireModeLabel,
+    SpanCartridge, SpanGrammarSource, UnconstrainedGrammarCartridge, WireModeLabel,
 };
 pub use slot_types::{
     BaseIntermediateSize, LayerIndex, PhysicalSlotIndex, RelativeSlotOffset, TokenId,

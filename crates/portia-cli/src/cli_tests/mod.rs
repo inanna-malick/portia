@@ -118,7 +118,7 @@ pub(super) fn write_test_capture_json(path: &Path) {
                 obligation_id: format!("orient_{}", mode.as_str().to_ascii_lowercase()),
                 mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
                 expected_mode: Some(mode),
-                layer: 22,
+                layer: portia_core::LayerIndex::new(22),
                 slots: SlotRange::pair(m_idx),
                 positive_prompt_indices: pos,
                 negative_prompt_indices: neg,

@@ -64,9 +64,15 @@ pub(crate) fn populate_model_geometry_tables(
         .obligations
         .iter()
         .filter(|ob| is_orient_trunk(ob.mount.policy()))
-        .map(|ob| ob.layer)
+        .map(|ob| ob.layer.get())
         .max()
-        .unwrap_or_else(|| prep.obligations.iter().map(|ob| ob.layer).max().unwrap_or(22));
+        .unwrap_or_else(|| {
+            prep.obligations
+                .iter()
+                .map(|ob| ob.layer.get())
+                .max()
+                .unwrap_or(22)
+        });
 
     let mut geom = ModelGeometryTables {
         model_id: prep.model_family.clone(),

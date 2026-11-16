@@ -44,13 +44,9 @@ pub(crate) fn elaborate_circuit_and_geometry(
     let sibling_strata = sibling_strata_by_mount_layer(prep)?;
     let orient_modes = OrientTrunkModeSets::from_obligations(&prep.obligations);
 
-    let all_layers: BTreeSet<LayerIndex> = prep
-        .obligations
-        .iter()
-        .map(|ob| LayerIndex::new(ob.layer))
-        .collect();
+    let all_layers: BTreeSet<LayerIndex> = prep.obligations.iter().map(|ob| ob.layer).collect();
     let mut used_names = BTreeSet::new();
-    let mut wires_by_layer: BTreeMap<usize, Vec<Circuit>> = BTreeMap::new();
+    let mut wires_by_layer: BTreeMap<LayerIndex, Vec<Circuit>> = BTreeMap::new();
     let mut registry = CaptureRegistry::new();
     #[cfg(test)]
     let mut loci_by_rule = BTreeMap::new();
@@ -67,7 +63,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
             disamb
         };
 
-        let host_layer = LayerIndex::new(eff_ob.layer);
+        let host_layer = eff_ob.layer;
         let layer_acts = prep
             .capture
             .activations
@@ -292,7 +288,8 @@ pub(crate) fn elaborate_circuit_and_geometry(
                         .as_ref()
                         .and_then(|g| g.qk_layer_vectors.get(&host_layer))
                     {
-                        eff_ob.v_target = qk_spec.resolve_combined_direction(eff_ob.layer, d)?;
+                        eff_ob.v_target =
+                            qk_spec.resolve_combined_direction(eff_ob.layer.get(), d)?;
                     }
                 }
                 let unit_v = normalize_unit_vec(&eff_ob.v_target).ok_or_else(|| {
