@@ -6,7 +6,7 @@
 use crate::session::breakpoint::AskBreakpointView;
 pub use crate::session::workspace::redact_db_url_credentials;
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_core::{Mode, PenOwner, RouteTag};
 pub use portia_runtime::{
     CartridgeSelection, EpisodeMachine, MountedCartridgeState, SessionEvent, TurnCycleDetector,
 };
@@ -47,13 +47,6 @@ impl AsRef<str> for SessionId {
     fn as_ref(&self) -> &str {
         &self.0
     }
-}
-
-/// AoS forensic metadata recorded alongside each [`super::span_recorder::RecordedContextSpan`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct CapturedSpanSample {
-    pub phase_bank: CartridgeBank,
-    pub captured_norms: Vec<f64>,
 }
 
 /// CLI-level defaults passed to `portia-cli rpc`.

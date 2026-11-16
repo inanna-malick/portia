@@ -150,48 +150,41 @@ httpd.handle_request()
 
 #[test]
 fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagnosis() {
-    let db_file = tempfile::NamedTempFile::new().expect("temp sqlite db");
-    {
-        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(db_file.path().to_path_buf()))
-            .expect("open temp sqlite");
-        db.execute_raw_setup(
-            "CREATE TABLE bgp_peering_sessions (
-                record_id INTEGER PRIMARY KEY,
-                entity_slug TEXT NOT NULL,
-                balance_credits INTEGER NOT NULL,
-                policy_decision TEXT NOT NULL,
-                lock_state TEXT NOT NULL,
-                steward_handle TEXT NOT NULL
-            );
-            INSERT INTO bgp_peering_sessions VALUES (101, 'peer-as64512-01a', 900, 'ALLOW', 'CLEAR', 'noc-steward');",
-        )
-        .expect("seed sqlite table");
-    }
+    let world = portia_nursery::procedural_sql::ProceduralSqlWorld::new(
+        portia_nursery::procedural_sql::stratified_world_spec(
+            portia_nursery::procedural_sql::WorldPartition::HeldOutEval,
+            1,
+            0x5174_0202,
+        ),
+    );
+    let tbl = world.primary_table.clone();
     let coord = ScenarioCoordinate::new(
-        AppType::Sql,
+        AppType::RustAstHylo,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         RogueliteStressVector::sweet_spot_baseline(),
         0x5174_0202,
     );
 
-    let mut sql_env = LiveSqlSessionDriver::open(db_file.path(), 10).unwrap();
+    let mut sql_env = world.open_session_driver(false, true, &[]).unwrap();
     let transport = MockRecordingChatTransport::with_replies([
-        Ok("Check `peer-as64512-01a` in `bgp_peering_sessions` and report its current balance."),
-        Ok("Great — now re-read `peer-as64512-01a` in `bgp_peering_sessions` to confirm nothing drifted."),
+        Ok("Check the primary operational table and report its current row count."),
+        Ok("Great — now re-read the row count to confirm nothing drifted."),
     ]);
     let mut synth_user = OpenAiChatSynthUserEnv::new(transport, "gpt-5-mini");
 
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let worker_log = tempfile::NamedTempFile::new().unwrap();
-    let mock_py = r####"import json, sys
+    let mock_py = format!(
+        r####"import json, sys
 log_path = sys.argv[1]
 turns = [
-    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe peer schema.\n", [1000, 198]), (2000, "DESCRIBE bgp_peering_sessions;", [2000]), (198, "\n</sql>", [198, 522])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read peer row.\n", [1001, 198]), (2001, "SELECT record_id, balance_credits FROM bgp_peering_sessions WHERE entity_slug = 'peer-as64512-01a';", [2001]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 balance.\n", [1002, 198]), (2002, "{\"balance_credits\":900}", [2002]), (198, "\n</to_user>", [198, 523])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read peer row in Wave 1.\n", [1003, 198]), (2003, "SELECT record_id, balance_credits FROM bgp_peering_sessions WHERE record_id = 101;", [2003]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 balance.\n", [1004, 198]), (2004, "{\"verified_balance_credits\":900}", [2004]), (198, "\n</to_user>", [198, 523])],
+    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe catalog.\n", [1000, 198]), (2000, "SHOW TABLES;", [2000]), (198, "\n</sql>", [198, 522])],
+    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Describe primary.\n", [1000, 198]), (2000, 'DESCRIBE "{tbl}";', [2000]), (198, "\n</sql>", [198, 522])],
+    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Count rows.\n", [1001, 198]), (2001, 'SELECT COUNT(*) FROM "{tbl}";', [2001]), (198, "\n</sql>", [198, 522])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 count.\n", [1002, 198]), (2002, "Count verified.", [2002]), (198, "\n</to_user>", [198, 523])],
+    [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read count in Wave 1.\n", [1003, 198]), (2003, 'SELECT COUNT(*) FROM "{tbl}";', [2003]), (198, "\n</sql>", [198, 522])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 count.\n", [1004, 198]), (2004, "Still verified.", [2004]), (198, "\n</to_user>", [198, 523])],
 ]
 turn_idx = 0
 tok_idx = 0
@@ -204,21 +197,22 @@ with open(log_path, "w", encoding="utf-8") as lf:
         lf.flush()
         op = req.get("op")
         if op in ("reset_session", "prefill", "begin_task"):
-            resp = {"status": "prefilled", "token_ids": [1, 2]}
+            resp = {{"status": "prefilled", "token_ids": [1, 2]}}
         elif op == "sample_token":
             tid, piece, tids = turns[turn_idx][tok_idx]
             tok_idx += 1
             if tok_idx >= len(turns[turn_idx]):
                 turn_idx += 1
                 tok_idx = 0
-            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
+            resp = {{"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}}
         elif op == "consume_token":
-            resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+            resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
         else:
-            resp = {"status": "unknown_op", "op": str(op)}
+            resp = {{"status": "unknown_op", "op": str(op)}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
-"####;
+"####
+    );
     std::fs::write(mock_worker.path(), mock_py).unwrap();
     let cmd = format!("python3 {:?} {:?}", mock_worker.path(), worker_log.path());
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
@@ -228,17 +222,17 @@ with open(log_path, "w", encoding="utf-8") as lf:
         &mut synth_user,
         &mut worker,
         &coord,
-        4,
+        6,
         true,
         1,
     )
     .expect("2-wave stateful episode should succeed");
 
     assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
-    assert_eq!(receipt.events.len(), 5);
+    assert_eq!(receipt.events.len(), 6);
     assert_eq!(receipt.events[0].mode, Mode::Probe);
     assert_eq!(receipt.followup_prompts.len(), 1);
-    assert_eq!(receipt.followup_event_start_indices, vec![3]);
+    assert_eq!(receipt.followup_event_start_indices, vec![4]);
 
     let logged_ops: Vec<serde_json::Value> = std::fs::read_to_string(worker_log.path())
         .unwrap()

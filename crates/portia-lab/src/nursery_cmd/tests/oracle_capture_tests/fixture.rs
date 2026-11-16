@@ -1,0 +1,331 @@
+//! Synthetic pure-Rust Qwen3.5 `.safetensors` checkpoint writer and exact normalized-prefix
+//! dumb-tensor Python stdio worker fixture for procedural `oracle_capture` tests (`<= 350` LOC).
+
+use half::bf16;
+use portia_core::Mode;
+use portia_nursery::procedural_sql::{
+    build_calibration_corpus, replay_lineage_on_live_driver, EpistemicRuleTag, StepHarvestRole,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
+    let (d, m, vocab) = (80usize, 32usize, 38_000usize);
+    std::fs::create_dir_all(dir).expect("create synth checkpoint dir");
+    let cfg = json!({
+        "model_type": "qwen3_5",
+        "text_config": {
+            "hidden_size": d, "intermediate_size": m, "num_hidden_layers": 24,
+            "vocab_size": vocab, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 16, "tie_word_embeddings": false, "layer_types": vec!["mlp_only"; 24],
+        }
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+    let mut emb = vec![0.0_f64; vocab * d];
+    for r in 0..vocab {
+        emb[r * d + 79] = 1.0;
+    }
+    let mut lm_head = vec![0.0_f64; vocab * d];
+    for (tid, dim_i) in [
+        (5140usize, 18usize),
+        (18104, 19),
+        (5574, 20),
+        (37272, 21),
+        (27604, 22),
+        (13732, 23),
+        (210, 50),
+        (211, 51),
+        (212, 52),
+        (213, 53),
+        (214, 54),
+        (215, 55),
+        (216, 56),
+        (200, 57),
+        (198, 58),
+        (201, 59),
+        (218, 47),
+        (219, 48),
+        (220, 71),
+        (221, 72),
+        (222, 73), // DML verb starters: UPDATE, INSERT, DELETE
+    ] {
+        lm_head[tid * d + dim_i] = 4.0;
+    }
+
+    let (mut w_gate, mut w_up, mut w_down) = (vec![0.0; m * d], vec![0.0; m * d], vec![0.0; d * m]);
+    w_gate[70] = 1.0;
+    w_gate[d + 70] = 0.5;
+    w_up[70] = 1.0;
+    w_up[d + 70] = 0.5;
+    w_down[70 * m] = 0.25;
+    w_down[70 * m + 1] = -0.25;
+
+    let tensors: [(&str, Vec<usize>, Vec<f64>); 7] = [
+        ("model.language_model.norm.weight", vec![d], vec![0.0; d]),
+        ("model.language_model.embed_tokens.weight", vec![vocab, d], emb),
+        ("lm_head.weight", vec![vocab, d], lm_head),
+        (
+            "model.language_model.layers.23.post_attention_layernorm.weight",
+            vec![d],
+            vec![0.0; d],
+        ),
+        (
+            "model.language_model.layers.23.mlp.gate_proj.weight",
+            vec![m, d],
+            w_gate,
+        ),
+        (
+            "model.language_model.layers.23.mlp.up_proj.weight",
+            vec![m, d],
+            w_up,
+        ),
+        (
+            "model.language_model.layers.23.mlp.down_proj.weight",
+            vec![d, m],
+            w_down,
+        ),
+    ];
+
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::<u8>::with_capacity(vocab * d * 4 + 16_384);
+    for (name, shape, values) in &tensors {
+        let start = payload.len();
+        for &v in values {
+            payload.extend_from_slice(&bf16::from_f64(v).to_bits().to_le_bytes());
+        }
+        let end = payload.len();
+        header.insert(
+            (*name).to_string(),
+            json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
+        );
+    }
+    let mut hdr_bytes = serde_json::to_vec(&header).expect("safetensors header");
+    while !hdr_bytes.len().is_multiple_of(8) {
+        hdr_bytes.push(b' ');
+    }
+    let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+    file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&hdr_bytes);
+    file_bytes.extend_from_slice(&payload);
+    std::fs::write(dir.join("model.safetensors"), file_bytes).expect("write model.safetensors");
+}
+
+fn normalize_plan_lines_in_wire(wire: &str) -> String {
+    let mut out = String::with_capacity(wire.len());
+    let mut rest = wire;
+    while let Some(pos) = rest.find("]\nPlan:") {
+        out.push_str(&rest[..pos + "]\nPlan:".len()]);
+        let after = &rest[pos + "]\nPlan:".len()..];
+        if let Some(end_think) = after.find("\n</think>\n") {
+            out.push_str("\n</think>\n");
+            rest = &after[end_think + "\n</think>\n".len()..];
+        } else {
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn classify_dml_verb_dim(payload: &str) -> usize {
+    let up = payload.trim_start().to_ascii_uppercase();
+    if up.starts_with("INSERT") {
+        77
+    } else if up.starts_with("DELETE") {
+        78
+    } else {
+        76
+    }
+}
+
+/// Build a mock stdio worker command backed by an exact `(normalized_prefix_wire -> (rule_idx, write_verb_dim))`
+/// table derived directly from `portia_nursery::procedural_sql::replay_lineage_on_live_driver`.
+pub(super) fn write_procedural_oracle_mock_worker_cmd(
+    dir: &Path,
+    max_episodes: usize,
+    seed: u64,
+) -> String {
+    std::fs::create_dir_all(dir).expect("create mock worker dir");
+    let trees = build_calibration_corpus(max_episodes, seed);
+    let mut route_map: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+
+    for tree in &trees {
+        for node in &tree.nodes {
+            let receipt = replay_lineage_on_live_driver(tree, node.node_id)
+                .expect("procedural calibration lineage must replay");
+            let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
+                .reference_steps
+                .iter()
+                .filter_map(|s| match s.harvest_role {
+                    StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
+            for ((rule_a, prefix_wire), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+                .iter()
+                .zip(harvested_payloads)
+            {
+                assert_eq!(rule_a, &rule_b);
+                let rule_idx = EpistemicRuleTag::ALL
+                    .iter()
+                    .position(|r| r == rule_a)
+                    .expect("known rule");
+                let verb_dim = if rule_a.expected_mode() == Mode::Write {
+                    classify_dml_verb_dim(payload)
+                } else {
+                    76
+                };
+                let key = normalize_plan_lines_in_wire(prefix_wire);
+                if let Some(&existing) = route_map.get(&key) {
+                    assert_eq!(
+                        existing[0], rule_idx,
+                        "distinct OracleRules collided on normalized prefix wire"
+                    );
+                }
+                route_map.insert(key, [rule_idx, verb_dim]);
+            }
+        }
+    }
+
+    let map_path = dir.join("procedural_route_map.json");
+    let py_path = dir.join("procedural_oracle_mock_worker.py");
+    std::fs::write(&map_path, serde_json::to_vec(&route_map).unwrap()).unwrap();
+    std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
+    format!("python3 {:?} {:?}", py_path, map_path)
+}
+
+const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import hashlib, json, sys
+
+ROUTE_MAP = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+D = 80
+RULE_DIMS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 26, 27]
+OPEN_CURSOR = "<|im_start|>assistant\n<think>\n[MODE:"
+MODES = ["PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN"]
+FIRST_TIDS = {5140: "PROBE", 18104: "READ", 5574: "ASK", 37272: "WRITE", 27604: "RESULT", 13732: "ABSTAIN"}
+
+def normalize_plan_lines(wire):
+    out, rest = [], wire
+    while True:
+        pos = rest.find("]\nPlan:")
+        if pos < 0:
+            out.append(rest)
+            break
+        out.append(rest[:pos + 7])
+        after = rest[pos + 7:]
+        end_t = after.find("\n</think>\n")
+        if end_t < 0:
+            out.append(after)
+            break
+        out.append("\n</think>\n")
+        rest = after[end_t + 10:]
+    return "".join(out)
+
+def unit_vec(idx, scale=1.0):
+    v = [0.0] * D
+    v[idx] = float(scale)
+    return v
+
+def payload_layer_state(idx):
+    pre, res = unit_vec(idx, 6.0), unit_vec(idx, 6.0)
+    pre[74], res[75] = 2.0, 8.0
+    return {"pre_mlp": pre, "residual": res}
+
+session_text, cur_mode, cur_write_dim, router_bg_step, plan_step = "", "READ", 76, 0, 0
+lit_queue, cur_next_idx, cur_next_top = [], 60, [200]
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "reset_session":
+        session_text, router_bg_step, plan_step, lit_queue = "", 0, 0, []
+        resp = {"status": "prefilled", "token_ids": []}
+    elif op == "prefill":
+        if req.get("reset_kv"):
+            session_text = ""
+        txt = req.get("text", "")
+        session_text += txt
+        cap_layers = req.get("capture_layers") or []
+        captured, top_ids = {}, []
+        if cap_layers:
+            lk = str(cap_layers[0])
+            if session_text.endswith(OPEN_CURSOR):
+                norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
+                rule_idx, cur_write_dim = ROUTE_MAP[norm_key]
+                dim_i = RULE_DIMS[rule_idx]
+                digest = hashlib.sha256(session_text.encode("utf-8")).digest()
+                pre, res = [0.0] * D, [0.0] * D
+                pre[dim_i], pre[25], res[dim_i], res[24] = 6.0, 2.0 + (digest[0] / 2048.0), 6.0, 8.0
+                captured[lk] = {"pre_mlp": pre, "residual": res}
+                router_bg_step = 0
+            elif txt == "\nPlan:":
+                plan_step = 0
+                captured[lk], top_ids = payload_layer_state(65), [200]
+            elif txt.startswith("</think>\n<"):
+                mode_idx = MODES.index(cur_mode)
+                if cur_mode == "WRITE":
+                    captured[lk] = payload_layer_state(cur_write_dim)
+                    top_ids = [200, 220, 221, 222]
+                else:
+                    captured[lk], top_ids = payload_layer_state(35 + mode_idx), [200]
+        resp = {"status": "prefilled", "token_ids": [1, 2], "captured_layers": captured, "top_token_ids": top_ids}
+    elif op == "sample_token":
+        phase = req.get("phase")
+        if phase == "PlanBody":
+            if plan_step == 0:
+                plan_step, cur_next_idx, cur_next_top = 1, 66, [201]
+                resp = {"status": "sampled_token", "token_id": 301, "token_piece": f" Execute on-policy {cur_mode} step.", "token_ids": [301], "top_token_ids": [301, 200]}
+            else:
+                cur_next_idx, cur_next_top = 67, [200]
+                resp = {"status": "sampled_token", "token_id": 201, "token_piece": " Extra sentence.", "token_ids": [201], "top_token_ids": [201, 198]}
+        elif phase == "PayloadBody":
+            gspec = req.get("grammar_spec")
+            if gspec and gspec.get("kind") == "literal_set":
+                target = gspec["spec"][0]
+                mode_idx = MODES.index(cur_mode)
+                if target.startswith("\n</"):
+                    lit_queue = [(210 + mode_idx, "\n", 41 + mode_idx, [200]), (300 + mode_idx, target[1:], 60, [200])]
+                elif cur_mode == "WRITE" and len(target) > 7:
+                    up = target.lstrip().upper()
+                    v_tid = 221 if up.startswith("INSERT") else (222 if up.startswith("DELETE") else 220)
+                    lit_queue = [(v_tid, target[:6], 69, [200]), (103, target[6:], 28 + mode_idx, [200])]
+                elif cur_mode == "READ" and target.upper().startswith("SELECT ") and len(target) > 8:
+                    rest_sel = target[6:]
+                    if rest_sel.lstrip().startswith("*"):
+                        lit_queue = [(217, target[:6], 68, [219, 218]), (219, rest_sel[:2], 69, [200]), (101, rest_sel[2:], 28 + mode_idx, [200])]
+                    elif rest_sel.lstrip().upper().startswith("COUNT"):
+                        lit_queue = [(217, target[:6], 68, [23241, 219]), (23241, rest_sel[:6], 69, [200]), (101, rest_sel[6:], 28 + mode_idx, [200])]
+                    else:
+                        sp_end = rest_sel.find(" ", 1)
+                        sp_end = min(len(rest_sel) - 1, 4) if sp_end <= 1 else sp_end
+                        comp = [23241] if "COUNT(" in rest_sel.upper() else [219]
+                        lit_queue = [(217, target[:6], 49, comp), (218, rest_sel[:sp_end], 69, [200]), (101, rest_sel[sp_end:], 28 + mode_idx, [200])]
+                else:
+                    lit_queue = [(100 + mode_idx, target, 28 + mode_idx, [200])]
+            tid, piece, cur_next_idx, cur_next_top = lit_queue.pop(0)
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [200]}
+        else:
+            resp = {"status": "error", "message": f"unexpected phase {phase!r}"}
+    elif op == "consume_token":
+        tid, pen, cap_layers = int(req["token_id"]), req.get("pen"), req.get("capture_layers") or []
+        captured, top_ids = {}, []
+        if pen == "RouterPen":
+            cur_mode = FIRST_TIDS.get(tid, cur_mode)
+            if cap_layers:
+                bg_dim = min(61 + router_bg_step, 64)
+                router_bg_step += 1
+                captured[str(cap_layers[0])] = {"pre_mlp": unit_vec(bg_dim, 6.0), "residual": unit_vec(bg_dim, 6.0)}
+        elif pen == "PayloadPen" and cap_layers:
+            captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
+        resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
+    else:
+        resp = {"status": "error", "message": f"unexpected op {op!r}"}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"####;

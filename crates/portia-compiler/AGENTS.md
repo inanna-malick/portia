@@ -1,0 +1,44 @@
+# `portia-compiler` — Agent Map (`crates/portia-compiler/AGENTS.md`)
+
+`portia-compiler` is Portia's pure-Rust gradient-free weight-space compiler (`faer` + `clarabel`). It lowers activation captures (`CompileCartridgeInputSpec` JSON + `.safetensors` matrix sidecars) and declarative `ir::Circuit` programs into `bf16` `SwiGLU`, `DeltaNet`, and `GQA` weight patches verified by post-`bf16` bisimulation.
+
+---
+
+## Module Map (`Define -> Measure -> Solve -> Link -> Verify`)
+
+- `src/ir/` — Declarative circuit DSL:
+  - `mod.rs`, `organ.rs`, `scope_types.rs` — `Circuit` (`then` / `>>`, `all` / `|`, `inhibits` / `&`, `subcone_union`, `mounted_on`), `HostSpan` (`HostSpan::to_span_cartridge`), 6-variant `Organ` (`ResidualRotation`, `SubmergedPointer`, `EpistemicStamp`, `EpistemicRead`, `DeltaNetControl`, `ReflexGateClamp`), `Locus`, `Axis`, `KeySpanLocus`.
+  - `handles/`, `bus/`, `gqa/`, `regalloc/`, `capture_plan.rs` — Symbol tables, epistemic bus plans, and `so(d)` slot register allocation (`allocate_neural_registers`).
+- `src/numerics/` — Linear algebra & checkpoint geometry:
+  - `mod.rs`, `subspace.rs`, `sod.rs`, `stratify.rs` — `StateMatrix`, `OrthonormalSubspace` (`faer` SVD), `SubmergedFiberFrame` (`SO(d)` chordal rotation `rotate_chordal_submerged` + 1-ULP `bf16` nullspace polish `quantize_and_polish_bf16_nullspace`), and class-balanced prototype compression (`stratify.rs`).
+  - `activation_sidecar.rs` — Zero-copy `memmap2` `.safetensors` reader/writer (`geometry.*` 2D matrices stored in binary `.safetensors` sidecars so JSON specs stay `< 500 KB`).
+  - `checkpoint/` — HuggingFace `.safetensors` shard discovery, `Qwen35CheckpointConfig`, `RMSNorm` `1 + w` scaling, and `extract_compiler_weight_geometry_from_checkpoint`.
+  - `eval/` — Exact Rust reference evaluators for `Qwen35GatedDeltaNetLayer` and `Qwen35GqaEvalBlock` (with partial RoPE).
+- `src/discovery/` — Contextual-secant anti-echo suppressor (`discover_and_project_anti_echo`), `gqa_bus` codebook pullback, and `epistemic` 4-axis projections.
+- `src/solvers/` — Conic interior-point & analytic solvers (`V2SolverConfig`):
+  - `conic/` — `Clarabel` quadratic/second-order cone solver (`qp.rs`), two-sided active-set KKT cutting-plane loop (`active_set.rs`), row-space `w = Uz` subspace reduction (`subspace.rs`), and class-balanced row budgets (`scale.rs`).
+  - `swiglu/` — Coupled 2-slot `SwiGLU` Stiefel pairs (`compile_coupled_ternary_pair` in `ternary.rs`, `separable.rs`, `polarity.rs`) and `pub(crate)` **two-tier same-mode sub-cone solver (`sibling_subcones.rs`)** invoked via `V2SolverConfig::same_mode_sibling_rows` so co-mounted unimodal diodes on `OrientTrunk` (`R0..R10`) reverse-bias disjoint sibling rules (`neg_bound = g_neg_ceiling - bf16_neg_pad`, preventing `-1.28` `SiLU`-trough cancellation and `> pi/2` double-firing).
+  - `deltanet/`, `mlp/` — `DeltaNet` decay/write-shield gate scrubbers and `ReflexGateClamp` (`control.rs`, `audit.rs`).
+- `src/phase_mmu/` — 4-color `ASID` phase MMU packing disjoint runtime banks into minimal physical slots.
+- `src/lowering/` — `CaptureRegistry`, Lie-algebra `so(d)` coalescer (`extract/`), post-`bf16` organ audits (`audit/`), and live linker entrypoints **`compile_circuit`** (`lowering/mod.rs:310`, used by `cartridge_compile`) and **`compile_scoped_circuit`** (`lowering/mod.rs:320`, used by `portia-garak`), plus `compile_circuit_staged`.
+- `src/cartridge_compile/` — End-to-end JSON cartridge compilation (`compile_cartridge`, `compile_cartridge_command`, `compile_cartridge_for_tables`, and `pipeline::compile_cartridge_pipeline` over `CompileCartridgeInputSpec`):
+  - `input_specs/`, `prepare/` — Input DTOs, `sidecar_hydration.rs` (`memmap2` + IEEE-754 bit-exact matrix digest), and obligation preparation.
+  - `elaborate/` — Lowers `PipeSlotObligationSpec`s into `Circuit` (`OrientTrunk` unimodal sub-cones, `ModePlan`, `ModePayload`).
+  - `bisimulation/` — Post-`bf16` forward verification (`verify_wire_cartridge_bisimulation`, `decoded_mode_matches`, `coverage.rs`).
+  - `tests/` — 8 in-module unit suites (`bisimulation.rs`, `mode_union.rs`, `multiscale.rs`, `pipeline.rs`, `prepare_and_geometry.rs`, `scale.rs`, etc.), complemented by 18 integration suites in `crates/portia-compiler/tests/*_suite.rs` and `examples/compiler_dyno.rs`.
+- `src/wire/`, `src/error.rs`, `src/export_safetensors/`, `src/concolic/`, `src/model_identity/` — `WireCartridgeManifestJson`, `LayerMap`, `WireBisimulationReceipt`, `V2CompilerError`, `inspect_hf_config` + `safetensors-surgeon` exporter, `MAP-Elites` cliff explorer, and `WorkerLaunchOptions` / Python interpreter / `RuntimeProvenance` resolution.
+
+---
+
+## Trunk-Grafting Guidance & Invariants
+
+- **Threading a New `Organ` Requires 6 Coordinated Sites:** `Organ` + `required_slot_span` (`src/ir/organ.rs`) -> `allocate_neural_registers_with_kv_groups` (`src/ir/regalloc/mod.rs`) -> `compile_groups_parallel` (`src/lowering/mod.rs`) -> `PendingOrganAudit` (`src/lowering/audit/organ.rs`) -> receipt fields & `compute_acceptance` (`src/wire/mod.rs`, `src/wire/receipt.rs`) -> `bisimulation/coverage.rs`. Skipping the audit/receipt leg silently omits the organ from acceptance checks.
+- **Extend Sub-Cone / Polarity Behavior via `V2SolverConfig`:** `sibling_subcones` and `separable` are `pub(crate)`; callers configure sibling suppression through `V2SolverConfig::same_mode_sibling_rows` and gate/band fields on `V2SolverConfig::default()` (`src/solvers/mod.rs`), never hardcoded magic numbers or parallel solver files.
+- **Stratum & Mode Coupling:** `elaborate/on_cursor.rs` encodes rule strata at `STRATUM_POS_RULE_BASE = 200` vs. sibling strata `100 + 1 + mode` (supports `< 100` rules), and `CompileSessionMutability::READ_ONLY_MODES` (`src/cartridge_compile/mod.rs`) must move in lockstep with `portia_core::Mode::ALL`.
+- **Load-Bearing Module Re-Exports:** Downstream crates (`portia-garak`, `portia-nursery`, `portia-lab`) import `wire_layer`, `clarabel_ternary`, `safetensors_io`, and `deltanet_scrub` (pinned by `mod downstream_api_witness` in `src/lib.rs`).
+
+## Verification
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
+```

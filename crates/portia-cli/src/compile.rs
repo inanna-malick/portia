@@ -5,7 +5,7 @@ pub use portia_compiler::cartridge_compile::*;
 
 use anyhow::{bail, Result};
 use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_core::{Mode, TableSchema};
+use portia_core::TableSchema;
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 use std::path::Path;
 
@@ -27,15 +27,6 @@ fn discover_target_tables(db: Option<&Path>) -> Result<Option<Vec<TableSchema>>>
         .discover_schemas_metadata()
         .map(Some)
         .map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))
-}
-
-pub fn active_modes_for_compile_target(
-    db: Option<&Path>,
-    mutability: SessionMutability,
-) -> Result<Vec<Mode>> {
-    let _tables = discover_target_tables(db)?;
-    let mut_mode = CompileSessionMutability::from_read_only(mutability.is_read_only());
-    Ok(mut_mode.active_modes())
 }
 
 pub fn compile_cartridge_for_target(

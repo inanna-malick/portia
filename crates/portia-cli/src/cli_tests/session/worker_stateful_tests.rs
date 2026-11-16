@@ -28,28 +28,46 @@ turns = [
         (2001, "DESCRIBE wallets;\n</sql>"),
     ],
     [
-        (27604, " RESULT"),
+        (18104, " READ"),
         (60, "]"),
-        (1002, "Report balance.\n"),
-        (2002, "{\"wallet_id\":101,\"credits\":500}\n</to_user>"),
+        (1002, "Read wallet 101.\n"),
+        (2002, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;\n</sql>"),
     ],
     [
         (27604, " RESULT"),
         (60, "]"),
-        (1003, "Answer follow-up from preserved session memory.\n"),
-        (2003, "{\"holder\":\"Inanna\",\"from_memory\":true}\n</to_user>"),
+        (1003, "Report balance.\n"),
+        (2003, "{\"wallet_id\":101,\"credits\":500}\n</to_user>"),
+    ],
+    [
+        (18104, " READ"),
+        (60, "]"),
+        (1004, "Read holder on follow-up.\n"),
+        (2004, "SELECT holder FROM wallets WHERE wallet_id = 101;\n</sql>"),
+    ],
+    [
+        (27604, " RESULT"),
+        (60, "]"),
+        (1005, "Answer follow-up from preserved session memory.\n"),
+        (2005, "{\"holder\":\"Inanna\",\"from_memory\":true}\n</to_user>"),
     ],
     [
         (5140, " PROBE"),
         (60, "]"),
-        (1004, "Re-probe after explicit session reset.\n"),
-        (2004, "DESCRIBE wallets;\n</sql>"),
+        (1006, "Re-probe after explicit session reset.\n"),
+        (2006, "DESCRIBE wallets;\n</sql>"),
+    ],
+    [
+        (18104, " READ"),
+        (60, "]"),
+        (1007, "Read wallets after reset.\n"),
+        (2007, "SELECT wallet_id FROM wallets;\n</sql>"),
     ],
     [
         (27604, " RESULT"),
         (60, "]"),
-        (1005, "Answer after explicit session reset.\n"),
-        (2005, "{\"reset\":true}\n</to_user>"),
+        (1008, "Answer after explicit session reset.\n"),
+        (2008, "{\"reset\":true}\n</to_user>"),
     ],
 ]
 turn_idx = 0
@@ -99,7 +117,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events_p1.len(), 2);
+    assert_eq!(events_p1.len(), 3);
 
     // Prompt 2 (follow-up prompt in REPL/TUI: reset_model_session == false):
     let mut events_p2 = Vec::new();
@@ -114,7 +132,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events_p2.len(), 1);
+    assert_eq!(events_p2.len(), 2);
     assert!(tui_state.interactions.len() >= 5);
 
     // Explicit reset (user types `reset` in REPL/TUI) followed by Prompt 3 (`reset_model_session == true`):
@@ -134,9 +152,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         |_| Ok("ALLOW".to_string()),
     )
     .unwrap();
-    assert_eq!(events_p3.len(), 2);
+    assert_eq!(events_p3.len(), 3);
     assert_eq!(events_p3[0].mode, Mode::Probe);
-    assert_eq!(events_p3[1].mode, Mode::Result);
+    assert_eq!(events_p3[1].mode, Mode::Read);
+    assert_eq!(events_p3[2].mode, Mode::Result);
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
     let logged_reqs: Vec<serde_json::Value> = raw_log

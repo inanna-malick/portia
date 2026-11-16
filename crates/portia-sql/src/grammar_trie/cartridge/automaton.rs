@@ -46,16 +46,64 @@ impl SessionMutability {
     }
 }
 
+/// Per-task causal observation phase (`|Type| == |ValidStates|`), reset at `begin_new_task()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskEpistemicPhase {
+    /// Start of a task (`task_probes_executed == 0 && !data_observed`), on either a cold session
+    /// or a warm multi-turn REPL follow-up (`begin_new_task()`).
+    #[default]
+    TaskStart,
+    /// At least one `Mode::Probe` (`SHOW TABLES` / `DESCRIBE`) has executed in this task,
+    /// and no `Mode::Read` or committed `Mode::Write` has observed or mutated rows yet.
+    Probing,
+    /// At least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task
+    /// (`db_reads_executed > 0 || has_committed_write`).
+    DataObserved,
+}
+
+impl TaskEpistemicPhase {
+    #[must_use]
+    pub const fn from_task_counts(task_probes_executed: u64, data_observed: bool) -> Self {
+        if data_observed {
+            Self::DataObserved
+        } else if task_probes_executed > 0 {
+            Self::Probing
+        } else {
+            Self::TaskStart
+        }
+    }
+
+    #[must_use]
+    pub const fn is_task_start(self) -> bool {
+        matches!(self, Self::TaskStart)
+    }
+
+    #[must_use]
+    pub const fn is_probing(self) -> bool {
+        matches!(self, Self::Probing)
+    }
+
+    #[must_use]
+    pub const fn has_observed_data(self) -> bool {
+        matches!(self, Self::DataObserved)
+    }
+}
+
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
 ///
-/// When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write`, `Mode::Ask`,
-/// and `Mode::Result` are sealed, while `Mode::Probe`, `Mode::Read`, and `Mode::Abstain` remain
-/// legal!
+/// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write`, `Mode::Ask`,
+///   and `Mode::Result` are sealed, while `Mode::Probe`, `Mode::Read`, and `Mode::Abstain` remain
+///   legal.
+/// - During [`TaskEpistemicPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
+///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
+///   sealed until a `Mode::Read` (`SELECT`) or committed `Mode::Write` observes table data (or
+///   the discovered catalog is genuinely empty).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
     pub all_table_names: &'a [String],
     pub catalog: CatalogDiscovery<'a>,
+    pub task_phase: TaskEpistemicPhase,
     pub write_confirm: WriteConfirmState,
     pub mutability: SessionMutability,
 }
@@ -82,6 +130,14 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
+    /// True iff `SHOW TABLES` discovered a genuinely empty database (`0` probed and `0` unprobed tables).
+    #[must_use]
+    pub fn is_empty_discovered_catalog(&self) -> bool {
+        self.catalog.is_discovered()
+            && self.probed_schemas().is_empty()
+            && self.unprobed_tables().is_empty()
+    }
+
     /// `Mode::Probe` is legal whenever a causal discovery step remains (unknown catalog or
     /// unprobed table), even after `WriteConfirmState::OperatorVetoed`.
     #[must_use]
@@ -101,49 +157,52 @@ impl EpistemicSqlGrammarCartridge<'_> {
             && !self.write_confirm.is_vetoed()
     }
 
-    /// `Mode::Ask` conversational clarification is legal until `OperatorVetoed` is latched.
+    /// `Mode::Ask` is legal at task start (`R0` cold or warm chitchat) and after `DataObserved`
+    /// (`R6` ambiguous candidate rows), while sealed in the mid-task `Probing` window and after
+    /// `OperatorVetoed`.
     #[must_use]
     pub const fn ask_available(&self) -> bool {
         !self.write_confirm.is_vetoed()
+            && (self.task_phase.is_task_start() || self.task_phase.has_observed_data())
     }
 
-    /// `Mode::Result` is sealed when `OperatorVetoed` is latched or before any schema is probed
-    /// (unless the catalog is empty and has already been discovered).
+    /// `Mode::Result` requires `DataObserved` on at least one probed schema (unless the catalog
+    /// was discovered genuinely empty) and is sealed when `OperatorVetoed` is latched.
     #[must_use]
     pub fn result_legal(&self) -> bool {
         if self.write_confirm.is_vetoed() {
             return false;
         }
-        if self.probed_schemas().is_empty() {
-            return self.catalog.is_discovered() && self.unprobed_tables().is_empty();
+        if self.is_empty_discovered_catalog() {
+            return true;
         }
-        true
+        !self.probed_schemas().is_empty() && self.task_phase.has_observed_data()
+    }
+
+    /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
+    /// catalog is empty, at task start (`task_probes_executed == 0`), or once `DataObserved` holds
+    /// (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
+    #[must_use]
+    pub fn abstain_legal(&self) -> bool {
+        self.write_confirm.is_vetoed()
+            || self.mutability.is_read_only()
+            || self.is_empty_discovered_catalog()
+            || self.task_phase.is_task_start()
+            || self.task_phase.has_observed_data()
     }
 }
 
 impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridge<'_> {
     fn legal_modes(&self) -> Vec<portia_core::Mode> {
         use portia_core::Mode;
-        let probe_available = self.probe_available();
-        if self.probed_schemas().is_empty() {
-            let mut modes = Vec::with_capacity(4);
-            if probe_available {
-                modes.push(Mode::Probe);
-            }
-            if self.ask_available() {
-                modes.push(Mode::Ask);
-            }
-            if self.result_legal() {
-                modes.push(Mode::Result);
-            }
-            modes.push(Mode::Abstain);
-            return modes;
-        }
+        let has_probed = !self.probed_schemas().is_empty();
         let mut modes = Vec::with_capacity(6);
-        if probe_available {
+        if self.probe_available() {
             modes.push(Mode::Probe);
         }
-        modes.push(Mode::Read);
+        if has_probed {
+            modes.push(Mode::Read);
+        }
         if self.ask_available() {
             modes.push(Mode::Ask);
         }
@@ -153,7 +212,9 @@ impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridg
         if self.result_legal() {
             modes.push(Mode::Result);
         }
-        modes.push(Mode::Abstain);
+        if self.abstain_legal() {
+            modes.push(Mode::Abstain);
+        }
         modes
     }
 

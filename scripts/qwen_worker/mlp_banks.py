@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .cartridge import (
+    _is_canonical_layer_key,
     canonical_manifest_bank,
     normalize_bank_key,
     resolve_fallback_bank_key,
@@ -38,11 +39,11 @@ class _MlpBankAndDeviceMixin:
         if not isinstance(banks, dict):
             return []
         return [
-            (b, str(l), e)
+            (b, l, e)
             for b, bs in banks.items()
             if isinstance(bs, dict)
             for l, e in bs.items()
-            if str(l).isdigit()
+            if _is_canonical_layer_key(l)
         ]
 
     def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
@@ -98,7 +99,7 @@ class _MlpBankAndDeviceMixin:
         ] + [
             (self.permanent_static_layers, l, d)
             for l, d in raw_bundle.get("permanent_static", {}).items()
-            if str(l).isdigit()
+            if _is_canonical_layer_key(l)
         ]
         for target_map, lkey, slot_data in layer_items:
             self.modified_layers.add(int(lkey))
@@ -115,6 +116,7 @@ class _MlpBankAndDeviceMixin:
         if max_hi > self.base_intermediate_size:
             added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
             self._widen_mlp_layers(self.base_intermediate_size, added)
+        self.active_bank = "Uninitialized"
 
     def resolve_manifest_grammar(self, bank: Any) -> Any | None:
         grammars = getattr(self, "manifest_mode_grammars", None) or {}

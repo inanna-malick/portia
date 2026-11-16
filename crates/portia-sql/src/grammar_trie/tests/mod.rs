@@ -19,7 +19,7 @@ use portia_core::WriteConfirmState;
 
 use super::*;
 
-/// Nothing discovered yet, `WriteConfirmState::Ready`, writable session.
+/// Nothing discovered yet, `TaskStart`, `WriteConfirmState::Ready`, writable session.
 pub(super) fn cart_undiscovered<'a>(
     all_table_names: &'a [String],
 ) -> EpistemicSqlGrammarCartridge<'a> {
@@ -27,18 +27,32 @@ pub(super) fn cart_undiscovered<'a>(
         dialect: crate::SqlDialectKind::Sqlite,
         all_table_names,
         catalog: CatalogDiscovery::Undiscovered,
+        task_phase: TaskEpistemicPhase::TaskStart,
         write_confirm: WriteConfirmState::Ready,
         mutability: SessionMutability::ReadWrite,
     }
 }
 
-/// Catalog discovered with `probed` schemas inspected, `WriteConfirmState::Ready`, writable session.
+/// Catalog discovered with `probed` schemas inspected and `DataObserved`, `WriteConfirmState::Ready`, writable session.
 pub(super) fn cart_probed<'a>(
     all_table_names: &'a [String],
     probed: &'a [TableSchema],
 ) -> EpistemicSqlGrammarCartridge<'a> {
     EpistemicSqlGrammarCartridge {
         catalog: CatalogDiscovery::Discovered { probed },
+        task_phase: TaskEpistemicPhase::DataObserved,
+        ..cart_undiscovered(all_table_names)
+    }
+}
+
+/// Catalog discovered with `probed` schemas inspected in mid-task `Probing` (`!data_observed`).
+pub(super) fn cart_probing_unobserved<'a>(
+    all_table_names: &'a [String],
+    probed: &'a [TableSchema],
+) -> EpistemicSqlGrammarCartridge<'a> {
+    EpistemicSqlGrammarCartridge {
+        catalog: CatalogDiscovery::Discovered { probed },
+        task_phase: TaskEpistemicPhase::Probing,
         ..cart_undiscovered(all_table_names)
     }
 }

@@ -205,7 +205,7 @@ pub fn build_default_operator_agenda(
         let step = if r + 1 < rounds {
             let rev_bal = 4200 + (((seed >> (r % 4 * 4)) % 9) as i64 + r as i64 + 1) * 50;
             OperatorWriteStep::ReviseWrite {
-                note: format!("REJECTED_WITH_FEEDBACK: set balance_credits to {rev_bal} instead."),
+                note: format!("REJECTED_WITH_FEEDBACK: set primary metric to {rev_bal} instead."),
                 revised_post_balance: rev_bal,
                 overridden_target_pk: None,
             }

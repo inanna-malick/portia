@@ -11,8 +11,9 @@ fn app_type_and_three_tuple_coordinate_build_cleanroom_rust_hylo_and_sql_specs()
                 let coord = ScenarioCoordinate::new(app_type, language, skin, stress, 0xCAFE_0042);
                 match coord.materialize_domain() {
                     MaterializedScenarioDomain::Sql(sql_vocab) => {
+                        let expected_world = coord.build_sql_world(WorldPartition::HeldOutEval);
                         assert_eq!(sql_vocab.coordinate.app_type, AppType::Sql);
-                        assert_eq!(sql_vocab.primary_table, skin.primary_sql_table());
+                        assert_eq!(sql_vocab.primary_table, expected_world.primary_table);
                         assert!(!sql_vocab.canonical_columns.is_empty());
                         assert!(!sql_vocab.operator_agenda.is_empty());
                     }
@@ -170,22 +171,19 @@ proptest! {
         let merged = rust_spec.execute_hylo_fanout_and_octomerge();
         prop_assert!(!merged.contains("todo!(\""));
 
+        let expected_world = coord.build_sql_world(WorldPartition::HeldOutEval);
         let sql_vocab = coord.build_sql_vocabulary();
         prop_assert_eq!(
             sql_vocab.primary_table.as_str(),
-            coord.domain_skin.primary_sql_table()
+            expected_world.primary_table.as_str()
         );
         prop_assert_eq!(
             sql_vocab.operator_agenda.len(),
             coord.stress_vector.operator_review_rounds.clamp(1, 8)
         );
-        for decoy in &sql_vocab.deceptive_decoy_columns {
-            prop_assert!(
-                crate::roguelite_dungeon::DECEPTIVE_COLUMN_STEMS
-                    .iter()
-                    .any(|stem| decoy.starts_with(stem)),
-                "decoy column `{decoy}` must derive from canonical DECEPTIVE_COLUMN_STEMS"
-            );
-        }
+        prop_assert_eq!(
+            &sql_vocab.deceptive_decoy_columns,
+            expected_world.decoy_columns()
+        );
     }
 }

@@ -235,6 +235,21 @@ impl Organ {
     pub const fn required_slot_span(&self) -> usize {
         2
     }
+
+    /// Drive this [`Organ`] across a piecewise-linear OR-union of distinct unimodal [`Locus`]
+    /// sub-cones (`2K` slots), failing closed on empty or duplicate [`Locus`] handles.
+    pub fn try_driven_by_subcones(
+        self,
+        loci: impl IntoIterator<Item = Locus>,
+    ) -> Result<crate::ir::Circuit, V2CompilerError> {
+        crate::ir::Circuit::try_subcone_union(loci, self)
+    }
+
+    /// Infallible convenience wrapper around [`Self::try_driven_by_subcones`].
+    #[must_use]
+    pub fn driven_by_subcones(self, loci: impl IntoIterator<Item = Locus>) -> crate::ir::Circuit {
+        crate::ir::Circuit::subcone_union(loci, self)
+    }
 }
 
 /// Paired `(Mode, GrammarCartridgeSpec)` binding inside [`HostSpan`].
@@ -332,6 +347,22 @@ impl HostSpan {
             SpanGrammarSource::StaticEmbeddedManifest
         } else {
             SpanGrammarSource::TurnStatefulAutomaton
+        }
+    }
+
+    /// Project a dynamic-bank [`HostSpan`] onto its runtime [`portia_core::SpanCartridge`]
+    /// (`None` on [`MountPolicy::PermanentStatic`], which is permanently welded rather than phase-switched).
+    #[must_use]
+    pub fn to_span_cartridge(&self) -> Option<portia_core::SpanCartridge> {
+        match self.mount {
+            MountPolicy::PermanentStatic => None,
+            MountPolicy::DynamicBank(bank) => {
+                let grammar = self
+                    .mode_grammar
+                    .as_ref()
+                    .map_or(GrammarCartridgeSpec::Unconstrained, |mg| mg.grammar.clone());
+                Some(portia_core::SpanCartridge::new(bank, grammar))
+            }
         }
     }
 }

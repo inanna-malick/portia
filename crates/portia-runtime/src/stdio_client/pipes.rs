@@ -274,6 +274,33 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
+    fn prefill_untraced(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        chunk: LotlNormalizedWireChunk,
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<PrefillOutcome> {
+        let req = WorkerRequest::Prefill {
+            bank,
+            pen,
+            text: chunk,
+            reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: Vec::new(),
+            capture_residual: false,
+        };
+        let resp = {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::Prefilled { token_ids, top_token_ids, .. } => {
+                Ok(PrefillOutcome { token_ids, captured_layers: LayerMap::new(), top_token_ids })
+            }
+            other => bail!("expected Prefilled response, got {other:?}"),
+        }
+    }
+
     fn sample_token(
         &mut self,
         bank: CartridgeBank,

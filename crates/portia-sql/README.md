@@ -94,6 +94,6 @@ cargo run --release -p portia-cli -- tui --db /tmp/demo_sql.sqlite
 cargo run --release -p portia-lab -- nursery --app sql --episodes 12 --model Qwen/Qwen3.5-0.8B-Base --oracle-capture-out /tmp/oracle_captures.json
 cargo run --release -p portia-cli -- compile --input-json /tmp/oracle_captures.json --out-json /tmp/recompiled_cartridge.json
 
-# 4. Run the composable multi-axis SQL evaluation matrix (`portia-lab sql-matrix`):
-cargo run --release -p portia-lab -- sql-matrix --self-check
+# 4. Run the unified procedural SQL scenario-tree self-check (`portia-lab nursery`):
+cargo run --release -p portia-lab -- nursery --self-check --episodes 8 --jobs 4
 ```

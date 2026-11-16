@@ -282,4 +282,81 @@ fn stdio_worker_enforces_8_mib_line_cap_timeout_stderr_tail_and_wire_helpers() {
     assert_eq!(unpatched_parts.len(), 1);
     assert_eq!(unpatched_parts[0].requested_bank, CartridgeBank::Base);
     assert_eq!(unpatched_parts[0].resolved_bank, CartridgeBank::Base);
+
+    // Verify `replay_wire_spans_into_worker` on empty root slice resets session/task state cleanly,
+    // and `StdioQwenWorkerClient` with `set_capture_layer` armed never leaks `<tool_response>` history
+    // prefills into `captured_layer_trace` during `drive_teacher_forced_or_on_policy_capture_turn`!
+    let mut empty_reset_worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    replay_wire_spans_into_worker(
+        &mut empty_reset_worker,
+        &[],
+        KvPrefillDisposition::ResetSessionKv,
+    )
+    .expect("empty reset replay");
+    assert_eq!(empty_reset_worker.ops, vec![RecordedOp::ResetSession]);
+
+    let mut empty_warm_worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    replay_wire_spans_into_worker(
+        &mut empty_warm_worker,
+        &[],
+        KvPrefillDisposition::PreserveStatefulSessionKv,
+    )
+    .expect("empty warm replay");
+    assert_eq!(empty_warm_worker.ops, vec![RecordedOp::ResetTaskState]);
+
+    let trace_guard_cmd = concat!(
+        "python3 -u -c 'import json, sys\n",
+        "for line in sys.stdin:\n",
+        "    req = json.loads(line)\n",
+        "    op = req.get(\"op\")\n",
+        "    cap = req.get(\"capture_layers\") or []\n",
+        "    layers = {str(l): {\"pre_mlp\": [1.0, 2.0]} for l in cap}\n",
+        "    if op in (\"reset_session\", \"begin_task\", \"reset_task_state\"):\n",
+        "        resp = {\"status\": \"prefilled\", \"token_ids\": []}\n",
+        "    elif op == \"prefill\":\n",
+        "        assert \"<tool_response>\" not in req.get(\"text\", \"\") or not cap, \"leaked capture on tool_response!\"\n",
+        "        resp = {\"status\": \"prefilled\", \"token_ids\": [10], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
+        "    elif op == \"consume_token\":\n",
+        "        resp = {\"status\": \"consumed_token\", \"token_ids\": [req[\"token_id\"]], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
+        "    else:\n",
+        "        resp = {\"status\": \"sampled_token\", \"token_id\": 50, \"token_piece\": \"x\", \"token_ids\": [50], \"top_token_ids\": [50, 51]}\n",
+        "    sys.stdout.write(json.dumps(resp) + \"\\n\"); sys.stdout.flush()\n'"
+    );
+    let mut live_client =
+        StdioQwenWorkerClient::spawn_shell(trace_guard_cmd).expect("spawn trace guard worker");
+    live_client.set_capture_layer(Some(22));
+    let multi_turn_hist = [
+        CalibrationHistoryEntry::UserPrompt("Check t.".into()),
+        CalibrationHistoryEntry::AssistantTurn {
+            mode: Mode::Probe,
+            plan: "Probe.".into(),
+            payload: "SHOW TABLES;".into(),
+        },
+        CalibrationHistoryEntry::ToolObs(
+            portia_runtime::ObservationWireChunk::from_tool_response_json(
+                Mode::Probe,
+                "{\"tables\":[\"t\"]}",
+            ),
+        ),
+    ];
+    let _ = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut live_client,
+        1,
+        &multi_turn_hist,
+        Mode::Read,
+        CalibrationPlanMode::TeacherForced {
+            plan_line: "Read t.".into(),
+            plan_tokens: vec![(301, " Read t.".into()), (TOKEN_NEWLINE, "\n".into())],
+        },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens: vec![(401, "SELECT 1;".into())],
+            close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
+        },
+        &CaptureRequest::pre_mlp([22]),
+    )
+    .expect("live client turn-local capture");
+    // Exact turn-local trace count:
+    // 1 (`[MODE:`) + 2 (`" READ"`, `"]"`) + 1 (`\nPlan:`) + 2 (plan tokens) + 1 (`</think>\n<sql>\n`) + 3 (body + close) = 10!
+    // Zero earlier-turn UserPrompt / AssistantTurn / `<tool_response>` / `<|im_end|>` rows!
+    assert_eq!(live_client.take_captured_layer_trace().len(), 10);
 }

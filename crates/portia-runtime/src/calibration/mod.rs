@@ -40,12 +40,11 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
 ) -> Result<CalibrationTurnCapture> {
     validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
-    let no_capture = CaptureRequest::none();
     worker.reset_session()?;
 
     // 1. Prefill typed history directly via `partition_user_prompt_prefill_spans`,
-    //    `emit_replay_spans_for_turn`, and `ObservationWireChunk` (0 string rescanning!), then
-    //    `[MODE:` under `OrientTrunk` WITH capture!
+    //    `emit_replay_spans_for_turn`, and `ObservationWireChunk` (0 string rescanning, 0 capture!),
+    //    then `[MODE:` under `OrientTrunk` WITH capture!
     let mut prefix_wire = String::new();
     let mut cur_disp = KvPrefillDisposition::ResetSessionKv;
     let mut hist_turn_idx = 0usize;
@@ -54,12 +53,11 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
             CalibrationHistoryEntry::UserPrompt(prompt) => {
                 for seg in partition_user_prompt_prefill_spans(prompt, cur_disp, &policy) {
                     prefix_wire.push_str(&seg.text);
-                    worker.prefill(
+                    worker.prefill_untraced(
                         seg.resolved_bank,
                         PenOwner::HarnessPen,
                         seg.chunk,
                         seg.kv_disposition,
-                        &no_capture,
                     )?;
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
@@ -74,12 +72,11 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
                 hist_turn_idx += 1;
                 for span in spans {
                     prefix_wire.push_str(&span.text);
-                    worker.prefill(
+                    worker.prefill_untraced(
                         span.resolved_bank,
                         span.pen,
                         span.to_lotl_chunk(),
                         cur_disp,
-                        &no_capture,
                     )?;
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
@@ -88,12 +85,11 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
                 prefix_wire.push_str(obs_chunk.as_str());
                 let res_bank =
                     policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-                worker.prefill(
+                worker.prefill_untraced(
                     res_bank,
                     PenOwner::HarnessPen,
                     obs_chunk.clone().into_lotl(),
                     cur_disp,
-                    &no_capture,
                 )?;
                 cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
             }
@@ -134,7 +130,7 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         capture,
     )?;
     let mut span1_tids = plan_open.token_ids;
-    let (generated_plan_line, plan_rows) = step_calibration_plan(
+    let plan_outcome = step_calibration_plan(
         worker,
         oracle_mode,
         plan_res,
@@ -144,21 +140,31 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         plan_open.top_token_ids,
         &mut span1_tids,
     )?;
+    let generated_plan_line = plan_outcome.generated_plan_line;
+    let plan_rows = plan_outcome.plan_rows;
 
-    // 4. Prefill `</think>\n<{sql|to_user}>\n` under `ModePayload(oracle_mode)` WITH capture (pos 0 = `Opener`).
-    let route = oracle_mode.route_tag();
+    // 4. Prefill remaining `</think>\n<{sql|to_user}>\n` under `ModePayload(oracle_mode)` WITH capture (pos 0 = `Opener`).
     let payload_res = policy.resolve(CartridgeBank::ModePayload(oracle_mode));
-    let post_plan_text = format!("</think>\n{}\n", route.open_tag());
-    let post_plan_out = worker.prefill(
-        payload_res,
-        PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::normalize(&post_plan_text, Some(oracle_mode)),
-        KvPrefillDisposition::AppendIntraTurnKv,
-        capture,
-    )?;
-    let mut span2_tids = post_plan_out.token_ids;
-    let mut prev_layers = post_plan_out.captured_layers;
-    let mut prev_top_ids = post_plan_out.top_token_ids;
+    let (mut span2_tids, mut prev_layers, mut prev_top_ids) =
+        if plan_outcome.remaining_post_plan_framing.is_empty() {
+            (Vec::new(), plan_outcome.last_layers, plan_outcome.last_top_ids)
+        } else {
+            let post_plan_out = worker.prefill(
+                payload_res,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize(
+                    &plan_outcome.remaining_post_plan_framing,
+                    Some(oracle_mode),
+                ),
+                KvPrefillDisposition::AppendIntraTurnKv,
+                capture,
+            )?;
+            (
+                post_plan_out.token_ids,
+                post_plan_out.captured_layers,
+                post_plan_out.top_token_ids,
+            )
+        };
 
     // 5. Force payload body under `ModePayload(oracle_mode)` and `\n<close_tag>` detaching to `Base`!
     let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
@@ -188,14 +194,13 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         });
     }
 
-    // 6. Prefill `<|im_end|>\n` under `Base` to close the assistant turn cleanly.
+    // 6. Prefill `<|im_end|>\n` under `Base` to close the assistant turn cleanly without capture.
     let base_res = policy.resolve(CartridgeBank::Base);
-    let close_out = worker.prefill(
+    let close_out = worker.prefill_untraced(
         base_res,
         PenOwner::HarnessPen,
         LotlNormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
-        &no_capture,
     )?;
     let mut span3_tids = close_tag_tokens.span3_close_tids;
     span3_tids.extend(close_out.token_ids);

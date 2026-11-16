@@ -132,7 +132,11 @@ pub(crate) fn solve_with_exact_active_set(
     } else {
         0
     };
-    let max_subspace_rows = ((2 * d) / 3).saturating_sub(q_rank + n_nuis).max(96);
+    // At `d >= 1024`, `(2 * d) / 3` keeps active cuts inside `OrthonormalSubspace` reduction;
+    // at small `d` (`d = 32..512`, e.g. mini CPU self-check trunks with `1,920` off-cursor rows),
+    // full `d`-space solves have tiny primal dimension so a `640`-row floor prevents Round-1
+    // starvation (`64` seed + `28` cuts = `92` was aborting after 1 round at `.max(96)`).
+    let max_subspace_rows = ((2 * d) / 3).saturating_sub(q_rank + n_nuis).max(640);
 
     let get_pos_row = |idx: usize| -> &[f64] {
         if idx < n_base_on {
@@ -251,10 +255,13 @@ pub(crate) fn solve_with_exact_active_set(
         }
     }
 
-    // Only run full-matrix fallback when the full problem fits comfortably inside `2 * d`
-    // (preserving exact feasibility on synthetic dense tests without triggering `12,500 x d`
-    // scalar `qdldl` blowups on giant on-policy captures).
-    if n_total_on + n_neg <= 2 * d && extra_on_rows_q.is_empty() {
+    // Run full-matrix fallback whenever the problem fits inside `2 * d` OR total constraint
+    // nonzeros `(n_total_on + n_neg) * d <= 524_288` (preserving exact feasibility on small-`d`
+    // high-row-count captures such as `1,920 x 64` without triggering `12,500 x 2560` blowups).
+    let total_rows = n_total_on + n_neg;
+    if (total_rows <= 2 * d || total_rows.saturating_mul(d) <= 524_288)
+        && extra_on_rows_q.is_empty()
+    {
         return solve_single_conic_pass(
             rule_name,
             on_cursor_bf16,
@@ -274,4 +281,64 @@ pub(crate) fn solve_with_exact_active_set(
         max_neg_gate_bf16: f64::NAN,
         req_max_neg: config.g_neg_ceiling,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::numerics::{quantize_slice_bf16_f64, StateMatrix};
+    use crate::solvers::conic::qp::solve_conic_linear_vector;
+    use crate::solvers::V2SolverConfig;
+
+    #[test]
+    fn small_dim_d64_with_two_thousand_off_cursor_rows_converges_without_round1_starvation() {
+        let d = 64usize;
+        let mut on_rows = Vec::new();
+        for i in 0..4 {
+            let mut r = vec![0.0_f64; d];
+            r[0] = 3.0;
+            r[1 + i] = 1.5;
+            on_rows.push(r);
+        }
+        let mut neg_rows = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            let mut r = vec![0.0_f64; d];
+            // First 1800 rows negative on axis 0; tail 200 rows positive on axis 0 (`+6.0`) and
+            // separated on axis 5 (`-3.0`), ensuring initial centroid probe misses tail support
+            // vectors and requires multi-round cutting planes at `d = 64`.
+            if i < 1800 {
+                r[0] = -2.0;
+                r[8 + (i % 48)] = 1.2;
+            } else {
+                r[0] = 6.0;
+                r[5] = -3.0;
+                r[8 + (i % 48)] = 0.5;
+            }
+            neg_rows.push(r);
+        }
+        let on_bf16 = StateMatrix::from_rows("on64", &on_rows).unwrap().quantize_bf16();
+        let off_bf16 = StateMatrix::from_rows("off64", &neg_rows).unwrap().quantize_bf16();
+        let cfg = V2SolverConfig::default();
+        let neg_bound = cfg.g_neg_ceiling - cfg.bf16_neg_pad;
+        let w = solve_conic_linear_vector(
+            "d64_tail_2000",
+            &on_bf16,
+            &[cfg.g_pos_target; 4],
+            &[cfg.g_pos_band; 4],
+            Some((&off_bf16, neg_bound)),
+            None,
+            &cfg,
+        )
+        .expect("d=64 with 2000 off-cursor rows must converge");
+        let w_q = quantize_slice_bf16_f64(&w);
+        let max_gn = off_bf16
+            .matvec(&w_q)
+            .unwrap()
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_gn <= cfg.g_neg_ceiling + 1e-3,
+            "expected max_gn <= {}, got {max_gn}",
+            cfg.g_neg_ceiling
+        );
+    }
 }

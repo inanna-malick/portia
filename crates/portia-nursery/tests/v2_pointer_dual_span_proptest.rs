@@ -1,5 +1,6 @@
 //! Shrinkable `proptest` suite verifying Dual-Span (`OrientTrunk` + `ModePayload:Read`) `ASID`
-//! grounding and register disjointness across arbitrary `OpaqueGibberishDungeonSpec` worlds.
+//! grounding and register disjointness across arbitrary `QuotingStyle::OpaqueGibberish`
+//! `ProceduralSqlWorld` schemas.
 
 use portia_compiler::discovery::gqa_bus::{
     synthesize_epistemic_codebook, EpistemicAxis, GqaPointerLayer,
@@ -8,7 +9,10 @@ use portia_compiler::ir::regalloc::allocate_neural_registers;
 use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
-use portia_nursery::roguelite_dungeon::arb_opaque_gibberish_dungeon_spec;
+use portia_nursery::procedural_sql::{
+    arb_world_partition, PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle,
+    RelationalTopology, DOMAIN_COUNT_PER_PARTITION,
+};
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::v2_pointer_bridge::{
     build_dual_span_plan_and_sql_pointer_program, synthesize_fk_passthrough_query_delta,
@@ -92,18 +96,33 @@ proptest! {
 
     #[test]
     fn proptest_dual_span_plan_and_sql_asid_grounds_both_phases_and_respects_register_disjointness(
-        spec in arb_opaque_gibberish_dungeon_spec(),
+        partition in arb_world_partition(),
+        domain_idx in 0usize..DOMAIN_COUNT_PER_PARTITION,
+        cols in 6usize..=14usize,
+        decoys in 1usize..=4usize,
+        world_seed in any::<u64>(),
         seed in 0u64..100u64,
     ) {
-        let inst = spec.build().unwrap();
-        let conn = inst.open_connection().unwrap();
+        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+            partition,
+            domain_idx,
+            2,
+            cols,
+            decoys,
+            PkStorageKind::SingleIntegerPk,
+            QuotingStyle::OpaqueGibberish,
+            false,
+            RelationalTopology::TwoTableRestrict,
+            world_seed,
+        ));
+        let conn = world.open_in_memory().unwrap();
         let schema_graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
         let edge = schema_graph.foreign_keys[0].clone();
 
         let (gqa, q_wu) = build_realistic_gqa_fixture(seed);
         let d = gqa.hidden_dim;
         let cfg = SqlPointerBridgeConfig::qwen35_08b_l18_to_l19(vec![0, 1], vec![2, 3]);
-        let fk_deltas = BTreeMap::from([(edge, vec![0.25; gqa.passthrough_dim()])]);
+        let fk_deltas = BTreeMap::from([(edge.clone(), vec![0.25; gqa.passthrough_dim()])]);
 
         let (dual_prog, _) = build_dual_span_plan_and_sql_pointer_program(
             &schema_graph,
@@ -161,7 +180,7 @@ proptest! {
         prop_assert!(codebook.max_wv_leakage < 1e-12);
         prop_assert!(codebook.max_cross_axis_crosstalk < 1e-12);
 
-        let lex_dim = (seed as usize + inst.true_fk_col.bytes().map(usize::from).sum::<usize>()) % 24;
+        let lex_dim = (seed as usize + edge.child_col.bytes().map(usize::from).sum::<usize>()) % 24;
         let mut h_schema_fk = vec![0.0; d];
         h_schema_fk[lex_dim] = 5.0;
         h_schema_fk[58] = 2.6;

@@ -1,7 +1,7 @@
 //! Idiomatic `tokio` + `futures` pre-warmed worker pool and runtime execution helpers (`portia-lab`).
 //!
-//! Replaces bespoke `std::thread::scope` + multi-`Mutex` queues across `sql-matrix`, `wild-sql`,
-//! `oracle-capture`, and `synth_user` 3-stance sampling with:
+//! Replaces bespoke `std::thread::scope` + multi-`Mutex` queues across `nursery` scenario-tree
+//! evaluation, `oracle-capture` parallel harvesting, and `synth_user` 3-stance sampling with:
 //! 1. **Concurrent Pre-Warm Barrier ([`prewarm_workers`]):** Spawns all `0..jobs` worker slots in
 //!    parallel via [`tokio::task::spawn_blocking`] + [`futures::stream::StreamExt::buffered`] and
 //!    fails fast before any work item runs — preventing fast-booting slots from solo-draining the

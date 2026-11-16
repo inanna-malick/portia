@@ -36,7 +36,7 @@ Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside 
 <a id="2-gibberish-schema-pointer-tagging"></a>
 ## 2. Tagging Unused Attention Address Wires Fixes Gibberish Schemas (`0/40` $\to$ `39/40`)
 
-In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`opaque_gibberish.rs`](../crates/portia-nursery/src/roguelite_dungeon/opaque_gibberish.rs)).
+In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema.rs`](../crates/portia-nursery/src/procedural_sql/schema.rs)).
 
 Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/epistemic_bus.rs`](../crates/portia-compiler/src/ir/bus/mod.rs) & `ASID` MMU in [`phase_mmu.rs`](../crates/portia-compiler/src/phase_mmu/mod.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
 
@@ -76,7 +76,7 @@ Shipping pre-compiled Base cartridges across **`0.8B-Base`**, **`2B-Base`**, and
 
 - **What scales away with base-model width:** Vacuous `SELECT 1` projections vanish (`24.2% -> 3.2% -> 0.0%`); Cyrillic greedy `Plan:` loops on `0.8B-Base` disappear at `2B+` (`2/2` Russian, Spanish, and German multi-turn confirmation workflows completed); and `4B-Base` passes both multi-turn REPL suites (`2/2`) plus `11/12` held-out writes.
 - **What stays bounded by calibration coverage:** Phrasing variants absent from a given `oracle_capture` calibration set expose specific calibration-set gaps rather than trunk limits (see **[`crates/portia-sql/README.md`](../crates/portia-sql/README.md)**).
-- **Composable `sql-matrix` & `wild-sql` sweeps:** Run `portia-lab sql-matrix` (`8 languages × 6 query shapes / 10 DML traps × schema widths {2, 6, 12, 20}` + 5-wave REPL recovery) and `portia-lab wild-sql` (`24` messy real-world SQLite episodes: `WITHOUT ROWID` composite PKs, quoted reserved words, `NULL`/`COALESCE`/`REAL` drifts, `ON DELETE RESTRICT` joins) to generate multi-scale comparison JSONs across Base and post-trained checkpoints.
+- **Procedural branching `nursery` sweeps, `luna` natural-language rewriting, & counterfactual harvest:** Run `portia-lab nursery` (`--episodes N --branch-factor 3 --jobs 4`, optionally adding `--synth-user luna --coroner` to rewrite each `ScenarioBranchNode` into organic 8-language human requests while preserving exact shadow-SQLite `NodeOracleSpec` grading and `ForensicFailurePacket`s across schema widths up to `20` tables, `WITHOUT ROWID` composite PKs, ANSI-quoted reserved words, `NULL`/`COALESCE`/`REAL` aggregates, operator `Approve`/`Veto`/`Revise` breakpoints, SQL error repairs, and `ON DELETE RESTRICT` joins), or pass `--oracle-capture-out` to harvest 20-rule `OrientTrunk` calibration states directly from the disjoint `CalibrationTrain` scenario-tree.
 
 ---
 
@@ -132,7 +132,7 @@ cargo run --release -p portia-compiler --example compiler_dyno
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### B. Multi-Turn Multi-DB SQL Agent, `portia-lab sql-matrix`, & `nursery` Crèche
+### B. Multi-Turn Multi-DB SQL Agent & `portia-lab nursery` Branching Scenario-Tree
 ```bash
 uv sync --locked
 cargo build --release -p portia-cli -p portia-lab
@@ -144,10 +144,11 @@ cp examples/cloud_ops_production.sqlite /tmp/video_demo.sqlite
 ./target/release/portia-cli run --db /tmp/video_demo.sqlite --model 4b-base --ask-reply ALLOW \
   --prompt "Update incident 102 in bgp_incidents to set drop_rate_bps to 500."
 
-# Smoke-check or run the composable SQL scenario matrix, messy wild-SQL suite, & nursery crèche:
-./target/release/portia-lab sql-matrix --self-check
-./target/release/portia-lab wild-sql --self-check
-./target/release/portia-lab nursery --help
+# Verify the procedural counterfactual branching scenario-tree on CPU (`--self-check`), evaluate live worker pools (deterministic or `--synth-user luna` natural-language rewrites), or harvest calibration states:
+./target/release/portia-lab nursery --self-check --episodes 8 --branch-factor 3 --jobs 4
+./target/release/portia-lab nursery --model Qwen/Qwen3.5-2B-Base --episodes 8 --branch-factor 3 --jobs 4 --failures-jsonl /tmp/failures_2b.jsonl --out-json /tmp/nursery_2b.json
+./target/release/portia-lab nursery --model Qwen/Qwen3.5-2B-Base --episodes 4 --synth-user luna --luna-concurrency 8 --jobs 4 --coroner --failures-jsonl /tmp/luna_failures.jsonl --out-json /tmp/nursery_luna_2b.json
+./target/release/portia-lab nursery --model Qwen/Qwen3.5-0.8B-Base --episodes 12 --jobs 4 --oracle-capture-out /tmp/captures_08b.json
 ```
 
 ### C. Standalone `.safetensors` Export & Zero-Hook HuggingFace `transformers` Verification

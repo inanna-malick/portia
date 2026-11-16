@@ -9,7 +9,8 @@ use portia_core::{ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema};
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use super::keywords_and_idents::{
-    cast_type_rule_for_dialect, compile_schema_ident_terminal,
+    cast_type_rule_for_dialect, compile_alias_dot_prefix_terminal,
+    compile_non_reserved_identifier_terminal, compile_schema_ident_terminal,
 };
 use super::numeric_exprs::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
@@ -214,20 +215,19 @@ fn emit_per_table_write_dml_rules(
             TableInsertSpec::UntypedAnyColumns => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES \"(\" expr ( \",\" expr )* \")\" ( \",\" \"(\" expr ( \",\" expr )* \")\" )* | insert_select_stmt )"
+                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES \"(\" expr ( \",\" expr )* \")\" ( \",\" \"(\" expr ( \",\" expr )* \")\" )*"
                 );
             }
             TableInsertSpec::TypedColumns { col_term_name, col_term_def, positional_slots } => {
                 terminal_defs.push(col_term_def.clone());
                 let col_count = positional_slots.len();
-                let mut tail_branches = Vec::with_capacity(3);
+                let mut tail_branches = Vec::with_capacity(2);
                 if col_count <= MAX_POSITIONAL_INSERT_ARITY {
                     let full_slots: Vec<&str> =
                         positional_slots.iter().map(|s| s.lark_nonterminal()).collect();
                     let _ = writeln!(out, "tuple_full_t{i}\t: \"(\" {} \")\"", full_slots.join(" \",\" "));
                     tail_branches.push(format!("K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"));
                 }
-                tail_branches.push("insert_select_stmt".to_string());
                 tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
                 let _ = writeln!(out, "insert_t{i}\t: K_INSERT K_INTO {tbl} insert_tail_t{i}");
                 let _ = writeln!(out, "insert_tail_t{i}\t: {}", tail_branches.join(" | "));
@@ -262,7 +262,7 @@ fn emit_per_table_write_dml_rules(
         let expr_slots = vec!["expr"; n].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )* | insert_select_stmt"
+            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )*"
         );
         let _ = writeln!(out, "insert_tuple_{n}\t: \"(\" {expr_slots} \")\"");
     }
@@ -270,7 +270,7 @@ fn emit_per_table_write_dml_rules(
         let eight_slots = ["expr"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_9plus\t: K_VALUES insert_tuple_9plus ( \",\" insert_tuple_9plus )* | insert_select_stmt"
+            "insert_after_cols_9plus\t: K_VALUES insert_tuple_9plus ( \",\" insert_tuple_9plus )*"
         );
         let _ = writeln!(out, "insert_tuple_9plus\t: \"(\" {eight_slots} ( \",\" expr )+ \")\"");
     }
@@ -327,6 +327,8 @@ pub(super) fn assemble_specialized_portable_lark(
     emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition);
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK);
+    let _ = writeln!(out, "{}", compile_alias_dot_prefix_terminal(schemas));
+    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal());
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");
     }

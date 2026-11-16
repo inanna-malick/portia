@@ -102,6 +102,29 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker_mod.validate_bundle_tensors(conflicting, d_model=8, base_m=8, num_layers=4)
 
+        # Non-canonical layer keys ("00", "022", Unicode superscripts, whitespace) and aliased duplicate banks fail closed:
+        for bad_layer in ("00", "01", "+1", "-1", " 1", "1 ", "²", "1024"):
+            bad_bundle = {
+                "model_id": "Qwen/Qwen3.5-0.8B-Base",
+                "base_intermediate_size": 8,
+                "widened_slots": 4,
+                "banks": {"OrientTrunk": {bad_layer: [_make_slot_entry(8, 9, 8)]}},
+            }
+            with self.assertRaises(ValueError, msg=f"expected bad layer key {bad_layer!r} to fail closed"):
+                worker_mod.validate_bundle_tensors(bad_bundle, d_model=8, base_m=8, num_layers=2048)
+
+        dup_bank_bundle = {
+            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+            "base_intermediate_size": 8,
+            "widened_slots": 4,
+            "banks": {
+                "ModePayload:Read": {"1": [_make_slot_entry(8, 9, 8)]},
+                "ModePayload:READ": {"2": [_make_slot_entry(8, 9, 8)]},
+            },
+        }
+        with self.assertRaises(ValueError):
+            worker_mod.validate_bundle_tensors(dup_bank_bundle, d_model=8, base_m=8, num_layers=4)
+
     def test_canonical_wire_banks_and_mode_plan_fallback_strictly_resolve_to_base(self) -> None:
         self.assertIsNone(worker_mod._canonicalize_mode_token("REPORT"))
         for canonical in (
@@ -319,6 +342,122 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
                 stderr_buf.getvalue(),
             )
             self.assertEqual(progress_events, [False, True, False])
+
+    def test_twenty_diode_orient_trunk_mode_plan_payload_bf16_bisimulation_parity_and_zero_base_leak(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        torch.manual_seed(42)
+        d_model, base_m, widened = 16, 32, 128
+
+        class Qwen35OnePlusNorm(torch.nn.Module):
+            def __init__(self, dim: int, eps: float = 1e-6) -> None:
+                super().__init__()
+                self.eps = eps
+                self.weight = torch.nn.Parameter(torch.linspace(-0.2, 0.3, dim, dtype=torch.bfloat16))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                xf = x.float()
+                normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+                return (normed * (1.0 + self.weight.float())).type_as(x)
+
+        class Qwen35SwiGluMlp(torch.nn.Module):
+            def __init__(self, d: int, m: int) -> None:
+                super().__init__()
+                self.intermediate_size = m
+                self.gate_proj = torch.nn.Linear(d, m, bias=False, dtype=torch.bfloat16)
+                self.up_proj = torch.nn.Linear(d, m, bias=False, dtype=torch.bfloat16)
+                self.down_proj = torch.nn.Linear(m, d, bias=False, dtype=torch.bfloat16)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+        class MiniLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.post_attention_layernorm = Qwen35OnePlusNorm(d_model)
+                self.mlp = Qwen35SwiGluMlp(d_model, base_m)
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                return h + self.mlp(self.post_attention_layernorm(h))
+
+        layer0 = MiniLayer()
+        h_in = (torch.randn(1, 3, d_model, dtype=torch.float32) * 4.0).to(torch.bfloat16)
+        with torch.no_grad():
+            unwidened_base_out = layer0(h_in).clone()
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.load_dtype = torch.bfloat16
+        eng.model = type("Wrap", (), {"model": type("Inner", (), {"layers": [layer0]})()})()
+        eng.d_model = d_model
+        eng.base_intermediate_size = base_m
+        eng.reserved_slots = 0
+        eng.extended_intermediate_size = base_m
+        eng.modified_layers, eng.cartridges, eng.permanent_static_layers, eng.manifest_mode_grammars = set(), {}, {}, {}
+        eng.active_bank = "Uninitialized"
+
+        def mk_bf16_pair(rel_lo: int, seed_scale: float) -> dict[str, object]:
+            wg = (torch.randn(2, d_model) * seed_scale).to(torch.bfloat16).float().tolist()
+            wu = (torch.randn(2, d_model) * seed_scale).to(torch.bfloat16).float().tolist()
+            wd = (torch.randn(d_model, 2) * seed_scale).to(torch.bfloat16).float().tolist()
+            return {"slot_lo": base_m + rel_lo, "slot_hi": base_m + rel_lo + 2, "w_gate": wg, "w_up": wu, "w_down": wd}
+
+        # 20 co-mounted `OrientTrunk` 2-slot diodes (`40` slots: `[0..40)`), plus `ModePlan:Read`,
+        # `ModePayload:Read` (at boundary `[126..128)`), and `Prefill:ToolObs`:
+        orient_entries = [mk_bf16_pair(2 * idx, 0.25) for idx in range(20)]
+        wg_cat = torch.tensor([r for e in orient_entries for r in e["w_gate"]], dtype=torch.bfloat16)  # type: ignore[attr-defined]
+        wu_cat = torch.tensor([r for e in orient_entries for r in e["w_up"]], dtype=torch.bfloat16)  # type: ignore[attr-defined]
+        wd_cat = torch.cat([torch.tensor(e["w_down"], dtype=torch.bfloat16) for e in orient_entries], dim=1)
+        plan_entry = mk_bf16_pair(40, 0.35)
+        payload_boundary_entry = mk_bf16_pair(126, 0.40)
+        prefill_entry = mk_bf16_pair(60, 0.20)
+        bundle = {
+            "model_id": "Qwen/Qwen3.5-0.8B-Base",
+            "base_intermediate_size": base_m,
+            "widened_slots": widened,
+            "banks": {
+                "OrientTrunk": {"0": orient_entries},
+                "ModePlan:Read": {"0": [plan_entry]},
+                "ModePayload:Read": {"0": [payload_boundary_entry]},
+                "Prefill:ToolObs": {"0": [prefill_entry]},
+            },
+        }
+        eng._load_and_widen_cartridge_bundle(bundle)
+        self.assertEqual(eng.extended_intermediate_size, base_m + widened)
+
+        # 1. `capture_layers_during` captures exact `(1 + weight)` RMSNorm `pre_mlp` and pre-RMSNorm `residual`:
+        eng._mount_bank("OrientTrunk")
+        with torch.no_grad():
+            orient_out, cap = eng.capture_layers_during([0], True, lambda: layer0(h_in))
+        obs_pre = torch.tensor(cap["0"]["pre_mlp"], dtype=torch.float32)
+        obs_res = torch.tensor(cap["0"]["residual"], dtype=torch.float32)
+        expected_res = h_in[0, -1, :].float()
+        expected_pre = layer0.post_attention_layernorm(h_in)[0, -1, :].float()
+        self.assertTrue(torch.equal(obs_res, expected_res))
+        self.assertTrue(torch.equal(obs_pre, expected_pre))
+
+        # 2. Exact `bf16` delta parity across all 20 co-mounted `OrientTrunk` slot-pairs (`40` slots):
+        x_last_bf16 = layer0.post_attention_layernorm(h_in)[0, -1, :]
+        act_cat = F.silu(F.linear(x_last_bf16, wg_cat)) * F.linear(x_last_bf16, wu_cat)
+        ref_dh = F.linear(act_cat, wd_cat)
+        actual_dh = (orient_out[0, -1, :] - unwidened_base_out[0, -1, :]).float()
+        self.assertTrue(torch.allclose(actual_dh, ref_dh.float(), atol=1e-2, rtol=1e-2))
+        self.assertGreater(float(actual_dh.norm().item()), 0.05)
+
+        # 3. `ModePlan:Read`, `Prefill:ToolObs`, and boundary `[126..128)` `ModePayload:Read` mount cleanly,
+        #    and detaching back to `"Base"` yields bit-exact `Δh == 0` vs un-widened base MLP!
+        for bname in ("ModePlan:Read", "Prefill:ToolObs", "ModePayload:Read"):
+            eng._mount_bank(bname)
+            with torch.no_grad():
+                b_out = layer0(h_in)
+            self.assertGreater(float((b_out - unwidened_base_out).abs().max().item()), 0.0)
+
+        eng._mount_bank("Base")
+        with torch.no_grad():
+            detached_out = layer0(h_in)
+        self.assertEqual(float((detached_out - unwidened_base_out).abs().max().item()), 0.0)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-//! Annotated episode wire spans (`EpisodeWireSpan` / `AnnotatedSpan` / `EpisodeSpanKind`).
+//! Annotated episode wire spans (`EpisodeWireSpan` / `EpisodeSpanKind`).
 
 use crate::stdio_client::CapturedLayerState;
 use portia_compiler::wire_layer::LayerMap;
@@ -55,9 +55,6 @@ pub struct EpisodeWireSpan {
     )]
     pub captured_layers: LayerMap<CapturedLayerState>,
 }
-
-/// Alias matching the Wave 7A architecture specification (`AnnotatedSpan`).
-pub type AnnotatedSpan = EpisodeWireSpan;
 
 impl EpisodeWireSpan {
     /// Normalize `self.text` into a [`LotlNormalizedWireChunk`] using `self.inferred_mode`.

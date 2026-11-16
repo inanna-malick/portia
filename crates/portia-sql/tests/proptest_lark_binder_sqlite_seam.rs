@@ -103,7 +103,7 @@ fn valid_write_case(profile: SchemaProfile, variant: usize, lit_n: u16) -> Strin
     match profile {
         SchemaProfile::GuardedMixed => match variant % 4 {
             0 => format!("INSERT INTO events (ev_id, acct_id, delta, note) VALUES ({}, 1, -{v}, 'O''Reilly');", 500 + v),
-            1 => format!("INSERT INTO events (ev_id, acct_id, delta, note) SELECT {}, acct_id, {v}, '' FROM accounts WHERE acct_id = 1;", 1000 + v),
+            1 => format!("INSERT INTO events (ev_id, acct_id, delta, note) VALUES ({}, 1, {v}, ''), ({}, 2, -{v}, NULL);", 1000 + v, 2000 + v),
             2 => format!("UPDATE accounts SET score = -{v}.5, label = 'O''Reilly' WHERE acct_id = 1;"),
             3 => "DELETE FROM events WHERE note IS NULL AND ev_id = 10;".to_string(),
             4.. => unreachable!(),

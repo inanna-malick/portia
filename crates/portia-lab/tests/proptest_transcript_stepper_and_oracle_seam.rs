@@ -64,7 +64,7 @@ fn build_observation_for_mode(
             versions,
             vec!["column_name".to_string(), "note".to_string()],
             vec![vec![
-                serde_json::json!("balance_credits"),
+                serde_json::json!("metric_value"),
                 serde_json::json!(cell_text),
             ]],
             WriteConfirmState::Ready,

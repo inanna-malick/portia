@@ -110,7 +110,13 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
         prop_assert_eq!(driver.write_confirm_state(), shadow.expected_write_confirm());
         prop_assert_eq!(driver.is_yolo(), shadow.yolo);
         prop_assert_eq!(driver.is_read_only(), shadow.read_only);
+        prop_assert_eq!(driver.task_probes_executed(), shadow.task_probes_executed);
+        prop_assert_eq!(driver.task_db_reads_executed(), shadow.task_reads_executed);
         prop_assert_eq!(driver.task_write_executed(), shadow.task_write_executed);
+        prop_assert_eq!(
+            driver.task_data_observed(),
+            shadow.task_reads_executed > 0 || shadow.task_write_executed
+        );
         prop_assert_eq!(driver.catalog_discovered(), shadow.catalog_discovered);
         prop_assert_eq!(driver.probed_table_names(), &shadow.probed_tables);
     }
@@ -129,6 +135,7 @@ fn step_single_op(
             let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
+            shadow.task_probes_executed += 1;
         }
         DriverTestOp::ProbeTableAccounts => {
             let obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
@@ -152,6 +159,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleRow101 failed: {:?}", obs.error);
+            shadow.task_reads_executed += 1;
         }
         DriverTestOp::ReadEmptyZeroRows => {
             let obs = driver.execute_turn(
@@ -160,6 +168,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok && obs.rows.is_empty(), "step {step_idx}: {obs:?}");
+            shadow.task_reads_executed += 1;
         }
         DriverTestOp::ReadMultiRow101And102 => {
             let obs = driver.execute_turn(
@@ -168,6 +177,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok && obs.rows.len() == 2, "step {step_idx}: {obs:?}");
+            shadow.task_reads_executed += 1;
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
             let obs = driver.execute_turn(
@@ -176,6 +186,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
+            shadow.task_reads_executed += 1;
         }
         DriverTestOp::AskClarifyQuestion => {
             let obs = driver.execute_turn(

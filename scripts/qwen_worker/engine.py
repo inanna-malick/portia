@@ -269,11 +269,18 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._utf8_incremental_decoder().reset()
         self.active_ll_matcher, self._active_grammar_span_key = None, None
 
+    def _clear_model_transient_state(self) -> None:
+        mdl = getattr(self, "model", None)
+        for obj in (mdl, getattr(mdl, "model", None)):
+            if obj is not None and hasattr(obj, "rope_deltas"):
+                obj.rope_deltas = None
+
     def reset_session(self) -> None:
         slot = self._current_slot()
         slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
         slot.session_token_ids.clear()
         slot.last_captured_layers.clear()
+        self._clear_model_transient_state()
         self.reset_task_execution_state()
         self._mount_bank("Base")
         self._release_accelerator_cache()
@@ -310,11 +317,22 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             return [float(v) for v in t.reshape(-1, t.shape[-1])[-1].detach().to("cpu", dtype=self.torch.float32).tolist()]
 
         def _make_hook(lid: int) -> Any:
-            def _hook(_mod: Any, inp: Any, out: Any) -> None:
+            def _hook(_mod: Any, inp: Any, *rest: Any) -> None:
+                if len(rest) == 2:
+                    kwargs, out = rest
+                else:
+                    kwargs, out = {}, rest[0]
                 x_out = out[0] if isinstance(out, tuple) else out
                 entry: dict[str, list[float]] = {"pre_mlp": _last_vec(x_out)}
                 if capture_residual:
-                    entry["residual"] = _last_vec(inp[0] if isinstance(inp, tuple) and inp else x_out)
+                    x_in = inp[0] if (isinstance(inp, tuple) and inp) else (
+                        kwargs.get("hidden_states", kwargs.get("x")) if isinstance(kwargs, dict) else None
+                    )
+                    if x_in is None:
+                        raise RuntimeError(
+                            f"post_attention_layernorm hook at layer {lid} observed no pre-RMSNorm input tensor"
+                        )
+                    entry["residual"] = _last_vec(x_in)
                 captured[str(lid)] = entry
 
             return _hook
@@ -323,7 +341,11 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             for lid in (int(r) for r in layers if 0 <= int(r) < len(model_layers)):
                 norm_mod = getattr(model_layers[lid], "post_attention_layernorm", None)
                 if norm_mod is not None and hasattr(norm_mod, "register_forward_hook"):
-                    handles.append(norm_mod.register_forward_hook(_make_hook(lid)))
+                    hook_fn = _make_hook(lid)
+                    try:
+                        handles.append(norm_mod.register_forward_hook(hook_fn, with_kwargs=True))
+                    except TypeError:
+                        handles.append(norm_mod.register_forward_hook(hook_fn))
             result = fn_call()
             self._last_captured_layers = dict(captured)
             return result, captured
@@ -383,8 +405,11 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._mount_bank(bank)
         if bool(reset_kv):
             slot = self._current_slot()
-            slot.past_key_values, slot.needs_kv_rebuild = None, False
+            slot.past_key_values, slot.last_logits, slot.needs_kv_rebuild = None, None, False
             slot.session_token_ids.clear()
+            slot.last_step_token_ids.clear()
+            slot.last_captured_layers.clear()
+            self._clear_model_transient_state()
         ids = [int(i) for i in self.tokenizer.encode(text, add_special_tokens=False)]
         if ids:
             self.session_token_ids.extend(ids)
@@ -442,6 +467,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         bank_key = normalize_bank_key(bank)
         is_new_span = (cur_span_key := (bank_key, str(phase))) != getattr(self, "_active_grammar_span_key", None)
         self._active_grammar_span_key = cur_span_key
+        if is_new_span:
+            self.active_ll_matcher = None
         if grammar_spec is not None and not _is_unconstrained_grammar_spec(grammar_spec):
             self.mount_grammar_cartridge(grammar_spec)
         elif str(phase) == "PayloadBody" and is_new_span and (mg := self.resolve_manifest_grammar(bank_key)) is not None:

@@ -142,6 +142,7 @@ fn force_literal_span<W: WorkerTransport + ?Sized>(
     prev_top_ids: &mut Vec<u32>,
 ) -> Result<ForcedSpanSteps> {
     let mut emitted = String::new();
+    let mut consecutive_empty_utf8_steps = 0usize;
     let (mut tokens, mut steps, mut first) = (Vec::new(), Vec::new(), true);
     while emitted.len() < target_text.len() {
         let gspec = first.then(|| {
@@ -149,8 +150,19 @@ fn force_literal_span<W: WorkerTransport + ?Sized>(
             GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(target_text.to_string(), std::iter::empty()))
         });
         let sampled = worker.sample_token(producer_bank, PenOwner::PayloadPen, RelayPhase::PayloadBody, None, gspec)?;
-        if sampled.token_piece.is_empty() || !target_text[emitted.len()..].starts_with(&sampled.token_piece) {
-            bail!("LiteralSet teacher-forcing drifted at {:?}: got {:?}", &target_text[emitted.len()..], sampled.token_piece);
+        if sampled.token_piece.is_empty() {
+            consecutive_empty_utf8_steps += 1;
+            if consecutive_empty_utf8_steps > 3 {
+                bail!(
+                    "LiteralSet teacher-forcing stalled with >3 consecutive empty UTF-8 token pieces at {:?}",
+                    &target_text[emitted.len()..]
+                );
+            }
+        } else {
+            consecutive_empty_utf8_steps = 0;
+            if !target_text[emitted.len()..].starts_with(&sampled.token_piece) {
+                bail!("LiteralSet teacher-forcing drifted at {:?}: got {:?}", &target_text[emitted.len()..], sampled.token_piece);
+            }
         }
         let top = if !prev_top_ids.is_empty() { prev_top_ids.as_slice() } else { sampled.top_token_ids.as_slice() };
         steps.push(ForcedStepRecord {

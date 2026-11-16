@@ -10,7 +10,7 @@ pub use replay::{
     fast_forward_turn_in_env, replay_wire_spans_into_worker,
 };
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
-pub use spans::{AnnotatedSpan, EpisodeSpanKind, EpisodeWireSpan};
+pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
 
 use anyhow::Result;
 use portia_core::relay::BankResolutionPolicy;

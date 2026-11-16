@@ -10,6 +10,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SIMPLE_BANKS = {"Base": "Base", "OrientTrunk": "OrientTrunk"}
 _CANONICAL_MODES = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
 _PREFILL_BANKS = {"Schema": "Prefill:Schema", "User": "Prefill:User", "ToolObs": "Prefill:ToolObs"}
+_MAX_WIRE_LAYER_INDEX = 1024
+
+
+def _is_canonical_layer_key(raw: Any) -> bool:
+    """Match Rust `portia_compiler::wire::layer::parse_canonical_layer_key` (`"0"` or `[1-9][0-9]*` in `0..1024`)."""
+    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
+        return False
+    if len(raw) > 1 and raw.startswith("0"):
+        return False
+    return 0 <= int(raw) < _MAX_WIRE_LAYER_INDEX
 
 
 def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
@@ -83,16 +93,27 @@ def validate_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, n
     if any(k in hdr and hdr[k] != d_model for k in ("hidden_dim", "d_model")):
         raise ValueError("Cartridge hidden_dim / d_model does not match model")
     bank_map, permanent = raw.get("banks", {}), raw.get("permanent_static", {})
+    mode_grammars = raw.get("mode_grammars")
     if not isinstance(bank_map, dict) or not isinstance(permanent, dict):
         raise ValueError("banks and permanent_static must be layer maps")
+    if mode_grammars is not None and not isinstance(mode_grammars, dict):
+        raise ValueError("mode_grammars must be an object when present")
+    seen_banks: set[str] = set()
+    bank_items: list[tuple[str, Any]] = []
+    for raw_bank_name, lmap in bank_map.items():
+        canon_bank = canonical_manifest_bank(raw_bank_name)
+        if canon_bank in seen_banks:
+            raise ValueError(f"Duplicate canonical bank key {canon_bank!r} in banks map")
+        seen_banks.add(canon_bank)
+        bank_items.append((canon_bank, lmap))
+    bank_items.append(("__permanent_static__", permanent))
     occupied: dict[tuple[str, int], set[int]] = {}
     entry_count = 0
-    bank_items = [(canonical_manifest_bank(n), lmap) for n, lmap in bank_map.items()] + [("__permanent_static__", permanent)]
     for bank, layers in bank_items:
         if not isinstance(layers, dict):
             raise ValueError(f"Cartridge bank {bank!r} must be a layer map")
         for layer, entries in layers.items():
-            if not str(layer).isdigit() or not 0 <= int(layer) < num_layers:
+            if not _is_canonical_layer_key(layer) or not 0 <= int(layer) < num_layers:
                 raise ValueError(f"Invalid layer {layer!r} for {num_layers} model layers")
             slots = occupied.setdefault((bank, int(layer)), set())
             for entry in entries if isinstance(entries, list) else [entries]:

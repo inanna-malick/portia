@@ -1,6 +1,5 @@
 //! Shared turn-decision coalgebra (`TurnDecisionSource`), running Pretrain-LOTL transcript
-//! framing (`NurseryTranscriptStepper`), and counterexample harvest helpers shared across
-//! `offline_sweep`, `live_sweep`, and `beam_tree` (`ΔConcepts < 0`).
+//! framing (`NurseryTranscriptStepper`), and counterexample harvest helpers for `offline_sweep`.
 
 use super::{HarvestedCounterexampleState, NURSERY_ALLOWED_MODES};
 use anyhow::Context as _;
@@ -108,8 +107,8 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
     }
 }
 
-/// Running Pretrain-LOTL transcript and byte/BPE budget accumulator shared by `SqlSteward` and
-/// `RustAstHylo` nursery episode loops.
+/// Running Pretrain-LOTL transcript and byte/BPE budget accumulator for `RustAstHylo`
+/// coordinate episode loops.
 #[derive(Debug, Clone)]
 pub struct NurseryTranscriptStepper {
     pub transcript: String,

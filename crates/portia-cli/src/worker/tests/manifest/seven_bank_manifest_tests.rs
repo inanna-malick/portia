@@ -48,10 +48,17 @@ turns = [
         (198, "\n</sql>", [198, 523]),
     ],
     [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1002, "Read docs rows.\n", [1002, 198]),
+        (2002, "SELECT id, body FROM docs;", [2002]),
+        (198, "\n</sql>", [198, 523]),
+    ],
+    [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
-        (1002, "Summarize docs.\n", [1002, 198]),
-        (2002, "{\"ok\":true}", [2002]),
+        (1003, "Summarize docs.\n", [1003, 198]),
+        (2003, "{\"ok\":true}", [2003]),
         (198, "\n</to_user>", [198, 523]),
     ],
 ]
@@ -147,13 +154,14 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .iter()
         .filter(|r| r["op"] == "sample_token" && r["phase"] == "PlanBody")
         .collect();
-    assert_eq!(plan_samples.len(), 2);
+    assert_eq!(plan_samples.len(), 3);
     assert_eq!(
         plan_samples[0]["bank"],
         serde_json::json!({"ModePlan": "Probe"})
     );
-    // Turn 1 (`RESULT`) omits `ModePlan:Result` in manifest -> falls back cleanly to `Base`!
+    // Turns 1 (`READ`) and 2 (`RESULT`) omit `ModePlan:*` in manifest -> fall back cleanly to `Base`!
     assert_eq!(plan_samples[1]["bank"], serde_json::json!("Base"));
+    assert_eq!(plan_samples[2]["bank"], serde_json::json!("Base"));
 
     let payload_samples: Vec<&serde_json::Value> = logged
         .iter()

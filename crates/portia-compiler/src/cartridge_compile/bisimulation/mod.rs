@@ -216,6 +216,7 @@ pub fn verify_wire_cartridge_bisimulation(
 
         for r in 0..pos_pre.nrows() {
             let x_row = pos_pre.row(r);
+            let h_row = pos_res.row(r);
             let (g1, g2, dh_pair) = evaluate_wire_entry_bf16(entry, x_row)?;
             min_positive_gate_pre_silu = min_positive_gate_pre_silu.min(g1.min(g2));
 
@@ -226,7 +227,7 @@ pub fn verify_wire_cartridge_bisimulation(
                 0.0
             };
 
-            let (delta_comp_tan, mut composed_cos) = eval_composed_tangential_push(
+            let (dh_comp, delta_comp_tan, mut composed_cos) = eval_composed_tangential_push(
                 target_entries,
                 co_mounted_configs[0].0,
                 x_row,
@@ -234,7 +235,7 @@ pub fn verify_wire_cartridge_bisimulation(
                 &u_tan,
             )?;
             for (extra_entries, _) in co_mounted_configs.iter().skip(1) {
-                let (_, bank_cos) = eval_composed_tangential_push(
+                let (_, _, bank_cos) = eval_composed_tangential_push(
                     target_entries,
                     extra_entries,
                     x_row,
@@ -259,6 +260,21 @@ pub fn verify_wire_cartridge_bisimulation(
                 &mut decode_checked,
                 &mut decode_matches,
             )?;
+            if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
+                && l2_norm(h_row) > 1e-9
+            {
+                let h_after_dot: f64 = h_row
+                    .iter()
+                    .zip(&dh_comp)
+                    .map(|(&h0, &dh)| h0 * (h0 + dh))
+                    .sum();
+                if h_after_dot <= 0.0 {
+                    bail!(
+                        "Obligation {} positive row {r} composed OrientTrunk output over-rotated residual past pi/2 (h0 · h_after = {h_after_dot:.4})",
+                        spec.obligation_id
+                    );
+                }
+            }
             positive_rows_checked += 1;
         }
 
@@ -282,6 +298,46 @@ pub fn verify_wire_cartridge_bisimulation(
                 }
             }
             negative_rows_checked += 1;
+        }
+
+        let same_mode_sib_indices = orient_modes.same_mode_sibling_indices(spec);
+        if !same_mode_sib_indices.is_empty() {
+            let sib_pre = StateMatrix::from_rows(
+                "same_mode_sib_pre",
+                &capture.extract_pre_mlp_rows(layer_idx, &same_mode_sib_indices)?,
+            )?
+            .quantize_bf16();
+            let g_hi_ceil = spec.gate_target + 0.55;
+            for (r, &sib_idx) in same_mode_sib_indices.iter().enumerate() {
+                let x_sib = sib_pre.row(r);
+                let (g1, g2, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
+                if g1 <= RAW_NEGATIVE_GATE_CEILING && g2 <= RAW_NEGATIVE_GATE_CEILING {
+                    max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(g1.max(g2));
+                    max_negative_swiglu_leak_l2 =
+                        max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
+                    negative_rows_checked += 1;
+                } else {
+                    if g1 < -0.15 || g2 < -0.15 {
+                        bail!(
+                            "Obligation {} co-mounted same-mode sibling row {sib_idx} fell into negative SiLU trough: gates=({g1:.3}, {g2:.3})",
+                            spec.obligation_id
+                        );
+                    }
+                    if g1 > g_hi_ceil || g2 > g_hi_ceil {
+                        bail!(
+                            "Obligation {} co-mounted same-mode sibling row {sib_idx} exceeded gate ceiling {g_hi_ceil:.3}: gates=({g1:.3}, {g2:.3})",
+                            spec.obligation_id
+                        );
+                    }
+                    let tan_push = dot_f64(&dh_sib, &u_tan);
+                    if tan_push < -0.02 {
+                        bail!(
+                            "Obligation {} co-mounted same-mode sibling row {sib_idx} produced reverse-sign tangential cancellation ({tan_push:.4})",
+                            spec.obligation_id
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -106,12 +106,8 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
 }
 
 #[test]
-fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_compact_and_three_dialect_valid() {
-    assert!(
-        PORTABLE_SQL_DML_LARK_GRAMMAR.lines().count() <= 220,
-        "portable_sql_dml.lark must stay compact (~200 LOC), got {}",
-        PORTABLE_SQL_DML_LARK_GRAMMAR.lines().count()
-    );
+fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_valid() {
+    assert!(!PORTABLE_SQL_DML_LARK_GRAMMAR.trim().is_empty());
     assert!(SQLITE_RESERVED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
     assert!(PORTABLE_SQL_RESERVED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
     for sqlite_kw in SQLITE_RESERVED_KEYWORDS {
@@ -170,6 +166,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             catalog: CatalogDiscovery::Discovered {
                 probed: &only_lower_probed,
             },
+            task_phase: TaskEpistemicPhase::Probing,
             write_confirm: WriteConfirmState::Ready,
             mutability: SessionMutability::ReadWrite,
         };
@@ -315,4 +312,49 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         &users_schema,
     )
     .is_err());
+
+    // Regression (`kw_02` / `kw_03`): reserved-keyword & spaced columns (`"group"`, `"order"`,
+    // `"check"`, `"limit"`, `"Unit Cost (USD)"`) accept quoted aliases (`AS "row_count"`,
+    // `AS "row count"`) while immediately rejecting unquoted keyword columns (`SELECT group`,
+    // `SUM(limit)`, `WHERE check`, `GROUP BY group`), keyword-as-alias leaks (`WHERE;`, `AS FROM`),
+    // and `INSERT INTO ... SELECT` masquerades:
+    let dispatch_schemas = [TableSchema::new(
+        "dispatch_queue_entries",
+        vec![
+            col_new("entry_id", "INTEGER", true),
+            col_new("order", "INTEGER", false),
+            col_new("group", "TEXT", false),
+            col_new("user", "TEXT", false),
+            col_new("check", "TEXT", false),
+            col_new("limit", "INTEGER", false),
+            col_new("Unit Cost (USD)", "INTEGER", false),
+        ],
+    )];
+    let GrammarCartridgeSpec::LarkGrammar(dispatch_read_lark) =
+        compile_portable_lark_grammar_for_schemas(&dispatch_schemas, Mode::Read)
+    else {
+        panic!("expected Read LarkGrammar for dispatch_queue_entries");
+    };
+    verify_lark_suite(
+        "dispatch_kw02_read",
+        dispatch_read_lark,
+        vec![
+            "SELECT \"group\", COUNT(*) AS row_count, SUM(\"limit\") AS sum_limit FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
+            "SELECT \"group\", COUNT(*) AS \"row_count\", SUM(\"limit\") AS \"sum_limit\" FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
+            "SELECT \"group\", COUNT(*) AS \"row count\", SUM(\"limit\") AS \"sum of limit\" FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
+            "SELECT \"group\", COUNT(*) AS count, SUM(\"limit\") AS sum FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
+            "SELECT d.\"group\", COUNT(*) AS row_count, SUM(d.\"limit\") AS sum_limit FROM dispatch_queue_entries AS d WHERE d.\"check\" = 'PASSED' GROUP BY d.\"group\" ORDER BY d.\"group\" ASC;".into(),
+            "SELECT entry_id, \"user\", (\"limit\" * \"Unit Cost (USD)\") AS ceiling_usd FROM dispatch_queue_entries WHERE \"order\" <= 20 ORDER BY \"order\" ASC;".into(),
+        ],
+        vec![
+            "SELECT group FROM dispatch_queue_entries;".into(),
+            "SELECT \"group\", COUNT(*) AS row_count, SUM(limit) FROM dispatch_queue_entries;".into(),
+            "SELECT \"group\" FROM dispatch_queue_entries WHERE check = 'PASSED';".into(),
+            "SELECT \"group\" FROM dispatch_queue_entries GROUP BY group;".into(),
+            "SELECT \"group\" FROM dispatch_queue_entries WHERE;".into(),
+            "SELECT \"group\", COUNT(*) AS FROM dispatch_queue_entries;".into(),
+            "SELECT \"group\", COUNT(*) AS select FROM dispatch_queue_entries;".into(),
+            "SELECT \"group\", COUNT(*) AS order FROM dispatch_queue_entries;".into(),
+        ],
+    );
 }

@@ -1,0 +1,40 @@
+# `portia-core` — Agent Map (`crates/portia-core/AGENTS.md`)
+
+`portia-core` is the zero-IO foundation crate defining Portia's shared domain vocabulary, phase-bank coordinates, provenance keys, BPE boundary healing, and the single-pen `RelayMachine` token-boundary automaton. Every other `portia-*` crate depends on `portia-core`; keep it small, deterministic, and free of database, network, or solver dependencies.
+
+---
+
+## Module Map
+
+- `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`), Qwen3.5 `[MODE:` first and continuation BPE token IDs (`qwen35_first_token_id`, `qwen35_continuation_token_ids`), `RouterSlotPair`, and `CoreProtocolError`.
+- `src/slot_types.rs` — Strongly-typed coordinate newtypes (`LayerIndex`, `TokenId`, `BaseIntermediateSize`, `RelativeSlotOffset`, `PhysicalSlotIndex`) preventing raw `usize` / `u32` mix-ups across compiler and runtime seams.
+- `src/mount_policy.rs` — `CartridgeBank` (`Base`, `OrientTrunk`, `ModePlan(Mode)`, `ModePayload(Mode)`, `PrefillSegment(PrefillSegmentKind)`), `MountPolicy`, `PenOwner` (`HarnessPen`, `RouterPen`, `PayloadPen`), `BankResolutionPolicy`, and persisted `WireBankKey` (`wire_key` / `from_wire_key`).
+- `src/domain/` — Shared database schema, scale-band, & confirmation types:
+  - `schema.rs`, `foreign_key.rs` — `TableSchema`, `ColumnSchema`, `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge`, `ForeignKeyDeleteRule`.
+  - `write_confirm.rs` — `WriteConfirmState { Ready, OperatorVetoed }` and `WriteConfirmReply { Approve, Veto, Revise(String) }`.
+  - `scale_bands.rs` — 4-band `BiasedScaleBand` (`SubSweetSpotFloor`, `TacticalSweetSpot`, `DeepDungeon`, `ExtremeBossFloor`), `NeedleDepthBand`, and `CollisionLocus` shared with `portia-nursery`.
+  - `benchmark_decoys.rs` — Quarantined decoy column classifiers (`ColumnAliasClass`, `matched_decoy_pattern`, `is_quarantined_decoy_column_name`) used strictly by evaluation/test oracles (never runtime `.lark` generation).
+- `src/relay/` — Single-pen turn framing & `SpanCartridge` seam (`8` files in `src/relay/` + `src/relay/tests/`):
+  - `mod.rs` — `TURN_OPEN_PREFILL` (`<|im_start|>assistant\n<think>\n[MODE:`), `POST_MODE_FRAMING`, `TURN_CLOSE_SUFFIX` (`<|im_end|>\n`), `PLAN_BODY_SINGLE_LINE_LARK`, and `format_assistant_turn_payload_framing`.
+  - `wire_spec.rs` — `GrammarCartridgeSpec` (`Unconstrained`, `LiteralSet`, `Regex`, `JsonSchema`, `LarkGrammar`), `PayloadGrammarAutomaton` trait, `SpanGrammarSource { TurnStatefulAutomaton, StaticEmbeddedManifest }`, `SpanCartridge`, and `LotlNormalizedWireChunk`.
+  - `types.rs` — `TypedTurnAction` (`ProbeSchema`, `ReadQuery`, `WriteMutation`, `AskUser`, `SubmitResult`, `AbstainTask`), `PenSpanRecord`, and `RelayStreamEvent`.
+  - `machine.rs`, `machine_steps.rs`, `typestate.rs`, `scanners.rs`, `plan_lark_tests.rs` — `RelayMachine` stepping `ModeLabel -> PlanBody -> PayloadBody -> Completed`, `verify_single_pen_schedule` DFA verifier, and balanced SQL/wire quote scanners (`is_verbatim_structured_span`).
+- `src/bpe.rs` — Qwen3.5 ChatML/delimiter BPE token constants plus straddled BPE boundary healing (`heal_delimiter_crossing`, `BoundaryHealSplit`, `heal_mode_label_buffer`, `is_valid_mode_label_prefix`).
+- `src/provenance.rs` — 4-axis `CheckpointCompatibilityKey` (`model-family`, `checkpoint-sha`, `tokenizer-sha`, `compute-dtype`), `ArtifactProvenanceRecord`, and `git_tree_digest`.
+- `src/hylo.rs` — Rose-tree unfold-then-fold combinators (`expand_and_collapse`, `try_expand_and_collapse`, `RoseFrame`, `RoseTree`, `FallibleFrame`) over `recursion`.
+
+---
+
+## Trunk-Grafting Guidance & Invariants
+
+- **Do not add I/O, `sqlx`, `clarabel`, or `tokio` to `portia-core`.** Note also that `src/relay/` already holds 8 `.rs` files; group into a submodule before adding new files there.
+- **Persisted `CartridgeBank::wire_key` Format (`src/mount_policy.rs`):** Shipped `artifacts/*.json` index banks by string keys (`"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Write"`). Renaming wire keys silently breaks artifact loading without a compile error.
+- **4-Site Phase -> Bank -> Pen Lockstep:** Any change to phase/bank/pen routing must update `active_pen` (`src/relay/machine.rs`), `active_requested_cartridge_bank` (`machine.rs`), `PenSpanRecord` (`src/relay/types.rs`), and the `verify_single_pen_schedule` DFA (`src/relay/typestate.rs`) together, and replay/telemetry spans must build via `plan_sampled_trunk_token` so `verify_single_pen_schedule` passes.
+- **Outbound Wire Pass-Through Registration:** `normalize_lotl_wire_chunk` (`src/relay/wire_spec.rs`) gates verbatim pass-through on `is_verbatim_structured_span` (`scanners.rs`) and `is_user_prompt_envelope` (`wire_spec.rs`); register any new structured wire tag there so it is not rewritten.
+- **Widening `Mode`:** Touching `Mode` requires coordinated updates across `src/lib.rs`, `src/bpe.rs` (`is_valid_mode_label_prefix`), `src/mount_policy.rs`, `src/relay/types.rs` (`TypedTurnAction`), and `WriteConfirmState::OperatorVetoed` sealing rules.
+
+## Verification
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core"
+```

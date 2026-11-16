@@ -1,4 +1,4 @@
-//! `portia-lab` binary entry point (`nursery`, `sql-matrix`, and `wild-sql`).
+//! `portia-lab` binary entry point (single unified `nursery` branching scenario-tree subcommand).
 
 use anyhow::Result;
 use clap::Parser;

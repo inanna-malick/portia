@@ -1,0 +1,28 @@
+# `lark-bpe-proptest` — Agent Map (`crates/lark-bpe-proptest/AGENTS.md`)
+
+`lark-bpe-proptest` is a `#![forbid(unsafe_code)]` `llguidance` + `toktrie` grammar verification and BPE token-partition fuzzing library. It is used as a `dev-dependency` across `portia-core`, `portia-sql`, and `portia-nursery` whenever verifying that `.lark`, `JsonSchema`, or `Regex` grammars hold across arbitrary straddled BPE token splits within strict per-step latency bounds.
+
+---
+
+## Public Surface & Module Map
+
+- `src/lib.rs` — Public types: `GrammarUnderTest` (`Lark`, `JsonSchema`, `Regex`), `TokenizerHarness`, `GrammarVerifier` (holding dual `llguidance::Matcher` instances: `canonical` with `no_forcing = false` and `unforced` with `no_forcing = true`), `TraceVerdict` (`Accepted { steps, max_step_micros, total_micros }`, `MaskRejectedAtStep`, `IncompleteAtEnd`), `GrammarAuditSuite`, `SuiteAuditReceipt`, and 6-variant `GrammarHarnessError`.
+- `src/strategies.rs` (`pub mod strategies`) — `proptest` token-partition DP generator (`arbitrary_token_partition` over `is_ordinary_payload_token`; unreachable byte-fallback coverage fails generation via `Unpartitionable` rather than emitting partial splits).
+- `src/tokenizer.rs` (private) — `TokenizerHarness` over `toktrie::TokEnv` (HuggingFace `tokenizer.json` loader disabling padding/truncation and resolving max-ID special EOS tokens, plus zero-disk `synthetic_byte_bpe`), `is_eos_token` / `is_ordinary_payload_token`, and `catch_unwind` panic containment around `toktrie`.
+- `src/verifier.rs` (private) — Single stepping trunk `trace(tokens, canonical, duration)` with injected timing (`verify_batch_suite_with_timer`), `catch_unwind` + `healthy()` matcher checks, out-of-vocab token masking (never panicking), and terminal-unconsumed EOS handling (`ended` flag).
+- `src/tests.rs`, `src/properties.rs`, `src/plan_and_sql_tests.rs` (`#[cfg(test)]`) — Unit and `proptest` suites (pinned `128` and `32` case configs) exercising `PlanBody` single-line grammars, inline SQL mini-grammars, and straddled BPE token splits. *(Note: the production `grammars/portable_sql_*.lark` files are `include_str!` assets tested end-to-end in `crates/portia-sql/src/grammar_trie/tests/` using this crate.)*
+
+---
+
+## Trunk-Grafting Guidance & Invariants
+
+- **Use This Crate as the Single Grammar/BPE Verifier:** When testing new `.lark` or regex constraints in `portia-core`, `portia-sql`, or `portia-nursery`, import `lark_bpe_proptest::{GrammarVerifier, GrammarAuditSuite, TokenizerHarness}` rather than writing ad-hoc `llguidance` matcher loops.
+- **Single Token-Payload Predicate (`src/tokenizer.rs`):** Both `verifier.rs` and `strategies.rs` share `is_eos_token` / `is_ordinary_payload_token`; never reimplement EOS filtering in a new strategy, or EOS tokens will leak into interior partition steps.
+- **Single Stepping Trunk (`src/verifier.rs`):** Route any new verification entrypoints through `trace(...)` (preserving injected timer closures, `max_step_micros_budget` checks on accepted positives, `worst_step_micros` tracking across all cases, and `catch_unwind` safety).
+- **Kleene-`*` Over Bounded `{0, N}` Repetition in `.lark`:** `derivre` compiles `*` / `+` into cyclic `O(1)` DFAs, whereas large `{0, 4096}` counters unroll acyclic state chains and trigger `ParserTooComplex` or latency spikes.
+
+## Verification
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p lark-bpe-proptest"
+```

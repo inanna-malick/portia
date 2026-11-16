@@ -265,6 +265,7 @@ pub struct SpanCartridge {
 }
 
 impl SpanCartridge {
+    #[must_use]
     pub const fn new(weight_bank: CartridgeBank, grammar: GrammarCartridgeSpec) -> Self {
         Self {
             weight_bank,
@@ -272,11 +273,45 @@ impl SpanCartridge {
         }
     }
 
+    #[must_use]
     pub const fn unconstrained(weight_bank: CartridgeBank) -> Self {
         Self {
             weight_bank,
             grammar: GrammarCartridgeSpec::Unconstrained,
         }
+    }
+
+    /// Router span cartridge (`CartridgeBank::OrientTrunk`) paired with a `ModeLabel` grammar
+    /// (or `Unconstrained` when `RelayMachine` drives `PayloadGrammarAutomaton::legal_modes` per turn).
+    #[must_use]
+    pub const fn orient_trunk(grammar: GrammarCartridgeSpec) -> Self {
+        Self::new(CartridgeBank::OrientTrunk, grammar)
+    }
+
+    /// Per-mode `<think>\nPlan:` span cartridge (`CartridgeBank::ModePlan(mode)`).
+    #[must_use]
+    pub const fn mode_plan(mode: Mode, grammar: GrammarCartridgeSpec) -> Self {
+        Self::new(CartridgeBank::ModePlan(mode), grammar)
+    }
+
+    /// Per-mode payload span cartridge (`CartridgeBank::ModePayload(mode)`).
+    #[must_use]
+    pub const fn mode_payload(mode: Mode, grammar: GrammarCartridgeSpec) -> Self {
+        Self::new(CartridgeBank::ModePayload(mode), grammar)
+    }
+
+    /// Dynamic [`crate::MountPolicy`] corresponding to `self.weight_bank`.
+    #[inline]
+    #[must_use]
+    pub const fn mount_policy(&self) -> crate::MountPolicy {
+        crate::MountPolicy::DynamicBank(self.weight_bank)
+    }
+
+    /// Whether `self.grammar` applies a non-trivial `H = 0` BPE token mask.
+    #[inline]
+    #[must_use]
+    pub const fn is_constrained(&self) -> bool {
+        self.grammar.is_constrained()
     }
 }
 

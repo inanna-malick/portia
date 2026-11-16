@@ -1,5 +1,6 @@
-//! `portia-lab` — Culture Mind Nursery Sweeps, `sql-matrix` Composable Benchmark Runner,
-//! Synthetic User Coalgebras (`oracle`, `deterministic`, `luna`, `openai`), & `LiveRustAstDailyDriver`.
+//! `portia-lab` — Unified Branching Scenario-Tree Evaluator (`portia-lab nursery`),
+//! Procedural Counterfactual Calibration Harvester (`--oracle-capture-out`),
+//! Synthetic User Transports & Coroner (`luna`, `openai`), & `LiveRustAstDailyDriver`.
 
 pub mod lab_cli;
 pub mod nursery_cmd;
@@ -7,15 +8,21 @@ pub mod rust_driver;
 pub mod synth_user;
 pub(crate) mod worker_pool;
 
-pub use lab_cli::{execute_lab_command, LabCli, LabCommands};
+pub use lab_cli::{
+    execute_lab_command, CombinedNurseryAllReport, LabCli, LabCommands, RustAstLiveSweepSummary,
+    RustAstSweepRunConfig,
+};
 pub use nursery_cmd::{
     build_nursery_sweep_coordinates, build_oracle_nursery_policy_for_coordinate,
-    build_sql_nursery_initial_user_prompt, run_live_openai_generator_sweep,
-    run_live_sql_beam_tree_sweep, run_live_synth_user_generator_sweep, run_nursery_batch_sweep,
-    run_oracle_capture_harvest, run_sql_matrix, BranchingBeamConfig, LiveGeneratorSweepConfig,
-    NurseryAppFilter, NurseryCoordPartition, NurserySynthMode, OracleCaptureHarvestConfig,
-    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, SqlMatrixReport, SqlMatrixRunConfig,
-    DEFAULT_CODEX_LUNA_MODEL, DEFAULT_SQL_MATRIX_MAX_TURNS, DEFAULT_SQL_MATRIX_SEED,
+    diagnose_failed_scenario_packet, format_scale_band_cli_slug, parse_nursery_scale_band,
+    rewrite_scenario_branch_tree, rewrite_single_scenario_node, run_nursery_batch_sweep, run_oracle_capture_harvest, run_procedural_nursery_tree_sweep,
+    validate_rewritten_utterance, AncestorWaveSummary, BucketStats, CompactNodeTranscriptTurn,
+    ForensicFailurePacket, ForensicTurnRecord, MidTurnAbortDiagnostic, NurseryAppFilter,
+    NurseryCoordPartition, NurserySynthMode, OracleCaptureHarvestConfig,
+    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, ProceduralTreeRunConfig,
+    ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt, ScenarioNodeReceipt,
+    SharedRewriteTransport, DEFAULT_CODEX_LUNA_MODEL, DEFAULT_NURSERY_NODE_MAX_TURNS,
+    DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 pub use rust_driver::{
     parse_domain_skin_flexible, parse_scenario_language_flexible, LiveRustAstDailyDriver,

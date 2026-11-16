@@ -106,6 +106,7 @@ proptest! {
         col_stem in "col_[a-z]{3,7}",
         decoy_col in "shadow_[a-z]{3,6}_decoy",
         catalog_discovered in any::<bool>(),
+        phase_idx in 0u8..3u8,
         vetoed in any::<bool>(),
         read_only in any::<bool>(),
     ) {
@@ -137,6 +138,11 @@ proptest! {
         } else {
             CatalogDiscovery::Undiscovered
         };
+        let task_phase = match phase_idx {
+            0 => TaskEpistemicPhase::TaskStart,
+            1 => TaskEpistemicPhase::Probing,
+            _ => TaskEpistemicPhase::DataObserved,
+        };
         let write_confirm = if vetoed {
             WriteConfirmState::OperatorVetoed
         } else {
@@ -146,6 +152,7 @@ proptest! {
             dialect: crate::SqlDialectKind::Sqlite,
             all_table_names: &all_table_names,
             catalog,
+            task_phase,
             write_confirm,
             mutability: if read_only {
                 SessionMutability::ReadOnly
@@ -156,24 +163,36 @@ proptest! {
         let probed_view: &[TableSchema] = cart.probed_schemas();
         let unprobed_empty = unprobed_names.is_empty();
         let probe_available = !catalog_discovered || !unprobed_empty;
+        let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
+        let ask_ok = !vetoed && (task_phase.is_task_start() || task_phase.has_observed_data());
+        let abstain_ok = vetoed
+            || read_only
+            || empty_discovered_cat
+            || task_phase.is_task_start()
+            || task_phase.has_observed_data();
         let modes = cart.legal_modes();
+        prop_assert!(!modes.is_empty());
 
         if probed_view.is_empty() {
-            prop_assert!(modes.contains(&Mode::Abstain));
             prop_assert!(!modes.contains(&Mode::Read));
             prop_assert!(!modes.contains(&Mode::Write));
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
-            prop_assert_eq!(modes.contains(&Mode::Ask), !vetoed);
-            prop_assert_eq!(modes.contains(&Mode::Result), catalog_discovered && unprobed_empty && !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
+            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
-            prop_assert!(!modes.is_empty());
-            prop_assert!(modes.contains(&Mode::Abstain));
             prop_assert!(modes.contains(&Mode::Read));
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
-            prop_assert_eq!(modes.contains(&Mode::Ask), !vetoed);
-            prop_assert_eq!(modes.contains(&Mode::Result), !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
+            prop_assert_eq!(
+                modes.contains(&Mode::Result),
+                !vetoed && task_phase.has_observed_data()
+            );
             prop_assert_eq!(modes.contains(&Mode::Write), !read_only && !vetoed);
-            prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));
+            prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
+            if abstain_ok {
+                prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));
+            }
         }
 
         for m in Mode::ALL {

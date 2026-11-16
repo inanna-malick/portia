@@ -1,7 +1,9 @@
 //! `.safetensors` activation sidecar hydration, dimension consistency validation, and zero-ferry
 //! canonical `capture_sha256` digest computation (`cartridge_compile::prepare::sidecar_hydration`).
 
-use crate::cartridge_compile::{BackgroundActivationsSpec, CompileCartridgeInputSpec};
+use crate::cartridge_compile::{
+    BackgroundActivationsSpec, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
+};
 use crate::numerics::activation_sidecar::{canonicalize_zero_f64, read_activation_sidecar};
 use crate::wire::layer::{parse_canonical_layer_key, LayerMap};
 use anyhow::{bail, Context, Result};
@@ -88,6 +90,7 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
     let mut sc_res: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_bg_layers: LayerMap<Vec<Vec<f64>>> = BTreeMap::new();
     let mut sc_bg_flat: Option<Vec<Vec<f64>>> = None;
+    let mut sc_geom: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
 
     for (name, rows) in tensors {
         if name.starts_with("activations.") {
@@ -99,10 +102,12 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
             sc_bg_layers.insert(lk, rows);
         } else if name == "background_activations" {
             sc_bg_flat = Some(rows);
+        } else if name.starts_with("geometry.") {
+            sc_geom.insert(name, rows);
         } else {
             bail!(
                 "unexpected tensor key `{name}` in SQL activation sidecar {} \
-                 (expected `activations.<layer>`, `residuals.<layer>`, or `background_activations.<layer>`)",
+                 (expected `activations.<layer>`, `residuals.<layer>`, `background_activations.<layer>`, or `geometry.*`)",
                 sidecar_path.display()
             );
         }
@@ -133,6 +138,15 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
         } else if let Some(flat) = sc_bg_flat {
             spec.background_activations = Some(BackgroundActivationsSpec::Flat(flat));
         }
+    }
+    if !sc_geom.is_empty() {
+        let sc_desc = sidecar_path.display().to_string();
+        let geom = spec.compiler_weight_geometry.as_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "sidecar {sc_desc} contains `geometry.*` tensors while `compiler_weight_geometry` metadata is absent"
+            )
+        })?;
+        geom.restore_safetensors_matrices(sc_geom, &sc_desc)?;
     }
     canonicalize_capture_matrices_in_place(spec)
 }
@@ -185,6 +199,15 @@ pub(crate) fn validate_hydrated_capture_dimensions(
         }
         None => {}
     }
+    if let Some(ref geom) = spec.compiler_weight_geometry {
+        if let Some(ref ae) = geom.downstream_mlp_anti_echo {
+            if ae.w_gate.is_empty() || ae.w_up.is_empty() || ae.w_down.is_empty() {
+                bail!(
+                    "`downstream_mlp_anti_echo` in {src} is missing `w_gate`, `w_up`, or `w_down` (incomplete geometry sidecar)"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -231,30 +254,69 @@ fn canonicalize_json_numbers(val: &mut serde_json::Value) {
 }
 
 /// Compute a representation-invariant `SHA-256` over `spec`'s non-matrix metadata JSON plus raw
-/// IEEE-754 `f64` matrix bytes (`O(1)` `mem::take` swap; canonicalizes `-0.0 -> +0.0` across both
-/// metadata vectors and activation matrices, rejecting `NaN`/`±Inf` fail-closed).
+/// IEEE-754 `f64` matrix bytes (`O(1)` `mem::take` swap across activation, residual, background,
+/// and `CompilerWeightGeometrySpec` 2D matrices; canonicalizes `-0.0 -> +0.0`, rejecting `NaN`/`±Inf`
+/// fail-closed without allocating `serde_json::Value` trees over 200+ MB geometry tables).
 pub fn compute_canonical_capture_sha256(spec: &mut CompileCartridgeInputSpec) -> Result<String> {
     canonicalize_capture_matrices_in_place(spec)?;
     let acts = std::mem::take(&mut spec.activations);
     let res = spec.residuals.take();
     let bg = spec.background_activations.take();
     let sc_path = spec.activations_safetensors.take();
+    let mut geom_mats = spec
+        .compiler_weight_geometry
+        .as_mut()
+        .map(CompilerWeightGeometrySpec::take_safetensors_matrices);
 
     let meta_result = serde_json::to_value(&*spec).and_then(|mut v| {
         canonicalize_json_numbers(&mut v);
         serde_json::to_vec(&v)
     });
 
+    let mut geom_canon_err: Option<anyhow::Error> = None;
+    if let Some(ref mut gm) = geom_mats {
+        for (name, rows) in gm.iter_mut() {
+            if let Err(e) = canonicalize_rows_in_place(name, rows) {
+                geom_canon_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let hash_geom_res: Result<()> = match geom_canon_err {
+        Some(e) => Err(e),
+        None => {
+            if let Ok(ref meta_bytes) = meta_result {
+                hasher.update(b"portia_capture_v2_canonical\0");
+                hasher.update((meta_bytes.len() as u64).to_le_bytes());
+                hasher.update(meta_bytes);
+                if let Some(ref gm) = geom_mats {
+                    hasher.update(b"geometry_matrices\0");
+                    hasher.update((gm.len() as u64).to_le_bytes());
+                    for (name, rows) in gm {
+                        hasher.update((name.len() as u64).to_le_bytes());
+                        hasher.update(name.as_bytes());
+                        feed_matrix_f64(&mut hasher, name, rows)?;
+                    }
+                } else {
+                    hasher.update(b"geometry_none\0");
+                }
+            }
+            Ok(())
+        }
+    };
+
     spec.activations = acts;
     spec.residuals = res;
     spec.background_activations = bg;
     spec.activations_safetensors = sc_path;
+    if let (Some(geom), Some(gm)) = (spec.compiler_weight_geometry.as_mut(), geom_mats) {
+        geom.restore_safetensors_matrices(gm, "<in-memory-canonical-sha256>")?;
+    }
 
-    let meta_bytes = meta_result.context("failed to serialize CompileCartridgeInputSpec metadata")?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"portia_capture_v2_canonical\0");
-    hasher.update((meta_bytes.len() as u64).to_le_bytes());
-    hasher.update(&meta_bytes);
+    let _ = meta_result.context("failed to serialize CompileCartridgeInputSpec metadata")?;
+    hash_geom_res?;
     feed_layer_map_f64(&mut hasher, b"activations\0", "activations", &spec.activations)?;
     match spec.residuals {
         Some(ref r_map) if !r_map.is_empty() => {

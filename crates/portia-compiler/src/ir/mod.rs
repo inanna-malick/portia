@@ -1,5 +1,23 @@
 //! Compositional All-Isometric 6-Organ `Circuit` Algebra (`Define ⊥ Compose ⊥ Link`),
 //! parameterized via `recursion::MappableFrame` (`ir`).
+//!
+//! ## Conjunctive $\mathfrak{so}(d)$ Organ Coalescing vs. Multi-Locus Sub-Cone Unions
+//!
+//! [`Circuit::Parallel`] (`&` / [`Circuit::and`]) has two distinct lowering behaviors determined
+//! strictly by whether parallel leaves share a [`TriggerHandle`]:
+//! - **Shared `Locus` + Multiple `Organ`s (`loc.drives(o1) & loc.drives(o2)` $\to$ `2` slots):**
+//!   Leaves sharing `(TriggerHandle, MountPolicy, host_mlp_layer, inhibited_by)` coalesce in the
+//!   Lie algebra $\mathfrak{so}(d)$ (`regalloc` + `lowering::extract::coalesce`), summing their
+//!   tangent generators into **one** 2-slot `SubmergedFiberFrame` rotation.
+//! - **Distinct Unimodal `Locus` Sub-Cones + Shared `Organ` ([`Circuit::subcone_union`] /
+//!   [`Circuit::named_subcone_union`] $\to$ `2K` slots):**
+//!   Non-convex mode regions on [`HostSpan::orient_trunk()`] — such as an XOR parity square where
+//!   `R0_chitchat_ask` `(Turn 0, non-SQL)` and `R6_ask_ambiguous` `(Turn 3, ambiguous SQL)` are
+//!   separated by `R1_probe` `(Turn 0, SQL)` and `R4_result` `(Turn 3, clear SQL)` — cannot be
+//!   carved by one half-space `w_gate · x >= 3.2`. Composing $K$ distinct unimodal [`Locus`]
+//!   handles via [`Circuit::subcone_union`] allocates $K$ independent 2-slot `StiefelChordalFrame`
+//!   diodes (`2K` slots), each calibrated to its own sub-cone residual frame $\overline{\mathbf{h}}_k$
+//!   and reverse-biased (`w_gate <= -8.0`) on sibling sub-cones so at most one diode fires per state.
 
 pub mod bus;
 pub mod capture_plan;
@@ -180,6 +198,92 @@ impl Circuit {
             });
         };
         Ok(iter.fold(first, Self::and))
+    }
+
+    /// Compose a non-empty piecewise-linear **OR-union** of distinct unimodal [`Locus`] sub-cones
+    /// driving the same [`Organ`] (`2K` slots across $K$ per-subcone `StiefelChordalFrame`s).
+    ///
+    /// Fails closed if `loci` is empty or repeats a [`Locus`] handle (preventing accidental
+    /// $\mathfrak{so}(d)$ same-locus coalescing that would double the rotation angle to $2\theta$).
+    pub fn try_subcone_union(
+        loci: impl IntoIterator<Item = Locus>,
+        organ: Organ,
+    ) -> Result<Self, V2CompilerError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut wires = Vec::new();
+        for locus in loci {
+            if !seen.insert(locus.id()) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "Circuit::try_subcone_union",
+                    reason: format!(
+                        "duplicate Locus `{locus}` in sub-cone union would coalesce to 2*theta instead of forming a disjoint sub-cone union"
+                    ),
+                });
+            }
+            wires.push(locus.drives(organ.clone()));
+        }
+        if wires.is_empty() {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Circuit::try_subcone_union",
+                reason: "sub-cone union requires at least one unimodal Locus".to_string(),
+            });
+        }
+        Self::try_all(wires)
+    }
+
+    /// Infallible convenience wrapper around [`Self::try_subcone_union`] for static/known-distinct
+    /// unimodal [`Locus`] collections.
+    #[must_use]
+    pub fn subcone_union(loci: impl IntoIterator<Item = Locus>, organ: Organ) -> Self {
+        Self::try_subcone_union(loci, organ)
+            .expect("Circuit::subcone_union requires >= 1 distinct unimodal Locus handles")
+    }
+
+    /// Compose a non-empty piecewise-linear **OR-union** of named unimodal `(Locus, rule_name)`
+    /// sub-cones driving the same [`Organ`] (e.g. `[(r0, "R0_chitchat_ask"), (r6, "R6_ask_ambiguous")]`
+    /// on [`HostSpan::orient_trunk()`]).
+    ///
+    /// Fails closed on empty input, duplicate [`Locus`] handles, or blank/duplicate rule names.
+    pub fn try_named_subcone_union<S: Into<String>>(
+        subcones: impl IntoIterator<Item = (Locus, S)>,
+        organ: Organ,
+    ) -> Result<Self, V2CompilerError> {
+        let mut seen_loci = std::collections::BTreeSet::new();
+        let mut seen_names = std::collections::BTreeSet::new();
+        let mut wires = Vec::new();
+        for (locus, raw_name) in subcones {
+            let name = raw_name.into();
+            if name.trim().is_empty() || !seen_names.insert(name.clone()) {
+                return Err(V2CompilerError::DuplicateRuleName { rule: name });
+            }
+            if !seen_loci.insert(locus.id()) {
+                return Err(V2CompilerError::InvalidConfig {
+                    context: "Circuit::try_named_subcone_union",
+                    reason: format!(
+                        "duplicate Locus `{locus}` (`{name}`) in sub-cone union would coalesce to 2*theta"
+                    ),
+                });
+            }
+            wires.push(locus.drives(organ.clone()).named(name));
+        }
+        if wires.is_empty() {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "Circuit::try_named_subcone_union",
+                reason: "named sub-cone union requires at least one (Locus, name) pair".to_string(),
+            });
+        }
+        Self::try_all(wires)
+    }
+
+    /// Infallible convenience wrapper around [`Self::try_named_subcone_union`].
+    #[must_use]
+    pub fn named_subcone_union<S: Into<String>>(
+        subcones: impl IntoIterator<Item = (Locus, S)>,
+        organ: Organ,
+    ) -> Self {
+        Self::try_named_subcone_union(subcones, organ).expect(
+            "Circuit::named_subcone_union requires >= 1 distinct (Locus, rule_name) sub-cones",
+        )
     }
 
     /// Causal sequential composition (`upstream < downstream` + `AfterUpstreamStages` provenance).

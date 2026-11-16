@@ -242,29 +242,6 @@ fn fallback_text_control_badges(
     }
 }
 
-/// Annotate control tokens inline inside a raw context chunk so the user can visually see
-/// exact BPE boundaries (`«248045:<|im_start|>»`, `«198:\n»`, `«60:]»`, etc.) in the Right Pane.
-#[must_use]
-pub fn annotate_raw_text_with_control_tokens(raw: &str, show_ids: bool) -> String {
-    if !show_ids {
-        return raw.to_string();
-    }
-    let mut s = raw.to_string();
-    let mode_word_tid = TURN_PREFIX_MODE_OPEN_IDS[1];
-    let replacements = [
-        ("<|im_start|>", format!("«{TOKEN_IM_START}:<|im_start|>»")),
-        ("<|im_end|>", format!("«{TOKEN_IM_END}:<|im_end|>»")),
-        ("<think>", format!("«{TOKEN_THINK_OPEN}:<think>»")),
-        ("</think>", format!("«{TOKEN_THINK_CLOSE}:</think>»")),
-        ("[MODE:", format!("«58:[»«{mode_word_tid}:MODE»«25::»")),
-        ("Plan:", "«19860:Plan»«25::»".to_string()),
-    ];
-    for (pat, rep) in replacements {
-        s = s.replace(pat, &rep);
-    }
-    s.replace('\n', "«198:\\n»\n")
-}
-
 /// Build collision-free styled spans for one raw line in `RawTokenTrace`, keeping literal user
 /// `'«'` / `'»'` characters unstyled while highlighting genuine BPE control-token badges in cyan.
 pub(crate) fn build_inline_control_token_line_spans(

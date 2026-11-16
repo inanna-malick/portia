@@ -5,10 +5,8 @@ pub use super::rule::OracleRule;
 pub use portia_runtime::validate_alternating_chatml_roles;
 
 use super::is_compiled_structural_payload_boundary;
-use crate::synth_user::SessionEvent;
 use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
-use portia_core::relay::TypedTurnAction;
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
 use portia_runtime::{
     drive_teacher_forced_or_on_policy_capture_turn, CalibrationHistoryEntry, CalibrationPlanMode,
@@ -85,78 +83,6 @@ pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     }
     let wire_chunk = format_observation_wire_chunk(&obs)?.as_ref().to_string();
     Ok((obs, wire_chunk))
-}
-
-/// Format an out-of-context operator veto `<tool_response>` on `[MODE: WRITE]` without mutating
-/// the underlying SQLite snapshot (`{"status":"REJECTED_BY_OPERATOR","rows_affected":0}`).
-pub(in crate::nursery_cmd) fn format_operator_veto_wire(driver: &LiveSqlSessionDriver) -> Result<String> {
-    if !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
-        bail!("operator veto breakpoint requires Mode::Write admissible before interception");
-    }
-    let body = serde_json::json!({
-        "status": "REJECTED_BY_OPERATOR",
-        "rows_affected": 0,
-    })
-    .to_string();
-    Ok(ObservationWireChunk::from_tool_response_json(Mode::Write, &body).into_string())
-}
-
-/// Format an out-of-context operator `Revise(note)` `<tool_response>` on `[MODE: WRITE]` while
-/// keeping `Mode::Write` admissible (`{"status":"REJECTED_WITH_FEEDBACK","rows_affected":0,"operator_note":...}`).
-pub(in crate::nursery_cmd) fn format_operator_revise_wire(
-    driver: &LiveSqlSessionDriver,
-    operator_note: &str,
-) -> Result<String> {
-    if !driver.legal_modes()?.as_slice().contains(&Mode::Write) {
-        bail!("operator revise breakpoint requires Mode::Write admissible before interception");
-    }
-    let body = serde_json::json!({
-        "status": "REJECTED_WITH_FEEDBACK",
-        "rows_affected": 0,
-        "operator_note": operator_note,
-    })
-    .to_string();
-    Ok(ObservationWireChunk::from_tool_response_json(Mode::Write, &body).into_string())
-}
-
-#[allow(dead_code)]
-pub(in crate::nursery_cmd) fn make_session_event(
-    mode: Mode,
-    plan: String,
-    payload: String,
-    observation: DriverObservation,
-) -> SessionEvent {
-    let action = match mode {
-        Mode::Probe => TypedTurnAction::ProbeSchema {
-            sql: payload.clone(),
-        },
-        Mode::Read => TypedTurnAction::ReadQuery {
-            sql: payload.clone(),
-        },
-        Mode::Write => TypedTurnAction::WriteMutation {
-            sql: payload.clone(),
-        },
-        Mode::Ask => TypedTurnAction::parse_for_mode(
-            Mode::Ask,
-            if payload.trim().is_empty() { "?" } else { &payload },
-        )
-        .expect("non-empty ASK payload"),
-        Mode::Result => TypedTurnAction::SubmitResult {
-            report_json: serde_json::json!({ "summary": payload }),
-        },
-        Mode::Abstain => TypedTurnAction::AbstainTask {
-            abstain_json: serde_json::json!({ "reason": payload }),
-        },
-    };
-    SessionEvent {
-        mode,
-        route: mode.route_tag(),
-        plan,
-        payload,
-        action,
-        observation,
-        ask_widget: None,
-    }
 }
 
 fn extract_layer_pair(

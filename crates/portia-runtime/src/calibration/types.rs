@@ -277,6 +277,20 @@ pub fn classify_payload_capture_boundaries(
             }
             prefix.push_str(piece);
         }
+        if body_tokens.len() > 3 {
+            let interior_len = body_tokens.len() - 2;
+            let stride = (interior_len / 8).max(1);
+            let mut pos = 2usize;
+            while pos < body_tokens.len() {
+                positions
+                    .entry(pos)
+                    .or_insert(CaptureBoundary::Background);
+                pos += stride;
+            }
+            positions
+                .entry(body_tokens.len() / 2)
+                .or_insert(CaptureBoundary::Background);
+        }
     } else if body_tokens.len() >= 2 && body_tokens[0].1.trim().eq_ignore_ascii_case("SELECT") {
         let second = body_tokens[1].1.trim_start();
         let starts_ident = second
@@ -286,13 +300,14 @@ pub fn classify_payload_capture_boundaries(
         if starts_ident && !second.to_ascii_uppercase().starts_with("COUNT") {
             positions.insert(1, CaptureBoundary::AfterSelect);
         }
+        // Keep `pos = 1` strictly disjoint from `Background` so `SELECT COUNT(*)` / `SELECT *`
+        // never assign negative gate targets at the `AfterSelect` decision cursor (`i != 1`).
         for interior_pos in 2..body_tokens.len() {
             positions
                 .entry(interior_pos)
                 .or_insert(CaptureBoundary::Background);
         }
-    }
-    if body_tokens.len() > 2 {
+    } else if body_tokens.len() > 2 {
         let interior_len = body_tokens.len() - 1;
         let stride = (interior_len / 8).max(1);
         let mut pos = 1usize;

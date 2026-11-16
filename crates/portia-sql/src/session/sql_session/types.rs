@@ -113,6 +113,7 @@ impl TaskWriteHistory {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
     pub writes: TaskWriteHistory,
+    pub task_probes_executed: u64,
     pub db_reads_executed: u64,
     pub write_confirm: WriteConfirmState,
     pub last_read: Option<ReadPreviewSnapshot>,
@@ -124,5 +125,20 @@ impl TaskEpistemicState {
     /// Latch a terminal operator `Veto` on `[MODE: WRITE]`, sealing `Write`, `Ask`, and `Result`.
     pub fn record_operator_veto(&mut self) {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
+    }
+
+    /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
+    #[must_use]
+    pub const fn data_observed(&self) -> bool {
+        self.db_reads_executed > 0 || self.writes.has_committed_write()
+    }
+
+    /// Project per-task probe/read/write counts onto the closed [`crate::TaskEpistemicPhase`] witness.
+    #[must_use]
+    pub const fn epistemic_phase(&self) -> crate::TaskEpistemicPhase {
+        crate::TaskEpistemicPhase::from_task_counts(
+            self.task_probes_executed,
+            self.data_observed(),
+        )
     }
 }

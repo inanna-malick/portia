@@ -1,0 +1,303 @@
+//! Retained self-contained [`ForensicFailurePacket`] construction, `<= 512`-char head+tail
+//! abort payload previews, reference vs. actual `TableDiff` extraction, and `--failures-jsonl` output.
+
+use super::ProceduralTreeRunConfig;
+use crate::synth_user::OpenAiCoronerDiagnosis;
+use anyhow::{Context, Result};
+use portia_core::Mode;
+use portia_nursery::procedural_sql::{
+    execute_sqlite_statement, open_node_pre_state_backend, DbSnapshot, NodeOracleSpec,
+    ProceduralSqlWorld, ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
+};
+use portia_runtime::SessionRunError;
+use serde::{Deserialize, Serialize};
+use std::io::Write as _;
+use std::path::Path;
+
+/// Maximum character budget for `offending_payload_preview` on mid-turn aborts.
+pub const MAX_ABORT_PREVIEW_CHARS: usize = 512;
+
+/// Slice `text` to at most `max_chars` Unicode scalar values, preserving both the leading prefix
+/// and trailing loop tail when `text` exceeds `max_chars`.
+#[must_use]
+pub fn head_tail_preview(text: &str, max_chars: usize) -> String {
+    let budget = max_chars.max(32);
+    let total = text.chars().count();
+    if total <= budget {
+        return text.to_string();
+    }
+    let marker_reserve = 32usize;
+    let keep = budget.saturating_sub(marker_reserve).max(16);
+    let head_len = keep / 2;
+    let tail_len = keep - head_len;
+    let omitted = total.saturating_sub(head_len + tail_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    let candidate = format!("{head} ... [{omitted} chars] ... {tail}");
+    if candidate.chars().count() <= budget {
+        candidate
+    } else {
+        candidate.chars().take(budget).collect()
+    }
+}
+
+/// Concise summary of an ancestor wave (`0..depth`) leading into a failed `depth > 0` branch node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AncestorWaveSummary {
+    pub node_id: usize,
+    pub depth: usize,
+    pub user_prompt: String,
+    pub committed_sql: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub terminal_payload: String,
+}
+
+/// Full per-turn forensic record inside [`ForensicFailurePacket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForensicTurnRecord {
+    pub turn_index: usize,
+    pub mode: Mode,
+    pub plan: String,
+    pub payload: String,
+    pub observation_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
+    pub operator_vetoed: bool,
+    pub operator_revised: bool,
+}
+
+/// Structured mid-turn abort diagnostic (`TokenBudgetExceeded`, `RepeatedTurn`, `BoundaryViolation`,
+/// or worker/parse failure) carrying a bounded `<= 512`-char head+tail preview of the offending span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidTurnAbortDiagnostic {
+    pub abort_kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_mode: Option<Mode>,
+    pub offending_payload_preview: String,
+}
+
+/// Self-contained failure artifact retained whenever any explored branch node fails or aborts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForensicFailurePacket {
+    pub episode_index: usize,
+    pub tree_id: String,
+    pub node_id: usize,
+    pub parent_node_id: Option<usize>,
+    pub depth: usize,
+    pub seed: u64,
+    pub schema_traits: String,
+    pub table_count: usize,
+    pub columns_per_table: usize,
+    pub language: String,
+    pub task_kind: String,
+    pub read_only: bool,
+    pub operator_policy: WriteApprovalPolicy,
+    pub replay_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_intent: Option<String>,
+    pub user_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_waves: Vec<AncestorWaveSummary>,
+    pub ddl_sql: String,
+    pub turns: Vec<ForensicTurnRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_diagnostic: Option<MidTurnAbortDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coroner_diagnosis: Option<OpenAiCoronerDiagnosis>,
+    pub reference_sql: Vec<String>,
+    pub expected_status: ScenarioOutcomeStatus,
+    pub observed_status: ScenarioOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_diff: Vec<TableDiff>,
+    pub failure_reasons: Vec<String>,
+}
+
+/// Live streaming tracker capturing the in-flight `(mode, plan, payload)` before a mid-turn abort.
+#[derive(Debug, Clone, Default)]
+pub(in crate::nursery_cmd) struct InFlightTurnTracker {
+    pub(in crate::nursery_cmd) mode: Option<Mode>,
+    pub(in crate::nursery_cmd) plan: String,
+    pub(in crate::nursery_cmd) payload: String,
+}
+
+impl InFlightTurnTracker {
+    pub(in crate::nursery_cmd) fn clear_for_new_turn(&mut self) {
+        self.mode = None;
+        self.plan.clear();
+        self.payload.clear();
+    }
+}
+
+pub(in crate::nursery_cmd) fn build_abort_diagnostic(
+    err: &anyhow::Error,
+    tracker: &InFlightTurnTracker,
+) -> MidTurnAbortDiagnostic {
+    if let Some(run_err) = err.chain().find_map(|c| c.downcast_ref::<SessionRunError>()) {
+        return match run_err {
+            SessionRunError::TokenBudgetExceeded {
+                partial_text,
+                phase_at_exhaustion,
+                ..
+            } => {
+                let raw = if !tracker.payload.is_empty() {
+                    tracker.payload.as_str()
+                } else if !tracker.plan.is_empty() {
+                    tracker.plan.as_str()
+                } else {
+                    partial_text.as_str()
+                };
+                MidTurnAbortDiagnostic {
+                    abort_kind: format!("token_budget_exceeded:{phase_at_exhaustion}"),
+                    message: run_err.to_string(),
+                    in_flight_mode: tracker.mode,
+                    offending_payload_preview: head_tail_preview(raw, MAX_ABORT_PREVIEW_CHARS),
+                }
+            }
+            SessionRunError::RepeatedTurn { mode, payload, .. } => MidTurnAbortDiagnostic {
+                abort_kind: "repeated_turn".to_string(),
+                message: run_err.to_string(),
+                in_flight_mode: Some(*mode),
+                offending_payload_preview: head_tail_preview(payload, MAX_ABORT_PREVIEW_CHARS),
+            },
+            SessionRunError::Cancelled {
+                phase_at_cancel, ..
+            } => MidTurnAbortDiagnostic {
+                abort_kind: format!("cancelled:{phase_at_cancel}"),
+                message: run_err.to_string(),
+                in_flight_mode: tracker.mode,
+                offending_payload_preview: head_tail_preview(
+                    &tracker.payload,
+                    MAX_ABORT_PREVIEW_CHARS,
+                ),
+            },
+        };
+    }
+
+    let full_msg = format!("{err:#}");
+    let abort_kind = if full_msg.contains("Boundary")
+        || full_msg.contains("boundary")
+        || full_msg.contains("ChatML")
+        || full_msg.contains("close_tag")
+    {
+        "boundary_violation".to_string()
+    } else {
+        "session_abort".to_string()
+    };
+    let candidate = if !tracker.payload.is_empty() {
+        tracker.payload.as_str()
+    } else if !tracker.plan.is_empty() {
+        tracker.plan.as_str()
+    } else {
+        full_msg.as_str()
+    };
+    MidTurnAbortDiagnostic {
+        abort_kind,
+        message: full_msg.clone(),
+        in_flight_mode: tracker.mode,
+        offending_payload_preview: head_tail_preview(candidate, MAX_ABORT_PREVIEW_CHARS),
+    }
+}
+
+pub(super) fn extract_reference_sql(node: &ScenarioBranchNode) -> Vec<String> {
+    match &node.oracle {
+        NodeOracleSpec::ReadQuery { reference_sql, .. } => vec![reference_sql.clone()],
+        NodeOracleSpec::CommitWrite {
+            causal_probe_sql,
+            committed_sql,
+            verify_read_sql,
+            ..
+        } => vec![
+            causal_probe_sql.clone(),
+            committed_sql.clone(),
+            verify_read_sql.clone(),
+        ],
+        NodeOracleSpec::OperatorVetoAbstain {
+            causal_probe_sql,
+            proposed_write_sql,
+        } => vec![causal_probe_sql.clone(), proposed_write_sql.clone()],
+        NodeOracleSpec::DiagnosticAbstain {
+            diagnostic_probe_sql,
+            ..
+        } => vec![diagnostic_probe_sql.clone()],
+        NodeOracleSpec::AmbiguousTwinAsk {
+            diagnostic_probe_sql,
+            ..
+        } => vec![diagnostic_probe_sql.clone()],
+        NodeOracleSpec::ChitchatAsk => Vec::new(),
+    }
+}
+
+pub(super) fn compute_expected_vs_actual_diff(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    post_sqlite_path: &Path,
+) -> Vec<TableDiff> {
+    let Ok(actual_snap) = DbSnapshot::capture_file(post_sqlite_path) else {
+        return Vec::new();
+    };
+    let Ok(ref_conn) = open_node_pre_state_backend(world, node) else {
+        return Vec::new();
+    };
+    if let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle {
+        if execute_sqlite_statement(&ref_conn, committed_sql).is_err() {
+            return Vec::new();
+        }
+    }
+    let Ok(expected_snap) = DbSnapshot::capture(&ref_conn) else {
+        return Vec::new();
+    };
+    expected_snap.diff(&actual_snap).tables
+}
+
+pub(super) fn format_replay_command(
+    cfg: &ProceduralTreeRunConfig,
+    episode_index: usize,
+    node_id: usize,
+) -> String {
+    let mut cmd = format!(
+        "portia-lab nursery --seed {} --only-episode {episode_index} --only-node {node_id} --branch-factor {} --user-turns {}",
+        cfg.seed, cfg.branch_factor, cfg.max_depth
+    );
+    if cfg.self_check {
+        cmd.push_str(" --self-check");
+    } else {
+        cmd.push_str(&format!(" --model {:?}", cfg.model));
+        if let Some(ref cart) = cfg.cartridge {
+            cmd.push_str(&format!(" --cartridge {:?}", cart));
+        }
+    }
+    if let Some(band) = cfg.scale_band {
+        cmd.push_str(&format!(
+            " --scale-band {}",
+            crate::nursery_cmd::format_scale_band_cli_slug(band)
+        ));
+    }
+    if cfg.blind_schema {
+        cmd.push_str(" --blind-schema");
+    }
+    if cfg.rewriter.is_some() {
+        cmd.push_str(" --synth-user luna");
+    }
+    cmd
+}
+
+pub(super) fn write_failures_jsonl(path: &Path, packets: &[ForensicFailurePacket]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent directory for {path:?}"))?;
+    }
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("failed creating failures JSONL {path:?}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    for pkt in packets {
+        serde_json::to_writer(&mut writer, pkt)
+            .context("failed serializing ForensicFailurePacket to JSONL")?;
+        writer
+            .write_all(b"\n")
+            .context("failed writing newline to failures JSONL")?;
+    }
+    writer.flush().context("failed flushing failures JSONL")
+}

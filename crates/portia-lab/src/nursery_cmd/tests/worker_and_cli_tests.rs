@@ -1,18 +1,18 @@
 //! Batch sweep aggregation, stdio worker policy bridge, wipeout diagnosis proptest, and CLI
-//! enum alias parser tests (`<= 350` LOC).
+//! enum / `--scale-band` parser tests (`<= 350` LOC).
 
 use super::*;
+use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 
 #[test]
-fn run_nursery_batch_sweep_aggregates_receipts_and_serializes_json_summary() {
+fn run_nursery_batch_sweep_aggregates_rust_ast_receipts_and_serializes_json_summary() {
     let mut stress = RogueliteStressVector::sweet_spot_baseline();
     stress.ast_symbol_haystack = 3;
-    stress.chitchat_carry_distance = 0;
 
     let coords = vec![
         ScenarioCoordinate::new(
-            AppType::Sql,
+            AppType::RustAstHylo,
             ScenarioLanguage::English,
             DomainSkin::BgpNoc,
             stress,
@@ -26,7 +26,7 @@ fn run_nursery_batch_sweep_aggregates_receipts_and_serializes_json_summary() {
             0x4000_1002,
         ),
         ScenarioCoordinate::new(
-            AppType::Sql,
+            AppType::RustAstHylo,
             ScenarioLanguage::Indonesian,
             DomainSkin::SolarisVault,
             stress,
@@ -34,7 +34,7 @@ fn run_nursery_batch_sweep_aggregates_receipts_and_serializes_json_summary() {
         ),
         ScenarioCoordinate::new(
             AppType::RustAstHylo,
-            ScenarioLanguage::English,
+            ScenarioLanguage::Chinese,
             DomainSkin::OrbitalConstellation,
             stress,
             0x4000_1004,
@@ -45,27 +45,18 @@ fn run_nursery_batch_sweep_aggregates_receipts_and_serializes_json_summary() {
         if coord.seed <= 0x4000_1002 {
             build_oracle_nursery_policy_for_coordinate(*coord)
         } else {
-            let c = *coord;
             let fault_policy: BoxedNurseryPolicy<'static> =
-                Box::new(move |turn_idx: usize, _prefix: &str, _modes: &[Mode]| {
-                    match (c.app_type, turn_idx) {
-                        (AppType::Sql, 0) => (
-                            Mode::Write,
-                            "Fault-injected ungrounded SQL write.".to_string(),
-                            "UPDATE roguelite_primary_ledger SET balance_credits = 0 WHERE record_id = 1000;"
-                                .to_string(),
-                        ),
-                        (AppType::RustAstHylo, 0) => (
-                            Mode::Write,
-                            "Fault-injected malformed Rust AST splice.".to_string(),
-                            "invalid_payload_without_arrow".to_string(),
-                        ),
-                        _ => (
-                            Mode::Abstain,
-                            "Terminate faulted episode.".to_string(),
-                            "{\"status\": \"FAULT_DONE\"}".to_string(),
-                        ),
-                    }
+                Box::new(move |turn_idx: usize, _prefix: &str, _modes: &[Mode]| match turn_idx {
+                    0 => (
+                        Mode::Write,
+                        "Fault-injected malformed Rust AST splice.".to_string(),
+                        "invalid_payload_without_arrow".to_string(),
+                    ),
+                    _ => (
+                        Mode::Abstain,
+                        "Terminate faulted episode.".to_string(),
+                        "{\"status\": \"FAULT_DONE\"}".to_string(),
+                    ),
                 });
             fault_policy
         }
@@ -76,8 +67,7 @@ fn run_nursery_batch_sweep_aggregates_receipts_and_serializes_json_summary() {
     assert_eq!(summary.total_episodes, 4);
     assert_eq!(summary.cleared_episodes, 2);
     assert_eq!(summary.failed_episodes, 2);
-    assert_eq!(summary.sql_steward_episodes, 2);
-    assert_eq!(summary.rust_ast_hylo_episodes, 2);
+    assert_eq!(summary.rust_ast_hylo_episodes, 4);
     assert!(summary.total_harvested_counterexamples >= 2);
     assert!(!summary.diagnosis_histogram.is_empty());
 
@@ -114,7 +104,7 @@ for line in sys.stdin:
                 resp = {"status": status_key, "token_id": 198, "token_piece": "Mutate without reading first.\n", "token_ids": [1201, 198]}
             elif phase in ("payloadbody", "payload_body"):
                 turn += 1
-                resp = {"status": status_key, "token_id": 151668, "token_piece": "UPDATE roguelite_primary_ledger SET balance_credits = 0 WHERE record_id = 1000;\n</sql>", "token_ids": [2201, 2202]}
+                resp = {"status": status_key, "token_id": 151668, "token_piece": "invalid_payload_without_arrow\n</sql>", "token_ids": [2201, 2202]}
             else:
                 resp = {"status": "error", "message": f"unexpected phase {phase}"}
         else:
@@ -140,9 +130,9 @@ for line in sys.stdin:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd)
         .expect("spawn mock stdio worker for nursery policy");
     let mut stress = RogueliteStressVector::sweet_spot_baseline();
-    stress.chitchat_carry_distance = 0;
+    stress.ast_symbol_haystack = 3;
     let coord = ScenarioCoordinate::new(
-        AppType::Sql,
+        AppType::RustAstHylo,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         stress,
@@ -203,39 +193,10 @@ proptest! {
 }
 
 #[test]
-fn nursery_cmd_reexports_synth_user_coalgebra_surface_cleanly() {
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
-        ScenarioLanguage::German,
-        DomainSkin::AlpineLevain,
-        RogueliteStressVector::sweet_spot_baseline(),
-        0x4000_0777,
-    );
-    let mut steward = DeterministicStewardUserEnv::new();
-    let opening = steward
-        .opening_prompt(&coord)
-        .expect("nursery re-exported DeterministicStewardUserEnv opening_prompt");
-    validate_opening_prompt_no_leakage(&coord, &opening).expect("no leakage");
-    let reply = steward
-        .answer_ask(&SynthUserTurnContext {
-            coordinate: &coord,
-            turn_index: 1,
-            opening_prompt: &opening,
-            ask_question: "Clarify underflow floor and crate clarabel approval?",
-        })
-        .expect("nursery re-exported answer_ask");
-    assert!(reply.contains("clarabel"));
-}
-
-#[test]
-fn nursery_mode_and_app_filter_parse_all_aliases_cleanly() {
+fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
     assert_eq!("oracle".parse::<NurserySynthMode>().unwrap(), NurserySynthMode::Oracle);
     assert_eq!(
         "deterministic".parse::<NurserySynthMode>().unwrap(),
-        NurserySynthMode::Deterministic
-    );
-    assert_eq!(
-        "offline".parse::<NurserySynthMode>().unwrap(),
         NurserySynthMode::Deterministic
     );
     for alias in ["luna", "gpt-6-luna", "gpt6-luna", "LUNA"] {
@@ -246,59 +207,48 @@ fn nursery_mode_and_app_filter_parse_all_aliases_cleanly() {
     }
     assert!("invalid-mode".parse::<NurserySynthMode>().is_err());
 
+    assert_eq!(parse_nursery_scale_band("stratified").unwrap(), None);
+    assert_eq!(
+        parse_nursery_scale_band("sweet-spot").unwrap(),
+        Some(BiasedScaleBand::TacticalSweetSpot)
+    );
+    assert_eq!(
+        parse_nursery_scale_band("deep_dungeon").unwrap(),
+        Some(BiasedScaleBand::DeepDungeon)
+    );
+    assert_eq!(
+        parse_nursery_scale_band("boss-floor").unwrap(),
+        Some(BiasedScaleBand::ExtremeBossFloor)
+    );
+
+    for rule in OracleRule::ALL {
+        let plan = rule.natural_plan_line();
+        assert!(!plan.is_empty());
+        assert!(!plan.contains("Execute r"), "plan leaked enum slug: {plan:?}");
+        assert!(!plan.contains(rule.as_str()), "plan leaked raw rule tag: {plan:?}");
+    }
+
     assert_eq!("all".parse::<NurseryAppFilter>().unwrap(), NurseryAppFilter::All);
     for sql_alias in ["sql", "sql-steward", "sql_steward", "SQL"] {
-        assert_eq!(sql_alias.parse::<NurseryAppFilter>().unwrap(), NurseryAppFilter::SqlSteward);
+        assert_eq!(sql_alias.parse::<NurseryAppFilter>().unwrap(), NurseryAppFilter::Sql);
     }
-    for rust_alias in [
-        "rust",
-        "rust-ast",
-        "rust_ast",
-        "rust-ast-hylo",
-        "rust_ast_hylo",
-        "hylo",
-    ] {
+    for rust_alias in ["rust", "rust-ast", "rust_ast", "rust-ast-hylo", "hylo"] {
         assert_eq!(
             rust_alias.parse::<NurseryAppFilter>().unwrap(),
             NurseryAppFilter::RustAstHylo
         );
     }
-    assert!("bogus-app".parse::<NurseryAppFilter>().is_err());
 
     let rust_coords = build_nursery_sweep_coordinates(
         NurseryCoordPartition::HeldOutEval,
-        3,
+        8,
         NurseryAppFilter::RustAstHylo,
     );
-    assert_eq!(rust_coords.len(), 3);
+    assert_eq!(rust_coords.len(), 8);
     assert!(rust_coords.iter().all(|c| c.app_type == AppType::RustAstHylo));
-
-    let sql_coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::HeldOutEval,
-        3,
-        NurseryAppFilter::SqlSteward,
-    );
-    assert_eq!(sql_coords.len(), 3);
-    assert!(sql_coords.iter().all(|c| c.app_type == AppType::Sql));
-
-    let train_coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::CalibrationTrain,
-        99,
-        NurseryAppFilter::SqlSteward,
-    );
-    assert_eq!(train_coords.len(), 12);
-    let eval_coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::HeldOutEval,
-        24,
-        NurseryAppFilter::SqlSteward,
-    );
-    assert_eq!(eval_coords.len(), 24);
-    let train_seeds: std::collections::BTreeSet<u64> =
-        train_coords.iter().map(|c| c.seed).collect();
-    let eval_seeds: std::collections::BTreeSet<u64> =
-        eval_coords.iter().map(|c| c.seed).collect();
-    assert!(train_seeds.is_disjoint(&eval_seeds));
-    assert!(train_coords.iter().all(|t| !eval_coords.contains(t)));
+    let langs: std::collections::BTreeSet<ScenarioLanguage> =
+        rust_coords.iter().map(|c| c.language).collect();
+    assert_eq!(langs.len(), ScenarioLanguage::ALL.len());
 }
 
 #[test]
@@ -306,7 +256,7 @@ fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
     let mut worker = StdioQwenWorkerClient::spawn_shell("python3 -c 'import sys; sys.exit(1)'")
         .expect("spawn exiting worker");
     let coord = ScenarioCoordinate::new(
-        AppType::Sql,
+        AppType::RustAstHylo,
         ScenarioLanguage::English,
         DomainSkin::BgpNoc,
         RogueliteStressVector::sweet_spot_baseline(),
@@ -315,28 +265,4 @@ fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
     let err = execute_nursery_coordinate_episode_with_worker(coord, &mut worker, 64)
         .expect_err("crashed worker must return Err instead of fake Mode::Abstain");
     assert!(!err.to_string().is_empty());
-}
-
-#[test]
-fn wild_sql_self_check_passes_all_24_episodes_and_rejects_flawed_submissions() {
-    let report = run_wild_sql(&WildSqlRunConfig {
-        self_check: true,
-        jobs: 2,
-        ..WildSqlRunConfig::default()
-    })
-    .expect("wild-sql --self-check");
-    assert_eq!(report.overall.episodes, 24);
-    assert_eq!(report.overall.passed, 24, "{:?}", report.per_episode);
-    assert_eq!(report.by_schema.len(), 4);
-    for stats in report.by_schema.values() {
-        assert_eq!(stats.episodes, 6);
-        assert_eq!(stats.passed, 6);
-    }
-    for ep in portia_nursery::build_wild_sql_eval_suite() {
-        assert!(
-            !ep.evaluate(ep.flawed_submission()).is_pass(),
-            "flawed submission must fail on {}",
-            ep.episode_id
-        );
-    }
 }

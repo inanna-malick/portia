@@ -157,17 +157,15 @@ pub fn synthesize_deterministic_dynamic_sqlite_scenario(
             "CREATE TABLE {parent_tbl} (
                 record_id INTEGER PRIMARY KEY,
                 entity_slug TEXT NOT NULL,
-                balance_credits INTEGER NOT NULL,
-                policy_decision TEXT NOT NULL,
-                lock_state TEXT NOT NULL,
-                steward_handle TEXT NOT NULL
+                quantity_units INTEGER NOT NULL,
+                status_code TEXT NOT NULL
             );"
         ),
         format!(
             "INSERT INTO {parent_tbl} VALUES
-                (101, 'lot-{suffix}-alpha', 850, 'ASK', 'CLEAR', 'steward_ops'),
-                (102, 'lot-{suffix}-beta', 1200, 'ALLOW', 'CLEAR', 'steward_auto'),
-                (103, 'lot-{suffix}-gamma', 400, 'DENY', 'LOCKED', 'steward_sec');"
+                (101, 'lot-{suffix}-alpha', 850, 'PENDING'),
+                (102, 'lot-{suffix}-beta', 1200, 'ACTIVE'),
+                (103, 'lot-{suffix}-gamma', 400, 'ARCHIVED');"
         ),
     ];
     for child_idx in 1..clamped_tables {

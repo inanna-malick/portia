@@ -18,7 +18,10 @@ pub use builders::{
     arb_app_type, arb_domain_skin, arb_scenario_coordinate, arb_scenario_language,
     MaterializedScenarioDomain,
 };
-pub use coordinate::{AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage};
+pub use coordinate::{
+    parse_scale_band_flexible, AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage,
+    WorldPartition,
+};
 pub use coroner::{
     build_default_operator_agenda, ScenarioEpisodeSummary, ScenarioWipeoutDiagnosis,
     Wave1Disposition, WaveTransitionReceipt,

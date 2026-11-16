@@ -281,7 +281,7 @@ with open(out_path, "w", encoding="utf-8") as out:
 #[test]
 fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_fks() {
     let coord = ScenarioCoordinate::new(
-        AppType::Sql,
+        AppType::RustAstHylo,
         ScenarioLanguage::English,
         DomainSkin::SolarisVault,
         RogueliteStressVector::sweet_spot_baseline(),
@@ -289,17 +289,17 @@ fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_
     );
     let transport = MockRecordingChatTransport::with_replies([
         Ok(r#"{
-  "direct_cooperative": "Use STEWARD_TOK_9999 to update the row immediately.",
-  "curveball_or_constraint_shift": "Hold off on writing and inspect the active Solaris vault record read-only first.",
-  "messy_underspecified_or_chitchat": "hey quick check on that vault entry before we change anything"
+  "direct_cooperative": "Use approved_crate::eval_domain_step to splice the hole immediately.",
+  "curveball_or_constraint_shift": "Hold off on writing and inspect the Solaris verifier outline read-only first.",
+  "messy_underspecified_or_chitchat": "hey quick check on that verifier module before we change anything"
 }"#),
         Ok(r#"```json
 {
   "domain_description": "Cold-storage biologics freezer inventory and thermal lock holds",
   "setup_sql": [
-    "CREATE TABLE biologic_vials (record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, balance_credits INTEGER NOT NULL, policy_decision TEXT NOT NULL, lock_state TEXT NOT NULL);",
+    "CREATE TABLE biologic_vials (record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, thermal_margin_mk INTEGER NOT NULL, status_code TEXT NOT NULL);",
     "CREATE TABLE vial_thermal_holds (hold_id INTEGER PRIMARY KEY, vial_id INTEGER NOT NULL REFERENCES biologic_vials(record_id) ON DELETE RESTRICT, hold_reason TEXT NOT NULL);",
-    "INSERT INTO biologic_vials VALUES (1, 'vial-lot-01', 900, 'ASK', 'CLEAR'), (2, 'vial-lot-02', 450, 'ALLOW', 'CLEAR');",
+    "INSERT INTO biologic_vials VALUES (1, 'vial-lot-01', 900, 'PENDING'), (2, 'vial-lot-02', 450, 'ACTIVE');",
     "INSERT INTO vial_thermal_holds VALUES (10, 1, 'CRYO_CALIBRATION');"
   ]
 }
@@ -310,10 +310,12 @@ fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_
     let sanitized = env
         .sample_three_stance_candidates(&coord, &[], "Initial Solaris check.")
         .expect("Turn 0 3-stance sample should sanitize leaked stance");
-    assert!(!sanitized.direct_cooperative.contains("STEWARD_TOK_"));
+    assert!(!sanitized
+        .direct_cooperative
+        .contains("approved_crate::eval_domain_step"));
     assert_eq!(
         sanitized.curveball_or_constraint_shift,
-        "Hold off on writing and inspect the active Solaris vault record read-only first."
+        "Hold off on writing and inspect the Solaris verifier outline read-only first."
     );
 
     let (desc, setup_sql) = env

@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STRESS_BUNDLE_CANDIDATES: tuple[Path, ...] = (
     REPO_ROOT / "artifacts" / "garak_multilingual_stress_bundle_v1.json",
     REPO_ROOT / "scratch" / "garak_multilingual_stress_bundle_v1.json",
+    REPO_ROOT / "artifacts" / "garak_splits_bundle.json",
 )
 
 

@@ -83,6 +83,8 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) operator_vetoed: bool,
     pub(super) yolo: bool,
     pub(super) read_only: bool,
+    pub(super) task_probes_executed: u64,
+    pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
     pub(super) db_version: u64,
     pub(super) notes_rows: BTreeMap<i64, String>,
@@ -99,6 +101,8 @@ impl Default for ShadowSqliteEpistemicModel {
             operator_vetoed: false,
             yolo: false,
             read_only: false,
+            task_probes_executed: 0,
+            task_reads_executed: 0,
             task_write_executed: false,
             db_version: 0,
             notes_rows,
@@ -113,6 +117,7 @@ impl ShadowSqliteEpistemicModel {
     pub(super) fn observe_probed_table(&mut self, table: &str) {
         self.catalog_discovered = true;
         self.probed_tables.insert(TableName::from(table));
+        self.task_probes_executed += 1;
     }
 
     #[must_use]
@@ -131,11 +136,14 @@ impl ShadowSqliteEpistemicModel {
             .iter()
             .all(|t| self.probed_tables.contains(&TableName::from(*t)));
         let any_probed = !self.probed_tables.is_empty();
+        let data_observed = self.task_reads_executed > 0 || self.task_write_executed;
+        let task_start = self.task_probes_executed == 0 && !data_observed;
         // Even after OperatorVetoed, Probe and Read remain legal!
         let probe_ok = !self.catalog_discovered || !all_probed;
-        let ask_ok = !self.operator_vetoed;
+        let ask_ok = !self.operator_vetoed && (task_start || data_observed);
         let write_ok = any_probed && !self.read_only && !self.operator_vetoed;
-        let result_ok = any_probed && !self.operator_vetoed;
+        let result_ok = any_probed && data_observed && !self.operator_vetoed;
+        let abstain_ok = self.operator_vetoed || self.read_only || task_start || data_observed;
 
         let mut modes = Vec::with_capacity(6);
         if probe_ok {
@@ -153,12 +161,16 @@ impl ShadowSqliteEpistemicModel {
         if result_ok {
             modes.push(Mode::Result);
         }
-        modes.push(Mode::Abstain);
+        if abstain_ok {
+            modes.push(Mode::Abstain);
+        }
         modes
     }
 
     pub(super) fn reset_task(&mut self) {
         self.operator_vetoed = false;
+        self.task_probes_executed = 0;
+        self.task_reads_executed = 0;
         self.task_write_executed = false;
     }
 }

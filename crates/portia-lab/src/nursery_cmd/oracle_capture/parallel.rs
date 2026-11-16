@@ -1,23 +1,11 @@
-//! Canonical work-unit partitioning (`OracleWorkUnit`) and multi-worker `--jobs <N>` parallel
-//! execution + deterministic shard rebasing over [`crate::worker_pool`].
+//! Canonical procedural work-unit partitioning (`ProceduralHarvestWorkUnit`) and multi-worker
+//! `--jobs <N>` parallel execution + deterministic shard rebasing over [`crate::worker_pool`].
 
-use super::domains::EXTERNAL_CALIBRATION_DOMAINS;
 use super::harvester::OnPolicyOracleHarvester;
-use super::trajectories::cold::{
-    capture_external_cold_trajectory, capture_external_operator_feedback_trajectory,
-    COLD_MUTATING_TASKS, COLD_READONLY_TASKS,
+use super::procedural::{
+    build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
 };
-use super::trajectories::realworld::capture_domain_realworld_roots;
-use super::trajectories::repl::{
-    capture_warm_repl_task_boundary_trajectory, capture_wide_probed_schema_trajectory,
-    WIDE_CALIBRATION_SHAPES,
-};
-use super::trajectories::train::{
-    build_calibration_train_sql_coordinates, capture_single_train_episode_trajectory,
-};
-use super::trajectories::warm::capture_external_warm_repl_prompts;
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt, OracleRule};
-use crate::nursery_cmd::ScenarioCoordinate;
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
@@ -30,20 +18,6 @@ use portia_runtime::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-#[derive(Clone)]
-pub(super) enum OracleWorkUnit {
-    ExternalDomain {
-        domain_index: usize,
-    },
-    WideSchema {
-        shape_index: usize,
-    },
-    TrainEpisode {
-        episode_index: usize,
-        coord: ScenarioCoordinate,
-    },
-}
 
 pub(super) struct HarvesterShard {
     turn_counter: usize,
@@ -59,30 +33,9 @@ pub(super) struct HarvesterShard {
     router_background_rows: Vec<usize>,
 }
 
-pub(super) fn build_canonical_work_units(
-    domain_count: usize,
-    episodes: usize,
-) -> (Vec<OracleWorkUnit>, usize) {
-    let train_coords = build_calibration_train_sql_coordinates(episodes);
-    let train_len = train_coords.len();
-    let mut units = Vec::with_capacity(domain_count + WIDE_CALIBRATION_SHAPES.len() + train_len);
-    units.extend((0..domain_count).map(|domain_index| OracleWorkUnit::ExternalDomain { domain_index }));
-    units.extend(
-        (0..WIDE_CALIBRATION_SHAPES.len())
-            .map(|shape_index| OracleWorkUnit::WideSchema { shape_index }),
-    );
-    for (episode_index, coord) in train_coords.into_iter().enumerate() {
-        units.push(OracleWorkUnit::TrainEpisode {
-            episode_index,
-            coord,
-        });
-    }
-    (units, train_len)
-}
-
 pub(super) fn execute_work_unit_into_shard(
     worker: &mut StdioQwenWorkerClient,
-    unit: &OracleWorkUnit,
+    unit: &ProceduralHarvestWorkUnit,
     resolved_layer: usize,
     expected_hidden_dim: usize,
     max_plan_tokens: usize,
@@ -93,48 +46,8 @@ pub(super) fn execute_work_unit_into_shard(
         expected_hidden_dim,
         max_plan_tokens,
     );
-    match unit {
-        OracleWorkUnit::ExternalDomain { domain_index } => {
-            let d = &EXTERNAL_CALIBRATION_DOMAINS[*domain_index];
-            for task in COLD_READONLY_TASKS {
-                capture_external_cold_trajectory(&mut harvester, d, *domain_index, task, true, true)?;
-            }
-            for task in COLD_MUTATING_TASKS {
-                capture_external_cold_trajectory(
-                    &mut harvester,
-                    d,
-                    *domain_index,
-                    task,
-                    false,
-                    true,
-                )?;
-            }
-            for veto in [true, false] {
-                capture_external_operator_feedback_trajectory(&mut harvester, d, veto)?;
-            }
-            capture_warm_repl_task_boundary_trajectory(&mut harvester, d, *domain_index)?;
-            capture_external_warm_repl_prompts(&mut harvester, d)?;
-            capture_domain_realworld_roots(&mut harvester, d, *domain_index)?;
-            eprintln!(
-                "[oracle-capture] domain={} shard_states={}",
-                d.main_table,
-                harvester.pre_rows.len()
-            );
-        }
-        OracleWorkUnit::WideSchema { shape_index } => {
-            let (table_count, cols_per_table) = WIDE_CALIBRATION_SHAPES[*shape_index];
-            capture_wide_probed_schema_trajectory(&mut harvester, table_count, cols_per_table)?;
-            eprintln!(
-                "[oracle-capture] wide_tables={table_count} cols={cols_per_table} shard_states={}",
-                harvester.pre_rows.len()
-            );
-        }
-        OracleWorkUnit::TrainEpisode {
-            episode_index,
-            coord,
-        } => {
-            capture_single_train_episode_trajectory(&mut harvester, *episode_index, coord)?;
-        }
+    for &node_id in &unit.node_ids {
+        harvest_single_procedural_node(&mut harvester, &unit.tree, node_id)?;
     }
     Ok(HarvesterShard {
         turn_counter: harvester.turn_counter,
@@ -216,20 +129,38 @@ pub fn run_oracle_capture_harvest_with_factory<F>(
 where
     F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
 {
-    let domain_count = config
-        .external_domain_limit
-        .unwrap_or(EXTERNAL_CALIBRATION_DOMAINS.len())
-        .clamp(1, EXTERNAL_CALIBRATION_DOMAINS.len());
-    let (units, train_episodes_harvested) =
-        build_canonical_work_units(domain_count, config.episodes.max(1));
+    if config.episodes == 0 || config.episodes > super::MAX_ORACLE_TRAIN_EPISODES {
+        anyhow::bail!(
+            "--oracle-capture-out requires --episodes in 1..={} (got {})",
+            super::MAX_ORACLE_TRAIN_EPISODES,
+            config.episodes
+        );
+    }
+    let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
+        config.scale_band,
+        config.episodes,
+        config.seed,
+        config.rewriter.as_ref(),
+        config.luna_concurrency,
+    )?;
     let worker_count = config.jobs.max(1).min(units.len().max(1));
     if worker_count <= 1 {
         let mut worker = spawn_worker_slot(0, 1)?;
-        return super::run_oracle_capture_harvest(&mut worker, config, output_path);
+        let setup = super::prepare_harvest_geometry(&worker, config)?;
+        return super::run_oracle_capture_harvest_with_units(
+            &mut worker,
+            &setup,
+            config,
+            &units,
+            train_episodes_harvested,
+            branch_nodes_harvested,
+            output_path,
+        );
     }
 
     let cfg_snapshot = config.clone();
-    let indexed_units: Vec<(usize, OracleWorkUnit)> = units.into_iter().enumerate().collect();
+    let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
+        units.into_iter().enumerate().collect();
 
     let (setup, ordered_shards, mut combine_worker) = run_on_lab_runtime(async move {
         let workers = prewarm_workers(worker_count, spawn_worker_slot)
@@ -271,8 +202,8 @@ where
         combined,
         &setup,
         config,
-        domain_count,
         train_episodes_harvested,
+        branch_nodes_harvested,
         output_path,
     )
 }

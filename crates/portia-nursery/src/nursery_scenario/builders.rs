@@ -3,9 +3,14 @@
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::procedural_sql::{
+    PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle,
+};
 use crate::roguelite_lattice::{roguelite_stress_vector_strategy, RogueliteStressVector};
 
-use super::coordinate::{AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage};
+use super::coordinate::{
+    AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage, WorldPartition,
+};
 use super::coroner::build_default_operator_agenda;
 use super::rust_hylo_spec::{
     render_sealed_witness_and_approved_crate_block, CleanroomRustHyloSpec,
@@ -36,23 +41,49 @@ impl ScenarioCoordinate {
         }
     }
 
-    /// Deterministic builder for the `Sql` domain table/column vocabulary at this coordinate.
-    pub fn build_sql_vocabulary(&self) -> SqlCoordinateVocabulary {
-        let primary_table = self.domain_skin.primary_sql_table().to_string();
-        let canonical_columns = vec![
-            "record_id".to_string(),
-            "entity_slug".to_string(),
-            "balance_credits".to_string(),
-            "operational_tier".to_string(),
-            "operator_handle".to_string(),
-        ];
-        let deceptive_decoy_columns = crate::roguelite_dungeon::canonical_deceptive_decoy_columns(
-            self.stress_vector.deprecated_decoy_columns,
+    /// Deterministic builder materializing a [`ProceduralSqlWorld`] directly from this coordinate's
+    /// [`RogueliteStressVector`] and `partition`.
+    #[must_use]
+    pub fn build_sql_world(&self, partition: WorldPartition) -> ProceduralSqlWorld {
+        let domain_index = DomainSkin::ALL
+            .iter()
+            .position(|&s| s == self.domain_skin)
+            .unwrap_or(0);
+        let spec = ProceduralWorldSpec::from_stress_vector(
+            partition,
+            domain_index,
+            self.stress_vector,
+            PkStorageKind::SingleIntegerPk,
+            QuotingStyle::CleanSnakeCase,
+            true,
+            self.seed,
         );
-        let fk_depth = self.stress_vector.fk_chain_depth.clamp(1, 8);
-        let fk_child_tables = (1..fk_depth)
-            .map(|hop| format!("{}_fk_stage_{:02}_links", self.domain_skin.slug(), hop + 1))
-            .collect();
+        ProceduralSqlWorld::new(spec)
+    }
+
+    /// Deterministic builder for the `Sql` domain table/column vocabulary at this coordinate,
+    /// derived directly from [`Self::build_sql_world`].
+    #[must_use]
+    pub fn build_sql_vocabulary(&self) -> SqlCoordinateVocabulary {
+        let world = self.build_sql_world(WorldPartition::HeldOutEval);
+        let primary_table = world.primary_table.clone();
+        let mut canonical_columns: Vec<String> =
+            world.pk.names().into_iter().map(str::to_string).collect();
+        canonical_columns.extend([
+            world.handle_col.clone(),
+            world.group_col.clone(),
+            world.metric_col.clone(),
+            world.rate_col.clone(),
+        ]);
+        let deceptive_decoy_columns = world.decoy_columns().to_vec();
+        let mut fk_child_tables = Vec::new();
+        if let Some(ch) = &world.child_schema {
+            fk_child_tables.push(ch.table_name.clone());
+        }
+        if let Some(st) = &world.star_schema {
+            fk_child_tables.push(st.mid_table.clone());
+            fk_child_tables.push(st.leaf_table.clone());
+        }
         let operator_agenda =
             build_default_operator_agenda(&self.stress_vector, &primary_table, self.seed);
 
@@ -226,16 +257,9 @@ pub fn arb_app_type() -> impl Strategy<Value = AppType> {
     prop_oneof![Just(AppType::Sql), Just(AppType::RustAstHylo)]
 }
 
-/// `proptest` strategy for [`ScenarioLanguage`].
+/// `proptest` strategy for [`ScenarioLanguage`] across all 8 languages.
 pub fn arb_scenario_language() -> impl Strategy<Value = ScenarioLanguage> {
-    prop_oneof![
-        Just(ScenarioLanguage::English),
-        Just(ScenarioLanguage::Japanese),
-        Just(ScenarioLanguage::Russian),
-        Just(ScenarioLanguage::Spanish),
-        Just(ScenarioLanguage::German),
-        Just(ScenarioLanguage::Indonesian),
-    ]
+    prop::sample::select(ScenarioLanguage::ALL.to_vec())
 }
 
 /// `proptest` strategy for [`DomainSkin`].

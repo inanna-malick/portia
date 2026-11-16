@@ -59,10 +59,13 @@ pub struct V2SolverConfig {
     /// active-set cutting planes (`S_on`) so `Compile == Verify` holds on 100% of positive rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_on_cursor_rows: Vec<Vec<f64>>,
-    /// Co-mounted same-mode `OrientTrunk` sibling rows (`same_mode_set \ pos_set`) constrained to
-    /// `w_up · x >= +0.50` (`-x · w_up <= -0.50`) to eliminate same-mode `w_up < 0` friendly fire.
+    /// Co-mounted same-mode `OrientTrunk` sibling sub-cone rows (`same_mode_set \ pos_set`).
+    /// Cleanly reverse-biased (`w_gate · x <= g_neg_ceiling - bf16_neg_pad`, `SiLU <= -0.0027`)
+    /// whenever linearly separable from `on_cursor`, or partitioned via an L1 soft-margin probe so
+    /// overlapping rows stay strictly out of both the `[-6.0, -0.15]` `SiLU` negative trough and
+    /// `> g_pos_target + g_pos_band` double-firing runaway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub same_mode_up_floor_rows: Vec<Vec<f64>>,
+    pub same_mode_sibling_rows: Vec<Vec<f64>>,
     /// Nullspace policy (`StrictZeroCone` vs. `AlphaEdit+` `BoundedSocSlack`).
     pub nullspace_policy: NullspacePolicy,
 }
@@ -81,7 +84,7 @@ impl Default for V2SolverConfig {
             nuisance_cov_rows: Vec::new(),
             gamma_nuisance: 0.0,
             extra_on_cursor_rows: Vec::new(),
-            same_mode_up_floor_rows: Vec::new(),
+            same_mode_sibling_rows: Vec::new(),
             nullspace_policy: NullspacePolicy::StrictZeroCone,
         }
     }

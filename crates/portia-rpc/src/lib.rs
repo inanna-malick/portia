@@ -31,10 +31,9 @@ pub use transport::{
     validate_unix_socket_path_len, DaemonSpawnConfig, MAX_UNIX_SOCKET_PATH_BYTES,
 };
 pub use types::{
-    CapturedSpanSample, CartridgeSelection, InspectSessionArgs, MountedCartridgeState,
-    OpenSessionArgs, PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs, RpcServerCliArgs,
-    SessionId, SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry,
-    WireRouteOpenTag,
+    CartridgeSelection, InspectSessionArgs, MountedCartridgeState, OpenSessionArgs,
+    PromptSessionArgs, QuerySessionArgs, ResumeSessionArgs, RpcServerCliArgs, SessionId,
+    SessionIdArgs, SessionOpenReceipt, SessionRunStatus, SessionTurnTraceEntry, WireRouteOpenTag,
 };
 
 use anyhow::Result;

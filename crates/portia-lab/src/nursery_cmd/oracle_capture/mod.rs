@@ -1,44 +1,35 @@
-//! Genuine On-Policy Pure-SQL `1C` Oracle Capture Harvester (`portia-lab nursery --oracle-capture-out <PATH>`)
-//! assembling a 20-rule `OrientTrunk` + 6-bank `ModePayload` [`CompileCartridgeInputSpec`].
-//! Calibration table/column names (`"kiln_glaze_firings"`, `"pipeline_stage_00"`, …) have
-//! strictly empty `{}` overlap with `examples/*.sqlite` (`304` identifiers) and `SKIN_NAMES`.
+//! Genuine On-Policy Procedural Counterfactual Oracle Capture Harvester
+//! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling a 20-rule unimodal `OrientTrunk`
+//! (`40` slots, `theta_rad = 0.65`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
+//! strictly from `WorldPartition::CalibrationTrain`.
 
 pub use self::rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
     OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, OracleRule,
-    CALIBRATION_LEXICON_ANCHORS, MAX_ORACLE_TRAIN_EPISODES,
+    DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES,
 };
-pub(in crate::nursery_cmd) use self::domains::EXTERNAL_CALIBRATION_DOMAINS;
 #[cfg(test)]
-pub(in crate::nursery_cmd) use self::{
-    domains::{
-        open_external_domain_driver, open_plain_unguarded_domain_driver, open_train_episode_driver,
-    },
-    harvester::{
-        execute_verified_driver_step, format_operator_revise_wire, format_operator_veto_wire,
-        validate_alternating_chatml_roles, validate_terminal_prose,
-    },
+pub(in crate::nursery_cmd) use self::harvester::{
+    execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
 };
 
 #[cfg(test)]
 mod contract_tests;
-pub(in crate::nursery_cmd) mod domains;
 pub(in crate::nursery_cmd) mod harvester;
 pub(crate) mod obligations;
 pub(crate) mod parallel;
+pub(crate) mod procedural;
 pub(in crate::nursery_cmd) mod rule;
-pub(crate) mod trajectories;
 
 pub use parallel::{
     run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
 };
 
 use self::harvester::{activation_key, OnPolicyOracleHarvester};
+use self::procedural::build_procedural_work_units;
 use anyhow::{bail, Context, Result};
 use obligations::assemble_oracle_obligations;
-use parallel::{
-    build_canonical_work_units, execute_work_unit_into_shard, merge_shards_in_canonical_order,
-};
+use parallel::{execute_work_unit_into_shard, merge_shards_in_canonical_order};
 use portia_compiler::cartridge_compile::{
     CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
@@ -70,7 +61,10 @@ fn resolve_checkpoint_dir(
         if explicit.is_dir() {
             return Ok(explicit.clone());
         }
-        bail!("explicit OracleCaptureHarvestConfig.checkpoint_dir {:?} does not exist", explicit);
+        bail!(
+            "explicit OracleCaptureHarvestConfig.checkpoint_dir {:?} does not exist",
+            explicit
+        );
     }
     if let Some(ref resolved) = worker.provenance.resolved_model_path {
         let p = PathBuf::from(resolved);
@@ -104,7 +98,7 @@ pub(super) fn prepare_harvest_geometry(
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     if config.episodes == 0 || config.episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(
-            "--oracle-capture-out requires --episodes in 1..={} (got {}) so held-out nursery episodes [12..24] stay strictly un-observed",
+            "--oracle-capture-out requires --episodes in 1..={} (got {}) so held-out evaluation worlds stay strictly disjoint",
             MAX_ORACLE_TRAIN_EPISODES,
             config.episodes
         );
@@ -128,22 +122,43 @@ pub(super) fn prepare_harvest_geometry(
     })
 }
 
-/// Harvest genuine on-policy `(pre_mlp, residual)` states across external multi-table SQLite
-/// domains, plain/analytical/error-repair real-world roots, wide 12/20-table cold schemas, and
-/// train episodes `[0..episodes]`.
+/// Harvest genuine on-policy `(pre_mlp, residual)` states directly from procedural counterfactual
+/// `CalibrationTrain` scenario-trees (`1..=MAX_ORACLE_TRAIN_EPISODES`).
 pub fn run_oracle_capture_harvest(
     worker: &mut StdioQwenWorkerClient,
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let setup = prepare_harvest_geometry(worker, config)?;
-    let domain_count = config
-        .external_domain_limit
-        .unwrap_or(EXTERNAL_CALIBRATION_DOMAINS.len())
-        .clamp(1, EXTERNAL_CALIBRATION_DOMAINS.len());
-    let (units, train_episodes_harvested) = build_canonical_work_units(domain_count, config.episodes);
+    let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
+        config.scale_band,
+        config.episodes,
+        config.seed,
+        config.rewriter.as_ref(),
+        config.luna_concurrency,
+    )?;
+    run_oracle_capture_harvest_with_units(
+        worker,
+        &setup,
+        config,
+        &units,
+        train_episodes_harvested,
+        branch_nodes_harvested,
+        output_path,
+    )
+}
+
+pub(super) fn run_oracle_capture_harvest_with_units(
+    worker: &mut StdioQwenWorkerClient,
+    setup: &HarvestGeometrySetup,
+    config: &OracleCaptureHarvestConfig,
+    units: &[procedural::ProceduralHarvestWorkUnit],
+    train_episodes_harvested: usize,
+    branch_nodes_harvested: usize,
+    output_path: &Path,
+) -> Result<OracleCaptureHarvestReceipt> {
     let mut shards = Vec::with_capacity(units.len());
-    for unit in &units {
+    for unit in units {
         shards.push(execute_work_unit_into_shard(
             worker,
             unit,
@@ -161,10 +176,10 @@ pub fn run_oracle_capture_harvest(
     merge_shards_in_canonical_order(&mut harvester, shards);
     finalize_oracle_capture_harvest(
         harvester,
-        &setup,
+        setup,
         config,
-        domain_count,
         train_episodes_harvested,
+        branch_nodes_harvested,
         output_path,
     )
 }
@@ -173,8 +188,8 @@ pub(super) fn finalize_oracle_capture_harvest(
     harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
-    domain_count: usize,
     train_episodes_harvested: usize,
+    branch_nodes_harvested: usize,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let total_rows = harvester.pre_rows.len();
@@ -189,13 +204,17 @@ pub(super) fn finalize_oracle_capture_harvest(
         "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
         assembled.obligations.len()
     );
-    let weight_geometry = CompilerWeightGeometrySpec::extract_from_checkpoint(
+    let mut weight_geometry = CompilerWeightGeometrySpec::extract_from_checkpoint(
         &setup.checkpoint_dir,
         &CheckpointGeometryOptions::new(Some(setup.resolved_layer), &assembled.payload_token_vec),
     )
     .with_context(|| {
-        format!("failed extracting pure-Rust checkpoint geometry from {:?}", setup.checkpoint_dir)
+        format!(
+            "failed extracting pure-Rust checkpoint geometry from {:?}",
+            setup.checkpoint_dir
+        )
     })?;
+    let geom_matrices = weight_geometry.take_safetensors_matrices();
 
     let out_file_name = output_path
         .file_name()
@@ -204,14 +223,21 @@ pub(super) fn finalize_oracle_capture_harvest(
         .ok_or_else(|| anyhow::anyhow!("invalid oracle capture output_path {output_path:?}"))?;
     let sidecar_file_name = format!("{out_file_name}.activations.safetensors");
     let sidecar_path = output_path.with_file_name(&sidecar_file_name);
-    write_f64_row_matrices_sidecar(
-        &sidecar_path,
-        &BTreeMap::from([
-            (format!("activations.{}", setup.resolved_layer), harvester.pre_rows.as_slice()),
-            (format!("residuals.{}", setup.resolved_layer), harvester.res_rows.as_slice()),
-        ]),
-    )
-    .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
+    let mut sidecar_tensors: BTreeMap<String, &[Vec<f64>]> = BTreeMap::from([
+        (
+            format!("activations.{}", setup.resolved_layer),
+            harvester.pre_rows.as_slice(),
+        ),
+        (
+            format!("residuals.{}", setup.resolved_layer),
+            harvester.res_rows.as_slice(),
+        ),
+    ]);
+    for (key, mat) in &geom_matrices {
+        sidecar_tensors.insert(key.clone(), mat.as_slice());
+    }
+    write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_tensors)
+        .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
 
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
@@ -245,8 +271,9 @@ pub(super) fn finalize_oracle_capture_harvest(
         target_layer: setup.resolved_layer,
         base_intermediate_size: setup.base_intermediate_size,
         widened_slots: config.widened_slots,
-        external_domains_harvested: domain_count,
+        seed: config.seed,
         train_episodes_harvested,
+        branch_nodes_harvested,
         total_captured_states: total_rows,
         rule_positive_counts: assembled.rule_positive_counts,
         payload_positive_counts: assembled.payload_positive_counts,

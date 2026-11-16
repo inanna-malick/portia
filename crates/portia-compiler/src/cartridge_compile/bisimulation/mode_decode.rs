@@ -165,7 +165,7 @@ pub(super) fn eval_composed_tangential_push(
     x_bf16: &[f64],
     u_rad: &[f64],
     u_tan: &[f64],
-) -> Result<(Vec<f64>, f64)> {
+) -> Result<(Vec<f64>, Vec<f64>, f64)> {
     let d = x_bf16.len();
     let mut dh_comp = vec![0.0_f64; d];
     for e in target_entries.iter().chain(extra_entries.iter()) {
@@ -182,7 +182,7 @@ pub(super) fn eval_composed_tangential_push(
     } else {
         0.0
     };
-    Ok((delta_comp_tan, composed_cos))
+    Ok((dh_comp, delta_comp_tan, composed_cos))
 }
 
 #[allow(clippy::too_many_arguments)]

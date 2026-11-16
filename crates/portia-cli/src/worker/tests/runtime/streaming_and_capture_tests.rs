@@ -230,6 +230,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &all_tables,
         catalog: portia_sql::CatalogDiscovery::Undiscovered,
+        task_phase: portia_sql::TaskEpistemicPhase::TaskStart,
         write_confirm: portia_core::WriteConfirmState::Ready,
         mutability: portia_sql::SessionMutability::ReadWrite,
     };

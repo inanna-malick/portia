@@ -127,8 +127,23 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
+    pub const fn task_probes_executed(&self) -> u64 {
+        self.task.task_probes_executed
+    }
+
+    #[must_use]
     pub const fn task_db_reads_executed(&self) -> u64 {
         self.task.db_reads_executed
+    }
+
+    #[must_use]
+    pub const fn task_data_observed(&self) -> bool {
+        self.task.data_observed()
+    }
+
+    #[must_use]
+    pub const fn task_epistemic_phase(&self) -> crate::TaskEpistemicPhase {
+        self.task.epistemic_phase()
     }
 
     #[must_use]
@@ -162,6 +177,7 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
+            task_phase: self.task.epistemic_phase(),
             write_confirm: self.task.write_confirm,
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly

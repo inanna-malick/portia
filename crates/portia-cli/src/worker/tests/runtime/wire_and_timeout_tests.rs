@@ -221,11 +221,25 @@ turns = [
         (198, "\n</sql>", [198, 522, 998, 29]),
     ],
     [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1005, "Read wallet 101.\n", [1005, 198]),
+        (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005, 2006]),
+        (198, "\n</sql>", [198, 522, 998, 29]),
+    ],
+    [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1010, "Report balance.\n", [1010, 198]),
         (2010, "{\"wallet_id\":101,\"credits\":500}", [2010, 2011, 2012]),
         (198, "\n</to_user>", [198, 522, 999, 29]),
+    ],
+    [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1015, "Read holder.\n", [1015, 198]),
+        (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
+        (198, "\n</sql>", [198, 522, 998, 29]),
     ],
     [
         (27604, " RESULT", [27604]),
@@ -311,8 +325,8 @@ for line in sys.stdin:
             InteractionItem::HarnessNote { .. } => None,
         })
         .collect();
-    // Prompt 1: UserPrompt(0), Assistant(0), Obs(0), Assistant(1), Obs(1)
-    // Prompt 2: UserPrompt(2), Assistant(2), Obs(2)
-    assert_eq!(turn_indices, vec![0, 0, 0, 1, 1, 2, 2, 2]);
+    // Prompt 1: UserPrompt(0), Assistant(0), Obs(0), Assistant(1), Obs(1), Assistant(2), Obs(2)
+    // Prompt 2: UserPrompt(3), Assistant(3), Obs(3), Assistant(4), Obs(4)
+    assert_eq!(turn_indices, vec![0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 4, 4]);
 }
 

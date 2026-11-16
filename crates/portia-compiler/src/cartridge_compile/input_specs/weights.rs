@@ -7,9 +7,19 @@ use serde::{Deserialize, Serialize};
 /// Raw DeltaNet decay/update gate projection weights (`in_proj_a`, `in_proj_b`, `input_layernorm`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DeltaNetLayerWeightSpec {
-    #[serde(default, alias = "w_a", alias = "in_proj_a_weight")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "w_a",
+        alias = "in_proj_a_weight"
+    )]
     pub in_proj_a: Vec<Vec<f64>>,
-    #[serde(default, alias = "w_b", alias = "in_proj_b_weight")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "w_b",
+        alias = "in_proj_b_weight"
+    )]
     pub in_proj_b: Vec<Vec<f64>>,
     #[serde(
         default,

@@ -42,63 +42,73 @@ pub(super) fn assemble_oracle_obligations(
     base_intermediate_size: usize,
     widened_slots: usize,
 ) -> Result<AssembledOracleObligations> {
+    let payload_slot_base = 2 * OracleRule::ALL.len();
+    if payload_slot_base > widened_slots {
+        bail!(
+            "20 unimodal OrientTrunk obligations require {payload_slot_base} slots, exceeding widened_slots={widened_slots}"
+        );
+    }
     let mut obligations = Vec::with_capacity(OracleRule::ALL.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
-    let router_scope_rows: BTreeSet<usize> = harvester.groups.values().flatten().copied().collect();
     let router_bg = distinct_rows(
         &harvester.pre_rows,
         harvester.router_background_rows.iter().copied(),
     );
 
+    let mut mode_pos_keys: BTreeMap<Mode, BTreeSet<Vec<u64>>> = BTreeMap::new();
     for rule in OracleRule::ALL {
+        let mode = rule.expected_mode();
+        if let Some(rows) = harvester.groups.get(&rule) {
+            let set = mode_pos_keys.entry(mode).or_default();
+            for &idx in rows {
+                if let Some(pre) = harvester.pre_rows.get(idx) {
+                    set.insert(activation_key(pre));
+                }
+            }
+        }
+    }
+
+    for (rule_idx, rule) in OracleRule::ALL.into_iter().enumerate() {
+        let mode = rule.expected_mode();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
             bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
         }
         rule_positive_counts.insert(rule, pos_raw.len());
-    }
-
-    for (mode_idx, mode) in Mode::ALL.into_iter().enumerate() {
-        let mode_raw: Vec<usize> = OracleRule::ALL
-            .into_iter()
-            .filter(|r| r.expected_mode() == mode)
-            .flat_map(|r| harvester.groups.get(&r).into_iter().flatten().copied())
-            .collect();
-        let pos_idx = distinct_rows(&harvester.pre_rows, mode_raw.into_iter());
+        let pos_idx = distinct_rows(&harvester.pre_rows, pos_raw.into_iter());
         if pos_idx.is_empty() {
-            bail!("mode-level OrientTrunk obligation for {mode:?} collected 0 distinct positive rows");
+            bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
         distinct_router_positives += pos_idx.len();
-        let pos_keys: BTreeSet<Vec<u64>> = pos_idx
-            .iter()
-            .map(|i| activation_key(&harvester.pre_rows[*i]))
-            .collect();
+        let cross_mode_rows = OracleRule::ALL
+            .into_iter()
+            .filter(|other| other.expected_mode() != mode)
+            .flat_map(|other| harvester.groups.get(&other).into_iter().flatten().copied());
         let neg_idx = distinct_suppression_rows(
             &harvester.pre_rows,
-            router_scope_rows.iter().copied(),
-            &pos_keys,
+            cross_mode_rows,
+            &mode_pos_keys[&mode],
         );
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: None,
-            obligation_id: format!("orient_{}", mode.as_str().to_lowercase()),
+            obligation_id: rule.as_str().to_string(),
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
             layer: LayerIndex::new(resolved_layer),
-            slots: SlotRange::pair(base_intermediate_size + 2 * mode_idx),
+            slots: SlotRange::pair(base_intermediate_size + 2 * rule_idx),
             positive_prompt_indices: pos_idx,
             negative_prompt_indices: neg_idx,
             background_prompt_indices: router_bg.clone(),
             v_target: Vec::new(),
-            theta_rad: 0.90,
+            theta_rad: 0.65,
             gate_target: 3.5,
             gate_neg_target: -8.5,
             expected_mode: Some(mode),
         });
     }
 
-    let payload_slot_base = 2 * Mode::ALL.len();
     let mut payload_positive_counts = BTreeMap::new();
     let mut payload_tokens = BTreeSet::new();
     let mut next_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();

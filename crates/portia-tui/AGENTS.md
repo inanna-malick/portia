@@ -1,0 +1,35 @@
+# `portia-tui` — Agent Map (`crates/portia-tui/AGENTS.md`)
+
+`portia-tui` is Portia's terminal UI built on `tokio` + `iocraft 0.9` + `crossterm` + `sqlparser`. It supports split-drawer fullscreen mode (`portia-cli tui`) and `--inline` scrollback mode (`--width` / `--height` / `COLUMNS` / `LINES`), streaming live token generation and pausing cleanly on out-of-context `[MODE: WRITE]` confirmation docks.
+
+---
+
+## Module Map
+
+- `src/app/` (`7` files) — `iocraft` component tree & input dispatch:
+  - `mod.rs`, `chrome.rs`, `workspace_view.rs` — `PortiaTuiApp`, `PortiaWorkspaceSnapshot`, header scale/cartridge badges, and two-pane layout.
+  - `confirm_dock.rs`, `ask_session.rs` — `WriteSqlConfirm` (`Approve / Reject / Revise`) and `ConversationalClarify` interactive docks.
+  - `key_dispatch.rs` — Keybindings (`Ctrl+T` sidebar toggle, `Ctrl+Q`/`Ctrl+C`/`Ctrl+D`, `Ctrl+U`/`Ctrl+W`/`Ctrl+A`/`Ctrl+E`, `Esc` cancel, `PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`).
+  - `snapshot.rs` — Headless frame renderer (`render_two_pane_tui_frame`), `detect_terminal_size`, and surfaced error formatters.
+- `src/runtime/` (`5` files) — Background worker & SQL actor (`actor.rs`, `engine.rs`, `runner.rs`, `commands.rs`) communicating over `tokio::sync::{mpsc, watch}` with `tokio::select!` token-boundary cancellation (zero polling sleeps) and optional `PORTIA_SESSION_LOG` frame logging.
+- `src/state/` (`7` files) — `TwoPaneTuiState`, grapheme-safe `ComposerBuffer`, `PromptHistory`, `PaneScrollViewport`, `ask_effect.rs` (`latest_write_confirm_state`, `classify_coroutine_step_effect`), `model_scale.rs` (`TuiModelScaleSpec` re-exporting `portia_rpc::ModelScaleSpec`), and `recording.rs` (`AnnotatedContextSpan`).
+- `src/transcript/` (`8` files — at directory cap) — Left-pane rendering:
+  - `workspace.rs` — Default `SidebarMode::Hidden` clean workspace renderer (`build_clean_workspace_lines`).
+  - `ooda.rs`, `sql_highlight.rs` (`sqlparser`), `result_table.rs` (Unicode grids), `result_cards.rs` (`/x` vertical record cards), `prose_cards.rs`, and `export.rs` (`/export <path.csv|path.json>`).
+- `src/trace/` (`4` files) — Right-pane inspector (`Ctrl+T` / `/trace`): `drawer.rs`, `epochs.rs` (`CartridgeEpoch`), and `tokens.rs` (`ControlTokenBadge`).
+- `src/tests/` (`8` files) & `tests/proptest_composer_and_ansi_sanitization.rs` — Unit, streaming-span, wrapping, multi-scale, and `proptest` ANSI/control-sequence sanitization suites.
+
+---
+
+## Trunk-Grafting Guidance & Invariants
+
+- **Whole-Snapshot State Round-Trip (`src/runtime/actor.rs:112-114`, `src/state/mod.rs`):** The worker actor broadcasts `WorkerToUiEvent::StateSnapshot(Box<TwoPaneTuiState>)`. Every new field on `TwoPaneTuiState` must derive/implement `Clone + Serialize + #[serde(default)]`, and local UI toggles (`key_dispatch.rs`) must BOTH mutate local UI state AND send `UiLocalMutation` to the actor so the next worker snapshot does not overwrite user toggles.
+- **Per-Turn Cancel Signal Reset (`src/runtime/actor.rs:102, 206`):** One shared `AtomicBool` drives both `LiveSqlSessionDriver` query cancellation and `await_ui_ask_reply` (`tokio::select! { biased; ... }`). Always reset it at turn start (`actor.rs:206`), or the subsequent turn will abort immediately.
+- **KV Coherence Flag (`needs_session_reset`, `src/runtime/actor.rs:247-268`):** Cancel and error paths must set `needs_session_reset` and invoke `worker.reset_session()` alongside `reset_kv_window_tracking` (`reset_interactive_sql_session` in `runner.rs` is the single `/reset` trunk).
+- **Mandatory Terminal Sanitization:** Every untrusted DB cell, error, or model string rendered into `iocraft::MixedTextContent` must pass `sanitize_terminal_text` / `sanitize_terminal_single_line` + `strip_wire_route_tags` (verified by `tests/proptest_composer_and_ansi_sanitization.rs`).
+
+## Verification
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-tui"
+```

@@ -369,6 +369,97 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         eng.select_kv_slot("s-2")
         self.assertEqual(eng.past_key_values, {"history": [2, 9]})
 
+    def test_empty_reset_kv_prefill_span_matcher_isolation_and_missing_residual_fail_closed(self) -> None:
+        import torch
+
+        class BranchModel:
+            def __init__(self) -> None:
+                self.rope_deltas: object = "stale_rope"
+                self.model = type("Inner", (), {"layers": [], "rope_deltas": "stale_inner_rope"})()
+
+            def __call__(self, input_ids: torch.Tensor, past_key_values: object = None, use_cache: bool = True, logits_to_keep: int = 1) -> object:
+                ids = [int(t) for t in input_ids[0].tolist()]
+                logits = torch.full((1, 1, 256), -5.0, dtype=torch.float32)
+                logits[0, 0, ord("A")] = 15.0
+                return type("Out", (), {"past_key_values": {"ids": ids}, "logits": logits})()
+
+        byte_tok = type(
+            "ByteTok",
+            (),
+            {
+                "eos_token_id": 0,
+                "bos_token_id": None,
+                "special_token_ids": [0],
+                "tokens": [b"<eos>"] + [bytes([i]) for i in range(1, 256)],
+                "__len__": lambda _s: 256,
+                "__call__": lambda _s, s: [int(b) for b in s.encode("utf-8")],
+                "encode": lambda _s, t, add_special_tokens=False: [int(b) for b in t.encode("utf-8")],
+                "decode": lambda _s, tids, skip_special_tokens=False: bytes(int(t) for t in tids if 0 < int(t) < 256).decode("utf-8", errors="replace"),
+            },
+        )()
+        ll_tok = worker_mod.llguidance.LLTokenizer(worker_mod.llguidance.TokenizerWrapper(byte_tok))
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.model = BranchModel()
+        eng.tokenizer = byte_tok
+        eng.ll_tokenizer = ll_tok
+        eng.base_intermediate_size, eng.d_model, eng.reserved_slots, eng.extended_intermediate_size = 4, 4, 0, 4
+        eng.modified_layers, eng.cartridges, eng.permanent_static_layers, eng.manifest_mode_grammars = set(), {"OrientTrunk": {}, "ModePayload:Read": {}}, {}, {}
+        eng.active_bank = "Uninitialized"
+        eng.runtime_provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base"}
+
+        # 1. Warm branch 1, then call `prefill(text="", reset_kv=True)` (empty root prefill):
+        #    `last_logits`, `top_token_ids`, `last_captured_layers`, and `rope_deltas` MUST be cleared!
+        worker_mod.handle_worker_request(eng, {"op": "prefill", "bank": "OrientTrunk", "text": "hi", "reset_kv": True})
+        eng._last_captured_layers = {"22": {"pre_mlp": [1.0]}}
+        empty_reset = worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "bank": "Base", "text": "", "reset_kv": True}
+        )
+        self.assertEqual(empty_reset["token_ids"], [])
+        self.assertNotIn("top_token_ids", empty_reset)
+        self.assertIsNone(eng.last_logits)
+        self.assertEqual(eng._last_captured_layers, {})
+        self.assertIsNone(eng.model.rope_deltas)
+        self.assertIsNone(eng.model.model.rope_deltas)
+        with self.assertRaises(RuntimeError):
+            eng.sample_token("Base", "PayloadPen", "PayloadBody")
+
+        # 2. Span-boundary grammar isolation: a non-stopped `active_ll_matcher` in `(OrientTrunk, ModeLabel)`
+        #    is cleared automatically when `sample_token` enters `(ModePayload:Read, PayloadBody)` with `grammar_spec=None`:
+        worker_mod.handle_worker_request(eng, {"op": "prefill", "bank": "OrientTrunk", "text": "hi", "reset_kv": True})
+        eng.last_logits = torch.full((256,), -5.0, dtype=torch.float32)
+        eng.last_logits[ord("X")] = 20.0
+        eng.last_logits[ord("A")] = 50.0
+        # Mount a 2-byte grammar `"XY"` in `(OrientTrunk, ModeLabel)` and consume only `'X'` (matcher NOT stopped!):
+        s_mode = worker_mod.handle_worker_request(
+            eng,
+            {"op": "sample_token", "bank": "OrientTrunk", "phase": "ModeLabel", "grammar_spec": {"LarkGrammar": 'start: "XY"'}},
+        )
+        self.assertEqual(s_mode["token_id"], ord("X"))
+        self.assertIsNotNone(eng.active_ll_matcher)
+        # Switch directly to `(ModePayload:Read, PayloadBody)` with `grammar_spec=None`: stale `'Y'` matcher must NOT bleed!
+        s_payload = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "bank": "ModePayload:Read", "phase": "PayloadBody"}
+        )
+        self.assertIsNone(eng.active_ll_matcher)
+        self.assertEqual(s_payload["token_id"], ord("A"))
+
+        # 3. `capture_layers_during(..., capture_residual=True)` fails closed if hook sees empty `inp` and no kwargs:
+        class BadNoArgNorm:
+            def register_forward_hook(self, fn: object, **kw: object) -> object:
+                self._fn = fn
+                return type("H", (), {"remove": lambda _s: None})()
+
+            def fire_empty(self) -> None:
+                self._fn(self, (), torch.ones(1, 1, 4))  # type: ignore[attr-defined]
+
+        bad_norm = BadNoArgNorm()
+        eng.model = type("M", (), {"model": type("I", (), {"layers": [type("L", (), {"post_attention_layernorm": bad_norm})()]})()})()
+        with self.assertRaises(RuntimeError):
+            eng.capture_layers_during([0], True, bad_norm.fire_empty)
+
 
 if __name__ == '__main__':
     unittest.main()

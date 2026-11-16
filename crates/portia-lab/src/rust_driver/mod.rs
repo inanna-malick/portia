@@ -46,21 +46,14 @@ pub fn parse_domain_skin_flexible(raw: &str) -> Result<DomainSkin> {
     }
 }
 
-/// Parse a [`ScenarioLanguage`] from a flexible CLI token (`en`, `ja`, `ru`, `es`, `de`, `id`, etc.).
+/// Parse a [`ScenarioLanguage`] from a flexible CLI token (`en`, `zh`, `es`, `ja`, `ru`, `de`, `fr`, `id`, etc.).
 pub fn parse_scenario_language_flexible(raw: &str) -> Result<ScenarioLanguage> {
-    let low = raw.trim().to_ascii_lowercase();
-    match low.as_str() {
-        "en" | "eng" | "english" => Ok(ScenarioLanguage::English),
-        "ja" | "jp" | "japanese" => Ok(ScenarioLanguage::Japanese),
-        "ru" | "rus" | "russian" => Ok(ScenarioLanguage::Russian),
-        "es" | "spa" | "spanish" => Ok(ScenarioLanguage::Spanish),
-        "de" | "deu" | "ger" | "german" => Ok(ScenarioLanguage::German),
-        "id" | "ind" | "indonesian" => Ok(ScenarioLanguage::Indonesian),
-        _ => bail!(
-            "unrecognized ScenarioLanguage {:?}; expected en, ja, ru, es, de, or id",
+    ScenarioLanguage::parse_flexible(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unrecognized ScenarioLanguage {:?}; expected en, zh, es, ja, ru, de, fr, or id",
             raw
-        ),
-    }
+        )
+    })
 }
 
 /// Live Rust AST Daily-Driver environment for multi-step `Probe -> Read -> Ask -> Write -> Result`

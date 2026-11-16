@@ -12,22 +12,6 @@ use crate::backend::SqlDialectKind;
 pub const PORTABLE_SQL_DML_LARK_GRAMMAR: &str =
     include_str!("../../../../../grammars/portable_sql_dml.lark");
 
-/// Compatibility alias for [`PORTABLE_SQL_DML_LARK_GRAMMAR`].
-pub const UPSTREAM_SQLITE_LARK_GRAMMAR: &str = PORTABLE_SQL_DML_LARK_GRAMMAR;
-
-/// Stratified portable ANSI SQL scalar & aggregate function arity rule shared across SQLite,
-/// PostgreSQL, and MySQL.
-pub const PORTABLE_ANSI_FUNC_RULE: &str = concat!(
-    "function_call\t: \"COUNT\"i \"(\" ( \"*\" | K_DISTINCT? expr ) \")\"\n",
-    "                | ( \"SUM\"i | \"AVG\"i | \"MIN\"i | \"MAX\"i ) \"(\" K_DISTINCT? expr \")\"\n",
-    "                | ( \"ABS\"i | \"LENGTH\"i | \"LOWER\"i | \"UPPER\"i | \"SIGN\"i | \"TRIM\"i | \"LTRIM\"i | \"RTRIM\"i ) \"(\" expr \")\"\n",
-    "                | \"ROUND\"i \"(\" expr ( \",\" expr )? \")\"\n",
-    "                | \"NULLIF\"i \"(\" expr \",\" expr \")\"\n",
-    "                | ( \"SUBSTR\"i | \"SUBSTRING\"i ) \"(\" expr \",\" expr ( \",\" expr )? \")\"\n",
-    "                | \"REPLACE\"i \"(\" expr \",\" expr \",\" expr \")\"\n",
-    "                | \"COALESCE\"i \"(\" expr ( \",\" expr )+ \")\"",
-);
-
 const SQLITE_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE(?:[ \\t]+PRECISION)?|FLOAT|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|VARCHAR(?:\\([0-9]+\\))?))/";
 const POSTGRES_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:BIGINT|BOOLEAN|CHAR(?:\\([0-9]+\\))?|DATE|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE[ \\t]+PRECISION|INT|INTEGER|NUMERIC(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|REAL|SMALLINT|TEXT|TIME|TIMESTAMP|VARCHAR(?:\\([0-9]+\\))?))/";
 const MYSQL_CAST_TYPE_RULE: &str = "CAST_TYPE\t\t: /(?i-u:(?:CHAR(?:\\([0-9]+\\))?|DATE|DATETIME|DECIMAL(?:\\([0-9]+(?:,[ \\t]*[0-9]+)?\\))?|DOUBLE|FLOAT|JSON|SIGNED|TIME|UNSIGNED))/";
@@ -136,6 +120,44 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
         SqlDialectKind::Postgres => POSTGRES_CAST_TYPE_RULE,
         SqlDialectKind::MySql => MYSQL_CAST_TYPE_RULE,
     }
+}
+
+/// Emit `IDENTIFIER` excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`].
+pub(super) fn compile_non_reserved_identifier_terminal() -> String {
+    let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
+    format!("IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}))/")
+}
+
+/// Emit `ALIAS_DOT_PREFIX` excluding:
+/// 1. exact unquoted [`PORTABLE_SQL_RESERVED_KEYWORDS`] qualifiers (`group.`, `order.`, `where.`), and
+/// 2. mid-lexeme prefixes matching SQL clause keywords or any reserved-keyword table/column name
+///    present in `schemas` (preventing unquoted `SELECT group`, `SUM(limit)`, `WHERE check`, and
+///    `GROUP BY group` from entering `[a-zA-Z0-9_]*\.` continuation loops).
+pub(super) fn compile_alias_dot_prefix_terminal(schemas: &[TableSchema]) -> String {
+    const CLAUSE_STEMS: &[&str] = &[
+        "except", "from", "having", "intersect", "into", "offset", "select", "union", "values",
+        "where",
+    ];
+    let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
+    let mut blocked_stems: BTreeSet<String> =
+        CLAUSE_STEMS.iter().map(|s| (*s).to_string()).collect();
+    for sc in schemas {
+        let tbl = sc.table_name.trim();
+        if is_simple_ascii_sql_ident(tbl) && is_portable_sql_reserved_keyword(tbl) {
+            blocked_stems.insert(tbl.to_ascii_lowercase());
+        }
+        for col in &sc.columns {
+            let cname = col.name.trim();
+            if is_simple_ascii_sql_ident(cname) && is_portable_sql_reserved_keyword(cname) {
+                blocked_stems.insert(cname.to_ascii_lowercase());
+            }
+        }
+    }
+    let stem_union: Vec<&str> = blocked_stems.iter().map(String::as_str).collect();
+    format!(
+        "ALIAS_DOT_PREFIX\t: /[a-zA-Z_][a-zA-Z0-9_]*\\./ & ~/(?i:(?:{kw_union}))\\./ & ~/(?i:(?:{}))[a-zA-Z0-9_]*\\./",
+        stem_union.join("|")
+    )
 }
 
 /// Compile a deduplicated list of schema identifiers into a terminal definition under `dialect`

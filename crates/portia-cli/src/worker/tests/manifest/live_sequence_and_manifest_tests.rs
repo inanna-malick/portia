@@ -23,11 +23,25 @@ turns = [
         (198, "\n</sql>", [198]),
     ],
     [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1005, "Read wallet 101.\n", [1005, 198]),
+        (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005]),
+        (198, "\n</sql>", [198]),
+    ],
+    [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1010, "Report balance.\n", [1010, 198]),
         (2010, "{\"wallet_id\":101,\"credits\":500}", [2010]),
         (198, "\n</to_user>", [198]),
+    ],
+    [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1015, "Read holder on follow-up.\n", [1015, 198]),
+        (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
+        (198, "\n</sql>", [198]),
     ],
     [
         (27604, " RESULT", [27604]),
@@ -136,6 +150,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .probed_table_names()
         .contains(&crate::driver::TableName::from("wallets")));
 
+    driver.set_read_only(true).unwrap();
     run_headless_epistemic_turn_sequence_into(
         &mut driver,
         &mut worker,

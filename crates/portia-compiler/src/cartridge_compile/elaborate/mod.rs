@@ -128,7 +128,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
             .collect::<Result<_>>()?;
 
         let pos_set: BTreeSet<usize> = eff_ob.positive_prompt_indices.iter().copied().collect();
-        let mut same_mode_up_floor_rows: Vec<Vec<f64>> = Vec::new();
+        let mut same_mode_sibling_rows: Vec<Vec<f64>> = Vec::new();
         if let Some(same_mode_set) = orient_modes.same_mode_positive_rows(
             mount_policy,
             eff_ob.layer,
@@ -139,7 +139,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
                 .retain(|r| !same_mode_set.contains(r));
             for &r in same_mode_set {
                 if !pos_set.contains(&r) {
-                    same_mode_up_floor_rows.push(
+                    same_mode_sibling_rows.push(
                         layer_acts
                             .get(r)
                             .cloned()
@@ -312,7 +312,8 @@ pub(crate) fn elaborate_circuit_and_geometry(
             MountPolicy::PermanentStatic => NullspacePolicy::StrictZeroCone,
             MountPolicy::DynamicBank(_) => NullspacePolicy::BoundedSocSlack { max_l2_leak: 0.25 },
         };
-        let eff_n_neg_for_scale = off_mat.nrows().min(negative_row_budget(d) + 256);
+        let eff_n_neg_for_scale =
+            (off_mat.nrows() + same_mode_sibling_rows.len()).min(negative_row_budget(d) + 256);
         let solver_config = V2SolverConfig::scaled_with(
             &V2SolverConfig {
                 g_pos_target: eff_ob.gate_target,
@@ -321,7 +322,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
                 bf16_neg_pad: 0.35,
                 trust_radius: 36.0,
                 extra_on_cursor_rows,
-                same_mode_up_floor_rows,
+                same_mode_sibling_rows,
                 nullspace_policy,
                 ..V2SolverConfig::default()
             },

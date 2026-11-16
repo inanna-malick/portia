@@ -6,7 +6,7 @@ use super::spans::{EpisodeSpanKind, EpisodeWireSpan};
 
 use crate::env::{EpistemicDomainEnv, EpisodeObservation};
 use crate::episode::SessionEvent;
-use crate::stdio_client::{CaptureRequest, WorkerTransport};
+use crate::stdio_client::WorkerTransport;
 use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::relay::{
@@ -175,11 +175,18 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
     spans: &[EpisodeWireSpan],
     initial_disposition: KvPrefillDisposition,
 ) -> Result<()> {
+    if spans.is_empty() {
+        if initial_disposition.should_reset_kv() {
+            worker.reset_session()?;
+        } else {
+            worker.reset_task_state()?;
+        }
+        return Ok(());
+    }
     let mut disp = initial_disposition;
-    let capture = CaptureRequest::none();
     for span in spans {
         let bank = worker.bank_resolution_policy().resolve(span.requested_bank);
-        worker.prefill(bank, span.pen, span.to_lotl_chunk(), disp, &capture)?;
+        worker.prefill_untraced(bank, span.pen, span.to_lotl_chunk(), disp)?;
         disp = KvPrefillDisposition::AppendIntraTurnKv;
     }
     Ok(())

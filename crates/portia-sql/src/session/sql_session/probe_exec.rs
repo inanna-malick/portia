@@ -140,7 +140,7 @@ impl LiveSqlSessionDriver {
                     }
                 };
                 self.catalog_discovered = true;
-                self.task.db_reads_executed += 1;
+                self.task.task_probes_executed += 1;
                 let (columns, rows) = format_show_tables_rows(&schemas);
                 DriverObservation::ok_probe(
                     event_id,
@@ -178,7 +178,7 @@ impl LiveSqlSessionDriver {
                 self.catalog_discovered = true;
                 let probed_tbl = self.dialect_table_name(schema.table_name.clone());
                 self.probed_table_names.insert(probed_tbl);
-                self.task.db_reads_executed += 1;
+                self.task.task_probes_executed += 1;
                 let (columns, rows) = format_describe_table_rows(schema);
                 DriverObservation::ok_probe(
                     event_id,

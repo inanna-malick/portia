@@ -25,6 +25,14 @@ pub fn plan_ended_complete_sentence(raw_plan: &str) -> bool {
     (0..3).all(|_| rev.next().is_some_and(char::is_alphabetic))
 }
 
+pub(super) struct PlanCalibrationOutcome {
+    pub(super) generated_plan_line: String,
+    pub(super) plan_rows: Vec<CapturedPlanStepRow>,
+    pub(super) remaining_post_plan_framing: String,
+    pub(super) last_layers: LayerMap<CapturedLayerState>,
+    pub(super) last_top_ids: Vec<u32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
     worker: &mut W,
@@ -35,7 +43,8 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
     mut prev_layers: LayerMap<CapturedLayerState>,
     mut prev_top_ids: Vec<u32>,
     span1_tids: &mut Vec<u32>,
-) -> Result<(String, Vec<CapturedPlanStepRow>)> {
+) -> Result<PlanCalibrationOutcome> {
+    let post_plan = format!("</think>\n{}\n", mode.route_tag().open_tag());
     match plan_mode {
         CalibrationPlanMode::TeacherForced {
             plan_line,
@@ -60,11 +69,17 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 prev_top_ids = out.top_token_ids;
                 span1_tids.push(tid);
             }
-            Ok((plan_line.trim().to_string(), plan_rows))
+            Ok(PlanCalibrationOutcome {
+                generated_plan_line: plan_line.trim().to_string(),
+                plan_rows,
+                remaining_post_plan_framing: post_plan,
+                last_layers: prev_layers,
+                last_top_ids: prev_top_ids,
+            })
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
             let mut raw_plan = String::new();
-            let post_plan = format!("</think>\n{}\n", mode.route_tag().open_tag());
+            let mut remaining_post_plan_framing = post_plan.clone();
             let mut terminated_with_newline = false;
             let mut plan_rows = Vec::new();
 
@@ -111,19 +126,22 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                             token_piece: "\n".to_string(),
                             preceding_layers: prev_layers,
                         });
-                        let _ = worker.consume_token(
+                        let out = worker.consume_token(
                             plan_res,
                             PenOwner::PayloadPen,
                             consume_tid,
                             capture,
                         )?;
+                        prev_layers = out.captured_layers;
+                        prev_top_ids = out.top_token_ids;
+                        remaining_post_plan_framing = split.remaining_framing_to_prefill.clone();
                         span1_tids.push(consume_tid);
                         terminated_with_newline = true;
                         break;
                     }
                 }
 
-                // Counterfactual ramble after a complete sentence (`>= 24` chars ending `.`/`。`/`!`/`?`):
+                // Counterfactual ramble after a complete sentence (`>= 14` chars ending `.`/`。`/`!`/`?`):
                 if step_i > 0
                     && sampled.token_id != TOKEN_NEWLINE
                     && plan_ended_complete_sentence(&raw_plan)
@@ -138,12 +156,14 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         token_piece: "\n".to_string(),
                         preceding_layers: prev_layers,
                     });
-                    let _ = worker.consume_token(
+                    let out = worker.consume_token(
                         plan_res,
                         PenOwner::PayloadPen,
                         TOKEN_NEWLINE,
                         capture,
                     )?;
+                    prev_layers = out.captured_layers;
+                    prev_top_ids = out.top_token_ids;
                     span1_tids.push(TOKEN_NEWLINE);
                     terminated_with_newline = true;
                     break;
@@ -167,12 +187,15 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                         token_piece: sampled.token_piece,
                         preceding_layers: prev_layers,
                     });
-                    let _ = worker.consume_token(
+                    let out = worker.consume_token(
                         plan_res,
                         PenOwner::PayloadPen,
                         sampled.token_id,
                         capture,
                     )?;
+                    prev_layers = out.captured_layers;
+                    prev_top_ids = out.top_token_ids;
+                    remaining_post_plan_framing = split.remaining_framing_to_prefill;
                     span1_tids.push(sampled.token_id);
                     terminated_with_newline = true;
                     break;
@@ -208,11 +231,19 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 bail!("on-policy Plan generation produced empty plan text");
             }
             if !terminated_with_newline {
-                let _ =
+                let out =
                     worker.consume_token(plan_res, PenOwner::PayloadPen, TOKEN_NEWLINE, capture)?;
+                prev_layers = out.captured_layers;
+                prev_top_ids = out.top_token_ids;
                 span1_tids.push(TOKEN_NEWLINE);
             }
-            Ok((trimmed, plan_rows))
+            Ok(PlanCalibrationOutcome {
+                generated_plan_line: trimmed,
+                plan_rows,
+                remaining_post_plan_framing,
+                last_layers: prev_layers,
+                last_top_ids: prev_top_ids,
+            })
         }
     }
 }

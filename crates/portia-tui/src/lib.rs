@@ -44,10 +44,10 @@ pub use state::{
     PromptHistory, SidebarMode, TuiModelScaleSpec, TwoPaneTuiState,
 };
 pub use trace::{
-    annotate_raw_text_with_control_tokens, build_right_context_window_lines,
-    build_right_drawer_lines, coalesce_cartridge_epochs, coalesce_cartridge_epochs_for_scale,
-    extract_control_token_badges, summarize_loaded_cartridge_rack, CartridgeEpoch,
-    ControlTokenBadge, ControlTokenRole, LoadedCartridgeBankCard, RightDrawerPane,
+    build_right_context_window_lines, build_right_drawer_lines, coalesce_cartridge_epochs,
+    coalesce_cartridge_epochs_for_scale, extract_control_token_badges,
+    summarize_loaded_cartridge_rack, CartridgeEpoch, ControlTokenBadge, ControlTokenRole,
+    LoadedCartridgeBankCard, RightDrawerPane,
 };
 pub use transcript::{
     build_left_interaction_lines, export_observation_to_path, format_observation_csv,

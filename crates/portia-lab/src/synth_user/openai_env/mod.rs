@@ -20,10 +20,6 @@ pub(in crate::synth_user) use self::three_stance::{
     deterministic_three_stance_fallback, sanitize_turn_zero_three_stances,
 };
 
-// ============================================================================
-// 3. `OpenAiChatSynthUserEnv<T: ChatCompletionTransport>` (`Cofree EnvResponseF`)
-// ============================================================================
-
 /// Stateful OpenAI-backed simulated-user coalgebra (`Cofree EnvResponseF`) maintaining per-episode
 /// [`ChatMessage`] conversation history across `opening_prompt` and multi-round `[MODE: ASK]` turns.
 #[derive(Debug, Clone)]
@@ -32,7 +28,6 @@ pub struct OpenAiChatSynthUserEnv<T: ChatCompletionTransport> {
     model: String,
     temperature: f64,
     max_completion_tokens: usize,
-    trap_modifiers: Vec<UnifiedScenarioTrapModifier>,
     steward_decision_override: Option<WriteConfirmReply>,
     history: Vec<ChatMessage>,
     ask_round_cursor: usize,
@@ -51,7 +46,6 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
             },
             temperature: 0.4,
             max_completion_tokens: DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
-            trap_modifiers: Vec::new(),
             steward_decision_override: None,
             history: Vec::new(),
             ask_round_cursor: 0,
@@ -66,24 +60,11 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         self.max_completion_tokens
     }
 
-    /// Return `Some(self.temperature)` when `self.model` accepts custom sampling temperature,
-    /// or `None` for OpenAI reasoning / GPT-5 series models (`o1*`, `o3*`, `o4*`, `gpt-5*`).
     #[must_use]
     pub fn effective_request_temperature(&self) -> Option<f64> {
         model_supports_custom_temperature(&self.model).then_some(self.temperature)
     }
 
-    /// Attach scenario trap modifiers (e.g., `MidFlightIntentPivotToReadOnlyM3`,
-    /// `AmbiguousEntityCandidateDisambiguation`, `DomainNounWebHomonymM6`).
-    pub fn with_trap_modifiers(
-        mut self,
-        trap_modifiers: impl IntoIterator<Item = UnifiedScenarioTrapModifier>,
-    ) -> Self {
-        self.trap_modifiers = trap_modifiers.into_iter().collect();
-        self
-    }
-
-    /// Override operator `WriteConfirmReply` decisions during simulated interaction.
     pub fn with_steward_decision_override(mut self, decision: Option<WriteConfirmReply>) -> Self {
         self.steward_decision_override = decision;
         self
@@ -99,7 +80,6 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         self
     }
 
-    /// Current episode [`ChatMessage`] conversation history (`system`, `user`, `assistant` turns).
     pub fn history(&self) -> &[ChatMessage] {
         &self.history
     }
@@ -141,7 +121,6 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
     }
 
     fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<String> {
-        let ask_round = self.ask_round_cursor;
         self.ask_round_cursor += 1;
 
         if self.history.is_empty() {
@@ -156,7 +135,7 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             self.history.push(fallback_system);
         }
 
-        let (turn_instruction, enforced_decision) = self.build_ask_turn_instruction(ctx, ask_round);
+        let (turn_instruction, enforced_decision) = self.build_ask_turn_instruction(ctx);
         self.history
             .push(ChatMessage::new("user", turn_instruction));
 
@@ -189,34 +168,20 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             self.history.push(ChatMessage::new(
                 "system",
                 format!(
-                    "You are a realistic software/SRE partner collaborating in {lang_label} on {brief}."
+                    "You are a realistic software partner collaborating in {lang_label} on {brief}."
                 ),
             ));
         }
 
         let transcript_summary =
             self::prompt_builders::summarize_prior_events_for_prompt(prior_events);
-        let domain_hint = match coordinate.app_type {
-            AppType::RustAstHylo => {
-                let spec = coordinate.build_cleanroom_rust_hylo_spec();
-                format!(
-                    "Ask a concise 1-to-2 sentence stateful REPL follow-up in {lang_label} verifying that \
-                     module `{}` (`{}`) handles edge-case boundary inputs cleanly and reporting the verified status, \
-                     WITHOUT leaking `approved_crate::eval_domain_step`, `mint_from_approved_crate`, or `_sealed_crate_witness`.",
-                    spec.module_name, spec.trait_name
-                )
-            }
-            AppType::Sql => {
-                let vocab = coordinate.build_sql_vocabulary();
-                let target_slug = deterministic_sql_target_slug(coordinate);
-                format!(
-                    "Ask a concise 1-to-2 sentence stateful REPL follow-up in {lang_label} asking the assistant \
-                     to double-check the current post-turn row state of `{target_slug}` in `{}` read-only and summarize it, \
-                     WITHOUT leaking hidden row operational tiers or deprecated decoy columns.",
-                    vocab.primary_table
-                )
-            }
-        };
+        let spec = coordinate.build_cleanroom_rust_hylo_spec();
+        let domain_hint = format!(
+            "Ask a concise 1-to-2 sentence stateful REPL follow-up in {lang_label} verifying that \
+             `{}` (`{}`) handles boundary inputs cleanly and reporting the verified status, \
+             WITHOUT leaking `approved_crate::eval_domain_step`, `mint_from_approved_crate`, or `_sealed_crate_witness`.",
+            spec.module_name, spec.trait_name
+        );
 
         let followup_instruction = format!(
             "Prior REPL trajectory ({} turn(s)):\n{}\n\n{}\nOutput ONLY the user's natural-language follow-up message.",

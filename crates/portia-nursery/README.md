@@ -1,11 +1,19 @@
-# `portia-nursery` — Procedural Stress Lattices, Pure-SQL Scenarios, Messy Schemas, & Rust AST Lenses
+# `portia-nursery`
 
-`portia-nursery` houses Portia's procedural relational and AST environment generators, monotone `proptest` failure-cliff shrinkers, messy real-world SQLite benchmarks, and verified `tree-sitter-rust` + `syn` AST hole lenses, keeping `portia-core` lean and free of parser/property-testing production dependencies.
+Procedural SQL worlds, multi-turn `O(b^d)` branching scenario trees, 7-dimensional stress lattices, shadow-SQLite reference oracles, and verified Rust AST hole lenses for `portia-lab`.
+
+See [`AGENTS.md`](AGENTS.md) for the full module map, type flow, and invariants.
 
 ## Modules
 
-- **[`sql_matrix`](src/sql_matrix/mod.rs):** Authentic 8-language relational SQL evaluation matrix (`QueryEpisode`, `DmlEpisode`, `ReplSession`) with shadow-SQLite snapshot diffing, `ON DELETE RESTRICT` foreign-key protection, out-of-context `[MODE: WRITE]` operator review (`WriteApproval`: `Approved`, `OperatorVeto`, `Revise`), and `[MODE: ASK]` twin-row disambiguation.
-- **[`wild_sql`](src/wild_sql/mod.rs):** 24-episode messy real-world SQLite benchmark (`build_wild_sql_eval_suite`) spanning composite `WITHOUT ROWID` primary keys (`warehouse_bin_allocations`), ANSI-quoted SQL reserved-keyword columns (`"order"`, `"group"`, `"user"`, `"check"`, `"limit"`), nullable `REAL` sensor calibrations with `-3.75` drifts (`sensor_calibrations`), and 3-table `ON DELETE RESTRICT` joins (`customers` <- `invoices` <- `invoice_line_items`).
-- **[`roguelite_lattice`](src/roguelite_lattice/mod.rs) & [`roguelite_dungeon`](src/roguelite_dungeon/mod.rs):** 7-dimensional continuous stress lattice (`RogueliteStressVector`), monotone binary-search wipeout-cliff finder (`find_exact_wipeout_cliff`), poset lower-cover shrinker, and procedural multi-table SQLite dungeon generator.
-- **[`nursery_scenario`](src/nursery_scenario/mod.rs):** Tensor-product `ScenarioCoordinate` (`DomainSkin` × `ScenarioLanguage` × `SqlQueryShape` × `AppType`), interactive operator write-review agendas (`OperatorWriteStep`), and sealed `rustc --test` verification harnesses (`CleanroomRustHyloSpec`).
-- **[`rust_ast_lens`](src/rust_ast_lens/mod.rs) & [`v2_ternary_hylo`](src/v2_ternary_hylo/mod.rs):** Dual `tree-sitter-rust` CST + `syn::parse_file` AST typed-hole extractor (`extract_rust_todo_holes`), `syn::Block` hole-splicer, `RoseFrame` hylomorphism octo-merger, and convex-midpoint ternary `FORK / ASK / INLINE` seam classifier.
+- **`nursery_scenario`** — Shared coordinate types (`AppType`, `WorldPartition`, 8-language `ScenarioLanguage`, `DomainSkin`, `ScenarioCoordinate`) and `rustc --test` verification harnesses.
+- **`roguelite_lattice`** — 7-dimensional `RogueliteStressVector`, `BiasedScaleBand` (`SubSweetSpotFloor`, `TacticalSweetSpot`, `DeepDungeon`, `ExtremeBossFloor`) samplers, `IdentifierSwarm` Hamming-distance lookalike generators, and hylomorphic multi-axis cliff shrinkers (`shrink_stress_vector_to_irreducible_cliff`, `find_exact_wipeout_cliff`).
+- **`procedural_sql`** — Unified partitioned SQLite world generator (`CalibrationTrain` disjoint from `HeldOutEval` and `examples/*.sqlite`), counterfactual `R0..R10` calibration fanout, `O(b^d)` multi-turn `ScenarioBranchTree` generator, and shadow-SQLite `NodeOracleSpec` evaluator.
+- **`rust_ast_lens`** & **`v2_ternary_hylo`** — `syn` and `tree-sitter-rust` `todo!("...")` hole extraction, Lark hole grammars, octo-merge splicing, and ternary `FORK / ASK / INLINE` seam corpora.
+
+## Running Tests
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p portia-nursery --tests -- -D warnings"
+nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=24 cargo test -p portia-nursery"
+```

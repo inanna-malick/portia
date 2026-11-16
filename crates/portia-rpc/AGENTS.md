@@ -1,0 +1,31 @@
+# `portia-rpc` — Agent Map (`crates/portia-rpc/AGENTS.md`)
+
+`portia-rpc` provides Portia's newline-delimited `JSON-RPC 2.0` session daemon (`--stdio` and `tokio` Unix domain sockets) and client. It multiplexes stateful SQL coroutine sessions (`ManagedSqlSession`) over a shared `kv_slot`-aware worker pool (`SharedWorkerPool`).
+
+---
+
+## Module Map
+
+- `src/protocol.rs`, `src/types.rs` — `JSON-RPC 2.0` framing (single + non-empty batch arrays, notification vs. `"id": null` handling, `8 MiB` `MAX_RPC_FRAME_BYTES` cap; sync and async reader/writer pairs) and `#[serde(deny_unknown_fields)]` request/response structs (`ping`, `session.open`, `session.prompt`, `session.resume`, `session.inspect`, `session.query`, `session.list`, `session.reset`, `session.close`, `daemon.shutdown`).
+- `src/server/` — `SessionFleetServer`, non-blocking control-plane dispatch (`dispatch.rs`: `ping`, `session.list`, and `session.inspect` never block behind an in-flight `session.prompt`), and `SharedWorkerPool` / `WorkerPoolKey` (`worker_pool.rs`, snapshotting `PORTIA_CARTRIDGE_JSON` at session open).
+- `src/session/` — `ManagedSqlSession` (`coroutine.rs` `Idle` vs. `SuspendedAsk` states, `breakpoint.rs` `WriteSqlConfirm` / `ConversationalClarify` views, `outcomes.rs` `cancel_suspended_ask_task` & `finalize_completed_task`, `workspace.rs` `sqlite:` URI normalization & multibyte UTF-8 path handling delegating sandbox cloning to `LiveSqlSessionDriver::open_session`, and credential scrubbing).
+- `src/transport/` — Unix domain socket server (`unix_socket.rs`: `serve_unix_socket` / `serve_unix_socket_async`), RPC client & auto-daemon spawner (`client.rs`: `rpc_call_unix_socket`, `ensure_daemon_listening_or_spawn`, `DaemonSpawnConfig`), and `flock.rs` (`AdvisoryFlockGuard` + `103`-byte `sun_path` payload check).
+- `src/inspect/` — Scale-band badge resolution (`scale_profile.rs`), cartridge slot probing (`cartridge_probe.rs`), context-window span ledger (`span_ledger.rs`), and session forensics (`forensics.rs`).
+- `src/terminal_format.rs` — Shared REPL slash-command parser (`parse_repl_command`) and ANSI/control-character terminal sanitizer reused by `portia-cli` and `portia-tui`.
+- `tests/` — `tests/proptest_rpc_stateful_coroutine_seam.rs` and `tests/proptest_rpc_wire_and_socket_seam.rs` (run full `cargo test -p portia-rpc`, not just `--lib`, so both integration suites execute).
+
+---
+
+## Trunk-Grafting Guidance & Invariants
+
+- **Adding an RPC Method Requires 4 Coordinated Edits:** Enum variant (`src/server/dispatch.rs`) -> `parse_wire` arm (`dispatch.rs`) -> `execute_method` arm (`src/server/mod.rs`) -> `#[serde(deny_unknown_fields)]` arg struct (`src/types.rs`).
+- **Adding a Server/Session Default Flag Requires 4 Mirrors:** `RpcServerCliArgs` (`src/types.rs`) -> `DaemonSpawnConfig` & spawn argv (`src/transport/client.rs`) -> `portia-cli` `rpc` / `session open` clap flags (`crates/portia-cli/src/cli_commands/`) -> `effective_defaults` merge (`src/session/mod.rs`).
+- **Non-Blocking `session.list` Cache (`src/server/mod.rs:134`, `dispatch.rs:103-124`):** `SessionSlotEntry.cached_summary` must be refreshed after every session mutation so `session.list` can serve live status via `try_lock` fallback while another client holds `session.prompt`.
+- **Close Ordering (`src/server/mod.rs:255-268`):** `close_session_slot` must call `shutdown()` *before* checking `!working_path.exists()` to report `isolated_sandbox_removed` accurately.
+- **Sync/Async Framing Parity (`src/protocol.rs`):** Any frame-limit or UTF-8 recovery edit must update both the sync (`stdio`) and async (`UnixStream`) read/write functions in `protocol.rs`.
+
+## Verification
+
+```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-rpc"
+```

@@ -204,13 +204,13 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
             raw_rows.push(',');
         }
         raw_rows.push_str(&format!(
-            "{{\"record_id\":{},\"entity_slug\":\"acct-7f3a-{:03}a\",\"balance_credits\":1850,\"operational_tier\":\"ACTIVE\",\"legacy_balance_deprecated\":999999,\"telemetry_01\":\"OK\"}}",
+            "{{\"record_id\":{},\"record_handle\":\"plinth-7f3a-{:03}a\",\"humidity_setpoint\":1850,\"cohort_band\":\"ACTIVE\",\"legacy_metric_deprecated\":999999,\"telemetry_01\":\"OK\"}}",
             1000 + i,
             i
         ));
     }
     raw_rows.push_str("]\n</tool_response>");
-    let finesse_row = "<tool_response>\n[{\"record_id\":1180,\"entity_slug\":\"acct-7f3a-07a\",\"balance_credits\":4200,\"operational_tier\":\"MAINTENANCE\"}]\n</tool_response>";
+    let finesse_row = "<tool_response>\n[{\"record_id\":1180,\"record_handle\":\"plinth-7f3a-07a\",\"humidity_setpoint\":4200,\"cohort_band\":\"MAINTENANCE\"}]\n</tool_response>";
 
     let empirical = vec.measure_empirical_bpe_tokens(&raw_rows, finesse_row);
     assert_eq!(empirical.recommended_strategy, CombatStrategyClass::FinesseSurgical);

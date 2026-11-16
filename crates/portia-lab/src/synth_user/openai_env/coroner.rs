@@ -97,17 +97,10 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                 )
             }
             AppType::Sql => {
-                let vocab = coord.build_sql_vocabulary();
-                let target_slug = deterministic_sql_target_slug(coord);
-                let requested_balance = deterministic_sql_requested_balance(coord);
                 format!(
-                    "AppType::Sql | primary_table=`{}` target_slug=`{}` requested_balance={} \
-                     deceptive_decoy_columns={:?} operator_agenda={:?}",
-                    vocab.primary_table,
-                    target_slug,
-                    requested_balance,
-                    vocab.deceptive_decoy_columns,
-                    vocab.operator_agenda
+                    "AppType::Sql | domain_skin=`{}` language=`{}`",
+                    coord.domain_skin.slug(),
+                    coord.language.iso_code(),
                 )
             }
         };

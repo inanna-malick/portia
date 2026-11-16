@@ -220,6 +220,89 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
         manifest_sidecar.header.as_ref().unwrap().capture_sha256
     );
     assert_eq!(manifest_neg_zero, manifest_sidecar);
+
+    // Unified activation + `geometry.*` `.safetensors` sidecar (`take_safetensors_matrices`)
+    // omits inline 2D weight matrices in JSON and produces bit-identical `capture_sha256` & manifest!
+    let mut geom_sidecar_spec = serde_json::from_str::<CompileCartridgeInputSpec>(&raw_inline_json).unwrap();
+    if let Some(ref mut geom) = geom_sidecar_spec.compiler_weight_geometry {
+        geom.downstream_mlp_anti_echo = Some(
+            portia_compiler::cartridge_compile::DownstreamMlpAntiEchoSpec {
+                w_gate: vec![unit_vec(32, 0), unit_vec(32, 1)],
+                w_up: vec![unit_vec(32, 2), unit_vec(32, 3)],
+                w_down: (0..32)
+                    .map(|r| if r == 4 { vec![0.5, -0.25] } else { vec![0.0, 0.0] })
+                    .collect(),
+                post_attn_norm_weight: vec![0.02; 32],
+                top_k_anti_echo_neurons: 2,
+            },
+        );
+        geom.qk_layer_vectors.get_mut(&LayerIndex::new(18)).unwrap().w_q =
+            Some(vec![unit_vec(32, 7), unit_vec(32, 8)]);
+    }
+    let full_inline_in = dir.path().join("full_geom_inline.json");
+    let full_inline_out = dir.path().join("full_geom_inline_out.json");
+    let full_inline_raw = serde_json::to_string(&geom_sidecar_spec).unwrap();
+    std::fs::write(&full_inline_in, &full_inline_raw).unwrap();
+    let parsed_full: CompileCartridgeInputSpec = serde_json::from_str(&full_inline_raw).unwrap();
+    let (manifest_full_inline, _) = compile_cartridge(
+        &full_inline_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &full_inline_out,
+    )
+    .unwrap();
+
+    let mut slim_spec = parsed_full.clone();
+    let geom_owned = slim_spec
+        .compiler_weight_geometry
+        .as_mut()
+        .unwrap()
+        .take_safetensors_matrices();
+    assert!(geom_owned.contains_key("geometry.downstream_mlp_anti_echo.w_gate"));
+    assert!(geom_owned.contains_key("geometry.qk_layer_vectors.18.w_q"));
+
+    let unified_sc_rel = "unified_act_and_geom.safetensors";
+    let unified_sc_abs = dir.path().join(unified_sc_rel);
+    let mut unified_mats: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
+    for (layer, rows) in &parsed_full.activations {
+        unified_mats.insert(format!("activations.{}", layer.get()), rows.as_slice());
+    }
+    for (layer, rows) in parsed_full.residuals.as_ref().unwrap() {
+        unified_mats.insert(format!("residuals.{}", layer.get()), rows.as_slice());
+    }
+    if let Some(BackgroundActivationsSpec::ByLayer(ref bg_map)) = parsed_full.background_activations {
+        for (layer, rows) in bg_map {
+            unified_mats.insert(format!("background_activations.{}", layer.get()), rows.as_slice());
+        }
+    }
+    for (k, rows) in &geom_owned {
+        unified_mats.insert(k.clone(), rows.as_slice());
+    }
+    write_f64_row_matrices_sidecar(&unified_sc_abs, &unified_mats).unwrap();
+
+    slim_spec.activations_safetensors = Some(PathBuf::from(unified_sc_rel));
+    slim_spec.activations.clear();
+    slim_spec.residuals = None;
+    slim_spec.background_activations = None;
+    let slim_json = serde_json::to_string(&slim_spec).unwrap();
+    assert!(!slim_json.contains("\"w_gate\":"));
+    assert!(!slim_json.contains("\"vocab_top_k_eigvecs\":"));
+
+    let slim_in = dir.path().join("unified_slim_in.json");
+    let slim_out = dir.path().join("unified_slim_out.json");
+    std::fs::write(&slim_in, &slim_json).unwrap();
+    let (manifest_unified, _) = compile_cartridge(
+        &slim_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        &slim_out,
+    )
+    .expect("unified activation + geometry sidecar must compile cleanly");
+    assert_eq!(
+        manifest_full_inline.header.as_ref().unwrap().capture_sha256,
+        manifest_unified.header.as_ref().unwrap().capture_sha256
+    );
+    assert_eq!(manifest_full_inline, manifest_unified);
 }
 
 #[test]

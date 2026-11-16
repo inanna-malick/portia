@@ -35,9 +35,10 @@ const fn optional_mode_stratum_class(mode: Option<Mode>) -> usize {
     }
 }
 
-/// Partition of `OrientTrunk` positive rows by `(layer, Mode)` so co-mounted obligations sharing
-/// `Some(my_mode)` form a convex union without carving `-8.5` friendly-fire trenches at midpoints,
-/// while preserving `-8.5` suppression on all `expected_mode != Some(my_mode)` and background rows.
+/// Partition of `OrientTrunk` positive rows by `(layer, Mode)` so co-mounted unimodal sub-cones
+/// sharing `Some(my_mode)` reverse-bias (`w_gate <= -8.0`) on disjoint sibling sub-cones (solving
+/// non-convex XOR parity mode regions without `SiLU` trough cancellation or double-firing), while
+/// preserving unconditional `-8.0` suppression on all `expected_mode != Some(my_mode)` and background rows.
 pub(crate) struct OrientTrunkModeSets {
     by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>>,
     by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>>,
@@ -118,7 +119,23 @@ impl OrientTrunkModeSets {
         out
     }
 
-    /// Resolve off-cursor negative + background row indices for `verify_wire_cartridge_bisimulation`.
+    /// Co-mounted same-mode sibling positive row indices (`same_mode_set \ pos_set`) on `OrientTrunk`.
+    #[must_use]
+    pub(crate) fn same_mode_sibling_indices(&self, spec: &PipeSlotObligationSpec) -> Vec<usize> {
+        let Some(same_mode) =
+            self.same_mode_positive_rows(spec.mount.policy(), spec.layer, spec.expected_mode)
+        else {
+            return Vec::new();
+        };
+        let pos_set: BTreeSet<usize> = spec.positive_prompt_indices.iter().copied().collect();
+        same_mode
+            .iter()
+            .copied()
+            .filter(|r| !pos_set.contains(r))
+            .collect()
+    }
+
+    /// Resolve hard off-cursor negative + background row indices for `verify_wire_cartridge_bisimulation`.
     #[must_use]
     pub(crate) fn resolve_bisim_neg_indices(&self, spec: &PipeSlotObligationSpec) -> Vec<usize> {
         let mount_policy = spec.mount.policy();

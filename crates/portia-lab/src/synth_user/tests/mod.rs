@@ -8,8 +8,6 @@ pub(super) use portia_nursery::nursery_scenario::{
 };
 pub(super) use portia_nursery::roguelite_lattice::RogueliteStressVector;
 pub(super) use portia_runtime::SessionOutcomeStatus;
-pub(super) use portia_sql::session::LiveSqlSessionDriver;
-pub(super) use portia_sql::{DbTarget, SqlxMultiDbBackend};
 pub(super) use std::collections::VecDeque;
 
 #[derive(Debug, Default)]

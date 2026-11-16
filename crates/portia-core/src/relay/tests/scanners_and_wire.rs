@@ -255,3 +255,21 @@ fn plan_sampled_trunk_token_tracks_two_phase_banks_across_split_close_tags_and_u
         "SELECT '</sql>' AS tag_lit, 'λ🚀' AS utf8_lit;"
     );
 }
+
+#[test]
+fn span_cartridge_and_grammar_source_preserve_two_stage_spine_invariants() {
+    let orient = SpanCartridge::orient_trunk(GrammarCartridgeSpec::Unconstrained);
+    assert_eq!(orient.weight_bank, CartridgeBank::OrientTrunk);
+    assert_eq!(
+        orient.mount_policy(),
+        crate::MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
+    );
+    assert!(!orient.is_constrained());
+    assert!(!SpanGrammarSource::TurnStatefulAutomaton.embeds_in_manifest());
+    assert!(SpanGrammarSource::StaticEmbeddedManifest.embeds_in_manifest());
+
+    let lark = GrammarCartridgeSpec::LarkGrammar("start: \"SELECT 1;\"".to_string());
+    let payload = SpanCartridge::mode_payload(Mode::Read, lark);
+    assert_eq!(payload.weight_bank, CartridgeBank::ModePayload(Mode::Read));
+    assert!(payload.is_constrained());
+}

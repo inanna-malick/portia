@@ -1,34 +1,34 @@
-//! Offline Pure-Driver Nursery Episode Runners (`LiveSqlSessionDriver` & `LiveRustAstDailyDriver`)
-//! & Deterministic Oracle Policies.
+//! Pure-Driver `RustAstHylo` Nursery Episode Runner (`LiveRustAstDailyDriver`), Live Worker
+//! Policy Adapter, & Deterministic Oracle Policy.
 
 use super::*;
 
 mod oracle_policy;
-mod sql_ask_terminal;
-mod sql_episode;
-mod sql_write_checks;
 
-pub use self::oracle_policy::{
-    build_oracle_nursery_policy_for_coordinate, build_oracle_sql_policy_for_spec,
-};
-pub use self::sql_episode::execute_sql_steward_nursery_episode_with_spec;
-pub(crate) use self::sql_episode::execute_sql_steward_nursery_episode_with_source;
+pub use self::oracle_policy::build_oracle_nursery_policy_for_coordinate;
 
-pub(super) fn push_unique_wipeout_diagnosis(
-    turn_diags: &mut Vec<ScenarioWipeoutDiagnosis>,
-    all_diags: &mut Vec<ScenarioWipeoutDiagnosis>,
-    diag: ScenarioWipeoutDiagnosis,
-) {
-    if !turn_diags.contains(&diag) {
-        turn_diags.push(diag.clone());
-    }
-    if !all_diags.contains(&diag) {
-        all_diags.push(diag);
-    }
+/// Wrap a live [`StdioQwenWorkerClient`] as a [`WorkerTurnDecisionSource`] so `RustAstHylo`
+/// coordinate episodes surface worker RPC errors directly instead of forging `Mode::Abstain`.
+pub fn build_worker_nursery_policy<'a>(
+    worker: &'a mut StdioQwenWorkerClient,
+    max_tokens_per_turn: usize,
+) -> WorkerTurnDecisionSource<'a> {
+    WorkerTurnDecisionSource::new(worker, max_tokens_per_turn)
+}
+
+/// Drive a live [`StdioQwenWorkerClient`] across a single `RustAstHylo` [`ScenarioCoordinate`]
+/// episode via [`build_worker_nursery_policy`].
+pub fn execute_nursery_coordinate_episode_with_worker(
+    coord: ScenarioCoordinate,
+    worker: &mut StdioQwenWorkerClient,
+    max_tokens_per_turn: usize,
+) -> Result<CounterexampleHarvestReceipt> {
+    let mut source = build_worker_nursery_policy(worker, max_tokens_per_turn);
+    execute_nursery_coordinate_episode_with_source(coord, &mut source)
 }
 
 /// Execute an `AppType::RustAstHylo` nursery episode over a real [`LiveRustAstDailyDriver`]
-/// (with `rustc --test` verification enabled!) instantiated from `coord.build_cleanroom_rust_hylo_spec()`.
+/// (with `rustc --test` verification enabled) instantiated from `coord.build_cleanroom_rust_hylo_spec()`.
 pub fn execute_rust_ast_hylo_nursery_episode<F>(
     coord: ScenarioCoordinate,
     mut policy: F,
@@ -113,10 +113,8 @@ pub(crate) fn execute_rust_ast_hylo_nursery_episode_with_source<S: TurnDecisionS
     })
 }
 
-/// Run a batch sweep of [`ScenarioCoordinate`]s across both [`AppType::SqlSteward`] and
-/// [`AppType::RustAstHylo`] using a policy factory `FnMut(&ScenarioCoordinate) -> Policy`,
-/// collecting all [`CounterexampleHarvestReceipt`]s and building a [`NurseryBatchSweepSummary`]
-/// ready to serialize into the incremental `.pt` activation cache.
+/// Run a batch sweep of `RustAstHylo` [`ScenarioCoordinate`]s using a policy factory
+/// `FnMut(&ScenarioCoordinate) -> Policy`, collecting [`CounterexampleHarvestReceipt`]s.
 pub fn run_nursery_batch_sweep<P, F>(
     coordinates: &[ScenarioCoordinate],
     mut policy_factory: P,
@@ -130,13 +128,11 @@ where
     let mut diagnosis_histogram: BTreeMap<String, usize> = BTreeMap::new();
     let mut cleared_episodes = 0usize;
     let mut failed_episodes = 0usize;
-    let mut sql_steward_episodes = 0usize;
     let mut rust_ast_hylo_episodes = 0usize;
 
     for coord in coordinates {
-        match coord.app_type {
-            AppType::Sql => sql_steward_episodes += 1,
-            AppType::RustAstHylo => rust_ast_hylo_episodes += 1,
+        if coord.app_type == AppType::RustAstHylo {
+            rust_ast_hylo_episodes += 1;
         }
         let policy = policy_factory(coord);
         let receipt = execute_nursery_coordinate_episode(*coord, policy)?;
@@ -162,7 +158,6 @@ where
         total_episodes: receipts.len(),
         cleared_episodes,
         failed_episodes,
-        sql_steward_episodes,
         rust_ast_hylo_episodes,
         total_harvested_counterexamples: all_harvested.len(),
         diagnosis_histogram,

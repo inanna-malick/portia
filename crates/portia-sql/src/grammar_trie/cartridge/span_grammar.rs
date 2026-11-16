@@ -83,7 +83,14 @@ pub fn compile_epistemic_span_grammar(
         }
         Mode::Ask => {
             if !cart.ask_available() {
-                bail!("Mode::Ask is sealed: operator Veto is latched for the current task");
+                bail!(
+                    "Mode::Ask is sealed: {}",
+                    if cart.write_confirm.is_vetoed() {
+                        "operator Veto is latched for the current task"
+                    } else {
+                        "schema probing is in progress without observed row data"
+                    }
+                );
             }
             Ok(GrammarCartridgeSpec::LarkGrammar(
                 "start: /[^\\r\\n<>]+/ (\"\\n\" /[^\\r\\n<>]+/)* \"\\n</to_user>\"".to_string(),
@@ -95,9 +102,16 @@ pub fn compile_epistemic_span_grammar(
                     "Mode::Result is sealed: {}",
                     if cart.write_confirm.is_vetoed() {
                         "operator Veto is latched for the current task"
-                    } else {
+                    } else if cart.probed_schemas().is_empty() {
                         "no table schema has been probed in this session yet"
+                    } else {
+                        "no SELECT read or committed write has observed data in the current task"
                     }
+                );
+            }
+            if mode == Mode::Abstain && !cart.abstain_legal() {
+                bail!(
+                    "Mode::Abstain is sealed: schema probing is in progress on a writable session without a diagnostic SELECT read"
                 );
             }
             Ok(GrammarCartridgeSpec::LarkGrammar(

@@ -42,17 +42,24 @@ turns = [
         (198, "\n</sql>", [198, 523]),
     ],
     [
+        (18104, " READ", [18104]),
+        (60, "]", [60]),
+        (1002, "Read docs rows.\n", [1002, 198]),
+        (2002, "SELECT id, body FROM docs;", [2002]),
+        (198, "\n</sql>", [198, 523]),
+    ],
+    [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
-        (1002, "Answer verbatim prompt question.\n", [1002, 198]),
-        (2002, "{\"ok\":true}", [2002]),
+        (1003, "Answer verbatim prompt question.\n", [1003, 198]),
+        (2003, "{\"ok\":true}", [2003]),
         (198, "\n</to_user>", [198, 523]),
     ],
     [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
-        (1003, "Emit manifest-constrained JSON.\n", [1003, 198]),
-        (2003, "{\"ok\":true}", [2003]),
+        (1004, "Emit manifest-constrained JSON.\n", [1004, 198]),
+        (2004, "{\"ok\":true}", [2004]),
         (198, "\n</to_user>", [198, 523]),
     ],
 ]

@@ -10,8 +10,11 @@ fn default_top_k_anti_echo() -> usize {
 /// Compact downstream (`L_total - 1`) MLP anti-echo slice extracted from the loaded checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownstreamMlpAntiEchoSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_gate: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_up: Vec<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_down: Vec<Vec<f64>>,
     pub post_attn_norm_weight: Vec<f64>,
     #[serde(default = "default_top_k_anti_echo")]

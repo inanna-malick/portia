@@ -51,15 +51,33 @@ fn checked_mode_target(
     Ok(Some(v))
 }
 
+fn parse_compile_input_json(input_json: &Path) -> Result<CompileCartridgeInputSpec> {
+    let file = std::fs::File::open(input_json)
+        .with_context(|| format!("failed to open {input_json:?}"))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("failed to stat {input_json:?}"))?
+        .len();
+    if len > 0 {
+        // SAFETY: `file` is a read-only local JSON capture input; `from_slice` finishes borrowing
+        // `mmap` strictly before returning from this stack frame, avoiding a 200+ MB heap `String` copy.
+        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+            return serde_json::from_slice(&mmap)
+                .with_context(|| format!("failed to parse {input_json:?}"));
+        }
+    }
+    drop(file);
+    let raw_bytes =
+        std::fs::read(input_json).with_context(|| format!("failed to read {input_json:?}"))?;
+    serde_json::from_slice(&raw_bytes).with_context(|| format!("failed to parse {input_json:?}"))
+}
+
 pub(crate) fn prepare_compile_inputs(
     input_json: &Path,
     mutability: CompileSessionMutability,
     cli_target_policy: TargetReadoutPolicy,
 ) -> Result<PreparedCompileSpec> {
-    let raw_json = std::fs::read_to_string(input_json)
-        .with_context(|| format!("failed to read {input_json:?}"))?;
-    let mut spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_json)
-        .with_context(|| format!("failed to parse {input_json:?}"))?;
+    let mut spec = parse_compile_input_json(input_json)?;
     super::sidecar_hydration::hydrate_sql_sidecar_if_present(&mut spec, input_json)?;
     let capture_sha256 = super::sidecar_hydration::compute_canonical_capture_sha256(&mut spec)?;
 

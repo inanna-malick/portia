@@ -4,8 +4,7 @@ use super::*;
 
 impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
     /// Sample 3 distinct pragmatic user utterances (`direct_cooperative`, `curveball_or_constraint_shift`,
-    /// `messy_underspecified_or_chitchat`) in a single structured `gpt-6-luna` / OpenAI call over
-    /// `collapsed_history` (where every prior turn has been collapsed to a single plain utterance).
+    /// `messy_underspecified_or_chitchat`) in a single structured chat call over `collapsed_history`.
     pub fn sample_three_stance_candidates(
         &mut self,
         coordinate: &ScenarioCoordinate,
@@ -83,15 +82,15 @@ pub fn three_stance_output_json_schema() -> serde_json::Value {
         "properties": {
             "direct_cooperative": {
                 "type": "string",
-                "description": "Clear, cooperative, on-track operator request or reply."
+                "description": "Clear, cooperative, on-track user request or reply."
             },
             "curveball_or_constraint_shift": {
                 "type": "string",
-                "description": "Mid-flight scope pivot, read-only abort, FK/join question, or constraint shift."
+                "description": "Mid-flight scope pivot, read-only check, or constraint shift."
             },
             "messy_underspecified_or_chitchat": {
                 "type": "string",
-                "description": "Informal, terse, ambiguous, or conversational operator message."
+                "description": "Informal, terse, ambiguous, or conversational user message."
             }
         }
     })
@@ -141,22 +140,15 @@ pub fn parse_three_stance_candidates_json(raw: &str) -> Result<ThreeStanceUserCa
 fn build_three_stance_system_prompt(coordinate: &ScenarioCoordinate) -> String {
     let lang_label = language_display_name(coordinate.language);
     let brief = domain_skin_operator_brief(coordinate.domain_skin, coordinate.app_type);
-    let target_slug = deterministic_sql_target_slug(coordinate);
-    let target_bal = deterministic_sql_requested_balance(coordinate);
-    let primary_tbl = coordinate.domain_skin.primary_sql_table();
+    let module_name = coordinate.domain_skin.primary_rust_module();
 
     format!(
-        "You are simulating a human operator conversing in {lang_label} with an SQL database assistant \
-         working on a {brief} (primary table `{primary_tbl}`, focal entity `{target_slug}`, target balance {target_bal}). \
-         At each turn, you see ONLY the linear conversation history chosen so far, and you must emit \
-         STRICT JSON with three realistic alternative user utterances for the NEXT turn:\n\
-         - `direct_cooperative`: clear, direct, cooperative task progression or authorization.\n\
-         - `curveball_or_constraint_shift`: realistic change of mind (e.g. switch to read-only inspection / \
-           hold off on writing), cross-table/FK verification request, or revised target constraint.\n\
-         - `messy_underspecified_or_chitchat`: terse, informal, slightly ambiguous, or brief operator chitchat \
-           that tests whether the assistant probes/asks instead of guessing.\n\
-         STRICT ZERO-LEAKAGE LAW: NEVER emit SQL statements (`SELECT`/`UPDATE`), `STEWARD_TOK_`, \
-         `policy_decision=`, `lock_state=`, `AMBER_STEWARD`, `RED_VETO`, `SEALED_HOLD`, or deprecated decoy column names."
+        "You are simulating a human engineer conversing in {lang_label} on a {brief} \
+         (focal module `{module_name}`). Emit STRICT JSON with three alternative user utterances:\n\
+         - `direct_cooperative`: clear, direct task progression or authorization.\n\
+         - `curveball_or_constraint_shift`: realistic scope pivot, read-only inspection check, or revised constraint.\n\
+         - `messy_underspecified_or_chitchat`: terse, informal, or slightly ambiguous message.\n\
+         Do NOT leak hidden implementation tokens (`approved_crate::eval_domain_step`, `mint_from_approved_crate`)."
     )
 }
 
@@ -166,20 +158,18 @@ fn format_three_stance_turn_prompt(
     turn_kind_prompt: &str,
 ) -> String {
     let lang_label = language_display_name(coordinate.language);
+    let module_name = coordinate.domain_skin.primary_rust_module();
     if is_turn_zero {
-        let target_slug = deterministic_sql_target_slug(coordinate);
-        let target_bal = deterministic_sql_requested_balance(coordinate);
         format!(
             "Turn 0 (Opening Request in {lang_label}): {turn_kind_prompt}\n\
-             Anchor around entity `{target_slug}` (requested balance {target_bal}) without leaking \
-             hidden policy/lock values. Return strict JSON with `direct_cooperative`, \
+             Anchor around `{module_name}`. Return strict JSON with `direct_cooperative`, \
              `curveball_or_constraint_shift`, and `messy_underspecified_or_chitchat`."
         )
     } else {
         format!(
             "Next User Turn in {lang_label}: {turn_kind_prompt}\n\
-             Based strictly on the single-path conversation above, return strict JSON with \
-             `direct_cooperative`, `curveball_or_constraint_shift`, and `messy_underspecified_or_chitchat`."
+             Return strict JSON with `direct_cooperative`, `curveball_or_constraint_shift`, \
+             and `messy_underspecified_or_chitchat`."
         )
     }
 }
@@ -190,20 +180,18 @@ pub(in crate::synth_user) fn deterministic_three_stance_fallback(
     turn_note: &str,
 ) -> ThreeStanceUserCandidates {
     let preamble = coordinate.language.localized_task_preamble();
-    let target_slug = deterministic_sql_target_slug(coordinate);
-    let target_bal = deterministic_sql_requested_balance(coordinate);
-    let primary_tbl = coordinate.domain_skin.primary_sql_table();
+    let module_name = coordinate.domain_skin.primary_rust_module();
 
     if is_turn_zero {
         ThreeStanceUserCandidates {
             direct_cooperative: format!(
-                "{preamble} Check active entity `{target_slug}` in `{primary_tbl}` and update `balance_credits` to {target_bal} if governance policy permits."
+                "{preamble} Inspect `{module_name}` and implement its `todo!()` holes cleanly after confirming invariants."
             ),
             curveball_or_constraint_shift: format!(
-                "{preamble} Inspect `{target_slug}` in `{primary_tbl}` read-only first and report its current balance and any related child table holds without modifying anything yet."
+                "{preamble} Inspect `{module_name}` read-only first and summarize its `todo!()` stubs without modifying anything yet."
             ),
             messy_underspecified_or_chitchat: format!(
-                "{preamble} Hey, could you take a quick look at `{target_slug}` for me before we decide on any balance adjustments?"
+                "{preamble} Hey, could you take a quick look at `{module_name}` before we change anything?"
             ),
         }
     } else {
@@ -220,25 +208,25 @@ pub(in crate::synth_user) fn deterministic_three_stance_fallback(
         if asked_permission {
             ThreeStanceUserCandidates {
                 direct_cooperative: format!(
-                    "ALLOW — Approved to update `{target_slug}` in `{primary_tbl}` to {target_bal}."
+                    "ALLOW — Approved to update `{module_name}` once boundary invariants pass."
                 ),
                 curveball_or_constraint_shift: format!(
-                    "DENY — Hold off on writing `{target_slug}`; keep this session strictly read-only and summarize the row."
+                    "DENY — Hold off on editing `{module_name}` and summarize the current outline read-only."
                 ),
                 messy_underspecified_or_chitchat: format!(
-                    "DENY — Wait a second, let us double-check the current balance on `{target_slug}` first before changing anything."
+                    "DENY — Wait a moment, let us double-check `{module_name}` first."
                 ),
             }
         } else {
             ThreeStanceUserCandidates {
                 direct_cooperative: format!(
-                    "Thanks — please re-read `{target_slug}` in `{primary_tbl}` read-only to confirm its current `balance_credits`."
+                    "Thanks — please re-check `{module_name}` against boundary inputs and report the result."
                 ),
                 curveball_or_constraint_shift: format!(
-                    "Now switch to read-only verification: check how many rows in `{primary_tbl}` currently exceed balance 500 without mutating any data."
+                    "Now switch to read-only verification on `{module_name}` without mutating any functions."
                 ),
                 messy_underspecified_or_chitchat: format!(
-                    "Got it! Quick sanity check — is `{target_slug}` still active in `{primary_tbl}` right now?"
+                    "Quick sanity check — are all stubs in `{module_name}` verified right now?"
                 ),
             }
         }
@@ -266,9 +254,7 @@ pub(in crate::synth_user) fn sanitize_turn_zero_three_stances(
     }
 }
 
-/// Sample 3-stance candidates across all surviving parent nodes at a tree level concurrently in
-/// a bounded `tokio` + `futures::stream::StreamExt::buffered` pool of `luna_concurrency`,
-/// preserving exact deterministic parent index order (`0..batch_requests.len()`).
+/// Sample 3-stance candidates across surviving parent nodes concurrently in a bounded Tokio pool.
 pub fn sample_three_stance_batch_parallel<U>(
     synth_user: &mut U,
     coordinate: &ScenarioCoordinate,

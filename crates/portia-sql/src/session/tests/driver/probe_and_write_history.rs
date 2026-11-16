@@ -20,6 +20,10 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     assert!(show.ok, "{show:?}");
     assert!(driver.catalog_discovered());
     assert!(driver.probed_table_names().is_empty());
+    assert_eq!(driver.task_probes_executed(), 1);
+    assert_eq!(driver.task_db_reads_executed(), 0);
+    assert!(!driver.task_data_observed());
+    assert_eq!(driver.legal_modes().unwrap().as_slice(), &[Mode::Probe]);
     assert_eq!(show.columns, vec!["table_name".to_string()]);
     assert_eq!(
         show.rows,
@@ -39,6 +43,12 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE POP_FACILITIES;", |_| unreachable!());
     assert!(desc.ok, "{desc:?}");
+    assert_eq!(driver.task_probes_executed(), 2);
+    assert_eq!(driver.task_db_reads_executed(), 0);
+    assert_eq!(
+        driver.legal_modes().unwrap().as_slice(),
+        &[Mode::Probe, Mode::Read, Mode::Write]
+    );
     assert!(driver
         .probed_table_names()
         .contains(&TableName::from("pop_facilities")));
@@ -127,7 +137,9 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 
     driver.begin_new_task();
     assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
+    assert_eq!(driver.task_probes_executed(), 0);
     assert_eq!(driver.task_db_reads_executed(), 0);
+    assert!(!driver.task_data_observed());
 }
 
 #[test]

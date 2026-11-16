@@ -4,7 +4,7 @@ use portia_core::relay::{
 };
 use portia_core::{CartridgeBank, Mode, WriteConfirmState};
 
-use super::{cart_probed, cart_undiscovered, col_new, *};
+use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *};
 
 #[test]
 fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
@@ -195,6 +195,33 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
 
     let probed_bgp_only = [bgp_schema.clone()];
+    // Mid-task `Probing` (`task_probes_executed > 0 && !data_observed`) seals premature `Ask`,
+    // `Result`, and writable non-vetoed `Abstain` exits until a `Read` or `Write` observes data:
+    let probing_partial_cart = cart_probing_unobserved(&all_tables, &probed_bgp_only);
+    assert_eq!(
+        probing_partial_cart.legal_modes(),
+        vec![Mode::Probe, Mode::Read, Mode::Write]
+    );
+    for premature_exit in [Mode::Ask, Mode::Result, Mode::Abstain] {
+        assert!(
+            compile_epistemic_span_grammar(&probing_partial_cart, premature_exit).is_err(),
+            "{premature_exit:?} must be sealed during mid-task Probing before Read/Write"
+        );
+    }
+
+    // Warm follow-up `begin_new_task()` (`TaskStart` with previously probed schema) keeps `Ask`
+    // (`R0` chitchat) and `Abstain` legal while sealing `Result` until data is observed:
+    let warm_task_start_cart = EpistemicSqlGrammarCartridge {
+        task_phase: TaskEpistemicPhase::TaskStart,
+        ..probing_partial_cart
+    };
+    assert_eq!(
+        warm_task_start_cart.legal_modes(),
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write, Mode::Abstain]
+    );
+    assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Ask).is_ok());
+    assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Result).is_err());
+
     let partial_probed_cart = cart_probed(&all_tables, &probed_bgp_only);
     assert_eq!(
         partial_probed_cart.legal_modes(),

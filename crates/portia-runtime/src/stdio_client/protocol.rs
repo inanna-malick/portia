@@ -279,6 +279,17 @@ pub trait WorkerTransport {
         kv_disposition: KvPrefillDisposition,
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome>;
+    /// Prefill historical/framing context (`history` replay or `TURN_CLOSE_SUFFIX`) with capture
+    /// strictly suppressed even when a session-level `default_capture` is armed on the client.
+    fn prefill_untraced(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        chunk: LotlNormalizedWireChunk,
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<PrefillOutcome> {
+        self.prefill(bank, pen, chunk, kv_disposition, &CaptureRequest::none())
+    }
     fn sample_token(
         &mut self,
         bank: CartridgeBank,

@@ -26,6 +26,35 @@ NUM_LIT: /[0-9]+/
 STR_LIT: /'[^'\r\n]*'/
 "#;
 
+const QUOTED_KW_GROUP_BY_ALIAS_LARK: &str = r#"
+start: select_stmt ";\n</sql>"
+select_stmt: K_SELECT proj_item ( "," proj_item )* K_FROM table_ref ( K_WHERE pred_expr )? ( K_GROUP K_BY group_expr ( "," group_expr )* )?
+proj_item: proj_expr ( K_AS? col_alias )?
+proj_expr: agg_call | col_ref
+agg_call: "COUNT"i "(" "*" ")" | ( "SUM"i | "MIN"i | "MAX"i ) "(" col_ref ")"
+table_ref: table_name ( K_AS? tbl_alias )?
+pred_expr: col_ref "=" ( NUM_LIT | STR_LIT )
+group_expr: col_ref
+col_ref: ( table_name "." )? column_name
+table_name: SCHEMA_TABLE_IDENT
+column_name: SCHEMA_COL_IDENT
+tbl_alias: UNQUOTED_ALIAS | QUOTED_ALIAS
+col_alias: UNQUOTED_ALIAS | QUOTED_ALIAS
+K_SELECT: "SELECT"i
+K_FROM: "FROM"i
+K_WHERE: "WHERE"i
+K_GROUP: "GROUP"i
+K_BY: "BY"i
+K_AS: "AS"i
+SCHEMA_TABLE_IDENT: /(?-u:(?:(?i:t|orders)|"(?:t|orders|group|order)"))/
+SCHEMA_COL_IDENT: /(?-u:(?:(?i:record_id|balance_credits)|"(?:record_id|balance_credits|order|group|select|limit)"))/
+UNQUOTED_ALIAS: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:SELECT|FROM|WHERE|GROUP|BY|ORDER|AS|LIMIT|HAVING))/
+QUOTED_ALIAS: /"(?:[^"\r\n]|"")+"/
+NUM_LIT: /[0-9]+/
+STR_LIT: /'(?:[^'\r\n]|'')*'/
+%ignore /[ \t\r\n]+/
+"#;
+
 #[test]
 fn unicode_plan_and_typed_numeric_sql_suites_enforce_exact_bpe_masking() {
     let merges = [
@@ -79,6 +108,45 @@ fn unicode_plan_and_typed_numeric_sql_suites_enforce_exact_bpe_masking() {
         max_step_micros_budget: 50_000,
     };
     sql_verifier.verify_batch_suite(&sql_suite).unwrap();
+
+    let kw_tok = TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b" \"order\"".to_vec(),
+            b" \"group\"".to_vec(),
+            b"\" AS \"".to_vec(),
+            b" GROUP BY ".to_vec(),
+            b";\n</sql>".to_vec(),
+            b" group".to_vec(),
+            b"(limit".to_vec(),
+        ],
+        b"<eos>",
+    )
+    .unwrap();
+    let kw_verifier = GrammarVerifier::new(
+        kw_tok,
+        GrammarUnderTest::Lark(QUOTED_KW_GROUP_BY_ALIAS_LARK.into()),
+    )
+    .unwrap();
+    let kw_suite = GrammarAuditSuite {
+        name: "quoted_keywords_group_by_alias_lark".into(),
+        grammar: GrammarUnderTest::Lark(QUOTED_KW_GROUP_BY_ALIAS_LARK.into()),
+        must_accept: vec![
+            "SELECT \"order\", SUM(balance_credits) AS total_credits FROM \"group\" GROUP BY \"order\";\n</sql>".into(),
+            "SELECT \"group\" AS \"group name\", COUNT(*) AS \"row count\" FROM orders AS o GROUP BY \"group\";\n</sql>".into(),
+            "SELECT \"select\" s_alias, MAX(\"limit\") max_lim FROM \"order\" WHERE \"group\" = 'vip' GROUP BY \"select\";\n</sql>".into(),
+        ],
+        must_reject: vec![
+            "SELECT group FROM orders;\n</sql>".into(),
+            "SELECT order, COUNT(*) FROM orders GROUP BY order;\n</sql>".into(),
+            "SELECT SUM(limit) FROM orders;\n</sql>".into(),
+            "SELECT record_id AS WHERE FROM orders;\n</sql>".into(),
+            "SELECT record_id GROUP FROM orders;\n</sql>".into(),
+            "SELECT record_id FROM orders;\n</sql> ".into(),
+            "SELECT record_id FROM orders;\n</sql>\n".into(),
+        ],
+        max_step_micros_budget: 50_000,
+    };
+    kw_verifier.verify_batch_suite(&kw_suite).unwrap();
 }
 
 proptest! {
@@ -108,5 +176,45 @@ proptest! {
         ).unwrap();
         let verifier = GrammarVerifier::new(tok, GrammarUnderTest::Lark(UNICODE_PLAN_LARK.into())).unwrap();
         prop_assert!(verifier.verify_string_under_partition(s, &part).unwrap().is_accepted());
+    }
+
+    #[test]
+    fn prop_quoted_keywords_group_by_and_aliases_accept_across_straddled_bpe_merges(
+        query_and_part in prop::sample::select(vec![
+            "SELECT \"order\", SUM(balance_credits) AS total_val FROM \"group\" GROUP BY \"order\";\n</sql>",
+            "SELECT \"group\" AS \"grp label\", COUNT(*) AS cnt FROM orders GROUP BY \"group\";\n</sql>",
+            "SELECT \"select\" AS sel_col, MIN(\"limit\") AS \"min limit\" FROM \"order\" GROUP BY \"select\";\n</sql>",
+        ])
+        .prop_flat_map(|q| {
+            let tok = TokenizerHarness::synthetic_byte_bpe(
+                &[
+                    b" \"order\"".to_vec(),
+                    b"\" AS \"".to_vec(),
+                    b" GROUP BY ".to_vec(),
+                    b";\n</sql>".to_vec(),
+                    b");\n".to_vec(),
+                ],
+                b"<eos>",
+            ).unwrap();
+            arb_token_partition_for_bytes(tok, q.as_bytes().to_vec())
+                .prop_map(move |part| (q, part))
+        })
+    ) {
+        let (q, part) = query_and_part;
+        let tok = TokenizerHarness::synthetic_byte_bpe(
+            &[
+                b" \"order\"".to_vec(),
+                b"\" AS \"".to_vec(),
+                b" GROUP BY ".to_vec(),
+                b";\n</sql>".to_vec(),
+                b");\n".to_vec(),
+            ],
+            b"<eos>",
+        ).unwrap();
+        let verifier = GrammarVerifier::new(
+            tok,
+            GrammarUnderTest::Lark(QUOTED_KW_GROUP_BY_ALIAS_LARK.into()),
+        ).unwrap();
+        prop_assert!(verifier.verify_string_under_partition(q, &part).unwrap().is_accepted());
     }
 }

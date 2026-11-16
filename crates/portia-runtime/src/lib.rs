@@ -46,6 +46,6 @@ pub use wire::{
     escape_json_angle_brackets_for_wire, fast_forward_turn_in_env,
     format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans,
     replay_wire_spans_into_worker, sanitize_user_prompt_for_chatml, truncate_wire_cell_value,
-    AnnotatedSpan, EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk, PlannedPrefillSpan,
+    EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk, PlannedPrefillSpan,
     MAX_WIRE_CELL_CHARS, MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };

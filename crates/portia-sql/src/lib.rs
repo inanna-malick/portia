@@ -24,8 +24,8 @@ pub use grammar_trie::{
     sealed_mode_empty_payload_spec, validate_completed_sql_against_schemas,
     validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery,
     EpistemicSqlGrammarCartridge, SessionMutability, SqlJoinClauseShape, SqlQuoteBalance,
-    SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape, TopLevelSqlClauseSummary,
-    PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS, UPSTREAM_SQLITE_LARK_GRAMMAR,
+    SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape, TaskEpistemicPhase,
+    TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{
     ColumnConstraint, ColumnSchema, TableSchema, WriteConfirmReply, WriteConfirmState,

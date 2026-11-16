@@ -280,9 +280,4 @@ impl TwoPaneTuiState {
         }
         self.reset_kv_window_tracking();
     }
-
-    /// Clean up an aborted in-flight `AssistantTurn` and synchronize KV span tracking.
-    pub fn prune_cancelled_streaming_turn(&mut self) {
-        self.rollback_streaming_turn();
-    }
 }

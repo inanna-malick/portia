@@ -7,6 +7,7 @@ use crate::numerics::sod::{
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{quantize_slice_bf16_f64, silu_f64, slice_to_bf16_vec, StateMatrix};
 use crate::solvers::swiglu::separable::try_solve_separable_zero_neutral;
+use crate::solvers::swiglu::sibling_subcones::solve_unipolar_with_sibling_subcones;
 pub use crate::solvers::conic::qp::solve_conic_linear_vector;
 pub use crate::solvers::swiglu::polarity::{CursorPolarity, TernaryPolarity};
 use crate::solvers::V2SolverConfig;
@@ -147,96 +148,111 @@ pub fn compile_coupled_ternary_pair(
             q_forbidden_down,
         )?;
 
-        let gate_targets = vec![config.g_pos_target; n_on];
-        let gate_bands = vec![config.g_pos_band; n_on];
-        let w_gate_f64 = solve_conic_linear_vector(
-            rule_name,
-            &on_bf16,
-            &gate_targets,
-            &gate_bands,
-            Some((&off_bf16, neg_bound)),
-            q_preserve_gate,
-            config,
-        )?;
-        let w_gate_q = quantize_slice_bf16_f64(&w_gate_f64);
-
-        let gp = on_bf16.matvec(&w_gate_q)?;
-        let gn = off_bf16.matvec(&w_gate_q)?;
-        let mut min_gp = gp.iter().copied().fold(f64::INFINITY, f64::min);
-        let extra_on_bf16 = if !config.extra_on_cursor_rows.is_empty()
-            && polarities.iter().all(|&p| p == CursorPolarity::PlusOne)
-        {
-            let m = StateMatrix::from_rows("extra_on_cursor", &config.extra_on_cursor_rows)?
-                .quantize_bf16();
-            let gp_ext = m.matvec(&w_gate_q)?;
-            for &g in &gp_ext {
-                min_gp = min_gp.min(g);
-            }
-            Some(m)
+        let all_plus_one = polarities.iter().all(|&p| p == CursorPolarity::PlusOne);
+        let extra_on_bf16 = if !config.extra_on_cursor_rows.is_empty() && all_plus_one {
+            Some(
+                StateMatrix::from_rows("extra_on_cursor", &config.extra_on_cursor_rows)?
+                    .quantize_bf16(),
+            )
         } else {
             None
         };
-        let max_gn = gn.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        if min_gp < req_min_pos || max_gn > config.g_neg_ceiling + 1e-3 {
-            return Err(V2CompilerError::InfeasibleDiode {
-                rule: rule_name.to_string(),
-                status: "post-bf16 verification failed".to_string(),
-                min_pos_gate_bf16: min_gp,
-                req_min_pos,
-                max_neg_gate_bf16: max_gn,
-                req_max_neg: config.g_neg_ceiling,
-            });
-        }
 
-        let same_mode_neg_floor = if !config.same_mode_up_floor_rows.is_empty()
-            && polarities.iter().all(|&p| p == CursorPolarity::PlusOne)
-        {
-            let neg_rows: Vec<Vec<f64>> = config
-                .same_mode_up_floor_rows
-                .iter()
-                .map(|r| r.iter().map(|&v| -v).collect())
-                .collect();
-            Some(StateMatrix::from_rows("same_mode_up_floor", &neg_rows)?.quantize_bf16())
-        } else {
-            None
-        };
-        let up_floor_ceiling = same_mode_neg_floor.as_ref().map(|m| (m, -0.50_f64));
+        let (w_gate_q, w_up_rad_q, w_up_tan_q, gp, min_gp, max_gn) =
+            if !config.same_mode_sibling_rows.is_empty() && all_plus_one {
+                let sib_bf16 =
+                    StateMatrix::from_rows("same_mode_siblings", &config.same_mode_sibling_rows)?
+                        .quantize_bf16();
+                let sib_fit = solve_unipolar_with_sibling_subcones(
+                    rule_name,
+                    &on_bf16,
+                    extra_on_bf16.as_ref(),
+                    &off_bf16,
+                    &sib_bf16,
+                    q_preserve_gate,
+                    config,
+                )?;
+                let w_up_tan_q = sib_fit.w_up_rad_q.clone();
+                (
+                    sib_fit.w_gate_q,
+                    sib_fit.w_up_rad_q,
+                    w_up_tan_q,
+                    sib_fit.gp_on,
+                    sib_fit.min_gp,
+                    sib_fit.max_gn_enforced,
+                )
+            } else {
+                let gate_targets = vec![config.g_pos_target; n_on];
+                let gate_bands = vec![config.g_pos_band; n_on];
+                let w_gate_f64 = solve_conic_linear_vector(
+                    rule_name,
+                    &on_bf16,
+                    &gate_targets,
+                    &gate_bands,
+                    Some((&off_bf16, neg_bound)),
+                    q_preserve_gate,
+                    config,
+                )?;
+                let w_gate_q = quantize_slice_bf16_f64(&w_gate_f64);
 
-        let rad_targets = vec![1.0_f64; n_on];
-        let rad_bands = vec![0.18_f64; n_on];
-        let w_up_rad_f64 = solve_conic_linear_vector(
-            rule_name,
-            &on_bf16,
-            &rad_targets,
-            &rad_bands,
-            up_floor_ceiling,
-            q_preserve_gate,
-            config,
-        )?;
-        let w_up_rad_q = quantize_slice_bf16_f64(&w_up_rad_f64);
+                let gp = on_bf16.matvec(&w_gate_q)?;
+                let gn = off_bf16.matvec(&w_gate_q)?;
+                let mut min_gp = gp.iter().copied().fold(f64::INFINITY, f64::min);
+                if let Some(ref ext_m) = extra_on_bf16 {
+                    for &g in &ext_m.matvec(&w_gate_q)? {
+                        min_gp = min_gp.min(g);
+                    }
+                }
+                let max_gn = gn.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if min_gp < req_min_pos || max_gn > config.g_neg_ceiling + 1e-3 {
+                    return Err(V2CompilerError::InfeasibleDiode {
+                        rule: rule_name.to_string(),
+                        status: "post-bf16 verification failed".to_string(),
+                        min_pos_gate_bf16: min_gp,
+                        req_min_pos,
+                        max_neg_gate_bf16: max_gn,
+                        req_max_neg: config.g_neg_ceiling,
+                    });
+                }
 
-        let tan_targets: Vec<f64> = polarities.iter().map(|p| p.target_tan_value()).collect();
-        let tan_bands: Vec<f64> = polarities
-            .iter()
-            .map(|p| match p {
-                CursorPolarity::ZeroNeutral => config.neutral_up_tol,
-                CursorPolarity::PlusOne | CursorPolarity::MinusOne => 0.18,
-            })
-            .collect();
-        let w_up_tan_f64 = if polarities.iter().all(|&p| p == CursorPolarity::PlusOne) {
-            w_up_rad_f64
-        } else {
-            solve_conic_linear_vector(
-                rule_name,
-                &on_bf16,
-                &tan_targets,
-                &tan_bands,
-                None,
-                q_preserve_gate,
-                config,
-            )?
-        };
-        let w_up_tan_q = quantize_slice_bf16_f64(&w_up_tan_f64);
+                let rad_targets = vec![1.0_f64; n_on];
+                let rad_bands = vec![0.18_f64; n_on];
+                let w_up_rad_f64 = solve_conic_linear_vector(
+                    rule_name,
+                    &on_bf16,
+                    &rad_targets,
+                    &rad_bands,
+                    None,
+                    q_preserve_gate,
+                    config,
+                )?;
+                let w_up_rad_q = quantize_slice_bf16_f64(&w_up_rad_f64);
+
+                let tan_targets: Vec<f64> =
+                    polarities.iter().map(|p| p.target_tan_value()).collect();
+                let tan_bands: Vec<f64> = polarities
+                    .iter()
+                    .map(|p| match p {
+                        CursorPolarity::ZeroNeutral => config.neutral_up_tol,
+                        CursorPolarity::PlusOne | CursorPolarity::MinusOne => 0.18,
+                    })
+                    .collect();
+                let w_up_tan_f64 = if all_plus_one {
+                    w_up_rad_f64
+                } else {
+                    solve_conic_linear_vector(
+                        rule_name,
+                        &on_bf16,
+                        &tan_targets,
+                        &tan_bands,
+                        None,
+                        q_preserve_gate,
+                        config,
+                    )?
+                };
+                let w_up_tan_q = quantize_slice_bf16_f64(&w_up_tan_f64);
+                (w_gate_q, w_up_rad_q, w_up_tan_q, gp, min_gp, max_gn)
+            };
 
         let ur = on_bf16.matvec(&w_up_rad_q)?;
         let ut = on_bf16.matvec(&w_up_tan_q)?;

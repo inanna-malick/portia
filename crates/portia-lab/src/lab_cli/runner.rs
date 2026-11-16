@@ -1,150 +1,235 @@
-//! Execution runner for `portia-lab nursery` (`oracle`, `deterministic`, `luna`, `openai`).
+//! Execution runner for `portia-lab nursery` `RustAstHylo` coordinate sweeps (`--app rust-ast`)
+//! and combined `--app all` sweeps (`sql_scenario_tree` + `rust_ast_hylo`).
 
 use crate::nursery_cmd::{
-    build_oracle_nursery_policy_for_coordinate, run_live_openai_generator_sweep,
-    run_live_sql_beam_tree_sweep, run_live_synth_user_generator_sweep, run_nursery_batch_sweep,
-    BranchingBeamConfig, LiveGeneratorSweepConfig, NurserySynthMode, DEFAULT_CODEX_LUNA_MODEL,
+    build_nursery_sweep_coordinates, build_oracle_nursery_policy_for_coordinate,
+    run_nursery_batch_sweep, NurseryAppFilter, NurseryCoordPartition, NurserySynthMode,
+    ProceduralTreeSweepReport, DEFAULT_CODEX_LUNA_MODEL,
 };
+use crate::rust_driver::LiveRustAstDailyDriver;
 use crate::synth_user::{
-    AutoOpenAiTransport, CodexExecChatTransport, DeterministicStewardUserEnv,
-    OpenAiChatSynthUserEnv,
+    run_synth_user_epistemic_episode_with_followups, AutoOpenAiTransport, ChatCompletionTransport,
+    CodexExecChatTransport, DeterministicStewardUserEnv, OpenAiChatSynthUserEnv,
+    OpenAiCoronerDiagnosis, SynthUserEnv, SynthUserEpisodeReceipt,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
-use portia_runtime::{resolve_default_cartridge_label_for_model, spawn_configured_worker};
+use portia_nursery::nursery_scenario::ScenarioCoordinate;
+use portia_runtime::{
+    resolve_default_cartridge_label_for_model, spawn_configured_worker, SessionOutcomeStatus,
+    StdioQwenWorkerClient,
+};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_nursery_mode(
-    sweep_cfg: &LiveGeneratorSweepConfig,
-    coords: &[portia_nursery::nursery_scenario::ScenarioCoordinate],
-    beam_cfg: BranchingBeamConfig,
-    use_sql_beam: bool,
-    dynamic_schemas: bool,
+/// Configuration for `RustAstHylo` coordinate sweeps (`--app rust-ast` or the Rust half of `--app all`).
+#[derive(Debug, Clone)]
+pub struct RustAstSweepRunConfig {
+    pub episodes: usize,
+    pub only_episode: Option<usize>,
+    pub synth_mode: NurserySynthMode,
+    pub self_check: bool,
+    pub openai_model: Option<String>,
+    pub max_turns: usize,
+    pub followup_waves: usize,
+    pub run_coroner: bool,
+}
+
+/// Live worker sweep summary for `AppType::RustAstHylo` episodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustAstLiveSweepSummary {
+    pub total_episodes: usize,
+    pub completed_episodes: usize,
+    pub abstained_episodes: usize,
+    pub failed_episodes: usize,
+    pub episode_receipts: Vec<SynthUserEpisodeReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coroner_diagnoses: Vec<OpenAiCoronerDiagnosis>,
+}
+
+/// Combined JSON report emitted when `--app all` runs both `scenario_tree` and `RustAstHylo`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombinedNurseryAllReport {
+    pub sql_scenario_tree: ProceduralTreeSweepReport,
+    pub rust_ast_hylo: serde_json::Value,
+}
+
+fn build_rust_ast_coords(episodes: usize, only_episode: Option<usize>) -> Vec<ScenarioCoordinate> {
+    let mut coords = build_nursery_sweep_coordinates(
+        NurseryCoordPartition::HeldOutEval,
+        episodes.max(1),
+        NurseryAppFilter::RustAstHylo,
+    );
+    if let Some(ep_idx) = only_episode {
+        coords = if let Some(c) = coords.get(ep_idx).copied() {
+            vec![c]
+        } else {
+            build_nursery_sweep_coordinates(
+                NurseryCoordPartition::HeldOutEval,
+                ep_idx + 1,
+                NurseryAppFilter::RustAstHylo,
+            )
+            .into_iter()
+            .nth(ep_idx)
+            .into_iter()
+            .collect()
+        };
+    }
+    coords
+}
+
+fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
+    coords: &[ScenarioCoordinate],
+    synth_user: &mut U,
+    worker: &mut StdioQwenWorkerClient,
+    max_turns: usize,
+    followup_waves: usize,
+) -> Result<(RustAstLiveSweepSummary, Vec<usize>)> {
+    let effective_max_turns = max_turns.max(1);
+    let mut completed_episodes = 0usize;
+    let mut abstained_episodes = 0usize;
+    let mut failed_episodes = 0usize;
+    let mut failed_indices = Vec::new();
+    let mut episode_receipts = Vec::with_capacity(coords.len());
+
+    for (ep_idx, coord) in coords.iter().enumerate() {
+        let spec = coord.build_cleanroom_rust_hylo_spec();
+        let mut rust_driver = LiveRustAstDailyDriver::from_spec(spec)
+            .context("failed constructing LiveRustAstDailyDriver")?
+            .with_rustc_verification(true);
+        let mut rec = run_synth_user_epistemic_episode_with_followups(
+            &mut rust_driver,
+            synth_user,
+            worker,
+            coord,
+            effective_max_turns,
+            true,
+            followup_waves,
+        )?;
+        if !rust_driver.session().wipeout_diagnoses.is_empty()
+            && matches!(
+                rec.summary.status,
+                SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
+            )
+        {
+            rec.summary.status = if rec.summary.writes_committed > 0 {
+                SessionOutcomeStatus::FailedAfterChanges
+            } else {
+                SessionOutcomeStatus::FailedNoChanges
+            };
+        }
+        match rec.summary.status {
+            SessionOutcomeStatus::Completed => completed_episodes += 1,
+            SessionOutcomeStatus::Abstained => abstained_episodes += 1,
+            SessionOutcomeStatus::FailedNoChanges
+            | SessionOutcomeStatus::FailedAfterChanges
+            | SessionOutcomeStatus::IncompleteTurnLimit => {
+                failed_episodes += 1;
+                failed_indices.push(ep_idx);
+            }
+        }
+        episode_receipts.push(rec);
+    }
+
+    Ok((
+        RustAstLiveSweepSummary {
+            total_episodes: coords.len(),
+            completed_episodes,
+            abstained_episodes,
+            failed_episodes,
+            episode_receipts,
+            coroner_diagnoses: Vec::new(),
+        },
+        failed_indices,
+    ))
+}
+
+fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
+    coords: &[ScenarioCoordinate],
+    synth_user: &mut OpenAiChatSynthUserEnv<T>,
+    worker: &mut StdioQwenWorkerClient,
+    max_turns: usize,
+    followup_waves: usize,
+    run_coroner: bool,
+) -> Result<RustAstLiveSweepSummary> {
+    let (mut summary, failed_indices) =
+        drive_rust_ast_coords_with_env(coords, synth_user, worker, max_turns, followup_waves)?;
+    if run_coroner {
+        for idx in failed_indices {
+            let diag = synth_user.diagnose_failed_episode(&summary.episode_receipts[idx])?;
+            summary.coroner_diagnoses.push(diag);
+        }
+    }
+    Ok(summary)
+}
+
+pub(crate) fn run_rust_ast_nursery_sweep_value(
+    cfg: &RustAstSweepRunConfig,
     model: &str,
     cartridge: Option<&Path>,
     worker_cmd: Option<&str>,
     launch_options: &WorkerLaunchOptions,
-) -> Result<String> {
-    match sweep_cfg.synth_mode {
-        NurserySynthMode::Oracle => {
-            let (_receipts, summary) = run_nursery_batch_sweep(coords, |coord| {
-                build_oracle_nursery_policy_for_coordinate(*coord)
-            })?;
-            summary.to_json_pretty()
-        }
+) -> Result<serde_json::Value> {
+    let coords = build_rust_ast_coords(cfg.episodes, cfg.only_episode);
+    if cfg.self_check || cfg.synth_mode == NurserySynthMode::Oracle {
+        let (_receipts, summary) = run_nursery_batch_sweep(&coords, |coord| {
+            build_oracle_nursery_policy_for_coordinate(*coord)
+        })?;
+        return serde_json::to_value(summary).context("serialize NurseryBatchSweepSummary");
+    }
+
+    let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
+    let mut worker = spawn_configured_worker(
+        model,
+        cartridge,
+        worker_cmd,
+        &cart_label,
+        false,
+        launch_options,
+    )?;
+
+    let summary = match cfg.synth_mode {
+        NurserySynthMode::Oracle => unreachable!(),
         NurserySynthMode::Deterministic => {
-            let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
-            let mut worker = spawn_configured_worker(
-                model,
-                cartridge,
-                worker_cmd,
-                &cart_label,
-                false,
-                launch_options,
-            )?;
-            let mut det_user = DeterministicStewardUserEnv::new();
-            if use_sql_beam {
-                run_live_sql_beam_tree_sweep(
-                    coords,
-                    &mut det_user,
-                    &mut worker,
-                    beam_cfg,
-                    |_ep_idx, _coord, _env| Ok(None),
-                )?
-                .to_json_pretty()
-            } else {
-                run_live_synth_user_generator_sweep(
-                    coords,
-                    &mut det_user,
-                    &mut worker,
-                    sweep_cfg.max_turns,
-                    sweep_cfg.followup_waves,
-                )?
-                .to_json_pretty()
-            }
+            let mut det = DeterministicStewardUserEnv::new();
+            drive_rust_ast_coords_with_env(
+                &coords,
+                &mut det,
+                &mut worker,
+                cfg.max_turns,
+                cfg.followup_waves,
+            )?
+            .0
         }
         NurserySynthMode::Luna => {
-            let transport =
-                CodexExecChatTransport::from_luna_env(sweep_cfg.openai_model.as_deref());
-            let model_label = transport
+            let transport = CodexExecChatTransport::from_luna_env(cfg.openai_model.as_deref());
+            let label = transport
                 .model_override()
                 .unwrap_or(DEFAULT_CODEX_LUNA_MODEL)
                 .to_string();
-            let mut luna_user = OpenAiChatSynthUserEnv::new(transport, model_label);
-            let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
-            let mut worker = spawn_configured_worker(
-                model,
-                cartridge,
-                worker_cmd,
-                &cart_label,
-                false,
-                launch_options,
-            )?;
-            run_live_sql_beam_tree_sweep(
-                coords,
-                &mut luna_user,
+            let mut env = OpenAiChatSynthUserEnv::new(transport, label);
+            drive_rust_ast_openai_env(
+                &coords,
+                &mut env,
                 &mut worker,
-                beam_cfg,
-                |ep_idx, coord, env| {
-                    if dynamic_schemas {
-                        let hint = format!(
-                            "{} multi-table operational SQLite ledger #{}",
-                            coord.domain_skin.slug(),
-                            ep_idx + 1
-                        );
-                        Ok(Some(env.synthesize_dynamic_sqlite_scenario(Some(&hint), 3)?))
-                    } else {
-                        Ok(None)
-                    }
-                },
+                cfg.max_turns,
+                cfg.followup_waves,
+                cfg.run_coroner,
             )?
-            .to_json_pretty()
         }
         NurserySynthMode::OpenAi => {
-            let transport = AutoOpenAiTransport::from_env(sweep_cfg.openai_model.as_deref())?;
-            let model_label = transport.effective_model_label().to_string();
-            let mut oai_user = OpenAiChatSynthUserEnv::new(transport, model_label);
-            let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
-            let mut worker = spawn_configured_worker(
-                model,
-                cartridge,
-                worker_cmd,
-                &cart_label,
-                false,
-                launch_options,
-            )?;
-            if use_sql_beam {
-                run_live_sql_beam_tree_sweep(
-                    coords,
-                    &mut oai_user,
-                    &mut worker,
-                    beam_cfg,
-                    |ep_idx, coord, env| {
-                        if dynamic_schemas {
-                            let hint = format!(
-                                "{} multi-table operational SQLite ledger #{}",
-                                coord.domain_skin.slug(),
-                                ep_idx + 1
-                            );
-                            Ok(Some(env.synthesize_dynamic_sqlite_scenario(Some(&hint), 3)?))
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )?
-                .to_json_pretty()
-            } else {
-                run_live_openai_generator_sweep(
-                    coords,
-                    &mut oai_user,
-                    &mut worker,
-                    sweep_cfg.max_turns,
-                    sweep_cfg.followup_waves,
-                    sweep_cfg.run_coroner,
-                )?
-                .to_json_pretty()
-            }
+            let transport = AutoOpenAiTransport::from_env(cfg.openai_model.as_deref())?;
+            let label = transport.effective_model_label().to_string();
+            let mut env = OpenAiChatSynthUserEnv::new(transport, label);
+            drive_rust_ast_openai_env(
+                &coords,
+                &mut env,
+                &mut worker,
+                cfg.max_turns,
+                cfg.followup_waves,
+                cfg.run_coroner,
+            )?
         }
-    }
+    };
+    serde_json::to_value(summary).context("serialize RustAstLiveSweepSummary")
 }

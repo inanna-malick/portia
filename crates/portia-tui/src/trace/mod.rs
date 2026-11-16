@@ -9,10 +9,7 @@ pub use epochs::{
     coalesce_cartridge_epochs, coalesce_cartridge_epochs_for_scale,
     summarize_loaded_cartridge_rack, CartridgeEpoch, LoadedCartridgeBankCard,
 };
-pub use tokens::{
-    annotate_raw_text_with_control_tokens, extract_control_token_badges, ControlTokenBadge,
-    ControlTokenRole,
-};
+pub use tokens::{extract_control_token_badges, ControlTokenBadge, ControlTokenRole};
 
 use crate::app::chrome::build_right_pane_title;
 use crate::state::{SidebarMode, TwoPaneTuiState};
