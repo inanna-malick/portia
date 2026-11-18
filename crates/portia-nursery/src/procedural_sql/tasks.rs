@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::prompts::EnglishPromptOpening;
 use super::roguelite_deck::SessionAccessMode;
-use super::schema::{PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle, RelationalTopology};
+use super::schema::{PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle};
 
 /// Terminal outcome status of one [`super::tree::ScenarioBranchNode`] wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -534,7 +534,7 @@ impl BranchTaskKind {
         state: &NodeWorldState,
     ) -> bool {
         let writable = !access.is_read_only();
-        let related = world.spec.topology != RelationalTopology::SingleEntity;
+        let related = world.child_schema().is_some() || world.star_schema().is_some();
         let null_target = matches!(
             state.db.state(PrimaryEntityId::UNREFERENCED_TARGET),
             Some(PrimaryEntityState::Alive {

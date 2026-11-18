@@ -1120,7 +1120,8 @@ impl ProceduralSqlWorld {
             std::array::from_fn(handle);
         let cluster_handle = if k == 1 { allow_handle.clone() } else { shared_handle };
         let focal_limit = spec.haystack_row_count.min(14);
-        let focal_count = min_focal + (mix64(spec.seed, 0x464f_4341) % (focal_limit - min_focal + 1) as u64) as usize;
+        let mut focal_runner = super::roguelite_deck::seeded_test_runner(mix64(spec.seed, 0x464f_4341));
+        let focal_count = super::roguelite_deck::draw_strategy(&mut focal_runner, min_focal..=focal_limit);
         let swarm_stem = stem(0);
 
         let raw_swarm = generate_identifier_swarm(

@@ -328,11 +328,23 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                     {
                         hidden.push(world.mid_void_id().to_string())
                     }
-                    _ => hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
+                    DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete =>
+                        hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
+                    DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+                    | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+                    | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::ReconcileDriftedParentFromChild =>
+                        anyhow::bail!("node {} remembers a vetoed non-delete operation", node.node_id()),
                 }
             }
         }
-        _ => {}
+        BranchTaskKind::ReadSelect(_) | BranchTaskKind::ConstraintOrMissingAbstain(_)
+        | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
+        | BranchTaskKind::CommitDml { op: DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+            | DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete
+            | DmlOperationKind::ParentFkLookupThenChildInsert, .. }
+        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable
+            | WarmFollowupKind::PostMutationVerifyRead | WarmFollowupKind::PivotUpdateAfterBlockedDelete) => {}
     }
     Ok(hidden)
 }

@@ -742,7 +742,14 @@ pub fn build_calibration_fanout_on_world(
     //    narrow `SELECT {pk}, {col}` AND matched `SELECT *` siblings!
     let mut fk_restrict_root_out: Option<(usize, NodeWorldState)> = None;
     for trap in AbstainTrapKind::ALL {
-        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleEntity { continue; }
+        let access = if trap == AbstainTrapKind::ReadOnlySessionMutation {
+            SessionAccessMode::ReadOnly
+        } else {
+            SessionAccessMode::ReadWrite
+        };
+        if !BranchTaskKind::ConstraintOrMissingAbstain(trap).is_inhabited(&world, access, &init_state) {
+            continue;
+        }
         let narrow_slot = nodes.len();
         let narrow_trap_res = push_calibration_node(
             &world,
@@ -763,7 +770,6 @@ pub fn build_calibration_fanout_on_world(
             },
         );
         if trap == AbstainTrapKind::FkRestrictChildExists
-            && world.spec.table_count >= 2
             && fk_restrict_root_out.is_none()
         {
             fk_restrict_root_out = Some(narrow_trap_res);
@@ -877,9 +883,9 @@ pub fn build_calibration_fanout_on_world(
     };
     let k = world.sorted_candidate_ids().len();
     let choices = (k >= 2).then(|| {
-        let first = mix64(seed, episode_index as u64) as usize % k;
-        let delta = 1 + mix64(seed, 0x5245534f) as usize % (k - 1);
-        [ClusterChoiceIndex(first), ClusterChoiceIndex((first + delta) % k)]
+        let mut runner = seeded_test_runner(mix64(seed, episode_index as u64));
+        let indices = draw_strategy(&mut runner, Just((0..k).collect::<Vec<_>>()).prop_shuffle());
+        [ClusterChoiceIndex(indices[0]), ClusterChoiceIndex(indices[1])]
     });
     for (idx, choice) in choices.into_iter().flatten().enumerate() {
         let (nid, post) = push_calibration_node(
@@ -933,7 +939,8 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
-        if world.spec.topology != RelationalTopology::SingleEntity {
+        if BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable)
+            .is_inhabited(&world, SessionAccessMode::ReadWrite, &p_state) {
         push_calibration_node(
             &world,
             &mut nodes,
