@@ -195,6 +195,7 @@ pub(super) fn verify_positive_row_mode_decode(
     expected_canonical_mode: Option<Mode>,
     decode_basis: Option<&ModeReadoutBasis>,
     expected_mode: Option<Mode>,
+    admissible_modes: &std::collections::BTreeSet<Mode>,
     decode_checked: &mut usize,
     decode_matches: &mut usize,
 ) -> Result<()> {
@@ -204,7 +205,7 @@ pub(super) fn verify_positive_row_mode_decode(
             return Ok(());
         }
         let decoded = decode_synthetic_mode_from_tangential_delta(delta_comp_tan, u_rad);
-        if decoded != Some(exp_mode) {
+        if decoded != Some(exp_mode) && !decoded.is_some_and(|m| admissible_modes.contains(&m)) {
             bail!(
                 "Obligation {obligation_id} composed bank-layer output decoded mode {decoded:?} != expected {exp_mode:?}"
             );
@@ -216,7 +217,7 @@ pub(super) fn verify_positive_row_mode_decode(
             return Ok(());
         }
         match decode_mode_from_readout_basis(delta_comp_tan, u_rad, basis) {
-            Some((decoded, _)) if decoded == exp_mode => {
+            Some((decoded, _)) if decoded == exp_mode || admissible_modes.contains(&decoded) => {
                 *decode_matches += 1;
             }
             other => {

@@ -379,3 +379,23 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
+    let empty = r#"{"rows":[],"summary":"Saved."}"#;
+    let stale = r#"{"rows":[{"value":42}],"summary":"Saved."}"#;
+    for limit in [None, Some(0)] {
+        let grammar = portia_core::ResultPayload::span_grammar_with_row_limit(limit);
+        let verifier = GrammarVerifier::new(
+            synthetic_sql_tokenizer(), GrammarUnderTest::Lark(extract_lark(grammar)),
+        ).unwrap();
+        let accepts = |body: &str, suffix: &str| {
+            verifier.verify_string_greedy(&format!("{body}{suffix}")).unwrap().is_accepted()
+        };
+        assert!(accepts(empty, "\n</result>"));
+        assert_eq!(accepts(stale, "\n</result>"), limit.is_none());
+        for malformed in ["", "</result>", " \n</result>", "\n\n</result>", "\n</sql>", "\nextra\n</result>", "}\n</result>"] {
+            assert!(!accepts(empty, malformed), "accepted suffix {malformed:?}");
+        }
+    }
+}

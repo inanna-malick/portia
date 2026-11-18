@@ -359,22 +359,22 @@ impl CompilerWeightGeometrySpec {
             *val *= inv_p;
         }
 
-        let mut sup_dedup = Vec::new();
+        let mut suppression_count = 0;
         let mut u_sup_mean = vec![0.0; d];
         for &idx in suppress_indices {
-            if !promo_dedup.contains(&idx) && !sup_dedup.contains(&idx) {
+            if !promo_dedup.contains(&idx) {
                 let u = eff_row(idx);
                 for c in 0..d {
                     u_sup_mean[c] += u[c];
                 }
-                sup_dedup.push(idx);
+                suppression_count += 1;
             }
         }
 
-        let v_dir = if sup_dedup.is_empty() {
+        let v_dir = if suppression_count == 0 {
             u_promo_mean
         } else {
-            let inv_s = 1.0 / (sup_dedup.len() as f64);
+            let inv_s = 1.0 / (suppression_count as f64);
             for val in &mut u_sup_mean {
                 *val *= inv_s;
             }
@@ -400,6 +400,7 @@ impl CompilerWeightGeometrySpec {
             .promote_token_ids
             .iter()
             .chain(&contrast.suppress_token_ids)
+            .chain(contrast.competitor_by_row.values())
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -422,10 +423,17 @@ impl CompilerWeightGeometrySpec {
                 .map(|tid| token_ids.binary_search(tid).expect("collected token"))
                 .collect()
         };
+        let mut suppressed = Vec::new();
+        for token in &contrast.suppress_token_ids {
+            if !suppressed.contains(token) {
+                suppressed.push(*token);
+            }
+        }
+        suppressed.extend(contrast.competitor_by_row.values().copied());
         self.compile_contrast_from_rows(
             &rows,
             &remap(&contrast.promote_token_ids),
-            &remap(&contrast.suppress_token_ids),
+            &remap(&suppressed),
             contrast.suppress_weight,
         )
     }

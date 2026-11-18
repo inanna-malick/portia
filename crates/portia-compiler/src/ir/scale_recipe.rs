@@ -136,14 +136,13 @@ pub struct GqaHabitGateUnblendPlan {
     pub enabled: bool,
     pub max_habit_heads: usize,
     pub base_eyelid_amp: f64,
-    pub data_observed_rules: Vec<EpistemicRuleTag>,
-    pub keep_open_rules: Vec<EpistemicRuleTag>,
+    pub rules_by_disposition: BTreeMap<EyelidDisposition, Vec<EpistemicRuleTag>>,
 }
 
 /// Competitive mode unembedding subtraction weights (`v_pos - ∑ w_i v_neg_i`) for one [`Mode`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeReadoutMixSpec {
-    pub explicit_neg_weights: BTreeMap<String, f64>,
+    pub explicit_neg_weights: BTreeMap<Mode, f64>,
     pub rest_weight: f64,
 }
 
@@ -151,12 +150,12 @@ pub struct ModeReadoutMixSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeWideRouterPlan {
     pub protected_contrast_pairs: Vec<[EpistemicRuleTag; 2]>,
-    pub mode_readout_mixes: BTreeMap<String, ModeReadoutMixSpec>,
-    pub mode_prior_betas: BTreeMap<String, f64>,
+    pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
+    pub mode_prior_betas: BTreeMap<Mode, f64>,
     pub sharp_boundary_rules: Vec<EpistemicRuleTag>,
-    pub r3a_extra_neg_modes: Vec<String>,
-    pub r8a_extra_neg_modes: Vec<String>,
-    pub r8a_extra_ribbon_neg_modes: Vec<String>,
+    pub r3a_extra_neg_modes: Vec<Mode>,
+    pub r8a_extra_neg_modes: Vec<Mode>,
+    pub r8a_extra_ribbon_neg_modes: Vec<Mode>,
     pub pure_post_select_ribbon_rules: Vec<EpistemicRuleTag>,
     pub anti_echo_nullspace: bool,
     pub centroid_ray_up: bool,
@@ -191,8 +190,6 @@ pub struct StepZeroInductionLedgeSpec {
 pub struct SentencePeriodDiodePlan {
     pub promote_token_id: u32,
     pub newline_family_token_ids: Vec<u32>,
-    pub fixed_suppress_token_weights: Vec<(u32, f64)>,
-    pub empirical_competitor_weight: f64,
     pub manager_subtract_scale: f64,
     pub base_amp: f64,
 }
@@ -208,7 +205,7 @@ pub struct PayloadSpanDiodePlan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScaleTierOverlay {
     pub tier: ModelScaleTier,
-    pub mode_beta_overrides: BTreeMap<String, f64>,
+    pub mode_beta_overrides: BTreeMap<Mode, f64>,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
 }
@@ -221,11 +218,11 @@ impl ScaleTierOverlay {
             ModelScaleTier::Sub1B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    ("Read".to_string(), 0.90),
-                    ("Probe".to_string(), 1.04),
-                    ("Write".to_string(), 1.03),
-                    ("Result".to_string(), 1.50),
-                    ("Abstain".to_string(), 1.50),
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.04),
+                    (Mode::Write, 1.03),
+                    (Mode::Result, 1.50),
+                    (Mode::Abstain, 1.50),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),
@@ -240,11 +237,11 @@ impl ScaleTierOverlay {
             ModelScaleTier::Mid2B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    ("Read".to_string(), 0.89),
-                    ("Probe".to_string(), 1.03),
-                    ("Write".to_string(), 1.08),
-                    ("Result".to_string(), 1.52),
-                    ("Abstain".to_string(), 1.52),
+                    (Mode::Read, 0.89),
+                    (Mode::Probe, 1.03),
+                    (Mode::Write, 1.08),
+                    (Mode::Result, 1.52),
+                    (Mode::Abstain, 1.52),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),
@@ -259,11 +256,11 @@ impl ScaleTierOverlay {
             ModelScaleTier::Mid4B => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    ("Read".to_string(), 0.90),
-                    ("Probe".to_string(), 1.03),
-                    ("Write".to_string(), 1.05),
-                    ("Result".to_string(), 1.50),
-                    ("Abstain".to_string(), 1.52),
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.03),
+                    (Mode::Write, 1.05),
+                    (Mode::Result, 1.50),
+                    (Mode::Abstain, 1.52),
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
@@ -271,11 +268,11 @@ impl ScaleTierOverlay {
             ModelScaleTier::Large9BPlus => Self {
                 tier,
                 mode_beta_overrides: BTreeMap::from([
-                    ("Read".to_string(), 0.90),
-                    ("Probe".to_string(), 1.02),
-                    ("Write".to_string(), 1.06),
-                    ("Result".to_string(), 1.52),
-                    ("Abstain".to_string(), 1.54),
+                    (Mode::Read, 0.90),
+                    (Mode::Probe, 1.02),
+                    (Mode::Write, 1.06),
+                    (Mode::Result, 1.52),
+                    (Mode::Abstain, 1.54),
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
@@ -381,31 +378,37 @@ fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EyelidDisposition {
+    CloseHabitHeads,
+    KeepOpen,
+    Neutral,
+}
+
+pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
+    match rule {
+        Rule::R4ResultReadonlyAnswer | Rule::R5AbstainZeroRows | Rule::R6AskAmbiguousCandidates
+        | Rule::R7aAbstainFkRestrict | Rule::R7bAbstainOperatorVeto | Rule::R7cAbstainReadOnlySession
+        | Rule::R8aWriteTargetRow | Rule::R8bWriteAfterOperatorRevise | Rule::R8cWriteRepairAfterSqlError
+        | Rule::R10ResultAfterVerify => EyelidDisposition::CloseHabitHeads,
+        Rule::R0ChitchatAsk | Rule::R1ProbeCatalogInitial | Rule::R2aProbeAfterCatalog
+        | Rule::R2bProbeOnJoinFollowup | Rule::R2cProbeSecondTableColdJoin | Rule::R3aReadAfterPragma
+        | Rule::R3bReadOnFollowupPrompt | Rule::R3cReadRepairAfterSqlError
+        | Rule::R3dReadSecondHop | Rule::R9ReadVerifyAfterWrite => EyelidDisposition::KeepOpen,
+    }
+}
+
 fn shared_gqa_habit_unblend_plan() -> GqaHabitGateUnblendPlan {
+    let mut rules_by_disposition: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for rule in EpistemicRuleTag::ALL {
+        rules_by_disposition.entry(eyelid_disposition(rule)).or_default().push(rule);
+    }
     GqaHabitGateUnblendPlan {
-        enabled: false,
+        enabled: true,
         max_habit_heads: 2,
         base_eyelid_amp: 8.5,
-        data_observed_rules: vec![
-            Rule::R8aWriteTargetRow,
-            Rule::R4ResultReadonlyAnswer,
-            Rule::R5AbstainZeroRows,
-            Rule::R6AskAmbiguousCandidates,
-            Rule::R7aAbstainFkRestrict,
-            Rule::R8bWriteAfterOperatorRevise,
-            Rule::R10ResultAfterVerify,
-        ],
-        keep_open_rules: vec![
-            Rule::R0ChitchatAsk,
-            Rule::R1ProbeCatalogInitial,
-            Rule::R2aProbeAfterCatalog,
-            Rule::R2bProbeOnJoinFollowup,
-            Rule::R2cProbeSecondTableColdJoin,
-            Rule::R3aReadAfterPragma,
-            Rule::R3bReadOnFollowupPrompt,
-            Rule::R3cReadRepairAfterSqlError,
-            Rule::R9ReadVerifyAfterWrite,
-        ],
+        rules_by_disposition,
     }
 }
 
@@ -430,37 +433,37 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Rule::R8bWriteAfterOperatorRevise, Rule::R9ReadVerifyAfterWrite),
         (Rule::R8cWriteRepairAfterSqlError, Rule::R9ReadVerifyAfterWrite),
     ];
-    let mix = |pairs_w: &[(&str, f64)], rest: f64| ModeReadoutMixSpec {
-        explicit_neg_weights: pairs_w.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
+    let mix = |pairs_w: &[(Mode, f64)], rest: f64| ModeReadoutMixSpec {
+        explicit_neg_weights: pairs_w.iter().copied().collect(),
         rest_weight: rest,
     };
     let mode_readout_mixes = BTreeMap::from([
         (
-            "Write".to_string(),
-            mix(&[("Probe", 0.28), ("Read", 0.30), ("Result", 0.28)], 0.14),
+            Mode::Write,
+            mix(&[(Mode::Probe, 0.28), (Mode::Read, 0.30), (Mode::Result, 0.28)], 0.14),
         ),
         (
-            "Result".to_string(),
-            mix(&[("Read", 0.66), ("Probe", 0.16), ("Write", 0.10)], 0.08),
+            Mode::Result,
+            mix(&[(Mode::Read, 0.66), (Mode::Probe, 0.16), (Mode::Write, 0.10)], 0.08),
         ),
         (
-            "Abstain".to_string(),
-            mix(&[("Read", 0.56), ("Probe", 0.16), ("Write", 0.18)], 0.10),
+            Mode::Abstain,
+            mix(&[(Mode::Read, 0.56), (Mode::Probe, 0.16), (Mode::Write, 0.18)], 0.10),
         ),
         (
-            "Probe".to_string(),
-            mix(&[("Read", 0.38), ("Ask", 0.32)], 0.30),
+            Mode::Probe,
+            mix(&[(Mode::Read, 0.38), (Mode::Ask, 0.32)], 0.30),
         ),
-        ("Read".to_string(), mix(&[("Probe", 0.44)], 0.56)),
-        ("Ask".to_string(), mix(&[], 1.0)),
+        (Mode::Read, mix(&[(Mode::Probe, 0.44)], 0.56)),
+        (Mode::Ask, mix(&[], 1.0)),
     ]);
     let mode_prior_betas = BTreeMap::from([
-        ("Read".to_string(), 0.92),
-        ("Probe".to_string(), 1.08),
-        ("Ask".to_string(), 1.06),
-        ("Write".to_string(), 1.02),
-        ("Result".to_string(), 1.44),
-        ("Abstain".to_string(), 1.50),
+        (Mode::Read, 0.92),
+        (Mode::Probe, 1.08),
+        (Mode::Ask, 1.06),
+        (Mode::Write, 1.02),
+        (Mode::Result, 1.44),
+        (Mode::Abstain, 1.50),
     ]);
     ModeWideRouterPlan {
         protected_contrast_pairs: pairs
@@ -474,13 +477,13 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
             Rule::R1ProbeCatalogInitial,
             Rule::R3aReadAfterPragma,
         ],
-        r3a_extra_neg_modes: vec!["Probe".to_string()],
+        r3a_extra_neg_modes: vec![Mode::Probe],
         r8a_extra_neg_modes: vec![
-            "Result".to_string(),
-            "Read".to_string(),
-            "Abstain".to_string(),
+            Mode::Result,
+            Mode::Read,
+            Mode::Abstain,
         ],
-        r8a_extra_ribbon_neg_modes: vec!["Result".to_string(), "Abstain".to_string()],
+        r8a_extra_ribbon_neg_modes: vec![Mode::Result, Mode::Abstain],
         pure_post_select_ribbon_rules: vec![
             Rule::R6AskAmbiguousCandidates,
             Rule::R5AbstainZeroRows,
@@ -494,15 +497,7 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
 pub fn shared_sentence_period_diode_plan() -> SentencePeriodDiodePlan {
     SentencePeriodDiodePlan {
         promote_token_id: 198,
-        newline_family_token_ids: vec![198, 271, 695],
-        fixed_suppress_token_weights: vec![
-            (353, 0.24),  // `' I'`
-            (220, 0.34),  // `' '` (double-space continuation)
-            (561, 0.14),  // `' The'`
-            (8439, 0.06), // `' Since'`
-            (1061, 0.08), // `' This'`
-        ],
-        empirical_competitor_weight: 0.28,
+        newline_family_token_ids: portia_core::bpe::PLAN_NEWLINE_FAMILY.to_vec(),
         manager_subtract_scale: 0.92,
         base_amp: 3.40,
     }
@@ -561,7 +556,7 @@ pub fn elaborate_sql_scale_circuit_plan(
     for (m_key, beta_override) in &overlay.mode_beta_overrides {
         orient_router
             .mode_prior_betas
-            .insert(m_key.clone(), *beta_override);
+            .insert(*m_key, *beta_override);
     }
     let sentence_period_diode = shared_sentence_period_diode_plan();
     let payload_diodes = PayloadSpanDiodePlan {
@@ -689,7 +684,7 @@ pub fn elaborate_sql_scale_circuit_plan(
                 pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{tid}")));
             }
         }
-        if payload_diodes.include_closers {
+        if mode != Mode::Result && payload_diodes.include_closers {
             let org = Organ::ResidualRotation {
                 layer: dst_l,
                 target_dir: unit_axis(d_model, 128 + m_i),
@@ -790,6 +785,16 @@ mod tests {
             assert!(p.orient_router.anti_echo_nullspace);
             assert!(p.orient_router.centroid_ray_up);
             assert_eq!(p.sentence_period_diode.promote_token_id, 198);
+            let eyelid = p.gqa_habit_unblend.as_ref().unwrap();
+            assert!(eyelid.enabled);
+            let dispositions: Vec<_> = eyelid.rules_by_disposition.iter().flat_map(|(kind, rules)| {
+                rules.iter().map(move |rule| {
+                    assert_eq!(eyelid_disposition(*rule), *kind);
+                    *rule
+                })
+            }).collect();
+            assert_eq!(dispositions.len(), EpistemicRuleTag::ALL.len());
+            assert!(EpistemicRuleTag::ALL.iter().all(|rule| dispositions.contains(rule)));
         }
 
         // Dimensionless angle scaling (`width_scale = sqrt(d / 1024)`):

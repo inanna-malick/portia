@@ -36,7 +36,7 @@ pub const fn is_compiled_structural_payload_boundary(
     mode: Mode,
     boundary: &CaptureBoundary,
 ) -> bool {
-    matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
+    (!matches!(mode, Mode::Result) && matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 }))
         || (matches!(mode, Mode::Write) && matches!(boundary, CaptureBoundary::Opener))
 }
 

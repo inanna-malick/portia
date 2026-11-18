@@ -162,11 +162,11 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
 ) -> String {
     std::fs::create_dir_all(dir).expect("create mock worker dir");
     let trees = build_calibration_corpus_v2(max_episodes, seed, None);
-    let mut route_map: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+    let mut route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)> = BTreeMap::new();
 
     for tree in &trees {
         for node in &tree.nodes {
-            for (variant, steps) in crate::nursery_cmd::oracle_capture::procedural::calibration_trajectories(&tree.world, node) {
+            for (_, steps) in crate::nursery_cmd::oracle_capture::procedural::calibration_trajectories(&tree.world, node) {
                 let mut branch = tree.clone();
                 branch.nodes[node.node_id()].reference_steps = steps.into_owned();
                 let node = &branch.nodes[node.node_id()];
@@ -186,7 +186,6 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
                     .zip(harvested_payloads)
                 {
                     assert_eq!(rule_a, &rule_b);
-                    if !variant.captures_router(*rule_a) { continue; }
                     let rule_idx = EpistemicRuleTag::ALL
                         .iter()
                         .position(|r| r == rule_a)
@@ -197,13 +196,13 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
                         76
                     };
                     let key = normalize_plan_lines_in_wire(prefix_wire);
-                    if let Some(&existing) = route_map.get(&key) {
-                        assert_eq!(
-                            existing[0], rule_idx,
-                            "distinct EpistemicRuleTags collided on normalized prefix wire"
-                        );
+                    // Identical prefixes yield identical model activations, even when
+                    // the oracle takes different admissible actions on each replay.
+                    let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
+                    rules.insert(rule_idx);
+                    if rule_a.expected_mode() == Mode::Write {
+                        *write_dim = verb_dim;
                     }
-                    route_map.insert(key, [rule_idx, verb_dim]);
                 }
             }
         }
@@ -305,11 +304,12 @@ for raw_line in sys.stdin:
             lk = str(cap_layers[0])
             if session_text.endswith(OPEN_CURSOR):
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
-                rule_idx, cur_write_dim = ROUTE_MAP[norm_key]
-                dim_i = RULE_DIMS[rule_idx]
+                rule_indices, cur_write_dim = ROUTE_MAP[norm_key]
                 digest = hashlib.sha256(session_text.encode("utf-8")).digest()
                 pre, res = [0.0] * D, [0.0] * D
-                pre[dim_i], pre[25], res[dim_i], res[24] = 6.0, 2.0 + (digest[0] / 2048.0), 6.0, 8.0
+                for idx in rule_indices:
+                    pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0
+                pre[25], pre[28], res[24] = 2.0, digest[0] / 2048.0, 8.0
                 captured[lk] = {"pre_mlp": pre, "residual": res}
                 router_bg_step = 0
             elif txt == "\nPlan:":

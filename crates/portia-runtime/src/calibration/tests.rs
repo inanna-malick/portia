@@ -656,3 +656,11 @@ fn result_close_predicted_before_newline_and_detached_on_final_subtoken() {
     assert_eq!(capture.spans[3].text, "><|im_end|>\n");
     assert_eq!(capture.spans[3].token_ids[0], 703);
 }
+
+#[test]
+fn sentence_close_supports_ascii_and_fullwidth_terminal_punctuation() {
+    for end in [".", "。", "!", "?", "！", "？"] {
+        assert!(super::plan::plan_ended_complete_sentence(&format!("核实用户指定的所有数据库记录{end}")));
+    }
+    assert!(!super::plan::plan_ended_complete_sentence("核实用户指定的所有数据库记录；"));
+}

@@ -49,16 +49,16 @@ pub(super) fn assemble_oracle_obligations(
         harvester.router_background_rows.iter().copied(),
     );
 
-    let mut mode_pos_keys: BTreeMap<Mode, BTreeSet<Vec<u64>>> = BTreeMap::new();
-    for rule in EpistemicRuleTag::ALL {
-        let mode = rule.expected_mode();
-        if let Some(rows) = harvester.groups.get(&rule) {
-            let set = mode_pos_keys.entry(mode).or_default();
-            for &idx in rows {
-                if let Some(pre) = harvester.pre_rows.get(idx) {
-                    set.insert(activation_key(pre));
-                }
-            }
+    // A warm prefix can admit several next modes. Use the same capture index for
+    // equal activations in every rule so all solver and bisimulation consumers
+    // see one cursor with the union of its observed outcomes.
+    let mut router_cursors = BTreeMap::new();
+    for (&rule, rows) in &harvester.groups {
+        for &row in rows {
+            let (_, admissible_modes) = router_cursors
+                .entry(activation_key(&harvester.pre_rows[row]))
+                .or_insert_with(|| (row, BTreeSet::new()));
+            admissible_modes.insert(rule.expected_mode());
         }
     }
 
@@ -69,20 +69,16 @@ pub(super) fn assemble_oracle_obligations(
             bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
         }
         rule_positive_counts.insert(rule, pos_raw.len());
-        let pos_idx = distinct_rows(&harvester.pre_rows, pos_raw.into_iter());
+        let pos_idx: Vec<_> = pos_raw.into_iter()
+            .map(|row| router_cursors[&activation_key(&harvester.pre_rows[row])].0)
+            .collect::<BTreeSet<_>>().into_iter().collect();
         if pos_idx.is_empty() {
             bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
         distinct_router_positives += pos_idx.len();
-        let cross_mode_rows = EpistemicRuleTag::ALL
-            .into_iter()
-            .filter(|other| other.expected_mode() != mode)
-            .flat_map(|other| harvester.groups.get(&other).into_iter().flatten().copied());
-        let neg_idx = distinct_suppression_rows(
-            &harvester.pre_rows,
-            cross_mode_rows,
-            &mode_pos_keys[&mode],
-        );
+        let neg_idx = router_cursors.values()
+            .filter_map(|(row, admissible_modes)| (!admissible_modes.contains(&mode)).then_some(*row))
+            .collect();
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: None,
@@ -126,6 +122,7 @@ pub(super) fn assemble_oracle_obligations(
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![TokenId::new(*target)],
+                competitor_by_row: BTreeMap::new(),
                 suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
                 suppress_weight: 0.6,
             }),
@@ -221,6 +218,7 @@ pub(in crate::nursery_cmd) fn resolve_starter_contrast(
     );
     Ok(TokenReadoutContrastSpec {
         promote_token_ids: vec![promote],
+        competitor_by_row: BTreeMap::new(),
         suppress_token_ids: suppress,
         suppress_weight: starter.suppress_weight,
     })
@@ -298,7 +296,6 @@ fn append_mode_plan_obligations(
     }
     let period = portia_compiler::ir::scale_recipe::shared_sentence_period_diode_plan();
     payload_tokens.insert(period.promote_token_id);
-    payload_tokens.extend(period.fixed_suppress_token_weights.iter().map(|(id, _)| *id));
     for ledge in overlay.step_zero_induction_ledges {
         payload_tokens.insert(ledge.promote_token_id);
         payload_tokens.extend(ledge.suppress_token_ids);
@@ -319,15 +316,11 @@ fn append_mode_plan_obligations(
             .iter()
             .map(|i| activation_key(&harvester.pre_rows[*i]))
             .collect();
-        let suppress: Vec<u32> = rows
-            .iter()
-            .map(|(_, c)| *c)
-            .filter(|&c| !matches!(c, TOKEN_NEWLINE | 271 | 695))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        let competitor_by_row: BTreeMap<_, _> = rows.iter()
+            .filter_map(|(row, token)| token.map(|id| (*row, TokenId::new(id))))
             .collect();
         payload_tokens.insert(TOKEN_NEWLINE);
-        payload_tokens.extend(&suppress);
+        payload_tokens.extend(competitor_by_row.values().map(|id| id.get()));
         let slot_off = next_plan_slot_by_mode
             .entry(mode)
             .or_insert(payload_slot_base);
@@ -339,7 +332,8 @@ fn append_mode_plan_obligations(
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![TokenId::new(TOKEN_NEWLINE)],
-                suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
+                suppress_token_ids: Vec::new(),
+                competitor_by_row,
                 suppress_weight: 0.6,
             }),
             obligation_id,

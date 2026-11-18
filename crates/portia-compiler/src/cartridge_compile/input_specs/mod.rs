@@ -19,6 +19,7 @@ use crate::wire::layer::LayerMap;
 use anyhow::{bail, Result};
 use portia_core::{BaseIntermediateSize, LayerIndex, Mode, PhysicalSlotIndex, TokenId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Default base intermediate MLP width $M$ for `Qwen/Qwen3.5-0.8B-Base` (`3584`).
 pub const DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE: usize = 3584;
@@ -154,6 +155,9 @@ impl TensorPipeCaptureResponse {
 pub struct TokenReadoutContrastSpec {
     pub promote_token_ids: Vec<TokenId>,
     pub suppress_token_ids: Vec<TokenId>,
+    /// Top observed competing token at each calibration row (fit-world filtering in Fisher).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub competitor_by_row: BTreeMap<usize, TokenId>,
     pub suppress_weight: f64,
 }
 

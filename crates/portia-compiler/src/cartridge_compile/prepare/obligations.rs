@@ -223,6 +223,7 @@ fn validate_mount_scopes_and_payload_coverage(
                 .iter()
                 .chain(&ob.negative_prompt_indices)
                 .chain(&ob.background_prompt_indices)
+                .chain(ob.readout_contrast.iter().flat_map(|c| c.competitor_by_row.keys()))
             {
                 let allowed = match mp {
                     MountPolicy::DynamicBank(CartridgeBank::PrefillSegment(seg)) => {

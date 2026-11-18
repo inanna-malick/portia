@@ -28,7 +28,7 @@ pub(super) struct HarvesterShard {
     res_rows: Vec<Vec<f64>>,
     row_trajectory_ids: Vec<u32>,
     groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
-    plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
+    plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     plan_probe_post_catalog_pos: Vec<usize>,
     plan_probe_post_catalog_neg: Vec<usize>,

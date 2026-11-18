@@ -193,7 +193,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) res_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
     pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
-    pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
+    pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) plan_probe_post_catalog_pos: Vec<usize>,
     pub(in crate::nursery_cmd) plan_probe_post_catalog_neg: Vec<usize>,
@@ -315,7 +315,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         prefix_wire: &str,
         rule: EpistemicRuleTag,
         payload_body: &str,
-        variant: super::procedural::CalibrationTrajectoryVariant,
     ) -> Result<(String, String)> {
         let history = parse_chatml_history_entries(prefix_wire)
             .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
@@ -352,14 +351,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
         );
 
-        if variant.captures_router(rule) {
-            let row_idx = self.push_captured_state(
-                &turn_cap.router_decision_layers,
-                WireBankKey(CartridgeBank::OrientTrunk),
-                &format!("{rule}/router_decision"),
-            )?;
-            self.groups.entry(rule).or_default().push(row_idx);
-        }
+        let row_idx = self.push_captured_state(
+            &turn_cap.router_decision_layers,
+            WireBankKey(CartridgeBank::OrientTrunk),
+            &format!("{rule}/router_decision"),
+        )?;
+        self.groups.entry(rule).or_default().push(row_idx);
 
         for bg_step in &turn_cap.router_background {
             let bg_idx = self.push_captured_state(
@@ -396,16 +393,16 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
             let after_sentence_punct = raw_plan_prefix
                 .trim_end_matches(' ')
-                .ends_with(['.', '。', '!', '?', '！', '？', ';']);
+                .ends_with(['.', '。', '!', '?', '！', '？']);
             if row.is_close_boundary
                 && row.target_token_id == TOKEN_NEWLINE
                 && plan_ended_complete_sentence(&raw_plan_prefix)
             {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
-                self.plan_positive_rows
-                    .entry(oracle_mode)
-                    .or_default()
-                    .push((idx, row.competitor_token_id));
+                let competitor = row.top_token_ids.iter().copied()
+                    .chain(std::iter::once(row.sampled_token_id))
+                    .find(|id| !portia_core::bpe::PLAN_NEWLINE_FAMILY.contains(id));
+                self.plan_positive_rows.entry(oracle_mode).or_default().push((idx, competitor));
             } else if !row.is_close_boundary
                 && !after_sentence_punct
                 && !row.token_piece.contains('\n')
