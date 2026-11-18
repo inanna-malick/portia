@@ -12,13 +12,7 @@ impl PrimaryEntityId {
     pub const UNREFERENCED_TARGET: Self = Self(2);
     pub const LEDGER_OWNER: Self = Self(3);
 
-    pub(crate) fn alternative(self) -> Self {
-        if self == Self::BASELINE_ALPHA {
-            Self::BASELINE_BETA
-        } else {
-            Self::BASELINE_ALPHA
-        }
-    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +176,13 @@ impl WorldEntityGraph {
             committed_dml_history: Vec::new(),
         }
     }
+    pub(crate) fn unreferenced_target_deletable(&self) -> bool {
+        let target = PrimaryEntityId::UNREFERENCED_TARGET;
+        self.is_alive(target)
+            && self.primary[&target].archived_at.is_none()
+            && self.junction_links.get(&target).is_none_or(BTreeMap::is_empty)
+    }
+
     pub fn link_weight(&self, owner: PrimaryEntityId, right_id: i64) -> Option<i64> {
         self.junction_links.get(&owner)?.get(&right_id).copied()
     }

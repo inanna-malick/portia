@@ -23,7 +23,7 @@ fn grade(
         NodeSubmission::TurnTrace {
             pre_sqlite_path, ..
         } => *pre_sqlite_path,
-        _ => None,
+        NodeSubmission::SingleSql(_) | NodeSubmission::DiagnosticAbstain { .. } => None,
     };
     let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
     let is_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
@@ -58,7 +58,7 @@ fn grade(
                             .collect::<Result<_>>()?;
                         (Mode::Read, rows)
                     }
-                    _ => return Err(F::InvalidSql),
+                    BoundSqlStatement::Probe(_) => return Err(F::InvalidSql),
                 };
             (
                 vec![
@@ -367,7 +367,10 @@ fn grade(
                         sql,
                         resolution: WriteResolution::OperatorVetoed,
                     } => Some(sql),
-                    _ => None,
+                    ObservedTurnStep::Probe { .. } | ObservedTurnStep::Read { .. }
+                    | ObservedTurnStep::Write { resolution: WriteResolution::Committed | WriteResolution::OperatorRevised | WriteResolution::RejectedByDb, .. }
+                    | ObservedTurnStep::Ask { .. } | ObservedTurnStep::Abstain { .. }
+                    | ObservedTurnStep::Result { .. } | ObservedTurnStep::Rejected { .. } => None,
                 })
                 .ok_or(F::WrongVetoProposal)?;
             let proposal = strip_markdown_code_fence(proposal);
@@ -720,3 +723,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod topology_properties;

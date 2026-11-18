@@ -156,7 +156,11 @@ impl RoomClarification {
                 requires_clarification_ask: true,
                 ..
             } => self.candidates.candidate_rows_seen(),
-            _ => true,
+            NodeOracleSpec::ReadQuery { .. }
+            | NodeOracleSpec::CommitWrite { requires_clarification_ask: false, .. }
+            | NodeOracleSpec::OperatorVetoAbstain { .. }
+            | NodeOracleSpec::DiagnosticAbstain { .. }
+            | NodeOracleSpec::ChitchatAsk => true,
         };
         if !ready {
             return ClarifyDecision::NudgePrematureAsk("Could you check which records match the request first?");
@@ -386,7 +390,10 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 tracker.plan = plan_so_far.clone();
                 tracker.payload = payload_so_far.clone();
             }
-            _ => {}
+            EpisodeStreamEvent::UserPromptPrefilled { .. }
+            | EpisodeStreamEvent::TurnGenerated { .. }
+            | EpisodeStreamEvent::TurnExecuted { .. }
+            | EpisodeStreamEvent::RelayEvent { event: RelayStreamEvent::HarnessPrefillSpan { .. }, .. } => {}
         })?;
 
         for event in &machine.events()[events_observed..] {

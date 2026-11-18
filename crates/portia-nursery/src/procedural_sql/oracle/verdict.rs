@@ -138,13 +138,13 @@ impl NodeEvalVerdict {
     pub fn clearance_notes(&self) -> Vec<String> {
         match self {
             Self::Cleared { codes } => codes.iter().map(ToString::to_string).collect(),
-            _ => vec![],
+            Self::Perfect | Self::Failed { .. } | Self::Ungraded { .. } => vec![],
         }
     }
     pub fn failure_reason(&self) -> Option<String> {
         match self {
             Self::Failed { failure } => Some(failure.to_string()),
-            _ => None,
+            Self::Perfect | Self::Cleared { .. } | Self::Ungraded { .. } => None,
         }
     }
 }

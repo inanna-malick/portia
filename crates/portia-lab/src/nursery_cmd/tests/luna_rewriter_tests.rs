@@ -406,6 +406,30 @@ for line in sys.stdin:
 }
 
 #[test]
+fn summary_drift_rewrites_withhold_the_source_owner_before_investigation() {
+    use portia_nursery::procedural_sql::{build_calibration_fanout_on_world, stratified_world_spec,
+        BranchTaskKind, DmlOperationKind, PrimaryKeyValue, ProceduralSqlWorld, RelationalTopology};
+    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 6)
+        .with_topology(RelationalTopology::BaseTablesWithSummaryView);
+    let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 6, "summary", None);
+    let node = tree.nodes.iter().find(|n| matches!(n.task_kind,
+        BranchTaskKind::CommitDml { op: DmlOperationKind::ReconcileSummaryDrift, .. })).unwrap();
+    let culprit = &tree.world.primary_rows[&tree.world.drift_parent_role()].key;
+    let secret = match culprit {
+        PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
+        PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_) => culprit.label(),
+    };
+    let (mut transport, prompts) = MultilingualRewriteMock::new();
+    rewrite_single_scenario_node(&mut transport, "mock", &tree.world, node, &[]).unwrap();
+    let prompt = &prompts.lock().unwrap()[0];
+    assert!(prompt.contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
+    assert!(!prompt.contains("Exact target SQL semantics"));
+    assert!(!prompt.contains(&secret));
+    let leak = format!("Correct the source total for record {secret}.");
+    assert!(validate_rewritten_utterance(&tree.world, node, &leak).is_err());
+}
+
+#[test]
 fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_tasks() {
     use portia_nursery::procedural_sql::{
         calibration_corpus, BranchTaskKind,
@@ -705,7 +729,11 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
     };
     let mut checked_composite = false;
     for visibility in [Some(SchemaVisibility::BlindDomainConcepts), None] {
-        let trees = calibration_corpus(None, 8, 78, visibility);
+        let mut trees = calibration_corpus(None, 8, 78, visibility);
+        let spec = portia_nursery::procedural_sql::stratified_world_spec(WorldPartition::CalibrationTrain, 0, 78);
+        assert!(matches!(spec.pk_storage, portia_nursery::procedural_sql::PkStorageKind::CompositeTwoColWithoutRowid));
+        trees.push(portia_nursery::procedural_sql::build_calibration_fanout_on_world(
+            portia_nursery::procedural_sql::ProceduralSqlWorld::new(spec), 0, 78, "composite", visibility));
         let (mut mock, requests) = MultilingualRewriteMock::new();
         for tree in trees {
             for node in tree.nodes.iter().filter(|n| {
