@@ -578,6 +578,15 @@ pub fn arb_actor_traits_for_session(
     act: NurseryAct,
     language: ScenarioLanguage,
 ) -> BoxedStrategy<Vec<ActorChannelCard>> {
+    let ticket_weight = |card: ActorChannelCard| match card {
+        ActorChannelCard::PastedSlackThread | ActorChannelCard::HungoverPhoneThumbs
+        | ActorChannelCard::HostileSlackCrossTalk | ActorChannelCard::CellPhone2Of3Misspelled
+        | ActorChannelCard::VoiceToTextHomophones => 1,
+        ActorChannelCard::PoliteCasual | ActorChannelCard::TerseCli | ActorChannelCard::ParanoidReadOnly
+        | ActorChannelCard::ThreeAmIncidentPanic | ActorChannelCard::TechSpanglishCodeSwitch
+        | ActorChannelCard::PoliteHedger | ActorChannelCard::AllCapsExecEscalation
+        | ActorChannelCard::HalfTranslatedBrokenPrompt => 5,
+    };
     match act {
         NurseryAct::EarlyGame => {
             let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
@@ -589,23 +598,23 @@ pub fn arb_actor_traits_for_session(
                 .boxed()
         }
         NurseryAct::MainGame => {
-            let pool: Vec<ActorChannelCard> = ActorChannelCard::MAIN_POOL
-                .into_iter()
+            let pool = ActorChannelCard::MAIN_POOL.into_iter()
                 .filter(|c| c.is_compatible_with_language(language))
-                .collect();
-            prop::sample::subsequence(pool, 0..=1)
-                .prop_map(dedup_non_conflicting_actor_traits)
-                .boxed()
+                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
+                .collect::<Vec<_>>();
+            prop_oneof![2 => Just(Vec::new()), 1 => prop::sample::select(pool).prop_map(|c| vec![c])].boxed()
         }
         NurseryAct::XHard(_) => {
             let xh_pool: Vec<ActorChannelCard> = ActorChannelCard::XHARD_POOL
                 .into_iter()
                 .filter(|c| c.is_compatible_with_language(language))
+                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
                 .collect();
             let combined: Vec<ActorChannelCard> = ActorChannelCard::MAIN_POOL
                 .into_iter()
                 .chain(ActorChannelCard::XHARD_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
+                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
                 .collect();
             prop::sample::select(xh_pool)
                 .prop_flat_map(move |anchor| {

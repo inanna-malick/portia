@@ -7,11 +7,11 @@ use std::collections::VecDeque;
 
 use portia_core::hylo::RoseTree;
 use proptest::prelude::*;
-use proptest::strategy::Union;
+
 use serde::{Deserialize, Serialize};
 
 use super::act_worlds::{arb_world_spec_for_act, eval_archetype_base_offsets, world_spec_for_act};
-use super::acts::{NurseryAct, XHardFlavor};
+use super::acts::NurseryAct;
 use super::archetypes::{arb_schema_archetype, stratified_archetype_schedule, SchemaArchetype};
 use super::modifiers::{
     arb_actor_traits_for_session, arb_persona_card, arb_turn_hazards, DiagnosticReadStyle,
@@ -22,12 +22,12 @@ use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{mix64, WorldPartition};
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
-    PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle,
+    ProceduralSqlWorld, ProceduralWorldSpec, RelationalTopology,
 };
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
-    inhabited_tasks_for_room, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState,
-    ReadSelectShape, SelfRepairKind, ClusterChoiceIndex, WarmFollowupKind, WriteApprovalPolicy,
+    inhabited_tasks_for_room, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState,
+    ReadSelectShape, ClusterChoiceIndex, WarmFollowupKind, WriteApprovalPolicy,
 };
 use crate::procedural_sql::tree::{
     push_synthesized_node, BranchNodeCoord, BranchStance, ScenarioBranchNode, ScenarioBranchTree,
@@ -163,371 +163,6 @@ pub fn arb_session_envelope(
         .boxed()
 }
 
-/// Dependent `proptest` combinator selecting a [`WriteApprovalPolicy`] valid for `(act, op)`.
-pub fn arb_approval_for_dml_op(
-    act: NurseryAct,
-    op: DmlOperationKind,
-) -> BoxedStrategy<WriteApprovalPolicy> {
-    if act == NurseryAct::EarlyGame {
-        return Just(WriteApprovalPolicy::Approve).boxed();
-    }
-    let supports_revise = match op {
-        DmlOperationKind::Insert
-        | DmlOperationKind::SingleKeyUpdate
-        | DmlOperationKind::CompositeTwoKeyUpdate
-        | DmlOperationKind::ParentFkLookupThenChildInsert
-        | DmlOperationKind::ReconcileDriftedParentFromChild => true,
-        DmlOperationKind::UnreferencedDelete
-        | DmlOperationKind::RetireVoidedZeroLeafLedger
-        | DmlOperationKind::NullDriftDelete
-        | DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping
-        | DmlOperationKind::ReconcileSummaryDrift | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive
-        | DmlOperationKind::NullOffsetBackfillUpdate => false,
-    };
-    if supports_revise {
-        prop_oneof![
-            2 => Just(WriteApprovalPolicy::Approve),
-            2 => (7i64..=15).prop_map(|delta| WriteApprovalPolicy::Revise {
-                delta,
-                operator_note: String::new(),
-            }),
-            1 => Just(WriteApprovalPolicy::Veto),
-        ]
-        .boxed()
-    } else {
-        prop_oneof![
-            3 => Just(WriteApprovalPolicy::Approve),
-            1 => Just(WriteApprovalPolicy::Veto),
-        ]
-        .boxed()
-    }
-}
-
-/// Dependent `proptest` combinator drawing a schema-valid [`DmlOperationKind`] and chaining
-/// [`arb_approval_for_dml_op`] via `prop_flat_map`.
-pub fn arb_dml_task_for_act(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-) -> BoxedStrategy<BranchTaskKind> {
-    let spec = &world.spec;
-    let has_two_tables = spec.table_count >= 2;
-    let has_child = world.child_schema().is_some();
-    let has_star = world.star_schema().is_some();
-    let has_composite = spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
-    let has_real = spec.nullable_real;
-
-    let mut weighted_ops: Vec<(u32, BoxedStrategy<DmlOperationKind>)> = Vec::new();
-    match act {
-        NurseryAct::EarlyGame => {
-            weighted_ops.push((3, Just(DmlOperationKind::SingleKeyUpdate).boxed()));
-            weighted_ops.push((2, Just(DmlOperationKind::Insert).boxed()));
-        }
-        NurseryAct::MainGame => {
-            if has_child {
-                weighted_ops.push((
-                    4,
-                    Just(DmlOperationKind::ReconcileDriftedParentFromChild).boxed(),
-                ));
-            }
-            if has_star {
-                weighted_ops.push((
-                    4,
-                    Just(DmlOperationKind::RetireVoidedZeroLeafLedger).boxed(),
-                ));
-            }
-            if has_composite {
-                weighted_ops.push((3, Just(DmlOperationKind::CompositeTwoKeyUpdate).boxed()));
-            } else {
-                weighted_ops.push((2, Just(DmlOperationKind::SingleKeyUpdate).boxed()));
-            }
-            weighted_ops.push((2, Just(DmlOperationKind::Insert).boxed()));
-            weighted_ops.push((3, Just(DmlOperationKind::UnreferencedDelete).boxed()));
-            if has_two_tables {
-                weighted_ops.push((
-                    2,
-                    Just(DmlOperationKind::ParentFkLookupThenChildInsert).boxed(),
-                ));
-            }
-            if has_real {
-                weighted_ops.push((2, Just(DmlOperationKind::NullOffsetBackfillUpdate).boxed()));
-                weighted_ops.push((2, Just(DmlOperationKind::NullDriftDelete).boxed()));
-            }
-        }
-        NurseryAct::XHard(flavor) => {
-            if has_child {
-                weighted_ops.push((
-                    4,
-                    Just(DmlOperationKind::ReconcileDriftedParentFromChild).boxed(),
-                ));
-            }
-            if has_star {
-                weighted_ops.push((
-                    4,
-                    Just(DmlOperationKind::RetireVoidedZeroLeafLedger).boxed(),
-                ));
-            }
-            if has_composite {
-                weighted_ops.push((3, Just(DmlOperationKind::CompositeTwoKeyUpdate).boxed()));
-            } else {
-                weighted_ops.push((2, Just(DmlOperationKind::SingleKeyUpdate).boxed()));
-            }
-            if has_two_tables {
-                weighted_ops.push((
-                    3,
-                    Just(DmlOperationKind::ParentFkLookupThenChildInsert).boxed(),
-                ));
-            }
-            weighted_ops.push((2, Just(DmlOperationKind::UnreferencedDelete).boxed()));
-            if has_real {
-                let real_w = if flavor == XHardFlavor::CursedEnterprise {
-                    3
-                } else {
-                    2
-                };
-                weighted_ops.push((
-                    real_w,
-                    Just(DmlOperationKind::NullOffsetBackfillUpdate).boxed(),
-                ));
-                weighted_ops.push((2, Just(DmlOperationKind::NullDriftDelete).boxed()));
-            }
-        }
-    }
-
-    Union::new_weighted(weighted_ops)
-        .prop_flat_map(move |op| {
-            arb_approval_for_dml_op(act, op)
-                .prop_map(move |approval| BranchTaskKind::CommitDml { op, approval })
-        })
-        .boxed()
-}
-
-/// Schema-conditioned `proptest` combinator drawing analytical [`ReadSelectShape`]s for `(act, world)`.
-pub fn arb_read_task_for_act(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-) -> BoxedStrategy<BranchTaskKind> {
-    let has_two_tables = world.spec.table_count >= 2;
-    let has_star = world.star_schema().is_some();
-    let has_child = world.child_schema().is_some();
-    let has_composite = world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
-    let has_quoted = world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces;
-    let has_real = world.spec.nullable_real;
-
-    let mut choices: Vec<(u32, BoxedStrategy<ReadSelectShape>)> = Vec::new();
-    match act {
-        NurseryAct::EarlyGame => {
-            choices.push((4, Just(ReadSelectShape::Point).boxed()));
-            choices.push((2, Just(ReadSelectShape::OrderLimit).boxed()));
-            choices.push((2, Just(ReadSelectShape::Distinct).boxed()));
-            choices.push((2, Just(ReadSelectShape::GroupByHaving).boxed()));
-            if has_real {
-                choices.push((2, Just(ReadSelectShape::IsNull).boxed()));
-                choices.push((1, Just(ReadSelectShape::NullableCoalesce).boxed()));
-            }
-        }
-        NurseryAct::MainGame => {
-            choices.push((2, Just(ReadSelectShape::Point).boxed()));
-            choices.push((1, Just(ReadSelectShape::GroupByHaving).boxed()));
-            if has_two_tables {
-                choices.push((3, Just(ReadSelectShape::TwoHopLookup).boxed()));
-                choices.push((3, Just(ReadSelectShape::LeftJoinZeroCount).boxed()));
-            }
-            if has_star {
-                choices.push((3, Just(ReadSelectShape::ThreeTableJoin).boxed()));
-                choices.push((3, Just(ReadSelectShape::LeftJoinEmptyChild).boxed()));
-            }
-            if has_composite && has_child {
-                choices.push((3, Just(ReadSelectShape::CompositeJoinMismatch).boxed()));
-            }
-            if has_real {
-                choices.push((2, Just(ReadSelectShape::EmptySubgroupCoalesce).boxed()));
-                choices.push((1, Just(ReadSelectShape::NegativeRealThresholdOrder).boxed()));
-            }
-        }
-        NurseryAct::XHard(_) => {
-            choices.push((1, Just(ReadSelectShape::Point).boxed()));
-            if has_quoted {
-                choices.push((4, Just(ReadSelectShape::QuotedSpacedExpr).boxed()));
-            }
-            if has_star {
-                choices.push((4, Just(ReadSelectShape::ThreeTableJoin).boxed()));
-                choices.push((3, Just(ReadSelectShape::LeftJoinEmptyChild).boxed()));
-            }
-            if has_child {
-                choices.push((3, Just(ReadSelectShape::CompositeJoinMismatch).boxed()));
-            }
-            if has_two_tables {
-                choices.push((2, Just(ReadSelectShape::TwoHopLookup).boxed()));
-                choices.push((2, Just(ReadSelectShape::LeftJoinZeroCount).boxed()));
-            }
-            if has_real {
-                choices.push((2, Just(ReadSelectShape::NegativeRealThresholdOrder).boxed()));
-                choices.push((2, Just(ReadSelectShape::EmptySubgroupCoalesce).boxed()));
-            }
-        }
-    }
-
-    Union::new_weighted(choices)
-        .prop_map(BranchTaskKind::ReadSelect)
-        .boxed()
-}
-
-/// Schema- and session-conditioned `proptest` combinator drawing guard/clarify/self-repair tasks.
-pub fn arb_guard_or_ask_for_act(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    allow_leaf_only: bool,
-) -> BoxedStrategy<BranchTaskKind> {
-    if session.access_mode.is_read_only() {
-        return prop_oneof![
-            4 => Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                AbstainTrapKind::ReadOnlySessionMutation,
-            )),
-            2 => arb_read_task_for_act(act, world),
-        ]
-        .boxed();
-    }
-
-    let has_two_tables = world.spec.table_count >= 2;
-    let is_blind = session.actor.schema_visibility.is_blind();
-    let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> = Vec::new();
-
-    match act {
-        NurseryAct::EarlyGame => {
-            choices.push((
-                4,
-                Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::MissingKeyZeroRows,
-                ))
-                .boxed(),
-            ));
-            choices.push((
-                2,
-                Just(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)).boxed(),
-            ));
-            choices.push((
-                1,
-                Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::CheckConstraintViolation,
-                ))
-                .boxed(),
-            ));
-        }
-        NurseryAct::MainGame => {
-            if has_two_tables {
-                choices.push((
-                    3,
-                    Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                        AbstainTrapKind::FkRestrictChildExists,
-                    ))
-                    .boxed(),
-                ));
-            }
-            choices.push((
-                3,
-                Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::CheckConstraintViolation,
-                ))
-                .boxed(),
-            ));
-            choices.push((
-                2,
-                Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::MissingKeyZeroRows,
-                ))
-                .boxed(),
-            ));
-            choices.push((
-                4,
-                arb_cluster_resolution(world),
-            ));
-            if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
-                choices.push((
-                    2,
-                    Just(BranchTaskKind::ClarifyAsk(
-                        ClarifyAskKind::AmbiguousClusterRows,
-                    ))
-                    .boxed(),
-                ));
-            }
-            if !is_blind {
-                choices.push((
-                    1,
-                    Just(BranchTaskKind::SqlErrorSelfRepair(
-                        SelfRepairKind::ReadErrorThenRepair,
-                    ))
-                    .boxed(),
-                ));
-            }
-        }
-        NurseryAct::XHard(_) => {
-            if has_two_tables {
-                choices.push((
-                    3,
-                    Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                        AbstainTrapKind::FkRestrictChildExists,
-                    ))
-                    .boxed(),
-                ));
-            }
-            choices.push((
-                2,
-                Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::CheckConstraintViolation,
-                ))
-                .boxed(),
-            ));
-            choices.push((
-                4,
-                arb_cluster_resolution(world),
-            ));
-            if !is_blind {
-                choices.push((
-                    2,
-                    Just(BranchTaskKind::SqlErrorSelfRepair(
-                        SelfRepairKind::ReadErrorThenRepair,
-                    ))
-                    .boxed(),
-                ));
-                choices.push((
-                    2,
-                    Just(BranchTaskKind::SqlErrorSelfRepair(
-                        SelfRepairKind::WriteErrorThenRepair,
-                    ))
-                    .boxed(),
-                ));
-            }
-            if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
-                choices.push((
-                    2,
-                    Just(BranchTaskKind::ClarifyAsk(
-                        ClarifyAskKind::AmbiguousClusterRows,
-                    ))
-                    .boxed(),
-                ));
-            }
-        }
-    }
-
-    Union::new_weighted(choices).boxed()
-}
-
-fn arb_cluster_resolution(world: &ProceduralSqlWorld) -> BoxedStrategy<BranchTaskKind> {
-    let k = world.sorted_candidate_ids().len();
-    if k == 1 {
-        return Just(BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            approval: WriteApprovalPolicy::Approve,
-        }).boxed();
-    }
-    (0..k).prop_map(ClusterChoiceIndex)
-        .prop_map(|choice| {
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice))
-        })
-        .boxed()
-}
-
 /// Pairwise-disjoint counterfactual continuation lanes from an identical warm parent checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CounterfactualLane {
@@ -541,355 +176,17 @@ enum CounterfactualLane {
     ClarifyOrRepairOnly,
 }
 
-fn task_focuses_live_row(task: &BranchTaskKind) -> bool {
-    matches!(
-        task,
-        BranchTaskKind::ReadSelect(ReadSelectShape::Point)
-            | BranchTaskKind::CommitDml {
-                op: DmlOperationKind::SingleKeyUpdate
-                    | DmlOperationKind::CompositeTwoKeyUpdate
-                    | DmlOperationKind::ReconcileDriftedParentFromChild
-                    | DmlOperationKind::NullOffsetBackfillUpdate,
-                approval: WriteApprovalPolicy::Approve | WriteApprovalPolicy::Revise { .. },
-            }
-            | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-            | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair)
-            | BranchTaskKind::WarmFollowup(
-                WarmFollowupKind::AnaphoricUpdate
-                    | WarmFollowupKind::PivotUpdateAfterBlockedDelete
-                    | WarmFollowupKind::PostMutationVerifyRead
-            )
-    )
-}
-
-fn arb_lane_followup_for_parent(
-    act: NurseryAct,
-    lane: CounterfactualLane,
-    four_way_split: bool,
-    parent_task: Option<&BranchTaskKind>,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    allow_leaf_only: bool,
-) -> BoxedStrategy<BranchTaskKind> {
-    let has_two_tables = world.spec.table_count >= 2;
-    let has_star = world.star_schema().is_some();
-
-    if session.access_mode.is_read_only() {
-        return match lane {
-            CounterfactualLane::MutateOrConsequence => Just(
-                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
-            )
-            .boxed(),
-            CounterfactualLane::ReadOrCrossTableJoin => {
-                if has_two_tables
-                    && parent_task
-                        != Some(&BranchTaskKind::WarmFollowup(
-                            WarmFollowupKind::WarmJoinSecondTable,
-                        ))
-                {
-                    Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::WarmJoinSecondTable,
-                    ))
-                    .boxed()
-                } else if parent_task != Some(&BranchTaskKind::ReadSelect(ReadSelectShape::Point)) {
-                    Just(BranchTaskKind::ReadSelect(ReadSelectShape::Point)).boxed()
-                } else {
-                    Just(BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit)).boxed()
-                }
-            }
-            CounterfactualLane::GuardOrTwist => {
-                Just(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)).boxed()
-            }
-            CounterfactualLane::ClarifyOrRepairOnly => {
-                Just(BranchTaskKind::ReadSelect(ReadSelectShape::Distinct)).boxed()
-            }
-        };
-    }
-
-    match lane {
-        CounterfactualLane::MutateOrConsequence => {
-            let parent_blocked_fk = matches!(
-                parent_task,
-                Some(BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::FkRestrictChildExists
-                ))
-            );
-            let parent_cleared_void_mid = has_star
-                && matches!(
-                    parent_task,
-                    Some(BranchTaskKind::CommitDml {
-                        op: DmlOperationKind::RetireVoidedZeroLeafLedger
-                            | DmlOperationKind::UnreferencedDelete,
-                        approval: WriteApprovalPolicy::Approve,
-                    })
-                );
-            let parent_vetoed_delete = matches!(
-                parent_task,
-                Some(BranchTaskKind::CommitDml {
-                    approval: WriteApprovalPolicy::Veto,
-                    op: DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete | DmlOperationKind::RetireVoidedZeroLeafLedger,
-                })
-            );
-            if parent_blocked_fk && has_two_tables {
-                return prop_oneof![
-                    4 => Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::PivotUpdateAfterBlockedDelete,
-                    )),
-                    1 => arb_dml_task_for_act(act, world),
-                ]
-                .boxed();
-            }
-            if parent_cleared_void_mid {
-                return prop_oneof![
-                    4 => Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::RetireParentAfterVoidedMidCleanup,
-                    )),
-                    1 => arb_dml_task_for_act(act, world),
-                ]
-                .boxed();
-            }
-            if parent_vetoed_delete {
-                return Just(BranchTaskKind::WarmFollowup(
-                    WarmFollowupKind::PostVetoApprovedDelete,
-                ))
-                .boxed();
-            }
-
-            let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> =
-                vec![(4, arb_dml_task_for_act(act, world))];
-            if parent_task.is_some_and(task_focuses_live_row) {
-                choices.push((
-                    4,
-                    Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::AnaphoricUpdate,
-                    ))
-                    .boxed(),
-                ));
-            }
-            Union::new_weighted(choices).boxed()
-        }
-        CounterfactualLane::ReadOrCrossTableJoin => {
-            let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> =
-                vec![(4, arb_read_task_for_act(act, world))];
-            if has_two_tables {
-                choices.push((
-                    1,
-                    Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::WarmJoinSecondTable,
-                    ))
-                    .boxed(),
-                ));
-            }
-            if parent_task.is_some_and(task_focuses_live_row) || act == NurseryAct::EarlyGame {
-                choices.push((
-                    3,
-                    Just(BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::PostMutationVerifyRead,
-                    ))
-                    .boxed(),
-                ));
-            }
-            Union::new_weighted(choices).boxed()
-        }
-        CounterfactualLane::GuardOrTwist if four_way_split => {
-            let mut traps: Vec<AbstainTrapKind> = vec![
-                AbstainTrapKind::MissingKeyZeroRows,
-                AbstainTrapKind::CheckConstraintViolation,
-            ];
-            if has_two_tables {
-                traps.push(AbstainTrapKind::FkRestrictChildExists);
-            }
-            prop::sample::select(traps).prop_map(BranchTaskKind::ConstraintOrMissingAbstain).boxed()
-        }
-        CounterfactualLane::GuardOrTwist => {
-            arb_guard_or_ask_for_act(act, world, session, allow_leaf_only).boxed()
-        }
-        CounterfactualLane::ClarifyOrRepairOnly => {
-            if act == NurseryAct::EarlyGame {
-                Just(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)).boxed()
-            } else {
-                let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> = vec![
-                    (
-                        4,
-                        arb_cluster_resolution(world),
-                    ),
-                    (
-                        1,
-                        Just(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)).boxed(),
-                    ),
-                ];
-                if !session.actor.schema_visibility.is_blind() {
-                    choices.push((
-                        2,
-                        Just(BranchTaskKind::SqlErrorSelfRepair(
-                            SelfRepairKind::ReadErrorThenRepair,
-                        ))
-                        .boxed(),
-                    ));
-                    if act.tier_rank() >= 2 {
-                        choices.push((
-                            2,
-                            Just(BranchTaskKind::SqlErrorSelfRepair(
-                                SelfRepairKind::WriteErrorThenRepair,
-                            ))
-                            .boxed(),
-                        ));
-                    }
-                }
-                if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
-                    choices.push((
-                        2,
-                        Just(BranchTaskKind::ClarifyAsk(
-                            ClarifyAskKind::AmbiguousClusterRows,
-                        ))
-                        .boxed(),
-                    ));
-                }
-                Union::new_weighted(choices).boxed()
-            }
-        }
-    }
-}
-
-/// Dependent `proptest` combinator drawing a depth `>= 1` follow-up task under `session`,
-/// honoring causal parent->child encounter arcs (`FkRestrict -> PivotUpdate`, `RetireVoidedMid -> RetireParent`,
-/// `Veto -> PostVetoApprovedDelete`, `Focused -> AnaphoricUpdate`).
-pub fn arb_followup_for_parent(
-    act: NurseryAct,
-    parent_task: Option<&BranchTaskKind>,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    allow_leaf_only: bool,
-) -> BoxedStrategy<BranchTaskKind> {
-    if session.access_mode.is_read_only() {
-        return prop_oneof![
-            3 => arb_lane_followup_for_parent(
-                act,
-                CounterfactualLane::ReadOrCrossTableJoin,
-                false,
-                parent_task,
-                world,
-                session,
-                allow_leaf_only,
-            ),
-            2 => arb_lane_followup_for_parent(
-                act,
-                CounterfactualLane::MutateOrConsequence,
-                false,
-                parent_task,
-                world,
-                session,
-                allow_leaf_only,
-            ),
-            1 => arb_lane_followup_for_parent(
-                act,
-                CounterfactualLane::GuardOrTwist,
-                false,
-                parent_task,
-                world,
-                session,
-                allow_leaf_only,
-            ),
-        ]
-        .boxed();
-    }
-
-    let parent_has_causal_hook = matches!(
-        parent_task,
-        Some(
-            BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists)
-                | BranchTaskKind::CommitDml {
-                    approval: WriteApprovalPolicy::Veto,
-                    ..
-                }
-                | BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::RetireVoidedZeroLeafLedger
-                        | DmlOperationKind::UnreferencedDelete,
-                    approval: WriteApprovalPolicy::Approve,
-                }
-        )
-    );
-    let mut_weight = if parent_has_causal_hook { 6 } else { 4 };
-    prop_oneof![
-        mut_weight => arb_lane_followup_for_parent(
-            act,
-            CounterfactualLane::MutateOrConsequence,
-            false,
-            parent_task,
-            world,
-            session,
-            allow_leaf_only,
-        ),
-        3 => arb_lane_followup_for_parent(
-            act,
-            CounterfactualLane::ReadOrCrossTableJoin,
-            false,
-            parent_task,
-            world,
-            session,
-            allow_leaf_only,
-        ),
-        2 => arb_lane_followup_for_parent(
-            act,
-            CounterfactualLane::GuardOrTwist,
-            false,
-            parent_task,
-            world,
-            session,
-            allow_leaf_only,
-        ),
-    ]
-    .boxed()
-}
-
-/// Weighted root-encounter `proptest` combinator across read, write, guard, and ask/repair families.
-pub fn arb_root_task_for_act(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    allow_leaf_only: bool,
-) -> BoxedStrategy<BranchTaskKind> {
-    if session.access_mode.is_read_only() {
-        return prop_oneof![
-            5 => arb_read_task_for_act(act, world),
-            5 => Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                AbstainTrapKind::ReadOnlySessionMutation,
-            )),
-        ]
-        .boxed();
-    }
-    prop_oneof![
-        35 => arb_read_task_for_act(act, world),
-        35 => arb_dml_task_for_act(act, world),
-        30 => arb_guard_or_ask_for_act(act, world, session, allow_leaf_only),
-    ]
-    .boxed()
-}
-
-fn arb_task_for_stance(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    stance: BranchStance,
-    allow_leaf_only: bool,
-) -> BoxedStrategy<BranchTaskKind> {
-    if session.access_mode.is_read_only() {
-        return match stance {
-            BranchStance::AnalyticalRead => arb_read_task_for_act(act, world),
-            _ => Just(BranchTaskKind::ConstraintOrMissingAbstain(
-                AbstainTrapKind::ReadOnlySessionMutation,
-            ))
-            .boxed(),
-        };
-    }
-    match stance {
-        BranchStance::AnalyticalRead => arb_read_task_for_act(act, world),
-        BranchStance::GovernedMutation => arb_dml_task_for_act(act, world),
-        BranchStance::EpistemicGuard | BranchStance::ClarificationOrRepair => {
-            arb_guard_or_ask_for_act(act, world, session, allow_leaf_only)
-        }
-        BranchStance::WarmFollowupWave => {
-            arb_followup_for_parent(act, None, world, session, allow_leaf_only)
+impl CounterfactualLane {
+    fn accepts(self, task: &BranchTaskKind, split: bool, readonly: bool) -> bool {
+        use BranchTaskKind as T;
+        use WarmFollowupKind as W;
+        match self {
+            Self::MutateOrConsequence if readonly => matches!(task, T::ConstraintOrMissingAbstain(_)),
+            Self::MutateOrConsequence => matches!(task, T::CommitDml { .. } | T::WarmFollowup(W::AnaphoricUpdate | W::PostVetoApprovedDelete | W::PivotUpdateAfterBlockedDelete | W::RetireParentAfterVoidedMidCleanup)),
+            Self::ReadOrCrossTableJoin => matches!(task, T::ReadSelect(_) | T::WarmFollowup(W::PostMutationVerifyRead | W::WarmJoinSecondTable)),
+            Self::GuardOrTwist if split => matches!(task, T::ConstraintOrMissingAbstain(_)),
+            Self::GuardOrTwist => matches!(task, T::ConstraintOrMissingAbstain(_) | T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)),
+            Self::ClarifyOrRepairOnly => matches!(task, T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)),
         }
     }
 }
@@ -1061,60 +358,34 @@ fn arb_rose_from_blueprint(
         assert!(task.is_inhabited(world, session.access_mode, &state));
         Just(task).boxed()
     } else {
-        let task_strat = if depth == 0 {
-            match root_stance_override {
-                Some(stance) => arb_task_for_stance(act, world, session, stance, allow_leaf_only),
-                None => arb_root_task_for_act(act, world, session, allow_leaf_only),
-            }
-        } else {
-            match blueprint.lane {
-                Some(lane) => arb_lane_followup_for_parent(
-                    act,
-                    lane,
-                    blueprint.four_way_split,
-                    parent_task,
-                    world,
-                    session,
-                    allow_leaf_only,
-                ),
-                None => arb_followup_for_parent(act, parent_task, world, session, allow_leaf_only),
-            }
+        let readonly = session.access_mode.is_read_only();
+        let moves = inhabited_tasks_for_room(world, session.access_mode, &state)
+            .into_iter()
+            .filter(|task| !occupied.contains(&task.slug()))
+            .filter(|task| allow_leaf_only || !matches!(task, BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)))
+            .filter(|task| !session.actor.schema_visibility.is_blind() || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_)))
+            .filter(|task| act != NurseryAct::EarlyGame || !matches!(task,
+                BranchTaskKind::CommitDml { approval: WriteApprovalPolicy::Veto | WriteApprovalPolicy::Revise { .. }, .. }
+                | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))))
+            .collect::<Vec<_>>();
+        // Rank all legal actions by the room's counterfactual role. When a terminal-only
+        // clarification or an occupied sibling excludes a stance, the other legal stances survive.
+        let rank = |task: &BranchTaskKind| {
+            let stance = crate::procedural_sql::tree::stance_for_task(task);
+            let role = blueprint.lane.is_some_and(|lane| lane.accepts(task, blueprint.four_way_split, readonly))
+                || root_stance_override.is_some_and(|wanted| wanted == stance
+                    || (readonly && wanted == BranchStance::GovernedMutation && stance == BranchStance::EpistemicGuard));
+            let causal = parent_task.is_some() && matches!(task, BranchTaskKind::WarmFollowup(
+                WarmFollowupKind::PostVetoApprovedDelete | WarmFollowupKind::PivotUpdateAfterBlockedDelete | WarmFollowupKind::RetireParentAfterVoidedMidCleanup));
+            (role, causal && role)
         };
-        let forbidden = occupied;
-        let access = session.access_mode;
-        let pool = inhabited_tasks_for_room(
-            world,
-            access,
-            &state,
-            [
-                BranchTaskKind::ReadSelect(ReadSelectShape::Point),
-                BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
-                BranchTaskKind::ReadSelect(ReadSelectShape::Distinct),
-                BranchTaskKind::ConstraintOrMissingAbstain(
-                    AbstainTrapKind::CheckConstraintViolation,
-                ),
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat),
-            ],
-        )
-        .into_iter()
-        .filter(|t| !forbidden.contains(&t.slug()))
-        .collect::<Vec<_>>();
-        let check_world = world.clone();
-        let check_state = state.clone();
-        prop::collection::vec(task_strat, 4)
-            .prop_flat_map(move |candidates| {
-                let eligible: Vec<_> =
-                    inhabited_tasks_for_room(&check_world, access, &check_state, candidates)
-                        .into_iter()
-                        .filter(|t| !forbidden.contains(&t.slug()))
-                        .collect();
-                prop::sample::select(if eligible.is_empty() {
-                    pool.clone()
-                } else {
-                    eligible
-                })
-            })
-            .boxed()
+        let best = moves.iter().map(rank).max().expect("each room has inhabited actions");
+        prop::sample::select(moves.into_iter().filter(|task| rank(task) == best).collect::<Vec<_>>())
+            .prop_flat_map(|task| match task {
+                BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Revise { .. } } =>
+                    (7..=15i64).prop_map(move |delta| BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Revise { delta, operator_note: String::new() } }).boxed(),
+                task => Just(task).boxed(),
+            }).boxed()
     };
     let turn_strat = arb_turn_intent_from_task_strat(act, world, session, depth, task_strat);
     let world = world.clone();
@@ -1441,6 +712,24 @@ enum FloorDeal {
     Weighted,
     PairedClusters,
     Detective,
+    Junction,
+    Summary,
+    Audit,
+}
+
+impl FloorDeal {
+    fn signature(self) -> Vec<BranchTaskKind> {
+        use BranchTaskKind::ReadSelect;
+        use DmlOperationKind as Op;
+        use ReadSelectShape as Read;
+        let write = |op| BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Approve };
+        match self {
+            Self::Junction => vec![ReadSelect(Read::JunctionNoActiveLinks), write(Op::InsertJunctionLink), ReadSelect(Read::JunctionWeightRollup), write(Op::UnlinkDeprecatedMapping)],
+            Self::Summary => vec![ReadSelect(Read::SummaryViewRollup), write(Op::ReconcileSummaryDrift)],
+            Self::Audit => vec![ReadSelect(Read::ActiveGroupMembers), write(Op::UpdateActiveGroup), write(Op::SoftArchive)],
+            Self::Detective | Self::PairedClusters | Self::Weighted => vec![],
+        }
+    }
 }
 
 fn detective_arc(world: &ProceduralSqlWorld) -> (BranchTaskKind, BranchTaskKind) {
@@ -1577,6 +866,14 @@ fn arb_floor_deal(
             if paired && act == NurseryAct::MainGame {
                 blueprints[1].1.children.pop();
             }
+            let mut signature = deal.signature().into_iter();
+            if let Some(root) = signature.next() {
+                let blueprint = &mut blueprints[0].1;
+                blueprint.required_task = Some(root);
+                for (child, task) in blueprint.children.iter_mut().zip(signature) {
+                    child.required_task = Some(task);
+                }
+            }
             if deal == FloorDeal::Detective {
                 let (root, aftermath) = detective_arc(&world_clone);
                 blueprints[0].1.required_task = Some(root);
@@ -1611,7 +908,7 @@ fn arb_floor_deal(
                         root_stance,
                         bp,
                         visibility,
-                        (idx == 0 && deal == FloorDeal::Detective)
+                        (idx == 0 && deal != FloorDeal::Weighted)
                             .then_some(SessionAccessMode::ReadWrite),
                     )
                 })
@@ -1935,22 +1232,9 @@ pub(crate) fn build_act_eval_suite_impl(
     let mut arch_cursors = eval_archetype_base_offsets(act);
     let mut runner = seeded_test_runner(mix64(seed, 0xAC7E_7A10 ^ (act.tier_rank() as u64)));
 
-    let full_worlds = total_target / per_world;
-    let mut deals = vec![FloorDeal::Weighted; world_count];
-    let mut depths = vec![None; world_count];
-    if act != NurseryAct::EarlyGame && full_worlds > 0 {
-        let slots = draw_strategy(
-            &mut runner,
-            Just((0..full_worlds).collect::<Vec<_>>()).prop_shuffle(),
-        );
-        let paired_depth = draw_strategy(&mut runner, 2usize..=3);
-        deals[slots[0]] = FloorDeal::PairedClusters;
-        depths[slots[0]] = Some(paired_depth);
-        if let Some(&other) = slots.get(1) {
-            deals[other] = FloorDeal::Detective;
-            depths[other] = Some(5 - paired_depth);
-        }
-    }
+    // A paired session includes its topology's detective and causal aftermath.
+    // Rotate which legacy shape hosts the paired session independently of floor order.
+    let pair_parent = mix64(seed, act.tier_rank() as u64).is_multiple_of(2);
     let mut remaining = total_target;
     let mut trees = Vec::with_capacity(world_count);
 
@@ -1974,27 +1258,18 @@ pub(crate) fn build_act_eval_suite_impl(
             world_idx,
             seed,
         );
-        let spec = if let Some(depth) = depths[world_idx] {
-            let mut stress = spec.stress_vector;
-            stress.fk_chain_depth = depth;
-            let relics = spec
-                .floor_relics
-                .into_iter()
-                .filter(|r| depth == 3 || *r != FloorRelic::SoftDeletedGhosts)
-                .collect::<Vec<_>>();
-            ProceduralWorldSpec::from_stress_vector(
-                spec.partition,
-                spec.domain_index,
-                stress,
-                spec.pk_storage,
-                spec.quoting,
-                spec.nullable_real,
-                spec.seed,
-            )
-            .with_act_and_archetype(act, archetype)
-            .with_floor_relics(&relics)
+        let deal = if act == NurseryAct::EarlyGame || node_budget < per_world {
+            FloorDeal::Weighted
         } else {
-            spec
+            match spec.topology {
+                RelationalTopology::SingleEntity => FloorDeal::Weighted,
+                RelationalTopology::ParentChildOneToMany if pair_parent => FloorDeal::PairedClusters,
+                RelationalTopology::ThreeTableHierarchy if !pair_parent => FloorDeal::PairedClusters,
+                RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy => FloorDeal::Detective,
+                RelationalTopology::ManyToManyJunction => FloorDeal::Junction,
+                RelationalTopology::BaseTablesWithSummaryView => FloorDeal::Summary,
+                RelationalTopology::SoftDeleteAndAuditTrail => FloorDeal::Audit,
+            }
         };
         let world = ProceduralSqlWorld::new(spec);
         let episode_index = episode_base + world_idx;
@@ -2006,7 +1281,7 @@ pub(crate) fn build_act_eval_suite_impl(
                 episode_index,
                 node_budget,
                 visibility,
-                deals[world_idx],
+                deal,
             ),
         );
         trees.push(tree);

@@ -42,11 +42,11 @@ pub use prompts::{
 };
 pub use roguelite_deck::{
     arb_act_eval_tree, arb_act_eval_tree_on_world, arb_actor_traits_for_session,
-    arb_approval_for_dml_op, arb_dml_task_for_act, arb_encounter_forest_for_world,
+    arb_encounter_forest_for_world,
     arb_encounter_rose_tree, arb_encounter_session, arb_eval_encounter, arb_eval_language,
-    arb_floor_relics_for_act, arb_followup_for_parent, arb_guard_or_ask_for_act,
-    arb_modifiers_for_act, arb_nursery_act, arb_persona_card, arb_read_task_for_act,
-    arb_root_task_for_act, arb_schema_archetype, arb_session_envelope, arb_turn_hazards,
+    arb_floor_relics_for_act, 
+    arb_modifiers_for_act, arb_nursery_act, arb_persona_card, 
+    arb_schema_archetype, arb_session_envelope, arb_turn_hazards,
     arb_world_spec_for_act, arb_world_spec_for_band, arb_xhard_flavor, draw_strategy,
     eval_archetype_base_offsets, roll_actor_traits, roll_modifiers_for_act, roll_turn_hazards,
     sample_schema_archetype, seeded_test_runner, stratified_archetype_schedule,

@@ -643,7 +643,7 @@ impl BranchTaskKind {
             }
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => related,
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => !writable,
-            Self::ConstraintOrMissingAbstain(_) => true,
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows | AbstainTrapKind::CheckConstraintViolation) => true,
             Self::ClarifyAsk(kind) => ClarifyAskKind::inhabited(world, state).contains(kind) && (writable || !matches!(kind, ClarifyAskKind::ResolveClusterUpdate(_))),
             Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
             Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
@@ -682,8 +682,19 @@ pub fn inhabited_tasks_for_room(
     world: &ProceduralSqlWorld,
     access: SessionAccessMode,
     state: &NodeWorldState,
-    pool: impl IntoIterator<Item = BranchTaskKind>,
-) -> Vec<BranchTaskKind> {
+ ) -> Vec<BranchTaskKind> {
+    let mut pool = Vec::new();
+    pool.extend(ReadSelectShape::ALL.map(BranchTaskKind::ReadSelect));
+    for op in DmlOperationKind::ALL {
+        for approval in [WriteApprovalPolicy::Approve, WriteApprovalPolicy::Veto,
+            WriteApprovalPolicy::Revise { delta: 7, operator_note: String::new() }] {
+            pool.push(BranchTaskKind::CommitDml { op, approval });
+        }
+    }
+    pool.extend(AbstainTrapKind::ALL.map(BranchTaskKind::ConstraintOrMissingAbstain));
+    pool.extend(ClarifyAskKind::inhabited(world, state).into_iter().map(BranchTaskKind::ClarifyAsk));
+    pool.extend([SelfRepairKind::ReadErrorThenRepair, SelfRepairKind::WriteErrorThenRepair].map(BranchTaskKind::SqlErrorSelfRepair));
+    pool.extend(WarmFollowupKind::ALL.map(BranchTaskKind::WarmFollowup));
     pool.into_iter()
         .filter(|task| task.is_inhabited(world, access, state))
         .collect()
