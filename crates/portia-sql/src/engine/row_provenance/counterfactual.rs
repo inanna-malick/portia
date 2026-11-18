@@ -10,7 +10,7 @@ pub enum CandidateRemovalEffect {
 /// Re-evaluate a bound read under a single hypothetical mutation on a disposable SQLite
 /// snapshot. The nested sqlx transaction is a SAVEPOINT. Both the successful and failed
 /// paths roll it back before the connection returns to the pool.
-pub(super) fn probe_mutation(
+pub fn probe_mutation(
     shadow: &SqlxMultiDbBackend,
     target_table: &str,
     mutation: &str,

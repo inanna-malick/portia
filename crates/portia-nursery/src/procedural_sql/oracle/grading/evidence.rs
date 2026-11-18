@@ -98,6 +98,94 @@ pub(super) fn keyed_result(
     Ok(OracleCheck::default())
 }
 
+/// Replay a visible aggregate against changed source amounts (and flipped active endpoints for
+/// junctions). A table-touch followed by literal totals has no such dependency. The replay
+/// backend is private to this grade and its post-state has already been checked.
+pub(super) fn rollup_result(
+    db: &SqlxMultiDbBackend,
+    replay: &SqlxMultiDbBackend,
+    reference: &str,
+    reads: &[ReadEvidence<'_>],
+    changes: &[(&str, String)],
+) -> Check {
+    let expected = query_wire_relation(db, reference)?;
+    let probe = |table: &str, mutation: &str, sql: &str| -> Result<Option<TypedRelation>> {
+        portia_sql::probe_mutation(replay, table, mutation, sql)?
+            .map(super::super::snapshot::wire_relation)
+            .transpose()
+    };
+    let mut experiments = Vec::new();
+    for (table, mutation) in changes {
+        if let Some(changed) = probe(table, mutation, reference)? {
+            if !changed.cells_multiset_eq(&expected) {
+                experiments.push((table, mutation, changed));
+            }
+        }
+    }
+    if experiments.is_empty() {
+        return Err(F::UngroundedReadRows);
+    }
+
+    // Reference rows are unique owner tuples followed by their sum. A read may cover one
+    // owner, several owners, or the whole relation, and may alias the key or aggregate.
+    let key_width = expected.columns.len() - 1;
+    let mut covered = BTreeSet::new();
+    for (_, sql, visible) in reads {
+        if visible.columns.len() < expected.columns.len() {
+            continue;
+        }
+        let mut matches = Vec::new();
+        for (index, row) in expected.rows.iter().enumerate() {
+            let group = TypedRelation {
+                columns: expected.columns.clone(),
+                rows: vec![row.clone()],
+            };
+            for observation in &visible.rows {
+                let seen = TypedRelation {
+                    columns: visible.columns.clone(),
+                    rows: vec![observation.clone()],
+                };
+                if let Some(projection) = seen.projection_subsumes(&group, false) {
+                    matches.push((index, projection.column_indices));
+                }
+            }
+        }
+        let mut empty_witness = expected.rows.is_empty() && visible.rows.is_empty();
+        for (table, mutation, changed) in &experiments {
+            if matches.is_empty() && !empty_witness {
+                break;
+            }
+            let Some(observed) = probe(table, mutation, sql)? else {
+                return Err(F::UngroundedReadRows);
+            };
+            empty_witness &= observed.projection_subsumes(changed, false).is_some();
+            matches.retain(|(index, columns)| {
+                let key = &expected.rows[*index][..key_width];
+                let reference_group = changed.rows.iter().find(|row| row[..key_width] == *key);
+                let mut observed_group = observed.rows.iter().filter(|row| {
+                    columns[..key_width]
+                        .iter()
+                        .zip(key)
+                        .all(|(&i, k)| row[i].key_eq(k))
+                });
+                match (reference_group, observed_group.next()) {
+                    (None, None) => true,
+                    (Some(group), Some(row)) => {
+                        row[columns[key_width]].approx_eq(&group[key_width], 1e-6)
+                            && observed_group.next().is_none()
+                    }
+                    _ => false,
+                }
+            });
+        }
+        covered.extend(matches.into_iter().map(|(index, _)| index));
+        if empty_witness || (!expected.rows.is_empty() && covered.len() == expected.rows.len()) {
+            return Ok(OracleCheck::default());
+        }
+    }
+    Err(F::UngroundedReadRows)
+}
+
 pub(super) fn owner(
     world: &ProceduralSqlWorld,
     db: &SqlxMultiDbBackend,

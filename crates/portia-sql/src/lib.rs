@@ -40,7 +40,7 @@ pub use backend::{
     SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 pub use engine::{
-    reference_order_ranks, candidate_removal_matches, CandidateRemovalEffect, inspect_row_provenance, inspect_row_provenance_with_handles, computed_context_column, projected_origins, with_context_columns, CandidateObservation, RowProvenanceReport, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
+    reference_order_ranks, probe_mutation, candidate_removal_matches, CandidateRemovalEffect, inspect_row_provenance, inspect_row_provenance_with_handles, computed_context_column, projected_origins, with_context_columns, CandidateObservation, RowProvenanceReport, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
     collect_tables_from_sql_query_ast, collect_tables_from_sql_query_ast_for_dialect,
     diff_shadow_databases, dump_all_tables, list_sqlite_user_tables,
     parse_normalized_probe_command, parse_normalized_probe_command_for_dialect,

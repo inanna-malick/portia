@@ -67,7 +67,10 @@ fn sqlite_pool(conn: &SqlxMultiDbBackend) -> Result<&SqlitePool> {
 
 /// Query all expected answer rows using the same cell and column rendering as ReadOk.
 pub fn query_wire_relation(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
-    let result = db.query_readonly(sql, SqlQueryBudget::default(), None)?;
+    wire_relation(db.query_readonly(sql, SqlQueryBudget::default(), None)?)
+}
+
+pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<TypedRelation> {
     if let Some(limit) = result.limit_hit {
         bail!(
             "incomplete answer relation: {}",

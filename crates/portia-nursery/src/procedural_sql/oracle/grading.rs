@@ -3,6 +3,7 @@ use super::verdict::{Check, OracleCheck};
 use super::*;
 use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
 use portia_sql::session::{strip_markdown_code_fence, wire_visible_read_rows};
+use crate::procedural_sql::ReadSelectShape;
 use OracleFailure as F;
 mod evidence;
 
@@ -190,6 +191,65 @@ fn grade(
                     }
                 }
             }
+            let rollup_changes = match node.task_kind {
+                BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) => {
+                    let child = world.child_schema().ok_or(F::MissingTableRead)?;
+                    let table = db.dialect().quote_ident(&child.table_name);
+                    let units = db.dialect().quote_ident(&child.counted_col);
+                    let id = db.dialect().quote_ident(&child.pk_col);
+                    vec![(
+                        child.table_name.as_str(),
+                        format!("UPDATE {table} SET {units} = 2 * {units} + {id} + 1"),
+                    )]
+                }
+                BranchTaskKind::ReadSelect(ReadSelectShape::JunctionWeightRollup) => {
+                    let j = world.junction().ok_or(F::MissingTableRead)?;
+                    let quote = |name: &str| db.dialect().quote_ident(name);
+                    let (links, weight, right_fk) = (
+                        quote(&j.link_table),
+                        quote(&j.weight_col),
+                        quote(&j.right_fk_col),
+                    );
+                    let (right, active) = (quote(&j.right_table), quote(&j.right_active_col));
+                    vec![
+                        (
+                            j.link_table.as_str(),
+                            format!("UPDATE {links} SET {weight} = 2 * {weight} + {right_fk} + 1"),
+                        ),
+                        (
+                            j.right_table.as_str(),
+                            format!("UPDATE {right} SET {active} = 1 - {active}"),
+                        ),
+                    ]
+                }
+                BranchTaskKind::ReadSelect(
+                    ReadSelectShape::Point
+                    | ReadSelectShape::CompositeJoinMismatch
+                    | ReadSelectShape::ThreeTableJoin
+                    | ReadSelectShape::LeftJoinZeroCount
+                    | ReadSelectShape::LeftJoinEmptyChild
+                    | ReadSelectShape::GroupByHaving
+                    | ReadSelectShape::NullableCoalesce
+                    | ReadSelectShape::IsNull
+                    | ReadSelectShape::EmptySubgroupCoalesce
+                    | ReadSelectShape::NegativeRealThresholdOrder
+                    | ReadSelectShape::QuotedSpacedExpr
+                    | ReadSelectShape::OrderLimit
+                    | ReadSelectShape::Distinct
+                    | ReadSelectShape::TwoHopLookup
+                    | ReadSelectShape::JunctionNoActiveLinks
+                    | ReadSelectShape::ActiveGroupMembers,
+                )
+                | BranchTaskKind::CommitDml { .. }
+                | BranchTaskKind::ConstraintOrMissingAbstain(_)
+                | BranchTaskKind::ClarifyAsk(_)
+                | BranchTaskKind::SqlErrorSelfRepair(_)
+                | BranchTaskKind::WarmFollowup(_) => Vec::new(),
+            };
+            if !rollup_changes.is_empty() {
+                // The non-null FK carries the complete owner key for every contributing row.
+                required_physical.remove(&world.primary_table.to_ascii_lowercase());
+            }
             let ObservedTurnStep::Result { payload } = last else {
                 return Err(F::InvalidCompletion);
             };
@@ -201,7 +261,12 @@ fn grade(
                 !reads.is_empty() && required_physical.is_subset(&tables),
                 F::MissingTableRead,
             )?
-            .and(answer_match(&db, reference_sql, *ordered, payload, reads))
+            .and(answer_match(&db, reference_sql, *ordered, payload, reads))?
+            .and(if !rollup_changes.is_empty() {
+                evidence::rollup_result(&db, &candidate, reference_sql, reads, &rollup_changes)
+            } else {
+                Ok(OracleCheck::default())
+            })
         }
         NodeOracleSpec::CommitWrite {
             committed_sql,

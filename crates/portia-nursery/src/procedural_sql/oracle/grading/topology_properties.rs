@@ -538,7 +538,31 @@ proptest! {
             query_wire_relation(&db, &direct).unwrap(),
             query_wire_relation(&db, &from_base).unwrap()
         );
-        for query in [direct, from_base] {
+        let fk = key_projection(&child.fk_cols, "c");
+        let grouped = format!("SELECT {fk}, SUM(c.{}) AS total FROM {} AS c GROUP BY {fk} ORDER BY {fk}",
+            qi(&child.counted_col), qi(&child.table_name));
+        let group_count = query_wire_relation(&db, &grouped).unwrap().rows.len();
+        let mut partitioned: Vec<_> = (0..group_count)
+            .map(|i| read(&format!("{grouped} LIMIT 1 OFFSET {i}"))).collect();
+        partitioned.push(answer(&db, &grouped));
+        prop_assert_eq!(grade(&w, &room, partitioned), NodeEvalVerdict::Perfect);
+        let touch = format!("SELECT COUNT(*) FROM {}", qi(&child.table_name));
+        prop_assert_eq!(grade(&w, &room, vec![read(&touch), answer(&db, &direct)]),
+            NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedReadRows });
+        let literals = query_wire_relation(&db, &format!(
+            "SELECT {} FROM ({direct})",
+            query_wire_relation(&db, &direct).unwrap().columns.iter().map(|c| format!("quote({})", qi(c))).collect::<Vec<_>>().join(", ")
+        )).unwrap();
+        let frozen = literals.rows.iter().map(|row| {
+            let cells = row.iter().map(|v| match v {
+                portia_core::SqlScalar::Text(text) => text.as_str(),
+                other => panic!("unexpected SQLite QUOTE result {other:?}"),
+            }).collect::<Vec<_>>().join(", ");
+            format!("SELECT {cells}")
+        }).collect::<Vec<_>>().join(" UNION ALL ");
+        prop_assert_eq!(grade(&w, &room, vec![read(&touch), read(&frozen), answer(&db, &direct)]),
+            NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedReadRows });
+        for query in [direct, from_base, grouped] {
             prop_assert_eq!(
                 grade(&w, &room, vec![read(&query), answer(&db, &query)]),
                 NodeEvalVerdict::Perfect
@@ -568,6 +592,18 @@ proptest! {
             qi(&j.right_pk_col),
             qi(&j.right_active_col)
         );
+        let ordered = format!("{grouped} ORDER BY {link_keys}");
+        prop_assert_eq!(grade(&w, &room, vec![read(&ordered), answer(&db, &ordered)]), NodeEvalVerdict::Perfect);
+        // A frozen list of today's active IDs gives the same totals until endpoint activity changes.
+        let active = qi(&j.right_active_col);
+        let right_key = qi(&j.right_pk_col);
+        let active_ids = query_wire_relation(&db, &format!(
+            "SELECT {right_key} FROM {} WHERE {active} = 1", qi(&j.right_table)
+        )).unwrap().rows.into_iter().map(|r| r[0].to_wire_value().to_string()).collect::<Vec<_>>().join(", ");
+        let frozen = ordered.replace(&format!("r.{active} = 1"), &format!("r.{right_key} IN ({active_ids})"));
+        prop_assert_eq!(query_wire_relation(&db, &frozen).unwrap(), query_wire_relation(&db, &ordered).unwrap());
+        prop_assert_eq!(grade(&w, &room, vec![read(&frozen), answer(&db, &frozen)]),
+            NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedReadRows });
         let first = query_wire_relation(&db, &grouped).unwrap();
         let mut weights = std::collections::BTreeMap::new();
         let mut keys = Vec::new();

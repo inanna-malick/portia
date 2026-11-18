@@ -1,6 +1,6 @@
 //! Match read results shown on the model wire to physical primary-key tuples.
 mod counterfactual;
-pub use counterfactual::{candidate_removal_matches, CandidateRemovalEffect};
+pub use counterfactual::{probe_mutation, candidate_removal_matches, CandidateRemovalEffect};
 mod origins;
 pub use origins::{computed_context_column, projected_origins, with_context_columns};
 use std::collections::{BTreeMap, BTreeSet};

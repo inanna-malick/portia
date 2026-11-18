@@ -37,7 +37,7 @@
 - **Write-Confirm Observation Byte-Equality:** `yolo = false` + `WriteConfirmReply::Approve` must emit the exact same `<tool_response>` wire bytes as `yolo = true` (`src/session/ask_protocol/mod.rs:19-22`).
 - **Dialect Widening Fan-Out:** Adding or modifying `SqlDialectKind` (`backend/connection/target.rs`) requires matching arms in `TableName::for_dialect` (`table_name.rs`), `bound_sql/scope_cols.rs`, and `grammar_trie/lark/keywords_and_idents.rs`.
 
-- `inspect_sql_for_dialect` inspects CTE-prefixed writes and conflict policies. `bind_sql_for_dialect` applies execution policy. `engine/order.rs` computes SQL tie ranks. `engine/row_provenance/` checks physical projection origins and wire-visible candidate tuples, and checks whether removing the supplied primary keys under a rolled-back savepoint on a disposable SQLite copy empties the result or falsifies an existence read.
+- `inspect_sql_for_dialect` inspects CTE-prefixed writes and conflict policies. `bind_sql_for_dialect` applies execution policy. `engine/order.rs` computes SQL tie ranks. `engine/row_provenance/` checks physical projection origins and wire-visible candidate tuples, and checks whether removing the supplied primary keys under a rolled-back savepoint on a disposable SQLite copy empties the result or falsifies an existence read. Its shared `probe_mutation` returns the bound read outcome from a trigger-isolated savepoint for causal comparisons.
 
 PostgreSQL and MySQL JSON cells retain the database document text on the flat wire, including nested numeric literals. SQLite BOOLEAN affinity maps stored integers 0 and 1 to booleans and preserves other storage classes.
 
