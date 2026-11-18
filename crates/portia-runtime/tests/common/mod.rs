@@ -10,7 +10,7 @@ pub use self::worker::{mode_tokens, RecordedOp, ScriptedWorker};
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{
-    GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmReply, WriteConfirmState,
+    GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState,
 };
 use portia_runtime::{
     AskWidgetKind, EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk,
@@ -198,7 +198,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> Self::Observation {
         self.next_seq += 1;
         let id = format!("ev-{:04}", self.next_seq);
@@ -216,7 +216,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
             }
             TypedTurnAction::AskUser { question } => match ask_callback(question) {
                 Ok(raw_reply) => {
-                    let trimmed = raw_reply.trim();
+                    let trimmed = match &raw_reply { portia_core::SessionInterruptReply::ClarifyAnswer(text) | portia_core::SessionInterruptReply::PrematureAskNudge(text) => text.trim(), _ => "" };
                     if trimmed.is_empty() {
                         MockObs::err_msg(
                             id,
@@ -243,7 +243,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
             },
             TypedTurnAction::WriteMutation { sql } => {
                 if !self.yolo {
-                    let reply = match ask_callback(sql).and_then(|raw| WriteConfirmReply::parse(&raw)) {
+                    let reply = match ask_callback(sql) {
                         Ok(parsed) => parsed,
                         Err(e) => {
                             return MockObs::err_msg(
@@ -255,8 +255,8 @@ impl EpistemicDomainEnv for MockDomainEnv {
                         }
                     };
                     match reply {
-                        WriteConfirmReply::Approve => {}
-                        WriteConfirmReply::Veto => {
+                        portia_core::SessionInterruptReply::ApproveWrite => {}
+                        portia_core::SessionInterruptReply::VetoWrite => {
                             self.write_confirm = WriteConfirmState::OperatorVetoed;
                             let mut obs = MockObs::ok_json(
                                 id,
@@ -266,7 +266,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             obs.ask_reply = Some("DENY".to_string());
                             return obs;
                         }
-                        WriteConfirmReply::Revise(note) => {
+                        portia_core::SessionInterruptReply::ReviseWrite { operator_note: note } => {
                             let mut obs = MockObs::ok_json(
                                 id,
                                 Mode::Write,
@@ -279,6 +279,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             obs.ask_reply = Some(note);
                             return obs;
                         }
+                        _ => panic!("unexpected mock write reply"),
                     }
                 }
                 if sql.contains("FK_ERROR") {

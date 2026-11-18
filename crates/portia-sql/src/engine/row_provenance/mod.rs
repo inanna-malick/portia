@@ -1,4 +1,6 @@
 //! Match read results shown on the model wire to physical primary-key tuples.
+mod counterfactual;
+mod origins;
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::{SqlScalar, TableSchema};
@@ -21,6 +23,8 @@ pub enum CandidateObservation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowProvenanceReport {
+    /// Case-folded physical columns this read directly projects from the target table.
+    pub projected_columns: BTreeSet<String>,
     pub surfaced: BTreeMap<Vec<SqlScalar>, CandidateObservation>,
     pub multiplicity_counted: bool,
     pub missing_key_witnesses: BTreeSet<Vec<SqlScalar>>,
@@ -157,6 +161,33 @@ pub fn inspect_row_provenance(
     target_keys: &[Vec<SqlScalar>],
     distinguishing_columns: &[String],
 ) -> Result<RowProvenanceReport, EngineError> {
+    let handles = table_schema
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect::<Vec<_>>();
+    inspect_row_provenance_with_handles(
+        db,
+        table_schema,
+        sql,
+        visible_rows,
+        target_keys,
+        distinguishing_columns,
+        &handles,
+    )
+}
+
+/// Require a projected handle for weak sightings. A projected full key or distinguishing
+/// attribute provides strong evidence independently of a handle.
+pub fn inspect_row_provenance_with_handles(
+    db: &SqlxMultiDbBackend,
+    table_schema: &TableSchema,
+    sql: &str,
+    visible_rows: &[Vec<SqlScalar>],
+    target_keys: &[Vec<SqlScalar>],
+    distinguishing_columns: &[String],
+    handle_columns: &[String],
+) -> Result<RowProvenanceReport, EngineError> {
     let mut report = RowProvenanceReport::default();
     let dialect = db.dialect();
     if dialect != SqlDialectKind::Sqlite {
@@ -171,7 +202,7 @@ pub fn inspect_row_provenance(
         .map(|c| c.name.clone())
         .collect();
     let keys: BTreeSet<_> = target_keys.iter().collect();
-    if pk.is_empty() || keys.iter().any(|k| k.len() != pk.len()) {
+    if (!keys.is_empty() && pk.is_empty()) || keys.iter().any(|k| k.len() != pk.len()) {
         return Err(EngineError::Backend(
             "candidate primary-key arity mismatch".into(),
         ));
@@ -181,11 +212,17 @@ pub fn inspect_row_provenance(
     else {
         return Ok(report);
     };
-    if keys.is_empty()
-        || !bound
-            .referenced_tables
-            .contains(&TableName::for_dialect(&table_schema.table_name, dialect))
+    if !bound
+        .referenced_tables
+        .contains(&TableName::for_dialect(&table_schema.table_name, dialect))
     {
+        return Ok(report);
+    }
+    let origins = origins::projected_origins(db, sql, &table_schema.table_name)?;
+    report
+        .projected_columns
+        .extend(origins.iter().flatten().cloned());
+    if keys.is_empty() {
         return Ok(report);
     }
     let real = db.query_readonly(sql, Default::default(), None)?;
@@ -215,12 +252,53 @@ pub fn inspect_row_provenance(
     let [Statement::Query(query)] = statements.as_mut_slice() else {
         return Ok(report);
     };
+    let strong = pk
+        .iter()
+        .all(|c| report.projected_columns.contains(&c.to_ascii_lowercase()))
+        || distinguishing_columns
+            .iter()
+            .any(|c| report.projected_columns.contains(&c.to_ascii_lowercase()));
+    let weak = handle_columns
+        .iter()
+        .any(|c| report.projected_columns.contains(&c.to_ascii_lowercase()));
+    let counterfactual =
+        |report: &mut RowProvenanceReport, count: bool| -> Result<(), EngineError> {
+            if strong || weak || count {
+                counterfactual::witness(
+                    db,
+                    table_schema,
+                    sql,
+                    &pk,
+                    &keys,
+                    &origins,
+                    visible_rows,
+                    &wire,
+                    strong,
+                    count,
+                    report,
+                )?;
+            }
+            Ok(())
+        };
     let SetExpr::Select(sel) = query.body.as_mut() else {
+        counterfactual(&mut report, false)?;
         return Ok(report);
     };
-    if sel.distinct.is_some()
-        || !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
+    let count_index = (sel.projection.len() == origins.len())
+        .then(|| {
+            sel.projection.iter().position(|item| {
+                matches!(item,
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if count_star(e))
+            })
+        })
+        .flatten();
+    let count = count_index.is_some();
+    let sole_count = count && origins.len() == 1;
+    if keys.len() > 128
+        || sel.distinct.is_some()
+        || (!count && !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty()))
     {
+        counterfactual(&mut report, sole_count)?;
         return Ok(report);
     }
     let relations: Vec<_> = sel
@@ -251,69 +329,26 @@ pub fn inspect_row_provenance(
             .then(|| alias.as_ref().map_or(&leaf.value, |a| &a.name.value))
     });
     let Some(binding) = names.next() else {
+        counterfactual(&mut report, sole_count)?;
         return Ok(report);
     };
     if names.next().is_some() {
         return Ok(report);
     }
 
-    let mut projected = BTreeSet::new();
-    let mut count_index = None;
-    for (i, item) in sel.projection.iter().enumerate() {
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            SelectItem::Wildcard(_) => {
-                projected.extend(
-                    table_schema
-                        .columns
-                        .iter()
-                        .map(|c| c.name.to_ascii_lowercase()),
-                );
-                continue;
-            }
-            SelectItem::QualifiedWildcard(q, _) => {
-                if q.0
-                    .last()
-                    .is_some_and(|id| id.value.eq_ignore_ascii_case(binding))
-                {
-                    projected.extend(
-                        table_schema
-                            .columns
-                            .iter()
-                            .map(|c| c.name.to_ascii_lowercase()),
-                    );
-                }
-                continue;
-            }
-        };
-        match expr {
-            Expr::Identifier(id)
-                if table_schema
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(&id.value)) =>
-            {
-                projected.insert(id.value.to_ascii_lowercase());
-            }
-            Expr::CompoundIdentifier(ids) if matches!(&ids[..], [q, _] if q.value.eq_ignore_ascii_case(binding)) =>
-            {
-                projected.insert(ids[1].value.to_ascii_lowercase());
-            }
-            e if count_star(e) && sel.projection.len() == 1 => count_index = Some(i),
-            // Aggregates alongside bare columns do not identify the contributing row.
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {}
-            _ => return Ok(report),
-        }
-    }
-    if projected.is_empty() && count_index.is_none() {
+    if !count && !strong && !weak {
         return Ok(report);
     }
-    let strong = pk
-        .iter()
-        .all(|c| projected.contains(&c.to_ascii_lowercase()))
-        || distinguishing_columns
-            .iter()
-            .any(|c| projected.contains(&c.to_ascii_lowercase()));
+    if !count
+        && sel.projection.iter().any(|item| {
+            matches!(item,
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e,.. }
+            if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+        })
+    {
+        counterfactual(&mut report, false)?;
+        return Ok(report);
+    }
     let qi = SqlDialectKind::quote_ansi_ident;
     for key in &keys {
         let mut terms = Vec::new();
@@ -351,7 +386,7 @@ pub fn inspect_row_provenance(
         if !prefix
             .iter()
             .map(portia_runtime::truncate_wire_cell_value)
-            .eq(original)
+            .eq(original.iter().cloned())
         {
             continue;
         }
@@ -360,11 +395,28 @@ pub fn inspect_row_provenance(
                 == Some(keys.len() as u64)
                 && markers.iter().all(|m| m.as_i64() == Some(1));
         } else {
+            let fully_visible = |name: &str| {
+                origins
+                    .iter()
+                    .zip(prefix)
+                    .zip(&original)
+                    .any(|((origin, raw), displayed)| {
+                        origin
+                            .as_ref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(name))
+                            && raw == displayed
+                    })
+            };
+            let distinguished = pk.iter().all(|c| fully_visible(c))
+                || distinguishing_columns.iter().any(|c| fully_visible(c));
+            if !distinguished && !handle_columns.iter().any(|c| fully_visible(c)) {
+                continue;
+            }
             for (key, marker) in keys.iter().zip(markers) {
                 if marker.as_i64() == Some(1) {
                     report.surfaced.insert(
                         (**key).clone(),
-                        if strong {
+                        if distinguished {
                             CandidateObservation::Distinguished
                         } else {
                             CandidateObservation::HandleSeen

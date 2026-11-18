@@ -185,7 +185,7 @@ fn streaming_budgets_max_write_rows_operator_veto_and_wal_backup_clone() {
     ));
     assert_eq!(
         decode_exact_decimal_str("9007199254740993".to_string()).0,
-        serde_json::json!(9007199254740993_i64)
+        serde_json::json!("9007199254740993")
     );
 
     drop(ro_clone);

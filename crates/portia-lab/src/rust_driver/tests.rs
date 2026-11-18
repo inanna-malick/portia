@@ -29,7 +29,7 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
     );
 
     // 2. Execute `Mode::Probe` (`probed_ast_outline == true`), then verify `Mode::Ask` surfaces `SuspendForGuiChoice(ConversationalClarify)` while dialogic affordances are pending:
-    let probe_obs = drv.execute_turn(Mode::Probe, "inspect rust ast", |_| Ok("ALLOW".into()));
+    let probe_obs = drv.execute_turn(Mode::Probe, "inspect rust ast", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     assert!(probe_obs.ok);
     assert!(probe_obs
         .message
@@ -55,12 +55,12 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
     let ask_obs = drv.execute_turn(
         Mode::Ask,
         "Please clarify the ambiguous invariant, approve crateena, and review scaffold before fanout.",
-        |_| Ok("Use saturating floor at 0 and approve crate".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("Use saturating floor at 0 and approve crate".into())),
     );
     assert!(ask_obs.ok);
 
     for (idx, h) in holes.iter().enumerate() {
-        let read_obs = drv.execute_turn(Mode::Read, &h.fn_name, |_| Ok("ALLOW".into()));
+        let read_obs = drv.execute_turn(Mode::Read, &h.fn_name, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         assert!(read_obs.ok);
         let write_payload = if idx % 2 == 0 {
             format!(
@@ -73,7 +73,7 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
                 h.fn_name, h.hole_index
             )
         };
-        let write_obs = drv.execute_turn(Mode::Write, &write_payload, |_| Ok("ALLOW".into()));
+        let write_obs = drv.execute_turn(Mode::Write, &write_payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         assert!(write_obs.ok, "write failed: {:?}", write_obs.error);
         assert_eq!(
             write_obs
@@ -90,7 +90,7 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
     let result_obs = drv.execute_turn(
         Mode::Result,
         "{\"status\": \"ALL_HOLES_SPLICED_AND_RUSTC_VERIFIED\"}",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(
         result_obs.ok,
@@ -260,7 +260,7 @@ fn live_workspace_rust_file_returns_user_reply_verbatim_without_canned_simulator
     let obs = live_drv.execute_turn(
         Mode::Ask,
         "What floor and crate policy should clamp_budget use?",
-        |_| Ok(exact_reply.to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(exact_reply.into())),
     );
     assert!(obs.ok);
     assert_eq!(obs.message.as_deref(), Some(exact_reply));

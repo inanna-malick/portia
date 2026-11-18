@@ -12,22 +12,48 @@ use crate::TableName;
 
 use super::SqlBindError;
 
+pub(super) type ColumnOrigin = (TableName, Option<String>);
+/// Ordered output names and their physical origins (multiple arms for a compound query).
+pub(super) type OutputOrigins = Vec<(String, BTreeSet<ColumnOrigin>)>;
+
 /// Algebraic column provenance of an in-scope relation (`FROM` table, CTE, or derived subquery).
 #[derive(Debug, Clone)]
 pub(super) enum BoundRelationCols<'a> {
     /// Physical catalog table whose [`TableSchema`] columns are completely known.
     Physical(&'a TableSchema),
     /// CTE or derived subquery with explicitly bound output column names (already dialect-normalized).
-    DerivedCols(BTreeSet<String>),
+    DerivedCols(BTreeSet<String>, OutputOrigins),
     /// Derived subquery, CTE, system catalog (`sqlite_*`), or TVF with opaque output columns.
     OpaqueDerived,
 }
 
 impl<'a> BoundRelationCols<'a> {
+    pub(super) fn output_origins(&self, dialect: SqlDialectKind) -> OutputOrigins {
+        match self {
+            Self::Physical(sc) => sc
+                .columns
+                .iter()
+                .map(|c| {
+                    let name = normalize_schema_column_name(&c.name, dialect);
+                    (
+                        name.clone(),
+                        BTreeSet::from([(
+                            TableName::for_dialect(&sc.table_name, dialect),
+                            Some(name),
+                        )]),
+                    )
+                })
+                .collect(),
+            Self::DerivedCols(_, origins) => origins.clone(),
+            Self::OpaqueDerived => Vec::new(),
+        }
+    }
     pub(super) fn matches_column(&self, col_ident: &Ident, dialect: SqlDialectKind) -> bool {
         match self {
             Self::Physical(sc) => schema_has_column_ident(sc, col_ident, dialect),
-            Self::DerivedCols(cols) => cols.contains(&normalize_column_ident(col_ident, dialect)),
+            Self::DerivedCols(cols, _) => {
+                cols.contains(&normalize_column_ident(col_ident, dialect))
+            }
             Self::OpaqueDerived => true,
         }
     }
@@ -39,7 +65,7 @@ impl<'a> BoundRelationCols<'a> {
     pub(super) const fn physical_schema(&self) -> Option<&'a TableSchema> {
         match self {
             Self::Physical(sc) => Some(sc),
-            Self::DerivedCols(_) | Self::OpaqueDerived => None,
+            Self::DerivedCols(..) | Self::OpaqueDerived => None,
         }
     }
 
@@ -60,7 +86,7 @@ impl<'a> BoundRelationCols<'a> {
                 }
                 *arity = arity.and_then(|n| n.checked_add(sc.columns.len()));
             }
-            Self::DerivedCols(dcols) => {
+            Self::DerivedCols(dcols, _) => {
                 if let Some(c) = cols {
                     c.extend(dcols.iter().cloned());
                 }
@@ -113,9 +139,10 @@ pub(super) fn schema_has_column_ident(
     let target = normalize_column_ident(col_ident, dialect);
     match dialect {
         SqlDialectKind::Postgres => sc.columns.iter().any(|c| c.name == target),
-        SqlDialectKind::Sqlite | SqlDialectKind::MySql => {
-            sc.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&target))
-        }
+        SqlDialectKind::Sqlite | SqlDialectKind::MySql => sc
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&target)),
     }
 }
 
@@ -175,15 +202,28 @@ pub(super) fn resolved_column(
     column: &Ident,
     dialect: SqlDialectKind,
     scope: &[(TableName, BoundRelationCols<'_>)],
-) -> Option<(TableName, Option<String>)> {
+) -> BTreeSet<ColumnOrigin> {
     let mut candidates = scope.iter().filter(|(name, rel)| {
         qualifier.is_none_or(|q| name == q) && rel.matches_column(column, dialect)
     });
-    let schema = candidates.next()?.1.physical_schema()?;
+    let Some((_, rel)) = candidates.next() else {
+        return BTreeSet::new();
+    };
     if candidates.next().is_some() {
-        return None;
+        return BTreeSet::new();
     }
-    Some((TableName::for_dialect(&schema.table_name, dialect), Some(normalize_column_ident(column, dialect))))
+    let name = normalize_column_ident(column, dialect);
+    if let Some(schema) = rel.physical_schema() {
+        return BTreeSet::from([(
+            TableName::for_dialect(&schema.table_name, dialect),
+            Some(name),
+        )]);
+    }
+    rel.output_origins(dialect)
+        .into_iter()
+        .filter(|(n, _)| *n == name)
+        .flat_map(|(_, origins)| origins)
+        .collect()
 }
 
 pub(super) fn validate_column_ref_in_scope(
@@ -218,7 +258,7 @@ pub(super) fn validate_column_ref_in_scope(
                         sc.table_name, valid_cols
                     )))
                 }
-                BoundRelationCols::DerivedCols(cols) => Err(SqlBindError::Schema(format!(
+                BoundRelationCols::DerivedCols(cols, _) => Err(SqlBindError::Schema(format!(
                     "Hallucinated column `{col_name}` in {clause_label} clause for relation `{q}` (valid: {:?})",
                     cols
                 ))),
@@ -235,8 +275,9 @@ pub(super) fn validate_column_ref_in_scope(
         return Ok(());
     }
 
-    if let Some((_, BoundRelationCols::Physical(primary_sc))) =
-        in_scope.iter().find(|(_, rel)| rel.physical_schema().is_some())
+    if let Some((_, BoundRelationCols::Physical(primary_sc))) = in_scope
+        .iter()
+        .find(|(_, rel)| rel.physical_schema().is_some())
     {
         let valid_cols: BTreeSet<String> = primary_sc
             .columns

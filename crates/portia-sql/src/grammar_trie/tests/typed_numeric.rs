@@ -349,3 +349,33 @@ proptest! {
         prop_assert!(verifier.verify_string_under_partition(valid_sql, &partition).unwrap().is_accepted());
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+    #[test]
+    fn result_json_accepts_qwen_partitions(
+        rows in proptest::collection::vec((-1000i32..1000, proptest::option::of(any::<bool>())), 0..4),
+        seed in any::<u64>(),
+    ) {
+        let body = serde_json::json!({
+            "rows": rows.into_iter().map(|(n,b)|serde_json::json!({"rate": f64::from(n)/10.0, "live":b})).collect::<Vec<_>>(),
+            "summary": "Résumé \"ok\". 检查完毕。"
+        });
+        let text = format!("{body}\n</result>");
+        let harness = cached_qwen35_tokenizer().unwrap_or_else(synthetic_sql_tokenizer);
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            ProptestConfig::default(), proptest::test_runner::TestRng::from_seed(
+                proptest::test_runner::RngAlgorithm::ChaCha, &seed.to_le_bytes().repeat(4)));
+        let parts = arb_token_partition_for_bytes(harness.clone(), text.as_bytes().to_vec())
+            .new_tree(&mut runner).unwrap().current();
+        let grammar = extract_lark(portia_core::ResultPayload::span_grammar());
+        let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(grammar)).unwrap();
+        let verdict = verifier.verify_string_under_partition(&text, &parts).unwrap();
+        prop_assert!(verdict.is_accepted(), "{verdict:?}");
+        if !cfg!(debug_assertions) {
+            if let lark_bpe_proptest::TraceVerdict::Accepted {max_step_micros, ..} = verdict {
+                prop_assert!(max_step_micros < 2_000, "mask step took {max_step_micros}µs");
+            }
+        }
+    }
+}

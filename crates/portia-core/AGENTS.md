@@ -35,6 +35,8 @@
 - **Outbound Wire Pass-Through Registration:** `normalize_lotl_wire_chunk` (`src/relay/wire_spec.rs`) gates verbatim pass-through on `is_verbatim_structured_span` (`scanners.rs`) and `is_user_prompt_envelope` (`wire_spec.rs`); register any new structured wire tag there so it is not rewritten.
 - **Widening `Mode`:** Touching `Mode` requires coordinated updates across `src/lib.rs`, `src/bpe.rs` (`is_valid_mode_label_prefix`), `src/mount_policy.rs`, `src/relay/types.rs` (`TypedTurnAction`), and `WriteConfirmState::OperatorVetoed` sealing rules.
 
+- The relay mounts `ResultPayload::span_grammar()` at the result payload cursor, including the closing `</result>` tag.
+
 ## Verification
 
 ```bash

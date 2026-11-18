@@ -35,7 +35,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             &AskInteractionMode::ConversationalClarify,
         )
         .unwrap();
-    assert_eq!(free_text_reply, "oh idk how's ur day going");
+    assert_eq!(free_text_reply, portia_core::SessionInterruptReply::ClarifyAnswer("oh idk how's ur day going".into()));
 
     let ask_obs = driver.execute_turn(Mode::Ask, greeting_q, |_| Ok(free_text_reply.clone()));
     assert!(ask_obs.ok);
@@ -59,7 +59,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
         .unwrap();
     assert_eq!(
         table_reply,
-        "Look at alpine_levain_batches and explain its columns"
+        portia_core::SessionInterruptReply::ClarifyAnswer("Look at alpine_levain_batches and explain its columns".into())
     );
 
     let mut worker = spawn_test_stdio_worker_for_turns(&[
@@ -91,7 +91,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
         "Update poster_altitude_m to 2500 for chamonix-2026.",
         8,
         Some(&mut tui_state),
-        |_sql| Ok("ALLOW".to_string()),
+        |_sql| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert_eq!(events.len(), 4);

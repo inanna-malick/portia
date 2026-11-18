@@ -107,7 +107,7 @@ for line in sys.stdin:
         "Add 50 credits to wallet 101.",
         5,
         &mut live_events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(live_res.is_err());
     assert_eq!(live_events.len(), 2);

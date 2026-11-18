@@ -86,7 +86,7 @@ where
     let res = (|| -> Result<()> {
         loop {
             match machine.poll_step(env, worker)? {
-                EpisodeYield::AwaitingAsk { ask_payload, .. } => {
+                EpisodeYield::AwaitingAsk { widget, ask_payload, .. } => {
                     let ask_idx = ask_exchanges.len();
                     let ctx = SynthUserTurnContext {
                         coordinate: params.coordinate,
@@ -105,7 +105,11 @@ where
                         ask_question: ask_payload,
                         user_reply: reply.clone(),
                     });
-                    machine.resume_ask_reply(env, worker, &reply)?;
+                    let decision = match widget {
+                        portia_runtime::AskWidgetKind::WriteSqlConfirm { .. } => portia_core::WriteConfirmReply::parse(&reply)?.into(),
+                        portia_runtime::AskWidgetKind::ConversationalClarify => portia_core::SessionInterruptReply::ClarifyAnswer(reply),
+                    };
+                    machine.resume_ask_reply(env, worker, &decision)?;
                 }
                 EpisodeYield::Finished { .. } => return Ok(()),
             }

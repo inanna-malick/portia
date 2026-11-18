@@ -42,7 +42,7 @@ impl LiveSqlSessionDriver {
     pub fn execute_typed_action(
         &mut self,
         action: &TypedTurnAction,
-        mut ask_callback: impl FnMut(&str) -> Result<String>,
+        mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         match action {
             TypedTurnAction::ProbeSchema { sql } => {
@@ -73,7 +73,7 @@ impl LiveSqlSessionDriver {
         &mut self,
         mode: Mode,
         payload: &str,
-        mut ask_callback: impl FnMut(&str) -> Result<String>,
+        mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         self.sync_external_mutations();
         let event_id = self.next_event_id();
@@ -90,6 +90,9 @@ impl LiveSqlSessionDriver {
                         "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed (use Mode::Abstain)".to_string(),
                         None,
                     );
+                }
+                if let Err(error) = TypedTurnAction::parse_for_mode(Mode::Result, payload) {
+                    return self.fail_obs(event_id, Mode::Result, error.to_string(), None);
                 }
                 DriverObservation::ok_terminal(
                     event_id,

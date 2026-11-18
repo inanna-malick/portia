@@ -109,7 +109,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         true,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 

@@ -37,7 +37,7 @@ turns = [
         (27604, " RESULT"),
         (60, "]"),
         (1003, "Report balance.\n"),
-        (2003, "{\"wallet_id\":101,\"credits\":500}\n</to_user>"),
+        (2003, "{\"rows\":[{\"wallet_id\":101,\"credits\":500}],\"summary\":\"Verified.\"}\n</result>"),
     ],
     [
         (18104, " READ"),
@@ -49,7 +49,7 @@ turns = [
         (27604, " RESULT"),
         (60, "]"),
         (1005, "Answer follow-up from preserved session memory.\n"),
-        (2005, "{\"holder\":\"Inanna\",\"from_memory\":true}\n</to_user>"),
+        (2005, "{\"rows\":[{\"holder\":\"Inanna\",\"from_memory\":true}],\"summary\":\"Verified.\"}\n</result>"),
     ],
     [
         (5140, " PROBE"),
@@ -67,7 +67,7 @@ turns = [
         (27604, " RESULT"),
         (60, "]"),
         (1008, "Answer after explicit session reset.\n"),
-        (2008, "{\"reset\":true}\n</to_user>"),
+        (2008, "{\"rows\":[{\"reset\":true}],\"summary\":\"Verified.\"}\n</result>"),
     ],
 ]
 turn_idx = 0
@@ -114,7 +114,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         true,
         Some(&mut tui_state),
         &mut events_p1,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert_eq!(events_p1.len(), 3);
@@ -129,7 +129,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         false,
         Some(&mut tui_state),
         &mut events_p2,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert_eq!(events_p2.len(), 2);
@@ -149,7 +149,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         true,
         Some(&mut tui_state),
         &mut events_p3,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert_eq!(events_p3.len(), 3);

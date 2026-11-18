@@ -54,7 +54,7 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     let rev_obs = direct_pg.execute_turn(
         portia_core::Mode::Write,
         "DELETE FROM bgp_routers WHERE router_id = 1;",
-        |_| Ok("REVISE: verify cascade target before deleting router 1".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite {operator_note:"verify cascade target before deleting router 1".into()}),
     );
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);

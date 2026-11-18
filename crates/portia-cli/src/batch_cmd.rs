@@ -183,7 +183,7 @@ pub fn run_batch_command(
 
         let db_ver_before = driver.db_version();
         let mut transcript_events = Vec::new();
-        let ask_cb = |widget: crate::driver::AskInteractionMode, q: &str| -> Result<String> {
+        let ask_cb = |widget: crate::driver::AskInteractionMode, q: &str| -> Result<portia_core::SessionInterruptReply> {
             let stdin = io::stdin();
             let mut lock = stdin.lock();
             read_interactive_ask_reply_from_reader_with_mode(

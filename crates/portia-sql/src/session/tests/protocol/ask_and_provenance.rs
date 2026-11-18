@@ -70,7 +70,7 @@ fn driver_formats_conversational_ask_payloads_and_extracts_clarification() {
     let ask_obs = driver.execute_turn(
         Mode::Ask,
         "Which campaign should be updated?",
-        |_| Ok("campaign 102".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("campaign 102".into())),
     );
     assert!(ask_obs.ok);
     assert_eq!(
@@ -105,7 +105,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
     assert!(read_obs.ok, "read failed: {:?}", read_obs.error);
 
     let ins_obs = driver.execute_turn(Mode::Write, "INSERT INTO audit_flags VALUES (2, 1)", |_| {
-        Ok("ALLOW".into())
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
     });
     assert!(ins_obs.ok, "insert failed: {:?}", ins_obs.error);
     assert_eq!(
@@ -122,7 +122,7 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
     let del_obs = driver.execute_turn(
         Mode::Write,
         "DELETE FROM audit_flags WHERE account_id = 2",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(del_obs.ok, "delete failed: {:?}", del_obs.error);
     assert_eq!(
@@ -158,7 +158,7 @@ fn write_budget_counts_after_update_trigger_side_effects_and_rolls_back_savepoin
     let write_obs = driver.execute_turn(
         Mode::Write,
         "UPDATE wallets SET balance = 250 WHERE id = 1",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(
         !write_obs.ok,
@@ -207,7 +207,7 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
     );
 
     let w_a = driver.execute_turn(Mode::Write, "UPDATE a SET val = 99 WHERE id = 1", |_| {
-        Ok("ALLOW".into())
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
     });
     assert!(w_a.ok, "write on `a` failed: {:?}", w_a.error);
     assert_eq!(w_a.table_versions.get(&TableName::from("a")), Some(&1));
@@ -221,7 +221,7 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
     );
 
     let w_b = driver.execute_turn(Mode::Write, "UPDATE b SET val = 100 WHERE id = 1", |_| {
-        Ok("ALLOW".into())
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
     });
     assert!(w_b.ok);
     assert_eq!(w_b.table_versions.get(&TableName::from("b")), Some(&2));

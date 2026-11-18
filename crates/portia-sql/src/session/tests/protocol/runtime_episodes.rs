@@ -239,7 +239,7 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     worker.push_turn(Mode::Write, "apply revised 650", "UPDATE vaults SET balance = 650 WHERE id = 1;");
     // Identical SQL to Turn 2 `read_sql`: `allow_post_write_verification_reads()` must allow it!
     worker.push_turn(Mode::Read, "verify updated balance", read_sql);
-    worker.push_turn(Mode::Result, "report verified result", r#"{"answer":"updated vault 1 to 650"}"#);
+    worker.push_turn(Mode::Result, "report verified result", r#"{"rows":[],"summary":"updated vault 1 to 650"}"#);
 
     let mut machine = EpisodeMachine::new("Update vault 1 balance to 650.", EpisodeConfig::default());
 
@@ -253,21 +253,21 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
             ..
         } if sql == "DELETE FROM vaults WHERE id = 1;"
     ));
-    let fk_obs = machine.resume_ask_reply(&mut driver, &mut worker, "APPROVE").unwrap();
+    let fk_obs = machine.resume_ask_reply(&mut driver, &mut worker, &portia_core::SessionInterruptReply::ApproveWrite).unwrap();
     assert!(!fk_obs.is_ok());
 
     // 2. Second write (`balance = 700`): operator replies `REVISE: set balance to 650`:
     let y2 = machine.poll_step(&mut driver, &mut worker).unwrap();
     assert!(matches!(y2, EpisodeYield::AwaitingAsk { .. }));
     let rev_obs = machine
-        .resume_ask_reply(&mut driver, &mut worker, "REVISE: set balance to 650")
+        .resume_ask_reply(&mut driver, &mut worker, &portia_core::SessionInterruptReply::ReviseWrite { operator_note: "set balance to 650".into() })
         .unwrap();
     assert!(rev_obs.is_ok() && rev_obs.has_ask_reply());
 
     // 3. Third write (`balance = 650`): operator replies `APPROVE`, then verification `Read` + `Result` finish!
     let y3 = machine.poll_step(&mut driver, &mut worker).unwrap();
     assert!(matches!(y3, EpisodeYield::AwaitingAsk { .. }));
-    let ok_obs = machine.resume_ask_reply(&mut driver, &mut worker, "APPROVE").unwrap();
+    let ok_obs = machine.resume_ask_reply(&mut driver, &mut worker, &portia_core::SessionInterruptReply::ApproveWrite).unwrap();
     assert!(ok_obs.is_ok() && ok_obs.rows_affected() == 1);
 
     let final_yield = machine.poll_step(&mut driver, &mut worker).unwrap();

@@ -218,35 +218,35 @@ turns = [
         (60, "]", [60]),
         (1001, "Probe wallets schema.\n", [1001, 1002, 198]),
         (2001, "DESCRIBE wallets;", [2001, 2002, 2003, 2004]),
-        (198, "\n</sql>", [198, 522, 998, 29]),
+        (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (18104, " READ", [18104]),
         (60, "]", [60]),
         (1005, "Read wallet 101.\n", [1005, 198]),
         (2005, "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;", [2005, 2006]),
-        (198, "\n</sql>", [198, 522, 998, 29]),
+        (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1010, "Report balance.\n", [1010, 198]),
         (2010, '{"rows":[{"wallet_id":101,"credits":500}],"summary":"Verified."}', [2010, 2011, 2012]),
-        (198, "\n</result>", [198, 522, 999, 29]),
+        (198, "\n", [198]), (522, "</", [522]), (999, "result", [999]), (29, ">", [29]),
     ],
     [
         (18104, " READ", [18104]),
         (60, "]", [60]),
         (1015, "Read holder.\n", [1015, 198]),
         (2015, "SELECT holder FROM wallets WHERE wallet_id = 101;", [2015]),
-        (198, "\n</sql>", [198, 522, 998, 29]),
+        (198, "\n", [198]), (522, "</", [522]), (998, "sql", [998]), (29, ">", [29]),
     ],
     [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1020, "Follow-up answer.\n", [1020, 198]),
         (2020, '{"rows":[{"holder":"Inanna"}],"summary":"Verified."}', [2020, 2021]),
-        (198, "\n</result>", [198, 522, 999, 29]),
+        (198, "\n", [198]), (522, "</", [522]), (999, "result", [999]), (29, ">", [29]),
     ],
 ]
 turn_idx = 0
@@ -285,7 +285,7 @@ for line in sys.stdin:
         true,
         Some(&mut tui_state),
         &mut events_p1,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 
@@ -298,15 +298,14 @@ for line in sys.stdin:
         false,
         Some(&mut tui_state),
         &mut events_p2,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 
     // Multi-token spans must preserve full `token_ids` lists (4 tokens for `\n</sql>`, etc.):
-    assert!(tui_state
-        .context_spans
-        .iter()
-        .any(|s| s.token_ids == vec![198, 522, 998, 29]));
+    let consumed: Vec<_> = tui_state.context_spans.iter().flat_map(|s|s.token_ids.iter().copied()).collect();
+    assert!(consumed.windows(4).any(|ids| ids == [198, 522, 998, 29]));
+    assert!(consumed.windows(4).any(|ids| ids == [198, 522, 999, 29]));
     let sum_span_tids: usize = tui_state
         .context_spans
         .iter()

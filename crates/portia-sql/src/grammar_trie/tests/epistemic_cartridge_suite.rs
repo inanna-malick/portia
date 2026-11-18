@@ -310,7 +310,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
-        assert!(prose_lark.lines().next().unwrap().ends_with("\"\\n</to_user>\""));
+        assert!(prose_lark.lines().next().unwrap().ends_with(&format!("\"\\n{}\"", user_mode.route_tag().close_tag())));
     }
 
     for wc in [WriteConfirmState::Ready, WriteConfirmState::OperatorVetoed] {

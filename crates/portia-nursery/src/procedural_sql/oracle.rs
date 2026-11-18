@@ -330,7 +330,7 @@ fn execute_reference_step_on_driver(
         (StepHarvestRole::InjectedSqlError { mode, .. }, _) => {
             let snap_before = driver.database_snapshot()?;
             let writes_before = driver.task_writes_committed();
-            let obs: DriverObservation = driver.execute_turn(*mode, &step.payload, |_| Ok("ALLOW".to_string()));
+            let obs: DriverObservation = driver.execute_turn(*mode, &step.payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
             if obs.ok
                 || obs.rows_affected != 0
                 || driver.database_snapshot()? != snap_before
@@ -343,7 +343,7 @@ fn execute_reference_step_on_driver(
             Ok(ObservedTurnStep::rejected(*mode, step.payload.clone()))
         }
         (_, StepDriverEffect::InterceptOperatorVeto) => {
-            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok("VETO".to_string()));
+            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on driver: {obs:?}");
             }
@@ -352,7 +352,7 @@ fn execute_reference_step_on_driver(
             Ok(ObservedTurnStep::Write { sql: step.payload.clone(), resolution: WriteResolution::OperatorVetoed })
         }
         (_, StepDriverEffect::InterceptOperatorRevise { operator_note }) => {
-            let reply = format!("REVISE: {operator_note}");
+            let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(reply.clone()));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorRevise failed on driver: {obs:?}");
@@ -362,8 +362,7 @@ fn execute_reference_step_on_driver(
             Ok(ObservedTurnStep::Write { sql: step.payload.clone(), resolution: WriteResolution::OperatorRevised })
         }
         (_, StepDriverEffect::Execute { ask_reply }) => {
-            let default_reply = if step.mode == Mode::Write { "ALLOW" } else { "CLARIFY" };
-            let reply_str = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply }.to_string();
+            let reply_str=ask_reply.clone().unwrap_or(portia_core::SessionInterruptReply::ApproveWrite);
             let obs = driver.execute_turn(step.mode, &step.payload, |_| Ok(reply_str.clone()));
             if !obs.ok {
                 bail!(

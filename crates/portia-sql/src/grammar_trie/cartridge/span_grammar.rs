@@ -109,7 +109,10 @@ pub fn compile_epistemic_span_grammar(
                     }
                 );
             }
-            if mode == Mode::Abstain && !cart.abstain_legal() {
+            if mode == Mode::Result {
+                return Ok(portia_core::ResultPayload::span_grammar());
+            }
+            if !cart.abstain_legal() {
                 bail!(
                     "Mode::Abstain is sealed: schema probing is in progress on a writable session without a diagnostic SELECT read"
                 );

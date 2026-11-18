@@ -87,7 +87,7 @@ proptest! {
             }
         };
 
-        let reply_str = if operator_approves { "APPROVE" } else { "VETO" };
+        let reply = if operator_approves { portia_core::SessionInterruptReply::ApproveWrite } else { portia_core::SessionInterruptReply::VetoWrite };
         let cfg = EpisodeConfig {
             max_turns: 8,
             max_tokens_per_turn: 128,
@@ -107,7 +107,7 @@ proptest! {
             "<schema>accounts(id)</schema>\nMutate row 7.",
             cfg.clone(),
             None,
-            |_, _| Ok(reply_str.to_string()),
+            |_, _| Ok(reply.clone()),
             |_| {},
         ).expect("batch episode succeeds");
 
@@ -119,7 +119,7 @@ proptest! {
         let coro_receipt = loop {
             match machine.poll_step(&mut env_coro, &mut w_coro).expect("coro poll") {
                 EpisodeYield::AwaitingAsk { .. } => {
-                    machine.resume_ask_reply(&mut env_coro, &mut w_coro, reply_str).expect("coro resume");
+                    machine.resume_ask_reply(&mut env_coro, &mut w_coro, &reply).expect("coro resume");
                 }
                 EpisodeYield::Finished { receipt } => break *receipt,
             }

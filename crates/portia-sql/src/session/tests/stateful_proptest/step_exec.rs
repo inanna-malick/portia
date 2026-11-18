@@ -192,7 +192,7 @@ fn step_single_op(
             let obs = driver.execute_turn(
                 Mode::Ask,
                 "Which account slug should be summarized?",
-                |_| Ok("MATTERHORN-7".into()),
+                |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("MATTERHORN-7".into())),
             );
             if shadow.operator_vetoed {
                 prop_assert!(!obs.ok, "Mode::Ask must fail after operator veto: {obs:?}");
@@ -222,7 +222,7 @@ fn step_single_op(
             let expected_ok = !shadow.operator_vetoed;
             let obs = driver.execute_turn(
                 Mode::Result,
-                r#"{"answer":"verified observation summary"}"#,
+                r#"{"rows":[],"summary":"verified observation summary"}"#,
                 |_| unreachable!(),
             );
             prop_assert_eq!(obs.ok, expected_ok, "step {}: {:?}", step_idx, obs);

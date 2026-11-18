@@ -89,12 +89,12 @@ fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_sea
     )));
 
     // Empty operator reply returns Err while preserving `SuspendedAsk` + warm KV!
-    assert!(machine.resume_ask_reply(&mut env, &mut worker, "   ").is_err());
+    assert!(machine.resume_ask_reply(&mut env, &mut worker, &portia_core::SessionInterruptReply::ClarifyAnswer("   ".into())).is_err());
     assert!(machine.is_awaiting_ask());
 
     // `Revise(note)` executes 0 SQL statements, keeps `Ready`, and prefills `REJECTED_WITH_FEEDBACK`!
     let rev_obs = machine
-        .resume_ask_reply(&mut env, &mut worker, "REVISE: set balance to 900")
+        .resume_ask_reply(&mut env, &mut worker, &portia_core::SessionInterruptReply::ReviseWrite { operator_note: "set balance to 900".into() })
         .expect("revise reply");
     assert!(rev_obs.ok && rev_obs.rows_affected == 0);
     assert!(rev_obs.body_json.contains("REJECTED_WITH_FEEDBACK"));
@@ -104,7 +104,7 @@ fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_sea
     //    it prefills the SQL error `<tool_response>` and advances cleanly!
     let _ = machine.poll_step(&mut env, &mut worker).expect("poll to Write 2");
     let fk_obs = machine
-        .resume_ask_reply(&mut env, &mut worker, "APPROVE")
+        .resume_ask_reply(&mut env, &mut worker, &portia_core::SessionInterruptReply::ApproveWrite)
         .expect("SQL domain error on Approve must prefill observation without bailing");
     assert!(!fk_obs.ok);
     assert!(fk_obs.body_json.contains("FOREIGN KEY constraint failed"));
@@ -112,7 +112,7 @@ fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_sea
 
     // 3. Third Write succeeds on `Approve` -> Verify Read -> Result!
     let _ = machine.poll_step(&mut env, &mut worker).expect("poll to Write 3");
-    let ok_obs = machine.resume_ask_reply(&mut env, &mut worker, "Y").expect("approve");
+    let ok_obs = machine.resume_ask_reply(&mut env, &mut worker, &portia_core::SessionInterruptReply::ApproveWrite).expect("approve");
     assert!(ok_obs.ok && ok_obs.rows_affected == 1);
     let EpisodeYield::Finished { receipt } = machine.poll_step(&mut env, &mut worker).expect("finish") else {
         panic!("expected Finished");
@@ -132,7 +132,7 @@ fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_sea
         "Delete row 7.",
         EpisodeConfig::default(),
         None,
-        |_, _| Ok("VETO".to_string()),
+        |_, _| Ok(portia_core::SessionInterruptReply::VetoWrite),
         |_| {},
     )
     .expect("veto episode");

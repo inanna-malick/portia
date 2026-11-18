@@ -125,7 +125,10 @@ fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
         "PRAGMA user_version;",
     ] {
         let err = parse_read_or_probe_tables(raw_pragma).unwrap_err();
-        assert!(err.contains("SQLReadAuthorizerDenied"), "{raw_pragma}: {err}");
+        assert!(
+            err.contains("SQLReadAuthorizerDenied"),
+            "{raw_pragma}: {err}"
+        );
     }
 
     assert_eq!(
@@ -136,9 +139,7 @@ fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
         ("other.accounts".to_string(), SqlWriteOp::Update)
     );
     assert!(parse_single_write_statement_target_and_op("INSERT INTO a.b.c VALUES (1);").is_err());
-    assert!(
-        parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err()
-    );
+    assert!(parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err());
 }
 
 #[test]
@@ -225,30 +226,112 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
 
 #[test]
 fn wire_rows_bind_composite_keys_counts_and_counterfactual_missing_rows() {
-    use portia_core::SqlScalar::{Int, Text};
     use crate::{inspect_row_provenance, CandidateObservation, SqlxMultiDbBackend};
+    use portia_core::SqlScalar::{Int, Text};
     let db = SqlxMultiDbBackend::open_in_memory().unwrap();
     db.execute_raw_setup(
         "CREATE TABLE pairs (a INTEGER, b INTEGER, label TEXT NOT NULL, PRIMARY KEY (a, b));
          INSERT INTO pairs VALUES (1, 2, 'left'), (1, 3, 'right');",
-    ).unwrap();
+    )
+    .unwrap();
     let schema = db.discover_schemas_metadata().unwrap().remove(0);
     let keys = vec![vec![Int(1), Int(2)], vec![Int(1), Int(3)]];
-    let report = inspect_row_provenance(&db, &schema, "SELECT p.label FROM pairs AS p ORDER BY p.b",
-        &[vec![Text("left".into())]], &keys, &["label".into()]).unwrap();
+    let report = inspect_row_provenance(
+        &db,
+        &schema,
+        "SELECT p.label FROM pairs AS p ORDER BY p.b",
+        &[vec![Text("left".into())]],
+        &keys,
+        &["label".into()],
+    )
+    .unwrap();
     assert_eq!(report.surfaced.len(), 1);
-    assert_eq!(report.surfaced[&keys[0]], CandidateObservation::Distinguished);
-    let report = inspect_row_provenance(&db, &schema, "SELECT COUNT(*) FROM pairs",
-        &[vec![Int(2)]], &keys, &[]).unwrap();
+    assert_eq!(
+        report.surfaced[&keys[0]],
+        CandidateObservation::Distinguished
+    );
+    let report = inspect_row_provenance(
+        &db,
+        &schema,
+        "SELECT COUNT(*) FROM pairs",
+        &[vec![Int(2)]],
+        &keys,
+        &[],
+    )
+    .unwrap();
     assert!(report.multiplicity_counted);
     let missing = vec![vec![Int(1), Int(5)]];
     for (sql, witnessed) in [
-        ("WITH c AS (SELECT * FROM pairs) SELECT label FROM c WHERE a=1 AND b=5", true),
+        (
+            "WITH c AS (SELECT * FROM pairs) SELECT label FROM c WHERE a=1 AND b=5",
+            true,
+        ),
         ("SELECT * FROM pairs WHERE b=9", false),
         ("SELECT * FROM pairs WHERE 1=0", false),
     ] {
         let report = inspect_row_provenance(&db, &schema, sql, &[], &missing, &[]).unwrap();
-        assert_eq!(report.missing_key_witnesses.contains(&missing[0]), witnessed);
+        assert_eq!(
+            report.missing_key_witnesses.contains(&missing[0]),
+            witnessed
+        );
     }
-    assert!(db.query_readonly("SELECT * FROM pairs WHERE b=5", Default::default(), None).unwrap().rows.is_empty());
+    assert!(db
+        .query_readonly("SELECT * FROM pairs WHERE b=5", Default::default(), None)
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn cte_alias_projection_preserves_grounding_and_sql_ties() {
+    use crate::{inspect_row_provenance_with_handles, reference_order_ranks, CandidateObservation};
+    use portia_core::SqlScalar::{Int, Text};
+    let db = crate::SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, crew TEXT, label TEXT);
+        INSERT INTO t VALUES(1,'east','same'), (2,'west','same'), (3,'west','other');",
+    )
+    .unwrap();
+    let schema = db.discover_schemas_metadata().unwrap().remove(0);
+    let keys = vec![vec![Int(1)], vec![Int(2)]];
+    let report = inspect_row_provenance_with_handles(&db,&schema,
+        "WITH items AS (SELECT * FROM t WHERE label='same') SELECT k FROM (SELECT crew AS k FROM items) ORDER BY k",
+        &[vec![Text("east".into())],vec![Text("west".into())]], &keys, &["crew".into()], &["label".into()]).unwrap();
+    assert_eq!(
+        report.projected_columns,
+        std::collections::BTreeSet::from(["crew".into()])
+    );
+    assert!(keys
+        .iter()
+        .all(|k| report.surfaced.get(k) == Some(&CandidateObservation::Distinguished)));
+    let constant = inspect_row_provenance_with_handles(
+        &db,
+        &schema,
+        "SELECT 1 FROM t WHERE label='same'",
+        &[vec![Int(1)], vec![Int(1)]],
+        &keys,
+        &["crew".into()],
+        &["label".into()],
+    )
+    .unwrap();
+    assert!(constant.surfaced.is_empty() && !constant.multiplicity_counted);
+    let grouped = inspect_row_provenance_with_handles(
+        &db,
+        &schema,
+        "SELECT label, COUNT(*) AS total FROM t WHERE label='same' GROUP BY label",
+        &[vec![Text("same".into()), Int(2)]],
+        &keys,
+        &[],
+        &["label".into()],
+    )
+    .unwrap();
+    assert!(grouped.multiplicity_counted);
+    assert_eq!(
+        reference_order_ranks(&db, "SELECT *, 1 FROM t ORDER BY 2 DESC").unwrap(),
+        [1, 1, 2]
+    );
+    assert_eq!(
+        reference_order_ranks(&db, "SELECT a, crew AS c FROM t ORDER BY c DESC").unwrap(),
+        [1, 1, 2]
+    );
 }

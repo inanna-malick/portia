@@ -46,7 +46,7 @@ pub fn run_subcommand(
 
     let mut session = init_headless_sql_worker_session(db, runtime)?;
     let ask_reply_str = session.ask_reply.as_deref();
-    let ask_cb = |widget: crate::driver::AskInteractionMode, q: &str| -> Result<String> {
+    let ask_cb = |widget: crate::driver::AskInteractionMode, q: &str| -> Result<portia_core::SessionInterruptReply> {
         let stdin = io::stdin();
         let mut lock = stdin.lock();
         read_interactive_ask_reply_from_reader_with_mode(&mut lock, q, ask_reply_str, &widget)

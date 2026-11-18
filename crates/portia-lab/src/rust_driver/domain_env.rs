@@ -131,7 +131,7 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
     }

@@ -199,7 +199,7 @@ for line in sys.stdin:
             "task",
             64,
             &mut events,
-            |_| Ok("ALLOW".into()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         )
         .unwrap_err();
         assert!(matches!(

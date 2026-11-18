@@ -21,6 +21,8 @@
 - **Single Stepping Trunk (`src/verifier.rs`):** Route any new verification entrypoints through `trace(...)` (preserving injected timer closures, `max_step_micros_budget` checks on accepted positives, `worst_step_micros` tracking across all cases, and `catch_unwind` safety).
 - **Kleene-`*` Over Bounded `{0, N}` Repetition in `.lark`:** `derivre` compiles `*` / `+` into cyclic `O(1)` DFAs, whereas large `{0, 4096}` counters unroll acyclic state chains and trigger `ParserTooComplex` or latency spikes.
 
+- The structured SQL result span uses `GrammarVerifier::verify_string_under_partition` in the native Qwen tokenizer property tests in `portia-sql`. Run the release profile to verify the mask latency budget.
+
 ## Verification
 
 ```bash

@@ -29,6 +29,8 @@
 - **Single Replay Formatter (`src/wire/replay.rs:55-88`):** Replay bytes must match live `RelayMachine` output byte-for-byte (including conditional plan newline separators). Any new `EpisodeSpanKind` must update both `spans.rs` (`to_lotl_chunk`) and `replay.rs`.
 - **Once-Per-Phase Grammar Mounting (`src/episode/relay_driver.rs:103-108`):** `grammar_mounted_for_phase` ensures a grammar spec is mounted once at the start of each relay phase; re-sending grammar specs mid-span resets `llguidance` matcher state in Python.
 
+- `resume_ask_reply`, environment callbacks and fast-forward replay take `SessionInterruptReply`. A terminal ask records a completed exchange and closes the task without an observation prefill.
+
 ## Verification
 
 ```bash

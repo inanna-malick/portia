@@ -19,17 +19,16 @@ use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDr
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-fn validate_ask_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> anyhow::Result<String> {
+fn validate_ask_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> anyhow::Result<portia_core::SessionInterruptReply> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Empty reply to interactive prompt");
     }
     match mode {
         AskInteractionMode::WriteSqlConfirm { .. } => {
-            let _ = WriteConfirmReply::parse(trimmed)?;
-            Ok(trimmed.to_string())
+            Ok(WriteConfirmReply::parse(trimmed)?.into())
         }
-        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed),
+        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed).map(portia_core::SessionInterruptReply::ClarifyAnswer),
     }
 }
 
@@ -40,7 +39,7 @@ fn await_ui_ask_reply(
     canned_ask_reply: Option<&str>,
     event_tx: &mpsc::UnboundedSender<WorkerToUiEvent>,
     cancel: &TurnCancelSignal,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<portia_core::SessionInterruptReply> {
     if let Some(ans) = canned_ask_reply {
         return validate_ask_reply_for_mode(&ask_mode, ans);
     }

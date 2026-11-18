@@ -28,9 +28,9 @@ fn extract_dml_target_from_table_factor(
     dialect: SqlDialectKind,
 ) -> Result<Option<QualifiedTableRef>, SqlBindError> {
     match factor {
-        TableFactor::Table { name, .. } => {
-            Ok(Some(QualifiedTableRef::from_object_name_checked(name, dialect)?))
-        }
+        TableFactor::Table { name, .. } => Ok(Some(QualifiedTableRef::from_object_name_checked(
+            name, dialect,
+        )?)),
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => extract_dml_target_from_table_factor(&table_with_joins.relation, dialect),
@@ -110,10 +110,8 @@ pub(super) fn bind_insert_ast(
     ins: &Insert,
     dialect: SqlDialectKind,
     schemas: Option<&[TableSchema]>,
+    with: Option<&sqlparser::ast::With>,
 ) -> Result<BoundWriteStatement, SqlBindError> {
-    if insert_has_destructive_conflict_clause(ins) {
-        return Err(SqlBindError::DestructiveUpsert);
-    }
     let target = QualifiedTableRef::from_object_name_checked(&ins.table_name, dialect)?;
     let target_tbl = TableName::from_object_name_leaf(&ins.table_name, dialect);
 
@@ -140,12 +138,25 @@ pub(super) fn bind_insert_ast(
         }
     }
 
-    let explicit_columns: BTreeSet<_> = ins.columns.iter().map(|col| normalize_column_ident(col, dialect)).collect();
-    let mut column_refs: BTreeSet<_> = explicit_columns.iter().map(|col| (target_tbl.clone(), Some(col.clone()))).collect();
+    let explicit_columns: BTreeSet<_> = ins
+        .columns
+        .iter()
+        .map(|col| normalize_column_ident(col, dialect))
+        .collect();
+    let mut column_refs: BTreeSet<_> = explicit_columns
+        .iter()
+        .map(|col| (target_tbl.clone(), Some(col.clone())))
+        .collect();
     let mut referenced_tables = BTreeSet::from([target_tbl.clone()]);
     if let Some(source) = &ins.source {
         let mut binder = QueryBinder::new(dialect, schemas);
-        let empty_ctes = BTreeMap::new();
+        let empty_ctes = binder.bind_ctes(
+            with,
+            ScopeEnv {
+                ctes: &BTreeMap::new(),
+                outer_scope: &[],
+            },
+        )?;
         let (src_acc, (_, src_arity)) = binder.bind_query_scoped_with_proj(
             source,
             ScopeEnv {
@@ -168,7 +179,11 @@ pub(super) fn bind_insert_ast(
     Ok(BoundWriteStatement {
         target,
         op: SqlWriteOp::Insert,
-        insert_columns: Some(super::InsertColumnCheck { target_table: target_tbl, explicit_columns, has_destructive_conflict_clause: insert_has_destructive_conflict_clause(ins) }),
+        insert_columns: Some(super::InsertColumnCheck {
+            target_table: target_tbl,
+            explicit_columns,
+            has_destructive_conflict_clause: insert_has_destructive_conflict_clause(ins),
+        }),
         column_refs,
         scope_probe: WriteScopeProbe::InsertNoPrecheck,
         referenced_tables,
@@ -182,6 +197,7 @@ pub(super) fn bind_update_ast(
     selection: Option<&Expr>,
     dialect: SqlDialectKind,
     schemas: Option<&[TableSchema]>,
+    with: Option<&sqlparser::ast::With>,
 ) -> Result<BoundWriteStatement, SqlBindError> {
     let target = extract_dml_target_from_table_factor(&table.relation, dialect)?
         .ok_or_else(|| SqlBindError::InvalidDmlTarget("missing UPDATE target table".to_string()))?;
@@ -200,7 +216,13 @@ pub(super) fn bind_update_ast(
     };
 
     let mut binder = QueryBinder::new(dialect, schemas);
-    let empty_ctes = BTreeMap::new();
+    let empty_ctes = binder.bind_ctes(
+        with,
+        ScopeEnv {
+            ctes: &BTreeMap::new(),
+            outer_scope: &[],
+        },
+    )?;
     let empty_env = ScopeEnv {
         ctes: &empty_ctes,
         outer_scope: &[],
@@ -208,11 +230,8 @@ pub(super) fn bind_update_ast(
     let mut acc = QueryScopeAcc::default();
     let mut in_scope = Vec::new();
 
-    binder.bind_table_factor(&table.relation, empty_env, &mut in_scope, &mut acc)?;
+    binder.bind_table_with_joins(table, empty_env, &mut in_scope, &mut acc)?;
     let target_sc = in_scope.first().and_then(|(_, rel)| rel.physical_schema());
-    for join in &table.joins {
-        binder.bind_table_factor(&join.relation, empty_env, &mut in_scope, &mut acc)?;
-    }
     if let Some(from_twj) = from {
         binder.bind_table_with_joins(from_twj, empty_env, &mut in_scope, &mut acc)?;
     }
@@ -236,31 +255,62 @@ pub(super) fn bind_update_ast(
             match &assign.target {
                 AssignmentTarget::ColumnName(obj_name) => {
                     ensure_object_name_not_unquoted_reserved(obj_name, dialect, "SET")?;
-                    validate_set_target_qualifier(obj_name, &target_tbl, target_alias.as_ref(), dialect)?;
+                    validate_set_target_qualifier(
+                        obj_name,
+                        &target_tbl,
+                        target_alias.as_ref(),
+                        dialect,
+                    )?;
                     if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
-                        check_dml_column_ident(leaf, sc, dialect, &mut seen_set_cols, "SET clause")?;
+                        check_dml_column_ident(
+                            leaf,
+                            sc,
+                            dialect,
+                            &mut seen_set_cols,
+                            "SET clause",
+                        )?;
                     }
                 }
                 AssignmentTarget::Tuple(objs) => {
                     for o in objs {
                         ensure_object_name_not_unquoted_reserved(o, dialect, "SET")?;
-                        validate_set_target_qualifier(o, &target_tbl, target_alias.as_ref(), dialect)?;
+                        validate_set_target_qualifier(
+                            o,
+                            &target_tbl,
+                            target_alias.as_ref(),
+                            dialect,
+                        )?;
                         if let Some(leaf) = ast_object_name_leaf_ident(o) {
-                            check_dml_column_ident(leaf, sc, dialect, &mut seen_set_cols, "SET clause")?;
+                            check_dml_column_ident(
+                                leaf,
+                                sc,
+                                dialect,
+                                &mut seen_set_cols,
+                                "SET clause",
+                            )?;
                         }
                     }
                 }
             }
             binder.bind_expr(&assign.value, "SET", col_chk, upd_env, &mut acc)?;
         }
-        acc.column_refs.extend(seen_set_cols.into_iter().map(|col| (target_tbl.clone(), Some(col))));
+        acc.column_refs.extend(
+            seen_set_cols
+                .into_iter()
+                .map(|col| (target_tbl.clone(), Some(col))),
+        );
         if let Some(sel) = selection {
             binder.bind_expr(sel, "WHERE", col_chk, upd_env, &mut acc)?;
         }
     } else {
         for assign in assignments {
             if let AssignmentTarget::ColumnName(obj_name) = &assign.target {
-                validate_set_target_qualifier(obj_name, &target_tbl, target_alias.as_ref(), dialect)?;
+                validate_set_target_qualifier(
+                    obj_name,
+                    &target_tbl,
+                    target_alias.as_ref(),
+                    dialect,
+                )?;
             }
             binder.bind_expr(&assign.value, "SET", None, empty_env, &mut acc)?;
         }
@@ -284,6 +334,7 @@ pub(super) fn bind_delete_ast(
     del: &Delete,
     dialect: SqlDialectKind,
     schemas: Option<&[TableSchema]>,
+    with: Option<&sqlparser::ast::With>,
 ) -> Result<BoundWriteStatement, SqlBindError> {
     let mut target_set = BTreeSet::new();
     for obj in &del.tables {
@@ -323,7 +374,13 @@ pub(super) fn bind_delete_ast(
     };
 
     let mut binder = QueryBinder::new(dialect, schemas);
-    let empty_ctes = BTreeMap::new();
+    let empty_ctes = binder.bind_ctes(
+        with,
+        ScopeEnv {
+            ctes: &BTreeMap::new(),
+            outer_scope: &[],
+        },
+    )?;
     let empty_env = ScopeEnv {
         ctes: &empty_ctes,
         outer_scope: &[],
