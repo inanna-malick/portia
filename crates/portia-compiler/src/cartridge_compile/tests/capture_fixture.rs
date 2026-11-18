@@ -187,6 +187,8 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
         mode_target_vectors: None,
         required_payload_modes: Mode::ALL.to_vec(),
         capture_row_banks: row_banks,
+        row_trajectory_ids: Vec::new(),
+        lowered_circuit_plan: None,
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
         checkpoint_revision: None,
         base_intermediate_size: Some(base_inter),

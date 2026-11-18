@@ -324,6 +324,14 @@ pub(crate) fn solve_unipolar_with_sibling_subcones(
         let row_vec = sib_bf16.row(s).to_vec();
         if gs <= neg_bound + 0.08 {
             sep_rows.push(row_vec);
+        } else if gs <= -4.20 {
+            // Already below the `[-3.5, -0.35]` SiLU negative trough (`SiLU(-4.2) = -0.062`):
+            // keep inside `[neg_bound - 0.5, -4.15]` instead of yanking up to `+0.14`.
+            let lo = neg_bound - 0.50;
+            let hi = -4.15;
+            ov_gate_rows.push(row_vec);
+            ov_gate_targets.push(0.5 * (lo + hi));
+            ov_gate_bands.push(0.5 * (hi - lo));
         } else if gs <= 0.15 {
             ov_gate_rows.push(row_vec);
             ov_gate_targets.push(0.14);

@@ -22,7 +22,7 @@ use portia_nursery::nursery_scenario::{
     AppType, DomainSkin, ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage,
     ScenarioWipeoutDiagnosis,
 };
-use portia_nursery::procedural_sql::parse_scale_band_flexible;
+use portia_nursery::procedural_sql::{parse_scale_band_flexible, NurseryAct, XHardFlavor};
 use portia_nursery::roguelite_lattice::RogueliteStressVector;
 use portia_runtime::StdioQwenWorkerClient;
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,90 @@ pub const fn format_scale_band_cli_slug(band: BiasedScaleBand) -> &'static str {
         BiasedScaleBand::DeepDungeon => "deep-dungeon",
         BiasedScaleBand::ExtremeBossFloor => "boss-floor",
     }
+}
+
+/// 3-Act Roguelite curriculum filter for `portia-lab nursery --act <ACT>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NurseryActFilter {
+    Early,
+    Main,
+    XHard,
+    XHardEnterprise,
+    XHardDungeon,
+    ThreeAct,
+}
+
+impl NurseryActFilter {
+    #[must_use]
+    pub const fn as_cli_slug(self) -> &'static str {
+        match self {
+            Self::Early => "early",
+            Self::Main => "main",
+            Self::XHard => "xhard",
+            Self::XHardEnterprise => "xhard-enterprise",
+            Self::XHardDungeon => "xhard-dungeon",
+            Self::ThreeAct => "three-act",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches_act(self, act: NurseryAct) -> bool {
+        match self {
+            Self::Early => matches!(act, NurseryAct::EarlyGame),
+            Self::Main => matches!(act, NurseryAct::MainGame),
+            Self::XHard => matches!(act, NurseryAct::XHard(_)),
+            Self::XHardEnterprise => {
+                matches!(act, NurseryAct::XHard(XHardFlavor::CursedEnterprise))
+            }
+            Self::XHardDungeon => {
+                matches!(act, NurseryAct::XHard(XHardFlavor::MechanicalDungeon))
+            }
+            Self::ThreeAct => true,
+        }
+    }
+}
+
+impl std::fmt::Display for NurseryActFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_cli_slug())
+    }
+}
+
+impl FromStr for NurseryActFilter {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "early" | "early-game" | "early_game" => Ok(Self::Early),
+            "main" | "main-game" | "main_game" => Ok(Self::Main),
+            "xhard" | "x-hard" => Ok(Self::XHard),
+            "xhard-enterprise"
+            | "xhard_enterprise"
+            | "xhard-cursed-enterprise"
+            | "xhard_cursed_enterprise"
+            | "cursed-enterprise"
+            | "cursed_enterprise" => Ok(Self::XHardEnterprise),
+            "xhard-dungeon"
+            | "xhard_dungeon"
+            | "xhard-mechanical-dungeon"
+            | "xhard_mechanical_dungeon"
+            | "mechanical-dungeon"
+            | "mechanical_dungeon" => Ok(Self::XHardDungeon),
+            "three-act" | "three_act" | "all-acts" | "all_acts" => Ok(Self::ThreeAct),
+            other => bail!(
+                "unrecognized --act {other:?}; expected `early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, or `three-act` (`all-acts`)"
+            ),
+        }
+    }
+}
+
+/// Parse optional `--act <ACT>` CLI argument.
+pub fn parse_nursery_act_filter(raw: Option<&str>) -> Result<Option<NurseryActFilter>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    s.parse::<NurseryActFilter>().map(Some)
 }
 
 /// Single harvested divergence counterexample for `RustAstHylo` coordinate runs.

@@ -1,5 +1,5 @@
 //! Obligation assembly (`OrientTrunk` + `ModePayload` + `ModePayload(Write)` DML verb-starter
-//! contrast + `payload_read_explicit_proj` + `ModePlan`) for [`super::run_oracle_capture_harvest`].
+//! contrast + `ModePlan`) for [`super::run_oracle_capture_harvest`].
 
 use super::harvester::{
     activation_key, distinct_rows, distinct_suppression_rows, OnPolicyOracleHarvester,
@@ -13,19 +13,6 @@ use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
 use portia_runtime::CaptureBoundary;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Qwen3.5 non-wildcard `SELECT` projection starter token IDs (`COUNT`, `SUM`, `AVG`, `MIN`,
-/// `MAX`, `DISTINCT`, `TOTAL`, `COALESCE`) that must never be placed in `suppress_token_ids`
-/// of `payload_read_explicit_proj` (`CaptureBoundary::AfterSelect`).
-pub(in crate::nursery_cmd) const NON_WILDCARD_SELECT_STARTER_TOKEN_IDS: &[u32] = &[
-    23241, 36882, 1698, // " COUNT", "COUNT", " count"
-    29732, 26490, 2542, // " SUM", "SUM", " sum"
-    68033, // " AVG"
-    16211, 15932, // " MIN", "MIN"
-    8075, 10272, // " MAX", "MAX"
-    57088, 12103, // " DISTINCT", " distinct"
-    45393, 7057, // " TOTAL", " CO" (" COALESCE")
-];
 
 pub(super) struct AssembledOracleObligations {
     pub(super) obligations: Vec<PipeSlotObligationSpec>,
@@ -102,9 +89,9 @@ pub(super) fn assemble_oracle_obligations(
             negative_prompt_indices: neg_idx,
             background_prompt_indices: router_bg.clone(),
             v_target: Vec::new(),
-            theta_rad: 0.65,
-            gate_target: 3.5,
-            gate_neg_target: -8.5,
+            theta_rad: 0.72,
+            gate_target: 4.2,
+            gate_neg_target: -8.3,
             expected_mode: Some(mode),
         });
     }
@@ -157,21 +144,6 @@ pub(super) fn assemble_oracle_obligations(
         *slot_offset += 2;
     }
 
-    if !harvester.read_after_select_rows.is_empty() {
-        append_read_explicit_proj_obligation(
-            harvester,
-            resolved_layer,
-            base_intermediate_size,
-            widened_slots,
-            payload_slot_base,
-            &mut next_slot_by_mode,
-            &mut payload_tokens,
-            &mut payload_positive_counts,
-            &mut distinct_payload_positives,
-            &mut obligations,
-        )?;
-    }
-
     append_mode_plan_obligations(
         harvester,
         resolved_layer,
@@ -219,82 +191,6 @@ fn build_payload_suppress_tokens(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_read_explicit_proj_obligation(
-    harvester: &OnPolicyOracleHarvester<'_>,
-    resolved_layer: usize,
-    base_intermediate_size: usize,
-    widened_slots: usize,
-    payload_slot_base: usize,
-    next_slot_by_mode: &mut BTreeMap<Mode, usize>,
-    payload_tokens: &mut BTreeSet<u32>,
-    payload_positive_counts: &mut BTreeMap<String, usize>,
-    distinct_payload_positives: &mut usize,
-    obligations: &mut Vec<PipeSlotObligationSpec>,
-) -> Result<()> {
-    let obligation_id = "payload_read_explicit_proj".to_string();
-    let captured: BTreeSet<usize> = harvester
-        .read_after_select_rows
-        .iter()
-        .map(|(idx, _, _)| *idx)
-        .collect();
-    let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
-    *distinct_payload_positives += distinct.len();
-    let pos_keys: BTreeSet<Vec<u64>> = distinct
-        .iter()
-        .map(|i| activation_key(&harvester.pre_rows[*i]))
-        .collect();
-    let promote: Vec<u32> = harvester
-        .read_after_select_rows
-        .iter()
-        .map(|(_, t, _)| *t)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let promote_set: BTreeSet<u32> = promote.iter().copied().collect();
-    let suppress: Vec<u32> = harvester
-        .read_after_select_rows
-        .iter()
-        .map(|(_, _, c)| *c)
-        .filter(|c| !promote_set.contains(c) && !NON_WILDCARD_SELECT_STARTER_TOKEN_IDS.contains(c))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    payload_tokens.extend(&promote);
-    payload_tokens.extend(&suppress);
-    let slot_offset = next_slot_by_mode.entry(Mode::Read).or_insert(payload_slot_base);
-    if *slot_offset + 2 > widened_slots {
-        bail!("payload_read_explicit_proj exceeds widened slot capacity");
-    }
-    payload_positive_counts.insert(obligation_id.clone(), captured.len());
-    obligations.push(PipeSlotObligationSpec {
-        organ: None,
-        readout_contrast: Some(TokenReadoutContrastSpec {
-            promote_token_ids: promote.into_iter().map(TokenId::new).collect(),
-            suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
-            suppress_weight: 0.6,
-        }),
-        obligation_id,
-        mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePayload(Mode::Read))),
-        layer: LayerIndex::new(resolved_layer),
-        slots: SlotRange::pair(base_intermediate_size + *slot_offset),
-        positive_prompt_indices: distinct,
-        negative_prompt_indices: distinct_suppression_rows(
-            &harvester.pre_rows,
-            harvester.payload_scope_rows[&Mode::Read].iter().copied(),
-            &pos_keys,
-        ),
-        background_prompt_indices: Vec::new(),
-        v_target: Vec::new(),
-        theta_rad: 0.35,
-        gate_target: 3.5,
-        gate_neg_target: -8.5,
-        expected_mode: Some(Mode::Read),
-    });
-    *slot_offset += 2;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn append_mode_plan_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     resolved_layer: usize,
@@ -306,6 +202,69 @@ fn append_mode_plan_obligations(
     distinct_payload_positives: &mut usize,
     obligations: &mut Vec<PipeSlotObligationSpec>,
 ) -> Result<()> {
+    let mut next_plan_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
+
+    if !harvester.plan_probe_post_catalog_pos.is_empty()
+        && !harvester.plan_probe_post_catalog_neg.is_empty()
+    {
+        let pos_distinct = distinct_rows(
+            &harvester.pre_rows,
+            harvester.plan_probe_post_catalog_pos.iter().copied(),
+        );
+        let pos_keys: BTreeSet<Vec<u64>> = pos_distinct
+            .iter()
+            .map(|i| activation_key(&harvester.pre_rows[*i]))
+            .collect();
+        let neg_distinct = distinct_suppression_rows(
+            &harvester.pre_rows,
+            harvester.plan_probe_post_catalog_neg.iter().copied(),
+            &pos_keys,
+        );
+        if !pos_distinct.is_empty() && !neg_distinct.is_empty() {
+            let slot_off = next_plan_slot_by_mode
+                .entry(Mode::Probe)
+                .or_insert(payload_slot_base);
+            if *slot_off + 2 > widened_slots {
+                bail!("ModePlan(Probe) post-catalog obligation exceeds widened slot capacity");
+            }
+            payload_tokens.extend([9437_u32, 4109, 353]);
+            let ob_id = "plan_probe_post_catalog_in_9437".to_string();
+            payload_positive_counts.insert(
+                ob_id.clone(),
+                harvester.plan_probe_post_catalog_pos.len(),
+            );
+            *distinct_payload_positives += pos_distinct.len();
+            obligations.push(PipeSlotObligationSpec {
+                organ: None,
+                readout_contrast: Some(TokenReadoutContrastSpec {
+                    promote_token_ids: vec![TokenId::new(9437)],
+                    suppress_token_ids: vec![TokenId::new(4109), TokenId::new(353)],
+                    suppress_weight: 0.85,
+                }),
+                obligation_id: ob_id,
+                mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePlan(
+                    Mode::Probe,
+                ))),
+                layer: LayerIndex::new(resolved_layer),
+                slots: SlotRange::pair(base_intermediate_size + *slot_off),
+                positive_prompt_indices: pos_distinct,
+                negative_prompt_indices: neg_distinct,
+                background_prompt_indices: Vec::new(),
+                v_target: Vec::new(),
+                theta_rad: 0.40,
+                gate_target: 3.8,
+                gate_neg_target: -8.5,
+                expected_mode: Some(Mode::Probe),
+            });
+            *slot_off += 2;
+        }
+    }
+
+    // Ensure Period-Unblending Diode & Step-0 Induction-Ledge contrast unembeddings
+    // (`' '`, `' I'`, `' The'`, `' Since'`, `' This'`, `' From'`, `' Now'`, `' Ins'`)
+    // are always present in `compiler_weight_geometry.named_token_unembeddings`!
+    payload_tokens.extend([220_u32, 353, 561, 1061, 4543, 5369, 8439, 9437, TOKEN_NEWLINE]);
+
     for mode in Mode::ALL {
         let Some(rows) = harvester.plan_positive_rows.get(&mode) else {
             continue;
@@ -324,13 +283,16 @@ fn append_mode_plan_obligations(
         let suppress: Vec<u32> = rows
             .iter()
             .map(|(_, c)| *c)
-            .filter(|&c| c != TOKEN_NEWLINE)
+            .filter(|&c| !matches!(c, TOKEN_NEWLINE | 271 | 695))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         payload_tokens.insert(TOKEN_NEWLINE);
         payload_tokens.extend(&suppress);
-        if payload_slot_base + 2 > widened_slots {
+        let slot_off = next_plan_slot_by_mode
+            .entry(mode)
+            .or_insert(payload_slot_base);
+        if *slot_off + 2 > widened_slots {
             bail!("ModePlan({mode:?}) obligation exceeds widened slot capacity");
         }
         payload_positive_counts.insert(obligation_id.clone(), captured.len());
@@ -344,7 +306,7 @@ fn append_mode_plan_obligations(
             obligation_id,
             mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode))),
             layer: LayerIndex::new(resolved_layer),
-            slots: SlotRange::pair(base_intermediate_size + payload_slot_base),
+            slots: SlotRange::pair(base_intermediate_size + *slot_off),
             positive_prompt_indices: distinct,
             negative_prompt_indices: distinct_suppression_rows(
                 &harvester.pre_rows,
@@ -358,6 +320,7 @@ fn append_mode_plan_obligations(
             gate_neg_target: -8.5,
             expected_mode: Some(mode),
         });
+        *slot_off += 2;
     }
     Ok(())
 }

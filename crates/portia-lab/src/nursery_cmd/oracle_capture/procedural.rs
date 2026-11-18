@@ -6,22 +6,21 @@ use super::harvester::{
     OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus_for_band, ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree,
-    StepDriverEffect, StepHarvestRole,
+    build_calibration_corpus_for_band, build_calibration_corpus_v2, ReferenceTurnStep,
+    ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole, WorldPartition,
 };
 use portia_runtime::format_lotl_user_prompt_envelope;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use std::sync::Arc;
 
-/// Number of procedural branch nodes grouped into one worker-pool shard.
-const NODES_PER_HARVEST_SHARD: usize = 4;
-
-/// Canonical procedural calibration shard (`episode_index` + contiguous node slice).
+/// Canonical procedural calibration shard (`1` entire `ScenarioBranchTree` in exact `0..node_count`
+/// order so sibling `SHOW TABLES -> DESCRIBE` prefixes share KV cache slots on the same worker
+/// with zero `--jobs 1` vs `--jobs N` `bf16` chunk drift).
 #[derive(Clone)]
 pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
     pub(in crate::nursery_cmd) tree: Arc<ScenarioBranchTree>,
@@ -32,29 +31,55 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
     scale_band: Option<BiasedScaleBand>,
     episodes: usize,
     seed: u64,
+    load_bank_trees: Option<&[ScenarioBranchTree]>,
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
+    blind_schema: bool,
 ) -> Result<(Vec<ProceduralHarvestWorkUnit>, usize, usize)> {
-    let trees = build_calibration_corpus_for_band(scale_band, episodes.max(1), seed);
+    let trees: Vec<ScenarioBranchTree> = if let Some(bank_trees) = load_bank_trees {
+        ensure!(
+            !bank_trees.is_empty() && bank_trees.len() <= super::MAX_ORACLE_TRAIN_EPISODES,
+            "loaded calibration bank must have 1..={} trees (got {})",
+            super::MAX_ORACLE_TRAIN_EPISODES,
+            bank_trees.len()
+        );
+        for t in bank_trees {
+            ensure!(
+                t.world.spec.partition == WorldPartition::CalibrationTrain,
+                "oracle_capture requires WorldPartition::CalibrationTrain trees, got {:?} on {}",
+                t.world.spec.partition,
+                t.tree_id
+            );
+        }
+        bank_trees.to_vec()
+    } else {
+        let visibility = blind_schema.then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
+        let base_trees = match scale_band {
+            None => build_calibration_corpus_v2(episodes.max(1), seed, visibility),
+            Some(band) => build_calibration_corpus_for_band(Some(band), episodes.max(1), seed, visibility),
+        };
+        let mut out = Vec::with_capacity(base_trees.len());
+        for base_tree in base_trees {
+            let tree = if let Some(rw) = rewriter {
+                rewrite_scenario_branch_tree(&base_tree, None, rw, luna_concurrency)?.0
+            } else {
+                base_tree
+            };
+            out.push(tree);
+        }
+        out
+    };
+
     let train_episodes = trees.len();
     let mut total_nodes = 0usize;
-    let mut units = Vec::new();
-    for base_tree in trees {
-        let tree = if let Some(rw) = rewriter {
-            rewrite_scenario_branch_tree(&base_tree, None, rw, luna_concurrency)?.0
-        } else {
-            base_tree
-        };
+    let mut units = Vec::with_capacity(train_episodes);
+    for tree in trees {
         let node_count = tree.nodes.len();
         total_nodes += node_count;
-        let shared = Arc::new(tree);
-        let all_ids: Vec<usize> = (0..node_count).collect();
-        for chunk in all_ids.chunks(NODES_PER_HARVEST_SHARD) {
-            units.push(ProceduralHarvestWorkUnit {
-                tree: Arc::clone(&shared),
-                node_ids: chunk.to_vec(),
-            });
-        }
+        units.push(ProceduralHarvestWorkUnit {
+            tree: Arc::new(tree),
+            node_ids: (0..node_count).collect(),
+        });
     }
     Ok((units, train_episodes, total_nodes))
 }
@@ -150,7 +175,7 @@ fn fast_forward_node_on_driver(
     if wave_idx > 0 {
         driver.begin_new_task();
     }
-    driver.set_read_only(node.read_only)?;
+    driver.set_read_only(node.is_read_only())?;
     wire.push_str(&format_lotl_user_prompt_envelope(&node.user_prompt));
 
     for step in &node.reference_steps {
@@ -158,7 +183,7 @@ fn fast_forward_node_on_driver(
         if !legal.as_slice().contains(&step.mode) {
             bail!(
                 "ancestor node {} step {:?} illegal on driver (legal={legal:?})",
-                node.node_id,
+                node.node_id(),
                 step.mode
             );
         }
@@ -194,6 +219,7 @@ pub(super) fn harvest_single_procedural_node(
     tree: &ScenarioBranchTree,
     node_id: usize,
 ) -> Result<()> {
+    harvester.active_trajectory_id = tree.episode_index as u32;
     let lineage = tree.lineage_to(node_id);
     let Some((&target, ancestors)) = lineage.split_last() else {
         bail!("node_id {node_id} missing from calibration tree {}", tree.tree_id);
@@ -212,16 +238,16 @@ pub(super) fn harvest_single_procedural_node(
     if !ancestors.is_empty() {
         driver.begin_new_task();
     }
-    driver.set_read_only(target.read_only)?;
+    let target_nid = target.node_id();
+    driver.set_read_only(target.is_read_only())?;
     wire.push_str(&format_lotl_user_prompt_envelope(&target.user_prompt));
 
     for step in &target.reference_steps {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
-                "calibration tree {} node {} ({}) step {:?} illegal (legal={legal:?}) on {:?}",
+                "calibration tree {} node {target_nid} ({}) step {:?} illegal (legal={legal:?}) on {:?}",
                 tree.tree_id,
-                target.node_id,
                 target.task_kind.slug(),
                 step.mode,
                 step.payload
@@ -231,18 +257,17 @@ pub(super) fn harvest_single_procedural_node(
             StepHarvestRole::Harvest(rule) => {
                 if rule.expected_mode() != step.mode {
                     bail!(
-                        "rule {rule} expected mode {:?}, got {:?} on node {}",
+                        "rule {rule} expected mode {:?}, got {:?} on node {target_nid}",
                         rule.expected_mode(),
                         step.mode,
-                        target.node_id
                     );
                 }
                 let (turn_wire, _) = harvester
                     .capture_rule_turn(&wire, *rule, &step.payload)
                     .with_context(|| {
                         format!(
-                            "capture_rule_turn failed on {} node {} ({rule})",
-                            tree.tree_id, target.node_id
+                            "capture_rule_turn failed on {} node {target_nid} ({rule})",
+                            tree.tree_id
                         )
                     })?;
                 wire = apply_driver_effect(&mut driver, step, turn_wire)?;

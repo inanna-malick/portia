@@ -21,13 +21,17 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct HarvesterShard {
     turn_counter: usize,
+    aux_pre_rows: Vec<Vec<f64>>,
+    aux_res_rows: Vec<Vec<f64>>,
     pre_rows: Vec<Vec<f64>>,
     res_rows: Vec<Vec<f64>>,
+    row_trajectory_ids: Vec<u32>,
     groups: BTreeMap<OracleRule, Vec<usize>>,
     plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
+    plan_probe_post_catalog_pos: Vec<usize>,
+    plan_probe_post_catalog_neg: Vec<usize>,
     payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
-    read_after_select_rows: Vec<(usize, u32, u32)>,
     payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     row_banks: Vec<WireBankKey>,
     router_background_rows: Vec<usize>,
@@ -36,28 +40,36 @@ pub(super) struct HarvesterShard {
 pub(super) fn execute_work_unit_into_shard(
     worker: &mut StdioQwenWorkerClient,
     unit: &ProceduralHarvestWorkUnit,
+    aux_layer: Option<usize>,
     resolved_layer: usize,
     expected_hidden_dim: usize,
     max_plan_tokens: usize,
 ) -> Result<HarvesterShard> {
-    let mut harvester = OnPolicyOracleHarvester::new(
+    let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
         worker,
+        aux_layer,
         resolved_layer,
         expected_hidden_dim,
         max_plan_tokens,
     );
+    harvester.reset_world_prefix_cache()?;
     for &node_id in &unit.node_ids {
         harvest_single_procedural_node(&mut harvester, &unit.tree, node_id)?;
     }
+    let _ = harvester.reset_world_prefix_cache();
     Ok(HarvesterShard {
         turn_counter: harvester.turn_counter,
+        aux_pre_rows: harvester.aux_pre_rows,
+        aux_res_rows: harvester.aux_res_rows,
         pre_rows: harvester.pre_rows,
         res_rows: harvester.res_rows,
+        row_trajectory_ids: harvester.row_trajectory_ids,
         groups: harvester.groups,
         plan_positive_rows: harvester.plan_positive_rows,
         plan_scope_rows: harvester.plan_scope_rows,
+        plan_probe_post_catalog_pos: harvester.plan_probe_post_catalog_pos,
+        plan_probe_post_catalog_neg: harvester.plan_probe_post_catalog_neg,
         payload_groups: harvester.payload_groups,
-        read_after_select_rows: harvester.read_after_select_rows,
         payload_scope_rows: harvester.payload_scope_rows,
         row_banks: harvester.row_banks,
         router_background_rows: harvester.router_background_rows,
@@ -71,8 +83,11 @@ pub(super) fn merge_shards_in_canonical_order(
     for shard in shards {
         let base = target.pre_rows.len();
         target.turn_counter += shard.turn_counter;
+        target.aux_pre_rows.extend(shard.aux_pre_rows);
+        target.aux_res_rows.extend(shard.aux_res_rows);
         target.pre_rows.extend(shard.pre_rows);
         target.res_rows.extend(shard.res_rows);
+        target.row_trajectory_ids.extend(shard.row_trajectory_ids);
         target.row_banks.extend(shard.row_banks);
         for (rule, idxs) in shard.groups {
             target
@@ -95,6 +110,18 @@ pub(super) fn merge_shards_in_canonical_order(
                 .or_default()
                 .extend(set.into_iter().map(|i| base + i));
         }
+        target.plan_probe_post_catalog_pos.extend(
+            shard
+                .plan_probe_post_catalog_pos
+                .into_iter()
+                .map(|i| base + i),
+        );
+        target.plan_probe_post_catalog_neg.extend(
+            shard
+                .plan_probe_post_catalog_neg
+                .into_iter()
+                .map(|i| base + i),
+        );
         for (key, rows) in shard.payload_groups {
             target
                 .payload_groups
@@ -102,12 +129,6 @@ pub(super) fn merge_shards_in_canonical_order(
                 .or_default()
                 .extend(rows.into_iter().map(|(i, c)| (base + i, c)));
         }
-        target.read_after_select_rows.extend(
-            shard
-                .read_after_select_rows
-                .into_iter()
-                .map(|(i, t, c)| (base + i, t, c)),
-        );
         for (mode, set) in shard.payload_scope_rows {
             target
                 .payload_scope_rows
@@ -129,19 +150,25 @@ pub fn run_oracle_capture_harvest_with_factory<F>(
 where
     F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
 {
-    if config.episodes == 0 || config.episodes > super::MAX_ORACLE_TRAIN_EPISODES {
+    let effective_episodes = config
+        .load_bank_trees
+        .as_ref()
+        .map_or(config.episodes, Vec::len);
+    if effective_episodes == 0 || effective_episodes > super::MAX_ORACLE_TRAIN_EPISODES {
         anyhow::bail!(
             "--oracle-capture-out requires --episodes in 1..={} (got {})",
             super::MAX_ORACLE_TRAIN_EPISODES,
-            config.episodes
+            effective_episodes
         );
     }
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
         config.scale_band,
         config.episodes,
         config.seed,
+        config.load_bank_trees.as_deref(),
         config.rewriter.as_ref(),
         config.luna_concurrency,
+        config.blind_schema,
     )?;
     let worker_count = config.jobs.max(1).min(units.len().max(1));
     if worker_count <= 1 {
@@ -162,7 +189,7 @@ where
     let indexed_units: Vec<(usize, ProceduralHarvestWorkUnit)> =
         units.into_iter().enumerate().collect();
 
-    let (setup, ordered_shards, mut combine_worker) = run_on_lab_runtime(async move {
+    let (setup, ordered_shards) = run_on_lab_runtime(async move {
         let workers = prewarm_workers(worker_count, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
@@ -171,28 +198,28 @@ where
             .ok_or_else(|| anyhow!("parallel oracle capture pre-warmed zero workers"))?
             .1;
         let setup = super::prepare_harvest_geometry(anchor_ref, &cfg_snapshot)?;
-        let (layer, hidden_dim, max_plan) = (
+        let (aux_l, layer, hidden_dim, max_plan) = (
+            setup.aux_layer,
             setup.resolved_layer,
             setup.expected_hidden_dim,
             cfg_snapshot.max_plan_tokens,
         );
 
-        let (shards, mut returned) =
+        let (shards, returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                execute_work_unit_into_shard(worker, &unit, layer, hidden_dim, max_plan)
+                execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan)
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
 
-        let (_, anchor_worker) = returned
-            .drain(..1)
-            .next()
-            .ok_or_else(|| anyhow!("parallel oracle capture worker pool returned empty"))?;
-        Ok((setup, shards, anchor_worker))
+        // Drop all Python worker processes immediately so their host RSS and GPU allocations are
+        // reclaimed before merging shards, extracting checkpoint geometry, and streaming `.safetensors`.
+        drop(returned);
+        Ok((setup, shards))
     })?;
 
-    let mut combined = OnPolicyOracleHarvester::new(
-        &mut combine_worker,
+    let mut combined = OnPolicyOracleHarvester::new_merge_sink(
+        setup.aux_layer,
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,

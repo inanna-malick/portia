@@ -27,7 +27,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
 
     assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("expr : or_expr"));
     assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("atom_expr : literal_value"));
-    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("%ignore /[ \\t\\r\\n]+/"));
+    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
 
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
@@ -175,11 +175,13 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     let unprobed_unknown_catalog = cart_undiscovered(&[]);
     assert_eq!(
         unprobed_unknown_catalog.legal_modes(),
-        vec![Mode::Probe, Mode::Ask, Mode::Abstain]
+        vec![Mode::Probe, Mode::Ask]
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar("start: \"SHOW TABLES\"i \";\\n</sql>\"".to_string())
+        GrammarCartridgeSpec::LarkGrammar(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        )
     );
     assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
     assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Write).is_err());
@@ -187,11 +189,13 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     let unprobed_with_table_hints = cart_undiscovered(&all_tables);
     assert_eq!(
         unprobed_with_table_hints.legal_modes(),
-        vec![Mode::Probe, Mode::Ask, Mode::Abstain]
+        vec![Mode::Probe, Mode::Ask]
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar("start: \"SHOW TABLES\"i \";\\n</sql>\"".to_string())
+        GrammarCartridgeSpec::LarkGrammar(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        )
     );
 
     let probed_bgp_only = [bgp_schema.clone()];
@@ -210,17 +214,18 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     }
 
     // Warm follow-up `begin_new_task()` (`TaskStart` with previously probed schema) keeps `Ask`
-    // (`R0` chitchat) and `Abstain` legal while sealing `Result` until data is observed:
+    // (`R0` chitchat) legal while sealing `Result` and writable non-vetoed `Abstain` until data is observed:
     let warm_task_start_cart = EpistemicSqlGrammarCartridge {
         task_phase: TaskEpistemicPhase::TaskStart,
         ..probing_partial_cart
     };
     assert_eq!(
         warm_task_start_cart.legal_modes(),
-        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write, Mode::Abstain]
+        vec![Mode::Probe, Mode::Read, Mode::Ask, Mode::Write]
     );
     assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Ask).is_ok());
     assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Result).is_err());
+    assert!(compile_epistemic_span_grammar(&warm_task_start_cart, Mode::Abstain).is_err());
 
     let partial_probed_cart = cart_probed(&all_tables, &probed_bgp_only);
     assert_eq!(
@@ -237,7 +242,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     assert_eq!(
         compile_epistemic_span_grammar(&partial_probed_cart, Mode::Probe).unwrap(),
         GrammarCartridgeSpec::LarkGrammar(
-            "start: \"DESCRIBE \"i (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?i:bgp_incidents_audit_log)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
+            "start: (\"DESCRIBE \" | \"describe \") (PROBE_TABLE_IDENT) \";\\n</sql>\"\nPROBE_TABLE_IDENT: /(?-u:(?:(?:bgp_incidents_audit_log|BGP_INCIDENTS_AUDIT_LOG)|\\\"(?:bgp_incidents_audit_log)\\\"))/"
                 .to_string()
         )
     );
@@ -325,7 +330,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
             CartridgeBank::OrientTrunk,
             GrammarCartridgeSpec::LiteralSet(portia_core::NonEmptyLiterals::from_nonempty(
                 " PROBE]".to_string(),
-                [" ASK]".to_string(), " ABSTAIN]".to_string()],
+                [" ASK]".to_string()],
             )),
         )
     );

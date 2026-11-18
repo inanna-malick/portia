@@ -6,7 +6,7 @@ from typing import Any
 
 from .engine import LiveQwen35Engine, QwenStdioWorker
 from .grammar import llguidance
-from .kv_slot import _KvSlotState
+from .kv_slot import _KvSlotState, _clone_past_key_values
 from .protocol import handle_worker_request
 
 
@@ -153,6 +153,135 @@ def run_self_test() -> dict[str, Any]:
         w.tokenizer, w.ll_tokenizer = saved_tok, saved_ll
     w.reset_session()
     assert w.past_key_values is None and w.active_bank == "Base"
+
+    # Verify `clone_kv_slot` bit-exact ColdSeam4 isolation on a real Qwen3.5 hybrid
+    # `Gated-DeltaNet + Full-GQA` model (`conv_states` / `recurrent_states` in-place `.copy_()` + `DynamicLayer`):
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
+    torch.manual_seed(17)
+    q_cfg = q35.Qwen3_5TextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+    )
+    q_mdl = q35.Qwen3_5ForCausalLM(q_cfg).eval()
+    q_tok = type(
+        "SmallQTok",
+        (),
+        {
+            "__len__": lambda _s: 64,
+            "encode": lambda _s, t, add_special_tokens=False: [1 + (ord(c) % 60) for c in t],
+            "decode": lambda _s, tids, skip_special_tokens=False: "".join(chr(64 + (int(t) % 26)) for t in tids),
+        },
+    )()
+    qw = QwenStdioWorker.__new__(QwenStdioWorker)
+    qw.__dict__.update(
+        {
+            "torch": torch,
+            "device": torch.device("cpu"),
+            "model": q_mdl,
+            "tokenizer": q_tok,
+            "ll_tokenizer": None,
+            "base_intermediate_size": 32,
+            "d_model": 16,
+            "reserved_slots": 0,
+            "extended_intermediate_size": 32,
+            "modified_layers": set(),
+            "cartridges": {},
+            "permanent_static_layers": {},
+            "manifest_mode_grammars": {},
+            "active_bank": "Base",
+            "_kv_slots": {"default": _KvSlotState()},
+            "_active_kv_slot_id": "default",
+            "runtime_provenance": {"requested_model": "tiny-qwen3.5"},
+        }
+    )
+    prefix_text, suffix_a, suffix_b = "SHOW TABLES;\nDESCRIBE t;", "SELECT * FROM t;", "SELECT id FROM t WHERE id = 1;"
+    handle_worker_request(
+        qw,
+        {"op": "prefill", "kv_slot": "trunk", "bank": "Base", "text": prefix_text, "reset_kv": True},
+    )
+    trunk_logits_snap = qw._kv_slots["trunk"].last_logits.detach().clone()
+    c_a = handle_worker_request(
+        qw, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a"}
+    )
+    c_b = handle_worker_request(
+        qw, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b"}
+    )
+    assert c_a == {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a", "existed": True}
+    assert c_b == {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b", "existed": True}
+    assert _clone_past_key_values(None) is None
+
+    # Mutate `branch_a` via both prefill and single-token `consume_token` (hits in-place `conv_states` / `recurrent_states`):
+    handle_worker_request(
+        qw, {"op": "prefill", "kv_slot": "branch_a", "bank": "Base", "text": suffix_a, "reset_kv": False}
+    )
+    handle_worker_request(qw, {"op": "consume_token", "kv_slot": "branch_a", "bank": "Base", "token_id": 7})
+
+    # Advance `branch_b` and compare against a clean single-slot `fresh_ref` prefill of `prefix_text` then `suffix_b`:
+    res_b_pre = handle_worker_request(
+        qw,
+        {
+            "op": "prefill",
+            "kv_slot": "branch_b",
+            "bank": "Base",
+            "text": suffix_b,
+            "reset_kv": False,
+            "capture_layers": [0, 1, 2, 3],
+            "capture_residual": True,
+        },
+    )
+    res_b_step = handle_worker_request(
+        qw,
+        {
+            "op": "consume_token",
+            "kv_slot": "branch_b",
+            "bank": "Base",
+            "token_id": 13,
+            "capture_layers": [0, 1, 2, 3],
+            "capture_residual": True,
+        },
+    )
+
+    handle_worker_request(
+        qw, {"op": "prefill", "kv_slot": "fresh_ref", "bank": "Base", "text": prefix_text, "reset_kv": True}
+    )
+    ref_pre = handle_worker_request(
+        qw,
+        {
+            "op": "prefill",
+            "kv_slot": "fresh_ref",
+            "bank": "Base",
+            "text": suffix_b,
+            "reset_kv": False,
+            "capture_layers": [0, 1, 2, 3],
+            "capture_residual": True,
+        },
+    )
+    ref_step = handle_worker_request(
+        qw,
+        {
+            "op": "consume_token",
+            "kv_slot": "fresh_ref",
+            "bank": "Base",
+            "token_id": 13,
+            "capture_layers": [0, 1, 2, 3],
+            "capture_residual": True,
+        },
+    )
+    assert res_b_pre == ref_pre and res_b_step == ref_step
+    assert torch.equal(qw._kv_slots["branch_b"].last_logits, qw._kv_slots["fresh_ref"].last_logits)
+    assert torch.equal(qw._kv_slots["trunk"].last_logits, trunk_logits_snap)
+
     summary = {"status": "OK", "tokenizer_source": tokenizer_source, "sql_payload": "".join(pieces)}
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

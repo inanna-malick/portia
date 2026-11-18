@@ -33,6 +33,12 @@ pub enum RecordedOp {
         capture_layers: Vec<usize>,
         capture_residual: bool,
     },
+    ReplayBatches {
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: Vec<Vec<u32>>,
+        reset_kv: bool,
+    },
     SampleToken {
         bank: CartridgeBank,
         pen: PenOwner,
@@ -54,6 +60,8 @@ pub struct ScriptedWorker {
     pub samples: VecDeque<(u32, String, Vec<u32>)>,
     pub ops: Vec<RecordedOp>,
     pub step_counter: usize,
+    pub active_kv_slot: String,
+    pub slot_step_counters: BTreeMap<String, usize>,
     pub provenance: RuntimeProvenance,
     pub manifest_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
 }
@@ -65,6 +73,8 @@ impl ScriptedWorker {
             samples: VecDeque::new(),
             ops: Vec::new(),
             step_counter: 0,
+            active_kv_slot: "default".to_string(),
+            slot_step_counters: BTreeMap::from([("default".to_string(), 0)]),
             provenance: RuntimeProvenance {
                 requested_model: "mock-qwen3.5".to_string(),
                 ..RuntimeProvenance::default()
@@ -105,7 +115,12 @@ impl ScriptedWorker {
     }
 
     fn make_captures(&mut self, req: &CaptureRequest, tag_val: u32) -> LayerMap<CapturedLayerState> {
-        self.step_counter += 1;
+        let slot_counter = self
+            .slot_step_counters
+            .entry(self.active_kv_slot.clone())
+            .or_insert(0);
+        *slot_counter += 1;
+        self.step_counter = *slot_counter;
         let mut out = LayerMap::new();
         for &layer in &req.layers {
             let base =
@@ -169,6 +184,42 @@ impl WorkerTransport for ScriptedWorker {
         Ok(())
     }
 
+    fn select_kv_slot(&mut self, kv_slot: &str) {
+        let trimmed = kv_slot.trim();
+        let slot_id = if trimmed.is_empty() { "default" } else { trimmed };
+        self.active_kv_slot = slot_id.to_string();
+        self.slot_step_counters.entry(slot_id.to_string()).or_insert(0);
+    }
+
+    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        let src_trimmed = src_slot.trim();
+        let dst_trimmed = dst_slot.trim();
+        if dst_trimmed.is_empty() {
+            bail!("clone_kv_slot requires a non-empty dst_slot");
+        }
+        let src_id = if src_trimmed.is_empty() { "default" } else { src_trimmed };
+        if src_id == dst_trimmed {
+            return Ok(self.slot_step_counters.contains_key(src_id));
+        }
+        if let Some(&src_steps) = self.slot_step_counters.get(src_id) {
+            self.slot_step_counters.insert(dst_trimmed.to_string(), src_steps);
+            Ok(true)
+        } else {
+            self.slot_step_counters.insert(dst_trimmed.to_string(), 0);
+            Ok(false)
+        }
+    }
+
+    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        let trimmed = kv_slot.trim();
+        let slot_id = if trimmed.is_empty() { "default" } else { trimmed };
+        let removed = self.slot_step_counters.remove(slot_id);
+        if self.active_kv_slot == slot_id {
+            self.active_kv_slot = "default".to_string();
+        }
+        Ok(removed.is_some())
+    }
+
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -193,6 +244,22 @@ impl WorkerTransport for ScriptedWorker {
             captured_layers,
             top_token_ids: vec![777, 888],
         })
+    }
+
+    fn prefill_token_batches(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        self.ops.push(RecordedOp::ReplayBatches {
+            bank,
+            pen,
+            batches: batches.to_vec(),
+            reset_kv: disposition.should_reset_kv(),
+        });
+        Ok(())
     }
 
     fn sample_token(

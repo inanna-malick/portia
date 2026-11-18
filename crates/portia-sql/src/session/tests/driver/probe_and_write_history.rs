@@ -55,7 +55,10 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
     assert!(driver
         .probed_table_names()
         .contains(&TableName::from("POP_FACILITIES")));
-    assert_eq!(desc.columns, vec!["cid", "name", "type", "notnull", "pk"]);
+    assert_eq!(
+        desc.columns,
+        vec!["cid", "name", "type", "notnull", "pk", "has_default"]
+    );
     assert_eq!(desc.rows.len(), 2);
 
     let full_schema = driver.inspect_schema().unwrap();

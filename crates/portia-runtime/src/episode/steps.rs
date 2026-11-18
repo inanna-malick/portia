@@ -123,11 +123,13 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
                 return Err(err);
             }
         };
+        let first_relay_span = self.spans.len();
         self.spans.extend(relay_spans);
         on_event(EpisodeStreamEvent::TurnGenerated {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,
             completed: &completed,
+            spans: &self.spans[first_relay_span..],
         });
         if let Err(cycle_err) = self.cycles.observe(
             completed.mode,

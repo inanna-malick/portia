@@ -31,16 +31,25 @@ fn make_turn_trace_json(
     state_before: u64,
     event: &SessionEvent,
     gen_turn: CompletedRelayTurn,
-    obs_wire: Option<&str>,
+    requested_banks: &[portia_core::CartridgeBank],
+    observation_span: Option<&portia_runtime::EpisodeWireSpan>,
 ) -> serde_json::Value {
+    let spans: Vec<_> = gen_turn.spans.iter().zip(requested_banks)
+        .map(|(span, requested)| {
+            let mut record = serde_json::json!(span);
+            record["requested_bank"] = serde_json::json!(requested);
+            record
+        })
+        .collect();
     serde_json::json!({
         "event": "turn",
         "turn_index": turn_index,
         "state_version_before": state_before,
         "session_event": event,
         "full_wire_text": gen_turn.full_wire_text,
-        "spans": gen_turn.spans,
-        "observation_wire": obs_wire,
+        "spans": spans,
+        "observation_wire": observation_span.map(|s| &s.text),
+        "observation_span": observation_span,
     })
 }
 
@@ -148,12 +157,18 @@ where
     let mut last_state_version = state_version_before;
     let mut partial_turn: Vec<RelayStreamEvent> = Vec::new();
     let mut pending_generated: Option<CompletedRelayTurn> = None;
+    let mut requested_banks = Vec::new();
     let mut pending_turn_traces: Vec<serde_json::Value> = Vec::new();
 
     let inner_res = (|| -> Result<SessionOutcomeStatus> {
         loop {
             let step_res = machine.poll_step_with(env, worker, None, |ev| match ev {
-                EpisodeStreamEvent::UserPromptPrefilled { .. } => {}
+                EpisodeStreamEvent::UserPromptPrefilled { spans, .. } => {
+                    pending_turn_traces.push(serde_json::json!({
+                        "event": "user_prompt_prefilled",
+                        "spans": spans,
+                    }));
+                }
                 EpisodeStreamEvent::TurnStarted { turn_index, .. } => {
                     active_turn_idx = turn_index;
                     partial_turn.clear();
@@ -165,6 +180,7 @@ where
                 EpisodeStreamEvent::TurnGenerated {
                     turn_index,
                     completed,
+                    spans,
                     ..
                 } => {
                     eprintln!(
@@ -175,6 +191,7 @@ where
                         completed.route,
                         completed.plan.trim()
                     );
+                    requested_banks = spans.iter().map(|s| s.requested_bank).collect();
                     pending_generated = Some(completed.clone());
                 }
                 EpisodeStreamEvent::TurnExecuted {
@@ -192,7 +209,8 @@ where
                             state_before,
                             event,
                             gen_turn,
-                            observation_span.map(|s| s.text.as_str()),
+                            &requested_banks,
+                            observation_span,
                         ));
                     }
                     partial_turn.clear();
@@ -256,7 +274,8 @@ where
                                     state_before,
                                     event,
                                     gen_turn,
-                                    observation_span.map(|s| s.text.as_str()),
+                                    &requested_banks,
+                                    observation_span,
                                 ));
                             }
                         }

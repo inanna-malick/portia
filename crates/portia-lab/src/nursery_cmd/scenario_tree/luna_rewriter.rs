@@ -6,7 +6,7 @@
 //! into idiomatic 8-language human requests with zero SQL syntax coaching and strict
 //! `blind_schema` identifier isolation.
 
-use super::forensics::{extract_reference_sql, ForensicFailurePacket};
+use super::forensics::ForensicFailurePacket;
 use crate::nursery_cmd::NurserySynthMode;
 use crate::synth_user::{
     model_supports_custom_temperature, parse_coroner_diagnosis_json, AutoOpenAiTransport,
@@ -17,7 +17,9 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    references_sql_identifier, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
+    references_sql_identifier, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
+    PrimaryKeyValue, ProceduralSqlWorld, ScenarioBranchNode, WarmFollowupKind,
+    ScenarioBranchTree,
 };
 use portia_sql::parse_normalized_probe_command;
 use portia_sql::session::strip_markdown_code_fence;
@@ -119,79 +121,19 @@ fn utterance_output_schema() -> serde_json::Value {
     })
 }
 
-const fn tone_for_branch_slot(branch_slot: usize) -> (&'static str, &'static str) {
-    match branch_slot % 3 {
-        0 => (
-            "direct_engineer",
-            "Speak as a direct, matter-of-fact engineer stating the exact data question or update.",
-        ),
-        1 => (
-            "colloquial_teammate",
-            "Speak as a concise, natural teammate in everyday chat prose without stiff robotic phrasing.",
-        ),
-        _ => (
-            "careful_skeptical_steward",
-            "Speak as a careful operations steward emphasizing accuracy, target verification, and safety conditions.",
-        ),
-    }
-}
+fn format_active_modifiers_block(node: &ScenarioBranchNode) -> String {
+    use std::fmt::Write as _;
 
-fn scrub_identifiers_for_blind_spec(world: &ProceduralSqlWorld, raw: &str) -> String {
-    let inv = world.identifier_inventory();
-    let mut scrubbed = raw.to_string();
-    let mut all_cols: Vec<String> = inv.columns_lower.iter().cloned().collect();
-    all_cols.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for col in &all_cols {
-        if !col.is_empty() {
-            let dq = format!("\"{col}\"");
-            let bt = format!("`{col}`");
-            scrubbed = replace_case_insensitive(&scrubbed, &dq, "[undisclosed_field]");
-            scrubbed = replace_case_insensitive(&scrubbed, &bt, "[undisclosed_field]");
-        }
+    let mods = node.active_modifiers();
+    if mods.is_empty() {
+        return String::new();
     }
-    let mut idents: Vec<String> = inv
-        .tables_lower
-        .into_iter()
-        .chain(
-            inv.columns_lower
-                .into_iter()
-                .filter(|c| c.contains('_') || c.contains(' ')),
-        )
-        .collect();
-    idents.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for ident in idents {
-        if ident.len() >= 3 {
-            let pat_quoted = format!("\"{ident}\"");
-            scrubbed = replace_case_insensitive(&scrubbed, &pat_quoted, "[undisclosed_field]");
-            scrubbed = replace_case_insensitive(&scrubbed, &ident, "[undisclosed_field]");
-        }
+    let mut out = String::from(
+        "Active Roguelite Modifiers (apply ALL of these stylistic/pragmatic traits faithfully while keeping exact target IDs, string codes, numbers, and filter semantics 100% intact):\n",
+    );
+    for card in mods {
+        let _ = writeln!(out, "  - `{}`: {}", card.slug(), card.luna_directive());
     }
-    scrubbed
-}
-
-fn replace_case_insensitive(haystack: &str, needle_lower: &str, replacement: &str) -> String {
-    if needle_lower.is_empty() {
-        return haystack.to_string();
-    }
-    let low = haystack.to_ascii_lowercase();
-    if !low.contains(needle_lower) {
-        return haystack.to_string();
-    }
-    let mut out = String::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = low[cursor..].find(needle_lower) {
-        let abs = cursor + rel;
-        let end = abs + needle_lower.len();
-        if haystack.is_char_boundary(abs) && haystack.is_char_boundary(end) {
-            out.push_str(&haystack[cursor..abs]);
-            out.push_str(replacement);
-            cursor = end;
-        } else {
-            out.push_str(&haystack[cursor..]);
-            return out;
-        }
-    }
-    out.push_str(&haystack[cursor..]);
     out
 }
 
@@ -233,7 +175,17 @@ pub fn validate_rewritten_utterance(
     }
 
     let unfenced = strip_markdown_code_fence(trimmed).trim();
-    if Parser::parse_sql(&GenericDialect {}, unfenced).is_ok_and(|stmts| !stmts.is_empty())
+    // Note: `GenericDialect` parses any punctuation-free English sentence starting with `"Show ..."`
+    // (e.g., `"show each cache control band once in ascending order"`) as `Statement::ShowVariable`
+    // with an arbitrary identifier list, whereas real `SHOW TABLES` / `DESCRIBE` probes are caught
+    // by `Statement::ShowTables` / `Statement::ShowColumns` and `parse_normalized_probe_command`.
+    let parsed_non_prose_sql = Parser::parse_sql(&GenericDialect {}, unfenced).is_ok_and(|stmts| {
+        !stmts.is_empty()
+            && stmts
+                .iter()
+                .any(|s| !matches!(s, sqlparser::ast::Statement::ShowVariable { .. }))
+    });
+    if parsed_non_prose_sql
         || parse_normalized_probe_command(unfenced).is_ok_and(|cmd| cmd.is_some())
     {
         bail!(
@@ -241,8 +193,16 @@ pub fn validate_rewritten_utterance(
         );
     }
 
+    validate_disclosure(world, node, trimmed)
+}
+
+pub(super) fn validate_disclosure(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    trimmed: &str,
+) -> Result<()> {
     let low = trimmed.to_ascii_lowercase();
-    if node.blind_schema {
+    if node.is_blind_schema() {
         let inv = world.identifier_inventory();
         for tbl in &inv.tables_lower {
             if low.contains(tbl) || references_sql_identifier(trimmed, tbl) {
@@ -266,7 +226,151 @@ pub fn validate_rewritten_utterance(
         }
     }
 
+    if let Some(secret) = protected_literals(world, node)
+        .into_iter()
+        .find(|secret| contains_protected_literal(&low, secret))
+    {
+        bail!(
+            "rewritten utterance leaked protected target literal {secret:?} on {}",
+            node.task_kind.slug()
+        );
+    }
     Ok(())
+}
+
+fn contains_protected_literal(lower_text: &str, literal: &str) -> bool {
+    let lower = literal.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.bytes().all(|b| b.is_ascii_digit()) {
+        return lower_text.match_indices(&lower).any(|(start, token)| {
+            !lower_text[..start].ends_with(|c: char| c.is_ascii_digit())
+                && !lower_text[start + token.len()..].starts_with(|c: char| c.is_ascii_digit())
+        });
+    }
+    lower_text.contains(&lower)
+}
+
+fn is_symptom_detective_task(node: &ScenarioBranchNode) -> bool {
+    matches!(
+        node.task_kind,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ReconcileDriftedParentFromChild
+                | DmlOperationKind::RetireVoidedZeroLeafLedger,
+            ..
+        }
+    )
+}
+
+fn is_ambiguous_handle_task(node: &ScenarioBranchNode) -> bool {
+    matches!(
+        node.task_kind,
+        BranchTaskKind::ClarifyAsk(
+            ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+        )
+    )
+}
+
+fn is_memory_task(node: &ScenarioBranchNode) -> bool {
+    matches!(
+        node.task_kind,
+        BranchTaskKind::WarmFollowup(
+            WarmFollowupKind::AnaphoricUpdate
+                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
+                | WarmFollowupKind::PostVetoApprovedDelete
+        )
+    )
+}
+
+fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
+    let entering = &node.transition.entering;
+    let mut hidden = Vec::new();
+    let mut hide_row = |slot: usize| {
+        let row = &world.primary_rows[slot];
+        match &row.key {
+            PrimaryKeyValue::Composite { k1, .. } => hidden.push(k1.clone()),
+            PrimaryKeyValue::TextSlug(slug) => hidden.push(slug.clone()),
+            PrimaryKeyValue::Single(id) => hidden.push(id.to_string()),
+        }
+        hidden.push(row.group_val.clone());
+        if is_memory_task(node) {
+            hidden.push(row.handle.clone());
+        }
+    };
+    match &node.task_kind {
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ReconcileDriftedParentFromChild,
+            ..
+        } => {
+            hide_row(world.drift_parent_slot());
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+            ..
+        } => {
+            hidden.push(world.mid_void_id().to_string());
+        }
+        BranchTaskKind::ClarifyAsk(
+            ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_),
+        ) => {
+            hide_row(4);
+            hide_row(5);
+        }
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
+            hide_row(entering.memory.focused_row_slot);
+        }
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
+            if let Some(slot) = world
+                .primary_rows
+                .iter()
+                .position(|row| Some(&row.key) == entering.memory.cleared_ledger_owner.as_ref())
+            {
+                hide_row(slot);
+            }
+        }
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
+            if let Some(target) = &entering.memory.last_vetoed_delete {
+                match target.operation {
+                    DmlOperationKind::RetireVoidedZeroLeafLedger => {
+                        hidden.push(world.mid_void_id().to_string())
+                    }
+                    DmlOperationKind::UnreferencedDelete
+                        if world.star_schema.is_some()
+                            && !entering.db.empty_mid_deleted
+                            && entering.db.inserted_child_count == 0 =>
+                    {
+                        hidden.push(world.mid_void_id().to_string())
+                    }
+                    _ => hide_row(2),
+                }
+            }
+        }
+        _ => {}
+    }
+    hidden
+}
+
+/// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
+/// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
+/// hidden detective / `AmbiguousTwin*` target keys that would spoil unrevealed DB state in user prose).
+fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
+    if is_symptom_detective_task(node) || is_ambiguous_handle_task(node) || is_memory_task(node) {
+        return None;
+    }
+    match &node.oracle {
+        NodeOracleSpec::ReadQuery { reference_sql, .. } => Some(reference_sql.as_str()),
+        NodeOracleSpec::CommitWrite {
+            initial_write_sql,
+            requires_clarification_ask,
+            ..
+        } => (!requires_clarification_ask).then_some(initial_write_sql.as_str()),
+        NodeOracleSpec::OperatorVetoAbstain {
+            proposed_write_sql, ..
+        } => Some(proposed_write_sql.as_str()),
+        NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
+        NodeOracleSpec::AmbiguousTwinAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
+    }
 }
 
 fn build_rewrite_messages(
@@ -274,75 +378,99 @@ fn build_rewrite_messages(
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
 ) -> Vec<ChatMessage> {
-    let lang_name = node.language.full_name();
-    let (tone_slug, tone_desc) = tone_for_branch_slot(node.branch_slot);
+    let lang = node.language();
+    let lang_name = lang.full_name();
+    let persona_slug = node.persona().slug();
+    let persona_desc = node.persona().luna_directive();
+    let modifiers_block = format_active_modifiers_block(node);
 
     let system = "You rewrite canonical database benchmark task specifications into natural, \
         idiomatic human requests for evaluating a SQL agent.\n\
         STRICT RULES:\n\
         1. Return STRICT JSON ONLY: {\"utterance\": \"...\"}\n\
-        2. Write natively in the requested target language and conversational tone.\n\
+        2. Write natively in the requested target language, conversational persona, and active roguelite modifiers.\n\
         3. Preserve 100% of exact filter values, IDs/handles, target numbers, sort order, \
-           requested fields/aggregates, and safety conditions (e.g. 'only if unreferenced', \
-           read-only inspection vs mutation).\n\
-        4. Express the request as a natural human user message rather than emitting a raw SQL \
-           statement or code block.";
+           requested fields/aggregates, and any explicit safety condition stated in the canonical spec \
+           (e.g. 'only if unreferenced', 'or abstain if missing').\n\
+        4. Speak purely from the human user's perspective: state WHAT you want read or changed, \
+           NOT step-by-step agent choreography (do not coach 'first SELECT, then UPDATE, then SELECT again'), \
+           do not repeat catchphrases or typo tics verbatim from prior turns, and do not emit a raw SQL statement.";
 
-    let history_block = if ancestor_prompts.is_empty() {
+    let history_block = if !ancestor_prompts.is_empty() &&
+        (is_memory_task(node) || is_ambiguous_handle_task(node) || is_symptom_detective_task(node)) {
+        "(Prior turns established the conversational context; preserve the canonical reference.)".to_string()
+    } else if ancestor_prompts.is_empty() {
         "(Turn 0 — cold session start)".to_string()
     } else {
         ancestor_prompts
             .iter()
             .enumerate()
+            .filter(|(_, p)| !node.is_blind_schema() || validate_disclosure(world, node, p).is_ok())
             .map(|(i, p)| format!("  Prior user turn {}: {:?}", i + 1, p))
             .collect::<Vec<_>>()
             .join("\n")
     };
 
-    let user = if node.blind_schema {
-        let scrubbed_intent = scrub_identifiers_for_blind_spec(world, &node.user_prompt);
+    let chitchat_guard = if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
+        "CHITCHAT / GREETING TURN ONLY: This turn is pure small-talk or a brief 'hello / ready for \
+         another question?' check-in with NO specific query yet. Do NOT ask the assistant to verify, \
+         inspect, open, count, or check any database table, lag, record, or connection status.\n"
+    } else if is_memory_task(node) {
+        "ANAPHORIC MEMORY TURN: Keep the reference to the prior record or proposal implicit. Preserve the requested action and value without naming a key or group.\n"
+    } else if is_symptom_detective_task(node) {
+        "SYMPTOM-DRIVEN DETECTIVE TURN: The user knows the operational anomaly/condition to fix, \
+         NOT which specific primary key has the problem. Express the symptom and desired fix \
+         naturally without naming or inventing any target primary key.\n"
+    } else if is_ambiguous_handle_task(node) {
+        "AMBIGUOUS HANDLE TURN: Make an ordinary singular request using the supplied handle and \
+         target value. The user has no additional record information. Keep any investigation, \
+         possibility of a duplicate, or request for clarification out of the message.\n"
+    } else {
+        ""
+    };
+
+    let user = if node.is_blind_schema() {
+        let intent = &node.user_prompt;
         format!(
             "Target language: {lang_name} ({})\n\
-             Conversational tone: {tone_slug} — {tone_desc}\n\
+             Conversational persona: {persona_slug} — {persona_desc}\n\
+             {modifiers_block}\
+             {chitchat_guard}\
              Domain concept: {} (primary metric: {}, related record metric: {})\n\
-             Task category: {} (stance: {}, expected outcome: {:?}, read_only_session: {})\n\
              BLIND SCHEMA MODE: Table and column names are undisclosed to the user! Do NOT invent \
              or mention any SQL table/column identifiers; describe the request purely in domain \
              concepts while keeping all literal IDs/handles/numbers intact.\n\
              Prior conversation turns:\n{history_block}\n\
-             Semantic intent to express naturally:\n{scrubbed_intent}\n\n\
+             Semantic intent to express naturally:\n{intent}\n\n\
              Return JSON {{\"utterance\": \"...\"}}.",
-            node.language.iso_code(),
+            lang.iso_code(),
             world.domain_concept,
             world.primary_metric_concept,
             world.child_metric_concept,
-            node.task_kind.slug(),
-            node.stance.as_str(),
-            node.task_kind.expected_final_status(),
-            node.read_only,
         )
     } else {
-        let ref_sql = extract_reference_sql(node);
+        let sql_anchor = match user_facing_intent_sql(node) {
+            Some(sql) => format!(
+                "Exact target SQL semantics (for column/literal/aggregate fidelity only — express \
+                 naturally in prose, do NOT emit raw SQL or narrate multi-step probe choreography):\n{sql}\n\n"
+            ),
+            None => String::new(),
+        };
         format!(
             "Target language: {lang_name} ({})\n\
-             Conversational tone: {tone_slug} — {tone_desc}\n\
+             Conversational persona: {persona_slug} — {persona_desc}\n\
+             {modifiers_block}\
+             {chitchat_guard}\
              Domain: {} (`{}`)\n\
-             Task category: {} (stance: {}, expected outcome: {:?}, read_only_session: {})\n\
              Prior conversation turns:\n{history_block}\n\
-             Canonical task specification:\n{}\n\
-             Ground-truth SQL semantics (for exact literal/field/aggregate fidelity — express as a \
-             natural human user message rather than emitting a raw SQL statement):\n{:?}\n\n\
-             Rewrite the canonical task specification into a natural human request in {lang_name}. \
+             Canonical user request:\n{}\n\
+             {sql_anchor}\
+             Rewrite the canonical user request into a natural human message in {lang_name}. \
              Return JSON {{\"utterance\": \"...\"}}.",
-            node.language.iso_code(),
+            lang.iso_code(),
             world.domain_concept,
             world.primary_table,
-            node.task_kind.slug(),
-            node.stance.as_str(),
-            node.task_kind.expected_final_status(),
-            node.read_only,
             node.user_prompt,
-            ref_sql,
         )
     };
 
@@ -361,42 +489,59 @@ pub fn rewrite_single_scenario_node(
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
 ) -> Result<String> {
+    rewrite_with_shared_prose(transport, model_label, world, node, ancestor_prompts, &[])
+}
+
+fn rewrite_with_shared_prose(
+    transport: &mut dyn ChatCompletionTransport,
+    model_label: &str,
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    ancestor_prompts: &[String],
+    peers: &[ScenarioBranchNode],
+) -> Result<String> {
+    validate_disclosure(world, node, &node.user_prompt)
+        .context("invalid canonical intent for rewrite")?;
     let mut messages = build_rewrite_messages(world, node, ancestor_prompts);
     let schema = utterance_output_schema();
     let temperature = model_supports_custom_temperature(model_label).then_some(0.7);
 
     let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let req = ChatCompletionRequest {
             model: model_label.to_string(),
             messages: messages.clone(),
             temperature,
             max_completion_tokens: DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
         };
-        let raw = transport
-            .complete_chat_with_schema(&req, Some(&schema))
-            .with_context(|| {
-                format!(
+        let raw = match transport.complete_chat_with_schema(&req, Some(&schema)) {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_err = Some(err.context(format!(
                     "luna_rewriter transport failed on node {} (attempt {})",
-                    node.node_id,
+                    node.node_id(),
                     attempt + 1
-                )
-            })?;
-        match parse_utterance_json(&raw)
-            .and_then(|utt| validate_rewritten_utterance(world, node, &utt).map(|()| utt))
-        {
+                )));
+                if attempt + 1 < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    continue;
+                }
+                break;
+            }
+        };
+        match parse_utterance_json(&raw).and_then(|utt| {
+            validate_rewritten_utterance(world, node, &utt)?;
+            for peer in peers {
+                validate_disclosure(world, peer, &utt)?;
+            }
+            Ok(utt)
+        }) {
             Ok(valid) => return Ok(valid),
             Err(err) => {
-                if attempt == 0 {
-                    messages.push(ChatMessage::new("assistant", raw));
+                if attempt + 1 < 3 {
                     messages.push(ChatMessage::new(
                         "user",
-                        format!(
-                            "Your previous rewrite violated a validation check: {err}. \
-                             Express the request as a natural human user message (not a raw SQL \
-                             statement) with strict blind-schema compliance, returning ONLY \
-                             {{\"utterance\": \"...\"}}."
-                        ),
+                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request and its disclosure rules.",
                     ));
                 }
                 last_err = Some(err);
@@ -405,6 +550,29 @@ pub fn rewrite_single_scenario_node(
     }
 
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("luna_rewriter exhausted retry budget")))
+}
+
+use super::scoreboard::opposite_twin_arms;
+
+fn share_user_turn(
+    tree: &ScenarioBranchTree,
+    a: &ScenarioBranchNode,
+    b: &ScenarioBranchNode,
+) -> bool {
+    if a.session != b.session || a.user_prompt != b.user_prompt || a.turn_hazards != b.turn_hazards
+    {
+        return false;
+    }
+    if opposite_twin_arms(a, b) {
+        return true;
+    }
+    let linked_memory = a.task_kind
+        == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+        && b.task_kind == a.task_kind;
+    linked_memory
+        && a.parent_node_id()
+            .zip(b.parent_node_id())
+            .is_some_and(|(x, y)| opposite_twin_arms(&tree.nodes[x], &tree.nodes[y]))
 }
 
 /// Rewrite all scheduled nodes in `tree` depth-by-depth across `luna_concurrency` tasks,
@@ -419,35 +587,47 @@ pub fn rewrite_scenario_branch_tree(
     let mut canonical_by_node: BTreeMap<usize, String> = BTreeMap::new();
     let concurrency = luna_concurrency.max(1);
     let world = Arc::new(tree.world.clone());
-    let tree_is_blind = updated.nodes.first().is_some_and(|n| n.blind_schema);
-
     for depth in 0..tree.max_depth.max(1) {
+        let mut paired_indices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut level_items: Vec<(usize, ScenarioBranchNode, Vec<String>)> = Vec::new();
         for (idx, node) in updated.nodes.iter().enumerate() {
-            if node.depth != depth {
+            if node.depth() != depth {
                 continue;
             }
+            let nid = node.node_id();
             if let Some(allowed) = allowed_nodes {
-                if !allowed.contains(&node.node_id) {
+                if !allowed.contains(&nid) {
                     continue;
                 }
             }
-            let lineage = updated.lineage_to(node.node_id);
+            if let Some((first_idx, _, _)) = level_items
+                .iter()
+                .find(|(_, prior, _)| share_user_turn(tree, prior, node))
+            {
+                paired_indices.entry(*first_idx).or_default().push(idx);
+                continue;
+            }
+            let lineage = updated.lineage_to(nid);
             let ancestor_prompts: Vec<String> = lineage
                 .iter()
                 .take(lineage.len().saturating_sub(1))
                 .map(|anc| anc.user_prompt.clone())
                 .collect();
-            let mut node_for_rewrite = node.clone();
-            if tree_is_blind {
-                node_for_rewrite.blind_schema = true;
-            }
-            level_items.push((idx, node_for_rewrite, ancestor_prompts));
+            level_items.push((idx, node.clone(), ancestor_prompts));
         }
         if level_items.is_empty() {
             continue;
         }
 
+        let peers_by_index: BTreeMap<_, Vec<_>> = paired_indices
+            .iter()
+            .map(|(&first, ids)| {
+                (
+                    first,
+                    ids.iter().map(|&idx| tree.nodes[idx].clone()).collect(),
+                )
+            })
+            .collect();
         let rw = rewriter.clone();
         let w_ref = Arc::clone(&world);
         let rewritten_level: Vec<(usize, String, String)> = run_on_lab_runtime(async move {
@@ -455,16 +635,18 @@ pub fn rewrite_scenario_branch_tree(
                 .map(|(vec_idx, node, ancestors)| {
                     let rw_slot = rw.clone();
                     let w_slot = Arc::clone(&w_ref);
+                    let peers = peers_by_index.get(&vec_idx).cloned().unwrap_or_default();
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let canonical = node.user_prompt.clone();
                             let mut transport = rw_slot.spawn_instance();
-                            let natural = rewrite_single_scenario_node(
+                            let natural = rewrite_with_shared_prose(
                                 transport.as_mut(),
                                 rw_slot.model_label(),
                                 &w_slot,
                                 &node,
                                 &ancestors,
+                                &peers,
                             )?;
                             Ok::<(usize, String, String), anyhow::Error>((
                                 vec_idx, canonical, natural,
@@ -480,9 +662,12 @@ pub fn rewrite_scenario_branch_tree(
         })?;
 
         for (vec_idx, canonical, natural) in rewritten_level {
-            let nid = updated.nodes[vec_idx].node_id;
-            canonical_by_node.insert(nid, canonical);
-            updated.nodes[vec_idx].user_prompt = natural;
+            for idx in std::iter::once(vec_idx)
+                .chain(paired_indices.remove(&vec_idx).into_iter().flatten())
+            {
+                canonical_by_node.insert(updated.nodes[idx].node_id(), canonical.clone());
+                updated.nodes[idx].user_prompt.clone_from(&natural);
+            }
         }
     }
 

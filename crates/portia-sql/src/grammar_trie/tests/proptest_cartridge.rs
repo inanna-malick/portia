@@ -141,6 +141,7 @@ proptest! {
         let task_phase = match phase_idx {
             0 => TaskEpistemicPhase::TaskStart,
             1 => TaskEpistemicPhase::Probing,
+            2 => TaskEpistemicPhase::WriteRolledBack,
             _ => TaskEpistemicPhase::DataObserved,
         };
         let write_confirm = if vetoed {
@@ -164,12 +165,15 @@ proptest! {
         let unprobed_empty = unprobed_names.is_empty();
         let probe_available = !catalog_discovered || !unprobed_empty;
         let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
-        let ask_ok = !vetoed && (task_phase.is_task_start() || task_phase.has_observed_data());
+        let ask_ok = !vetoed
+            && (task_phase.is_task_start()
+                || task_phase.has_observed_data()
+                || task_phase.has_rolled_back_write());
         let abstain_ok = vetoed
             || read_only
             || empty_discovered_cat
-            || task_phase.is_task_start()
-            || task_phase.has_observed_data();
+            || task_phase.has_observed_data()
+            || task_phase.has_rolled_back_write();
         let modes = cart.legal_modes();
         prop_assert!(!modes.is_empty());
 
@@ -213,7 +217,7 @@ proptest! {
             };
             prop_assert!(probe_lark.contains("\";\\n</sql>\""));
             if !catalog_discovered {
-                prop_assert!(probe_lark.contains("\"SHOW TABLES\"i"));
+                prop_assert!(probe_lark.contains("\"SHOW TABLES\""));
             } else {
                 prop_assert!(!probe_lark.contains("SHOW TABLES"));
                 for unprobed in &unprobed_names {

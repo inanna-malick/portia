@@ -97,6 +97,8 @@ pub enum WorkerRequest {
         bank: CartridgeBank,
         pen: PenOwner,
         text: LotlNormalizedWireChunk,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        token_batches: Vec<Vec<u32>>,
         #[serde(default)]
         reset_kv: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +124,10 @@ pub enum WorkerRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         capture_residual: bool,
     },
+    CloneKvSlot {
+        src_kv_slot: String,
+        dst_kv_slot: String,
+    },
     DropKvSlot {
         kv_slot: String,
     },
@@ -140,7 +146,7 @@ impl WorkerRequest {
     /// `"kv_slot"` for multi-session KV/DeltaNet multiplexing on a shared trunk worker.
     pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
         let bound_slot = match self {
-            Self::RuntimeMetadata | Self::DropKvSlot { .. } => None,
+            Self::RuntimeMetadata | Self::CloneKvSlot { .. } | Self::DropKvSlot { .. } => None,
             Self::ResetSession
             | Self::ResetTaskState
             | Self::Prefill { .. }
@@ -224,6 +230,12 @@ pub enum WorkerResponse {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         top_token_ids: Vec<u32>,
     },
+    KvSlotCloned {
+        src_kv_slot: String,
+        dst_kv_slot: String,
+        #[serde(default)]
+        existed: bool,
+    },
     KvSlotDropped {
         kv_slot: String,
         #[serde(default)]
@@ -271,6 +283,16 @@ pub trait WorkerTransport {
     }
     fn reset_session(&mut self) -> Result<()>;
     fn reset_task_state(&mut self) -> Result<()>;
+    /// Select the active `kv_slot` on workers that support multi-slot KV/DeltaNet multiplexing.
+    fn select_kv_slot(&mut self, _kv_slot: &str) {}
+    /// Deep-clone `src_slot` into `dst_slot` with isolated KV/DeltaNet tensor storage.
+    fn clone_kv_slot(&mut self, _src_slot: &str, _dst_slot: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Drop `kv_slot` and release its per-slot KV/DeltaNet cache tensors.
+    fn drop_kv_slot(&mut self, _kv_slot: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -289,6 +311,16 @@ pub trait WorkerTransport {
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         self.prefill(bank, pen, chunk, kv_disposition, &CaptureRequest::none())
+    }
+    /// Replay one model forward per inner batch, bypassing tokenization and capture.
+    fn prefill_token_batches(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        _batches: &[Vec<u32>],
+        _kv_disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        anyhow::bail!("worker does not support replaying recorded token IDs")
     }
     fn sample_token(
         &mut self,

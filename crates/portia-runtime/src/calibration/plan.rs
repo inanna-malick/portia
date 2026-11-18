@@ -21,8 +21,13 @@ pub fn plan_ended_complete_sentence(raw_plan: &str) -> bool {
     let Some(stripped) = raw_plan.strip_suffix(['.', '。', '!', '?']) else {
         return false;
     };
-    let mut rev = stripped.chars().rev();
-    (0..3).all(|_| rev.next().is_some_and(char::is_alphabetic))
+    let unquoted = stripped.trim_end_matches(['"', '\'', '`', ')', ']']);
+    let tail_word: String = unquoted
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    tail_word.chars().count() >= 2 && tail_word.chars().any(char::is_alphabetic)
 }
 
 pub(super) struct PlanCalibrationOutcome {

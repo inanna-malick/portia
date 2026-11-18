@@ -229,3 +229,226 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
     assert_eq!(jobs, 3);
     assert!(coroner);
 }
+
+#[test]
+fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_json() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let json_path = tmp.path().join("report.json");
+    let md_live_path = tmp.path().join("live_data.md");
+    let md_reemit_path = tmp.path().join("reemit_data.md");
+
+    let run_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--self-check",
+        "--episodes",
+        "1",
+        "--branch-factor",
+        "2",
+        "--followup-waves",
+        "1",
+        "--out-json",
+        json_path.to_str().unwrap(),
+        "--out-md",
+        md_live_path.to_str().unwrap(),
+    ])
+    .expect("parse --out-md");
+    crate::execute_lab_command(run_cli.command).expect("execute self-check with --out-md");
+
+    let reemit_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--from-report-json",
+        json_path.to_str().unwrap(),
+        "--out-md",
+        md_reemit_path.to_str().unwrap(),
+    ])
+    .expect("parse --from-report-json");
+    crate::execute_lab_command(reemit_cli.command).expect("execute --from-report-json");
+
+    let md_a = std::fs::read_to_string(&md_live_path).unwrap();
+    let md_b = std::fs::read_to_string(&md_reemit_path).unwrap();
+    assert_eq!(md_a, md_b);
+    assert!(md_a.contains("## 1. Run Provenance & Configuration"));
+    assert!(md_a.contains("## 2. Overall & By-Depth Pass Rate"));
+    assert!(md_a.contains("## 3. Breakdown by Task Kind"));
+    assert!(md_a.contains("By Roguelite Act (`Early Game | Main Game | X-Hard`)"));
+    assert!(md_a.contains("By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"));
+
+    // Legacy JSON reports lacking `by_act`, `by_act_flavor`, `by_archetype`, or node deck fields
+    // still deserialize cleanly via `--from-report-json` (`#[serde(default)]` backward compat):
+    let mut legacy_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    let obj = legacy_val.as_object_mut().unwrap();
+    obj.remove("by_act");
+    obj.remove("by_act_flavor");
+    obj.remove("by_archetype");
+    obj.remove("act_filter");
+    for ep in obj["episodes"].as_array_mut().unwrap() {
+        for n in ep["nodes"].as_array_mut().unwrap() {
+            let n_obj = n.as_object_mut().unwrap();
+            n_obj.remove("act");
+            n_obj.remove("act_flavor");
+            n_obj.remove("schema_archetype");
+            n_obj.remove("persona");
+            n_obj.remove("modifiers");
+        }
+    }
+    let legacy_json_path = tmp.path().join("legacy_report.json");
+    let legacy_md_path = tmp.path().join("legacy_data.md");
+    std::fs::write(
+        &legacy_json_path,
+        serde_json::to_string_pretty(&legacy_val).unwrap(),
+    )
+    .unwrap();
+    let legacy_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--from-report-json",
+        legacy_json_path.to_str().unwrap(),
+        "--out-md",
+        legacy_md_path.to_str().unwrap(),
+    ])
+    .expect("parse legacy --from-report-json");
+    crate::execute_lab_command(legacy_cli.command).expect("render legacy report JSON");
+    let legacy_md = std::fs::read_to_string(&legacy_md_path).unwrap();
+    assert!(legacy_md.contains("## 4. Breakdown by Procedural Schema Stress Vector"));
+}
+
+#[test]
+fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end() {
+    use crate::{
+        load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter,
+        ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V2,
+    };
+    use portia_nursery::procedural_sql::WorldPartition;
+
+    for (raw, expected) in [
+        ("early", NurseryActFilter::Early),
+        ("main", NurseryActFilter::Main),
+        ("xhard", NurseryActFilter::XHard),
+        ("xhard-enterprise", NurseryActFilter::XHardEnterprise),
+        ("xhard-dungeon", NurseryActFilter::XHardDungeon),
+        ("three-act", NurseryActFilter::ThreeAct),
+        ("all-acts", NurseryActFilter::ThreeAct),
+    ] {
+        assert_eq!(
+            parse_nursery_act_filter(Some(raw)).unwrap(),
+            Some(expected)
+        );
+    }
+    assert!(parse_nursery_act_filter(Some("nonexistent-act")).is_err());
+
+    let tmp = tempfile::tempdir().expect("tempdir for bank roundtrip");
+    let eval_bank_path = tmp.path().join("eval_three_act_bank.json");
+    let eval_report_path = tmp.path().join("eval_three_act_report.json");
+    let eval_md_path = tmp.path().join("eval_three_act_report.md");
+    let xhard_report_path = tmp.path().join("eval_xhard_slice_report.json");
+
+    // 1. `--act three-act --save-bank-json ... --bank-only` verifies all 220 nodes across 36 unseen
+    //    HeldOutEval worlds on live SQLite (`H = 0`) and exits immediately without workers!
+    let save_eval_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--act",
+        "three-act",
+        "--save-bank-json",
+        eval_bank_path.to_str().unwrap(),
+        "--bank-only",
+    ])
+    .expect("parse save eval bank");
+    crate::execute_lab_command(save_eval_cli.command).expect("save verified 220-node eval bank");
+
+    let eval_bank = load_scenario_bank_json(&eval_bank_path).expect("load eval bank");
+    assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V2);
+    assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
+    assert_eq!(eval_bank.trees.len(), 36);
+    let total_eval_nodes: usize = eval_bank.trees.iter().map(|t| t.nodes.len()).sum();
+    assert_eq!(total_eval_nodes, 220);
+
+    // 2. `--load-bank-json ... --self-check` runs the full 220-node portfolio and populates
+    //    `by_act`, `by_act_flavor`, `by_archetype`, and Markdown tables:
+    let load_eval_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--load-bank-json",
+        eval_bank_path.to_str().unwrap(),
+        "--self-check",
+        "--jobs",
+        "4",
+        "--out-json",
+        eval_report_path.to_str().unwrap(),
+        "--out-md",
+        eval_md_path.to_str().unwrap(),
+    ])
+    .expect("parse load eval bank");
+    crate::execute_lab_command(load_eval_cli.command).expect("run self-check on loaded 220-node bank");
+
+    let eval_rep: ProceduralTreeSweepReport =
+        serde_json::from_str(&std::fs::read_to_string(&eval_report_path).unwrap()).unwrap();
+    assert_eq!(eval_rep.total_episodes, 36);
+    assert_eq!(eval_rep.overall.nodes, 220);
+    assert_eq!(eval_rep.overall.passed, 220);
+    assert_eq!(eval_rep.by_act["early_game"].nodes, 80);
+    assert_eq!(eval_rep.by_act["main_game"].nodes, 80);
+    assert_eq!(eval_rep.by_act["xhard"].nodes, 60);
+    assert_eq!(eval_rep.by_act_flavor["xhard_cursed_enterprise"].nodes, 30);
+    assert_eq!(eval_rep.by_act_flavor["xhard_mechanical_dungeon"].nodes, 30);
+    assert_eq!(eval_rep.by_archetype.len(), 3);
+    assert!(eval_rep
+        .episodes
+        .iter()
+        .flat_map(|ep| &ep.nodes)
+        .all(|n| !n.act.is_empty() && !n.schema_archetype.is_empty() && !n.persona.is_empty()));
+
+    let md = std::fs::read_to_string(&eval_md_path).unwrap();
+    assert!(md.contains("Early Game (`early_game`)"));
+    assert!(md.contains("Main Game (`main_game`)"));
+    assert!(md.contains("X-Hard (`xhard`)"));
+    assert!(md.contains("CanonicalApp (`canonical_app`)"));
+    assert!(md.contains("NicheSoftwareOps (`niche_software_ops`)"));
+    assert!(md.contains("WildGuildAndPhysical (`wild_guild_and_physical`)"));
+
+    // 3. Filtering `--load-bank-json` with `--act xhard` selects strictly the 60 XHard nodes:
+    let xhard_slice_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--load-bank-json",
+        eval_bank_path.to_str().unwrap(),
+        "--act",
+        "xhard",
+        "--self-check",
+        "--jobs",
+        "2",
+        "--out-json",
+        xhard_report_path.to_str().unwrap(),
+    ])
+    .expect("parse load eval bank + --act xhard");
+    crate::execute_lab_command(xhard_slice_cli.command).expect("run xhard slice");
+    let xhard_rep: ProceduralTreeSweepReport =
+        serde_json::from_str(&std::fs::read_to_string(&xhard_report_path).unwrap()).unwrap();
+    assert_eq!(xhard_rep.total_episodes, 10);
+    assert_eq!(xhard_rep.overall.nodes, 60);
+    assert_eq!(xhard_rep.overall.passed, 60);
+
+    // 4. `--build-calibration-bank --episodes 24 --save-bank-json ... --bank-only` builds and
+    //    H=0-verifies the full 24-world v2 calibration corpus on live SQLite!
+    let cal_bank_path = tmp.path().join("cal_v2_24_bank.json");
+    let save_cal_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--build-calibration-bank",
+        "--episodes",
+        "24",
+        "--save-bank-json",
+        cal_bank_path.to_str().unwrap(),
+        "--bank-only",
+    ])
+    .expect("parse --build-calibration-bank --episodes 24");
+    crate::execute_lab_command(save_cal_cli.command)
+        .expect("build and verify 24-world calibration bank");
+
+    let cal_bank = load_scenario_bank_json(&cal_bank_path).expect("load 24-world calibration bank");
+    assert_eq!(cal_bank.partition, WorldPartition::CalibrationTrain);
+    assert_eq!(cal_bank.trees.len(), 24);
+}

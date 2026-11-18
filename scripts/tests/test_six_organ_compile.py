@@ -107,7 +107,11 @@ class TestInlineSpansAndRustSixOrganCompile(unittest.TestCase):
         raw = json.loads(bundle_path.read_text(encoding="utf-8"))
         tok = _Utf8ByteTokenizer()
         checked = 0
-        for pool_name in ("calibration_pool", "eval_suite"):
+        expected_total = 0
+        for pool_name in ("calibration_pool", "eval_suite", "prompts", "items"):
+            if pool_name not in raw or not isinstance(raw[pool_name], list):
+                continue
+            expected_total += len(raw[pool_name])
             for row in raw[pool_name]:
                 ent = (row.get("detector_metadata") or {}).get("entity_key")
                 m = locate_inline_key_token_span(
@@ -119,7 +123,7 @@ class TestInlineSpansAndRustSixOrganCompile(unittest.TestCase):
                 )
                 self.assertLess(max(m.token_indices), m.cursor_tok_idx)
                 checked += 1
-        self.assertEqual(checked, len(raw["calibration_pool"]) + len(raw["eval_suite"]))
+        self.assertEqual(checked, expected_total)
 
     def test_self_loop_key_span_rejected_in_python_locator_and_rust_compiler(self) -> None:
         class _OneTok:

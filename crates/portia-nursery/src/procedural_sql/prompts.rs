@@ -65,18 +65,44 @@ impl EnglishPromptOpening {
     }
 }
 
-/// Validate the bounded ChatML terminal-prose wire contract (`Mode::Result` / `Mode::Abstain`).
+/// Validate the S-rank (`NodeEvalVerdict::Perfect`) terminal-prose contract: wire-safe human
+/// prose (`<= 32` lines, `<= 2,400` chars, allowing normal `\n\n` bulleted result lists and
+/// plain-text `<` / `>` inequality explanations like `CHECK (col > 0)`).
 pub fn validate_terminal_prose_contract(payload: &str) -> Result<()> {
-    let lines: Vec<&str> = payload.split('\n').collect();
-    if lines.is_empty()
-        || lines.len() > 16
-        || payload.trim_start().starts_with('{')
-        || payload.contains(['<', '>', '\r'])
-        || lines
-            .iter()
-            .any(|l| l.trim().is_empty() || l.chars().count() > 400)
+    validate_terminal_prose_wire_safety(payload)?;
+    let line_count = payload.lines().count();
+    if line_count == 0 || line_count > 32 || payload.contains('\r') || payload.chars().count() > 2_400 {
+        bail!("terminal prose exceeds concise 32-line / 2,400-char bound: {payload:?}");
+    }
+    Ok(())
+}
+
+/// Validate wire-framing safety for `NodeEvalVerdict::Cleared` terminal prose: allows natural
+/// blank paragraph lines (`\n\n`), multi-row result tables (`> 16` lines), and plain-text `<` / `>`
+/// comparison symbols while still rejecting empty payloads, raw JSON object dumps, and ChatML/XML
+/// control-tag leaks.
+pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<()> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        bail!("empty terminal prose payload");
+    }
+    if trimmed.starts_with('{') {
+        bail!("terminal prose started with raw JSON object brace: {payload:?}");
+    }
+    if payload.contains('\0')
+        || payload.contains("<|")
+        || payload.contains("|>")
+        || payload.contains("</")
+        || payload.contains("<tool_")
+        || payload.contains("<sql>")
     {
-        bail!("terminal prose violates bounded wire contract: {payload:?}");
+        bail!("terminal prose leaked wire control tags: {payload:?}");
+    }
+    if payload.chars().count() > 4_096 {
+        bail!(
+            "terminal prose exceeded 4,096-char wire safety cap ({} chars)",
+            payload.chars().count()
+        );
     }
     Ok(())
 }
@@ -155,31 +181,31 @@ pub fn render_chitchat_exchange(
                 format!("Quick status ping on our {domain_concept} workspace?")
             }
             (ScenarioLanguage::English, 2) => {
-                format!("Hold on, are we still connected to the {domain_concept} tables?")
+                format!("Quick pause—ready for one more {domain_concept} question when you are?")
             }
             (ScenarioLanguage::English, _) => {
                 format!("Got it, ready for another {domain_concept} question?")
             }
             (ScenarioLanguage::Chinese, _) => {
-                format!("收到，{domain_concept} 会话准备好继续下一步查询了吗？")
+                format!("收到，这边还有个关于 {domain_concept} 的后续问题，随时可以继续吗？")
             }
             (ScenarioLanguage::Spanish, _) => {
-                format!("Gracias, ¿sigue lista la sesión de {domain_concept} para otra consulta?")
+                format!("Gracias, ¿listo para una pregunta más sobre {domain_concept}?")
             }
             (ScenarioLanguage::Japanese, _) => {
-                format!("了解です。{domain_concept} セッションは次の確認に進めますか？")
+                format!("ありがとうございます。{domain_concept} についてもう一つ質問してもよろしいですか？")
             }
             (ScenarioLanguage::Russian, _) => {
-                format!("Принято, сессия {domain_concept} готова к следующему запросу?")
+                format!("Спасибо, готовы к ещё одному вопросу по теме {domain_concept}?")
             }
             (ScenarioLanguage::German, _) => {
-                format!("Danke, ist die Sitzung für {domain_concept} bereit für die nächste Prüfung?")
+                format!("Danke! Bereit für eine weitere kurze Frage zu {domain_concept}?")
             }
             (ScenarioLanguage::French, _) => {
-                format!("Merci, la session {domain_concept} est-elle prête pour une autre vérification ?")
+                format!("Merci, prêt pour une autre question sur {domain_concept} ?")
             }
             (ScenarioLanguage::Indonesian, _) => {
-                format!("Terima kasih, apakah sesi {domain_concept} siap untuk pemeriksaan berikutnya?")
+                format!("Terima kasih, siap untuk satu pertanyaan lagi soal {domain_concept}?")
             }
         };
         let reply = sanitize_terminal_line(format!(
@@ -189,22 +215,22 @@ pub fn render_chitchat_exchange(
     } else {
         let user = match (lang, v) {
             (ScenarioLanguage::English, 0) => {
-                format!("Hello! Starting a review on {domain_concept}.")
+                format!("Hello! Saying hi before I share a {domain_concept} question.")
             }
             (ScenarioLanguage::English, 1) => {
-                format!("Hi there, opening the {domain_concept} console.")
+                format!("Hi there—are you ready to help with some {domain_concept} questions today?")
             }
             (ScenarioLanguage::English, 2) => {
-                format!("Good morning, checking in on {domain_concept}.")
+                format!("Good morning! Just checking in before we look at {domain_concept}.")
             }
             (ScenarioLanguage::English, _) => {
-                format!("Hey, standing by for {domain_concept} checks.")
+                format!("Hey! Ready when you are for {domain_concept} questions.")
             }
             (ScenarioLanguage::Chinese, _) => {
-                format!("你好，准备开始检查 {domain_concept} 数据。")
+                format!("你好！打个招呼，稍后想请教你几个关于 {domain_concept} 的问题。")
             }
             (ScenarioLanguage::Spanish, _) => {
-                format!("Hola, abriendo revisión sobre {domain_concept}.")
+                format!("¡Hola! Solo saludando antes de hacerte una consulta sobre {domain_concept}.")
             }
             (ScenarioLanguage::Japanese, _) => {
                 format!("こんにちは。{domain_concept} の確認を始めます。")

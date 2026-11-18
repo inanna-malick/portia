@@ -204,18 +204,26 @@ pub fn write_f64_activation_sidecar(
         .map_err(|e| wire_err(format!("failed writing sidecar {}: {e}", path.display())))
 }
 
-/// Convenience wrapper writing rectangular `&[Vec<f64>]` row matrices as lossless `Dtype::F64`.
+/// Stream rectangular `&[Vec<f64>]` row matrices directly to `path` as lossless `Dtype::F64`
+/// `.safetensors` via a `256 KiB` `BufWriter<File>`, avoiding intermediate `O(N * d)` flat `Vec`
+/// or byte-buffer copies on `150k..250k`-row `9B` (`d = 4096`) harvests.
 pub fn write_f64_row_matrices_sidecar(
     path: &Path,
     matrices: &BTreeMap<String, &[Vec<f64>]>,
 ) -> Result<(), V2CompilerError> {
-    let mut owned: BTreeMap<String, (usize, usize, Vec<f64>)> = BTreeMap::new();
+    use std::io::{BufWriter, Write};
+
+    let mut header_map = serde_json::Map::with_capacity(matrices.len());
+    let mut byte_cursor: usize = 0;
+
     for (name, &rows) in matrices {
         let ncols = rows.first().map_or(0, Vec::len);
         if rows.is_empty() || ncols == 0 {
-            return Err(wire_err(format!("cannot write empty matrix `{name}` to {}", path.display())));
+            return Err(wire_err(format!(
+                "cannot write empty matrix `{name}` to {}",
+                path.display()
+            )));
         }
-        let mut flat = Vec::with_capacity(rows.len() * ncols);
         for (r_idx, r) in rows.iter().enumerate() {
             if r.len() != ncols {
                 return Err(wire_err(format!(
@@ -223,13 +231,64 @@ pub fn write_f64_row_matrices_sidecar(
                     r.len()
                 )));
             }
-            flat.extend_from_slice(r);
+            for (c_idx, &v) in r.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(non_finite_err(path, name, r_idx, c_idx));
+                }
+            }
         }
-        owned.insert(name.clone(), (rows.len(), ncols, flat));
+        let elem_count = rows
+            .len()
+            .checked_mul(ncols)
+            .ok_or_else(|| wire_err(format!("shape [{}, {ncols}] overflows on `{name}`", rows.len())))?;
+        let byte_len = elem_count
+            .checked_mul(8)
+            .ok_or_else(|| wire_err(format!("byte length overflows on `{name}`")))?;
+        let next_cursor = byte_cursor
+            .checked_add(byte_len)
+            .ok_or_else(|| wire_err(format!("cumulative sidecar offset overflows on `{name}`")))?;
+        header_map.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": "F64",
+                "shape": [rows.len(), ncols],
+                "data_offsets": [byte_cursor, next_cursor],
+            }),
+        );
+        byte_cursor = next_cursor;
     }
-    let refs: BTreeMap<String, (usize, usize, &[f64])> = owned
-        .iter()
-        .map(|(k, (nr, nc, v))| (k.clone(), (*nr, *nc, v.as_slice())))
-        .collect();
-    write_f64_activation_sidecar(path, &refs)
+
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))
+        .map_err(|e| wire_err(format!("failed serializing safetensors header: {e}")))?;
+    let pad = (8 - (header_bytes.len() % 8)) % 8;
+    header_bytes.resize(header_bytes.len() + pad, b' ');
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| wire_err(format!("failed creating {}: {e}", parent.display())))?;
+    }
+    let file = File::create(path)
+        .map_err(|e| wire_err(format!("failed creating sidecar {}: {e}", path.display())))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    writer
+        .write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .map_err(|e| wire_err(format!("failed writing header length to {}: {e}", path.display())))?;
+    writer
+        .write_all(&header_bytes)
+        .map_err(|e| wire_err(format!("failed writing header JSON to {}: {e}", path.display())))?;
+
+    for &rows in matrices.values() {
+        for r in rows {
+            for &v in r {
+                writer
+                    .write_all(&canonicalize_zero_f64(v).to_le_bytes())
+                    .map_err(|e| {
+                        wire_err(format!("failed streaming f64 row to {}: {e}", path.display()))
+                    })?;
+            }
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| wire_err(format!("failed flushing sidecar {}: {e}", path.display())))
 }

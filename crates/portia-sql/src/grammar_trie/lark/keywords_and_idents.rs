@@ -122,23 +122,35 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
     }
 }
 
-/// Emit `IDENTIFIER` excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`].
+/// Emit `IDENTIFIER` excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`] plus
+/// `"tables"` / `"columns"` (so bare `table_name IDENTIFIER` never glues `"customers"` + `"tables"`
+/// into `"customerstables"` while keeping a single `O(1)` cyclic DFA).
 pub(super) fn compile_non_reserved_identifier_terminal() -> String {
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
-    format!("IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}))/")
+    format!(
+        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}|tables|columns))/"
+    )
 }
 
 /// Emit `ALIAS_DOT_PREFIX` excluding:
 /// 1. exact unquoted [`PORTABLE_SQL_RESERVED_KEYWORDS`] qualifiers (`group.`, `order.`, `where.`), and
 /// 2. mid-lexeme prefixes matching SQL clause keywords or any reserved-keyword table/column name
 ///    present in `schemas` (preventing unquoted `SELECT group`, `SUM(limit)`, `WHERE check`, and
-///    `GROUP BY group` from entering `[a-zA-Z0-9_]*\.` continuation loops).
+///    `ORDERBY1000...` from entering `[a-zA-Z0-9_]*\.` continuation loops).
 pub(super) fn compile_alias_dot_prefix_terminal(schemas: &[TableSchema]) -> String {
     const CLAUSE_STEMS: &[&str] = &[
-        "except", "from", "having", "intersect", "into", "offset", "select", "union", "values",
+        "crossjoin", "except", "from", "groupby", "having", "innerjoin", "intersect", "into",
+        "leftjoin", "limit", "offset", "orderby", "rightjoin", "select", "union", "values",
         "where",
     ];
-    let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
+    let table_names_lower: BTreeSet<String> = schemas
+        .iter()
+        .map(|sc| sc.table_name.trim().to_ascii_lowercase())
+        .collect();
+    let mut exact_blocked: BTreeSet<String> = PORTABLE_SQL_RESERVED_KEYWORDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let mut blocked_stems: BTreeSet<String> =
         CLAUSE_STEMS.iter().map(|s| (*s).to_string()).collect();
     for sc in schemas {
@@ -148,14 +160,25 @@ pub(super) fn compile_alias_dot_prefix_terminal(schemas: &[TableSchema]) -> Stri
         }
         for col in &sc.columns {
             let cname = col.name.trim();
-            if is_simple_ascii_sql_ident(cname) && is_portable_sql_reserved_keyword(cname) {
-                blocked_stems.insert(cname.to_ascii_lowercase());
+            if is_simple_ascii_sql_ident(cname) {
+                let low = cname.to_ascii_lowercase();
+                if is_portable_sql_reserved_keyword(cname) {
+                    blocked_stems.insert(low);
+                } else if !table_names_lower.contains(&low) {
+                    exact_blocked.insert(escape_lark_regex_literal(&low));
+                }
             }
         }
     }
+    let kw_union: Vec<&str> = exact_blocked.iter().map(String::as_str).collect();
     let stem_union: Vec<&str> = blocked_stems.iter().map(String::as_str).collect();
+    // Query-local table/CTE aliases (`FROM tbl AS t1`, `WITH c_acc AS (...)`) are bounded to 12
+    // ASCII ident chars (`{0,11}`) so unprobed column prefixes cannot spin 2,048-token Kleene
+    // continuation loops (`max_pending_reqsIS0.`); full table qualifiers of arbitrary length still
+    // match `table_name "."` (`SCHEMA_TABLE_IDENT "."`).
     format!(
-        "ALIAS_DOT_PREFIX\t: /[a-zA-Z_][a-zA-Z0-9_]*\\./ & ~/(?i:(?:{kw_union}))\\./ & ~/(?i:(?:{}))[a-zA-Z0-9_]*\\./",
+        "ALIAS_DOT_PREFIX\t: /(?:[a-z_][a-z0-9_]{{0,11}}|[A-Z_][A-Z0-9_]{{0,11}})\\./ & ~/(?i:(?:{}))\\./ & ~/(?i:(?:{}))[a-zA-Z0-9_]*\\./",
+        kw_union.join("|"),
         stem_union.join("|")
     )
 }
@@ -210,13 +233,22 @@ where
 
     let mut top_groups = Vec::with_capacity(2);
     if !unquoted_branches.is_empty() {
-        let joined = unquoted_branches.join("|");
         match dialect {
             SqlDialectKind::Sqlite | SqlDialectKind::Postgres => {
-                top_groups.push(format!("(?i:{joined})"));
+                // Accept canonical lowercase or canonical ALL-CAPS without permitting mixed-case
+                // SpongeBob tokenizations (`DEsCriBe BoloMeter_Peak_TiCkeTS`).
+                let mut canonical_cases = Vec::with_capacity(unquoted_branches.len() * 2);
+                for b in &unquoted_branches {
+                    canonical_cases.push(b.clone());
+                    let up = b.to_ascii_uppercase();
+                    if up != *b {
+                        canonical_cases.push(up);
+                    }
+                }
+                top_groups.push(format!("(?:{})", canonical_cases.join("|")));
             }
             SqlDialectKind::MySql => {
-                top_groups.push(format!("(?:{joined})"));
+                top_groups.push(format!("(?:{})", unquoted_branches.join("|")));
             }
         }
     }

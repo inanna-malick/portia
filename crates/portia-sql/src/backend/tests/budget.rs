@@ -246,7 +246,7 @@ fn pg_xact_deltas_mixed_case_views_and_short_secret_url_scrubber() {
     else {
         panic!("expected LarkGrammar");
     };
-    assert!(lark.contains("\\\"(?:Items|items)\\\"") && lark.contains("(?i:items)"));
+    assert!(lark.contains("\\\"(?:Items|items)\\\"") && lark.contains("(?:items|ITEMS)"));
 
     let raw_url = "postgres://postgres:a@127.0.0.1:5432/app";
     let err = anyhow!(

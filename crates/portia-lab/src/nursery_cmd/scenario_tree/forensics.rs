@@ -6,7 +6,7 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, open_node_pre_state_backend, DbSnapshot, NodeOracleSpec,
+    execute_sqlite_statement, open_node_effective_pre_state_backend, DbSnapshot, NodeOracleSpec,
     ProceduralSqlWorld, ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
 };
 use portia_runtime::SessionRunError;
@@ -233,12 +233,15 @@ pub(super) fn extract_reference_sql(node: &ScenarioBranchNode) -> Vec<String> {
 pub(super) fn compute_expected_vs_actual_diff(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
+    pre_sqlite_path: Option<&Path>,
     post_sqlite_path: &Path,
 ) -> Vec<TableDiff> {
     let Ok(actual_snap) = DbSnapshot::capture_file(post_sqlite_path) else {
         return Vec::new();
     };
-    let Ok(ref_conn) = open_node_pre_state_backend(world, node) else {
+    let Ok((ref_conn, _ref_guard)) =
+        open_node_effective_pre_state_backend(world, node, pre_sqlite_path)
+    else {
         return Vec::new();
     };
     if let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle {
@@ -257,10 +260,28 @@ pub(super) fn format_replay_command(
     episode_index: usize,
     node_id: usize,
 ) -> String {
-    let mut cmd = format!(
-        "portia-lab nursery --seed {} --only-episode {episode_index} --only-node {node_id} --branch-factor {} --user-turns {}",
-        cfg.seed, cfg.branch_factor, cfg.max_depth
-    );
+    let mut cmd = if let Some(ref bank_path) = cfg.load_bank_path {
+        format!(
+            "portia-lab nursery --load-bank-json {:?} --only-episode {episode_index} --only-node {node_id}",
+            bank_path
+        )
+    } else if let Some(act) = cfg.act_filter {
+        format!(
+            "portia-lab nursery --seed {} --act {} --only-episode {episode_index} --only-node {node_id}",
+            cfg.seed,
+            act.as_cli_slug()
+        )
+    } else {
+        format!(
+            "portia-lab nursery --seed {} --only-episode {episode_index} --only-node {node_id} --branch-factor {} --user-turns {}",
+            cfg.seed, cfg.branch_factor, cfg.max_depth
+        )
+    };
+    if cfg.load_bank_path.is_some() {
+        if let Some(act) = cfg.act_filter {
+            cmd.push_str(&format!(" --act {}", act.as_cli_slug()));
+        }
+    }
     if cfg.self_check {
         cmd.push_str(" --self-check");
     } else {
@@ -269,11 +290,13 @@ pub(super) fn format_replay_command(
             cmd.push_str(&format!(" --cartridge {:?}", cart));
         }
     }
-    if let Some(band) = cfg.scale_band {
-        cmd.push_str(&format!(
-            " --scale-band {}",
-            crate::nursery_cmd::format_scale_band_cli_slug(band)
-        ));
+    if cfg.load_bank_path.is_none() && cfg.act_filter.is_none() {
+        if let Some(band) = cfg.scale_band {
+            cmd.push_str(&format!(
+                " --scale-band {}",
+                crate::nursery_cmd::format_scale_band_cli_slug(band)
+            ));
+        }
     }
     if cfg.blind_schema {
         cmd.push_str(" --blind-schema");

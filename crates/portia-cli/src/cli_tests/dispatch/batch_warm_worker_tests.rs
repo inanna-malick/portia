@@ -178,7 +178,31 @@ with open(rpc_path, "a") as rf:
     assert_eq!(out_lines[1].case_id.as_deref(), Some("beta-write-02"));
     assert_eq!(out_lines[1].summary.status, SessionOutcomeStatus::Completed);
     assert_eq!(out_lines[1].summary.writes_committed, 1);
-    assert!(trace_b.is_file(), "per-task trace_jsonl must be written");
+    let beta_requests = rpcs.split(|r| r["op"] == "reset_session").nth(2).unwrap();
+    let expected_forwards: Vec<_> = beta_requests.iter().filter_map(|r| {
+        let ids = match r["op"].as_str()? {
+            "prefill" => serde_json::json!([1, 2, 3]),
+            "consume_token" => serde_json::json!([r["token_id"]]),
+            _ => return None,
+        };
+        Some((r["bank"].clone(), ids))
+    }).collect();
+    let mut recorded_forwards = Vec::new();
+    for line in std::fs::read_to_string(&trace_b).unwrap().lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let bank = match record["event"].as_str() {
+            Some("user_prompt_prefilled") => "resolved_bank",
+            Some("turn") => "consumer_bank",
+            _ => continue,
+        };
+        for span in record["spans"].as_array().unwrap() {
+            recorded_forwards.push((span[bank].clone(), span["token_ids"].clone()));
+        }
+        if let Some(span) = record["observation_span"].as_object() {
+            recorded_forwards.push((span["resolved_bank"].clone(), span["token_ids"].clone()));
+        }
+    }
+    assert_eq!(recorded_forwards, expected_forwards);
 
     assert_eq!(
         out_lines[2].case_id.as_deref(),

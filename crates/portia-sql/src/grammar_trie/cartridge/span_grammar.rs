@@ -40,12 +40,12 @@ pub fn compile_epistemic_span_grammar(
                 "PROBE_TABLE_IDENT",
                 cart.dialect,
             );
-            let catalog_rule = "\"SHOW TABLES\"i";
+            let catalog_rule = "(\"SHOW TABLES\" | \"show tables\")";
             let (start_rhs, term_suffix) = match (cart.catalog.is_discovered(), compiled_probe_tables)
             {
                 (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
                 (true, Some((table_rhs, term_def))) => (
-                    format!("\"DESCRIBE \"i ({table_rhs})"),
+                    format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
                     term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
                 ),
             };

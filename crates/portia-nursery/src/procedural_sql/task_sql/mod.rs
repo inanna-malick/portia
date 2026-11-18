@@ -2,13 +2,17 @@
 //! `--blind-schema` role projection, and flawed-SQL mutation generation (`< 650` LOC per file).
 
 mod commit_dml;
+mod detective_dml;
 mod guards_and_warm;
 mod read_joins;
 mod read_select;
+mod warm_followups;
 
 use portia_core::Mode;
+use serde::{Deserialize, Serialize};
 
 use super::prompts::{render_chitchat_exchange, ScenarioLanguage};
+use super::roguelite_deck::{DiagnosticReadStyle, SessionEnvelope, TurnHazardCard};
 use super::schema::{qi, sql_ident, PrimaryKeyValue, ProceduralSqlWorld};
 use super::tasks::{
     adapt_task_to_world, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind,
@@ -16,13 +20,38 @@ use super::tasks::{
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
 };
 
-#[derive(Debug, Clone, Copy)]
-pub struct NodeSynthesisOptions {
-    pub language: ScenarioLanguage,
-    pub english_opening_hint: usize,
-    pub blind_schema: bool,
+/// Strictly `'turn`-scoped intent specification (`task` + turn-local diagnostic/hazard choices).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnIntentSpec {
+    pub task: BranchTaskKind,
+    pub opening_hint: usize,
+    pub diagnostic_style: DiagnosticReadStyle,
     pub fast_forward_distractor_probes: bool,
-    pub force_read_only_on_reads: bool,
+    pub turn_hazards: Vec<TurnHazardCard>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TurnSynthCtx<'a> {
+    pub session: &'a SessionEnvelope,
+    pub opening_hint: usize,
+    pub diagnostic_style: DiagnosticReadStyle,
+}
+
+impl TurnSynthCtx<'_> {
+    #[must_use]
+    pub const fn language(self) -> ScenarioLanguage {
+        self.session.actor.language
+    }
+
+    #[must_use]
+    pub const fn is_blind(self) -> bool {
+        self.session.actor.schema_visibility.is_blind()
+    }
+
+    #[must_use]
+    pub const fn is_select_star(self) -> bool {
+        self.diagnostic_style.is_select_star()
+    }
 }
 
 /// Resolved table/column/key display labels: exact SQL identifiers when `!blind_schema`, or
@@ -53,9 +82,9 @@ pub(super) struct PromptNouns {
 }
 
 impl PromptNouns {
-    pub(super) fn resolve(world: &ProceduralSqlWorld, opts: NodeSynthesisOptions) -> Self {
+    pub(super) fn resolve(world: &ProceduralSqlWorld, ctx: TurnSynthCtx<'_>) -> Self {
         let q = world.spec.quoting;
-        if !opts.blind_schema {
+        if !ctx.is_blind() {
             let pk_cols = world
                 .pk
                 .names()
@@ -124,7 +153,93 @@ impl PromptNouns {
         let dom = &world.domain_concept;
         let pmet = &world.primary_metric_concept;
         let cmet = &world.child_metric_concept;
-        match opts.language {
+        let inv = world.identifier_inventory();
+        let humanize_ident = |ident: &str, prefix: &str, fallback: String| -> String {
+            if world.spec.quoting != crate::procedural_sql::schema::QuotingStyle::CleanSnakeCase
+                || !ident.contains('_')
+            {
+                return fallback;
+            }
+            let words: Vec<&str> = ident
+                .split('_')
+                .filter(|w| !w.is_empty())
+                .map(|w| match w {
+                    "ref" => "reference",
+                    "pk" => "key",
+                    "id" => "identifier",
+                    "qty" => "quantity",
+                    "pct" => "percentage",
+                    "val" => "value",
+                    "mins" => "minutes",
+                    "iso" => "timestamp",
+                    "s" => "seconds",
+                    "d" => "days",
+                    "usd" => "USD",
+                    "mib" => "MiB",
+                    "bps" => "bps",
+                    "db" => "dB",
+                    "mv" => "mV",
+                    other => other,
+                })
+                .collect();
+            if words.len() < 2 {
+                return fallback;
+            }
+            let joined = words.join(" ");
+            let cand = if prefix.is_empty() {
+                joined
+            } else {
+                format!("{prefix} {joined}")
+            };
+            let cand_low = cand.to_ascii_lowercase();
+            if inv.tables_lower.iter().any(|t| cand_low.contains(t))
+                || inv
+                    .columns_lower
+                    .iter()
+                    .filter(|c| c.contains('_') || c.contains(' '))
+                    .any(|c| cand_low.contains(c))
+            {
+                fallback
+            } else {
+                cand
+            }
+        };
+        let raw_child_tbl = world
+            .child_schema
+            .as_ref()
+            .map(|c| c.table_name.as_str())
+            .or_else(|| world.star_schema.as_ref().map(|s| s.mid_table.as_str()))
+            .unwrap_or("");
+        let raw_child_pk = world
+            .child_schema
+            .as_ref()
+            .map(|c| c.pk_col.as_str())
+            .unwrap_or("");
+        let raw_child_cnt = world
+            .child_schema
+            .as_ref()
+            .map(|c| c.counted_col.as_str())
+            .unwrap_or("");
+        let raw_child_note = world
+            .child_schema
+            .as_ref()
+            .map(|c| c.note_col.as_str())
+            .unwrap_or("");
+        let raw_pk_first = world.pk.names().first().copied().unwrap_or("");
+        let raw_off = world
+            .nullable_real_cols
+            .as_ref()
+            .map_or("", |r| r.offset_col.as_str());
+        let raw_drf = world
+            .nullable_real_cols
+            .as_ref()
+            .map_or("", |r| r.drift_col.as_str());
+        let raw_stp = world
+            .nullable_real_cols
+            .as_ref()
+            .map_or("", |r| r.stamp_col.as_str());
+
+        let mut base = match ctx.language() {
             ScenarioLanguage::English => Self {
                 primary_tbl: format!("the main {dom} dataset"),
                 child_tbl: format!("the dependent {cmet} dataset"),
@@ -317,20 +432,62 @@ impl PromptNouns {
                 leaf_qty: "kuantitas baris".to_string(),
                 leaf_unit: "harga satuan".to_string(),
             },
+        };
+        let art = match ctx.language() {
+            ScenarioLanguage::English => "the",
+            ScenarioLanguage::Spanish => "el campo",
+            ScenarioLanguage::German => "das Feld",
+            ScenarioLanguage::French => "le champ",
+            ScenarioLanguage::Indonesian => "kolom",
+            ScenarioLanguage::Chinese | ScenarioLanguage::Japanese | ScenarioLanguage::Russian => "",
+        };
+        let tbl_art = match ctx.language() {
+            ScenarioLanguage::English => "the",
+            ScenarioLanguage::Spanish => "el registro",
+            ScenarioLanguage::German => "den Bestand",
+            ScenarioLanguage::French => "le registre",
+            ScenarioLanguage::Indonesian => "daftar",
+            ScenarioLanguage::Chinese | ScenarioLanguage::Japanese | ScenarioLanguage::Russian => "",
+        };
+        if matches!(
+            ctx.language(),
+            ScenarioLanguage::English
+                | ScenarioLanguage::Spanish
+                | ScenarioLanguage::German
+                | ScenarioLanguage::French
+                | ScenarioLanguage::Indonesian
+        ) {
+            base.primary_tbl = humanize_ident(&world.primary_table, tbl_art, base.primary_tbl);
+            base.child_tbl = humanize_ident(raw_child_tbl, tbl_art, base.child_tbl);
+            if world.pk.count() == 1 {
+                base.pk_cols = humanize_ident(raw_pk_first, art, base.pk_cols);
+            }
+            base.handle = humanize_ident(&world.handle_col, art, base.handle);
+            base.group = humanize_ident(&world.group_col, art, base.group);
+            base.metric = humanize_ident(&world.metric_col, art, base.metric);
+            base.rate = humanize_ident(&world.rate_col, art, base.rate);
+            base.offset = humanize_ident(raw_off, art, base.offset);
+            base.drift = humanize_ident(raw_drf, art, base.drift);
+            base.stamp = humanize_ident(raw_stp, art, base.stamp);
+            base.child_pk = humanize_ident(raw_child_pk, art, base.child_pk);
+            base.child_counted = humanize_ident(raw_child_cnt, art, base.child_counted);
+            base.child_note = humanize_ident(raw_child_note, art, base.child_note);
         }
+        base
     }
 
-    pub(super) fn key_pred(&self, world: &ProceduralSqlWorld, key: &PrimaryKeyValue, opts: NodeSynthesisOptions) -> String {
-        if !opts.blind_schema {
+    pub(super) fn key_pred(
+        &self,
+        world: &ProceduralSqlWorld,
+        key: &PrimaryKeyValue,
+        ctx: TurnSynthCtx<'_>,
+    ) -> String {
+        if !ctx.is_blind() {
             world.pk.where_eq(key, world.spec.quoting)
         } else {
             format!("{} = {}", self.pk_cols, key.label())
         }
     }
-}
-
-pub(super) fn finalize_prompt(body: String, _opts: NodeSynthesisOptions) -> String {
-    body
 }
 
 pub(super) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
@@ -348,36 +505,37 @@ pub(super) fn push_decoy_flaw(world: &ProceduralSqlWorld, flaws: &mut Vec<String
     }
 }
 
-/// Synthesize a complete [`SynthesizedNodePlan`] for `requested_task` on `(world, state)`.
+/// Synthesize a complete [`SynthesizedNodePlan`] for `turn_spec` under `(world, session, state)`.
 #[must_use]
 pub fn synthesize_node_plan(
     world: &ProceduralSqlWorld,
+    session: &SessionEnvelope,
     state: &NodeWorldState,
-    requested_task: BranchTaskKind,
-    opts: NodeSynthesisOptions,
+    turn_spec: &TurnIntentSpec,
 ) -> SynthesizedNodePlan {
-    let task_kind = adapt_task_to_world(world, state, requested_task);
+    let task_kind = adapt_task_to_world(world, session.access_mode, state, turn_spec.task.clone());
     let mut post_state = state.clone();
-    post_state.focused_row_alive = false;
+    post_state.memory.focused_row_alive = false;
+    post_state.memory.last_vetoed_delete = None;
+    post_state.memory.cleared_ledger_owner = None;
 
-    if matches!(
-        task_kind,
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::Turn0Chitchat)
-            | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmChitchat)
-    ) {
-        let warm = matches!(task_kind, BranchTaskKind::WarmFollowup(_));
+    let ctx = TurnSynthCtx {
+        session,
+        opening_hint: turn_spec.opening_hint,
+        diagnostic_style: turn_spec.diagnostic_style,
+    };
+
+    if matches!(task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)) {
+        let warm = state.memory.catalog_discovered;
         let (prompt, reply) = render_chitchat_exchange(
-            opts.language,
+            ctx.language(),
             &world.domain_concept,
             warm,
-            opts.english_opening_hint,
+            turn_spec.opening_hint,
         );
         return SynthesizedNodePlan {
             task_kind,
-            language: opts.language,
             english_opening: None,
-            read_only: false,
-            blind_schema: false,
             user_prompt: prompt,
             ask_reply: None,
             operator_policy: WriteApprovalPolicy::Approve,
@@ -398,7 +556,7 @@ pub fn synthesize_node_plan(
         world,
         &mut post_state,
         &required_tables,
-        opts.blind_schema || opts.fast_forward_distractor_probes,
+        ctx.is_blind() || turn_spec.fast_forward_distractor_probes,
     );
     let first_read_rule = if ran_describe {
         EpistemicRuleTag::R3aReadAfterPragma
@@ -412,7 +570,7 @@ pub fn synthesize_node_plan(
             state,
             &mut post_state,
             *shape,
-            opts,
+            ctx,
             first_read_rule,
             &required_tables,
             &mut steps,
@@ -423,7 +581,8 @@ pub fn synthesize_node_plan(
             &mut post_state,
             *op,
             approval.clone(),
-            opts,
+            None,
+            ctx,
             first_read_rule,
             &mut steps,
         ),
@@ -433,7 +592,7 @@ pub fn synthesize_node_plan(
                 state,
                 &mut post_state,
                 *trap,
-                opts,
+                ctx,
                 first_read_rule,
                 &mut steps,
             )
@@ -443,7 +602,18 @@ pub fn synthesize_node_plan(
                 world,
                 state,
                 &mut post_state,
-                opts,
+                ctx,
+                first_read_rule,
+                &mut steps,
+            )
+        }
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) => {
+            guards_and_warm::synthesize_twin_resolve_update(
+                *choice,
+                world,
+                state,
+                &mut post_state,
+                ctx,
                 first_read_rule,
                 &mut steps,
             )
@@ -453,7 +623,7 @@ pub fn synthesize_node_plan(
             state,
             &mut post_state,
             *repair,
-            opts,
+            ctx,
             first_read_rule,
             &required_tables,
             &mut steps,
@@ -463,12 +633,12 @@ pub fn synthesize_node_plan(
             state,
             &mut post_state,
             *wf,
-            opts,
+            ctx,
             first_read_rule,
             &required_tables,
             &mut steps,
         ),
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::Turn0Chitchat) => unreachable!(),
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) => unreachable!(),
     }
 }
 
@@ -479,13 +649,27 @@ fn required_tables_for_task(
 ) -> Vec<String> {
     let pt = world.primary_table.clone();
     match task {
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
+            let veto = state.memory.last_vetoed_delete.as_ref().expect("adapted veto follow-up");
+            required_tables_for_task(world, state, &BranchTaskKind::CommitDml {
+                op: veto.operation,
+                approval: WriteApprovalPolicy::Approve,
+            })
+        }
         BranchTaskKind::ReadSelect(
             ReadSelectShape::CompositeJoinMismatch
             | ReadSelectShape::TwoHopLookup
             | ReadSelectShape::LeftJoinZeroCount,
         )
         | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists)
-        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable) => {
+        | BranchTaskKind::WarmFollowup(
+            WarmFollowupKind::WarmJoinSecondTable
+            | WarmFollowupKind::RetireParentAfterVoidedMidCleanup,
+        )
+        | BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ReconcileDriftedParentFromChild,
+            ..
+        } => {
             if let Some(ch) = &world.child_schema {
                 vec![pt, ch.table_name.clone()]
             } else if let Some(st) = &world.star_schema {
@@ -501,11 +685,22 @@ fn required_tables_for_task(
             None => vec![pt],
         },
         BranchTaskKind::CommitDml {
+            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+            ..
+        } => match &world.star_schema {
+            Some(st) => vec![st.mid_table.clone(), st.leaf_table.clone()],
+            None => vec![pt],
+        },
+        BranchTaskKind::CommitDml {
             op: DmlOperationKind::UnreferencedDelete,
             ..
         } => {
-            if let Some(st) = world.star_schema.as_ref().filter(|_| !state.empty_mid_deleted) {
-                vec![st.mid_table.clone(), st.leaf_table.clone()]
+            if let Some(st) = &world.star_schema {
+                if !state.db.empty_mid_deleted && state.db.inserted_child_count == 0 {
+                    vec![st.mid_table.clone(), st.leaf_table.clone()]
+                } else {
+                    vec![pt, st.mid_table.clone()]
+                }
             } else if let Some(ch) = &world.child_schema {
                 vec![pt, ch.table_name.clone()]
             } else {
@@ -536,18 +731,18 @@ fn build_probe_steps(
 ) -> (Vec<ReferenceTurnStep>, bool) {
     let mut steps = Vec::new();
     let mut ran_describe = false;
-    let was_cold = !post_state.catalog_discovered;
+    let was_cold = !post_state.memory.catalog_discovered;
 
     if was_cold {
         steps.push(h_step(
             EpistemicRuleTag::R1ProbeCatalogInitial,
             "SHOW TABLES;".to_string(),
         ));
-        post_state.catalog_discovered = true;
+        post_state.memory.catalog_discovered = true;
     }
 
     for (idx, tbl) in required_tables.iter().enumerate() {
-        if post_state.probed_tables.insert(tbl.clone()) {
+        if post_state.memory.probed_tables.insert(tbl.clone()) {
             let rule = if was_cold {
                 if idx == 0 {
                     EpistemicRuleTag::R2aProbeAfterCatalog
@@ -564,7 +759,7 @@ fn build_probe_steps(
 
     if was_cold && fast_forward_distractors {
         for d in &world.distractors {
-            if post_state.probed_tables.insert(d.table_name.clone()) {
+            if post_state.memory.probed_tables.insert(d.table_name.clone()) {
                 steps.push(ReferenceTurnStep {
                     mode: Mode::Probe,
                     harvest_role: StepHarvestRole::FastForward {

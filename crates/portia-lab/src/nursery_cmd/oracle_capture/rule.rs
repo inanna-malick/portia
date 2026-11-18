@@ -6,13 +6,15 @@ use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::Mode;
 pub use portia_nursery::procedural_sql::EpistemicRuleTag as OracleRule;
+use portia_nursery::procedural_sql::{ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
 use portia_runtime::CaptureBoundary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Maximum `CalibrationTrain` episode count allowed during `--oracle-capture-out` (`<= 12`).
-pub const MAX_ORACLE_TRAIN_EPISODES: usize = 12;
+/// Maximum `CalibrationTrain` episode count allowed during `--oracle-capture-out` (`<= 26`,
+/// matching `TRAIN_DOMAIN_COUNT = 26`).
+pub const MAX_ORACLE_TRAIN_EPISODES: usize = 26;
 
 /// Default deterministic seed for procedural `CalibrationTrain` scenario-tree harvesting.
 pub const DEFAULT_ORACLE_CAPTURE_SEED: u64 = 0xCA11_B000_2026_1116;
@@ -35,11 +37,10 @@ pub const fn is_compiled_structural_payload_boundary(
     boundary: &CaptureBoundary,
 ) -> bool {
     matches!(boundary, CaptureBoundary::CloseTag { subtoken_index: 0 })
-        || (matches!(mode, Mode::Read) && matches!(boundary, CaptureBoundary::AfterSelect))
         || (matches!(mode, Mode::Write) && matches!(boundary, CaptureBoundary::Opener))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OracleCaptureHarvestConfig {
     pub model_family: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +50,10 @@ pub struct OracleCaptureHarvestConfig {
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_band: Option<BiasedScaleBand>,
+    #[serde(default)]
+    pub blind_schema: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_bank_trees: Option<Vec<ScenarioBranchTree>>,
     pub target_layer: Option<usize>,
     pub max_plan_tokens: usize,
     pub widened_slots: usize,
@@ -65,9 +70,11 @@ impl Default for OracleCaptureHarvestConfig {
         Self {
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             checkpoint_dir: None,
-            episodes: MAX_ORACLE_TRAIN_EPISODES,
+            episodes: DEFAULT_CALIBRATION_V2_WORLD_COUNT,
             seed: DEFAULT_ORACLE_CAPTURE_SEED,
             scale_band: None,
+            blind_schema: false,
+            load_bank_trees: None,
             target_layer: None,
             max_plan_tokens: 160,
             widened_slots: 128,

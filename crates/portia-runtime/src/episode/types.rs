@@ -77,6 +77,7 @@ pub enum EpisodeStreamEvent<'a, Obs> {
         turn_index: usize,
         ui_turn_index: usize,
         completed: &'a CompletedRelayTurn,
+        spans: &'a [EpisodeWireSpan],
     },
     TurnExecuted {
         turn_index: usize,

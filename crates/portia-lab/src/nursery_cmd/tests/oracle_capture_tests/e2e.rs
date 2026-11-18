@@ -36,13 +36,13 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     let compiled_cartridge_path = temp_dir.path().join("compiled_unified_cartridge.json");
 
     let bad_cfg = OracleCaptureHarvestConfig {
-        episodes: 13,
+        episodes: 27,
         checkpoint_dir: Some(ckpt_dir.clone()),
         ..OracleCaptureHarvestConfig::default()
     };
     assert!(
         run_oracle_capture_harvest(&mut worker, &bad_cfg, &capture_json_path).is_err(),
-        "episodes > 12 must be rejected"
+        "episodes > 26 must be rejected"
     );
 
     let cfg = OracleCaptureHarvestConfig {
@@ -100,14 +100,14 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         "OrientTrunk must restore all 20 unimodal OracleRule obligations"
     );
     for ob in &orient_obs {
-        assert_eq!(ob["theta_rad"].as_f64(), Some(0.65));
-        assert_eq!(ob["gate_target"].as_f64(), Some(3.5));
-        assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.5));
+        assert_eq!(ob["theta_rad"].as_f64(), Some(0.72));
+        assert_eq!(ob["gate_target"].as_f64(), Some(4.2));
+        assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
 
-    // 6 CloseTag_0 + 1 Read ExplicitProj + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 16!
-    assert_eq!(receipt.payload_positive_counts.len(), 16);
-    assert!(receipt
+    // 6 CloseTag_0 + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 15 (0 AfterSelect column injection)!
+    assert_eq!(receipt.payload_positive_counts.len(), 15);
+    assert!(!receipt
         .payload_positive_counts
         .contains_key("payload_read_explicit_proj"));
     for verb_tid in [220u32, 221, 222] {
@@ -190,7 +190,7 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         let payload_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
         let payload_bank = &compiled_bundle.banks[&payload_key];
         if mode == Mode::Read {
-            assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 2);
+            assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 1);
         }
         assert!(payload_bank.values().flatten().all(|entry| {
             entry.slot_lo >= 32

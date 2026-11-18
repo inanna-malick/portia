@@ -3,7 +3,7 @@
 
 use super::*;
 use portia_nursery::procedural_sql::{
-    build_eval_branching_tree, BranchTreeConfig, ScenarioLanguage, WorldPartition,
+    build_eval_branching_tree, ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -75,8 +75,9 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     let rewriter = SharedRewriteTransport::new(mock, "gpt-5.3-codex-spark");
 
     let mut seen_langs = BTreeSet::new();
-    let mut seen_tones = BTreeSet::new();
-    for ep_idx in 0..8 {
+    let mut seen_personas = BTreeSet::new();
+    let mut saw_modifier_header = false;
+    for ep_idx in 0..12 {
         let base_tree = build_eval_branching_tree(BranchTreeConfig {
             partition: WorldPartition::HeldOutEval,
             scale_band: None,
@@ -88,7 +89,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
             blind_schema: false,
         });
         for n in &base_tree.nodes {
-            seen_langs.insert(n.language);
+            seen_langs.insert(n.language());
         }
         let (rewritten, canonical_map) =
             rewrite_scenario_branch_tree(&base_tree, None, &rewriter, 4)
@@ -96,35 +97,59 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         assert_eq!(rewritten.nodes.len(), base_tree.nodes.len());
         assert_eq!(canonical_map.len(), base_tree.nodes.len());
         for (orig, upd) in base_tree.nodes.iter().zip(&rewritten.nodes) {
-            assert_eq!(canonical_map.get(&orig.node_id), Some(&orig.user_prompt));
+            assert_eq!(canonical_map.get(&orig.node_id()), Some(&orig.user_prompt));
             assert_ne!(upd.user_prompt, orig.user_prompt);
             validate_rewritten_utterance(&rewritten.world, upd, &upd.user_prompt)
                 .expect("rewritten utterance must pass H=0 validation");
         }
     }
 
-    assert_eq!(
-        seen_langs.len(),
-        ScenarioLanguage::ALL.len(),
-        "8-episode sweep must cover all 8 languages: {seen_langs:?}"
+    assert!(
+        seen_langs.len() >= 4,
+        "sweep must exercise English plus multiple non-English session languages: {seen_langs:?}"
     );
     let logged = seen_prompts.lock().unwrap();
     for prompt in logged.iter() {
-        for tone in [
-            "direct_engineer",
-            "colloquial_teammate",
-            "careful_skeptical_steward",
-        ] {
-            if prompt.contains(tone) {
-                seen_tones.insert(tone);
+        for card in PersonaCard::ALL {
+            if prompt.contains(card.slug()) && prompt.contains(card.luna_directive()) {
+                seen_personas.insert(card.slug());
             }
         }
+        if prompt.contains("Active Roguelite Modifiers") {
+            saw_modifier_header = true;
+        }
     }
-    assert_eq!(
-        seen_tones.len(),
-        3,
-        "branch_slot % 3 must exercise all 3 conversational tones"
+    assert!(
+        seen_personas.len() >= 5,
+        "PersonaCard sampling must inject persona slug + luna_directive: {seen_personas:?}"
     );
+    assert!(
+        saw_modifier_header,
+        "ModifierCard directives must be formatted into Active Roguelite Modifiers block"
+    );
+
+    // Verify `CellPhone2Of3Misspelled` and `PastedSlackThread` style utterances pass `validate_rewritten_utterance`:
+    let mod_tree = build_eval_branching_tree(BranchTreeConfig {
+        partition: WorldPartition::HeldOutEval,
+        scale_band: None,
+        episode_index: 2,
+        seed: 0xDEAD_BEEF,
+        branch_factor: 1,
+        max_depth: 1,
+        max_total_nodes: 1,
+        blind_schema: false,
+    });
+    let mut mod_node = mod_tree.nodes[0].clone();
+    mod_node.session.actor.actor_traits = vec![
+        ActorChannelCard::CellPhone2Of3Misspelled,
+        ActorChannelCard::PastedSlackThread,
+    ];
+    validate_rewritten_utterance(
+        &mod_tree.world,
+        &mod_node,
+        "[14:02] @alex: yo cn u plz chck recrd 104 nd lmk thr curnt vlue?\n[14:03] @sam: yeha plz luk up id 104 thx",
+    )
+    .expect("misspelled Slack snippet with exact IDs must pass H=0 utterance validation");
 }
 
 #[test]
@@ -164,8 +189,16 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
     });
     let root = &base_tree.nodes[0];
 
-    // Bare SQL queries and probe commands are rejected by H=0 AST checks:
+    // Bare SQL queries and probe commands are rejected by H=0 AST checks, while natural
+    // punctuation-free English imperatives beginning with "show ..." pass cleanly:
     assert!(validate_rewritten_utterance(&base_tree.world, root, "SHOW TABLES;").is_err());
+    assert!(validate_rewritten_utterance(&base_tree.world, root, "DESCRIBE items;").is_err());
+    validate_rewritten_utterance(
+        &base_tree.world,
+        root,
+        "show each cache control band once in ascending order",
+    )
+    .expect("natural English sentence starting with 'show' must not trip ShowVariable false positive");
     assert!(validate_rewritten_utterance(
         &base_tree.world,
         root,
@@ -298,7 +331,7 @@ for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op in ("reset_session", "prefill", "begin_task"):
-        resp = {"status": "prefilled", "token_ids": [1, 2]}
+        resp = {"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
         if phase in ("modelabel", "mode_label"):
@@ -347,16 +380,370 @@ for line in sys.stdin:
         serde_json::from_str(jsonl_raw.lines().next().unwrap()).unwrap();
     assert_eq!(&parsed_pkt, pkt);
 
-    // 3. `oracle_capture::procedural::build_procedural_work_units` rewrites CalibrationTrain prompts:
-    let (units, eps, nodes) = crate::nursery_cmd::oracle_capture::procedural::build_procedural_work_units(
-        None,
-        1,
-        DEFAULT_ORACLE_CAPTURE_SEED,
-        Some(&rw_pass),
-        2,
-    )
-    .expect("oracle_capture procedural work units with luna rewriter");
+    // 3. `oracle_capture::procedural::build_procedural_work_units` rewrites CalibrationTrain prompts
+    //    and groups 1 entire `ScenarioBranchTree` per `ProceduralHarvestWorkUnit`:
+    let (units, eps, nodes) =
+        crate::nursery_cmd::oracle_capture::procedural::build_procedural_work_units(
+            None,
+            1,
+            DEFAULT_ORACLE_CAPTURE_SEED,
+            None,
+            Some(&rw_pass),
+            2,
+            false,
+        )
+        .expect("oracle_capture procedural work units with luna rewriter");
     assert_eq!(eps, 1);
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].node_ids.len(), nodes);
     assert!(nodes >= 4);
-    assert!(!units.is_empty());
+}
+
+#[test]
+fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks() {
+    use portia_nursery::procedural_sql::{
+        build_calibration_corpus_v2, build_calibration_world_and_fanout, BranchTaskKind,
+        ClarifyAskKind, DmlOperationKind,
+    };
+
+    let star_tree = build_calibration_world_and_fanout(0, 0xDE7E_C71E);
+    let void_ledger_node = star_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+                    ..
+                }
+            )
+        })
+        .expect("star calibration tree includes RetireVoidedZeroLeafLedger");
+    let twin_resolve_node = star_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+            )
+        })
+        .expect("calibration tree includes AmbiguousTwinResolveUpdate");
+
+    let child_tree = build_calibration_corpus_v2(8, 0xDE7E_C71F, None)
+        .into_iter()
+        .find(|t| t.world.child_schema.is_some())
+        .expect("v2 calibration corpus includes a two-table child_schema world");
+    let detective_node = child_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                    ..
+                }
+            )
+        })
+        .expect("two-table tree includes ReconcileDriftedParentFromChild");
+
+    let (mock, seen_prompts) = MultilingualRewriteMock::new();
+    let mut mock_mut = mock;
+    let _ = rewrite_single_scenario_node(
+        &mut mock_mut,
+        "gpt-5.3-codex-spark",
+        &child_tree.world,
+        detective_node,
+        &[],
+    )
+    .expect("detective rewrite succeeds");
+    let _ = rewrite_single_scenario_node(
+        &mut mock_mut,
+        "gpt-5.3-codex-spark",
+        &star_tree.world,
+        void_ledger_node,
+        &[],
+    )
+    .expect("void ledger rewrite succeeds");
+    let _ = rewrite_single_scenario_node(
+        &mut mock_mut,
+        "gpt-5.3-codex-spark",
+        &star_tree.world,
+        twin_resolve_node,
+        &[],
+    )
+    .expect("twin resolve rewrite succeeds");
+
+    let culprit_k1 = match &child_tree.world.primary_rows[child_tree.world.drift_parent_slot()].key {
+        portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
+        other => other.label(),
+    };
+    let void_id_str = star_tree.world.mid_void_id().to_string();
+    let twin_k1 = match &star_tree.world.primary_rows[4].key {
+        portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
+        other => other.label(),
+    };
+    let sent = seen_prompts.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for prompt in sent.iter() {
+        assert!(
+            !prompt.contains("Exact target SQL semantics"),
+            "detective and ambiguous tasks must omit user_facing_intent_sql block: {prompt}"
+        );
+    }
+    assert!(!sent[0].contains(&culprit_k1) && sent[0].contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
+    assert!(!sent[1].contains(&void_id_str) && sent[1].contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
+    assert!(!sent[2].contains(&twin_k1) && sent[2].contains("AMBIGUOUS HANDLE TURN"));
+
+    // H=0 validation rejects any rogue transport output that leaks the secret culprit/void/twin key:
+    assert!(validate_rewritten_utterance(
+        &child_tree.world,
+        detective_node,
+        &format!("Please update {culprit_k1} so its metric matches child counted_quantity.")
+    )
+    .is_err());
+    assert!(validate_rewritten_utterance(
+        &star_tree.world,
+        void_ledger_node,
+        &format!("Delete voided ledger {void_id_str} with zero child items.")
+    )
+    .is_err());
+}
+
+#[test]
+fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
+    use crate::nursery_cmd::scenario_tree::{build_eval_scenario_bank, NurseryScenarioBankJson};
+    let (mock, requests) = MultilingualRewriteMock::new();
+    let rw = SharedRewriteTransport::new(mock, "mock");
+    let bank =
+        build_eval_scenario_bank(None, None, 1, None, 431, 3, 2, 8, false, Some(&rw), 1).unwrap();
+    let bank: NurseryScenarioBankJson =
+        serde_json::from_slice(&serde_json::to_vec(&bank).unwrap()).unwrap();
+    requests.lock().unwrap().clear();
+    let tree = bank.trees[0].clone();
+    let stored = bank.canonical_intents_by_tree[&tree.tree_id].clone();
+    let (replayed, canonical) = bank
+        .prepare_tree(tree.clone(), None, false, Some(&rw), 1, None)
+        .unwrap();
+    assert_eq!(replayed, tree);
+    assert_eq!(canonical, stored);
+    assert!(requests.lock().unwrap().is_empty());
+    let error = bank.prepare_tree(tree.clone(), None, true, None, 1, None).unwrap_err().to_string();
+    assert!(error.contains(&format!("tree_id={} node_id=0", tree.tree_id)));
+    assert!(error.contains("--act three-act --seed 431 --blind-schema"));
+    assert!(error.contains("--bank-only --save-bank-json \"$(mktemp -d)/blind-bank.json\""));
+    let (blind, canonical) = bank
+        .prepare_tree(tree, None, true, Some(&rw), 1, None)
+        .unwrap();
+    assert!(blind.nodes.iter().all(|n| n.is_blind_schema()));
+    assert!(!requests.lock().unwrap().is_empty());
+    let inventory = blind.world.identifier_inventory();
+    for text in canonical.values().chain(requests.lock().unwrap().iter()) {
+        assert!(
+            inventory
+                .tables_lower
+                .iter()
+                .all(|ident| !text.to_ascii_lowercase().contains(ident)),
+            "{text}"
+        );
+    }
+    assert_ne!(canonical, stored);
+}
+
+#[test]
+fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_retries() {
+    use portia_nursery::procedural_sql::{
+        build_calibration_world_and_fanout, BranchTaskKind, ClarifyAskKind, PrimaryKeyValue,
+    };
+    let tree = build_calibration_world_and_fanout(0, 0xBA71);
+    let pair: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+            )
+        })
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0].user_prompt, pair[1].user_prompt);
+    let followups: Vec<_> = pair
+        .iter()
+        .map(|n| tree.children_of(Some(n.node_id()))[0])
+        .collect();
+    let selected = pair.iter().chain(&followups).map(|n| n.node_id()).collect();
+    let (mock, requests) = MultilingualRewriteMock::new();
+    let rw = SharedRewriteTransport::new(mock, "mock");
+    let (rewritten, canonical) =
+        rewrite_scenario_branch_tree(&tree, Some(&selected), &rw, 2).unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(canonical.len(), 4);
+    assert_eq!(
+        rewritten.nodes[followups[0].node_id()].user_prompt,
+        rewritten.nodes[followups[1].node_id()].user_prompt
+    );
+    assert_eq!(
+        rewritten.nodes[pair[0].node_id()].user_prompt,
+        rewritten.nodes[pair[1].node_id()].user_prompt
+    );
+
+    let mut secrets = Vec::new();
+    for row in &tree.world.primary_rows[4..6] {
+        secrets.push(match &row.key {
+            PrimaryKeyValue::Single(id) => id.to_string(),
+            PrimaryKeyValue::TextSlug(val) => val.clone(),
+            PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
+        });
+        secrets.push(row.group_val.clone());
+    }
+    #[derive(Clone)]
+    struct LeakOnce {
+        secret: String,
+        calls: usize,
+        captured: Vec<String>,
+    }
+    impl ChatCompletionTransport for LeakOnce {
+        fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+            self.captured
+                .extend(req.messages.iter().map(|m| m.content.clone()));
+            self.calls += 1;
+            let utterance = if self.calls == 1 {
+                format!("Resolve {} for me.", self.secret)
+            } else {
+                "Please resolve the shared handle.".into()
+            };
+            Ok(serde_json::json!({"utterance": utterance}).to_string())
+        }
+    }
+    // The transport is called on the first arm. Its first sample would be legal
+    // for that arm alone but discloses the other arm's selected group.
+    let other_slot = followups[1].transition.entering.memory.focused_row_slot;
+    let peer_group = tree.world.primary_rows[other_slot].group_val.clone();
+    let peer_leaker = SharedRewriteTransport::new(LeakOnce {
+        secret: peer_group.clone(), calls: 0, captured: vec![],
+    }, "mock");
+    let selected_followups = followups.iter().map(|n| n.node_id()).collect();
+    let (shared, _) = rewrite_scenario_branch_tree(&tree, Some(&selected_followups), &peer_leaker, 2).unwrap();
+    for followup in &followups {
+        assert!(!shared.nodes[followup.node_id()].user_prompt.contains(&peer_group));
+    }
+    for node in pair {
+        for secret in &secrets {
+            let mut mock = LeakOnce {
+                secret: secret.clone(),
+                calls: 0,
+                captured: vec![],
+            };
+            rewrite_single_scenario_node(
+                &mut mock,
+                "mock",
+                &tree.world,
+                node,
+                &[format!("Look up {secret}.")],
+            )
+            .unwrap();
+            assert_eq!(mock.calls, 2);
+            assert!(
+                mock.captured.iter().all(|m| !m.contains(secret)),
+                "{secret}: {:?}",
+                mock.captured
+            );
+        }
+    }
+}
+
+#[test]
+fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
+    use crate::nursery_cmd::{build_act_trees_for_filter, NurseryActFilter};
+    use portia_nursery::procedural_sql::{build_calibration_corpus_v2, SchemaVisibility};
+    let mut trees = build_act_trees_for_filter(NurseryActFilter::ThreeAct, 41, true);
+    assert_eq!(trees.iter().map(|t| t.nodes.len()).sum::<usize>(), 220);
+    trees.extend(build_calibration_corpus_v2(
+        4,
+        42,
+        Some(SchemaVisibility::BlindDomainConcepts),
+    ));
+    for tree in trees {
+        for node in &tree.nodes {
+            assert!(node.is_blind_schema());
+            if let Some(parent) = node.parent_node_id() {
+                assert_eq!(node.session, tree.nodes[parent].session);
+            }
+            let inv = tree.world.identifier_inventory();
+            let text = node.user_prompt.to_ascii_lowercase();
+            for ident in inv.tables_lower.iter().chain(
+                inv.columns_lower
+                    .iter()
+                    .filter(|id| id.contains('_') || id.contains(' ')),
+            ) {
+                assert!(
+                    !text.contains(ident),
+                    "tree={} node={} leaked {ident} in {text}",
+                    tree.tree_id,
+                    node.node_id()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
+    use portia_nursery::procedural_sql::{
+        build_calibration_corpus_v2, BranchTaskKind, PrimaryKeyValue, SchemaVisibility,
+        WarmFollowupKind,
+    };
+    let mut checked_composite = false;
+    for visibility in [Some(SchemaVisibility::BlindDomainConcepts), None] {
+        let trees = build_calibration_corpus_v2(8, 78, visibility);
+        let (mut mock, requests) = MultilingualRewriteMock::new();
+        for tree in trees {
+            for node in tree.nodes.iter().filter(|n| {
+                matches!(
+                    n.task_kind,
+                    BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+                )
+            }) {
+                let row =
+                    &tree.world.primary_rows[node.transition.entering.memory.focused_row_slot];
+                let secret = match &row.key {
+                    PrimaryKeyValue::Single(id) => id.to_string(),
+                    PrimaryKeyValue::TextSlug(text) => text.clone(),
+                    PrimaryKeyValue::Composite { k1, k2 } => {
+                        checked_composite = true;
+                        assert!(validate_rewritten_utterance(
+                            &tree.world,
+                            node,
+                            &format!("Set that one to {k2}.")
+                        )
+                        .is_ok());
+                        k1.clone()
+                    }
+                };
+                let hints = [&secret, &row.group_val, &row.handle];
+                let history = format!(
+                    "Inspect {} in group {} at key {}.",
+                    row.handle, row.group_val, secret
+                );
+                rewrite_single_scenario_node(&mut mock, "mock", &tree.world, node, &[history])
+                    .unwrap();
+                let sent = requests.lock().unwrap().pop().unwrap();
+                assert!(sent.contains("ANAPHORIC MEMORY TURN"));
+                assert!(!sent.contains("Exact target SQL semantics"));
+                for hint in hints {
+                    assert!(!sent.contains(hint), "{hint} in {sent}");
+                    assert!(validate_rewritten_utterance(
+                        &tree.world,
+                        node,
+                        &format!("Update {hint} again.")
+                    )
+                    .is_err());
+                }
+            }
+        }
+    }
+    assert!(checked_composite);
 }

@@ -25,7 +25,7 @@ pub use prepare::{
 
 use crate::wire::layer::LayerMap;
 use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use portia_core::{Mode, TableSchema, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -144,6 +144,10 @@ pub struct CompileCartridgeInputSpec {
     pub required_payload_modes: Vec<Mode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capture_row_banks: Vec<WireBankKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_trajectory_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowered_circuit_plan: Option<crate::ir::LoweredSqlCircuitPlan>,
     #[serde(default)]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,4 +209,53 @@ pub fn compile_cartridge_for_tables(
     out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     compile_cartridge(input_json, mutability, target_policy, out_json)
+}
+
+/// Elaborate and serialize the `SharedEpistemicCore + ModelScaleTier` [`crate::ir::LoweredSqlCircuitPlan`]
+/// directly from `input_json`'s header/geometry metadata without loading `.safetensors` matrices.
+pub fn emit_sql_circuit_plan_from_capture_json(
+    input_json: &Path,
+    out_json: &Path,
+) -> Result<crate::ir::LoweredSqlCircuitPlan> {
+    let raw = std::fs::read_to_string(input_json)
+        .with_context(|| format!("failed reading capture JSON {}", input_json.display()))?;
+    let spec: CompileCartridgeInputSpec = serde_json::from_str(&raw)
+        .with_context(|| format!("failed parsing capture JSON {}", input_json.display()))?;
+    let d_model = spec
+        .compiler_weight_geometry
+        .as_ref()
+        .map(|g| g.norm_weight.len())
+        .filter(|&d| d > 0)
+        .or_else(|| {
+            spec.activations
+                .values()
+                .find_map(|rows| rows.first().map(Vec::len))
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "capture JSON {} lacks `compiler_weight_geometry.norm_weight` and inline `activations` to resolve `d_model`",
+                input_json.display()
+            )
+        })?;
+    let target_layer = spec
+        .obligations
+        .as_ref()
+        .and_then(|obs| obs.first().map(|o| o.layer.get()))
+        .or_else(|| spec.activations.keys().next_back().map(|l| l.get()))
+        .unwrap_or(22);
+    let plan = crate::ir::elaborate_sql_scale_circuit_plan(
+        spec.model_family.as_deref(),
+        d_model,
+        None,
+        target_layer,
+        None,
+    )?;
+    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent dir {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(&plan)?;
+    std::fs::write(out_json, json)
+        .with_context(|| format!("failed writing circuit plan JSON {}", out_json.display()))?;
+    Ok(plan)
 }

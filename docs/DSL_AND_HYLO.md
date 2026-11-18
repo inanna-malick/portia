@@ -106,6 +106,8 @@ assert_eq!(
 );
 ```
 
+For multi-checkpoint scaling (`0.8B` $\to$ `2B` $\to$ `4B` $\to$ `9B+`), [`ir/scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs) composes a `95%` invariant `SharedEpistemicCore` (`aux_layer >> target_layer` Stiefel `ker(W_U_top)` dark-ribbon bridge, `20`-rule Mode-Wide Partition-of-Unity router, and sentence-ending `.` / `。` $\to$ `\n` `ModePlan` diodes) with a `5%` graduated [`ModelScaleTier`](../crates/portia-compiler/src/ir/scale_recipe.rs) overlay (`Sub1B`, `Mid2B`, `Mid4B`, `Large9BPlus`) and dimensionless geodesic scaling $\sqrt{d_{\text{model}} / 1024}$. Running `portia-cli compile --emit-circuit-plan` stage-verifies `circuit.capture_plan()` in Rust and exports a canonical [`LoweredSqlCircuitPlan`](../crates/portia-compiler/src/ir/scale_recipe.rs) JSON consumed by GPU Fisher/IRLS backends ([`scripts/mech_interp/fisher_compiler.py`](../scripts/mech_interp/fisher_compiler.py)).
+
 ---
 
 ## 3. Type-Level Exoskeleton & Lie-Algebra Coalescing (`ir/`, `numerics/sod.rs`, `lowering/`)

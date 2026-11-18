@@ -314,13 +314,21 @@ pub(crate) fn elaborate_circuit_and_geometry(
         };
         let eff_n_neg_for_scale =
             (off_mat.nrows() + same_mode_sibling_rows.len()).min(negative_row_budget(d) + 256);
+        let base_gamma_within_cov = if mount_policy
+            == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
+        {
+            30.0
+        } else {
+            15.0
+        };
         let solver_config = V2SolverConfig::scaled_with(
             &V2SolverConfig {
                 g_pos_target: eff_ob.gate_target,
-                g_pos_band: 0.20,
+                g_pos_band: 0.22,
                 g_neg_ceiling: eff_ob.gate_neg_target,
-                bf16_neg_pad: 0.35,
-                trust_radius: 36.0,
+                bf16_neg_pad: 0.25,
+                trust_radius: 42.0,
+                gamma_within_cov: base_gamma_within_cov,
                 extra_on_cursor_rows,
                 same_mode_sibling_rows,
                 nullspace_policy,

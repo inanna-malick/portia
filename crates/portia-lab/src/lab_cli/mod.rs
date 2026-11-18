@@ -9,17 +9,20 @@ pub use self::runner::{
 };
 use self::runner::run_rust_ast_nursery_sweep_value;
 use crate::nursery_cmd::{
-    parse_nursery_scale_band, run_oracle_capture_harvest_configured,
-    run_procedural_nursery_tree_sweep, NurseryAppFilter, NurserySynthMode,
-    OracleCaptureHarvestConfig, ProceduralTreeRunConfig, SharedRewriteTransport,
-    DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED,
-    DEFAULT_ORACLE_CAPTURE_SEED,
+    build_calibration_scenario_bank, build_eval_scenario_bank, init_playtest_session,
+    load_scenario_bank_json, parse_nursery_act_filter, parse_nursery_scale_band,
+    run_oracle_capture_harvest_configured, run_procedural_nursery_tree_sweep,
+    save_verified_scenario_bank_json, step_playtest_session, NurseryAppFilter,
+    NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig, PlaytestInitConfig,
+    ProceduralTreeRunConfig, SharedRewriteTransport, DEFAULT_NURSERY_NODE_MAX_TURNS,
+    DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED,
 };
-use anyhow::Result;
+use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
 use portia_compiler::model_identity::{
     normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
 };
+use portia_nursery::procedural_sql::WorldPartition;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -27,7 +30,7 @@ use std::path::PathBuf;
     name = "portia-lab",
     version,
     about = "Portia Lab — Unified Procedural Scenario-Tree Evaluator, Counterfactual Calibration Harvester, & Rust AST Harness (`portia-lab nursery`)",
-    after_help = "Examples:\n  portia-lab nursery --self-check --episodes 8 --branch-factor 3 --jobs 4\n  portia-lab nursery --self-check --scale-band sweet-spot --episodes 8 --jobs 4\n  portia-lab nursery --model Qwen/Qwen3.5-2B-Base --episodes 8 --jobs 4 --out-json /tmp/nursery_2b.json --failures-jsonl /tmp/failures.jsonl\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 14 --model Qwen/Qwen3.5-2B-Base\n  portia-lab nursery --episodes 4 --synth-user luna --jobs 4 --coroner --out-json /tmp/luna_tree.json\n  portia-lab nursery --episodes 12 --jobs 4 --oracle-capture-out /tmp/captures_08b.json"
+    after_help = "Examples:\n  portia-lab nursery --self-check --act three-act --jobs 4\n  portia-lab nursery --act three-act --synth-user luna --save-bank-json /tmp/eval_bank_220.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/captures_2b.json --model Qwen/Qwen3.5-2B-Base --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_220.json --model Qwen/Qwen3.5-2B-Base --jobs 4 --out-json /tmp/nursery_2b.json --out-md /tmp/nursery_2b.md\n  portia-lab nursery --seed 254680982294806 --only-episode 3 --only-node 14 --model Qwen/Qwen3.5-2B-Base"
 )]
 pub struct LabCli {
     #[command(subcommand)]
@@ -36,10 +39,10 @@ pub struct LabCli {
 
 #[derive(Subcommand, Debug)]
 pub enum LabCommands {
-    /// Run the unified procedural $O(b^d)$ branching scenario-tree evaluator (`deterministic`, `oracle`, `luna`, `openai`), `--oracle-capture-out` calibration harvester, or `--app rust-ast` harness.
+    /// Run the unified procedural $O(b^d)$ or 3-Act branching scenario-tree evaluator (`deterministic`, `oracle`, `luna`, `openai`), `--oracle-capture-out` calibration harvester, scenario-bank builder (`--save-bank-json` / `--load-bank-json`), or `--app rust-ast` harness.
     #[command(
         name = "nursery",
-        after_help = "Examples:\n  portia-lab nursery --self-check --episodes 8 --jobs 4\n  portia-lab nursery --scale-band sweet-spot --episodes 8 --branch-factor 3 --jobs 4 --failures-jsonl /tmp/failures.jsonl\n  portia-lab nursery --only-episode 2 --only-node 7 --self-check\n  portia-lab nursery --episodes 2 --synth-user luna --jobs 2 --coroner --out-json /tmp/luna_sql_tree.json\n  portia-lab nursery --episodes 12 --jobs 4 --oracle-capture-out /tmp/on_policy_captures.json"
+        after_help = "Examples:\n  portia-lab nursery --self-check --act three-act --jobs 4\n  portia-lab nursery --act three-act --synth-user luna --save-bank-json /tmp/eval_bank_220.json --bank-only\n  portia-lab nursery --build-calibration-bank --episodes 24 --synth-user luna --save-bank-json /tmp/cal_bank_24.json --bank-only\n  portia-lab nursery --load-bank-json /tmp/cal_bank_24.json --oracle-capture-out /tmp/on_policy_captures.json --jobs 4\n  portia-lab nursery --load-bank-json /tmp/eval_bank_220.json --act xhard --jobs 4 --failures-jsonl /tmp/failures.jsonl"
     )]
     Nursery {
         #[arg(long, default_value_t = 8)]
@@ -50,6 +53,21 @@ pub enum LabCommands {
         synth_user: String,
         #[arg(long, default_value = "stratified")]
         scale_band: String,
+        /// Optional 3-Act Roguelite curriculum filter (`early`, `main`, `xhard`, `xhard-enterprise`, `xhard-dungeon`, `three-act` / `all-acts`).
+        #[arg(long)]
+        act: Option<String>,
+        /// Build a `WorldPartition::CalibrationTrain` scenario bank (`v2` weighted 24-world calibration corpus when `--scale-band` is stratified) for `--save-bank-json`.
+        #[arg(long)]
+        build_calibration_bank: bool,
+        /// Verify every generated node against live SQLite (`H = 0`) and save `NurseryScenarioBankJson` to `<PATH>`.
+        #[arg(long)]
+        save_bank_json: Option<PathBuf>,
+        /// Exit `0` immediately after verifying and writing `--save-bank-json` without spawning Qwen GPU workers.
+        #[arg(long)]
+        bank_only: bool,
+        /// Load a pre-verified `NurseryScenarioBankJson` from `<PATH>` for `--oracle-capture-out` (`CalibrationTrain`) or scenario-tree evaluation (`HeldOutEval`).
+        #[arg(long)]
+        load_bank_json: Option<PathBuf>,
         #[arg(long)]
         self_check: bool,
         #[arg(long)]
@@ -58,6 +76,7 @@ pub enum LabCommands {
         only_episode: Option<usize>,
         #[arg(long)]
         only_node: Option<usize>,
+        /// Generate blind SQL user requests. Replaying named rooms as blind requires an explicit Luna/OpenAI rewriter.
         #[arg(long)]
         blind_schema: bool,
         #[arg(long)]
@@ -94,13 +113,55 @@ pub enum LabCommands {
         coroner: bool,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// Optional path to emit a machine-generated Markdown evaluation data appendix (`{model}_data.md`).
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+        /// Optional existing `ProceduralTreeSweepReport` JSON to render directly into `--out-md` without re-running workers.
+        #[arg(long)]
+        from_report_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
         #[arg(long)]
         target_layer: Option<usize>,
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// Optional directory for blind interactive turn-by-turn scenario-path playtesting (initialize without `--playtest-mode`, then step with `--playtest-mode` + `--playtest-payload`).
+        #[arg(long)]
+        playtest_dir: Option<PathBuf>,
+        /// Mode (`probe`, `read`, `write`, `ask`, `result`, `abstain`) for one turn in `--playtest-dir`.
+        #[arg(long)]
+        playtest_mode: Option<String>,
+        /// SQL or `<to_user>` prose payload for one turn in `--playtest-dir`.
+        #[arg(long)]
+        playtest_payload: Option<String>,
     },
+}
+
+fn emit_saved_bank_receipt(
+    bank: &NurseryScenarioBankJson,
+    save_path: &std::path::Path,
+    out_json: Option<&std::path::Path>,
+) -> Result<()> {
+    let total_nodes: usize = bank.trees.iter().map(|t| t.nodes.len()).sum();
+    let summary = serde_json::json!({
+        "status": "NURSERY_BANK_SAVED",
+        "schema_version": bank.schema_version,
+        "partition": bank.partition,
+        "seed": bank.seed,
+        "rewriter_model": bank.rewriter_model,
+        "trees": bank.trees.len(),
+        "total_nodes": total_nodes,
+        "output_path": save_path,
+    });
+    let json_txt = serde_json::to_string_pretty(&summary)?;
+    if let Some(path) = out_json {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &json_txt)?;
+    }
+    println!("{json_txt}");
+    Ok(())
 }
 
 pub fn execute_lab_command(command: LabCommands) -> Result<()> {
@@ -110,6 +171,11 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             app,
             synth_user,
             scale_band,
+            act,
+            build_calibration_bank,
+            save_bank_json,
+            bank_only,
+            load_bank_json,
             self_check,
             seed,
             only_episode,
@@ -132,10 +198,57 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             luna_concurrency,
             coroner,
             out_json,
+            out_md,
+            from_report_json,
             oracle_capture_out,
             target_layer,
             jobs,
+            playtest_dir,
+            playtest_mode,
+            playtest_payload,
         } => {
+            if let Some(ref src_report_path) = from_report_json {
+                let raw = std::fs::read_to_string(src_report_path)?;
+                let mut parsed: crate::nursery_cmd::ProceduralTreeSweepReport =
+                    serde_json::from_str(&raw)?;
+                if let Some(ref load_path) = load_bank_json {
+                    let bank = load_scenario_bank_json(load_path)?;
+                    parsed = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(
+                        parsed, &bank,
+                    )?;
+                }
+                if let Some(ref json_path) = out_json {
+                    if let Some(parent) = json_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(json_path, parsed.to_json_pretty()?)?;
+                }
+                let md = parsed.render_markdown_appendix();
+                if let Some(ref md_path) = out_md {
+                    if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(md_path, &md)?;
+                } else if out_json.is_none() {
+                    print!("{md}");
+                }
+                return Ok(());
+            }
+
+            if bank_only && save_bank_json.is_none() {
+                bail!("--bank-only requires --save-bank-json <PATH>");
+            }
+            if save_bank_json.is_some() && load_bank_json.is_some() {
+                bail!("--save-bank-json and --load-bank-json cannot be used together");
+            }
+            let act_filter = parse_nursery_act_filter(act.as_deref())?;
+            if build_calibration_bank && act_filter.is_some() {
+                bail!("--build-calibration-bank builds CalibrationTrain worlds and cannot be combined with --act");
+            }
+            if build_calibration_bank && save_bank_json.is_none() && oracle_capture_out.is_none() {
+                bail!("--build-calibration-bank requires --save-bank-json <PATH> or --oracle-capture-out <PATH>");
+            }
+
             let model = normalize_model_identifier(&model);
             let launch_options = WorkerLaunchOptions {
                 model_family,
@@ -147,64 +260,190 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
 
-            if let Some(ref capture_out_path) = oracle_capture_out {
-                let harvest_cfg = OracleCaptureHarvestConfig {
-                    model_family: resolve_model_family(
-                        &model,
-                        launch_options.model_family.as_deref(),
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| model.clone()),
-                    checkpoint_dir: std::path::Path::new(&model)
-                        .is_dir()
-                        .then(|| PathBuf::from(&model)),
-                    episodes: episodes.max(1),
-                    seed: seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED),
-                    scale_band: parsed_scale_band,
-                    target_layer,
-                    jobs: jobs.max(1),
-                    rewriter,
-                    luna_concurrency: luna_concurrency.max(1),
-                    ..OracleCaptureHarvestConfig::default()
+            let loaded_bank = match load_bank_json {
+                Some(ref load_path) => Some(load_scenario_bank_json(load_path)?),
+                None => None,
+            };
+
+            if let Some(ref pt_dir) = playtest_dir {
+                let pt_out = match playtest_mode {
+                    Some(ref m_raw) => {
+                        let p_txt = playtest_payload.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("--playtest-mode requires --playtest-payload <TEXT>")
+                        })?;
+                        step_playtest_session(pt_dir, m_raw, p_txt)?
+                    }
+                    None => init_playtest_session(
+                        pt_dir,
+                        PlaytestInitConfig {
+                            loaded_bank: loaded_bank.as_ref(),
+                            bank_path: load_bank_json.as_deref(),
+                            act_filter,
+                            seed: seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
+                            only_episode,
+                            only_node,
+                            blind_schema,
+                            rewriter: rewriter.as_ref(),
+                            luna_concurrency: luna_concurrency.max(1),
+                        },
+                    )?,
                 };
-                let receipt = run_oracle_capture_harvest_configured(
-                    &model,
-                    cartridge.as_deref(),
-                    worker_cmd.as_deref(),
-                    &launch_options,
-                    &harvest_cfg,
-                    capture_out_path,
-                )?;
-                let json_txt = serde_json::to_string_pretty(&receipt)?;
-                if let Some(ref path) = out_json {
-                    std::fs::write(path, &json_txt)?;
-                }
-                println!("{json_txt}");
+                println!("{pt_out}");
                 return Ok(());
+            }
+
+            let is_calibration_target = build_calibration_bank || oracle_capture_out.is_some();
+            if is_calibration_target {
+                let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
+                if let Some(ref save_path) = save_bank_json {
+                    let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
+                    let bank = build_calibration_scenario_bank(
+                        parsed_scale_band,
+                        episodes.max(1),
+                        cal_seed,
+                        rewriter.as_ref(),
+                        luna_concurrency.max(1),
+                        blind_schema,
+                    )?;
+                    save_verified_scenario_bank_json(&bank, save_path)?;
+                    if bank_only || oracle_capture_out.is_none() {
+                        return emit_saved_bank_receipt(&bank, save_path, out_json.as_deref());
+                    }
+                    prebuilt_cal_bank = Some(bank);
+                }
+
+                if let Some(ref capture_out_path) = oracle_capture_out {
+                    let (bank_trees, harvest_seed, harvest_episodes, harvest_rewriter) =
+                        if let Some(bank) = prebuilt_cal_bank {
+                            let len = bank.trees.len();
+                            (Some(bank.trees), bank.seed, len, None)
+                        } else if let Some(bank) = loaded_bank {
+                            ensure!(
+                                bank.partition == WorldPartition::CalibrationTrain,
+                                "--oracle-capture-out requires a CalibrationTrain bank in --load-bank-json (got {:?})",
+                                bank.partition
+                            );
+                            let len = bank.trees.len();
+                            (
+                                Some(bank.trees.iter().cloned().map(|tree| {
+                                    bank.prepare_tree(tree, None, blind_schema, rewriter.as_ref(), luna_concurrency.max(1), load_bank_json.as_deref())
+                                        .map(|(tree, _)| tree)
+                                }).collect::<Result<Vec<_>>>()?),
+                                seed.unwrap_or(bank.seed),
+                                len,
+                                None,
+                            )
+                        } else {
+                            (
+                                None,
+                                seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED),
+                                episodes.max(1),
+                                rewriter,
+                            )
+                        };
+
+                    let harvest_cfg = OracleCaptureHarvestConfig {
+                        model_family: resolve_model_family(
+                            &model,
+                            launch_options.model_family.as_deref(),
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| model.clone()),
+                        checkpoint_dir: std::path::Path::new(&model)
+                            .is_dir()
+                            .then(|| PathBuf::from(&model)),
+                        episodes: harvest_episodes,
+                        seed: harvest_seed,
+                        scale_band: parsed_scale_band,
+                        blind_schema,
+                        load_bank_trees: bank_trees,
+                        target_layer,
+                        jobs: jobs.max(1),
+                        rewriter: harvest_rewriter,
+                        luna_concurrency: luna_concurrency.max(1),
+                        ..OracleCaptureHarvestConfig::default()
+                    };
+                    let receipt = run_oracle_capture_harvest_configured(
+                        &model,
+                        cartridge.as_deref(),
+                        worker_cmd.as_deref(),
+                        &launch_options,
+                        &harvest_cfg,
+                        capture_out_path,
+                    )?;
+                    let json_txt = serde_json::to_string_pretty(&receipt)?;
+                    if let Some(ref path) = out_json {
+                        std::fs::write(path, &json_txt)?;
+                    }
+                    println!("{json_txt}");
+                    return Ok(());
+                }
             }
 
             let app_filter: NurseryAppFilter = app.parse()?;
             let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
+            let eff_branch_factor = branch_factor.unwrap_or(3).clamp(1, 4);
+            let eff_max_depth = user_turns
+                .unwrap_or(if followup_waves > 0 {
+                    1 + followup_waves
+                } else {
+                    DEFAULT_NURSERY_TREE_DEPTH
+                })
+                .clamp(1, 7);
+            let eval_seed = seed
+                .or_else(|| loaded_bank.as_ref().map(|b| b.seed))
+                .unwrap_or(DEFAULT_NURSERY_TREE_SEED);
+
+            let mut active_eval_bank = loaded_bank;
+            if let Some(ref save_path) = save_bank_json {
+                ensure!(
+                    app_filter != NurseryAppFilter::RustAstHylo,
+                    "--save-bank-json applies to procedural SQL scenario trees (--app sql)"
+                );
+                let bank = build_eval_scenario_bank(
+                    act_filter,
+                    parsed_scale_band,
+                    episodes.max(1),
+                    only_episode,
+                    eval_seed,
+                    eff_branch_factor,
+                    eff_max_depth,
+                    max_nodes.max(1),
+                    blind_schema,
+                    rewriter.as_ref(),
+                    luna_concurrency.max(1),
+                )?;
+                save_verified_scenario_bank_json(&bank, save_path)?;
+                if bank_only {
+                    return emit_saved_bank_receipt(&bank, save_path, out_json.as_deref());
+                }
+                active_eval_bank = Some(bank);
+            }
+
+            if let Some(ref bank) = active_eval_bank {
+                ensure!(
+                    bank.partition == WorldPartition::HeldOutEval,
+                    "--load-bank-json has partition {:?}; pass --oracle-capture-out <PATH> when harvesting a CalibrationTrain bank",
+                    bank.partition
+                );
+            }
 
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
                 model: model.clone(),
                 cartridge: cartridge.clone(),
                 worker_cmd: worker_cmd.clone(),
                 launch_options: launch_options.clone(),
-                seed: seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
+                seed: eval_seed,
                 scale_band: parsed_scale_band,
+                act_filter,
+                loaded_bank: active_eval_bank.clone(),
+                load_bank_path: load_bank_json.clone(),
                 episodes: episodes.max(1),
                 only_episode,
                 only_node,
-                branch_factor: branch_factor.unwrap_or(3).clamp(1, 4),
-                max_depth: user_turns
-                    .unwrap_or(if followup_waves > 0 {
-                        1 + followup_waves
-                    } else {
-                        DEFAULT_NURSERY_TREE_DEPTH
-                    })
-                    .clamp(1, 7),
+                branch_factor: eff_branch_factor,
+                max_depth: eff_max_depth,
                 beam_width: beam_width.filter(|&k| k > 0),
                 max_total_nodes: max_nodes.max(1),
                 max_turns: max_turns.max(1),
@@ -217,9 +456,21 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 failures_jsonl: failures_jsonl.clone(),
             };
 
+            let write_md_if_requested =
+                |rep: &crate::nursery_cmd::ProceduralTreeSweepReport| -> Result<()> {
+                    if let Some(ref md_path) = out_md {
+                        if let Some(parent) = md_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(md_path, rep.render_markdown_appendix())?;
+                    }
+                    Ok(())
+                };
+
             let json_txt = match app_filter {
                 NurseryAppFilter::Sql => {
                     let report = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                    write_md_if_requested(&report)?;
                     report.to_json_pretty()?
                 }
                 NurseryAppFilter::RustAstHylo => {
@@ -245,6 +496,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 NurseryAppFilter::All => {
                     let sql_scenario_tree =
                         run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
+                    write_md_if_requested(&sql_scenario_tree)?;
                     let rust_cfg = RustAstSweepRunConfig {
                         episodes: episodes.max(1),
                         only_episode,

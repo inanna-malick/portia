@@ -54,6 +54,7 @@ pub struct StdioQwenWorkerClient {
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_log: Arc<Mutex<Vec<String>>>,
     rpc_timeout: Duration,
+    active_kv_slot: Option<String>,
     default_capture: CaptureRequest,
     captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
@@ -87,6 +88,7 @@ impl StdioQwenWorkerClient {
             stdout_rx: spawn_stdout_line_reader(stdout),
             stderr_log: spawn_stderr_drain(stderr),
             rpc_timeout: default_worker_rpc_timeout(),
+            active_kv_slot: None,
             default_capture: CaptureRequest::none(),
             captured_layer_trace: Vec::new(),
             manifest_mode_grammars,
@@ -142,6 +144,19 @@ impl StdioQwenWorkerClient {
     pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> { &self.manifest_mode_grammars }
     pub fn set_rpc_timeout(&mut self, timeout: Duration) { self.rpc_timeout = timeout; }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) { self.default_capture = capture; }
+    /// Select the active `kv_slot` attached to outgoing session/prefill/sample/consume `WorkerRequest`s.
+    /// Passing an empty or whitespace-only string clears `active_kv_slot` back to `None` (default slot).
+    pub fn select_kv_slot(&mut self, kv_slot: &str) {
+        let trimmed = kv_slot.trim();
+        self.active_kv_slot = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    pub fn clear_active_kv_slot(&mut self) { self.active_kv_slot = None; }
+    #[must_use]
+    pub fn active_kv_slot(&self) -> Option<&str> { self.active_kv_slot.as_deref() }
     #[must_use]
     pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] { &self.captured_layer_trace }
     pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> {
@@ -200,7 +215,8 @@ impl StdioQwenWorkerClient {
     }
 
     fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
-        self.send_raw_rpc_on_slot(None, req)
+        let slot = self.active_kv_slot.clone();
+        self.send_raw_rpc_on_slot(slot.as_deref(), req)
     }
 
     pub fn query_stdio_worker_on_slot(
@@ -215,17 +231,75 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn query_stdio_worker(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
-        self.query_stdio_worker_on_slot(None, req)
+        let slot = self.active_kv_slot.clone();
+        self.query_stdio_worker_on_slot(slot.as_deref(), req)
+    }
+
+    fn prefill_token_batches_on_slot(
+        &mut self,
+        slot: Option<&str>,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        let request = WorkerRequest::Prefill {
+            bank, pen, text: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+            token_batches: batches.to_vec(), reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: Vec::new(), capture_residual: false,
+        };
+        match self.query_stdio_worker_on_slot(slot, &request)? {
+            WorkerResponse::Prefilled { token_ids, .. }
+                if token_ids.iter().eq(batches.iter().flatten()) => Ok(()),
+            WorkerResponse::Prefilled { .. } => bail!("worker acknowledged different replay token IDs"),
+            other => bail!("expected Prefilled response, got {other:?}"),
+        }
+    }
+
+    /// Deep-clone per-session KV/DeltaNet cache tensors from `src_slot` into `dst_slot` with
+    /// isolated tensor storage (`< 1 ms` VRAM fork). Returns `Ok(true)` when `src_slot` existed,
+    /// `Ok(false)` when `src_slot` was absent or when a minimal `--worker-cmd` shell stub returns
+    /// `UnknownOp`, and `Err` on worker or pipe errors.
+    pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        let src_trimmed = src_slot.trim();
+        let dst_trimmed = dst_slot.trim();
+        if dst_trimmed.is_empty() {
+            bail!("clone_kv_slot requires a non-empty dst_slot");
+        }
+        let req = WorkerRequest::CloneKvSlot {
+            src_kv_slot: if src_trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                src_trimmed.to_string()
+            },
+            dst_kv_slot: dst_trimmed.to_string(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::KvSlotCloned { existed, .. } => {
+                if existed && dst_trimmed == self.active_kv_slot.as_deref().unwrap_or("default") {
+                    self.captured_layer_trace.clear();
+                }
+                Ok(existed)
+            }
+            WorkerResponse::UnknownOp { .. } => Ok(false),
+            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
+            other => bail!("unexpected response to clone_kv_slot: {other:?}"),
+        }
     }
 
     /// Release per-session KV/DeltaNet cache tensors for `kv_slot` on a shared worker process.
     /// Tolerates `UnknownOp` / `Error` from minimal `--worker-cmd` shell stubs while preserving pipe framing.
     pub fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        let trimmed = kv_slot.trim();
+        let target = if trimmed.is_empty() { "default" } else { trimmed };
+        if self.active_kv_slot.as_deref() == Some(target) {
+            self.active_kv_slot = None;
+        }
         if !self.is_healthy() {
             return Ok(false);
         }
         let req = WorkerRequest::DropKvSlot {
-            kv_slot: kv_slot.to_string(),
+            kv_slot: target.to_string(),
         };
         match self.send_raw_rpc_on_slot(None, &req)? {
             WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
@@ -258,6 +332,18 @@ impl WorkerTransport for StdioQwenWorkerClient {
         }
     }
 
+    fn select_kv_slot(&mut self, kv_slot: &str) {
+        Self::select_kv_slot(self, kv_slot);
+    }
+
+    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        Self::clone_kv_slot(self, src_slot, dst_slot)
+    }
+
+    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        Self::drop_kv_slot(self, kv_slot)
+    }
+
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -269,6 +355,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
         let eff = self.effective_capture(capture);
         let fb = eff.layers.first().copied();
         let req = WorkerRequest::Prefill {
+            token_batches: Vec::new(),
             bank, pen, text: chunk, reset_kv: kv_disposition.should_reset_kv(),
             capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
         };
@@ -290,6 +377,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         let req = WorkerRequest::Prefill {
+            token_batches: Vec::new(),
             bank,
             pen,
             text: chunk,
@@ -303,6 +391,17 @@ impl WorkerTransport for StdioQwenWorkerClient {
             }
             other => bail!("expected Prefilled response, got {other:?}"),
         }
+    }
+
+    fn prefill_token_batches(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        let slot = self.active_kv_slot.clone();
+        self.prefill_token_batches_on_slot(slot.as_deref(), bank, pen, batches, kv_disposition)
     }
 
     fn sample_token(

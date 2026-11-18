@@ -29,6 +29,10 @@ Read this root index first, then read the `AGENTS.md` inside any crate you plan 
      nix-shell --run "CARGO_BUILD_JOBS=2 cargo test --workspace"
      nix-shell --run "python3 -m unittest discover -s scripts -p 'test_*.py'"
      ```
+7. **LLVM-Style Frontend / Backend Split (`100%` Declarative DSL in Rust, `100%` Tensor/X-Ray Lab in Python):**
+   - **Frontend (`100%` Rust):** All declarative `Circuit` DSL definitions, multi-scale recipes (`SharedEpistemicCore + ModelScaleTier` in `crates/portia-compiler/src/ir/scale_recipe.rs`), causal stage verification (`circuit.capture_plan()`), and `LoweredSqlCircuitPlan` JSON export (`portia-cli compile --emit-circuit-plan`) live in Rust. Never duplicate the circuit DSL in Python.
+   - **Backend & Exploratory Tomography (`100%` Python):** Mechanistic interpretability (`Patchscopes`, `AtP*`, `DLA`, `Gated-DeltaNet` state decomposition, unseen-domain cohomology curves) and GPU Fisher/IRLS solving (`scripts/mech_interp/fisher_compiler.py`) consume Rust's `LoweredSqlCircuitPlan` JSON + `.safetensors` activation sidecars and emit standard `WireCartridgeManifestJson` bundles. Systems execution (`sqlx`, `llguidance` token masks, `tokio` JSON-RPC, `iocraft` TUI, `safetensors-surgeon` mmap) runs in Rust.
+   - Never tune scalar solver knobs (`gate_target`, `theta_rad`, `gamma`) in the dark. Whenever a cartridge misroutes or regresses, render `.png` circuit X-rays first (`scripts/portia_mech_interp_workbench.py` / `scripts/mech_interp/`) and inspect every `.png` directly (`read_file`) before modifying recipes or solver weights.
 
 ---
 
@@ -36,6 +40,8 @@ Read this root index first, then read the `AGENTS.md` inside any crate you plan 
 
 | If you need to add or fix... | Graft onto this existing trunk | Never do this (anti-pattern) |
 | :--- | :--- | :--- |
+| **Multi-scale circuit recipes or per-tier overlays (`0.8B / 2B / 4B / 9B`)** | `crates/portia-compiler/src/ir/scale_recipe.rs` (`ModelScaleTier`, `ScaleTierOverlay`, `LoweredSqlCircuitPlan`) -> `portia-cli compile --emit-circuit-plan` | Do not create a parallel Python DSL or per-checkpoint ad-hoc scripts |
+| **Circuit diagnosis, `.png` activation X-rays, or GPU Fisher / dark-ribbon solving** | `scripts/portia_mech_interp_workbench.py` + `scripts/mech_interp/` (`Patchscopes`, `AtP*`, `DLA`, `deltanet_state_scope`, `fisher_compiler` -> `WireCartridgeManifestJson`) | Do not tweak scalar solver targets blindly or delete `.py` mech-interp visualizers |
 | **Phase/mode/bank types or single-pen framing** | `Mode` / `CartridgeBank` / `RelayMachine` in `crates/portia-core` | Do not invent parallel string tags or duplicate turn framing outside `portia-core` |
 | **SQL syntax, quoting, composite PKs, or dialect quirks** | `grammars/portable_sql_*.lark` + `crates/portia-sql/src/grammar_trie/lark/` + `crates/portia-sql/src/bound_sql/` | Do not add prompt hints, regex post-filters, or fallback string patching |
 | **Grammar / straddled-BPE token-partition verification** | `GrammarVerifier` & `GrammarAuditSuite` in `crates/lark-bpe-proptest` | Do not write ad-hoc per-crate `llguidance` matcher test loops |
@@ -44,6 +50,36 @@ Read this root index first, then read the `AGENTS.md` inside any crate you plan 
 | **New SQL schema stress axes, traps, or eval cases** | `RogueliteStressVector` (`roguelite_lattice`) + `ProceduralSqlWorld` / `BranchTaskKind` (`crates/portia-nursery`) | Do not create canned `N = 24` episode lists, handcoded trajectory scripts, or a second SQL world |
 | **Natural-language prompt variety or eval sweeps** | `portia-lab nursery` (`crates/portia-lab/src/nursery_cmd/scenario_tree/` + `luna_rewriter.rs`) | Do not add a second `portia-lab` subcommand or English-word substring blacklists |
 | **Worker KV/grammar span lifecycle** | `EpisodeMachine` + `replay.rs` (`crates/portia-runtime`) + `scripts/qwen_worker/engine.py` | Do not duplicate turn loops outside `EpisodeMachine` / `RelayMachine` |
+
+---
+
+## Weight-Space Autoresearch Loop (Mandatory Methodology — Never Edit Weights Blind)
+
+Whenever working on cartridges, routing accuracy, or payload steering, execute these four beats on every iteration (never guess from black-box `x/N` pass rates or turn scalar knobs blind):
+
+1. **Beat 1 — Render & Visually Inspect the 4-Card `.png` X-Ray Suite (`read_file`):**
+   - **Card 1 — `Patchscopes` + `DLA` `(Layer × Token)` Heatmap (`latent_scope.py`):** Compare `Base W_0` vs. mounted cartridge with top-1 decoded tokens in every cell and sublayer `Attn/DeltaNet` vs. `MLP` `DLA` bars, verifying fork margins and `0.000` leak on preceding `<tool_response>` / `<think>` prefill tokens.
+   - **Card 2 — Google DeepMind `AtP*` + 2-Hop Upstream Receptor Decomposition (`attribution_patching.py`):** Project any misfiring gate `w_gate` back across `L00..L_{l-1}` (`u_receptor = gamma_norm * w_gate / RMS(h_in)`). Large `L00..L02` attribution means the gate memorized prompt verbs/length rather than reading `<tool_response>`.
+   - **Card 3 — Unseen-Domain `cohomology_curve` (`L00..L_{total-1}`):** Measure leave-worlds-out linear separation on matched counterfactual stems (`Write vs Read-Only`, `0 vs 1 vs 2 rows`, `parent hop vs child hop`). Whenever `aux_layer` (`L15` on `24L`, `L23` on `32L`) hits clean separation while `target_layer` (`L22` / `L30`) washes out under late-head conformity echo, route an orthogonal **Stiefel Dark-Ribbon Carrier (`B_dark in ker(W_U_top)`)** rather than escalating single-layer norms.
+   - **Card 4 — Held-Out `guard` Margins, Un-Collapsed `raw_r` Sub-Cones, & Incremental-KV Parity (`fisher_compiler.py`):**
+     - Split multi-regime rules (`0`-row `INSERT` vs. `1`-row `UPDATE` vs. `2`-hop `DELETE`) over un-averaged positive rows (`raw_r`) into unimodal spherical sub-cones (`min_internal_cos >= 0.925`) with **Mode-Wide Partition-of-Unity ridge calibration + unit Centroid-Ray `w_up`** (never apply `-8.0` sibling suppression across overlapping same-mode sub-cones).
+     - Mount `ModePlan` diodes strictly on sentence-ending `.` / `。` (`13 -> \n 198`) with 2-pass **Contextual-Secant Anti-Echo Nullspace Projection** (`project_out_downstream_anti_echo`) and zero-centered `1.0 + norm_weight` scaling—never steer continuously across interior `Plan:` tokens.
+     - Whiten within-world stage midpoints $M_{AB} = \frac{1}{2}(X_A + X_B)$ orthogonal to `protected_contrast_pairs` (`G_pair`), and clamp `aux_layer` carriers to `<= -8.5` on non-decision prefill tokens (`bg_max_act < 0.02`) so `use_cache=True` step-by-step generation matches full-sequence forward.
+2. **Beat 2 — Pre-Register Quantitative Predictions Before Every GPU Run:**
+   - State concrete circuit gates (`min_guard_margin >= +1.5`, `aux_bg_max < 0.02`, specific failing task kinds expected to flip, and passing control buckets that must not regress) before launching live GPU sweeps.
+3. **Beat 3 — Two-Speed Verification (`Gate 1 ~30s X-Ray -> Gate 2 Full Procedural Nursery`):**
+   - Run Gate-1 leave-worlds-out CV compilation + `.png` X-ray first; only launch Gate-2 (`portia-lab nursery --app sql` against `WorldPartition::HeldOutEval` with `--failures-jsonl`) once Gate-1 clears with zero competitor/prefill smear.
+4. **Beat 4 — External Audit & Interactive `portia-cli session` Driving (For Peer/Skeptic LLMs):**
+   - Any agent auditing Portia interactively can drive live stateful multi-turn OODA SQL sessions over SQLite, PostgreSQL, or MySQL via `portia-cli session`:
+     ```bash
+     ./target/release/portia-cli session open --db examples/bgp_incidents.sqlite --model 2b-base --isolate-copy
+     ./target/release/portia-cli session prompt s-1 "Inspect bgp_incidents and update incident 102 drop_rate_bps to 500."
+     ./target/release/portia-cli session resume s-1 --approve   # or --deny / --revise "Set to 450 instead."
+     ./target/release/portia-cli session query s-1 "SELECT incident_id, drop_rate_bps FROM bgp_incidents WHERE incident_id = 102;"
+     ./target/release/portia-cli session inspect s-1 --norms
+     ./target/release/portia-cli session shutdown-daemon
+     ```
+   - To verify what the compiled weight cartridge contributes above `llguidance` SQL grammar masking alone, run the exact same command with `--cartridge none` (unpatched `Base W_0` under the identical Rust harness and `.lark` grammar).
 
 ---
 
@@ -84,6 +120,6 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 
 ### Top-Level Assets & Docs
 - `grammars/` — Shared dialect-invariant ANSI SQL `.lark` templates (`portable_sql_expr_core.lark`, `portable_sql_dml.lark`).
-- `examples/` — Sample `.sqlite` databases (`bgp_incidents.sqlite`, `alpine_levain.sqlite`, `cloud_ops_production.sqlite`, `saas_workspace_billing.sqlite`, `xhard_noc_12tables.sqlite`, `xhard_orbital_20tables.sqlite`), strictly identifier-disjoint from `CalibrationTrain` and `HeldOutEval`.
+- `examples/` — Sample `.sqlite` databases (`bgp_incidents.sqlite`, `alpine_levain.sqlite`, `cloud_ops_production.sqlite`, `saas_workspace_billing.sqlite`, `xhard_noc_12tables.sqlite`, `xhard_orbital_20tables.sqlite`), strictly identifier-disjoint from `CalibrationTrain` and `HeldOutEval`. **WARNING (`0` Overfitting Rule):** `examples/*.sqlite` are strictly for interactive human `tui`/`repl` demos and `procedural_sql_suite` disjointness tests—**never** build or run autoresearch/evaluation loops against `examples/*.sqlite`; always evaluate and iterate against the full procedural generator (`portia-lab nursery --app sql`).
 - `artifacts/` — Shipped compiled base-model cartridges (`portia_v3_unified_cartridge_{08b,2b,4b}_base.json` with `mode_grammars: {}` resolved dynamically at turn time, plus `garak_08b_static_cartridge.json`).
 - `docs/` — Focused reference docs (`HOW_IT_WORKS.md`, `DSL_AND_HYLO.md`, `ARCHITECTURE_AND_EXPLOITS.md`, `EVAL_APPENDIX.md`, `VISION.md`).

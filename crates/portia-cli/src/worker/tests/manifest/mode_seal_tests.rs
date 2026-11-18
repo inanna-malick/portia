@@ -12,7 +12,7 @@ fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
     .unwrap();
     assert_eq!(
         driver.legal_modes().unwrap().as_slice(),
-        &[Mode::Probe, Mode::Ask, Mode::Abstain]
+        &[Mode::Probe, Mode::Ask]
     );
 
     let mock_worker = tempfile::NamedTempFile::new().unwrap();

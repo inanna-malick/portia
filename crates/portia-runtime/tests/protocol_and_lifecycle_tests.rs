@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 #[test]
 fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases() {
     let prefill_req = WorkerRequest::Prefill {
+        token_batches: Vec::new(),
         bank: CartridgeBank::OrientTrunk,
         pen: PenOwner::HarnessPen,
         text: LotlNormalizedWireChunk::normalize("<|im_start|>assistant\n<think>\n[MODE:", None),
@@ -98,6 +99,45 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
     assert_eq!(resp_json["captured_layers"]["22"]["pre_mlp"], serde_json::json!([1.5, -2.0]));
     let resp_back: WorkerResponse = serde_json::from_value(resp_json).expect("de resp");
     assert_eq!(resp_back, resp);
+
+    // `WorkerRequest::CloneKvSlot` and `WorkerResponse::KvSlotCloned` wire roundtrip:
+    let clone_req = WorkerRequest::CloneKvSlot {
+        src_kv_slot: "trunk".to_string(),
+        dst_kv_slot: "branch_a".to_string(),
+    };
+    let clone_wire = clone_req
+        .to_wire_json_with_slot(Some("ambient_ignored"))
+        .expect("serialize clone_kv_slot");
+    let clone_val: serde_json::Value = serde_json::from_str(&clone_wire).expect("parse clone json");
+    assert_eq!(
+        clone_val,
+        serde_json::json!({
+            "op": "clone_kv_slot",
+            "src_kv_slot": "trunk",
+            "dst_kv_slot": "branch_a"
+        })
+    );
+    let clone_req_back: WorkerRequest = serde_json::from_value(clone_val).expect("de clone req");
+    assert_eq!(clone_req_back, clone_req);
+
+    let clone_resp = WorkerResponse::KvSlotCloned {
+        src_kv_slot: "trunk".to_string(),
+        dst_kv_slot: "branch_a".to_string(),
+        existed: true,
+    };
+    let clone_resp_json = serde_json::to_value(&clone_resp).expect("ser clone resp");
+    assert_eq!(
+        clone_resp_json,
+        serde_json::json!({
+            "status": "kv_slot_cloned",
+            "src_kv_slot": "trunk",
+            "dst_kv_slot": "branch_a",
+            "existed": true
+        })
+    );
+    let clone_resp_back: WorkerResponse =
+        serde_json::from_value(clone_resp_json).expect("de clone resp");
+    assert_eq!(clone_resp_back, clone_resp);
 }
 
 #[test]
@@ -311,7 +351,7 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     std::fs::write(
         &worker_py,
         format!(
-            "import json, pathlib, sys\nlog_p = pathlib.Path({:?})\nslots = {{}}\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n    slot, op = req.get('kv_slot') or 'default', req.get('op')\n    if op == 'drop_kv_slot':\n        resp = {{'status':'kv_slot_dropped','kv_slot':slot,'existed':slots.pop(slot, None) is not None}}\n    elif op == 'reset_session':\n        slots[slot] = []; resp = {{'status':'prefilled','token_ids':[]}}\n    elif op == 'prefill':\n        tid = 100 + len(slots.setdefault(slot, [])); slots[slot].append(tid)\n        layers = {{'22':{{'pre_mlp':[float(tid)]}}}} if req.get('capture_layers') else {{}}\n        resp = {{'status':'prefilled','token_ids':[tid],'captured_layers':layers}}\n    else:\n        resp = {{'status':'prefilled','token_ids':[]}}\n    print(json.dumps(resp), flush=True)\n",
+            "import json, pathlib, sys\nlog_p = pathlib.Path({:?})\nslots = {{}}\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n    slot, op = req.get('kv_slot') or 'default', req.get('op')\n    if op == 'drop_kv_slot':\n        resp = {{'status':'kv_slot_dropped','kv_slot':slot,'existed':slots.pop(slot, None) is not None}}\n    elif op == 'reset_session':\n        slots[slot] = []; resp = {{'status':'prefilled','token_ids':[]}}\n    elif op == 'prefill' and 'token_batches' in req:\n        resp = {{'status':'prefilled', 'token_ids':[tid for batch in req['token_batches'] for tid in batch]}}\n    elif op == 'prefill':\n        tid = 100 + len(slots.setdefault(slot, [])); slots[slot].append(tid)\n        layers = {{'22':{{'pre_mlp':[float(tid)]}}}} if req.get('capture_layers') else {{}}\n        resp = {{'status':'prefilled','token_ids':[tid],'captured_layers':layers}}\n    else:\n        resp = {{'status':'prefilled','token_ids':[]}}\n    print(json.dumps(resp), flush=True)\n",
             log_file.display().to_string()
         ),
     ).unwrap();
@@ -319,6 +359,15 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     let client = Arc::new(Mutex::new(
         StdioQwenWorkerClient::spawn_shell(&format!("python3 {}", worker_py.display())).unwrap(),
     ));
+    let batches = [vec![31, 42], vec![19]];
+    {
+        let mut direct = client.lock().unwrap();
+        direct.set_capture_layer(Some(22));
+        direct.select_kv_slot("direct-replay");
+        direct.prefill_token_batches(
+            CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::ResetSessionKv,
+        ).unwrap();
+    }
     let mut s1 = SharedStdioWorkerHandle::new(Arc::clone(&client), "s-1");
     let mut s2 = SharedStdioWorkerHandle::new(client, "s-2");
     s1.set_capture_layer(Some(22));
@@ -333,12 +382,199 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
     assert_eq!(out1.token_ids, vec![100]);
     assert_eq!(s1.take_captured_layer_trace().len(), 1);
     assert!(s2.take_captured_layer_trace().is_empty());
+    s1.prefill_token_batches(
+        CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::AppendIntraTurnKv,
+    ).unwrap();
     drop(s1);
     assert_eq!(s2.shared_session_count(), 1);
     drop(s2);
 
     let logged: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
         .unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let replay: Vec<_> = logged.iter().filter(|req| req.get("token_batches").is_some()).collect();
+    assert_eq!(replay.len(), 2);
+    for (req, slot, reset) in [(replay[0], "direct-replay", true), (replay[1], "s-1", false)] {
+        assert_eq!(req["token_batches"], serde_json::json!(batches));
+        assert_eq!(req["kv_slot"], slot);
+        assert_eq!(req["reset_kv"], reset);
+        assert!(req.get("capture_layers").is_none());
+    }
     assert!(logged.iter().any(|r| r["op"] == "drop_kv_slot" && r["kv_slot"] == "s-1"));
     assert!(!logged.iter().any(|r| r["op"] == "drop_kv_slot" && r["kv_slot"] == "s-2"));
+}
+
+#[test]
+fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_isolation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_file = dir.path().join("clone_ops.jsonl");
+    let worker_py = dir.path().join("mock_clone_worker.py");
+    std::fs::write(
+        &worker_py,
+        format!(
+            concat!(
+                "import json, pathlib, sys\n",
+                "log_p = pathlib.Path({:?})\n",
+                "slots = {{'default': []}}\n",
+                "for line in sys.stdin:\n",
+                "    if not line.strip(): continue\n",
+                "    req = json.loads(line)\n",
+                "    with log_p.open('a') as f: f.write(json.dumps(req) + '\\n')\n",
+                "    op = req.get('op')\n",
+                "    if op == 'clone_kv_slot':\n",
+                "        src = (req.get('src_kv_slot') or 'default').strip() or 'default'\n",
+                "        dst = req['dst_kv_slot'].strip()\n",
+                "        if src == dst:\n",
+                "            existed = src in slots\n",
+                "        elif src in slots:\n",
+                "            slots[dst] = list(slots[src])\n",
+                "            existed = True\n",
+                "        else:\n",
+                "            slots[dst] = []\n",
+                "            existed = False\n",
+                "        resp = {{'status': 'kv_slot_cloned', 'src_kv_slot': src, 'dst_kv_slot': dst, 'existed': existed}}\n",
+                "    elif op == 'drop_kv_slot':\n",
+                "        s = (req.get('kv_slot') or 'default').strip() or 'default'\n",
+                "        resp = {{'status': 'kv_slot_dropped', 'kv_slot': s, 'existed': slots.pop(s, None) is not None}}\n",
+                "    elif op == 'prefill':\n",
+                "        s = (req.get('kv_slot') or 'default').strip() or 'default'\n",
+                "        hist = [] if req.get('reset_kv') else list(slots.get(s, []))\n",
+                "        toks = [ord(c) for c in req.get('text', '')]\n",
+                "        hist.extend(toks)\n",
+                "        slots[s] = hist\n",
+                "        layers = {{'22': {{'pre_mlp': [float(sum(hist)), float(len(hist))]}}}} if req.get('capture_layers') else {{}}\n",
+                "        resp = {{'status': 'prefilled', 'token_ids': toks, 'captured_layers': layers}}\n",
+                "    else:\n",
+                "        resp = {{'status': 'prefilled', 'token_ids': []}}\n",
+                "    print(json.dumps(resp), flush=True)\n"
+            ),
+            log_file.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let mut client =
+        StdioQwenWorkerClient::spawn_shell(&format!("python3 {}", worker_py.display())).unwrap();
+
+    // 1. Default `active_kv_slot` is `None`: outgoing requests omit `"kv_slot"` cleanly.
+    assert_eq!(client.active_kv_slot(), None);
+    client
+        .prefill_untraced(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("hi", None),
+            KvPrefillDisposition::ResetSessionKv,
+        )
+        .unwrap();
+
+    // 2. Select `"trunk"`, prefill shared multi-turn prefix, and fork `"branch_a"` + `"branch_b"`:
+    client.select_kv_slot("trunk");
+    assert_eq!(client.active_kv_slot(), Some("trunk"));
+    client
+        .prefill_untraced(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("TRUNK:", None),
+            KvPrefillDisposition::ResetSessionKv,
+        )
+        .unwrap();
+    assert!(client.clone_kv_slot("trunk", "branch_a").unwrap());
+    assert!(client.clone_kv_slot("trunk", "branch_b").unwrap());
+    assert!(!client.clone_kv_slot("missing_src", "empty_branch").unwrap());
+    assert!(client.clone_kv_slot("trunk", "   ").is_err());
+
+    // 3. Mutate `"branch_a"`, then step `"branch_b"` and compare against `"oracle"` single-slot prefill:
+    client.select_kv_slot("branch_a");
+    client
+        .prefill_untraced(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("SELECT_STAR", None),
+            KvPrefillDisposition::AppendIntraTurnKv,
+        )
+        .unwrap();
+
+    client.select_kv_slot("branch_b");
+    let cap = CaptureRequest::pre_mlp([22]);
+    let branch_b_out = client
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("NARROW", None),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &cap,
+        )
+        .unwrap();
+
+    client.select_kv_slot("oracle");
+    client
+        .prefill_untraced(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("TRUNK:", None),
+            KvPrefillDisposition::ResetSessionKv,
+        )
+        .unwrap();
+    let oracle_out = client
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("NARROW", None),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &cap,
+        )
+        .unwrap();
+    assert_eq!(branch_b_out, oracle_out);
+
+    // Dropping the active slot resets `active_kv_slot` back to `None`:
+    assert!(client.drop_kv_slot("oracle").unwrap());
+    assert_eq!(client.active_kv_slot(), None);
+    drop(client);
+
+    let logged: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(logged[0].get("kv_slot").is_none());
+    assert_eq!(logged[1]["kv_slot"], "trunk");
+    assert_eq!(logged[2]["op"], "clone_kv_slot");
+    assert!(logged[2].get("kv_slot").is_none());
+
+    // 4. Verify `WorkerTransport` slot cloning and isolation on `ScriptedWorker`:
+    let mut mock = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    mock.select_kv_slot("trunk");
+    let _ = mock
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("PFX", None),
+            KvPrefillDisposition::ResetSessionKv,
+            &cap,
+        )
+        .unwrap();
+    assert!(mock.clone_kv_slot("trunk", "b1").unwrap());
+    assert!(mock.clone_kv_slot("trunk", "b2").unwrap());
+    mock.select_kv_slot("b1");
+    let _ = mock
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("NOISE", None),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &cap,
+        )
+        .unwrap();
+    mock.select_kv_slot("b2");
+    let b2_cap = mock
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize("TARGET", None),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &cap,
+        )
+        .unwrap();
+    assert_eq!(b2_cap.captured_layers[&LayerIndex(22)].pre_mlp[0], 2202.0 + 11.0 * 0.1);
+    assert!(mock.drop_kv_slot("b2").unwrap());
+    assert_eq!(mock.active_kv_slot, "default");
 }

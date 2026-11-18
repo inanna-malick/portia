@@ -86,8 +86,11 @@ impl fmt::Display for AppType {
 }
 
 /// Natural-language prompt coordinate across all 8 nursery languages (`EN, ZH, ES, JA, RU, DE, FR, ID`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 pub enum ScenarioLanguage {
+    #[default]
     #[serde(alias = "en")]
     English,
     #[serde(alias = "zh")]

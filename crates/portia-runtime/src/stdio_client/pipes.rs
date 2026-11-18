@@ -170,6 +170,7 @@ pub(super) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>>
 pub struct SharedStdioWorkerHandle {
     inner: Arc<Mutex<StdioQwenWorkerClient>>,
     kv_slot: String,
+    owned_kv_slots: std::collections::BTreeSet<String>,
     default_capture: CaptureRequest,
     captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
     mounted_cartridge: MountedCartridgeState,
@@ -188,8 +189,11 @@ impl SharedStdioWorkerHandle {
             let g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (g.mounted_cartridge().clone(), g.manifest_mode_grammars().clone(), g.provenance.clone())
         };
+        let initial_slot = kv_slot.into();
+        let mut owned_kv_slots = std::collections::BTreeSet::new();
+        owned_kv_slots.insert(initial_slot.clone());
         Self {
-            inner, kv_slot: kv_slot.into(), default_capture: CaptureRequest::none(),
+            inner, kv_slot: initial_slot, owned_kv_slots, default_capture: CaptureRequest::none(),
             captured_layer_trace: Vec::new(), mounted_cartridge, manifest_mode_grammars,
             slot_closed: false, provenance,
         }
@@ -206,17 +210,54 @@ impl SharedStdioWorkerHandle {
     }
     pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> { std::mem::take(&mut self.captured_layer_trace) }
     pub fn reset_session(&mut self) -> Result<()> { <Self as WorkerTransport>::reset_session(self) }
+    pub fn select_kv_slot(&mut self, kv_slot: &str) {
+        let trimmed = kv_slot.trim();
+        let resolved = if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.owned_kv_slots.insert(resolved.clone());
+        self.kv_slot = resolved;
+        self.slot_closed = false;
+    }
+    pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        let dst_trimmed = dst_slot.trim();
+        let resolved_dst = if dst_trimmed.is_empty() { "default" } else { dst_trimmed };
+        if !dst_trimmed.is_empty() {
+            self.owned_kv_slots.insert(dst_trimmed.to_string());
+            self.slot_closed = false;
+        }
+        let existed = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_kv_slot(src_slot, dst_slot)?;
+        if existed && resolved_dst == self.kv_slot {
+            self.captured_layer_trace.clear();
+        }
+        Ok(existed)
+    }
     pub fn drop_kv_slot_now(&mut self) -> Result<bool> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_kv_slot(&self.kv_slot)
+        let target = self.kv_slot.clone();
+        self.owned_kv_slots.remove(&target);
+        if self.owned_kv_slots.is_empty() {
+            self.slot_closed = true;
+        }
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_kv_slot(&target)
     }
 
-    /// Release per-slot KV/DeltaNet memory when sibling handles remain; if this is the last
+    /// Release all per-handle KV/DeltaNet slots when sibling handles remain; if this is the last
     /// session handle, dropping `self.inner` reaps the underlying worker OS process directly.
     pub fn close_slot(&mut self) {
         if !self.slot_closed {
             self.slot_closed = true;
-            if Arc::strong_count(&self.inner) > 1 {
-                let _ = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_kv_slot(&self.kv_slot);
+            let slots_to_drop: Vec<String> = std::mem::take(&mut self.owned_kv_slots).into_iter().collect();
+            if Arc::strong_count(&self.inner) > 1 && !slots_to_drop.is_empty() {
+                let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for s in slots_to_drop {
+                    let _ = guard.drop_kv_slot(&s);
+                }
             }
         }
     }
@@ -246,6 +287,27 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         }
     }
 
+    fn select_kv_slot(&mut self, kv_slot: &str) {
+        Self::select_kv_slot(self, kv_slot);
+    }
+
+    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        Self::clone_kv_slot(self, src_slot, dst_slot)
+    }
+
+    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+        let trimmed = kv_slot.trim();
+        let target = if trimmed.is_empty() { "default" } else { trimmed };
+        self.owned_kv_slots.remove(target);
+        if self.owned_kv_slots.is_empty() {
+            self.slot_closed = true;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_kv_slot(target)
+    }
+
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -257,6 +319,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         let eff = if capture.is_empty() { &self.default_capture } else { capture };
         let fb = eff.layers.first().copied();
         let req = WorkerRequest::Prefill {
+            token_batches: Vec::new(),
             bank, pen, text: chunk, reset_kv: kv_disposition.should_reset_kv(),
             capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
         };
@@ -282,6 +345,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         kv_disposition: KvPrefillDisposition,
     ) -> Result<PrefillOutcome> {
         let req = WorkerRequest::Prefill {
+            token_batches: Vec::new(),
             bank,
             pen,
             text: chunk,
@@ -299,6 +363,17 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             }
             other => bail!("expected Prefilled response, got {other:?}"),
         }
+    }
+
+    fn prefill_token_batches(
+        &mut self,
+        bank: CartridgeBank,
+        pen: PenOwner,
+        batches: &[Vec<u32>],
+        kv_disposition: KvPrefillDisposition,
+    ) -> Result<()> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefill_token_batches_on_slot(Some(&self.kv_slot), bank, pen, batches, kv_disposition)
     }
 
     fn sample_token(

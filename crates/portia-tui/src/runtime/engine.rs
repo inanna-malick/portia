@@ -191,6 +191,7 @@ where
                     turn_index,
                     ui_turn_index,
                     completed,
+                    ..
                 } => {
                     if headless {
                         eprintln!(

@@ -27,11 +27,35 @@ pub fn compile_subcommand(
     db: Option<&str>,
     read_only: bool,
     allow_synthetic_fixture_targets: bool,
+    emit_circuit_plan: bool,
     compiler_engine: &str,
     out_json: &Path,
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
     compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
+    if emit_circuit_plan {
+        let plan =
+            portia_compiler::cartridge_compile::emit_sql_circuit_plan_from_capture_json(
+                input_json, out_json,
+            )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "out_json": out_json,
+                "schema_version": plan.schema_version,
+                "scale_tier": plan.scale_tier,
+                "d_model": plan.d_model,
+                "width_scale": plan.width_scale,
+                "aux_layer": plan.aux_layer,
+                "target_layer": plan.target_layer,
+                "causal_stage_count": plan.causal_stage_count,
+                "elapsed_ms": elapsed_ms,
+            }))?
+        );
+        return Ok(());
+    }
     let mutability = if read_only {
         SessionMutability::ReadOnly
     } else {

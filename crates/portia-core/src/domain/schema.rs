@@ -181,6 +181,8 @@ pub struct ColumnSchema {
     pub col_type: CanonicalSqlType,
     #[serde(default)]
     pub constraint: ColumnConstraint,
+    #[serde(default)]
+    pub has_default: bool,
 }
 
 impl ColumnSchema {
@@ -195,6 +197,7 @@ impl ColumnSchema {
             name: name.into(),
             col_type: col_type.into(),
             constraint,
+            has_default: false,
         }
     }
 
@@ -210,7 +213,15 @@ impl ColumnSchema {
             name: name.into(),
             col_type: col_type.into(),
             constraint,
+            has_default: false,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_has_default(mut self, has_default: bool) -> Self {
+        self.has_default = has_default;
+        self
     }
 
     #[inline]

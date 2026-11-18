@@ -20,7 +20,8 @@ turns = [
         (60, "]", [60]),
         (1001, "Probe wallets schema.\n", [1001, 198]),
         (2001, "DESCRIBE wallets;", [2001]),
-        (198, "\n</sql>", [198]),
+        (522, "\n</", [522]),
+        (998, "sql>", [998]),
     ],
     [
         (18104, " READ", [18104]),
@@ -110,6 +111,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    worker.load_manifest_from_cartridge_path(std::path::Path::new("none")).unwrap();
+    worker.set_trace_jsonl(trace.path()).unwrap();
     let mut events = Vec::new();
     run_headless_epistemic_turn_sequence_into(
         &mut driver,
@@ -136,6 +140,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     )
     .unwrap();
 
+    driver.set_read_only(true).unwrap();
     run_headless_epistemic_turn_sequence_into(
         &mut driver,
         &mut worker,
@@ -150,7 +155,6 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .probed_table_names()
         .contains(&crate::driver::TableName::from("wallets")));
 
-    driver.set_read_only(true).unwrap();
     run_headless_epistemic_turn_sequence_into(
         &mut driver,
         &mut worker,
@@ -162,6 +166,20 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     )
     .unwrap();
     assert!(driver.probed_table_names().is_empty());
+
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(trace.path()).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let turn = records.iter().find(|r| r["event"] == "turn").unwrap();
+    let spans = turn["spans"].as_array().unwrap();
+    assert!(spans.iter().all(|s| s["consumer_bank"] == "Base"));
+    assert_eq!(spans[0]["requested_bank"], "OrientTrunk");
+    let requested_for = |token: u32| {
+        let span = spans.iter().find(|s| s["token_ids"][0] == token).unwrap();
+        &span["requested_bank"]
+    };
+    assert_eq!(requested_for(522), &serde_json::json!({"ModePayload": "Probe"}));
+    assert_eq!(requested_for(998), "Base");
+    assert_eq!(turn["observation_span"]["requested_bank"], "Base");
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
     let prefill_reqs: Vec<serde_json::Value> = raw_log

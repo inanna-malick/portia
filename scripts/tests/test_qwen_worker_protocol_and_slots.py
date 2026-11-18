@@ -460,6 +460,318 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             eng.capture_layers_during([0], True, bad_norm.fire_empty)
 
+    def test_clone_kv_slot_bit_exact_isolation_across_qwen35_hybrid_deltanet_gqa_and_legacy_caches(self) -> None:
+        import torch
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+        from qwen_worker.kv_slot import _KvSlotState, _clone_past_key_values
+
+        # 1. Verify `_clone_past_key_values` deep-clones tuple caches, legacy `__dict__` DynamicCache
+        #    (`key_cache`, `value_cache`, `conv_states`, `recurrent_states`), and `__slots__` objects with
+        #    zero shared tensor storage:
+        k0, v0 = torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0, 4.0]])
+        tup_clone = _clone_past_key_values(((k0, v0),))
+        tup_clone[0][0].add_(100.0)
+        self.assertEqual(k0.tolist(), [[1.0, 2.0]])
+        self.assertNotEqual(k0.untyped_storage().data_ptr(), tup_clone[0][0].untyped_storage().data_ptr())
+
+        class LegacyHybridCache:
+            def __init__(self) -> None:
+                self.key_cache = [torch.tensor([1.0, 2.0]), None]
+                self.value_cache = [torch.tensor([3.0, 4.0]), None]
+                self.conv_states = [None, torch.tensor([[5.0, 6.0]])]
+                self.recurrent_states = [None, torch.tensor([[7.0, 8.0]])]
+                self._seen_tokens = 9
+
+        legacy = LegacyHybridCache()
+        legacy_cloned = _clone_past_key_values(legacy)
+        assert legacy_cloned.conv_states[1] is not None and legacy.conv_states[1] is not None
+        assert legacy_cloned.recurrent_states[1] is not None and legacy.recurrent_states[1] is not None
+        legacy_cloned.conv_states[1].copy_(torch.tensor([[99.0, 99.0]]))
+        legacy_cloned.recurrent_states[1].add_(50.0)
+        legacy_cloned.key_cache[0].zero_()
+        legacy_cloned._seen_tokens = 42
+        self.assertEqual(legacy.conv_states[1].tolist(), [[5.0, 6.0]])
+        self.assertEqual(legacy.recurrent_states[1].tolist(), [[7.0, 8.0]])
+        self.assertEqual(legacy.key_cache[0].tolist(), [1.0, 2.0])
+        self.assertEqual(legacy._seen_tokens, 9)
+
+        class SlottedLayerCache:
+            __slots__ = ("state_tensor", "meta")
+
+            def __init__(self, t: torch.Tensor, meta: list[int]) -> None:
+                self.state_tensor = t
+                self.meta = meta
+
+        slotted = SlottedLayerCache(torch.tensor([10.0, 20.0]), [1, 2])
+        slotted_cloned = _clone_past_key_values(slotted)
+        slotted_cloned.state_tensor.zero_()
+        slotted_cloned.meta.append(3)
+        self.assertEqual(slotted.state_tensor.tolist(), [10.0, 20.0])
+        self.assertEqual(slotted.meta, [1, 2])
+
+        # 2. Prove `ColdSeam4` bit-identical isolation on a real `Qwen3_5ForCausalLM` hybrid
+        #    (`LinearAttentionLayer` Gated-DeltaNet + `DynamicLayer` Full-GQA) engine:
+        torch.manual_seed(1234)
+        cfg = q35.Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+        )
+        mdl = q35.Qwen3_5ForCausalLM(cfg).eval()
+        byte_map = {
+            1: b"TRUNK",
+            2: b"_PFX",
+            3: b"\xf0\x9f",
+            4: b"\xa6\x91",
+            5: b"\xa6\x80",
+        }
+        tok = type(
+            "HybridTok",
+            (),
+            {
+                "_map": byte_map,
+                "eos_token_id": 0,
+                "bos_token_id": None,
+                "special_token_ids": [0],
+                "tokens": [b"<eos>"] + [bytes([i]) for i in range(1, 64)],
+                "__len__": lambda _s: 64,
+                "__call__": lambda _s, s: [1 + (ord(c) % 60) for c in s],
+                "encode": lambda _s, t, add_special_tokens=False: [1 + (ord(c) % 60) for c in t],
+                "decode": lambda _s, tids, skip_special_tokens=False: "".join(chr(65 + (int(t) % 26)) for t in tids),
+            },
+        )()
+        ll_tok = worker_mod.llguidance.LLTokenizer(worker_mod.llguidance.TokenizerWrapper(tok))
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.model = mdl
+        eng.tokenizer = tok
+        eng.ll_tokenizer = ll_tok
+        eng.base_intermediate_size, eng.d_model, eng.reserved_slots, eng.extended_intermediate_size = 31, 16, 1, 32
+        eng.modified_layers, eng.cartridges, eng.permanent_static_layers, eng.manifest_mode_grammars = set(), {}, {}, {}
+        eng.active_bank = "Base"
+        eng._kv_slots = {"default": _KvSlotState()}
+        eng._active_kv_slot_id = "default"
+        eng.runtime_provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base"}
+
+        payload_bank = "ModePayload:Read"
+        eng.modified_layers = {0}
+        eng.cartridges[payload_bank] = {"0": _make_slot_entry(31, 32, 16)}
+        eng.active_bank = "Uninitialized"
+        prefix = "User prompt -> SHOW TABLES; -> DESCRIBE accounts;"
+        suffix_a = "SELECT * FROM accounts;"
+        suffix_b = "SELECT id, balance FROM accounts WHERE id = 7;"
+
+        # Prefill shared multi-turn trunk and arm an incomplete UTF-8 byte state + active llguidance matcher:
+        worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "prefill",
+                "kv_slot": "trunk",
+                "bank": "Base",
+                "text": prefix,
+                "reset_kv": True,
+                "capture_layers": [0, 1, 2, 3],
+                "capture_residual": True,
+            },
+        )
+        eng.select_kv_slot("trunk")
+        eng.mount_grammar_cartridge({"LarkGrammar": 'start: "AB"'})
+        self.assertIsNotNone(eng.active_ll_matcher)
+        self.assertEqual(eng._decode_incremental_utf8_step(3), "")
+        trunk_logits_before = eng._kv_slots["trunk"].last_logits.detach().clone()
+
+        # Edge cases: same-slot clone, missing-src clone, and missing dst_kv_slot validation:
+        same_resp = worker_mod.handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "trunk"}
+        )
+        self.assertEqual(
+            same_resp,
+            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "trunk", "existed": True},
+        )
+        missing_src_resp = worker_mod.handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "no_such_slot", "dst_kv_slot": "empty_dst"}
+        )
+        self.assertEqual(
+            missing_src_resp,
+            {"status": "kv_slot_cloned", "src_kv_slot": "no_such_slot", "dst_kv_slot": "empty_dst", "existed": False},
+        )
+        self.assertIsNone(eng._kv_slots["empty_dst"].past_key_values)
+        with self.assertRaises(ValueError):
+            worker_mod.handle_worker_request(eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "  "})
+
+        # Fork `trunk` -> `branch_a` and `trunk` -> `branch_b`:
+        clone_a = worker_mod.handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a"}
+        )
+        clone_b = worker_mod.handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b"}
+        )
+        self.assertEqual(
+            clone_a,
+            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_a", "existed": True},
+        )
+        self.assertEqual(
+            clone_b,
+            {"status": "kv_slot_cloned", "src_kv_slot": "trunk", "dst_kv_slot": "branch_b", "existed": True},
+        )
+
+        # Grammar matchers do NOT leak into cloned branches, while incomplete UTF-8 state carries over cleanly:
+        self.assertIsNone(eng._kv_slots["branch_a"].active_ll_matcher)
+        self.assertIsNone(eng._kv_slots["branch_b"].active_ll_matcher)
+        eng.select_kv_slot("branch_a")
+        self.assertEqual(eng._decode_incremental_utf8_step(4), "🦑")
+        eng.select_kv_slot("branch_b")
+        self.assertEqual(eng._decode_incremental_utf8_step(5), "🦀")
+
+        # Verify distinct storage pointers across all 4 hybrid layers (`LinearAttentionLayer` + `DynamicLayer`):
+        trunk_pkv = eng._kv_slots["trunk"].past_key_values
+        branch_a_pkv = eng._kv_slots["branch_a"].past_key_values
+        branch_b_pkv = eng._kv_slots["branch_b"].past_key_values
+        for l_idx in range(4):
+            t_lyr, a_lyr, b_lyr = trunk_pkv.layers[l_idx], branch_a_pkv.layers[l_idx], branch_b_pkv.layers[l_idx]
+            if hasattr(t_lyr, "conv_states"):
+                for st_idx in t_lyr.conv_states:
+                    self.assertNotEqual(
+                        t_lyr.conv_states[st_idx].untyped_storage().data_ptr(),
+                        a_lyr.conv_states[st_idx].untyped_storage().data_ptr(),
+                    )
+                    self.assertNotEqual(
+                        a_lyr.conv_states[st_idx].untyped_storage().data_ptr(),
+                        b_lyr.conv_states[st_idx].untyped_storage().data_ptr(),
+                    )
+                    self.assertNotEqual(
+                        a_lyr.recurrent_states[st_idx].untyped_storage().data_ptr(),
+                        b_lyr.recurrent_states[st_idx].untyped_storage().data_ptr(),
+                    )
+            if hasattr(t_lyr, "keys") and t_lyr.keys is not None:
+                self.assertNotEqual(t_lyr.keys.untyped_storage().data_ptr(), a_lyr.keys.untyped_storage().data_ptr())
+                self.assertNotEqual(a_lyr.keys.untyped_storage().data_ptr(), b_lyr.keys.untyped_storage().data_ptr())
+
+        # Step and prefill divergent suffix A in `branch_a` (mutating `conv_states` and `recurrent_states` in-place!):
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "branch_a", "bank": "Base", "text": suffix_a, "reset_kv": False}
+        )
+        for extra_tid in (9, 14, 21):
+            worker_mod.handle_worker_request(
+                eng, {"op": "consume_token", "kv_slot": "branch_a", "bank": "Base", "token_id": extra_tid}
+            )
+
+        # Now prefill and step divergent suffix B in `branch_b` with full 4-layer capture:
+        b_prefill = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "prefill",
+                "kv_slot": "branch_b",
+                "bank": "Base",
+                "text": suffix_b,
+                "reset_kv": False,
+                "capture_layers": [0, 1, 2, 3],
+                "capture_residual": True,
+            },
+        )
+        b_cons = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "consume_token",
+                "kv_slot": "branch_b",
+                "bank": "Base",
+                "token_id": 17,
+                "capture_layers": [0, 1, 2, 3],
+                "capture_residual": True,
+            },
+        )
+        branch_b_logits = eng._kv_slots["branch_b"].last_logits.detach().clone()
+
+        # Ground-truth oracle: fresh single-slot prefill of `prefix` followed by `suffix_b` + `consume_token(17)` from scratch!
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "oracle_single", "bank": "Base", "text": prefix, "reset_kv": True}
+        )
+        oracle_prefill = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "prefill",
+                "kv_slot": "oracle_single",
+                "bank": "Base",
+                "text": suffix_b,
+                "reset_kv": False,
+                "capture_layers": [0, 1, 2, 3],
+                "capture_residual": True,
+            },
+        )
+        oracle_cons = worker_mod.handle_worker_request(
+            eng,
+            {
+                "op": "consume_token",
+                "kv_slot": "oracle_single",
+                "bank": "Base",
+                "token_id": 17,
+                "capture_layers": [0, 1, 2, 3],
+                "capture_residual": True,
+            },
+        )
+        oracle_logits = eng._kv_slots["oracle_single"].last_logits.detach().clone()
+
+        self.assertEqual(b_prefill, oracle_prefill)
+        self.assertEqual(b_cons, oracle_cons)
+        self.assertTrue(torch.equal(branch_b_logits, oracle_logits))
+        self.assertTrue(torch.equal(eng._kv_slots["trunk"].last_logits, trunk_logits_before))
+
+        # Restore the same parent from recorded BPE forwards, including two byte fragments
+        # that cannot be recovered by encoding their incremental decoded pieces separately.
+        base_batches = [tok.encode(prefix), b_prefill["token_ids"], [17]]
+        payload_batches = [[3], [4], *([tid] for tid in tok.encode("</sql"))]
+        closing_batches = [[tok.encode(">")[0]], tok.encode("<|im_end|>\n")]
+        for bank, batches in ((payload_bank, payload_batches), ("Base", closing_batches[:1])):
+            for (tid,) in batches:
+                worker_mod.handle_worker_request(eng, {
+                    "op": "consume_token", "kv_slot": "branch_b", "bank": bank, "token_id": tid,
+                })
+        worker_mod.handle_worker_request(eng, {
+            "op": "prefill", "kv_slot": "branch_b", "bank": "Base", "text": "<|im_end|>\n",
+        })
+        for bank, batches, reset in (
+            ("Base", base_batches, True),
+            (payload_bank, payload_batches, False),
+            ("Base", closing_batches, False),
+        ):
+            with patch.object(eng, "_forward_tokens", wraps=eng._forward_tokens) as forward:
+                replay = worker_mod.handle_worker_request(eng, {
+                    "op": "prefill", "kv_slot": "replayed_parent", "bank": bank,
+                    "reset_kv": reset, "token_batches": batches,
+                })
+                self.assertEqual([call.args[1] for call in forward.call_args_list], batches)
+            self.assertEqual(replay["token_ids"], [tid for batch in batches for tid in batch])
+
+        for slot in ("branch_b", "replayed_parent"):
+            worker_mod.handle_worker_request(eng, {"op": "begin_task", "kv_slot": slot})
+            for text in ("<|im_start|>user\nNow update the same record.<|im_end|>\n",
+                         "<|im_start|>assistant\n<think>\n[MODE:"):
+                worker_mod.handle_worker_request(eng, {
+                    "op": "prefill", "kv_slot": slot, "bank": "Base", "text": text,
+                })
+        live, restored = (eng._kv_slots[name] for name in ("branch_b", "replayed_parent"))
+        self.assertEqual(live.session_token_ids, restored.session_token_ids)
+        self.assertTrue(torch.equal(live.last_logits, restored.last_logits))
+        for original, replayed in zip(live.past_key_values.layers, restored.past_key_values.layers, strict=True):
+            if hasattr(original, "conv_states"):
+                for states in ("conv_states", "recurrent_states"):
+                    for key, tensor in getattr(original, states).items():
+                        self.assertTrue(torch.equal(tensor, getattr(replayed, states)[key]))
+            else:
+                self.assertTrue(torch.equal(original.keys, replayed.keys))
+                self.assertTrue(torch.equal(original.values, replayed.values))
+
 
 if __name__ == '__main__':
     unittest.main()

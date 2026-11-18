@@ -184,9 +184,24 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
         return Ok(());
     }
     let mut disp = initial_disposition;
-    for span in spans {
-        let bank = worker.bank_resolution_policy().resolve(span.requested_bank);
-        worker.prefill_untraced(bank, span.pen, span.to_lotl_chunk(), disp)?;
+    let policy = worker.bank_resolution_policy();
+    let mut remaining = spans;
+    while let Some((span, rest)) = remaining.split_first() {
+        let bank = policy.resolve(span.requested_bank);
+        if span.token_ids.is_empty() {
+            worker.prefill_untraced(bank, span.pen, span.to_lotl_chunk(), disp)?;
+            remaining = rest;
+        } else {
+            let count = 1 + rest.iter().take_while(|next| {
+                !next.token_ids.is_empty()
+                    && next.pen == span.pen
+                    && policy.resolve(next.requested_bank) == bank
+            }).count();
+            let (run, tail) = remaining.split_at(count);
+            let batches = run.iter().map(|s| s.token_ids.clone()).collect::<Vec<_>>();
+            worker.prefill_token_batches(bank, span.pen, &batches, disp)?;
+            remaining = tail;
+        }
         disp = KvPrefillDisposition::AppendIntraTurnKv;
     }
     Ok(())

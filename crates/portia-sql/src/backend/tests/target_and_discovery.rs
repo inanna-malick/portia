@@ -150,10 +150,13 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
 
     let acct = schemas.iter().find(|s| s.table_name == "accounts").unwrap();
     let (desc_cols, desc_rows) = format_describe_table_rows(acct);
-    assert_eq!(desc_cols, vec!["cid", "name", "type", "notnull", "pk"]);
+    assert_eq!(
+        desc_cols,
+        vec!["cid", "name", "type", "notnull", "pk", "has_default"]
+    );
     assert_eq!(
         desc_rows[0],
-        serde_json::json!([0, "account_id", "INTEGER", 1, 1]).as_array().unwrap().clone()
+        serde_json::json!([0, "account_id", "INTEGER", 1, 1, 0]).as_array().unwrap().clone()
     );
     assert_eq!(desc_rows[1][2], serde_json::json!("TEXT"));
     assert_eq!(desc_rows[2][2], serde_json::json!("BOOLEAN"));

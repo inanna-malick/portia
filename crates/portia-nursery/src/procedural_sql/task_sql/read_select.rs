@@ -6,7 +6,7 @@ use super::read_joins::{
     build_three_table_join, pair_list, render_localized_read, sort_asc_phrase,
     sort_desc_limit_phrase, triple_list,
 };
-use super::{finalize_prompt, h_step, push_decoy_flaw, NodeSynthesisOptions, PromptNouns};
+use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{render_result_prose, EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
     qi, sql_ident, sql_str, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld,
@@ -22,13 +22,14 @@ pub(super) fn synthesize_read_select(
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
     shape: ReadSelectShape,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     first_read_rule: EpistemicRuleTag,
     required_tables: &[String],
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
+    let lang = ctx.language();
     let q = world.spec.quoting;
-    let nouns = PromptNouns::resolve(world, opts);
+    let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
     let handle_c = sql_ident(&world.handle_col, q);
     let group_c = sql_ident(&world.group_col, q);
@@ -53,13 +54,13 @@ pub(super) fn synthesize_read_select(
         | ReadSelectShape::ThreeTableJoin
         | ReadSelectShape::LeftJoinEmptyChild => EnglishPromptOpening::Join,
         ReadSelectShape::EmptySubgroupCoalesce => EnglishPromptOpening::ForRows,
-        _ => read_openings[opts.english_opening_hint % read_openings.len()],
+        _ => read_openings[ctx.opening_hint % read_openings.len()],
     };
 
     let (prompt_body, reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
         ReadSelectShape::Point => {
-            post_state.focused_row_slot = 0;
-            post_state.focused_row_alive = true;
+            post_state.memory.focused_row_slot = 0;
+            post_state.memory.focused_row_alive = true;
             let where_k = world.pk.where_eq(&world.primary_rows[0].key, q);
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
             let flaw = match (&world.pk, &world.primary_rows[0].key) {
@@ -75,18 +76,18 @@ pub(super) fn synthesize_read_select(
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }
             };
-            let pred_txt = nouns.key_pred(world, &world.primary_rows[0].key, opts);
-            let proj = pair_list(opts.language, &nouns.handle, &nouns.metric);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&pred_txt), None);
+            let pred_txt = nouns.key_pred(world, &world.primary_rows[0].key, ctx);
+            let proj = pair_list(lang, &nouns.handle, &nouns.metric);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&pred_txt), None);
             (body, sql, None, false, flaw)
         }
-        ReadSelectShape::CompositeJoinMismatch => build_composite_join_mismatch(world, &nouns, opts),
-        ReadSelectShape::ThreeTableJoin => build_three_table_join(world, &nouns, opts),
-        ReadSelectShape::LeftJoinZeroCount => build_left_join_zero_count(world, &nouns, opts, chosen_en_opening),
-        ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, opts),
+        ReadSelectShape::CompositeJoinMismatch => build_composite_join_mismatch(world, &nouns, ctx),
+        ReadSelectShape::ThreeTableJoin => build_three_table_join(world, &nouns, ctx),
+        ReadSelectShape::LeftJoinZeroCount => build_left_join_zero_count(world, &nouns, ctx, chosen_en_opening),
+        ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, ctx),
         ReadSelectShape::GroupByHaving => {
-            let twin_max = state.row_metrics[4].max(state.row_metrics[5]);
-            let twin_sum = state.row_metrics[4] + state.row_metrics[5];
+            let twin_max = state.db.row_metrics[4].max(state.db.row_metrics[5]);
+            let twin_sum = state.db.row_metrics[4] + state.db.row_metrics[5];
             let thr = if twin_sum > twin_max + 5 { twin_max + 5 } else { world.having_threshold };
             let sql = format!(
                 "SELECT {handle_c}, SUM({metric_c}) AS total_metric FROM {pt} GROUP BY {handle_c} HAVING SUM({metric_c}) >= {thr} ORDER BY {handle_c} ASC;"
@@ -94,7 +95,7 @@ pub(super) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT {handle_c}, SUM({metric_c}) AS total_metric FROM {pt} WHERE {metric_c} >= {thr} GROUP BY {handle_c} ORDER BY {handle_c} ASC;"
             );
-            let proj = match opts.language {
+            let proj = match lang {
                 ScenarioLanguage::English => format!("each {} and its summed {}", nouns.handle, nouns.metric),
                 ScenarioLanguage::Chinese => format!("每个 {} 及其 {} 总和", nouns.handle, nouns.metric),
                 ScenarioLanguage::Spanish => format!("cada {} y la suma total de {}", nouns.handle, nouns.metric),
@@ -104,7 +105,7 @@ pub(super) fn synthesize_read_select(
                 ScenarioLanguage::French => format!("chaque {} et la somme de {}", nouns.handle, nouns.metric),
                 ScenarioLanguage::Indonesian => format!("setiap {} beserta total {}", nouns.handle, nouns.metric),
             };
-            let filt = match opts.language {
+            let filt = match lang {
                 ScenarioLanguage::English => format!("grouped {} total >= {thr}", nouns.metric),
                 ScenarioLanguage::Chinese => format!("分组后的 {} 总和 >= {thr}", nouns.metric),
                 ScenarioLanguage::Spanish => format!("la suma agrupada de {} sea >= {thr}", nouns.metric),
@@ -114,8 +115,8 @@ pub(super) fn synthesize_read_select(
                 ScenarioLanguage::French => format!("le total groupé de {} est >= {thr}", nouns.metric),
                 ScenarioLanguage::Indonesian => format!("jumlah gabungan {} >= {thr}", nouns.metric),
             };
-            let ord = sort_asc_phrase(opts.language, &nouns.handle);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.handle);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::NullableCoalesce => {
@@ -128,7 +129,7 @@ pub(super) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT {pk_proj}, ROUND({off_c} + {drf_c}, 2) AS net_reading FROM {pt} ORDER BY {pk_proj} ASC;"
             );
-            let proj = match opts.language {
+            let proj = match lang {
                 ScenarioLanguage::English => format!(
                     "{} and the net reading ({} treating null as 0, plus {}, rounded to 2 decimal places)",
                     nouns.pk_cols, nouns.offset, nouns.drift
@@ -162,8 +163,8 @@ pub(super) fn synthesize_read_select(
                     nouns.pk_cols, nouns.offset, nouns.drift
                 ),
             };
-            let ord = sort_asc_phrase(opts.language, &nouns.pk_cols);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.pk_cols);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::IsNull => {
@@ -176,8 +177,8 @@ pub(super) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT {pk_proj}, {group_c}, {drf_c} FROM {pt} WHERE {off_c} = NULL ORDER BY {pk_proj} ASC;"
             );
-            let proj = triple_list(opts.language, &nouns.pk_cols, &nouns.group, &nouns.drift);
-            let filt = match opts.language {
+            let proj = triple_list(lang, &nouns.pk_cols, &nouns.group, &nouns.drift);
+            let filt = match lang {
                 ScenarioLanguage::English => format!("{} is missing (null)", nouns.offset),
                 ScenarioLanguage::Chinese => format!("{} 为空", nouns.offset),
                 ScenarioLanguage::Spanish => format!("{} es nulo", nouns.offset),
@@ -187,8 +188,8 @@ pub(super) fn synthesize_read_select(
                 ScenarioLanguage::French => format!("{} est nul", nouns.offset),
                 ScenarioLanguage::Indonesian => format!("{} bernilai kosong (NULL)", nouns.offset),
             };
-            let ord = sort_asc_phrase(opts.language, &nouns.pk_cols);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.pk_cols);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::EmptySubgroupCoalesce => {
@@ -202,7 +203,7 @@ pub(super) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT SUM({drf_c}) AS sum_drift, COUNT({off_c}) AS non_null_offsets FROM {pt} WHERE {group_c} = {dormant};"
             );
-            let body = match opts.language {
+            let body = match lang {
                 ScenarioLanguage::English => format!(
                     "For rows where {} = {dormant} in {}, return total {} (0 if no rows match) and the count of non-null {} values.",
                     nouns.group, nouns.primary_tbl, nouns.drift, nouns.offset
@@ -247,10 +248,10 @@ pub(super) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT {pk_proj}, {group_c}, {drf_c} FROM {pt} WHERE {drf_c} < 0.0 ORDER BY {drf_c} ASC;"
             );
-            let proj = triple_list(opts.language, &nouns.pk_cols, &nouns.group, &nouns.drift);
+            let proj = triple_list(lang, &nouns.pk_cols, &nouns.group, &nouns.drift);
             let filt = format!("{} <= -1.25", nouns.drift);
-            let ord = sort_asc_phrase(opts.language, &nouns.drift);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.drift);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::QuotedSpacedExpr => {
@@ -264,10 +265,10 @@ pub(super) fn synthesize_read_select(
                 world.handle_col, world.metric_col, world.rate_col, qext.order_kw_col, qext.order_kw_col
             );
             let prod = format!("({} * {})", nouns.metric, nouns.rate);
-            let proj = triple_list(opts.language, &nouns.pk_cols, &nouns.handle, &prod);
+            let proj = triple_list(lang, &nouns.pk_cols, &nouns.handle, &prod);
             let filt = format!("{} <= 20", nouns.order_kw);
-            let ord = sort_asc_phrase(opts.language, &nouns.order_kw);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.order_kw);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::OrderLimit => {
@@ -281,10 +282,10 @@ pub(super) fn synthesize_read_select(
                     "SELECT {pk_proj}, {}, {} FROM {pt} WHERE {} = {grp_val} ORDER BY {} ASC;",
                     world.handle_col, world.metric_col, world.group_col, qext.order_kw_col
                 );
-                let proj = triple_list(opts.language, &nouns.pk_cols, &nouns.handle, &nouns.metric);
+                let proj = triple_list(lang, &nouns.pk_cols, &nouns.handle, &nouns.metric);
                 let filt = format!("{} = {grp_val}", nouns.group);
-                let ord = sort_asc_phrase(opts.language, &nouns.order_kw);
-                let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+                let ord = sort_asc_phrase(lang, &nouns.order_kw);
+                let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
                 (body, sql, None, true, vec![flaw])
             } else {
                 let sql = format!(
@@ -293,17 +294,17 @@ pub(super) fn synthesize_read_select(
                 let flaw = format!(
                     "SELECT {handle_c}, {metric_c} FROM {pt} WHERE {metric_c} >= 40 ORDER BY {metric_c} ASC LIMIT 1;"
                 );
-                let proj = pair_list(opts.language, &nouns.handle, &nouns.metric);
+                let proj = pair_list(lang, &nouns.handle, &nouns.metric);
                 let filt = format!("{} >= 40", nouns.metric);
-                let ord = sort_desc_limit_phrase(opts.language, &nouns.metric, 3);
-                let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
+                let ord = sort_desc_limit_phrase(lang, &nouns.metric, 3);
+                let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&filt), Some(&ord));
                 (body, sql, None, true, vec![flaw])
             }
         }
         ReadSelectShape::Distinct => {
             let sql = format!("SELECT DISTINCT {group_c} FROM {pt} ORDER BY {group_c} ASC;");
             let flaw = format!("SELECT {group_c} FROM {pt} ORDER BY {group_c} ASC;");
-            let proj = match opts.language {
+            let proj = match lang {
                 ScenarioLanguage::English => format!("distinct {} values", nouns.group),
                 ScenarioLanguage::Chinese => format!("去重后的 {}", nouns.group),
                 ScenarioLanguage::Spanish => format!("los valores distintos de {}", nouns.group),
@@ -313,13 +314,13 @@ pub(super) fn synthesize_read_select(
                 ScenarioLanguage::French => format!("les valeurs distinctes de {}", nouns.group),
                 ScenarioLanguage::Indonesian => format!("nilai unik {}", nouns.group),
             };
-            let ord = sort_asc_phrase(opts.language, &nouns.group);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
+            let ord = sort_asc_phrase(lang, &nouns.group);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::TwoHopLookup => {
-            post_state.focused_row_slot = 0;
-            post_state.focused_row_alive = true;
+            post_state.memory.focused_row_slot = 0;
+            post_state.memory.focused_row_alive = true;
             let where_r0 = world.pk.where_eq(&world.primary_rows[0].key, q);
             let hop1 = format!("SELECT {pk_proj}, {group_c} FROM {pt} WHERE {where_r0};");
             let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = &world.child_schema {
@@ -348,9 +349,9 @@ pub(super) fn synthesize_read_select(
                 );
                 (h2, nouns.mid_pk.clone(), nouns.mid_status.clone(), fl)
             };
-            let proj = pair_list(opts.language, &c1_label, &c2_label);
+            let proj = pair_list(lang, &c1_label, &c2_label);
             let k_lbl = world.primary_rows[0].key.label();
-            let filt = match opts.language {
+            let filt = match lang {
                 ScenarioLanguage::English => format!("linked to parent {} in {}", k_lbl, nouns.primary_tbl),
                 ScenarioLanguage::Chinese => format!("关联到 {} 中父记录 {}", nouns.primary_tbl, k_lbl),
                 ScenarioLanguage::Spanish => format!("vinculadas al padre {} de {}", k_lbl, nouns.primary_tbl),
@@ -360,8 +361,8 @@ pub(super) fn synthesize_read_select(
                 ScenarioLanguage::French => format!("liées au parent {} de {}", k_lbl, nouns.primary_tbl),
                 ScenarioLanguage::Indonesian => format!("terkait dengan induk {} di {}", k_lbl, nouns.primary_tbl),
             };
-            let ord = sort_asc_phrase(opts.language, &c1_label);
-            let body = render_localized_read(opts.language, chosen_en_opening, &nouns.child_tbl, &proj, Some(&filt), Some(&ord));
+            let ord = sort_asc_phrase(lang, &c1_label);
+            let body = render_localized_read(lang, chosen_en_opening, &nouns.child_tbl, &proj, Some(&filt), Some(&ord));
             (body, hop2, Some(hop1), true, vec![flaw])
         }
     };
@@ -375,16 +376,13 @@ pub(super) fn synthesize_read_select(
     }
     steps.push(h_step(
         EpistemicRuleTag::R4ResultReadonlyAnswer,
-        render_result_prose(opts.language, &world.primary_table, shape.slug()),
+        render_result_prose(lang, &world.primary_table, shape.slug()),
     ));
 
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ReadSelect(shape),
-        language: opts.language,
-        english_opening: (opts.language == ScenarioLanguage::English).then_some(chosen_en_opening),
-        read_only: opts.force_read_only_on_reads,
-        blind_schema: opts.blind_schema,
-        user_prompt: finalize_prompt(prompt_body, opts),
+        english_opening: (lang == ScenarioLanguage::English).then_some(chosen_en_opening),
+        user_prompt: prompt_body,
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::ReadQuery {

@@ -19,8 +19,8 @@ use crate::TableName;
 
 const PORTABLE_SQL_EXPR_CORE_LARK: &str =
     include_str!("../../../../../grammars/portable_sql_expr_core.lark");
-const MAX_POSITIONAL_INSERT_ARITY: usize = 25;
-const MAX_EXACT_EXPLICIT_INSERT_ARITY: usize = 8;
+const MAX_POSITIONAL_INSERT_ARITY: usize = 32;
+const MAX_EXACT_EXPLICIT_INSERT_ARITY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PositionalSlotKind {
@@ -31,8 +31,8 @@ enum PositionalSlotKind {
 impl PositionalSlotKind {
     const fn lark_nonterminal(self) -> &'static str {
         match self {
-            Self::NumericNonStr => "non_str_expr",
-            Self::GeneralExpr => "expr",
+            Self::NumericNonStr => "insert_num_val",
+            Self::GeneralExpr => "insert_any_val",
         }
     }
 }
@@ -182,7 +182,7 @@ fn emit_per_table_write_dml_rules(
         let tbl = &spec.tbl_term_name;
         let _ = writeln!(
             out,
-            "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} )* ( K_WHERE expr )?"
+            "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} ){{0,7}} ( K_WHERE expr )?"
         );
         match &spec.update_assign {
             TableUpdateAssignKind::UntypedAnyColumn => {
@@ -215,7 +215,7 @@ fn emit_per_table_write_dml_rules(
             TableInsertSpec::UntypedAnyColumns => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES \"(\" expr ( \",\" expr )* \")\" ( \",\" \"(\" expr ( \",\" expr )* \")\" )*"
+                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES \"(\" insert_any_val ( \",\" insert_any_val )* \")\" ( \",\" \"(\" insert_any_val ( \",\" insert_any_val )* \")\" )*"
                 );
             }
             TableInsertSpec::TypedColumns { col_term_name, col_term_def, positional_slots } => {
@@ -245,7 +245,7 @@ fn emit_per_table_write_dml_rules(
                     needs_nine_plus = true;
                     let _ = writeln!(
                         out,
-                        "insert_open_8_t{i}\t: {col_term_name} ( \")\" insert_after_cols_8 | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_9plus )"
+                        "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
                     );
                 } else {
                     let _ = writeln!(
@@ -259,7 +259,7 @@ fn emit_per_table_write_dml_rules(
     }
 
     for n in 1..=max_exact_arity {
-        let expr_slots = vec!["expr"; n].join(" \",\" ");
+        let expr_slots = vec!["insert_any_val"; n].join(" \",\" ");
         let _ = writeln!(
             out,
             "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )*"
@@ -267,12 +267,15 @@ fn emit_per_table_write_dml_rules(
         let _ = writeln!(out, "insert_tuple_{n}\t: \"(\" {expr_slots} \")\"");
     }
     if needs_nine_plus {
-        let eight_slots = ["expr"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
+        let cap_slots = ["insert_any_val"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_9plus\t: K_VALUES insert_tuple_9plus ( \",\" insert_tuple_9plus )*"
+            "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow )*"
         );
-        let _ = writeln!(out, "insert_tuple_9plus\t: \"(\" {eight_slots} ( \",\" expr )+ \")\"");
+        let _ = writeln!(
+            out,
+            "insert_tuple_overflow\t: \"(\" {cap_slots} ( \",\" insert_any_val )+ \")\""
+        );
     }
 }
 
@@ -292,7 +295,7 @@ pub(super) fn assemble_specialized_portable_lark(
 
     if matches!(mode, Mode::Probe) {
         return GrammarCartridgeSpec::LarkGrammar(format!(
-            "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%ignore /[ \\t\\r\\n]+/\n"
+            "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%ignore /[ \\n]+/\n"
         ));
     }
 

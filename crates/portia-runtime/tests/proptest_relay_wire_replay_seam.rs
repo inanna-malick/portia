@@ -262,6 +262,7 @@ proptest! {
         let mut rpc_roundtrip_concat = String::new();
         for (i, s) in ep_spans.iter().enumerate() {
             let req = WorkerRequest::Prefill {
+                token_batches: Vec::new(),
                 bank: s.resolved_bank,
                 pen: s.pen,
                 text: s.to_lotl_chunk(),
@@ -326,6 +327,7 @@ proptest! {
                     RecordedOp::Prefill { bank, pen, text, .. } => Some((*bank, *pen, text.as_str())),
                     RecordedOp::ResetSession
                     | RecordedOp::ResetTaskState
+                    | RecordedOp::ReplayBatches { .. }
                     | RecordedOp::SampleToken { .. }
                     | RecordedOp::ConsumeToken { .. } => None,
                 })

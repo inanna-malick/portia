@@ -1,0 +1,266 @@
+"""End-to-end Path-B seam test: Rust `ir::scale_recipe` (`portia-cli compile --emit-circuit-plan`)
+-> Python `compile_fisher_cartridge_from_captures` across `Sub1B` (`0.8B`) and `Mid2B` (`2B`)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+from scripts.mech_interp.fisher_compiler import (
+    compile_fisher_cartridge_from_captures,
+    resolve_lowered_circuit_plan,
+)
+
+
+def _synthetic_capture_bundle(
+    d_model: int,
+    model_family: str,
+    base_inter: int,
+    *,
+    aux_layer: int = 15,
+    target_layer: int = 22,
+) -> dict:
+    rng = np.random.default_rng(42 + d_model + target_layer)
+    # 12 rows: 2 for R1 (Probe), 2 for R4 (Result), 2 for R8a (Write), 2 bg, 4 ModePlan:Read
+    x_aux = rng.normal(0.0, 1.0, size=(12, d_model)).round(5).tolist()
+    x_dst = rng.normal(0.0, 1.0, size=(12, d_model)).round(5).tolist()
+    r_dst = (rng.normal(0.0, 4.0, size=(12, d_model))).round(5).tolist()
+    named = {}
+    for idx, key in enumerate(
+        ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "220", "353", "561", "1061", "4543", "5369", "8439", "9437"]
+    ):
+        v = [0.0] * d_model
+        v[idx % d_model] = 1.0
+        named[key] = v
+
+    def _mk_ob(ob_id: str, bank: str, mode: str, lo: int, pos: list, neg: list, bg: list, rc: dict | None = None) -> dict:
+        d = {
+            "obligation_id": ob_id,
+            "bank_name": bank,
+            "expected_mode": mode,
+            "layer": target_layer,
+            "slot_lo": lo,
+            "slot_hi": lo + 2,
+            "positive_prompt_indices": pos,
+            "negative_prompt_indices": neg,
+            "background_prompt_indices": bg,
+            "v_target": [],
+            "theta_rad": 0.5,
+            "gate_target": 3.5,
+            "gate_neg_target": -8.5,
+        }
+        if rc is not None:
+            d["readout_contrast"] = rc
+        return d
+
+    return {
+        "status": "activations",
+        "model_family": model_family,
+        "checkpoint_revision": "test-rev",
+        "base_intermediate_size": base_inter,
+        "widened_slots": 64,
+        "activations": {str(aux_layer): x_aux, str(target_layer): x_dst},
+        "residuals": {str(aux_layer): r_dst, str(target_layer): r_dst},
+        "row_trajectory_ids": [0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1],
+        "capture_row_banks": [
+            "OrientTrunk", "OrientTrunk",
+            "OrientTrunk", "OrientTrunk",
+            "OrientTrunk", "OrientTrunk",
+            "OrientTrunk", "OrientTrunk",
+            "ModePlan:Read", "ModePlan:Read",
+            "OrientTrunk", "ModePlan:Read",
+        ],
+        "compiler_weight_geometry": {
+            "norm_weight": [0.05] * d_model,
+            "named_token_unembeddings": named,
+        },
+        "obligations": [
+            _mk_ob("R1_probe_catalog_initial", "OrientTrunk", "Probe", base_inter, [0, 1], [2, 3, 4, 5], [6, 7]),
+            _mk_ob("R4_result_readonly_answer", "OrientTrunk", "Result", base_inter + 2, [2, 3], [0, 1, 4, 5], [6, 7]),
+            _mk_ob("R8a_write_target_row", "OrientTrunk", "Write", base_inter + 4, [4, 5], [0, 1, 2, 3], [6, 7]),
+            _mk_ob(
+                "plan_read_close_0_198",
+                "ModePlan:Read",
+                "Read",
+                base_inter,
+                [9],
+                [8, 11],
+                [],
+                {
+                    "promote_token_ids": [198],
+                    "suppress_token_ids": [220, 271, 353],
+                    "suppress_weight": 0.6,
+                },
+            ),
+        ],
+    }
+
+
+class TestRustCircuitPlanSeam(unittest.TestCase):
+    def test_guard_capture_mutation_cannot_change_fitted_banks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.json"
+            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            def fit():
+                path.write_text(json.dumps(bundle))
+                return compile_fisher_cartridge_from_captures(path, fit_trajs={0}, guard_trajs={1})
+
+            original = fit()
+            fast = compile_fisher_cartridge_from_captures(path, fit_trajs={0}, guard_trajs={1}, router_only=True)
+            self.assertEqual(set(fast["manifest"]["banks"]), {"OrientTrunk"})
+            self.assertFalse(fast["coaxial_l15_metrics"])
+            for layers in (bundle["activations"], bundle["residuals"]):
+                for rows in layers.values():
+                    for i, world in enumerate(bundle["row_trajectory_ids"]):
+                        if world == 1:
+                            rows[i] = [value * 100 for value in rows[i]]
+            changed = fit()
+            self.assertTrue(original["manifest"]["banks"]["OrientTrunk"])
+            self.assertEqual(original["manifest"]["banks"], changed["manifest"]["banks"])
+            self.assertNotEqual(original["diagnostics"], changed["diagnostics"])
+
+    def test_replay_preserves_consumer_banks_and_forward_boundaries(self):
+        from scripts import portia_mech_interp_workbench as wb
+
+        user = {"requested_bank": "Base", "resolved_bank": "Base", "token_ids": [1, 2], "pen": "HarnessPen"}
+        spans = [
+            ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "[MODE:"),
+            ("PostModePrefill", "HarnessPen", {"ModePlan": "Probe"}, [5], "Plan:"),
+            ("PayloadBody", "PayloadPen", {"ModePayload": "Probe"}, [6], "SHOW TABLES;</"),
+            ("PayloadBody", "PayloadPen", "Base", [7], "sql>"),
+            ("TurnComplete", "HarnessPen", "Base", [8], "end"),
+        ]
+        assistant = [dict(phase=phase, pen=pen, requested_bank=bank, consumer_bank="Base",
+                          step_index=i, token_ids=ids, text=text)
+                     for i, (phase, pen, bank, ids, text) in enumerate(spans)]
+        observation = dict(user, token_ids=[9, 10])
+        events = [{"event": "task_start", "prompt": "abc", "reset_model_session": True},
+                  {"event": "user_prompt_prefilled", "spans": [user]}]
+        events += [{"event": "turn", "turn_index": i, "spans": assistant,
+                    "observation_span": observation} for i in range(4)]
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            def read():
+                trace.write_text("\n".join(json.dumps(e) for e in events))
+                return wb.reconstruct_turn_prefixes_from_trace_jsonl(trace)[3]
+            history = read()["replay_spans"]
+            expected_turn = [("OrientTrunk", [3, 4]), ("ModePlan:Probe", [5]), ("ModePayload:Probe", [6]),
+                             ("Base", [7]), ("Base", [8]), ("Base", [9, 10])]
+            expected = [("Base", [1, 2])] + expected_turn * 3 + expected_turn[:1]
+            self.assertEqual([(f.requested_bank, f.token_ids) for f in history], expected)
+            self.assertTrue(all(f.resolved_bank == "Base" for f in history))
+            del assistant[3]["requested_bank"]
+            self.assertIn("requested consumer bank", read()["unavailable"])
+            del events[1]
+            self.assertIn("user prompt", read()["unavailable"])
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.input_layernorm = torch.nn.Identity()
+                self.post_attention_layernorm = torch.nn.Identity()
+
+            def forward(self, hidden):
+                return self.post_attention_layernorm(self.input_layernorm(hidden))
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Layer()])
+                self.lm_head = torch.nn.Linear(2, 12)
+                self.rope_deltas = 999
+
+            def forward(self, input_ids, past_key_values, use_cache, logits_to_keep):
+                calls.append((mount.mount.call_args.args[0], input_ids.tolist()[0], past_key_values,
+                              self.rope_deltas))
+                self.rope_deltas = 1
+                hidden = self.layers[0](input_ids.unsqueeze(-1).float().expand(-1, -1, 2))
+                end = (past_key_values or 0) + input_ids.shape[1]
+                return SimpleNamespace(logits=self.lm_head(hidden), past_key_values=end)
+
+        model = Decoder()
+        tokenizer = SimpleNamespace(decode=lambda ids: str(ids[0]))
+        for banks in [[], ["OrientTrunk", "ModePayload:Probe"],
+                      ["OrientTrunk", "ModePayload:Probe", "ModePlan:Probe", "Prefill:ToolObs", "Prefill:User"]]:
+            calls = []
+            mount = Mock(cartridge={"banks": dict.fromkeys(banks)} if banks else None)
+            with patch.dict(wb.MODE_TOKEN_IDS_QWEN35, {"Write": 1, "Read": 2}, clear=True):
+                wb.compute_layer_by_token_patchscope_grid(model, tokenizer, history, 1, 2, mount)
+            self.assertEqual([(b, ids) for b, ids, _, _ in calls],
+                             [(b if b in banks else "Base", ids) for b, ids in expected])
+            self.assertIsNone(calls[0][3])
+            self.assertIsNone(model.rope_deltas)
+            cursor = 0
+            for _, ids, past, _ in calls:
+                self.assertEqual(past, cursor or None)
+                cursor += len(ids)
+
+    def test_replay_restores_weights_between_arms(self):
+        from scripts.mech_interp.model_hooks import CartridgeBankMounter
+
+        model = torch.nn.Module()
+        block = torch.nn.Module()
+        block.mlp = torch.nn.Module()
+        mlp = block.mlp
+        mlp.gate_proj = torch.nn.Linear(2, 3, bias=False)
+        mlp.up_proj = torch.nn.Linear(2, 3, bias=False)
+        mlp.down_proj = torch.nn.Linear(3, 2, bias=False)
+        mlp.intermediate_size = 3
+        model.layers = torch.nn.ModuleList([block])
+        original = mlp.down_proj
+        for value in [2., 3.]:
+            entry = {"slot_lo": 3, "slot_hi": 4, "w_gate": [[1., 0.]],
+                     "w_up": [[0., 1.]], "w_down": [[0.], [value]]}
+            manifest = {"widened_slots": 1, "banks": {"OrientTrunk": {"0": [entry]}}}
+            with CartridgeBankMounter(model, manifest) as mounter:
+                mounter.mount("Base")
+                self.assertEqual(mlp.down_proj.weight[1, 3].item(), 0.)
+                mounter.mount("OrientTrunk")
+                self.assertEqual(mlp.down_proj.weight[1, 3].item(), value)
+            self.assertIs(mlp.down_proj, original)
+            self.assertEqual(mlp.intermediate_size, 3)
+
+    def test_rust_emits_sub1b_and_mid2b_plans_consumed_by_python_solver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p08 = tdir / "cap_08b.json"
+            p2b = tdir / "cap_2b.json"
+            p4b = tdir / "cap_4b.json"
+            p08.write_text(json.dumps(_synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)))
+            p2b.write_text(json.dumps(_synthetic_capture_bundle(64, "Qwen/Qwen3.5-2B-Base", 6144)))
+            p4b.write_text(json.dumps(_synthetic_capture_bundle(96, "Qwen/Qwen3.5-4B-Base", 9216, aux_layer=23, target_layer=30)))
+
+            plan_08 = resolve_lowered_circuit_plan(p08, json.loads(p08.read_text()))
+            plan_2b = resolve_lowered_circuit_plan(p2b, json.loads(p2b.read_text()))
+            plan_4b = resolve_lowered_circuit_plan(p4b, json.loads(p4b.read_text()))
+            self.assertEqual(plan_08["scale_tier"], "sub1_b")
+            self.assertEqual(plan_2b["scale_tier"], "mid2_b")
+            self.assertEqual(plan_4b["scale_tier"], "mid4_b")
+            self.assertEqual(plan_4b["aux_layer"], 23)
+            self.assertEqual(plan_4b["target_layer"], 30)
+            self.assertEqual(len(plan_4b["step_zero_obligation_diodes"]), 0)
+            self.assertAlmostEqual(plan_08["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
+            self.assertAlmostEqual(plan_2b["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
+            self.assertGreater(plan_2b["orient_router"]["mode_prior_betas"]["Write"], plan_08["orient_router"]["mode_prior_betas"]["Write"])
+
+            res_08 = compile_fisher_cartridge_from_captures(p08, include_mode_plan=True)
+            res_2b = compile_fisher_cartridge_from_captures(p2b, include_mode_plan=True)
+            res_4b = compile_fisher_cartridge_from_captures(p4b, include_mode_plan=True)
+
+            # Sub1B, Mid2B, and Mid4B all keep ModePlan:Read un-splinted (1 period-closer diode only):
+            self.assertEqual(len(res_08["manifest"]["banks"]["ModePlan:Read"]["22"]), 1)
+            self.assertEqual(len(res_2b["manifest"]["banks"]["ModePlan:Read"]["22"]), 1)
+            self.assertEqual(len(res_4b["manifest"]["banks"]["ModePlan:Read"]["30"]), 1)
+            self.assertTrue(torch.isfinite(torch.tensor(res_08["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
+            self.assertTrue(torch.isfinite(torch.tensor(res_2b["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
+            self.assertTrue(torch.isfinite(torch.tensor(res_4b["manifest"]["banks"]["OrientTrunk"]["30"][0]["w_gate"])).all())
+
+
+if __name__ == "__main__":
+    unittest.main()

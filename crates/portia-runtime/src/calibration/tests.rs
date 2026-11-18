@@ -342,3 +342,270 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
         .contains(&(CartridgeBank::ModePayload(Mode::Read), "</think>\n<sql>\n".to_string())));
     assert_eq!(w.consumed.last(), Some(&(CartridgeBank::Base, 704)));
 }
+
+#[test]
+fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and_resets_world() {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct KvSlotMockWorker {
+        active_slot: String,
+        slots: BTreeMap<String, String>,
+        untraced_prefill_calls: usize,
+        clones: Vec<(String, String)>,
+        drops: Vec<String>,
+        resets: usize,
+    }
+
+    impl KvSlotMockWorker {
+        fn new() -> Self {
+            Self {
+                active_slot: "default".to_string(),
+                slots: BTreeMap::from([("default".to_string(), String::new())]),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl WorkerTransport for KvSlotMockWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::UnpatchedBaseTrunk
+        }
+        fn reset_session(&mut self) -> Result<()> {
+            self.resets += 1;
+            self.slots.insert(self.active_slot.clone(), String::new());
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn select_kv_slot(&mut self, kv_slot: &str) {
+            let trimmed = kv_slot.trim();
+            self.active_slot = if trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            self.slots.entry(self.active_slot.clone()).or_default();
+        }
+        fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+            self.clones
+                .push((src_slot.to_string(), dst_slot.to_string()));
+            let Some(buf) = self.slots.get(src_slot).cloned() else {
+                return Ok(false);
+            };
+            self.slots.insert(dst_slot.to_string(), buf);
+            Ok(true)
+        }
+        fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
+            self.drops.push(kv_slot.to_string());
+            Ok(self.slots.remove(kv_slot).is_some())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            chunk: LotlNormalizedWireChunk,
+            kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            let buf = self.slots.entry(self.active_slot.clone()).or_default();
+            if kv.should_reset_kv() {
+                buf.clear();
+            }
+            buf.push_str(chunk.as_str());
+            Ok(PrefillOutcome {
+                token_ids: vec![10],
+                top_token_ids: vec![80, 81],
+                ..PrefillOutcome::default()
+            })
+        }
+        fn prefill_untraced(
+            &mut self,
+            bank: CartridgeBank,
+            pen: PenOwner,
+            chunk: LotlNormalizedWireChunk,
+            kv: KvPrefillDisposition,
+        ) -> Result<PrefillOutcome> {
+            if chunk.as_str() != TURN_CLOSE_SUFFIX {
+                self.untraced_prefill_calls += 1;
+            }
+            self.prefill(bank, pen, chunk, kv, &CaptureRequest::none())
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _phase: RelayPhase,
+            _allowed: Option<Vec<u32>>,
+            _grammar: Option<GrammarCartridgeSpec>,
+        ) -> Result<SampledTokenOutcome> {
+            unreachable!("teacher-forced test should not sample")
+        }
+        fn consume_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            token_id: u32,
+            _cap: &CaptureRequest,
+        ) -> Result<ConsumeTokenOutcome> {
+            let piece = match token_id {
+                x if x == TOKEN_CLOSE_BRACKET => "]",
+                x if x == TOKEN_NEWLINE => "\n",
+                5140 => " PRO",
+                11261 => "BE",
+                18104 => " READ",
+                301 => " Inspect.",
+                401 => "SHOW TABLES;",
+                402 => "</sql>",
+                403 => "SELECT 1;",
+                _ => "?",
+            };
+            self.slots
+                .entry(self.active_slot.clone())
+                .or_default()
+                .push_str(piece);
+            Ok(ConsumeTokenOutcome {
+                token_ids: vec![token_id],
+                top_token_ids: vec![80, 81],
+                ..ConsumeTokenOutcome::default()
+            })
+        }
+    }
+
+    let forced_plan = CalibrationPlanMode::TeacherForced {
+        plan_line: "Inspect.".into(),
+        plan_tokens: vec![(301, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())],
+    };
+    let forced_probe = ForcedPayloadSpec::PreTokenized {
+        body_tokens: vec![(401, "SHOW TABLES;".into())],
+        close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
+    };
+    let forced_read = ForcedPayloadSpec::PreTokenized {
+        body_tokens: vec![(403, "SELECT 1;".into())],
+        close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
+    };
+
+    let hist_t0 = vec![CalibrationHistoryEntry::UserPrompt("Check schema.".into())];
+    let mut hist_t1 = hist_t0.clone();
+    hist_t1.push(CalibrationHistoryEntry::AssistantTurn {
+        mode: Mode::Probe,
+        plan: "Inspect.".into(),
+        payload: "SHOW TABLES;".into(),
+    });
+    hist_t1.push(CalibrationHistoryEntry::ToolObs(
+        ObservationWireChunk::from_tool_response_json(Mode::Probe, "{\"tables\":[\"t\"]}"),
+    ));
+
+    let mut uncached_w = KvSlotMockWorker::new();
+    let ref_t1 = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut uncached_w,
+        1,
+        &hist_t1,
+        Mode::Read,
+        forced_plan.clone(),
+        forced_read.clone(),
+        &CaptureRequest::none(),
+    )
+    .expect("uncached reference turn");
+
+    let mut cached_w = KvSlotMockWorker::new();
+    let mut cache = CalibrationPrefixSlotCache::new();
+
+    // Turn 0 misses cache, prefills `hist_t0` (1 RPC), and snapshots `"default"` -> `"cal_pfx_0"`.
+    let _ = drive_calibration_turn_with_prefix_cache(
+        &mut cached_w,
+        Some(&mut cache),
+        0,
+        &hist_t0,
+        Mode::Probe,
+        forced_plan.clone(),
+        forced_probe.clone(),
+        &CaptureRequest::none(),
+    )
+    .expect("cached turn 0");
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cached_w.resets, 1);
+    assert_eq!(cached_w.untraced_prefill_calls, 1);
+    assert_eq!(
+        cache.slot_entries("cal_pfx_0"),
+        Some(hist_t0.as_slice())
+    );
+
+    // Turn 1 hits `"cal_pfx_0"` (`k = 1`), skips `hist_t0` prefill (0 RPCs for `0..1`),
+    // prefills only `AssistantTurn` (4 spans) + `ToolObs` (1 span) = 5 RPCs (vs 6 uncached!),
+    // snapshots `"cal_pfx_1"`, and produces byte-identical `full_turn_wire`!
+    cached_w.untraced_prefill_calls = 0;
+    let hit_t1 = drive_calibration_turn_with_prefix_cache(
+        &mut cached_w,
+        Some(&mut cache),
+        1,
+        &hist_t1,
+        Mode::Read,
+        forced_plan.clone(),
+        forced_read.clone(),
+        &CaptureRequest::none(),
+    )
+    .expect("cached turn 1");
+    assert_eq!(cached_w.resets, 1, "prefix hit must not reset_session");
+    assert_eq!(cached_w.untraced_prefill_calls, 5);
+    assert_eq!(hit_t1.full_turn_wire, ref_t1.full_turn_wire);
+    assert_eq!(
+        cached_w.slots.get("default"),
+        uncached_w.slots.get("default"),
+        "worker KV wire buffer after cached suffix must match full uncached prefill byte-for-byte"
+    );
+    assert_eq!(cache.len(), 2);
+
+    // Sibling branch with identical `hist_t1` (`k == history.len() == 3`) hits `"cal_pfx_1"` with
+    // ZERO history prefill RPCs and does not allocate a duplicate slot!
+    cached_w.untraced_prefill_calls = 0;
+    let sibling_t1 = drive_calibration_turn_with_prefix_cache(
+        &mut cached_w,
+        Some(&mut cache),
+        1,
+        &hist_t1,
+        Mode::Read,
+        forced_plan.clone(),
+        forced_read,
+        &CaptureRequest::none(),
+    )
+    .expect("exact-length sibling hit");
+    assert_eq!(cached_w.untraced_prefill_calls, 0);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(sibling_t1.full_turn_wire, ref_t1.full_turn_wire);
+
+    // Fill slots `2..6` and push a 7th distinct root prompt -> evicts LRU (`"cal_pfx_0"`, keeping `"cal_pfx_1"` warm!).
+    for idx in 0..5 {
+        let h = [CalibrationHistoryEntry::UserPrompt(format!("Distinct root {idx}"))];
+        let _ = drive_calibration_turn_with_prefix_cache(
+            &mut cached_w,
+            Some(&mut cache),
+            0,
+            &h,
+            Mode::Probe,
+            forced_plan.clone(),
+            forced_probe.clone(),
+            &CaptureRequest::none(),
+        )
+        .expect("fill and evict LRU");
+    }
+    assert_eq!(cache.len(), MAX_CALIBRATION_PREFIX_SLOTS);
+    assert_eq!(
+        cache.slot_entries("cal_pfx_1"),
+        Some(hist_t1.as_slice()),
+        "recently touched cal_pfx_1 must survive while older cal_pfx_0 is evicted"
+    );
+    assert_ne!(cache.slot_entries("cal_pfx_0"), Some(hist_t0.as_slice()));
+
+    // `reset_world_cache` drops all 6 `"cal_pfx_*"` slots and clears the table.
+    cache
+        .reset_world_cache(&mut cached_w)
+        .expect("reset world cache");
+    assert!(cache.is_empty());
+    for i in 0..MAX_CALIBRATION_PREFIX_SLOTS {
+        let name = format!("cal_pfx_{i}");
+        assert!(cached_w.drops.contains(&name));
+        assert!(!cached_w.slots.contains_key(&name));
+    }
+}

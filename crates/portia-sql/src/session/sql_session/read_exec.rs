@@ -93,7 +93,25 @@ impl LiveSqlSessionDriver {
                     ReadPurpose::Candidate
                 }));
                 let limit_hit_obs = limit_hit;
-                let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
+                let canonical_read = sql.trim().to_string();
+                let is_repeat_read = match &mut self.task.seen_reads_at_version {
+                    Some((ver, seen)) if *ver == self.db_version => !seen.insert(canonical_read),
+                    slot => {
+                        let mut seen = std::collections::BTreeSet::new();
+                        seen.insert(canonical_read);
+                        *slot = Some((self.db_version, seen));
+                        false
+                    }
+                };
+                let exec_limit_msg = limit_hit_obs
+                    .as_ref()
+                    .map(|hit| hit.describe(rows.len()))
+                    .or_else(|| {
+                        is_repeat_read.then(|| {
+                            "Identical SELECT already executed at current database state; rows are unchanged."
+                                .to_string()
+                        })
+                    });
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
 

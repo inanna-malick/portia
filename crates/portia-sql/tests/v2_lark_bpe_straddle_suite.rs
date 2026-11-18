@@ -72,12 +72,14 @@ fn hex_sqlite_lark_grammar_accepts_valid_join_and_rejects_hallucinated_think_col
             "VALUES (1);".to_string(),
             "PRAGMA table_info(t_9f2);".to_string(),
             "DROP TABLE t_9f2;".to_string(),
+            "SELECT bridge_cell_key_value_value_value_value.c_88d FROM t_9f2;".to_string(),
+            "SELECT 11057\n\t- t_9f2.c_88d FROM t_9f2;".to_string(),
         ],
         max_step_micros_budget: 250_000,
     };
     let receipt = verifier.verify_batch_suite(&suite).unwrap();
     assert_eq!(receipt.accepted_verified, 2);
-    assert_eq!(receipt.rejected_verified, 8);
+    assert_eq!(receipt.rejected_verified, 10);
 }
 
 proptest! {

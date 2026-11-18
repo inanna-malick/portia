@@ -31,16 +31,24 @@ async fn query_pragma_table_info_columns(
         let col_name: String = r.try_get(1)?;
         let ctype: String = r.try_get(2).unwrap_or_default();
         let notnull = r.try_get::<i64, _>(3).unwrap_or(0) != 0;
+        let has_default = r
+            .try_get::<Option<String>, _>(4)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
         let pk_idx = r.try_get::<i64, _>(5).unwrap_or(0);
         if pk_idx > 0 {
             pk_cols.push((pk_idx, col_name.clone()));
         }
-        cols.push(ColumnSchema::with_cid(
-            cid,
-            col_name,
-            normalize_sql_type_name(&ctype),
-            ColumnConstraint::from_pk_and_notnull(pk_idx > 0, notnull),
-        ));
+        cols.push(
+            ColumnSchema::with_cid(
+                cid,
+                col_name,
+                normalize_sql_type_name(&ctype),
+                ColumnConstraint::from_pk_and_notnull(pk_idx > 0, notnull),
+            )
+            .with_has_default(has_default),
+        );
     }
     pk_cols.sort_by_key(|(idx, _)| *idx);
     let first_pk = pk_cols.into_iter().next().map(|(_, c)| c);

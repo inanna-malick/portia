@@ -121,6 +121,7 @@ pub(super) fn step_write_op(
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
+                shadow.task_write_rolled_back = true;
             }
         }
         DriverTestOp::WriteDeletePlainNote { decision } => {
@@ -140,6 +141,7 @@ pub(super) fn step_write_op(
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
+                shadow.task_write_rolled_back = true;
             }
         }
         DriverTestOp::WriteExceedRowBudget { decision } => {
@@ -155,6 +157,7 @@ pub(super) fn step_write_op(
             }
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
+            shadow.task_write_rolled_back = true;
         }
         DriverTestOp::WriteForeignKeyViolation { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -169,6 +172,7 @@ pub(super) fn step_write_op(
             }
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
+            shadow.task_write_rolled_back = true;
         }
         DriverTestOp::ProbeCatalog
         | DriverTestOp::ProbeTableAccounts

@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""
+`scripts/portia_mech_interp_workbench.py` — Live `weight-space-lab` Mechanistic Interpretability,
+Visual `.png` X-Ray Suite, & Python Fisher `G_pair` Cartridge Compiler for Portia (`wt-sqlx-multi-db`).
+
+Subcommands:
+  1. `xray`    — Reconstruct exact ChatML wire prefixes from a `--trace-jsonl` file (or live prompt),
+                 run Google DeepMind `AtP*` (`attribution_patching.py`), Google Research `Patchscopes`
+                 + `TransformerLens` `DLA` (`latent_scope.py`), `288`-head `Gated-DeltaNet` + `GQA`
+                 source-token attribution (`head_and_patchscope.py`), and `DeltaNet` carryover scope
+                 (`deltanet_state_scope.py`), saving high-DPI `.png` figures + JSON telemetry.
+  2. `compile` — Compile a `WireCartridgeManifestJson` in Python (~1s) from `captures_*.json` using
+                 `weight-space-lab`'s Fisher Within-Rule + Trajectory-Midpoint (`G_pair`) solver,
+                 plus optional held-out trajectory `guard` cross-validation & `.png` margin plots.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+matplotlib.rcParams["text.parse_math"] = False
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+import torch
+import torch.nn.functional as F
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from mech_interp import (
+    CartridgeBankMounter,
+    HeadAndPatchscopeAnalyzer,
+    LatentScorer,
+    compile_fisher_cartridge_from_captures,
+    compute_atp_star,
+    evaluate_existing_cartridge_on_split,
+    find_dormant_slots,
+    load_capture_bundle,
+    load_qwen_for_mech_interp,
+    render_fisher_vs_conic_diagnostics_figure,
+    render_multitoken_patchscopes_grid,
+    segment_capture_trajectories,
+)
+from qwen_worker.cartridge import canonical_manifest_bank, normalize_bank_key, resolve_fallback_bank_key
+from mech_interp.model_hooks import _get_layers, _get_unembedding_and_final_norm
+
+
+MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
+    "Probe": 5140,     # ' PRO'
+    "Read": 18104,     # ' READ'
+    "Ask": 5574,       # ' AS'
+    "Write": 37272,    # ' WRITE'
+    "Result": 27604,   # ' RESULT'
+    "Abstain": 13732,  # ' AB'
+}
+
+
+class RecordedForward(NamedTuple):
+    requested_bank: str
+    resolved_bank: str
+    token_ids: List[int]
+
+
+def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> List[Dict[str, Any]]:
+    """
+    Extract recorded worker forwards through each mode fork in the first task.
+    Keep the reconstructed text separately for the base-model attribution probe.
+    """
+    lines = [
+        json.loads(line)
+        for line in Path(trace_jsonl_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    start = next((i for i, ev in enumerate(lines) if ev.get("event") == "task_start"), None)
+    if start is None:
+        return []
+    task_start = lines[start]
+    wire = f"<|im_start|>user\n{task_start['prompt']}<|im_end|>\n"
+    turns_out = []
+    history = []
+    unavailable = None if task_start.get("reset_model_session") is True else "Initial KV history is unknown"
+    saw_prompt = False
+
+    def append_span(span, bank_field):
+        nonlocal unavailable
+        if unavailable:
+            return
+        if not isinstance(span, dict):
+            unavailable = "Missing recorded consumer span"
+            return
+        ids = span.get("token_ids")
+        if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
+            unavailable = "Missing or invalid recorded token IDs"
+            return
+        if span.get("pen") != "HarnessPen" and len(ids) != 1:
+            unavailable = "Generated span does not identify one consumed token"
+            return
+        try:
+            resolved = canonical_manifest_bank(normalize_bank_key(span.get(bank_field)))
+        except ValueError:
+            unavailable = "Missing or invalid recorded resolved consumer bank"
+            return
+        try:
+            requested = canonical_manifest_bank(normalize_bank_key(span.get("requested_bank")))
+        except ValueError:
+            unavailable = "Missing or invalid recorded requested consumer bank"
+            return
+        history.append(RecordedForward(requested, resolved, ids))
+
+    for ev in lines[start + 1:]:
+        event = ev.get("event")
+        if event in {"task_end", "task_start"}:
+            break
+        if event == "user_prompt_prefilled":
+            prompt_spans = ev.get("spans") or []
+            saw_prompt = bool(prompt_spans)
+            for span in prompt_spans:
+                append_span(span, "resolved_bank")
+        if event != "turn":
+            continue
+        t_idx = ev.get("turn_index")
+        if t_idx != len(turns_out):
+            unavailable = "Non-contiguous recorded turns"
+        if not saw_prompt:
+            unavailable = "Missing user prompt prefill token IDs and consumer banks"
+        spans = ev.get("spans") or []
+        if not spans or spans[0].get("phase") != "TurnOpenPrefill":
+            unavailable = unavailable or "Missing turn-open prefill boundary"
+        else:
+            append_span(spans[0], "consumer_bank")
+        turns_out.append({
+            "turn_index": t_idx,
+            "mode_fork_prefix": wire + "<|im_start|>assistant\n<think>\n[MODE:",
+            "replay_spans": None if unavailable else history.copy(),
+            "unavailable": unavailable,
+        })
+        for i, span in enumerate(spans):
+            if span.get("step_index") != i:
+                unavailable = unavailable or "Non-contiguous recorded assistant spans"
+        for span in spans[1:]:
+            append_span(span, "consumer_bank")
+        if not spans or spans[-1].get("phase") != "TurnComplete":
+            unavailable = unavailable or "Missing completed assistant span history"
+        if ev.get("observation_span") is not None:
+            append_span(ev["observation_span"], "resolved_bank")
+        elif ev.get("observation_wire") or "observation_span" not in ev:
+            unavailable = unavailable or "Missing tool observation token IDs and consumer bank"
+        wire += (ev.get("full_wire_text") or "".join(span["text"] for span in spans)) + (ev.get("observation_wire") or "")
+    return turns_out
+
+
+@torch.no_grad()
+def compute_layer_by_token_patchscope_grid(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    spans: List[RecordedForward],
+    pos_tok_id: int,
+    neg_tok_id: int,
+    mounter: CartridgeBankMounter,
+    tail_tokens: int = 18,
+) -> Dict[str, Any]:
+    """Replay each recorded worker forward and retain tail states plus final-token DLA."""
+    device = next(model.parameters()).device
+    layers = _get_layers(model)
+    w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+    w_u = w_u.to(device)
+    final_norm_w = final_norm_w.to(device)
+
+    attn_deltas: List[torch.Tensor] = []
+    mlp_deltas: List[torch.Tensor] = []
+    pre_in_box: Dict[int, torch.Tensor] = {}
+    pre_mlp_box: Dict[int, torch.Tensor] = {}
+
+    def _clear_rope_deltas(mdl: torch.nn.Module) -> None:
+        if hasattr(mdl, "rope_deltas"):
+            mdl.rope_deltas = None
+        inner = getattr(mdl, "model", None)
+        if inner is not None and hasattr(inner, "rope_deltas"):
+            inner.rope_deltas = None
+        lm = getattr(inner, "language_model", None) if inner is not None else None
+        if lm is not None and hasattr(lm, "rope_deltas"):
+            lm.rope_deltas = None
+
+    states = {}
+    def capture_tail(li):
+        def hook(_mod, _args, output):
+            hidden = output[0] if isinstance(output, tuple) else output
+            chunk = hidden[0, -tail_tokens:].detach().float()
+            states[li] = (torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
+        return hook
+
+    def capture_final(box, li):
+        def hook(_mod, args):
+            box[li] = args[0][0, -1:].detach().float().clone()
+        return hook
+
+    past = None
+    active = None
+    _clear_rope_deltas(model)
+    with ExitStack() as cleanup:
+        cleanup.callback(_clear_rope_deltas, model)
+        for li, blk in enumerate(layers):
+            cleanup.callback(blk.input_layernorm.register_forward_pre_hook(capture_final(pre_in_box, li)).remove)
+            cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(capture_final(pre_mlp_box, li)).remove)
+            cleanup.callback(blk.register_forward_hook(capture_tail(li)).remove)
+        banks = (mounter.cartridge or {}).get("banks", {})
+        for requested, _, token_ids in spans:
+            bank = resolve_fallback_bank_key(requested, banks)
+            if bank != active:
+                mounter.mount(bank)
+                active = bank
+            out = model(input_ids=torch.tensor([token_ids], device=device), past_key_values=past,
+                        use_cache=True, logits_to_keep=1)
+            past = out.past_key_values
+        out_logits = out.logits[0, -1].detach().float()
+    ids_tail = [tid for span in spans for tid in span.token_ids][-tail_tokens:]
+    tok_labels = [repr(tokenizer.decode([tid]))[1:-1] for tid in ids_tail]
+    layer_out_states = sorted(states.items())
+    n_layers = len(layer_out_states)
+    n_tail = len(ids_tail)
+    diff_grid = np.zeros((n_layers, n_tail), dtype=np.float32)
+    top1_grid: List[List[str]] = []
+
+    for l_idx, h_seq in layer_out_states:
+        h_tail = h_seq  # [n_tail, d]
+        rms = torch.sqrt(h_tail.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        h_normed = (h_tail / rms) * final_norm_w.unsqueeze(0)
+        logits_tail = h_normed @ w_u.T  # [n_tail, vocab]
+        diffs = (logits_tail[:, pos_tok_id] - logits_tail[:, neg_tok_id]).cpu().numpy()
+        diff_grid[l_idx] = diffs
+        top_ids = logits_tail.argmax(dim=-1).tolist()
+        row_strs = []
+        for tid in top_ids:
+            s = tokenizer.decode([int(tid)]).replace("\n", "\\n")
+            row_strs.append(s[:8])
+        top1_grid.append(row_strs)
+
+        h_in_last = pre_in_box[l_idx][-1]
+        h_mid_last = pre_mlp_box[l_idx][-1]
+        h_out_last = h_seq[-1]
+        attn_deltas.append(h_mid_last - h_in_last)
+        mlp_deltas.append(h_out_last - h_mid_last)
+
+    h_final_last = layer_out_states[-1][1][-1]
+    final_rms = float(torch.sqrt(h_final_last.pow(2).mean() + 1e-6).item())
+    u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
+
+    attn_dla = [float(torch.dot(d_a, u_dla).item()) for d_a in attn_deltas]
+    mlp_dla = [float(torch.dot(d_m, u_dla).item()) for d_m in mlp_deltas]
+
+    mode_logits = {
+        m: float(out_logits[tid].item()) for m, tid in MODE_TOKEN_IDS_QWEN35.items()
+    }
+    return {
+        "tok_labels": tok_labels,
+        "diff_grid": diff_grid,
+        "top1_grid": top1_grid,
+        "attn_dla": attn_dla,
+        "mlp_dla": mlp_dla,
+        "mode_logits": mode_logits,
+    }
+
+
+def render_3way_patchscope_and_dla_card(
+    grids: Dict[str, Dict[str, Any]],
+    pos_label: str,
+    neg_label: str,
+    out_png: Path,
+) -> Path:
+    """
+    Render side-by-side `(Layer 0..23 × TailToken)` Patchscopes/Logit-Lens heatmaps + Layer `DLA`
+    bar profiles across `(A) Base W_0`, `(B) Broken Conic Cartridge`, and `(C) wsp_lab Fisher+G_pair`.
+    """
+    arms = list(grids.keys())
+    fig, axes = plt.subplots(2, len(arms), figsize=(6.4 * len(arms), 11.5), dpi=150,
+                             gridspec_kw={"height_ratios": [2.2, 1.0]}, constrained_layout=True)
+    if len(arms) == 1:
+        axes = np.array([[axes[0]], [axes[1]]])
+
+    for col_i, arm_name in enumerate(arms):
+        g = grids[arm_name]
+        ax_hm = axes[0, col_i]
+        annot_arr = np.array(g["top1_grid"], dtype=object)
+        sns.heatmap(
+            g["diff_grid"],
+            ax=ax_hm,
+            cmap="RdBu_r",
+            center=0.0,
+            vmin=-12.0,
+            vmax=12.0,
+            annot=annot_arr,
+            fmt="",
+            annot_kws={"size": 6.5},
+            cbar=(col_i == len(arms) - 1),
+            xticklabels=g["tok_labels"],
+            yticklabels=[f"L{l:02d}" for l in range(g["diff_grid"].shape[0])],
+        )
+        ax_hm.invert_yaxis()
+        ml = g["mode_logits"]
+        winner = max(ml.items(), key=lambda kv: kv[1])
+        ax_hm.set_title(
+            f"{arm_name}\nFinal: Write={ml['Write']:.1f} | Read={ml['Read']:.1f} | Ask={ml['Ask']:.1f} -> [{winner[0].upper()}]",
+            fontsize=10,
+            fontweight="bold",
+        )
+        ax_hm.tick_params(axis="x", rotation=40, labelsize=7.5)
+        ax_hm.tick_params(axis="y", labelsize=7.5)
+
+        ax_dla = axes[1, col_i]
+        layers_x = np.arange(len(g["attn_dla"]))
+        ax_dla.bar(layers_x - 0.18, g["attn_dla"], 0.35, label="Attn / DeltaNet DLA", color="#2b83ba")
+        ax_dla.bar(layers_x + 0.18, g["mlp_dla"], 0.35, label="SwiGLU MLP DLA", color="#d7191c")
+        ax_dla.axhline(0.0, color="#333333", linewidth=0.9)
+        ax_dla.set_xticks(layers_x[::2])
+        ax_dla.set_xticklabels([f"L{l:02d}" for l in layers_x[::2]], fontsize=8)
+        ax_dla.set_ylabel(f"DLA ({pos_label} - {neg_label})")
+        ax_dla.set_title(f"Sublayer Direct Logit Attribution at `[MODE:` ({pos_label} vs {neg_label})", fontsize=9.5)
+        ax_dla.legend(loc="upper left", fontsize=8)
+        ax_dla.grid(axis="y", alpha=0.25)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+    return out_png
+
+
+def run_atp_and_deltanet_xray(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    turn3_prefix: str,
+    turn4_prefix: str,
+    out_dir: Path,
+) -> Dict[str, Any]:
+    """
+    1. Run Google DeepMind `AtP*` (`compute_atp_star` from `attribution_patching.py`, adapted directly
+       on `[MODE:` fork tokens `logit(' WRITE') - logit(' READ')`) between Turn 3 (pre-SELECT) and
+       Turn 4 (post-SELECT row observed) on Base `W_0` to see where Qwen3.5-0.8B natively computes
+       the `'SELECT row observed -> ready to UPDATE'` transition!
+    2. Run `HeadAndPatchscopeAnalyzer` (`288` Gated-DeltaNet + `96` Full-GQA heads + Multi-Token
+       `Patchscopes`) and `DeltaNetStateScopeAnalyzer` on Turn 4.
+    """
+    device = next(model.parameters()).device
+    layers = _get_layers(model)
+    n_layers = len(layers)
+    pos_id = MODE_TOKEN_IDS_QWEN35["Write"]
+    neg_id = MODE_TOKEN_IDS_QWEN35["Read"]
+
+    def _forward_backward_fork(text: str) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
+        ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+        attn_outs: List[Optional[torch.Tensor]] = [None] * n_layers
+        mlp_acts: List[Optional[torch.Tensor]] = [None] * n_layers
+        pre_in: Dict[int, torch.Tensor] = {}
+        pre_mlp: Dict[int, torch.Tensor] = {}
+        post_blk: Dict[int, torch.Tensor] = {}
+        handles = []
+
+        for li, blk in enumerate(layers):
+            def _mk_in(i: int):
+                def _h(_m, args):
+                    pre_in[i] = args[0]
+                return _h
+
+            def _mk_pm(i: int):
+                def _h(_m, args):
+                    t = args[0]
+                    t.retain_grad()
+                    pre_mlp[i] = t
+                return _h
+
+            def _mk_down(i: int):
+                def _h(_m, args):
+                    a = args[0]
+                    a.retain_grad()
+                    mlp_acts[i] = a
+                return _h
+
+            def _mk_out(i: int):
+                def _h(_m, _args, out):
+                    t = out[0] if isinstance(out, tuple) else out
+                    t.retain_grad()
+                    post_blk[i] = t
+                return _h
+
+            handles.append(blk.input_layernorm.register_forward_pre_hook(_mk_in(li)))
+            handles.append(blk.post_attention_layernorm.register_forward_pre_hook(_mk_pm(li)))
+            handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_down(li)))
+            handles.append(blk.register_forward_hook(_mk_out(li)))
+
+        model.zero_grad(set_to_none=True)
+        logits = model(input_ids=ids, use_cache=False).logits[0, -1].float()
+        metric = logits[pos_id] - logits[neg_id]
+        metric.backward()
+        for h in handles:
+            h.remove()
+
+        d_attn = [(pre_mlp[i][0, -1] - pre_in[i][0, -1]).detach().float().cpu() for i in range(n_layers)]
+        g_attn = [pre_mlp[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
+        a_mlp = [mlp_acts[i][0, -1].detach().float().cpu() for i in range(n_layers)]
+        g_mlp = [mlp_acts[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
+        val_m = float(metric.detach().item())
+        del logits, metric, pre_in, pre_mlp, mlp_acts, post_blk, ids
+        model.zero_grad(set_to_none=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return d_attn, g_attn, a_mlp, g_mlp, val_m
+
+    da3, ga3, am3, gm3, m3 = _forward_backward_fork(turn3_prefix)
+    da4, ga4, am4, gm4, m4 = _forward_backward_fork(turn4_prefix)
+
+    atp_attn = [
+        float(torch.dot(da4[i] - da3[i], 0.5 * (ga4[i] + ga3[i])).item())
+        for i in range(n_layers)
+    ]
+    atp_mlp = [
+        float(torch.dot(am4[i] - am3[i], 0.5 * (gm4[i] + gm3[i])).item())
+        for i in range(n_layers)
+    ]
+
+    # Top individual SwiGLU neurons across all 24 * 3584 columns driving Write vs Read after SELECT!
+    w_u, final_norm_w = _get_unembedding_and_final_norm(model)
+    w_eff_cpu = (w_u.cpu() * final_norm_w.cpu().unsqueeze(0))
+    neuron_records: List[Dict[str, Any]] = []
+    for li in range(n_layers):
+        scores = (am4[li] - am3[li]) * (0.5 * (gm4[li] + gm3[li]))
+        # Restrict to base_m columns in case widened
+        base_m = min(int(scores.shape[0]), 3584)
+        scores_b = scores[:base_m]
+        wd_col = layers[li].mlp.down_proj.weight.detach().float().cpu()[:, :base_m]
+        top_vals, top_cols = torch.topk(scores_b.abs(), k=6)
+        for v_abs, c_idx in zip(top_vals.tolist(), top_cols.tolist()):
+            signed_s = float(scores_b[c_idx].item())
+            tok_proj = w_eff_cpu @ wd_col[:, c_idx]
+            top_tok = tokenizer.decode([int(tok_proj.argmax().item())]).replace("\n", "\\n")
+            neuron_records.append({
+                "neuron": f"L{li:02d}.c{c_idx:04d}",
+                "layer": li,
+                "col": c_idx,
+                "atp_star": signed_s,
+                "abs_atp": v_abs,
+                "act_turn3": float(am3[li][c_idx].item()),
+                "act_turn4": float(am4[li][c_idx].item()),
+                "top_unembed_tok": top_tok[:12],
+            })
+    neuron_records.sort(key=lambda r: r["abs_atp"], reverse=True)
+    top_neurons = neuron_records[:18]
+
+    # Open-ended Multi-Token Patchscopes (`Ghandeharioun et al. 2024`) on Turn 4 `[MODE:` hidden states!
+    ids4 = tokenizer(turn4_prefix, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    src_h_by_layer: Dict[int, torch.Tensor] = {}
+    h_hooks = []
+    for li, blk in enumerate(layers):
+        def _mk(i: int):
+            def _fn(_m, _a, out):
+                t = out[0] if isinstance(out, tuple) else out
+                src_h_by_layer[i] = t[0, -1].detach().clone()
+            return _fn
+        h_hooks.append(blk.register_forward_hook(_mk(li)))
+    with torch.no_grad():
+        model(input_ids=ids4, use_cache=False)
+    for h in h_hooks:
+        h.remove()
+
+    inspection_prompts = {
+        "Next action": "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:",
+        "Observed data": "<|im_start|>user\nSummarize what data has already been retrieved:<|im_end|>\n<|im_start|>assistant\n<think>\nRetrieved:",
+    }
+    patchscope_layers = [6, 10, 14, 15, 18, 19, 21, 22, 23]
+    patchscope_decoded: Dict[str, List[str]] = {k: [] for k in inspection_prompts}
+
+    with torch.no_grad():
+        for p_label, tgt_prompt in inspection_prompts.items():
+            tgt_ids_base = tokenizer(tgt_prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+            for l_src in patchscope_layers:
+                h_src = src_h_by_layer[l_src]
+                cur_ids = tgt_ids_base.clone()
+                gen_toks: List[int] = []
+                for step_k in range(6):
+                    def _patch_hook(_m, _a, out):
+                        if step_k > 0:
+                            return out
+                        t = out[0] if isinstance(out, tuple) else out
+                        t_clone = t.clone()
+                        tgt_vec = t_clone[0, -1].float()
+                        tgt_rms = torch.sqrt(tgt_vec.pow(2).mean() + 1e-6)
+                        src_rms = torch.sqrt(h_src.float().pow(2).mean() + 1e-6)
+                        patched = (h_src.float() * (tgt_rms / src_rms)).to(t_clone.dtype)
+                        t_clone[0, -1] = patched
+                        return (t_clone,) + out[1:] if isinstance(out, tuple) else t_clone
+
+                    hk = layers[l_src].register_forward_hook(_patch_hook)
+                    logits_step = model(input_ids=cur_ids, use_cache=False).logits[0, -1]
+                    hk.remove()
+                    nxt = int(logits_step.argmax().item())
+                    gen_toks.append(nxt)
+                    cur_ids = torch.cat([cur_ids, torch.tensor([[nxt]], device=device)], dim=1)
+                decoded_str = tokenizer.decode(gen_toks).replace("\n", " ").strip()
+                patchscope_decoded[p_label].append(decoded_str[:34])
+
+    # Render Figure 3: Google DeepMind AtP* + Top Upstream Neurons + Multi-Token Patchscopes Card!
+    fig, axes = plt.subplots(3, 1, figsize=(14.5, 12.0), dpi=150,
+                             gridspec_kw={"height_ratios": [1.15, 1.15, 0.95]}, constrained_layout=True)
+
+    # Panel 1: Layer-by-Layer AtP* (`Turn 4 post-SELECT` vs `Turn 3 pre-SELECT`)
+    ax0 = axes[0]
+    lx = np.arange(n_layers)
+    btypes = ["GQA" if (i + 1) % 4 == 0 else "DeltaNet" for i in range(n_layers)]
+    ax0.bar(lx - 0.18, atp_attn, 0.35, label="Attn / Gated-DeltaNet AtP*", color="#2c7bb6")
+    ax0.bar(lx + 0.18, atp_mlp, 0.35, label="SwiGLU MLP AtP*", color="#d7191c")
+    ax0.axhline(0.0, color="#222222", linewidth=0.9)
+    ax0.set_xticks(lx)
+    ax0.set_xticklabels([f"L{i:02d}\n({'GQA' if b=='GQA' else 'DN'})" for i, b in enumerate(btypes)], fontsize=7.5)
+    ax0.set_ylabel("AtP* Score (Write - Read)")
+    ax0.set_title(
+        f"1. Google DeepMind Attribution Patching (`AtP*`, Kramar & Nanda 2024): Turn 4 (post-SELECT) vs Turn 3 (pre-SELECT) on Base W_0\n"
+        f"Base W_0 `logit(' WRITE') - logit(' READ')` shifts from {m3:+.2f} (Turn 3) to {m4:+.2f} (Turn 4)",
+        fontsize=10,
+        fontweight="bold",
+    )
+    ax0.legend(loc="upper left", fontsize=8.5)
+    ax0.grid(axis="y", alpha=0.25)
+
+    # Panel 2: Top 18 Upstream/Downstream SwiGLU Neurons by |AtP*|
+    ax1 = axes[1]
+    n_labels = [f"{r['neuron']}\n({r['top_unembed_tok']!r})" for r in top_neurons]
+    n_vals = [r["atp_star"] for r in top_neurons]
+    n_colors = ["#1b9e77" if v >= 0 else "#d95f02" for v in n_vals]
+    nx = np.arange(len(top_neurons))
+    ax1.bar(nx, n_vals, 0.62, color=n_colors)
+    ax1.axhline(0.0, color="#222222", linewidth=0.9)
+    ax1.set_xticks(nx)
+    ax1.set_xticklabels(n_labels, rotation=28, ha="right", fontsize=8)
+    ax1.set_ylabel("Neuron AtP* Score")
+    ax1.set_title("2. Top 18 Individual SwiGLU Neurons (`L00..L23`) Mediating the Post-SELECT Observation Shift", fontsize=10, fontweight="bold")
+    ax1.grid(axis="y", alpha=0.25)
+
+    # Panel 3: Google Research Multi-Token Patchscopes (`Ghandeharioun et al. 2024`) Table
+    ax2 = axes[2]
+    ax2.axis("off")
+    col_headers = [f"L{l:02d}" for l in patchscope_layers]
+    row_labels = list(patchscope_decoded.keys())
+    cell_text = [[patchscope_decoded[rk][ci] for ci in range(len(patchscope_layers))] for rk in row_labels]
+    tbl = ax2.table(
+        cellText=cell_text,
+        rowLabels=row_labels,
+        colLabels=col_headers,
+        loc="center",
+        cellLoc="left",
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(8.0)
+    tbl.scale(1.0, 2.2)
+    ax2.set_title(
+        "3. Google Research Multi-Token `Patchscopes` (Ghandeharioun et al. 2024): Open-Ended Decoding of Turn-4 `[MODE:` Hidden States",
+        fontsize=10,
+        fontweight="bold",
+        pad=12,
+    )
+
+    atp_png = out_dir / "fig3_atp_star_and_multitoken_patchscopes.png"
+    fig.savefig(atp_png, dpi=150)
+    plt.close(fig)
+
+    return {
+        "turn3_write_minus_read": m3,
+        "turn4_write_minus_read": m4,
+        "atp_attn_by_layer": atp_attn,
+        "atp_mlp_by_layer": atp_mlp,
+        "top_atp_neurons": top_neurons,
+        "patchscopes_multitoken": {
+            rk: dict(zip(col_headers, vals)) for rk, vals in patchscope_decoded.items()
+        },
+        "figure": str(atp_png),
+    }
+
+
+def cmd_compile_and_xray(args: argparse.Namespace) -> None:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    meta, tensors = load_capture_bundle(args.captures)
+    layer = int(meta["obligations"][0]["layer"])
+    X_all = tensors[f"activations.{layer}"]
+    traj_ids = segment_capture_trajectories(meta, X_all.shape[0])
+    n_trajs = max(traj_ids) + 1
+    fit_split = {t for t in range(n_trajs) if t % 2 == 0}
+    guard_split = {t for t in range(n_trajs) if t % 2 == 1}
+    print(f"[mech-interp] Segmented {X_all.shape[0]} rows into {n_trajs} trajectories (fit={len(fit_split)}, guard={len(guard_split)})")
+
+    model, tokenizer, _ = load_qwen_for_mech_interp(args.model, device="cuda" if torch.cuda.is_available() else "cpu")
+
+    # 1. Cross-validated comparison: Conic vs Single-Cone Fisher vs v3 (Sub-Cone + Paired-Stems + L15->L22 Coaxial)
+    conic_dict = json.loads(Path(args.conic_cartridge).read_text(encoding="utf-8"))
+    conic_guard = evaluate_existing_cartridge_on_split(conic_dict, meta, X_all, traj_ids, guard_split)
+
+    fisher_k1_cv = compile_fisher_cartridge_from_captures(
+        args.captures,
+        enable_coaxial_l15_bridge=False,
+        enable_subcone_splitting=False,
+        include_mode_plan=args.include_mode_plan,
+        pair_weight=0.0,
+        fit_trajs=fit_split,
+        guard_trajs=guard_split,
+    )
+    fisher_v3_cv = compile_fisher_cartridge_from_captures(
+        args.captures,
+        model=None if args.fast_cv else model,
+        tokenizer=None if args.fast_cv else tokenizer,
+        router_only=args.fast_cv,
+        enable_subcone_splitting=True,
+        include_mode_plan=args.include_mode_plan,
+        pair_weight=args.pair_weight,
+        orient_beta=args.orient_beta,
+        payload_beta=args.payload_beta,
+        fit_trajs=fit_split,
+        guard_trajs=guard_split,
+        train_domain_indices=[0, 2, 4, 6],
+    )
+
+    cv_label = ("Router-only Fisher CV (no auxiliary bridge)" if args.fast_cv else
+                "Fisher CV with auxiliary bridge" if fisher_v3_cv["bridge_fitted"] else
+                "Fisher CV (auxiliary bridge unavailable)")
+    print(f"[mech-interp] {cv_label}")
+    fig1 = render_fisher_vs_conic_diagnostics_figure(
+        conic_guard,
+        fisher_k1_cv["diagnostics"],
+        fisher_v3_cv["diagnostics"],
+        out_dir / "fig1_fisher_vs_conic_guard_margins.png",
+        cv_label=cv_label,
+    )
+    print(f"[mech-interp] Wrote {fig1}")
+
+    # 2. Full-data wsp_lab v3 (Sub-Cone + 8 CalibrationTrain Paired Stems + L15->L22 Coaxial) cartridge!
+    full_fisher_path = Path(args.out_cartridge)
+    full_res = compile_fisher_cartridge_from_captures(
+        args.captures,
+        out_cartridge_path=full_fisher_path,
+        model=model,
+        tokenizer=tokenizer,
+        enable_coaxial_l15_bridge=True,
+        enable_subcone_splitting=True,
+        include_mode_plan=args.include_mode_plan,
+        pair_weight=args.pair_weight,
+        orient_beta=args.orient_beta,
+        payload_beta=args.payload_beta,
+    )
+    print(
+        f"[mech-interp] Compiled wsp_lab v3 cartridge -> {full_fisher_path} "
+        f"(orient_slots_used={full_res['orient_slots_used']}, stage_pairs={full_res['n_stage_pairs_whitened']}, "
+        f"l15_bridge={full_res['coaxial_l15_metrics']}, banks={sorted(full_res['manifest']['banks'].keys())})"
+    )
+
+    summary = {
+        "n_trajectories": n_trajs,
+        "orient_slots_used": full_res["orient_slots_used"],
+        "n_stage_pairs_whitened": full_res["n_stage_pairs_whitened"],
+        "coaxial_l15_metrics": full_res["coaxial_l15_metrics"],
+        "guard_cv": {"label": cv_label, "router_only": args.fast_cv,
+                     "bridge_fitted": fisher_v3_cv["bridge_fitted"]},
+        "guard_r8a_write": {
+            "conic": conic_guard.get("R8a_write_target_row"),
+            "fisher_k1": fisher_k1_cv["diagnostics"].get("R8a_write_target_row"),
+            "fisher_v3": fisher_v3_cv["diagnostics"].get("R8a_write_target_row"),
+        },
+    }
+    if args.trace_jsonl:
+        turns = reconstruct_turn_prefixes_from_trace_jsonl(args.trace_jsonl)
+        reason = turns[3]["unavailable"] if len(turns) >= 4 else "Trace ends before Turn 4"
+        fig2 = out_dir / "fig2_turn4_patchscopes_logit_lens_3way.png"
+        if reason:
+            summary["turn4_replay"] = {"status": "unavailable", "cause": reason}
+            fig, ax = plt.subplots(figsize=(7, 2))
+            ax.axis("off")
+            ax.text(0.5, 0.5, f"Turn 4 replay unavailable\n{reason}", ha="center", va="center")
+            fig.savefig(fig2)
+            plt.close(fig)
+            print(f"[mech-interp] Turn 4 replay unavailable: {reason}")
+        else:
+            history = turns[3]["replay_spans"]
+            grids = {}
+            arms = [("Base W_0", None), ("Rust Conic", conic_dict), ("Fisher", full_res["manifest"])]
+            for arm, manifest in arms:
+                with CartridgeBankMounter(model, manifest) as mounter:
+                    grids[arm] = compute_layer_by_token_patchscope_grid(
+                        model, tokenizer, history, MODE_TOKEN_IDS_QWEN35["Write"],
+                        MODE_TOKEN_IDS_QWEN35["Read"], mounter,
+                    )
+            render_3way_patchscope_and_dla_card(grids, "WRITE", "READ", fig2)
+            summary["turn4_replay"] = {"status": "recorded", "forward_count": len(history)}
+            summary["turn4_mode_logits"] = {arm: grid["mode_logits"] for arm, grid in grids.items()}
+        if len(turns) >= 4:
+            summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
+            summary["atp_and_patchscopes"] = run_atp_and_deltanet_xray(
+                model, tokenizer, turns[2]["mode_fork_prefix"], turns[3]["mode_fork_prefix"], out_dir,
+            )
+    (out_dir / "xray_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Portia weight-space-lab Mech-Interp & Fisher Compiler Workbench")
+    p.add_argument("--captures", required=True, help="Path to captures_*.json")
+    p.add_argument("--conic-cartridge", required=True, help="Existing Rust Clarabel cartridge JSON for comparison")
+    p.add_argument("--out-cartridge", required=True, help="Output path for Python Fisher+G_pair cartridge JSON")
+    p.add_argument("--trace-jsonl", default="", help="Optional portia-cli --trace-jsonl file for live GPU X-rays")
+    p.add_argument("--model", default="Qwen/Qwen3.5-0.8B-Base")
+    p.add_argument("--out-dir", required=True, help="Directory for .png visualizations & xray_summary.json")
+    p.add_argument("--pair-weight", type=float, default=350.0)
+    p.add_argument("--orient-beta", type=float, default=2.95)
+    p.add_argument("--payload-beta", type=float, default=0.95)
+    p.add_argument("--include-mode-plan", action="store_true")
+    p.add_argument("--fast-cv", action="store_true", help="Run router-only guard CV without the L15-to-L22 (auxiliary-to-target) bridge. The full-data compilation still includes the bridge.")
+    args = p.parse_args()
+    cmd_compile_and_xray(args)
+
+
+if __name__ == "__main__":
+    main()

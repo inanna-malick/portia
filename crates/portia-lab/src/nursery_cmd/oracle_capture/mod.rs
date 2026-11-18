@@ -47,6 +47,7 @@ pub(super) struct HarvestGeometrySetup {
     pub(super) model_family: String,
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
+    pub(super) aux_layer: Option<usize>,
     pub(super) resolved_layer: usize,
     pub(super) expected_hidden_dim: usize,
     pub(super) base_intermediate_size: usize,
@@ -96,17 +97,29 @@ pub(super) fn prepare_harvest_geometry(
         .clone()
         .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
-    if config.episodes == 0 || config.episodes > MAX_ORACLE_TRAIN_EPISODES {
+    let effective_episodes = config
+        .load_bank_trees
+        .as_ref()
+        .map_or(config.episodes, Vec::len);
+    if effective_episodes == 0 || effective_episodes > MAX_ORACLE_TRAIN_EPISODES {
         bail!(
             "--oracle-capture-out requires --episodes in 1..={} (got {}) so held-out evaluation worlds stay strictly disjoint",
             MAX_ORACLE_TRAIN_EPISODES,
-            config.episodes
+            effective_episodes
         );
     }
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
     let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
         .with_context(|| format!("failed reading Qwen3.5 config from {checkpoint_dir:?}"))?;
     let resolved_layer = qwen_cfg.resolve_router_layer(config.target_layer)?;
+    let aux_layer = (resolved_layer >= 8).then(|| {
+        let candidate = ((resolved_layer * 2 / 3) / 4) * 4 + 3;
+        if candidate < resolved_layer {
+            candidate
+        } else {
+            resolved_layer / 2
+        }
+    });
     let expected_hidden_dim = qwen_cfg.d_model;
     let base_intermediate_size = qwen_cfg.base_intermediate_size;
     if expected_hidden_dim == 0 {
@@ -116,6 +129,7 @@ pub(super) fn prepare_harvest_geometry(
         model_family,
         checkpoint_revision,
         checkpoint_dir,
+        aux_layer,
         resolved_layer,
         expected_hidden_dim,
         base_intermediate_size,
@@ -134,8 +148,10 @@ pub fn run_oracle_capture_harvest(
         config.scale_band,
         config.episodes,
         config.seed,
+        config.load_bank_trees.as_deref(),
         config.rewriter.as_ref(),
         config.luna_concurrency,
+        config.blind_schema,
     )?;
     run_oracle_capture_harvest_with_units(
         worker,
@@ -162,13 +178,15 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         shards.push(execute_work_unit_into_shard(
             worker,
             unit,
+            setup.aux_layer,
             setup.resolved_layer,
             setup.expected_hidden_dim,
             config.max_plan_tokens,
         )?);
     }
-    let mut harvester = OnPolicyOracleHarvester::new(
+    let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
         worker,
+        setup.aux_layer,
         setup.resolved_layer,
         setup.expected_hidden_dim,
         config.max_plan_tokens,
@@ -233,11 +251,32 @@ pub(super) fn finalize_oracle_capture_harvest(
             harvester.res_rows.as_slice(),
         ),
     ]);
+    if let Some(aux_l) = setup.aux_layer {
+        if !harvester.aux_pre_rows.is_empty() && harvester.aux_pre_rows.len() == total_rows {
+            sidecar_tensors.insert(
+                format!("activations.{aux_l}"),
+                harvester.aux_pre_rows.as_slice(),
+            );
+            sidecar_tensors.insert(
+                format!("residuals.{aux_l}"),
+                harvester.aux_res_rows.as_slice(),
+            );
+        }
+    }
     for (key, mat) in &geom_matrices {
         sidecar_tensors.insert(key.clone(), mat.as_slice());
     }
     write_f64_row_matrices_sidecar(&sidecar_path, &sidecar_tensors)
         .with_context(|| format!("failed writing oracle activation sidecar {sidecar_path:?}"))?;
+
+    let lowered_circuit_plan = portia_compiler::ir::elaborate_sql_scale_circuit_plan(
+        Some(&setup.model_family),
+        setup.expected_hidden_dim,
+        setup.aux_layer,
+        setup.resolved_layer,
+        None,
+    )
+    .context("failed elaborating multi-scale SQL circuit plan")?;
 
     let compile_input = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
@@ -245,6 +284,8 @@ pub(super) fn finalize_oracle_capture_harvest(
         obligations: Some(assembled.obligations),
         required_payload_modes: Mode::ALL.to_vec(),
         capture_row_banks: harvester.row_banks,
+        row_trajectory_ids: harvester.row_trajectory_ids,
+        lowered_circuit_plan: Some(lowered_circuit_plan),
         model_family: Some(setup.model_family.clone()),
         checkpoint_revision: setup.checkpoint_revision.clone(),
         base_intermediate_size: Some(setup.base_intermediate_size),

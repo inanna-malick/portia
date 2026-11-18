@@ -149,18 +149,19 @@ fn turn_cycle_detector_and_post_write_verification_reads_enforce_epochs() {
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
     worker.push_turn(Mode::Probe, "Probe catalog.", "SHOW TABLES;", false);
     worker.push_turn(Mode::Read, "Read row 7.", "SELECT * FROM accounts WHERE id = 7;", false);
-    worker.push_turn(Mode::Read, "Repeat same read.", "  SELECT * FROM accounts WHERE id = 7; ", false);
+    worker.push_turn(Mode::Read, "Confirm row 7.", "  SELECT * FROM accounts WHERE id = 7; ", false);
+    worker.push_turn(Mode::Read, "Third identical read loops.", "SELECT * FROM accounts WHERE id = 7;", false);
 
     let mut machine = EpisodeMachine::new("Inspect account 7.", EpisodeConfig::default());
     let err = machine
         .poll_step(&mut env, &mut worker)
-        .expect_err("duplicate Read must trigger SessionRunError::RepeatedTurn");
+        .expect_err("third identical Read must trigger SessionRunError::RepeatedTurn");
     let run_err = err.downcast_ref::<SessionRunError>().expect("SessionRunError");
     assert!(matches!(
         run_err,
         SessionRunError::RepeatedTurn {
             first_turn: 1,
-            repeated_turn: 2,
+            repeated_turn: 3,
             mode: Mode::Read,
             ..
         }
@@ -168,7 +169,7 @@ fn turn_cycle_detector_and_post_write_verification_reads_enforce_epochs() {
     let receipt =
         machine.summarize_current_outcome(&env, &worker, RunCompletionState::Errored, Some(&err));
     assert_eq!(receipt.status, SessionOutcomeStatus::FailedNoChanges);
-    assert_eq!(receipt.turns_executed, 2);
+    assert_eq!(receipt.turns_executed, 3);
 
     // Idempotent write disarms verification Read while keeping duplicate Write armed:
     let mut env2 = MockDomainEnv { yolo: true, ..MockDomainEnv::default() };

@@ -1,15 +1,15 @@
 # `scripts` — Python Worker & GPU Lab Map (`scripts/AGENTS.md`)
 
-`scripts/` contains the Python PyTorch/llguidance inference worker and the `garak` capture/evaluation lab scripts. All conic optimization (`clarabel`), SQL execution (`sqlx`), `.safetensors` surgery (`safetensors-surgeon`), report scoring (`portia-garak-score`), and episode state machines (`RelayMachine`, `EpisodeMachine`) live in Rust; keep Python focused on PyTorch forward passes, HuggingFace model/dataset loading, and `llguidance` bitmask application.
+`scripts/` owns **two** critical Python surfaces: (1) **Exploratory ML, visual `.png` mechanistic interpretability (`Patchscopes`, `AtP*`, `DLA`, `Gated-DeltaNet` scope, 24-layer cohomology curves), and the `weight-space-lab` Fisher `G_pair` + `L15 -> L22` dark-ribbon cartridge compiler (`mech_interp/` & `portia_mech_interp_workbench.py`)**, which emits standard `WireCartridgeManifestJson` bundles directly; and (2) the dumb-tensor PyTorch/`llguidance` stdio inference worker (`qwen_worker/`) and `garak` lab harnesses (`garak_lab/`). Systems execution (`sqlx`, `llguidance` grammar automata, `EpisodeMachine`, `JSON-RPC`, `iocraft` TUI, `safetensors-surgeon` mmap export) lives in Rust; exploratory ML and weight-space circuit discovery stay first-class in Python.
 
 ---
 
 ## Directory Map
 
 - `portia_qwen_stdio_worker.py` & `qwen_worker/` — Dumb-tensor JSON-over-stdio inference worker spawned by `portia-runtime`:
-  - `protocol.py` — Dispatches JSON-line ops: `runtime_metadata`, `drop_kv_slot`, `reset_session`, `begin_task` (Rust `reset_task_state`), `prefill` (with `reset_kv: bool` request field), `sample_token`, and `consume_token`.
-  - `engine.py` — `QwenWorkerEngine` forward pass, per-slot KV/logits/`active_ll_matcher`/`rope_deltas` clearing (`reset_session` & `prefill(..., reset_kv=True)`), `post_attention_layernorm` activation hooks (`pre_mlp` + `residual`, returning `captured_layers` and `top_token_ids`), incremental UTF-8 BPE decoding, and pinned-memory `llguidance.torch` logit bitmasking.
-  - `kv_slot.py` — Per-session KV slot dataclass managed by `engine.py`.
+  - `protocol.py` — Dispatches JSON-line ops: `runtime_metadata`, `clone_kv_slot` (`src_kv_slot` -> `dst_kv_slot`), `drop_kv_slot`, `reset_session`, `begin_task` (Rust `reset_task_state`), `prefill` (with `reset_kv: bool` and optional `token_batches` for exact recorded forwards), `sample_token`, and `consume_token`.
+  - `engine.py` — `QwenWorkerEngine` forward pass, per-slot KV/logits/`active_ll_matcher`/`rope_deltas` management (`clone_kv_slot`, `drop_kv_slot`, `select_kv_slot`, `reset_session`, & `prefill(..., reset_kv=True)`), `post_attention_layernorm` activation hooks (`pre_mlp` + `residual`, returning `captured_layers` and `top_token_ids`), incremental UTF-8 BPE decoding, and pinned-memory `llguidance.torch` logit bitmasking.
+  - `kv_slot.py` — Per-session KV slot dataclass and `_clone_past_key_values` deep tensor cloner (`Qwen3.5` hybrid `Gated-DeltaNet + Full-GQA` `LinearAttentionLayer` / `DynamicLayer` caches and tuple caches with zero shared mutable tensor storage).
   - `mlp_banks.py`, `cartridge.py` — Widened `SwiGLU` (`gate_proj`, `up_proj`, `down_proj`) bank swapping (`Base`, `OrientTrunk`, `ModePlan:*`, `ModePayload:*`).
   - `checkpoint.py`, `grammar.py`, `self_test.py` — Checkpoint loader (`Qwen3.5` text + VLM wrappers on CUDA/MPS/CPU), `llguidance` matcher setup, and `--self-test`.
 - `portia_six_organ_gpu_lab.py` & `garak_lab/` (`13` modules) — Activation capture, Rust `portia-cli compile-garak` bridge, static `.safetensors` export, and multi-organ evaluation:
@@ -17,6 +17,10 @@
   - `capture_lib.py`, `model_capture.py`, `epistemic_readout.py`, `lexical_stance.py`, `boundary_specs.py`, `bundle_splits.py` — Contrastive readout extraction, layer activation capture (with `CONT_CACHE_SCHEMA_VERSION` + `state_bundle_fingerprint` cache invalidation), and `.safetensors` sidecar serialization.
   - `organ_compile.py`, `rust_cli_bridge.py` — Bridges recipe aliases (`_RECIPE_ALIASES`) and slot names (`_RULE_NAME_TO_SLOT_IDX`) into `portia-cli compile-garak`.
   - `eval_lib.py`, `inline_spans.py`, `capability_eval.py`, `semantic_nli_judge.py` — Post-surgery probe generation, capability retention checks (`datasets`), and NLI scoring.
+- `portia_mech_interp_workbench.py` & `mech_interp/` (`8` modules) — Ported `weight-space-lab` mechanistic interpretability, visual `.png` X-ray cartography, and Python Fisher `G_pair` cartridge compiler:
+  - `latent_scope.py`, `head_and_patchscope.py` — Google Research `Patchscopes` + `TransformerLens` Direct Logit Attribution (`DLA`) `(Layer × Token)` annotated heatmaps, `6`-GQA + `288`-`Gated-DeltaNet` per-head source-token attribution, and open-ended multi-token Patchscopes.
+  - `attribution_patching.py`, `deltanet_state_scope.py` — Google DeepMind Attribution Patching (`AtP*`), 2-hop upstream SwiGLU receptor attribution, causal path patching, and `Gated-DeltaNet` recurrent carryover vs. fresh-write decomposition.
+  - `subspace.py`, `model_hooks.py`, `fisher_compiler.py` — Stiefel `Subspace` algebra, in-place `CartridgeBankMounter`, and pure-tensor PyTorch/CUDA solver backend (`0%` DSL in Python) lowering Rust `portia_compiler::ir::LoweredSqlCircuitPlan` (`portia-cli compile --emit-circuit-plan`) into `WireCartridgeManifestJson` + held-out `guard` margin plots.
 - `portia_garak_official_bench.py` & `portia_senator_provenance.json` — Evaluates `artifacts/garak_splits_bundle.json` against base vs. patched checkpoints and invokes the pure-Rust `portia-garak-score` binary.
 - `tests/` — `unittest` suite (`test_qwen_worker_*.py`, `test_safetensors_sidecar.py`, `test_six_organ_*.py`, `test_garak_official_bench.py`, `test_semantic_nli_judge.py`, `six_organ_test_support.py`).
 

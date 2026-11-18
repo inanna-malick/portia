@@ -12,7 +12,7 @@
   - `run_cmd.rs` — `portia-cli run` (`--summary-only`, `--tui`) and `portia-cli inspect` (read-only schema JSON dump).
   - `interactive/` — `repl_tui.rs` (`portia-cli repl` and `portia-cli tui --inline/--width/--height/--prompt` entrypoints), `repl_controller.rs` (shared slash-command executor), and `line_input.rs` (`rustyline` prompt reader).
   - `session_cmd.rs` — `portia-cli session {open,prompt,resume,inspect,query,list,reset,close,shutdown-daemon}` (`--socket`) Unix-socket client commands talking to `portia-rpc`.
-  - `compile_cmds.rs` — `compile`, `compile-garak`, `export-safetensors` (`--include-bank`, `--copy-unmodified-shards`, `--static-only`), `fingerprint`, `verify-schedule`, and `rpc` subcommands.
+  - `compile_cmds.rs` — `compile` (including `--emit-circuit-plan` lowering `ir::scale_recipe` to JSON), `compile-garak`, `export-safetensors` (`--include-bank`, `--copy-unmodified-shards`, `--static-only`), `fingerprint`, `verify-schedule`, and `rpc` subcommands.
   - `session_init.rs` — Shared worker spawn & SQL driver initialization helpers.
 - `src/batch_cmd.rs` — `portia-cli batch` running a JSONL task file over one warm worker process.
 - `src/compile.rs`, `src/compile_garak/` — CLI bridges into `portia_compiler::cartridge_compile` and `portia_garak` (`compile_garak_v2_command`).

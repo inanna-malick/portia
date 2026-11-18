@@ -4,7 +4,6 @@
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
 };
-use crate::nursery_cmd::oracle_capture::obligations::NON_WILDCARD_SELECT_STARTER_TOKEN_IDS;
 use crate::nursery_cmd::oracle_capture::run_oracle_capture_harvest_with_factory;
 use crate::nursery_cmd::{
     OracleCaptureHarvestConfig, OracleRule, DEFAULT_ORACLE_CAPTURE_SEED,
@@ -24,7 +23,7 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
 
     let cmd = write_procedural_oracle_mock_worker_cmd(
         &temp_dir.path().join("mock_w"),
-        2,
+        3,
         DEFAULT_ORACLE_CAPTURE_SEED,
     );
 
@@ -36,7 +35,7 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
     let cfg_j1 = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         checkpoint_dir: Some(ckpt_dir.clone()),
-        episodes: 2,
+        episodes: 3,
         seed: DEFAULT_ORACLE_CAPTURE_SEED,
         target_layer: Some(22),
         max_plan_tokens: 32,
@@ -104,27 +103,13 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         "CompileCartridgeInputSpec JSON must match identically"
     );
 
-    let explicit_proj_ob = val_j3["obligations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ob| ob["obligation_id"] == "payload_read_explicit_proj")
-        .expect("payload_read_explicit_proj obligation");
-    let suppress_ids: Vec<u32> = explicit_proj_ob["readout_contrast"]["suppress_token_ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_u64().unwrap() as u32)
-        .collect();
-    for &starter_tid in NON_WILDCARD_SELECT_STARTER_TOKEN_IDS {
-        assert!(
-            !suppress_ids.contains(&starter_tid),
-            "AfterSelect obligation illegally suppressed aggregate/modifier starter token {starter_tid}"
-        );
-    }
     assert!(
-        suppress_ids.contains(&219),
-        "wildcard competitor token 219 must still be suppressed: {suppress_ids:?}"
+        val_j3["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|ob| ob["obligation_id"] != "payload_read_explicit_proj"),
+        "ModePayload(Read) must preserve pure W_0 column induction at AfterSelect without domain-column / DISTINCT injection"
     );
 
     let (_, prov_j1) = compile_cartridge(

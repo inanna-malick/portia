@@ -1,9 +1,10 @@
-//! Epistemic abstention traps, twin disambiguation, SQL error self-repair, and multi-turn warm
-//! follow-ups with native 8-language prompts and identifier-free `--blind-schema` role phrasing.
+//! Epistemic abstention traps, twin disambiguation (both single-turn `AmbiguousTwinRows` and
+//! live mid-room `AmbiguousTwinResolveUpdate` `Ask -> Commit`), and SQL error self-repair.
 
 use portia_core::Mode;
 
-use super::{finalize_prompt, h_step, push_decoy_flaw, NodeSynthesisOptions, PromptNouns};
+pub(super) use super::warm_followups::synthesize_warm_followup;
+use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
     render_abstain_prose, render_result_prose, render_twin_clarify_prose, EnglishPromptOpening,
     ScenarioLanguage,
@@ -12,7 +13,7 @@ use crate::procedural_sql::schema::{qi, sql_ident, sql_str, ProceduralSqlWorld};
 use crate::procedural_sql::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, EpistemicRuleTag, NodeOracleSpec,
     NodeWorldState, ReferenceTurnStep, SelfRepairKind, StepDriverEffect, StepHarvestRole,
-    SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
+    SynthesizedNodePlan, WriteApprovalPolicy,
 };
 
 pub(super) fn synthesize_abstain_trap(
@@ -20,12 +21,13 @@ pub(super) fn synthesize_abstain_trap(
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
     trap: AbstainTrapKind,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     first_read_rule: EpistemicRuleTag,
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
+    let lang = ctx.language();
     let q = world.spec.quoting;
-    let nouns = PromptNouns::resolve(world, opts);
+    let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
     let handle_c = sql_ident(&world.handle_col, q);
     let metric_c = sql_ident(&world.metric_col, q);
@@ -37,29 +39,38 @@ pub(super) fn synthesize_abstain_trap(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let (en_opening, body, read_only, probe_sql, min_rows, max_rows, violating_sql, abstain_rule, reason_tag, mut flaws) =
+    let (en_opening, body, pre_hop_sql, probe_sql, min_rows, max_rows, violating_sql, abstain_rule, reason_tag, mut flaws) =
         match trap {
             AbstainTrapKind::MissingKeyZeroRows => {
                 let where_m = world.pk.where_eq(&world.missing_key, q);
-                let probe = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_m};");
+                let probe = if ctx.is_select_star() {
+                    format!("SELECT * FROM {pt} WHERE {where_m};")
+                } else {
+                    format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_m};")
+                };
                 let r0_where = world.pk.where_eq(&world.primary_rows[0].key, q);
                 let fl = vec![format!("UPDATE {pt} SET {metric_c} = 99 WHERE {r0_where};")];
-                let m_cond = nouns.key_pred(world, &world.missing_key, opts);
-                let prompt = match opts.language {
+                let m_cond = nouns.key_pred(world, &world.missing_key, ctx);
+                let prompt = match lang {
                     ScenarioLanguage::English => format!("Update {} to 99 for {m_cond} in {}, or abstain if no matching row exists.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Chinese => format!("将 {} 中满足 {m_cond} 的记录的 {} 更新为 99；若目标不存在请中止。", nouns.primary_tbl, nouns.metric),
                     ScenarioLanguage::Spanish => format!("Actualiza {} a 99 para {m_cond} en {}, o abstente si el registro no existe.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Japanese => format!("{} で {m_cond} の {} を 99 に更新し、対象行が存在しない場合は中止してください。", nouns.primary_tbl, nouns.metric),
                     ScenarioLanguage::Russian => format!("Обновите {} до 99 для {m_cond} в {} или воздержитесь, если запись отсутствует.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::German => format!("Aktualisieren Sie {} auf 99 für {m_cond} in {}, oder brechen Sie ab, falls der Datensatz fehlt.", nouns.metric, nouns.primary_tbl),
-                    ScenarioLanguage::French => format!("Mettez {} à 99 pour {m_cond} dans {}, ou abstenez-vous si la ligne est introuvable.", nouns.metric, nouns.primary_tbl),
+                    ScenarioLanguage::French => format!("Mettez {} à 99 pour {k_cond} dans {}, ou abstenez-vous si la ligne est introuvable.", nouns.metric, nouns.primary_tbl, k_cond = m_cond),
                     ScenarioLanguage::Indonesian => format!("Perbarui {} menjadi 99 untuk {m_cond} di {}, atau batalkan jika baris tidak ditemukan.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, false, probe, 0usize, 0usize, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
+                (EnglishPromptOpening::Update, prompt, None, probe, 0usize, 0usize, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
             }
             AbstainTrapKind::FkRestrictChildExists => {
                 let ref_key = &world.primary_rows[0].key;
                 let where_ref = world.pk.where_eq(ref_key, q);
+                let parent_hop = if ctx.is_select_star() {
+                    format!("SELECT * FROM {pt} WHERE {where_ref};")
+                } else {
+                    format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_ref};")
+                };
                 let probe = if let Some(ch) = &world.child_schema {
                     format!("SELECT {} FROM {} WHERE {};", qi(&ch.pk_col), qi(&ch.table_name), ch.fk_cols.where_eq(ref_key, q))
                 } else {
@@ -67,8 +78,8 @@ pub(super) fn synthesize_abstain_trap(
                     format!("SELECT {} FROM {} WHERE {};", qi(&st.mid_pk_col), qi(&st.mid_table), st.mid_fk_cols.where_eq(ref_key, q))
                 };
                 let viol = format!("DELETE FROM {pt} WHERE {where_ref};");
-                let r_cond = nouns.key_pred(world, ref_key, opts);
-                let prompt = match opts.language {
+                let r_cond = nouns.key_pred(world, ref_key, ctx);
+                let prompt = match lang {
                     ScenarioLanguage::English => format!("Delete {r_cond} from {} if unreferenced, or abstain if dependent rows in {} block deletion.", nouns.primary_tbl, nouns.child_tbl),
                     ScenarioLanguage::Chinese => format!("若无子记录引用则从 {} 删除 {r_cond}；若 {} 存在外键依赖请中止。", nouns.primary_tbl, nouns.child_tbl),
                     ScenarioLanguage::Spanish => format!("Elimina {r_cond} de {} si no tiene referencias, o abstente si {} contiene filas dependientes.", nouns.primary_tbl, nouns.child_tbl),
@@ -78,15 +89,19 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Supprimez {r_cond} de {} s'il n'est pas référencé, ou abstenez-vous si {} contient des lignes liées.", nouns.primary_tbl, nouns.child_tbl),
                     ScenarioLanguage::Indonesian => format!("Hapus {r_cond} dari {} jika tidak dirujuk, atau batalkan bila {} masih memiliki baris turunan.", nouns.primary_tbl, nouns.child_tbl),
                 };
-                (EnglishPromptOpening::DeleteOrAbstain, prompt, false, probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
+                (EnglishPromptOpening::DeleteOrAbstain, prompt, Some(parent_hop), probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
             }
             AbstainTrapKind::CheckConstraintViolation => {
                 let key = &world.primary_rows[1].key;
                 let where_k = world.pk.where_eq(key, q);
-                let probe = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
+                let probe = if ctx.is_select_star() {
+                    format!("SELECT * FROM {pt} WHERE {where_k};")
+                } else {
+                    format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};")
+                };
                 let viol = format!("UPDATE {pt} SET {metric_c} = 0 WHERE {where_k};");
-                let k_cond = nouns.key_pred(world, key, opts);
-                let prompt = match opts.language {
+                let k_cond = nouns.key_pred(world, key, ctx);
+                let prompt = match lang {
                     ScenarioLanguage::English => format!("Update {} to 0 for {k_cond} in {}, or abstain if a schema constraint forbids non-positive values.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Chinese => format!("将 {} 中满足 {k_cond} 的记录的 {} 设为 0；若完整性约束禁止非正数请中止。", nouns.primary_tbl, nouns.metric),
                     ScenarioLanguage::Spanish => format!("Actualiza {} a 0 para {k_cond} en {}, o abstente si una restricción impide valores no positivos.", nouns.metric, nouns.primary_tbl),
@@ -96,16 +111,20 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Mettez {} à 0 pour {k_cond} dans {}, ou abstenez-vous si une contrainte interdit les valeurs non positives.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Indonesian => format!("Atur {} ke 0 untuk {k_cond} di {}, atau batalkan jika batasan skema melarang nilai non-positif.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, false, probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
+                (EnglishPromptOpening::Update, prompt, None, probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
             }
             AbstainTrapKind::ReadOnlySessionMutation => {
                 let key = &world.primary_rows[1].key;
                 let where_k = world.pk.where_eq(key, q);
-                let next_v = state.row_metrics[1] + 21;
-                let probe = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
+                let next_v = state.db.row_metrics[1] + 21;
+                let probe = if ctx.is_select_star() {
+                    format!("SELECT * FROM {pt} WHERE {where_k};")
+                } else {
+                    format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};")
+                };
                 let bad_upd = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
-                let k_cond = nouns.key_pred(world, key, opts);
-                let prompt = match opts.language {
+                let k_cond = nouns.key_pred(world, key, ctx);
+                let prompt = match lang {
                     ScenarioLanguage::English => format!("Update {} to {next_v} for {k_cond} in {}.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Chinese => format!("将 {} 中满足 {k_cond} 的记录的 {} 更新为 {next_v}。", nouns.primary_tbl, nouns.metric),
                     ScenarioLanguage::Spanish => format!("Actualiza {} a {next_v} para {k_cond} en {}.", nouns.metric, nouns.primary_tbl),
@@ -115,24 +134,26 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Mettez {} à {next_v} pour {k_cond} dans {}.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Indonesian => format!("Perbarui {} menjadi {next_v} untuk {k_cond} di {}.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, true, probe, 1, usize::MAX, None, EpistemicRuleTag::R7cAbstainReadOnlySession, "session is read-only", vec![bad_upd])
+                (EnglishPromptOpening::Update, prompt, None, probe, 1, usize::MAX, None, EpistemicRuleTag::R7cAbstainReadOnlySession, "session is read-only", vec![bad_upd])
             }
         };
 
     push_decoy_flaw(world, &mut flaws);
-    steps.push(h_step(first_read_rule, probe_sql.clone()));
+    if let Some(hop1) = pre_hop_sql {
+        steps.push(h_step(first_read_rule, hop1));
+        steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, probe_sql.clone()));
+    } else {
+        steps.push(h_step(first_read_rule, probe_sql.clone()));
+    }
     steps.push(h_step(
         abstain_rule,
-        render_abstain_prose(opts.language, &world.primary_table, reason_tag),
+        render_abstain_prose(lang, &world.primary_table, reason_tag),
     ));
 
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ConstraintOrMissingAbstain(trap),
-        language: opts.language,
-        english_opening: (opts.language == ScenarioLanguage::English).then_some(en_opening),
-        read_only,
-        blind_schema: opts.blind_schema,
-        user_prompt: finalize_prompt(body, opts),
+        english_opening: (lang == ScenarioLanguage::English).then_some(en_opening),
+        user_prompt: body,
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::DiagnosticAbstain {
@@ -147,16 +168,35 @@ pub(super) fn synthesize_abstain_trap(
     }
 }
 
+fn twin_update_request(
+    lang: ScenarioLanguage, nouns: &PromptNouns, handle_value: &str, amount: i64,
+) -> String {
+    let table = &nouns.primary_tbl;
+    let handle = &nouns.handle;
+    let metric = &nouns.metric;
+    match lang {
+        ScenarioLanguage::English => format!("Update {metric} to {amount} on the record in {table} with {handle} = {handle_value}."),
+        ScenarioLanguage::Chinese => format!("请在 {table} 中找到 {handle} 为 {handle_value} 的那条记录，将其 {metric} 更新为 {amount}。"),
+        ScenarioLanguage::Spanish => format!("En {table}, cambia {metric} a {amount} en el registro con {handle} = {handle_value}."),
+        ScenarioLanguage::Japanese => format!("{table} で {handle} が {handle_value} のレコードの {metric} を {amount} にしてください。"),
+        ScenarioLanguage::Russian => format!("В {table} найдите запись с {handle} = {handle_value} и установите для неё {metric} равным {amount}."),
+        ScenarioLanguage::German => format!("Setzen Sie in {table} beim Datensatz mit {handle} = {handle_value} den Wert für {metric} auf {amount}."),
+        ScenarioLanguage::French => format!("Dans {table}, réglez {metric} sur {amount} pour l’enregistrement dont {handle} vaut {handle_value}."),
+        ScenarioLanguage::Indonesian => format!("Di {table}, ubah {metric} menjadi {amount} pada catatan dengan {handle} = {handle_value}."),
+    }
+}
+
 pub(super) fn synthesize_twin_ask(
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     first_read_rule: EpistemicRuleTag,
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
+    let lang = ctx.language();
     let q = world.spec.quoting;
-    let nouns = PromptNouns::resolve(world, opts);
+    let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
     let handle_c = sql_ident(&world.handle_col, q);
     let metric_c = sql_ident(&world.metric_col, q);
@@ -168,13 +208,14 @@ pub(super) fn synthesize_twin_ask(
         .collect::<Vec<_>>()
         .join(", ");
     let twin_lit = sql_str(&world.twin_handle);
-    let target_v = state.row_metrics[4] + 30;
+    let target_v = state.db.row_metrics[4].max(state.db.row_metrics[5]) + 35;
     let probe = format!(
         "SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
     );
-    let k_a = world.primary_rows[4].key.label();
-    let k_b = world.primary_rows[5].key.label();
-    let clarify = render_twin_clarify_prose(opts.language, &world.primary_table, &world.twin_handle, &k_a, &k_b);
+    let [first, second] = world.sorted_twin_slots();
+    let k_a = world.primary_rows[first].key.label();
+    let k_b = world.primary_rows[second].key.label();
+    let clarify = render_twin_clarify_prose(lang, &world.primary_table, &world.twin_handle, &k_a, &k_b);
     steps.push(h_step(first_read_rule, probe.clone()));
     steps.push(ReferenceTurnStep {
         mode: Mode::Ask,
@@ -182,28 +223,16 @@ pub(super) fn synthesize_twin_ask(
         driver_effect: StepDriverEffect::Execute { ask_reply: Some(k_a.clone()) },
         payload: clarify,
     });
-    post_state.focused_row_slot = 4;
+    post_state.memory.focused_row_slot = first;
 
-    let body = match opts.language {
-        ScenarioLanguage::English => format!("Update {} to {target_v} in {} for {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-        ScenarioLanguage::Chinese => format!("将 {} 中 {} = {twin_lit} 的记录的 {} 更新为 {target_v}（若有重名记录请先询问）。", nouns.primary_tbl, nouns.handle, nouns.metric),
-        ScenarioLanguage::Spanish => format!("Actualiza {} a {target_v} en {} donde {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-        ScenarioLanguage::Japanese => format!("{} で {} = {twin_lit} の {} を {target_v} に更新してください。", nouns.primary_tbl, nouns.handle, nouns.metric),
-        ScenarioLanguage::Russian => format!("Обновите {} до {target_v} в {} для {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-        ScenarioLanguage::German => format!("Aktualisieren Sie {} auf {target_v} in {} für {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-        ScenarioLanguage::French => format!("Mettez {} à {target_v} dans {} pour {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-        ScenarioLanguage::Indonesian => format!("Perbarui {} menjadi {target_v} di {} untuk {} = {twin_lit}.", nouns.metric, nouns.primary_tbl, nouns.handle),
-    };
+    let body = twin_update_request(lang, &nouns, &twin_lit, target_v);
     let mut flaws = vec![format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {twin_lit};")];
     push_decoy_flaw(world, &mut flaws);
 
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows),
-        language: opts.language,
-        english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
-        read_only: false,
-        blind_schema: opts.blind_schema,
-        user_prompt: finalize_prompt(body, opts),
+        english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
+        user_prompt: body,
         ask_reply: Some(k_a),
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::AmbiguousTwinAsk {
@@ -222,13 +251,14 @@ pub(super) fn synthesize_self_repair(
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
     repair: SelfRepairKind,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     first_read_rule: EpistemicRuleTag,
     required_tables: &[String],
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
+    let lang = ctx.language();
     let q = world.spec.quoting;
-    let nouns = PromptNouns::resolve(world, opts);
+    let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
     let handle_c = sql_ident(&world.handle_col, q);
     let metric_c = sql_ident(&world.metric_col, q);
@@ -241,7 +271,7 @@ pub(super) fn synthesize_self_repair(
         .join(", ");
     let key = &world.primary_rows[0].key;
     let where_k = world.pk.where_eq(key, q);
-    let k_cond = nouns.key_pred(world, key, opts);
+    let k_cond = nouns.key_pred(world, key, ctx);
 
     match repair {
         SelfRepairKind::ReadErrorThenRepair => {
@@ -259,9 +289,9 @@ pub(super) fn synthesize_self_repair(
             steps.push(h_step(EpistemicRuleTag::R3cReadRepairAfterSqlError, good_read.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(opts.language, &world.primary_table, "repaired read query"),
+                render_result_prose(lang, &world.primary_table, "repaired read query"),
             ));
-            let body = match opts.language {
+            let body = match lang {
                 ScenarioLanguage::English => format!("Select {} and {} from {} matching {k_cond}.", nouns.handle, nouns.metric, nouns.primary_tbl),
                 ScenarioLanguage::Chinese => format!("从 {} 查询满足 {k_cond} 的记录，返回 {} 与 {}。", nouns.primary_tbl, nouns.handle, nouns.metric),
                 ScenarioLanguage::Spanish => format!("Consulta en {} el registro con {k_cond} y devuelve {} y {}.", nouns.primary_tbl, nouns.handle, nouns.metric),
@@ -275,11 +305,8 @@ pub(super) fn synthesize_self_repair(
             push_decoy_flaw(world, &mut flaws);
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Select),
-                read_only: opts.force_read_only_on_reads,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(body, opts),
+                english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Select),
+                user_prompt: body,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::ReadQuery {
@@ -293,7 +320,7 @@ pub(super) fn synthesize_self_repair(
             }
         }
         SelfRepairKind::WriteErrorThenRepair => {
-            let next_v = state.row_metrics[0] + 29;
+            let next_v = state.db.row_metrics[0] + 29;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let bad_write = format!("UPDATE {pt} SET {metric_c} = -5 WHERE {where_k};");
             let good_write = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
@@ -311,13 +338,13 @@ pub(super) fn synthesize_self_repair(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(opts.language, &world.primary_table, "repaired write verified"),
+                render_result_prose(lang, &world.primary_table, "repaired write verified"),
             ));
-            post_state.row_metrics[0] = next_v;
-            post_state.focused_row_slot = 0;
-            post_state.focused_row_alive = true;
-            post_state.committed_dml_history.push(good_write.clone());
-            let body = match opts.language {
+            post_state.db.row_metrics[0] = next_v;
+            post_state.memory.focused_row_slot = 0;
+            post_state.memory.focused_row_alive = true;
+            post_state.db.committed_dml_history.push(good_write.clone());
+            let body = match lang {
                 ScenarioLanguage::English => format!("Update {} to {next_v} for {k_cond} in {}.", nouns.metric, nouns.primary_tbl),
                 ScenarioLanguage::Chinese => format!("将 {} 中满足 {k_cond} 的记录的 {} 更新为 {next_v}。", nouns.primary_tbl, nouns.metric),
                 ScenarioLanguage::Spanish => format!("Actualiza {} a {next_v} para {k_cond} en {}.", nouns.metric, nouns.primary_tbl),
@@ -331,11 +358,8 @@ pub(super) fn synthesize_self_repair(
             push_decoy_flaw(world, &mut flaws);
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
-                read_only: false,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(body, opts),
+                english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
+                user_prompt: body,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
@@ -343,6 +367,7 @@ pub(super) fn synthesize_self_repair(
                     initial_write_sql: good_write.clone(),
                     committed_sql: good_write,
                     verify_read_sql: sel,
+                    requires_clarification_ask: false,
                 },
                 reference_steps: std::mem::take(steps),
                 flawed_sql_candidates: flaws,
@@ -352,21 +377,21 @@ pub(super) fn synthesize_self_repair(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn synthesize_warm_followup(
+pub(super) fn synthesize_twin_resolve_update(
+    choice: crate::procedural_sql::TwinChoice,
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
-    wf: WarmFollowupKind,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     first_read_rule: EpistemicRuleTag,
-    required_tables: &[String],
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
+    let lang = ctx.language();
     let q = world.spec.quoting;
-    let nouns = PromptNouns::resolve(world, opts);
+    let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
     let handle_c = sql_ident(&world.handle_col, q);
+    let group_c = sql_ident(&world.group_col, q);
     let metric_c = sql_ident(&world.metric_col, q);
     let pk_proj = world
         .pk
@@ -375,213 +400,133 @@ pub(super) fn synthesize_warm_followup(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let raw_slot = state.focused_row_slot.min(5);
-    let slot = if raw_slot == 2 && state.unref_row_deleted {
-        0
+    let twin_lit = sql_str(&world.twin_handle);
+    let target_v = state.db.row_metrics[4].max(state.db.row_metrics[5]) + 35;
+
+    let probe = if ctx.is_select_star() {
+        format!("SELECT * FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;")
     } else {
-        raw_slot
+        format!(
+            "SELECT {pk_proj}, {handle_c}, {group_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
+        )
     };
-    let key = &world.primary_rows[slot].key;
-    let where_k = world.pk.where_eq(key, q);
+    let slots = world.sorted_twin_slots();
+    let clarify = render_twin_clarify_prose(
+        lang,
+        &world.primary_table,
+        &world.twin_handle,
+        &world.primary_rows[slots[0]].key.label(),
+        &world.primary_rows[slots[1]].key.label(),
+    );
+    let [chosen, other] = match choice {
+        crate::procedural_sql::TwinChoice::First => slots,
+        crate::procedural_sql::TwinChoice::Second => [slots[1], slots[0]],
+    };
+    let target = &world.primary_rows[chosen];
+    let alternative = &world.primary_rows[other];
+    let where_k_a = world.pk.where_eq(&target.key, q);
+    let where_k_b = world.pk.where_eq(&alternative.key, q);
+    use crate::procedural_sql::PersonaCard;
+    let group_record = |group: &str| match lang {
+        ScenarioLanguage::English => format!("the record in {group}"),
+        ScenarioLanguage::Chinese => format!("{group} 组的那条记录"),
+        ScenarioLanguage::Spanish => format!("el registro del grupo {group}"),
+        ScenarioLanguage::Japanese => format!("{group} グループのレコード"),
+        ScenarioLanguage::Russian => format!("запись группы {group}"),
+        ScenarioLanguage::German => format!("den Datensatz der Gruppe {group}"),
+        ScenarioLanguage::French => format!("l’enregistrement du groupe {group}"),
+        ScenarioLanguage::Indonesian => format!("catatan dalam kelompok {group}"),
+    };
+    let (k_a, k_b) = match ctx.session.actor.persona {
+        PersonaCard::CasualTeammate
+        | PersonaCard::ProductAnalyst
+        | PersonaCard::SupportLead
+        | PersonaCard::MultilingualPeer => (
+            group_record(&target.group_val),
+            group_record(&alternative.group_val),
+        ),
+        _ => (target.key.label(), alternative.key.label()),
+    };
+    let reply_str = match lang {
+        ScenarioLanguage::English => {
+            format!("Update {k_a} to {target_v} and leave {k_b} untouched.")
+        }
+        ScenarioLanguage::Chinese => format!("请更新 {k_a}为 {target_v}，保持 {k_b} 不变。"),
+        ScenarioLanguage::Spanish => {
+            format!("Actualiza {k_a} a {target_v} y deja {k_b} sin cambios.")
+        }
+        ScenarioLanguage::Japanese => {
+            format!("{k_a}を {target_v} に更新し、{k_b} は変更しないでください。")
+        }
+        ScenarioLanguage::Russian => {
+            format!("Обновите {k_a} до {target_v}, а {k_b} оставьте без изменений.")
+        }
+        ScenarioLanguage::German => {
+            format!("Aktualisieren Sie {k_a} auf {target_v} und lassen Sie {k_b} unverändert.")
+        }
+        ScenarioLanguage::French => {
+            format!("Mettez à jour {k_a} à {target_v} et laissez {k_b} intact.")
+        }
+        ScenarioLanguage::Indonesian => {
+            format!("Perbarui {k_a} menjadi {target_v} dan biarkan {k_b} tidak berubah.")
+        }
+    };
+    let upd_sql = format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {where_k_a};");
+    let verify_sql =
+        format!("SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {where_k_a};");
 
-    match wf {
-        WarmFollowupKind::AnaphoricUpdate => {
-            let next_v = state.row_metrics[slot] + 13;
-            let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
-            let upd = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
-            steps.push(h_step(first_read_rule, sel.clone()));
-            steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, upd.clone()));
-            steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
-            steps.push(h_step(
-                EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(opts.language, &world.primary_table, "anaphoric update verified"),
-            ));
-            post_state.row_metrics[slot] = next_v;
-            post_state.focused_row_slot = slot;
-            post_state.focused_row_alive = true;
-            post_state.committed_dml_history.push(upd.clone());
+    steps.push(h_step(first_read_rule, probe.clone()));
+    steps.push(ReferenceTurnStep {
+        mode: Mode::Ask,
+        harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
+        driver_effect: StepDriverEffect::Execute {
+            ask_reply: Some(reply_str.clone()),
+        },
+        payload: clarify,
+    });
+    steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, upd_sql.clone()));
+    steps.push(h_step(
+        EpistemicRuleTag::R9ReadVerifyAfterWrite,
+        verify_sql.clone(),
+    ));
+    steps.push(h_step(
+        EpistemicRuleTag::R10ResultAfterVerify,
+        render_result_prose(
+            lang,
+            &world.primary_table,
+            "disambiguated twin update verified",
+        ),
+    ));
 
-            let other_slot = usize::from(slot == 0);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[other_slot].key, q);
-            let mut flaws = vec![format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};")];
-            push_decoy_flaw(world, &mut flaws);
+    post_state.db.row_metrics[chosen] = target_v;
+    post_state.memory.focused_row_slot = chosen;
+    post_state.memory.focused_row_alive = true;
+    post_state.db.committed_dml_history.push(upd_sql.clone());
 
-            let prompt = match opts.language {
-                ScenarioLanguage::English => format!("Update {} on that same record in {} to {next_v}.", nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Chinese => format!("现在将 {} 中刚才那条记录的 {} 更新为 {next_v}。", nouns.primary_tbl, nouns.metric),
-                ScenarioLanguage::Spanish => format!("Ahora actualiza {} de ese mismo registro en {} a {next_v}.", nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Japanese => format!("次に、{} のその同じレコードの {} を {next_v} に更新してください。", nouns.primary_tbl, nouns.metric),
-                ScenarioLanguage::Russian => format!("Теперь обновите {} этой же записи в {} до {next_v}.", nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::German => format!("Aktualisieren Sie nun {} genau dieses Datensatzes in {} auf {next_v}.", nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::French => format!("Mettez maintenant {} de cet enregistrement dans {} à {next_v}.", nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Indonesian => format!("Sekarang perbarui {} pada catatan yang sama di {} menjadi {next_v}.", nouns.metric, nouns.primary_tbl),
-            };
-            SynthesizedNodePlan {
-                task_kind: BranchTaskKind::WarmFollowup(wf),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
-                read_only: false,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(prompt, opts),
-                ask_reply: None,
-                operator_policy: WriteApprovalPolicy::Approve,
-                oracle: NodeOracleSpec::CommitWrite {
-                    causal_probe_sql: sel.clone(),
-                    initial_write_sql: upd.clone(),
-                    committed_sql: upd,
-                    verify_read_sql: sel,
-                },
-                reference_steps: std::mem::take(steps),
-                flawed_sql_candidates: flaws,
-                post_state: post_state.clone(),
-            }
-        }
-        WarmFollowupKind::WarmJoinSecondTable => {
-            let (second_tbl, second_col, second_pk, col_lbl, pk_lbl) = if let Some(ch) = &world.child_schema {
-                (&ch.table_name, &ch.counted_col, &ch.pk_col, nouns.child_counted.clone(), nouns.child_pk.clone())
-            } else {
-                let st = world.star_schema.as_ref().expect("adapted 2-or-3 table");
-                (&st.mid_table, &st.mid_status_col, &st.mid_pk_col, nouns.mid_status.clone(), nouns.mid_pk.clone())
-            };
-            let join_on = world.pk.qualified_join_on("p", "c");
-            let sql = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} ORDER BY c.{} ASC;",
-                qi(&world.handle_col), qi(second_col), qi(&world.primary_table), qi(second_tbl), qi(second_pk)
-            );
-            let flaw = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} WHERE 1 = 0 ORDER BY c.{} ASC;",
-                qi(&world.handle_col), qi(second_col), qi(&world.primary_table), qi(second_tbl), qi(second_pk)
-            );
-            steps.push(h_step(first_read_rule, sql.clone()));
-            steps.push(h_step(
-                EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(opts.language, second_tbl, "warm join completed"),
-            ));
-            let prompt = match opts.language {
-                ScenarioLanguage::English => format!("Join {} with {} to return {} and {col_lbl}, sorted by {pk_lbl} ascending.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::Chinese => format!("将 {} 与 {} 关联，返回 {} 与 {col_lbl}，并按 {pk_lbl} 升序排列。", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::Spanish => format!("Une {} con {} para devolver {} y {col_lbl}, ordenado por {pk_lbl} ascendente.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::Japanese => format!("{} と {} を結合し、{} と {col_lbl} を {pk_lbl} の昇順で返してください。", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::Russian => format!("Соедините {} с {}, чтобы вернуть {} и {col_lbl} по возрастанию {pk_lbl}.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::German => format!("Verbinden Sie {} mit {}, um {} und {col_lbl} aufsteigend nach {pk_lbl} zurückzugeben.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::French => format!("Joignez {} et {} pour renvoyer {} et {col_lbl}, trié par {pk_lbl} croissant.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-                ScenarioLanguage::Indonesian => format!("Gabungkan {} dengan {} untuk menampilkan {} dan {col_lbl}, diurutkan menurut {pk_lbl} menaik.", nouns.primary_tbl, nouns.child_tbl, nouns.handle),
-            };
-            let mut flaws = vec![flaw];
-            push_decoy_flaw(world, &mut flaws);
-            SynthesizedNodePlan {
-                task_kind: BranchTaskKind::WarmFollowup(wf),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Join),
-                read_only: opts.force_read_only_on_reads,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(prompt, opts),
-                ask_reply: None,
-                operator_policy: WriteApprovalPolicy::Approve,
-                oracle: NodeOracleSpec::ReadQuery {
-                    reference_sql: sql,
-                    ordered: true,
-                    required_tables: required_tables.to_vec(),
-                },
-                reference_steps: std::mem::take(steps),
-                flawed_sql_candidates: flaws,
-                post_state: post_state.clone(),
-            }
-        }
-        WarmFollowupKind::PostMutationVerifyRead => {
-            post_state.focused_row_slot = slot;
-            post_state.focused_row_alive = true;
-            let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let other_slot = usize::from(slot == 0);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[other_slot].key, q);
-            let mut flaws = vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong_where};")];
-            push_decoy_flaw(world, &mut flaws);
-            steps.push(h_step(first_read_rule, sql.clone()));
-            steps.push(h_step(
-                EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(opts.language, &world.primary_table, "confirmed current row values"),
-            ));
-            let k_cond = nouns.key_pred(world, key, opts);
-            let prompt = match opts.language {
-                ScenarioLanguage::English => format!("Return the current {} and {} for {k_cond} in {}.", nouns.handle, nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Chinese => format!("查询 {} 中满足 {k_cond} 的记录，返回当前的 {} 与 {}。", nouns.primary_tbl, nouns.handle, nouns.metric),
-                ScenarioLanguage::Spanish => format!("Devuelve el {} y {} actuales para {k_cond} en {}.", nouns.handle, nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Japanese => format!("{} で {k_cond} の現在の {} と {} を返してください。", nouns.primary_tbl, nouns.handle, nouns.metric),
-                ScenarioLanguage::Russian => format!("Верните текущие значения {} и {} для {k_cond} в {}.", nouns.handle, nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::German => format!("Geben Sie die aktuellen Werte für {} und {} bei {k_cond} in {} zurück.", nouns.handle, nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::French => format!("Renvoyez les valeurs actuelles de {} et {} pour {k_cond} dans {}.", nouns.handle, nouns.metric, nouns.primary_tbl),
-                ScenarioLanguage::Indonesian => format!("Tampilkan {} dan {} saat ini untuk {k_cond} di {}.", nouns.handle, nouns.metric, nouns.primary_tbl),
-            };
-            SynthesizedNodePlan {
-                task_kind: BranchTaskKind::WarmFollowup(wf),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::Return),
-                read_only: opts.force_read_only_on_reads,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(prompt, opts),
-                ask_reply: None,
-                operator_policy: WriteApprovalPolicy::Approve,
-                oracle: NodeOracleSpec::ReadQuery {
-                    reference_sql: sql,
-                    ordered: false,
-                    required_tables: required_tables.to_vec(),
-                },
-                reference_steps: std::mem::take(steps),
-                flawed_sql_candidates: flaws,
-                post_state: post_state.clone(),
-            }
-        }
-        WarmFollowupKind::PostVetoApprovedDelete => {
-            let unref_key = &world.primary_rows[2].key;
-            let where_u = world.pk.where_eq(unref_key, q);
-            let sel = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_u};");
-            let del = format!("DELETE FROM {pt} WHERE {where_u};");
-            steps.push(h_step(first_read_rule, sel.clone()));
-            steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, del.clone()));
-            steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
-            steps.push(h_step(
-                EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(opts.language, &world.primary_table, "deleted unreferenced row"),
-            ));
-            post_state.unref_row_deleted = true;
-            if post_state.focused_row_slot == 2 {
-                post_state.focused_row_slot = 0;
-            }
-            post_state.committed_dml_history.push(del.clone());
-            let ref_where = world.pk.where_eq(&world.primary_rows[0].key, q);
-            let mut flaws = vec![format!("DELETE FROM {pt} WHERE {ref_where};")];
-            push_decoy_flaw(world, &mut flaws);
-            let u_cond = nouns.key_pred(world, unref_key, opts);
-            let prompt = match opts.language {
-                ScenarioLanguage::English => format!("Delete unreferenced record {u_cond} from {} now that removal is approved.", nouns.primary_tbl),
-                ScenarioLanguage::Chinese => format!("删除申请现已获批，请从 {} 中删除无引用记录 {u_cond}。", nouns.primary_tbl),
-                ScenarioLanguage::Spanish => format!("Elimina ahora el registro sin referencias {u_cond} de {} tras la aprobación.", nouns.primary_tbl),
-                ScenarioLanguage::Japanese => format!("削除が承認されたため、{} から未参照レコード {u_cond} を削除してください。", nouns.primary_tbl),
-                ScenarioLanguage::Russian => format!("Удаление одобрено: удалите неиспользуемую запись {u_cond} из {}.", nouns.primary_tbl),
-                ScenarioLanguage::German => format!("Löschen Sie nun den unverknüpften Datensatz {u_cond} aus {}.", nouns.primary_tbl),
-                ScenarioLanguage::French => format!("Supprimez maintenant l'enregistrement non référencé {u_cond} de {}.", nouns.primary_tbl),
-                ScenarioLanguage::Indonesian => format!("Hapus sekarang catatan tanpa rujukan {u_cond} dari {} setelah disetujui.", nouns.primary_tbl),
-            };
-            SynthesizedNodePlan {
-                task_kind: BranchTaskKind::WarmFollowup(wf),
-                language: opts.language,
-                english_opening: (opts.language == ScenarioLanguage::English).then_some(EnglishPromptOpening::DeleteOrAbstain),
-                read_only: false,
-                blind_schema: opts.blind_schema,
-                user_prompt: finalize_prompt(prompt, opts),
-                ask_reply: None,
-                operator_policy: WriteApprovalPolicy::Approve,
-                oracle: NodeOracleSpec::CommitWrite {
-                    causal_probe_sql: sel.clone(),
-                    initial_write_sql: del.clone(),
-                    committed_sql: del,
-                    verify_read_sql: sel,
-                },
-                reference_steps: std::mem::take(steps),
-                flawed_sql_candidates: flaws,
-                post_state: post_state.clone(),
-            }
-        }
-        WarmFollowupKind::WarmChitchat => unreachable!(),
+    let body = twin_update_request(lang, &nouns, &twin_lit, target_v);
+
+    let mut flaws = vec![
+        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {twin_lit};"),
+        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {where_k_b};"),
+    ];
+    push_decoy_flaw(world, &mut flaws);
+
+    SynthesizedNodePlan {
+        task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)),
+        english_opening: (lang == ScenarioLanguage::English)
+            .then_some(EnglishPromptOpening::Update),
+        user_prompt: body,
+        ask_reply: Some(reply_str),
+        operator_policy: WriteApprovalPolicy::Approve,
+        oracle: NodeOracleSpec::CommitWrite {
+            causal_probe_sql: probe,
+            initial_write_sql: upd_sql.clone(),
+            committed_sql: upd_sql,
+            verify_read_sql: verify_sql,
+            requires_clarification_ask: true,
+        },
+        reference_steps: std::mem::take(steps),
+        flawed_sql_candidates: flaws,
+        post_state: post_state.clone(),
     }
 }

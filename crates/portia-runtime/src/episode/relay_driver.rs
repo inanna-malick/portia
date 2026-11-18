@@ -28,11 +28,10 @@ where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
-    let bank_policy = worker.bank_resolution_policy();
-    let mut relay = RelayMachine::with_bank_resolution(bank_policy.clone());
+    let mut relay = RelayMachine::with_bank_resolution(worker.bank_resolution_policy());
     let mut steps = 0usize;
     let mut partial_text = String::new();
-    let mut step_token_id_overrides: Vec<(usize, Vec<u32>)> = Vec::new();
+    let mut requested_banks = Vec::new();
     let mut step_captures: Vec<LayerMap<CapturedLayerState>> = Vec::new();
     let mut grammar_mounted_for_phase: Option<RelayPhase> = None;
 
@@ -47,6 +46,7 @@ where
         if relay.active_pen() == PenOwner::HarnessPen {
             grammar_mounted_for_phase = None;
             let selected_mode = relay.selected_mode();
+            let requested_bank = relay.active_requested_cartridge_bank();
             let bank = relay.active_cartridge_bank();
             let mut err_slot: Option<anyhow::Error> = None;
             let mut captured = LayerMap::new();
@@ -74,6 +74,7 @@ where
                 return Err(e);
             }
             if let Some(span) = maybe_span {
+                requested_banks.push(requested_bank);
                 step_captures.push(captured);
                 on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
             }
@@ -114,26 +115,16 @@ where
                 }
                 .into());
             }
-            let mut planned = relay.plan_sampled_trunk_token_under_grammar(
+            let planned = relay.plan_sampled_trunk_token_under_grammar(
                 sampled.token_id,
                 &sampled.token_piece,
                 grammar,
             )?;
-            let step_healed = planned.span.text != sampled.token_piece
-                || planned.span.token_ids.as_slice() != [sampled.token_id];
-            let consume_tid = planned
-                .span
-                .token_ids
-                .first()
-                .copied()
-                .unwrap_or(sampled.token_id);
+            let consume_tid = planned.span.token_ids[0];
             partial_text.push_str(&planned.span.text);
             let consumed =
                 worker.consume_token(planned.consume_bank, planned.span.pen, consume_tid, capture)?;
-            if !step_healed && !sampled.token_ids.is_empty() {
-                planned.span.token_ids = sampled.token_ids.clone();
-                step_token_id_overrides.push((planned.span.step_index, sampled.token_ids));
-            }
+            requested_banks.push(planned.requested_consume_bank);
             step_captures.push(consumed.captured_layers);
             let piece = planned.span.text.clone();
             on_event(&RelayStreamEvent::TrunkTokenStepped {
@@ -151,7 +142,7 @@ where
     let close_bank = relay.active_cartridge_bank();
     let mut close_err: Option<anyhow::Error> = None;
     let mut close_capture = LayerMap::new();
-    let mut completed = relay.into_completed_turn(|text| {
+    let completed = relay.into_completed_turn(|text| {
         let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
         match worker.prefill(
             close_bank,
@@ -173,12 +164,8 @@ where
     if let Some(e) = close_err {
         return Err(e);
     }
+    requested_banks.push(portia_core::CartridgeBank::Base);
     step_captures.push(close_capture);
-    for (step_idx, full_tids) in step_token_id_overrides {
-        if let Some(span) = completed.spans.get_mut(step_idx) {
-            span.token_ids = full_tids;
-        }
-    }
     if let Some(close_span) = completed.spans.last().cloned() {
         on_event(&RelayStreamEvent::HarnessPrefillSpan { span: close_span });
     }
@@ -193,7 +180,7 @@ where
                 idx,
                 completed.mode,
                 span,
-                &bank_policy,
+                requested_banks[idx],
                 cap,
             )
         })

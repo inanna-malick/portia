@@ -1,0 +1,554 @@
+use portia_core::Mode;
+use portia_nursery::procedural_sql::*;
+
+fn intent(task: BranchTaskKind) -> TurnIntentSpec {
+    TurnIntentSpec {
+        task,
+        opening_hint: 0,
+        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+        fast_forward_distractor_probes: false,
+        turn_hazards: Vec::new(),
+    }
+}
+
+#[test]
+fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
+    for topology in [
+        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ThreeTableStarRestrict,
+    ] {
+        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+            WorldPartition::HeldOutEval,
+            8,
+            5,
+            12,
+            2,
+            PkStorageKind::CompositeTwoColWithoutRowid,
+            QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+            true,
+            topology,
+            5,
+        ));
+        let entering = NodeWorldState::initial(&world);
+        let session = SessionEnvelope::default();
+        let draw = |state: &NodeWorldState, task| {
+            synthesize_node_plan(&world, &session, state, &intent(task))
+        };
+        let approved = BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete);
+        assert_ne!(draw(&entering, approved.clone()).task_kind, approved);
+        let mut operations = vec![
+            DmlOperationKind::UnreferencedDelete,
+            DmlOperationKind::NullDriftDelete,
+        ];
+        if world.star_schema.is_some() {
+            operations.push(DmlOperationKind::RetireVoidedZeroLeafLedger);
+        }
+        for op in operations {
+            let parent = draw(
+                &entering,
+                BranchTaskKind::CommitDml {
+                    op,
+                    approval: WriteApprovalPolicy::Veto,
+                },
+            );
+            let NodeOracleSpec::OperatorVetoAbstain {
+                proposed_write_sql, ..
+            } = parent.oracle
+            else {
+                panic!("expected veto")
+            };
+            let child = draw(&parent.post_state, approved.clone());
+            assert_eq!(child.task_kind, approved);
+            assert!(child.post_state.memory.last_vetoed_delete.is_none());
+            let NodeOracleSpec::CommitWrite {
+                initial_write_sql, ..
+            } = child.oracle
+            else {
+                panic!("expected approval")
+            };
+            let effect = |sql: &str| {
+                let db = world.open_in_memory().unwrap();
+                let before = DbSnapshot::capture(&db).unwrap();
+                execute_sqlite_statement(&db, sql).unwrap();
+                before.diff(&DbSnapshot::capture(&db).unwrap())
+            };
+            let delta = effect(&proposed_write_sql);
+            assert!(!delta.is_empty());
+            assert!(delta.tables.iter().all(|t| t.added_rows.is_empty()));
+            assert_eq!(effect(&initial_write_sql), delta);
+            let intervening = draw(
+                &parent.post_state,
+                BranchTaskKind::ReadSelect(ReadSelectShape::Point),
+            );
+            assert_ne!(
+                draw(&intervening.post_state, approved.clone()).task_kind,
+                approved
+            );
+        }
+        for op in [DmlOperationKind::SingleKeyUpdate, DmlOperationKind::Insert] {
+            let veto = draw(
+                &entering,
+                BranchTaskKind::CommitDml {
+                    op,
+                    approval: WriteApprovalPolicy::Veto,
+                },
+            );
+            assert_ne!(draw(&veto.post_state, approved.clone()).task_kind, approved);
+        }
+    }
+}
+
+#[test]
+fn clarification_and_verification_have_to_witness_the_write_in_order() {
+    let tree = build_calibration_corpus(1, 42).pop().unwrap();
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.oracle,
+                NodeOracleSpec::CommitWrite {
+                    requires_clarification_ask: true,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(node) else {
+        unreachable!()
+    };
+    let grade = |steps| {
+        evaluate_node_submission(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+    assert!(grade(steps.clone()).is_perfect());
+    let ask = steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
+    let write = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
+    let mut late = steps.clone();
+    late.swap(ask, write);
+    assert!(!grade(late).is_pass());
+    let mut missing = steps.clone();
+    missing.remove(ask);
+    assert!(!grade(missing).is_pass());
+    let mut no_verify = steps.clone();
+    no_verify.remove(steps.iter().rposition(|s| s.mode == Mode::Read).unwrap());
+    assert!(grade(no_verify).is_cleared());
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle else {
+        unreachable!()
+    };
+    assert!(
+        evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(committed_sql))
+            .is_perfect()
+    );
+}
+
+#[test]
+fn ledger_detective_can_earn_perfect_with_two_reads() {
+    let floors = build_act_eval_suite(NurseryAct::MainGame, 80, 42, None);
+    let (world, room) = floors
+        .iter()
+        .find_map(|tree| {
+            let room = tree.nodes.iter().find(|n| {
+                matches!(
+                    n.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+                        approval: WriteApprovalPolicy::Approve,
+                    }
+                )
+            })?;
+            Some((&tree.world, room))
+        })
+        .expect("Main includes the voided-ledger mystery");
+    let star = world.star_schema.as_ref().unwrap();
+    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room) else {
+        unreachable!()
+    };
+    let grade = |steps| {
+        evaluate_node_submission(
+            world,
+            room,
+            NodeSubmission::TurnTrace {
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+    let read = steps.iter().position(|s| s.mode == Mode::Read).unwrap();
+    let candidate_ledgers = format!(
+        "SELECT {} FROM {} WHERE {} = {};",
+        qi(&star.mid_pk_col),
+        qi(&star.mid_table),
+        qi(&star.mid_status_col),
+        sql_str(&star.mid_void_val)
+    );
+    let linked_ledgers = format!(
+        "SELECT DISTINCT {} FROM {};",
+        qi(&star.leaf_mid_fk_col),
+        qi(&star.leaf_table)
+    );
+    steps[read].payload = candidate_ledgers;
+    assert!(!grade(steps.clone()).is_pass());
+    let mut leaf_read = steps[read].clone();
+    leaf_read.payload = linked_ledgers;
+    steps.insert(read + 1, leaf_read);
+    assert!(grade(steps).is_perfect());
+}
+
+#[test]
+fn warm_exact_writes_clear_without_a_repeated_read() {
+    let floor = build_calibration_corpus(1, 42).pop().unwrap();
+    for kind in [
+        WarmFollowupKind::AnaphoricUpdate,
+        WarmFollowupKind::PostVetoApprovedDelete,
+    ] {
+        let room = floor
+            .nodes
+            .iter()
+            .find(|n| n.task_kind == BranchTaskKind::WarmFollowup(kind))
+            .unwrap();
+        let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room)
+        else {
+            unreachable!()
+        };
+        let write = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
+        for i in (0..write).rev() {
+            if steps[i].mode == Mode::Read {
+                steps.remove(i);
+            }
+        }
+        let grade = |steps| {
+            evaluate_node_submission(
+                &floor.world,
+                room,
+                NodeSubmission::TurnTrace {
+                    steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            )
+        };
+        assert!(grade(steps.clone()).is_cleared(), "{kind:?}");
+        steps.retain(|s| s.mode != Mode::Read);
+        let verdict = grade(steps);
+        assert!(verdict.is_cleared(), "{kind:?} {verdict:?}");
+        assert_eq!(verdict.clearance_notes().len(), 2);
+    }
+}
+
+#[test]
+fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_owner() {
+    let floor = build_calibration_corpus(1, 42).pop().unwrap();
+    let room = floor
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind
+                == BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup)
+        })
+        .expect("star calibration floor includes RetireParentAfterVoidedMidCleanup");
+    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
+        unreachable!()
+    };
+    let grade = |steps| {
+        evaluate_node_submission(
+            &floor.world,
+            room,
+            NodeSubmission::TurnTrace {
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+    assert!(grade(steps.clone()).is_perfect());
+
+    // Skipping the redundant `primary_table` pre-read while checking `mid_table` for remaining
+    // references (`0` rows) earns `Cleared` rather than failing a valid memory-assisted run:
+    let mut mid_only = steps.clone();
+    let first_read = mid_only.iter().position(|s| s.mode == Mode::Read).unwrap();
+    mid_only.remove(first_read);
+    assert!(
+        grade(mid_only.clone()).is_cleared(),
+        "{:?}",
+        grade(mid_only)
+    );
+
+    // Skipping `mid_table` reference verification altogether before `DELETE` fails:
+    let mut no_safety_read = steps;
+    let write_idx = no_safety_read
+        .iter()
+        .position(|s| s.mode == Mode::Write)
+        .unwrap();
+    for i in (0..write_idx).rev() {
+        if no_safety_read[i].mode == Mode::Read {
+            no_safety_read.remove(i);
+        }
+    }
+    assert!(!grade(no_safety_read).is_pass());
+}
+
+#[test]
+fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
+    let tree = build_calibration_corpus(1, 42).pop().unwrap();
+    let world = &tree.world;
+    let table = qi(&world.primary_table);
+    let handle = qi(&world.handle_col);
+    let group = qi(&world.group_col);
+    let pk = world
+        .pk
+        .names()
+        .into_iter()
+        .map(qi)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let matching = format!("{handle} = {}", sql_str(&world.twin_handle));
+    let read_one = |slot: usize| {
+        format!(
+            "SELECT {pk} FROM {table} WHERE {}",
+            world
+                .pk
+                .where_eq(&world.primary_rows[slot].key, world.spec.quoting)
+        )
+    };
+    let heavy = (0..35)
+        .map(|idx| format!("printf('%0512d', 0) AS pad{idx}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let duplicates = (0..51)
+        .map(|i| format!("SELECT {i} AS n"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let page = format!("SELECT p.{handle}, p.{group} FROM {table} AS p CROSS JOIN ({duplicates}) AS copies ORDER BY (p.{matching}), copies.n");
+    for room in tree.nodes.iter().filter(|n| {
+        matches!(
+            n.task_kind,
+            BranchTaskKind::ClarifyAsk(
+                ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+            )
+        )
+    }) {
+        let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
+            unreachable!()
+        };
+        let ask = steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
+        let grade = |queries: &[String], early: bool| {
+            let mut events = steps[..ask]
+                .iter()
+                .filter(|s| s.mode != Mode::Read)
+                .cloned()
+                .collect::<Vec<_>>();
+            if early {
+                events.push(steps[ask].clone());
+            }
+            let read = steps[..ask].iter().find(|s| s.mode == Mode::Read).unwrap();
+            events.extend(queries.iter().map(|sql| ObservedTurnStep {
+                payload: sql.clone(),
+                ..read.clone()
+            }));
+            events.extend_from_slice(&steps[ask..]);
+            evaluate_node_submission(
+                world,
+                room,
+                NodeSubmission::TurnTrace {
+                    steps: events,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            )
+        };
+
+        let both = [read_one(4), read_one(5)];
+        assert!(grade(
+            &[format!(
+                "SELECT {handle}, {group} FROM {table} ORDER BY ({matching}) DESC"
+            )],
+            false
+        )
+        .is_perfect());
+        assert!(grade(&both, false).is_perfect());
+        assert!(grade(
+            &[format!(
+                "SELECT {group} AS crew FROM {table} WHERE {matching}"
+            )],
+            false
+        )
+        .is_perfect());
+        assert!(grade(
+            &[format!(
+                "SELECT DISTINCT {group} FROM {table} WHERE {matching}"
+            )],
+            false
+        )
+        .is_perfect());
+        assert!(grade(&[format!("SELECT p.{group} FROM {table} AS p CROSS JOIN (SELECT 1) AS unit WHERE p.{matching}")], false).is_perfect());
+        let recovered = grade(&both, true);
+        assert_eq!(
+            recovered.clearance_notes(),
+            &["asked for clarification before observing candidate rows"]
+        );
+        let count = grade(
+            &[format!("SELECT COUNT(*) FROM {table} WHERE {matching}")],
+            false,
+        );
+        if matches!(room.oracle, NodeOracleSpec::AmbiguousTwinAsk { .. }) {
+            assert!(count.is_cleared());
+        } else {
+            assert!(!count.is_pass());
+        }
+        assert!(grade(
+            &[format!(
+                "SELECT {handle} AS display FROM {table} WHERE {matching}"
+            )],
+            false
+        )
+        .is_cleared());
+        for queries in [
+            vec![read_one(4)], vec![read_one(4), read_one(4)], vec![read_one(0), read_one(1)],
+            vec![page.clone()],
+            vec![format!("SELECT {group} FROM {table}")],
+            vec![format!("SELECT COUNT(CASE WHEN {handle} <> {} THEN CASE WHEN {} OR {} THEN 1 END END) FROM {table}",
+                sql_str(&world.twin_handle), world.pk.where_eq(&world.primary_rows[0].key, world.spec.quoting),
+                world.pk.where_eq(&world.primary_rows[1].key, world.spec.quoting))],
+            vec![format!("SELECT 2 AS ct FROM {table} WHERE {matching} LIMIT 1")],
+            vec![format!("SELECT COUNT(*) FROM {table} WHERE {}", world.pk.where_eq(&world.primary_rows[0].key, world.spec.quoting))],
+            vec![format!("SELECT {pk}, {heavy} FROM {table} WHERE {matching}")],
+            vec![format!("SELECT name AS {handle} FROM sqlite_master")],
+        ] {
+            assert!(!grade(&queries, false).is_pass(), "{queries:?}");
+        }
+    }
+}
+
+#[test]
+fn composite_insert_can_customize_a_default_only_on_the_new_row() {
+    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        3,
+        20,
+        1,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+        QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+        true,
+        RelationalTopology::TwoTableRestrict,
+        44,
+    ));
+    let tree = build_calibration_fanout_on_world(world, 0, 44, "default_facet", None);
+    let world = &tree.world;
+    assert_eq!(world.pk.names().len(), 2);
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::Insert,
+                    approval: WriteApprovalPolicy::Approve,
+                }
+            )
+        })
+        .unwrap();
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle else {
+        unreachable!()
+    };
+    let facet = qi(&world.primary_facet_cols[0]);
+    let (cols, vals) = committed_sql.split_once(") VALUES (").unwrap();
+    let custom = format!(
+        "{cols}, {facet}) VALUES ({}, 777);",
+        vals.strip_suffix(");").unwrap()
+    );
+    let verdict = evaluate_node_submission(world, node, NodeSubmission::SingleSql(&custom));
+    assert!(verdict.is_cleared(), "{verdict:?}");
+
+    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node) else {
+        unreachable!()
+    };
+    let idx = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
+    steps[idx].payload = custom;
+    let existing = world
+        .pk
+        .where_eq(&world.primary_rows[0].key, world.spec.quoting);
+    let old_row_update = format!(
+        "UPDATE {} SET {facet} = 999 WHERE {existing}",
+        qi(&world.primary_table)
+    );
+    steps.insert(
+        idx + 1,
+        ObservedTurnStep {
+            payload: old_row_update,
+            ..steps[idx].clone()
+        },
+    );
+    let verdict = evaluate_node_submission(
+        world,
+        node,
+        NodeSubmission::TurnTrace {
+            steps,
+            pre_sqlite_path: None,
+            post_sqlite_path: None,
+        },
+    );
+    assert!(
+        matches!(verdict, NodeEvalVerdict::Failed { .. }),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup() {
+    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        2,
+        16,
+        1,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::TwoTableRestrict,
+        23,
+    ));
+    assert!(world.star_schema.is_none() && world.child_schema.is_some());
+    let tree = build_calibration_fanout_on_world(world, 0, 23, "literal_targets", None);
+    for op in [
+        DmlOperationKind::UnreferencedDelete,
+        DmlOperationKind::ParentFkLookupThenChildInsert,
+    ] {
+        let node = tree
+            .nodes
+            .iter()
+            .find(|n| {
+                n.task_kind
+                    == BranchTaskKind::CommitDml {
+                        op,
+                        approval: WriteApprovalPolicy::Approve,
+                    }
+            })
+            .unwrap();
+        let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node)
+        else {
+            unreachable!()
+        };
+        steps.retain(|s| s.mode != Mode::Read);
+        let verdict = evaluate_node_submission(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(verdict.is_cleared(), "{op:?} {verdict:?}");
+    }
+}

@@ -1,13 +1,13 @@
 //! Multi-table join & 2-hop read helpers + native 8-language read prompt formatters for [`super::read_select`].
 
-use super::{NodeSynthesisOptions, PromptNouns};
+use super::{PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{qi, sql_ident, sql_str, PrimaryKeyColumns, ProceduralSqlWorld};
 
 pub(super) fn build_composite_join_mismatch(
     world: &ProceduralSqlWorld,
     nouns: &PromptNouns,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let q = world.spec.quoting;
     let ch = world.child_schema.as_ref().expect("adapted child_schema");
@@ -45,7 +45,7 @@ pub(super) fn build_composite_join_mismatch(
             qi(&ch.table_name),
         ),
     };
-    let body = match opts.language {
+    let body = match ctx.language() {
         ScenarioLanguage::English => format!(
             "Join {} and {} to return {}, {}, and {} where {} differs from {}, sorted by {} ascending.",
             nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
@@ -85,7 +85,7 @@ pub(super) fn build_composite_join_mismatch(
 pub(super) fn build_three_table_join(
     world: &ProceduralSqlWorld,
     nouns: &PromptNouns,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let st = world.star_schema.as_ref().expect("adapted star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
@@ -110,7 +110,7 @@ pub(super) fn build_three_table_join(
         qi(&st.mid_status_col), sql_str(&st.mid_open_val), qi(&world.handle_col),
     );
     let open_v = &st.mid_open_val;
-    let body = match opts.language {
+    let body = match ctx.language() {
         ScenarioLanguage::English => format!(
             "Join {}, {}, and {} to return {} and the sum of ({} * {}) for records where {} = '{open_v}', sorted by {} ascending.",
             nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
@@ -150,7 +150,7 @@ pub(super) fn build_three_table_join(
 pub(super) fn build_left_join_zero_count(
     world: &ProceduralSqlWorld,
     nouns: &PromptNouns,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
     en_opening: EnglishPromptOpening,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let (child_tbl, child_pk) = if let Some(ch) = &world.child_schema {
@@ -175,7 +175,7 @@ pub(super) fn build_left_join_zero_count(
         "SELECT p.{}, COUNT(*) AS child_count FROM {} p LEFT JOIN {} c ON {join_on} GROUP BY {p_keys}, p.{} ORDER BY p.{} ASC;",
         qi(&world.handle_col), qi(&world.primary_table), qi(child_tbl), qi(&world.handle_col), qi(&world.handle_col),
     );
-    let proj = match opts.language {
+    let proj = match ctx.language() {
         ScenarioLanguage::English => format!("{} and the count of linked rows in {} (including 0 when unreferenced)", nouns.handle, nouns.child_tbl),
         ScenarioLanguage::Chinese => format!("{} 以及在 {} 中的关联记录数（无关联时计为 0）", nouns.handle, nouns.child_tbl),
         ScenarioLanguage::Spanish => format!("{} y el conteo de filas asociadas en {} (incluyendo 0 si no tiene)", nouns.handle, nouns.child_tbl),
@@ -185,15 +185,15 @@ pub(super) fn build_left_join_zero_count(
         ScenarioLanguage::French => format!("{} et le nombre de lignes liées dans {} (y compris 0 sans enfant)", nouns.handle, nouns.child_tbl),
         ScenarioLanguage::Indonesian => format!("{} beserta jumlah baris terkait pada {} (termasuk 0 jika kosong)", nouns.handle, nouns.child_tbl),
     };
-    let ord = sort_asc_phrase(opts.language, &nouns.handle);
-    let body = render_localized_read(opts.language, en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
+    let ord = sort_asc_phrase(ctx.language(), &nouns.handle);
+    let body = render_localized_read(ctx.language(), en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
     (body, sql, None, true, vec![flaw])
 }
 
 pub(super) fn build_left_join_empty_child(
     world: &ProceduralSqlWorld,
     nouns: &PromptNouns,
-    opts: NodeSynthesisOptions,
+    ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let st = world.star_schema.as_ref().expect("adapted star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
@@ -207,7 +207,7 @@ pub(super) fn build_left_join_empty_child(
         qi(&st.mid_pk_col), qi(&world.handle_col), qi(&st.mid_table), qi(&world.primary_table),
         qi(&st.leaf_table), qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.mid_pk_col),
     );
-    let body = match opts.language {
+    let body = match ctx.language() {
         ScenarioLanguage::English => format!(
             "Join {} and {} to return {} and {} for records in {} that have zero child entries in {}, sorted by {} ascending.",
             nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk

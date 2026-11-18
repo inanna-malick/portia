@@ -168,7 +168,7 @@ for line in sys.stdin:
         turn = 0; tok_step = 0
         resp = {{"status": "prefilled", "token_ids": [1]}}
     elif op in ("prefill", "begin_task"):
-        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+        resp = {{"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}}
     elif op == "sample_token":
         phase = req.get("phase")
         if turn == 0:

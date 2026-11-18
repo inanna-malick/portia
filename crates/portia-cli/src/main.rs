@@ -42,6 +42,7 @@ fn main() -> Result<()> {
             db,
             read_only,
             allow_synthetic_fixture_targets,
+            emit_circuit_plan,
             compiler_engine,
             out_json,
         } => compile_subcommand(
@@ -49,6 +50,7 @@ fn main() -> Result<()> {
             db.as_deref(),
             read_only,
             allow_synthetic_fixture_targets,
+            emit_circuit_plan,
             &compiler_engine,
             &out_json,
         ),

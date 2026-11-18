@@ -22,7 +22,7 @@ fn repeated_turn_is_typed_and_preserves_payload_contents() {
             1,
         )
         .unwrap();
-    let error = detector
+    detector
         .observe(
             Mode::Read,
             "SELECT 'a  b';",
@@ -30,12 +30,21 @@ fn repeated_turn_is_typed_and_preserves_payload_contents() {
             WriteConfirmState::Ready,
             2,
         )
+        .unwrap();
+    let error = detector
+        .observe(
+            Mode::Read,
+            "SELECT 'a  b';",
+            7,
+            WriteConfirmState::Ready,
+            3,
+        )
         .unwrap_err();
     assert_eq!(
         error,
         SessionRunError::RepeatedTurn {
             first_turn: 0,
-            repeated_turn: 2,
+            repeated_turn: 3,
             mode: Mode::Read,
             payload: "SELECT 'a  b';".into(),
             state_version: 7,
@@ -68,7 +77,7 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             32,
         )
         .unwrap();
-    assert!(detector
+    detector
         .observe(
             Mode::Read,
             "SELECT 1;",
@@ -76,17 +85,16 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             WriteConfirmState::Ready,
             33,
         )
-        .is_err());
-    detector
+        .unwrap();
+    assert!(detector
         .observe(
             Mode::Read,
             "SELECT 1;",
-            1,
+            0,
             WriteConfirmState::Ready,
             34,
         )
-        .unwrap();
-    detector.new_input();
+        .is_err());
     detector
         .observe(
             Mode::Read,
@@ -96,13 +104,23 @@ fn cycles_reset_on_mutations_and_input_and_allow_long_exploration() {
             35,
         )
         .unwrap();
+    detector.new_input();
+    detector
+        .observe(
+            Mode::Read,
+            "SELECT 1;",
+            1,
+            WriteConfirmState::Ready,
+            36,
+        )
+        .unwrap();
     detector
         .observe(
             Mode::Probe,
             "SELECT 1;",
             1,
             WriteConfirmState::Ready,
-            36,
+            37,
         )
         .unwrap();
 }
@@ -123,13 +141,16 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
     detector
         .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 2)
         .unwrap();
+    detector
+        .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 3)
+        .unwrap();
     assert_eq!(
         detector
-            .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 3)
+            .observe(Mode::Read, sel, 0, WriteConfirmState::Ready, 4)
             .unwrap_err(),
         SessionRunError::RepeatedTurn {
             first_turn: 2,
-            repeated_turn: 3,
+            repeated_turn: 4,
             mode: Mode::Read,
             payload: sel.into(),
             state_version: 0,
@@ -137,11 +158,11 @@ fn cycle_detector_catches_repeated_idempotent_write_while_allowing_verification_
     );
     assert_eq!(
         detector
-            .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 4)
+            .observe(Mode::Write, upd, 0, WriteConfirmState::Ready, 5)
             .unwrap_err(),
         SessionRunError::RepeatedTurn {
             first_turn: 1,
-            repeated_turn: 4,
+            repeated_turn: 5,
             mode: Mode::Write,
             payload: upd.into(),
             state_version: 0,

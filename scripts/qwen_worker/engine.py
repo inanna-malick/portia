@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import copy
 import gc
 import hashlib
 import json
@@ -22,7 +23,13 @@ from .checkpoint import (
     _resolve_startup_load_dtype,
 )
 from .grammar import _grammar_to_lark, _is_unconstrained_grammar_spec, llguidance
-from .kv_slot import _GPT2_UNICODE_TO_BYTE, _KvSlotState, _new_utf8_decoder, _normalize_kv_slot_id
+from .kv_slot import (
+    _GPT2_UNICODE_TO_BYTE,
+    _KvSlotState,
+    _clone_past_key_values,
+    _new_utf8_decoder,
+    _normalize_kv_slot_id,
+)
 from .mlp_banks import _MlpBankAndDeviceMixin
 
 
@@ -137,13 +144,88 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slots[active_id] = slot
         return slot
 
+    def _read_model_rope_deltas(self) -> tuple[Any, Any] | None:
+        mdl = getattr(self, "model", None)
+        inner = getattr(mdl, "model", None)
+        has_outer = mdl is not None and hasattr(mdl, "rope_deltas")
+        has_inner = inner is not None and hasattr(inner, "rope_deltas")
+        if not has_outer and not has_inner:
+            return None
+        return (
+            getattr(mdl, "rope_deltas", None) if has_outer else None,
+            getattr(inner, "rope_deltas", None) if has_inner else None,
+        )
+
+    def _write_model_rope_deltas(self, pair: tuple[Any, Any] | None) -> None:
+        mdl = getattr(self, "model", None)
+        inner = getattr(mdl, "model", None)
+        outer_val, inner_val = pair if pair is not None else (None, None)
+        if mdl is not None and hasattr(mdl, "rope_deltas"):
+            mdl.rope_deltas = outer_val
+        if inner is not None and hasattr(inner, "rope_deltas"):
+            inner.rope_deltas = inner_val
+
     def select_kv_slot(self, raw_slot: Any = None) -> str:
-        slots, _ = self._ensure_kv_slot_table()
+        slots, active_id = self._ensure_kv_slot_table()
+        if (cur := slots.get(active_id)) is not None:
+            cur.rope_deltas = self._read_model_rope_deltas()
         slot_id = _normalize_kv_slot_id(raw_slot)
         if slot_id not in slots:
             slots[slot_id] = _KvSlotState()
         self.__dict__["_active_kv_slot_id"] = slot_id
+        self._write_model_rope_deltas(slots[slot_id].rope_deltas)
         return slot_id
+
+    def clone_kv_slot(self, src_slot: Any, dst_slot: Any) -> bool:
+        slots, active_id = self._ensure_kv_slot_table()
+        if (cur := slots.get(active_id)) is not None:
+            cur.rope_deltas = self._read_model_rope_deltas()
+        src_id = _normalize_kv_slot_id(src_slot)
+        dst_id = _normalize_kv_slot_id(dst_slot)
+        if src_id == dst_id:
+            return src_id in slots
+        old_dst = slots.get(dst_id)
+        src = slots.get(src_id)
+        if src is None:
+            if old_dst is not None:
+                old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
+                old_dst.rope_deltas = None
+            slots[dst_id] = _KvSlotState()
+            if active_id == dst_id:
+                self._write_model_rope_deltas(None)
+            return False
+        if (
+            src.last_logits is not None
+            and callable(getattr(src.last_logits, "detach", None))
+            and callable(getattr(src.last_logits, "clone", None))
+        ):
+            cloned_logits: Any = src.last_logits.detach().clone()
+        elif hasattr(src.last_logits, "clone") and callable(src.last_logits.clone):
+            cloned_logits = src.last_logits.clone()
+        else:
+            cloned_logits = copy.deepcopy(src.last_logits)
+        decoder = _new_utf8_decoder()
+        if getattr(src, "utf8_decoder", None) is not None:
+            decoder.setstate(src.utf8_decoder.getstate())
+        if old_dst is not None:
+            old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
+            old_dst.rope_deltas = None
+        cloned_rope = _clone_past_key_values(src.rope_deltas)
+        slots[dst_id] = _KvSlotState(
+            past_key_values=_clone_past_key_values(src.past_key_values),
+            last_logits=cloned_logits,
+            session_token_ids=list(src.session_token_ids),
+            last_step_token_ids=list(src.last_step_token_ids),
+            last_captured_layers=copy.deepcopy(src.last_captured_layers),
+            active_ll_matcher=None,
+            active_grammar_span_key=None,
+            utf8_decoder=decoder,
+            needs_kv_rebuild=bool(src.needs_kv_rebuild),
+            rope_deltas=cloned_rope,
+        )
+        if active_id == dst_id:
+            self._write_model_rope_deltas(cloned_rope)
+        return True
 
     def drop_kv_slot(self, raw_slot: Any) -> bool:
         slots, active_id = self._ensure_kv_slot_table()
@@ -151,12 +233,14 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         removed = slots.pop(slot_id, None)
         if active_id == slot_id:
             self.__dict__["_active_kv_slot_id"] = "default"
+            def_rope = slots["default"].rope_deltas if "default" in slots else None
+            self._write_model_rope_deltas(def_rope)
         if removed is not None:
             removed.past_key_values, removed.last_logits, removed.active_ll_matcher = None, None, None
+            removed.rope_deltas = None
             removed.session_token_ids.clear()
             removed.last_step_token_ids.clear()
             removed.last_captured_layers.clear()
-            self._release_accelerator_cache()
             return True
         return False
 
@@ -270,10 +354,9 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self.active_ll_matcher, self._active_grammar_span_key = None, None
 
     def _clear_model_transient_state(self) -> None:
-        mdl = getattr(self, "model", None)
-        for obj in (mdl, getattr(mdl, "model", None)):
-            if obj is not None and hasattr(obj, "rope_deltas"):
-                obj.rope_deltas = None
+        self._write_model_rope_deltas(None)
+        slot = self._current_slot()
+        slot.rope_deltas = None
 
     def reset_session(self) -> None:
         slot = self._current_slot()
@@ -283,7 +366,6 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._clear_model_transient_state()
         self.reset_task_execution_state()
         self._mount_bank("Base")
-        self._release_accelerator_cache()
 
     def close(self) -> None:
         slots, _ = self._ensure_kv_slot_table()
@@ -398,7 +480,15 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         slot.needs_kv_rebuild = False
         slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
 
-    def prefill(self, bank: Any, _pen: str = "HarnessPen", text: str = "", *, reset_kv: bool = False) -> list[int]:
+    def prefill(
+        self,
+        bank: Any,
+        _pen: str = "HarnessPen",
+        text: str = "",
+        *,
+        reset_kv: bool = False,
+        token_batches: list[list[int]] | None = None,
+    ) -> list[int]:
         del _pen
         self.active_ll_matcher, self._active_grammar_span_key = None, None
         self._utf8_incremental_decoder().reset()
@@ -410,11 +500,17 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slot.last_step_token_ids.clear()
             slot.last_captured_layers.clear()
             self._clear_model_transient_state()
-        ids = [int(i) for i in self.tokenizer.encode(text, add_special_tokens=False)]
-        if ids:
-            self.session_token_ids.extend(ids)
-            self._forward_tokens(bank, ids)
-        return ids
+        batches = token_batches if token_batches is not None else [
+            self.tokenizer.encode(text, add_special_tokens=False)
+        ]
+        forwarded = []
+        for batch in batches:
+            ids = [int(t) for t in batch]
+            if ids:
+                self.session_token_ids.extend(ids)
+                self._forward_tokens(bank, ids)
+                forwarded.extend(ids)
+        return forwarded
 
     def _get_ll_bitmask_buffers(self, vocab_sz: int, dev: Any) -> tuple[Any, Any | None]:
         dev_type = getattr(dev, "type", "cpu")

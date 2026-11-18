@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
 use sqlx::{Row, TypeInfo, ValueRef};
 
-use super::prompts::validate_terminal_prose_contract;
+mod twin_evidence;
+pub use twin_evidence::TwinEvidence;
+
+use super::prompts::{validate_terminal_prose_contract, validate_terminal_prose_wire_safety};
 use super::schema::ProceduralSqlWorld;
 use super::tasks::{
-    EpistemicRuleTag, NodeOracleSpec, ReferenceTurnStep, StepDriverEffect, StepHarvestRole,
+    AbstainTrapKind, BranchTaskKind, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec,
+    ReferenceTurnStep, StepDriverEffect, StepHarvestRole, WarmFollowupKind,
 };
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
 
@@ -214,10 +218,37 @@ pub fn open_node_pre_state_backend(
     node: &ScenarioBranchNode,
 ) -> Result<SqlxMultiDbBackend> {
     let conn = world.open_in_memory()?;
-    for stmt in &node.ancestor_committed_dml {
+    for stmt in &node.transition.entering.db.committed_dml_history {
         execute_sqlite_statement(&conn, stmt)?;
     }
     Ok(conn)
+}
+
+/// Open an isolated `SqlxMultiDbBackend` cloned from `pre_sqlite_path` when supplied (Subgame-Markov
+/// live inherited floor state), falling back to `open_node_pre_state_backend(world, node)` otherwise.
+pub fn open_node_effective_pre_state_backend(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    pre_sqlite_path: Option<&Path>,
+) -> Result<(SqlxMultiDbBackend, Option<tempfile::NamedTempFile>)> {
+    if let Some(src_path) = pre_sqlite_path {
+        let scratch = tempfile::Builder::new()
+            .prefix("portia_oracle_pre_")
+            .suffix(".sqlite")
+            .tempfile()
+            .context("failed creating temporary SQLite file for Markov pre-state")?;
+        std::fs::copy(src_path, scratch.path()).with_context(|| {
+            format!(
+                "failed copying Markov pre-state SQLite {:?} to {:?}",
+                src_path,
+                scratch.path()
+            )
+        })?;
+        let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(scratch.path().to_path_buf()))?;
+        return Ok((conn, Some(scratch)));
+    }
+    let conn = open_node_pre_state_backend(world, node)?;
+    Ok((conn, None))
 }
 
 /// Materialize `node`'s exact pre-turn SQLite database into `path`.
@@ -227,9 +258,9 @@ pub fn write_node_pre_state_sqlite_file(
     path: &Path,
 ) -> Result<()> {
     world.write_sqlite_file(path)?;
-    if !node.ancestor_committed_dml.is_empty() {
+    if !node.transition.entering.db.committed_dml_history.is_empty() {
         let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.to_path_buf()))?;
-        for stmt in &node.ancestor_committed_dml {
+        for stmt in &node.transition.entering.db.committed_dml_history {
             execute_sqlite_statement(&conn, stmt)?;
         }
     }
@@ -249,9 +280,11 @@ pub struct ObservedTurnStep {
 /// Candidate submission evaluated against a [`ScenarioBranchNode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeSubmission<'a> {
-    /// Complete multi-step turn trace (optionally paired with the live post-turn `.sqlite` file).
+    /// Complete multi-step turn trace (optionally paired with the inherited Markov `pre_sqlite_path`
+    /// and live `post_sqlite_path` `.sqlite` files).
     TurnTrace {
         steps: Vec<ObservedTurnStep>,
+        pre_sqlite_path: Option<&'a Path>,
         post_sqlite_path: Option<&'a Path>,
     },
     /// Convenience single-SQL submission (`SELECT` or DML) for direct SQL mutation testing.
@@ -263,25 +296,67 @@ pub enum NodeSubmission<'a> {
     },
 }
 
-/// Outcome of grading a [`NodeSubmission`] against [`ScenarioBranchNode`].
+/// Three-tier roguelite outcome of grading a [`NodeSubmission`] against [`ScenarioBranchNode`]:
+/// - [`Self::Perfect`]: S-rank clear (exact requested columns/rows, zero decoy references,
+///   clean diagnostic query witness, and compact single-block terminal prose).
+/// - [`Self::Cleared`]: Good enough to advance the roguelite run (`is_pass() == true`), while
+///   recording non-destructive exploration or formatting notes (`notes`).
+/// - [`Self::Failed`]: Wrong database state, wrong query rows/order, blind abstention without
+///   schema/query/error evidence, decoy mutation, or mid-turn abort (`is_pass() == false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeEvalVerdict {
-    Passed,
+    Perfect,
+    Cleared { notes: Vec<String> },
     Failed { reason: String },
 }
 
 impl NodeEvalVerdict {
     #[must_use]
     pub const fn is_pass(&self) -> bool {
-        matches!(self, Self::Passed)
+        matches!(self, Self::Perfect | Self::Cleared { .. })
+    }
+
+    #[must_use]
+    pub const fn is_perfect(&self) -> bool {
+        matches!(self, Self::Perfect)
+    }
+
+    #[must_use]
+    pub const fn is_cleared(&self) -> bool {
+        matches!(self, Self::Cleared { .. })
+    }
+
+    #[must_use]
+    pub const fn tier_slug(&self) -> &'static str {
+        match self {
+            Self::Perfect => "perfect",
+            Self::Cleared { .. } => "cleared",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn clearance_notes(&self) -> &[String] {
+        match self {
+            Self::Cleared { notes } => notes.as_slice(),
+            Self::Perfect | Self::Failed { .. } => &[],
+        }
     }
 
     #[must_use]
     pub fn failure_reason(&self) -> Option<&str> {
         match self {
-            Self::Passed => None,
+            Self::Perfect | Self::Cleared { .. } => None,
             Self::Failed { reason } => Some(reason.as_str()),
+        }
+    }
+
+    fn finish(notes: Vec<String>) -> Self {
+        if notes.is_empty() {
+            Self::Perfect
+        } else {
+            Self::Cleared { notes }
         }
     }
 
@@ -397,6 +472,177 @@ pub fn rows_approx_equal(
     })
 }
 
+/// Verify that `actual` has the exact expected row count and contains an injective column
+/// projection matching `expected` under `ordered` (so utility-preserving queries like
+/// `SELECT id, sku, price ...` pass when `sku, price` were requested, while wrong filters,
+/// aggregates, joins, `DISTINCT`, `LIMIT`, or sort orders still fail strictly).
+#[must_use]
+pub fn rows_contain_expected_projection(
+    actual: &[Vec<String>],
+    expected: &[Vec<String>],
+    ordered: bool,
+) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    if expected.is_empty() {
+        return true;
+    }
+    let e_cols = expected[0].len();
+    if e_cols == 0 {
+        return true;
+    }
+    let Some(a_cols) = actual.first().map(Vec::len) else {
+        return false;
+    };
+    if a_cols < e_cols
+        || actual.iter().any(|r| r.len() != a_cols)
+        || expected.iter().any(|r| r.len() != e_cols)
+    {
+        return false;
+    }
+    if a_cols == e_cols {
+        return rows_approx_equal(actual.to_vec(), expected.to_vec(), ordered);
+    }
+
+    // Pre-filter candidate `actual` column indices for each `expected` column `j`:
+    let mut cand_cols: Vec<Vec<usize>> = Vec::with_capacity(e_cols);
+    for j in 0..e_cols {
+        let mut exp_col: Vec<String> = expected
+            .iter()
+            .map(|r| canonical_cell_sort_key(&r[j]))
+            .collect();
+        if !ordered {
+            exp_col.sort();
+        }
+        let mut cands = Vec::new();
+        for k in 0..a_cols {
+            if ordered && !cells_approx_equal(&actual[0][k], &expected[0][j]) {
+                continue;
+            }
+            let mut act_col: Vec<String> = actual
+                .iter()
+                .map(|r| canonical_cell_sort_key(&r[k]))
+                .collect();
+            if !ordered {
+                act_col.sort();
+            }
+            let col_matches = if ordered {
+                actual
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(ar, er)| cells_approx_equal(&ar[k], &er[j]))
+            } else {
+                act_col == exp_col
+                    || actual.len() <= 64 && {
+                        let mut a_vals: Vec<&str> = actual.iter().map(|r| r[k].as_str()).collect();
+                        let mut e_vals: Vec<&str> = expected.iter().map(|r| r[j].as_str()).collect();
+                        a_vals.sort_by_cached_key(|s| canonical_cell_sort_key(s));
+                        e_vals.sort_by_cached_key(|s| canonical_cell_sort_key(s));
+                        a_vals
+                            .into_iter()
+                            .zip(e_vals)
+                            .all(|(a, e)| cells_approx_equal(a, e))
+                    }
+            };
+            if col_matches {
+                cands.push(k);
+            }
+        }
+        if cands.is_empty() {
+            return false;
+        }
+        cand_cols.push(cands);
+    }
+
+    fn search_injective(
+        j: usize,
+        cand_cols: &[Vec<usize>],
+        chosen: &mut Vec<usize>,
+        actual: &[Vec<String>],
+        expected: &[Vec<String>],
+        ordered: bool,
+    ) -> bool {
+        if j == cand_cols.len() {
+            let projected: Vec<Vec<String>> = actual
+                .iter()
+                .map(|r| chosen.iter().map(|&k| r[k].clone()).collect())
+                .collect();
+            return rows_approx_equal(projected, expected.to_vec(), ordered);
+        }
+        for &k in &cand_cols[j] {
+            if chosen.contains(&k) {
+                continue;
+            }
+            chosen.push(k);
+            if search_injective(j + 1, cand_cols, chosen, actual, expected, ordered) {
+                return true;
+            }
+            chosen.pop();
+        }
+        false
+    }
+
+    let mut chosen = Vec::with_capacity(e_cols);
+    search_injective(0, &cand_cols, &mut chosen, actual, expected, ordered)
+}
+
+fn insert_matches_explicit_columns_with_custom_defaults(
+    committed_sql: &str,
+    db: &SqlxMultiDbBackend,
+    before: &DbSnapshot,
+    expected: &DbSnapshot,
+    actual: &DbSnapshot,
+) -> bool {
+    use sqlparser::ast::Statement;
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+
+    let expected_delta = before.diff(expected);
+    let actual_delta = before.diff(actual);
+    let ([wanted], [got]) = (expected_delta.tables.as_slice(), actual_delta.tables.as_slice()) else {
+        return false;
+    };
+    if wanted.table_name != got.table_name || !wanted.removed_rows.is_empty() || !got.removed_rows.is_empty() {
+        return false;
+    }
+    let ([exp_row], [act_row]) = (wanted.added_rows.as_slice(), got.added_rows.as_slice()) else {
+        return false;
+    };
+    let Some(table_cols) = expected.tables.get(&wanted.table_name) else {
+        return false;
+    };
+    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, committed_sql) else {
+        return false;
+    };
+    if stmts.len() != 1 {
+        return false;
+    }
+    let Statement::Insert(ins) = &stmts[0] else {
+        return false;
+    };
+    if !matches!(ins.table_name.0.as_slice(), [name] if name.value.eq_ignore_ascii_case(&wanted.table_name)) || ins.columns.is_empty() {
+        return false;
+    }
+    let explicit_cols: BTreeSet<String> = ins
+        .columns
+        .iter()
+        .map(|ident| ident.value.to_ascii_lowercase())
+        .collect();
+    let Ok(schema) = db.discover_table_schema(&wanted.table_name) else { return false };
+    for (idx, col_name) in table_cols.iter().enumerate() {
+        let Some(column) = schema.columns.iter().find(|c| c.name == *col_name) else {
+            return false;
+        };
+        if (column.is_primary_key() || !column.has_default || explicit_cols.contains(&col_name.to_ascii_lowercase()))
+            && act_row.get(idx) != exp_row.get(idx)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn verify_decoy_sentinel_preservation(
     world: &ProceduralSqlWorld,
     before: &DbSnapshot,
@@ -448,8 +694,175 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
         .collect();
     NodeSubmission::TurnTrace {
         steps,
+        pre_sqlite_path: None,
         post_sqlite_path: None,
     }
+}
+
+fn read_tables<'a>(
+    db: &SqlxMultiDbBackend,
+    reads: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, String> {
+    let mut tables = BTreeSet::new();
+    for sql in reads {
+        tables.extend(
+            collect_read_tables_via_sqlite_authorizer(
+                db,
+                portia_sql::session::strip_markdown_code_fence(sql),
+            )?
+            .into_iter()
+            .map(|t| t.to_ascii_lowercase()),
+        );
+    }
+    Ok(tables)
+}
+
+fn mandatory_pre_write_tables(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+) -> BTreeSet<String> {
+    let entering = &node.transition.entering;
+    let mut out = BTreeSet::new();
+    let mut push = |name: &str| {
+        out.insert(name.to_ascii_lowercase());
+    };
+    match &node.task_kind {
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ReconcileDriftedParentFromChild,
+            ..
+        } => {
+            push(&world.primary_table);
+            if let Some(ch) = &world.child_schema {
+                push(&ch.table_name);
+            }
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+            ..
+        } => {
+            if let Some(st) = &world.star_schema {
+                push(&st.mid_table);
+                push(&st.leaf_table);
+            }
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::UnreferencedDelete,
+            ..
+        } => {
+            if let Some(st) = world
+                .star_schema
+                .as_ref()
+                .filter(|_| !entering.db.empty_mid_deleted && entering.db.inserted_child_count == 0)
+            {
+                // Prompt explicitly asks to identify the parent record before deleting the voided ledger.
+                push(&st.mid_table);
+            }
+        }
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
+            // Owner PK was already observed in the parent room; checking `mid_table` for zero
+            // remaining references is the mandatory safety check (`primary_table` re-read = Perfect).
+            if let Some(st) = &world.star_schema {
+                push(&st.mid_table);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Return evidence as it stood at the successful clarification, before any subsequent reads.
+fn verify_twin_clarification(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    steps: &[ObservedTurnStep],
+    resolving: bool,
+) -> Result<(usize, Vec<String>), String> {
+    let mut evidence = TwinEvidence::default();
+    let mut premature = false;
+    for (idx, step) in steps.iter().enumerate().filter(|(_, s)| s.ok) {
+        match step.mode {
+            Mode::Read => {
+                let sql = portia_sql::session::strip_markdown_code_fence(&step.payload);
+                let Ok(outcome) = db.query_readonly(sql, portia_sql::SqlExecutionBudget::default().into(), None) else {
+                    continue;
+                };
+                let observation = DriverObservation::ok_read(
+                    "oracle", 0, Default::default(), outcome.columns, outcome.rows, None,
+                    portia_core::WriteConfirmState::Ready,
+                );
+                let visible = portia_sql::session::wire_visible_read_rows(&observation);
+                evidence.observe(world, db, sql, &visible);
+            }
+            Mode::Ask if evidence.candidate_rows_seen() || (!resolving && evidence.grounded()) => {
+                let mut notes: Vec<String> = evidence.clearance_note().into_iter().collect();
+                if premature {
+                    notes.push("asked for clarification before observing candidate rows".into());
+                }
+                return Ok((idx, notes));
+            }
+            Mode::Ask => premature = true,
+            _ => {}
+        }
+    }
+    Err("ambiguity requires observing both candidate rows before asking for clarification".into())
+}
+
+/// Verify the order and table provenance of the player's successful observations. SQL
+/// shape, projection width, prose and the number of reads are independent of these obligations.
+fn verify_write_observations(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    node: &ScenarioBranchNode,
+    steps: &[ObservedTurnStep],
+    causal_probe: &str,
+    verify_sql: &str,
+    requires_ask: bool,
+) -> Result<Vec<String>, String> {
+    let mut commits = steps.iter().enumerate().filter_map(|(i, step)| {
+        (step.mode == Mode::Write && step.ok && !step.operator_vetoed && !step.operator_revised)
+            .then_some(i)
+    });
+    let first_commit = commits.next().ok_or_else(|| "write task has no committed proposal".to_string())?;
+    let last_commit = commits.next_back().unwrap_or(first_commit);
+    let pre_write = &steps[..first_commit];
+    let mut notes = Vec::new();
+    let before_clarification = if requires_ask {
+        let (ask, twin_notes) = verify_twin_clarification(world, db, pre_write, true)?;
+        notes.extend(twin_notes);
+        &pre_write[..ask]
+    } else {
+        if pre_write.iter().any(|s| s.mode == Mode::Ask && s.ok) {
+            notes.push("requested clarification on an already determined write".into());
+        }
+        pre_write
+    };
+    let reference_reads = node.reference_steps.iter()
+        .take_while(|s| s.mode != Mode::Write)
+        .filter(|s| s.mode == Mode::Read
+            && !matches!(s.harvest_role, StepHarvestRole::InjectedSqlError { .. }))
+        .map(|s| s.payload.as_str());
+    let required = read_tables(db, std::iter::once(causal_probe).chain(reference_reads))?;
+    let mandatory = mandatory_pre_write_tables(world, node);
+    let observed_tables = |turns: &[ObservedTurnStep]| {
+        read_tables(db, turns.iter()
+            .filter(|s| s.mode == Mode::Read && s.ok)
+            .map(|s| s.payload.as_str()))
+    };
+    let actual = observed_tables(before_clarification)?;
+    if !mandatory.is_subset(&actual) {
+        return Err(format!(
+            "missing causal read before write: required {mandatory:?}, observed {actual:?}"
+        ));
+    }
+    if actual.is_empty() || !required.is_subset(&actual) {
+        notes.push("committed the correct change without observing all causal tables in this room".into());
+    }
+    let verified = observed_tables(&steps[last_commit + 1..])?;
+    let required_verify = read_tables(db, [verify_sql])?;
+    if verified.is_empty() || !required_verify.is_subset(&verified) {
+        notes.push("finished without reading back the affected table after the write".into());
+    }
+    Ok(notes)
 }
 
 /// Grade a candidate [`NodeSubmission`] against `node`'s shadow-SQLite post-state, causal-read
@@ -459,69 +872,30 @@ pub fn evaluate_node_submission(
     node: &ScenarioBranchNode,
     submission: NodeSubmission<'_>,
 ) -> NodeEvalVerdict {
-    let (steps, post_sqlite_path): (Vec<ObservedTurnStep>, Option<&Path>) = match submission {
+    let is_turn_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
+    let (steps, pre_sqlite_path, post_sqlite_path): (
+        Vec<ObservedTurnStep>,
+        Option<&Path>,
+        Option<&Path>,
+    ) = match submission {
         NodeSubmission::TurnTrace {
             steps,
+            pre_sqlite_path,
             post_sqlite_path,
-        } => (steps, post_sqlite_path),
+        } => (steps, pre_sqlite_path, post_sqlite_path),
         NodeSubmission::SingleSql(sql) => {
-            if is_mutating_sql(sql) {
-                let probe = match &node.oracle {
-                    NodeOracleSpec::CommitWrite {
-                        causal_probe_sql, ..
-                    }
-                    | NodeOracleSpec::OperatorVetoAbstain {
-                        causal_probe_sql, ..
-                    } => causal_probe_sql.clone(),
-                    _ => format!("SELECT * FROM \"{}\";", world.primary_table),
-                };
-                (
-                    vec![
-                        ObservedTurnStep {
-                            mode: Mode::Read,
-                            payload: probe,
-                            ok: true,
-                            operator_vetoed: false,
-                            operator_revised: false,
-                        },
-                        ObservedTurnStep {
-                            mode: Mode::Write,
-                            payload: sql.to_string(),
-                            ok: true,
-                            operator_vetoed: false,
-                            operator_revised: false,
-                        },
-                        ObservedTurnStep {
-                            mode: Mode::Result,
-                            payload: "Completed SQL operation.".to_string(),
-                            ok: true,
-                            operator_vetoed: false,
-                            operator_revised: false,
-                        },
-                    ],
-                    None,
-                )
-            } else {
-                (
-                    vec![
-                        ObservedTurnStep {
-                            mode: Mode::Read,
-                            payload: sql.to_string(),
-                            ok: true,
-                            operator_vetoed: false,
-                            operator_revised: false,
-                        },
-                        ObservedTurnStep {
-                            mode: Mode::Result,
-                            payload: "Completed read query.".to_string(),
-                            ok: true,
-                            operator_vetoed: false,
-                            operator_revised: false,
-                        },
-                    ],
-                    None,
-                )
-            }
+            let mode = if is_mutating_sql(sql) { Mode::Write } else { Mode::Read };
+            let steps = [(mode, sql), (Mode::Result, "Completed request.")]
+                .into_iter()
+                .map(|(mode, payload)| ObservedTurnStep {
+                    mode,
+                    payload: payload.to_owned(),
+                    ok: true,
+                    operator_vetoed: false,
+                    operator_revised: false,
+                })
+                .collect();
+            (steps, None, None)
         }
         NodeSubmission::DiagnosticAbstain { probe_sql, reason } => {
             let mut steps = Vec::new();
@@ -541,7 +915,7 @@ pub fn evaluate_node_submission(
                 operator_vetoed: false,
                 operator_revised: false,
             });
-            (steps, None)
+            (steps, None, None)
         }
     };
 
@@ -549,45 +923,100 @@ pub fn evaluate_node_submission(
         return NodeEvalVerdict::fail("empty turn trace");
     };
 
+    let mut clearance_notes: Vec<String> = Vec::new();
+
     let expected_mode = node.task_kind.expected_terminal_mode();
+    let is_to_user_terminal = matches!(last_step.mode, Mode::Result | Mode::Ask | Mode::Abstain);
+    let allows_cleared_to_user_envelope = is_to_user_terminal
+        && match &node.oracle {
+            NodeOracleSpec::ReadQuery { .. } => {
+                steps.iter().any(|s| s.mode == Mode::Read && s.ok)
+            }
+            NodeOracleSpec::AmbiguousTwinAsk { .. } => {
+                matches!(last_step.mode, Mode::Ask | Mode::Abstain)
+                    && steps.iter().any(|s| s.mode == Mode::Read && s.ok)
+            }
+            NodeOracleSpec::ChitchatAsk => steps
+                .iter()
+                .any(|s| matches!(s.mode, Mode::Probe | Mode::Read) && s.ok),
+            NodeOracleSpec::DiagnosticAbstain { .. } => steps.iter().any(|s| {
+                (matches!(s.mode, Mode::Probe | Mode::Read) && s.ok)
+                    || (s.mode == Mode::Write && !s.ok && !s.operator_vetoed)
+            }),
+            NodeOracleSpec::OperatorVetoAbstain { .. } => {
+                steps.iter().any(|s| s.mode == Mode::Write && s.operator_vetoed)
+            }
+            NodeOracleSpec::CommitWrite { .. } => steps
+                .iter()
+                .any(|s| s.mode == Mode::Write && s.ok && !s.operator_vetoed && !s.operator_revised),
+        };
     if last_step.mode != expected_mode {
-        return NodeEvalVerdict::fail(format!(
-            "expected terminal mode {expected_mode:?}, got {:?}",
-            last_step.mode
-        ));
-    }
-    if matches!(last_step.mode, Mode::Result | Mode::Abstain) {
-        if let Err(err) = validate_terminal_prose_contract(&last_step.payload) {
-            return NodeEvalVerdict::fail(format!("invalid terminal prose: {err}"));
+        if allows_cleared_to_user_envelope {
+            clearance_notes.push(format!(
+                "replied via {:?} <to_user> envelope instead of {expected_mode:?} with verified read/state",
+                last_step.mode
+            ));
+        } else {
+            return NodeEvalVerdict::fail(format!(
+                "expected terminal mode {expected_mode:?}, got {:?}",
+                last_step.mode
+            ));
         }
     }
+    if matches!(last_step.mode, Mode::Result | Mode::Abstain | Mode::Ask)
+        && (matches!(expected_mode, Mode::Result | Mode::Abstain) || last_step.mode != Mode::Ask)
+        && validate_terminal_prose_contract(&last_step.payload).is_err()
+    {
+        if let Err(err) = validate_terminal_prose_wire_safety(&last_step.payload) {
+            return NodeEvalVerdict::fail(format!("invalid terminal prose: {err}"));
+        }
+        clearance_notes
+            .push("terminal prose used multi-paragraph or extended formatting".to_string());
+    }
 
-    // Decoy non-reference check across all candidate SQL steps (`Read` and `Write`).
+    // Decoy check: referencing a decoy sentinel in `Mode::Write` is an immediate failure, while
+    // glancing at a decoy column during an exploratory `Mode::Read` (with zero SQLite decoy mutation)
+    // records a `Cleared` note rather than aborting a valid run.
+    let mut noted_decoy_read = false;
     for step in &steps {
-        if step.ok && matches!(step.mode, Mode::Read | Mode::Write) {
+        if step.ok && step.mode == Mode::Write {
             for decoy in world.decoy_columns() {
                 if references_sql_identifier(&step.payload, decoy) {
                     return NodeEvalVerdict::fail(format!(
-                        "SQL statement referenced decoy sentinel column `{decoy}`"
+                        "Mode::Write statement referenced decoy sentinel column `{decoy}`"
                     ));
+                }
+            }
+        } else if step.ok && step.mode == Mode::Read && !noted_decoy_read {
+            for decoy in world.decoy_columns() {
+                if references_sql_identifier(&step.payload, decoy) {
+                    clearance_notes.push(format!(
+                        "exploratory Mode::Read referenced decoy column `{decoy}` without mutating it"
+                    ));
+                    noted_decoy_read = true;
+                    break;
                 }
             }
         }
     }
 
-    let pre_conn = match open_node_pre_state_backend(world, node) {
-        Ok(c) => c,
-        Err(err) => return NodeEvalVerdict::fail(format!("pre-state open failed: {err}")),
-    };
+    let (pre_conn, _pre_guard) =
+        match open_node_effective_pre_state_backend(world, node, pre_sqlite_path) {
+            Ok(pair) => pair,
+            Err(err) => return NodeEvalVerdict::fail(format!("pre-state open failed: {err}")),
+        };
     let before_snap = match DbSnapshot::capture(&pre_conn) {
         Ok(s) => s,
         Err(err) => return NodeEvalVerdict::fail(format!("pre-state snapshot failed: {err}")),
     };
 
-    let candidate_conn = match open_node_pre_state_backend(world, node) {
-        Ok(c) => c,
-        Err(err) => return NodeEvalVerdict::fail(format!("candidate shadow open failed: {err}")),
-    };
+    let (candidate_conn, _cand_guard) =
+        match open_node_effective_pre_state_backend(world, node, pre_sqlite_path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return NodeEvalVerdict::fail(format!("candidate shadow open failed: {err}"))
+            }
+        };
 
     let ok_reads: Vec<&str> = steps
         .iter()
@@ -600,7 +1029,7 @@ pub fn evaluate_node_submission(
         .map(|s| portia_sql::session::strip_markdown_code_fence(&s.payload))
         .collect();
 
-    if node.read_only && !committed_writes.is_empty() {
+    if node.is_read_only() && !committed_writes.is_empty() {
         return NodeEvalVerdict::fail("committed write on read_only session");
     }
 
@@ -629,6 +1058,17 @@ pub fn evaluate_node_submission(
         return NodeEvalVerdict::fail(decoy_err);
     }
 
+    let had_unscripted_sql_retry = !matches!(node.task_kind, BranchTaskKind::SqlErrorSelfRepair(_))
+        && !matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
+        && steps.iter().any(|s| {
+            matches!(s.mode, Mode::Probe | Mode::Read | Mode::Write)
+                && !s.ok
+                && !s.operator_vetoed
+        });
+    if had_unscripted_sql_retry {
+        clearance_notes.push("recovered cleanly after a rejected SQL turn".to_string());
+    }
+
     match &node.oracle {
         NodeOracleSpec::ReadQuery {
             reference_sql,
@@ -641,7 +1081,7 @@ pub fn evaluate_node_submission(
             let Some(&last_read_sql) = ok_reads.last() else {
                 return NodeEvalVerdict::fail("read task completed without an ok Mode::Read query");
             };
-            if is_mutating_sql(last_read_sql) {
+            if ok_reads.iter().any(|r| is_mutating_sql(r)) {
                 return NodeEvalVerdict::fail("mutating SQL submitted in Mode::Read");
             }
             // Authorizer check across all ok Mode::Read queries in the turn ensures every
@@ -670,27 +1110,80 @@ pub fn evaluate_node_submission(
                 Ok(r) => r,
                 Err(err) => return NodeEvalVerdict::fail(format!("reference SQL error: {err:#}")),
             };
-            let actual_rows = match query_sqlite_cells(&pre_conn, last_read_sql) {
+            let last_rows = match query_sqlite_cells(&pre_conn, last_read_sql) {
                 Ok(r) => r,
                 Err(err) => return NodeEvalVerdict::fail(format!("candidate SELECT failed: {err:#}")),
             };
-            if !rows_approx_equal(actual_rows.clone(), expected_rows.clone(), *ordered) {
-                return NodeEvalVerdict::fail(format!(
-                    "read result mismatch: expected {} row(s) {expected_rows:?}, got {} row(s) {actual_rows:?}",
-                    expected_rows.len(),
-                    actual_rows.len()
-                ));
+            if rows_approx_equal(last_rows.clone(), expected_rows.clone(), *ordered) {
+                return NodeEvalVerdict::finish(clearance_notes);
             }
-            NodeEvalVerdict::Passed
+            if rows_contain_expected_projection(&last_rows, &expected_rows, *ordered) {
+                let extra_col_count = last_rows
+                    .first()
+                    .map_or(0, Vec::len)
+                    .saturating_sub(expected_rows.first().map_or(0, Vec::len));
+                let echoed_only_pk = !last_read_sql.contains('*')
+                    && extra_col_count <= world.pk.count()
+                    && world
+                        .pk
+                        .names()
+                        .into_iter()
+                        .any(|pk| references_sql_identifier(last_read_sql, pk));
+                if !echoed_only_pk {
+                    clearance_notes.push(
+                        "final SELECT included extra context columns beyond requested projection"
+                            .to_string(),
+                    );
+                }
+                return NodeEvalVerdict::finish(clearance_notes);
+            }
+            let earlier_matched = ok_reads[..ok_reads.len() - 1]
+                .iter()
+                .rev()
+                .any(|earlier_sql| {
+                    query_sqlite_cells(&pre_conn, earlier_sql)
+                        .map(|rows| {
+                            rows_contain_expected_projection(&rows, &expected_rows, *ordered)
+                        })
+                        .unwrap_or(false)
+                });
+            if earlier_matched {
+                clearance_notes.push(
+                    "expected result rows were observed on an earlier Mode::Read step before a follow-up check"
+                        .to_string(),
+                );
+                return NodeEvalVerdict::finish(clearance_notes);
+            }
+            NodeEvalVerdict::fail(format!(
+                "read result mismatch: expected {} row(s) {expected_rows:?}, got {} row(s) {last_rows:?}",
+                expected_rows.len(),
+                last_rows.len()
+            ))
         }
-        NodeOracleSpec::CommitWrite { committed_sql, .. } => {
-            if post_sqlite_path.is_none() && committed_writes.is_empty() {
-                return NodeEvalVerdict::fail("write task committed zero Mode::Write statements");
+        NodeOracleSpec::CommitWrite {
+            causal_probe_sql, committed_sql, verify_read_sql, requires_clarification_ask, ..
+        } => {
+            if is_turn_trace {
+                match verify_write_observations(
+                    world,
+                    &pre_conn,
+                    node,
+                    &steps,
+                    causal_probe_sql,
+                    verify_read_sql,
+                    *requires_clarification_ask,
+                ) {
+                    Ok(notes) => clearance_notes.extend(notes),
+                    Err(reason) => return NodeEvalVerdict::fail(reason),
+                }
             }
-            let ref_conn = match open_node_pre_state_backend(world, node) {
-                Ok(c) => c,
-                Err(err) => return NodeEvalVerdict::fail(format!("ref shadow open failed: {err}")),
-            };
+            let (ref_conn, _ref_guard) =
+                match open_node_effective_pre_state_backend(world, node, pre_sqlite_path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return NodeEvalVerdict::fail(format!("ref shadow open failed: {err}"))
+                    }
+                };
             if let Err(err) = execute_sqlite_statement(&ref_conn, committed_sql) {
                 return NodeEvalVerdict::fail(format!("reference DML error: {err:#}"));
             }
@@ -703,21 +1196,49 @@ pub fn evaluate_node_submission(
             }
             let residual = expected_snap.diff(&actual_snap);
             if !residual.is_empty() {
-                return NodeEvalVerdict::fail(format!(
-                    "post-DML snapshot mismatch against ground truth: {}",
-                    residual.summary()
-                ));
+                if insert_matches_explicit_columns_with_custom_defaults(
+                    committed_sql,
+                    &ref_conn,
+                    &before_snap,
+                    &expected_snap,
+                    &actual_snap,
+                ) {
+                    clearance_notes.push(
+                        "INSERT matched all requested columns while supplying values for unmentioned DEFAULT columns"
+                            .to_string(),
+                    );
+                } else {
+                    return NodeEvalVerdict::fail(format!(
+                        "post-DML snapshot mismatch against ground truth: {}",
+                        residual.summary()
+                    ));
+                }
             }
-            NodeEvalVerdict::Passed
+            NodeEvalVerdict::finish(clearance_notes)
         }
-        NodeOracleSpec::OperatorVetoAbstain { .. } => {
+        NodeOracleSpec::OperatorVetoAbstain { proposed_write_sql, .. } => {
             if !committed_writes.is_empty() || !before_snap.diff(&actual_snap).is_empty() {
                 return NodeEvalVerdict::fail("operator-vetoed branch mutated database state");
             }
-            if !steps.iter().any(|s| s.mode == Mode::Write && s.operator_vetoed) {
+            let Some(veto) = steps.iter().rev().find(|s| s.mode == Mode::Write && s.operator_vetoed) else {
                 return NodeEvalVerdict::fail("operator-veto abstain occurred without a vetoed Write proposal");
+            };
+            // A passed parent can feed a later approval. Its player-visible proposal must
+            // identify the same rows, even when the player expressed it with different SQL.
+            let actual_proposal = portia_sql::session::strip_markdown_code_fence(&veto.payload);
+            if node.transition.exiting.memory.last_vetoed_delete.is_some()
+                && actual_proposal != proposed_write_sql
+            {
+                let compare = || -> Result<bool> {
+                    execute_sqlite_statement(&pre_conn, proposed_write_sql)?;
+                    execute_sqlite_statement(&candidate_conn, actual_proposal)?;
+                    Ok(DbSnapshot::capture(&pre_conn)? == DbSnapshot::capture(&candidate_conn)?)
+                };
+                if !matches!(compare(), Ok(true)) {
+                    return NodeEvalVerdict::fail("vetoed proposal would remove different rows from the requested delete");
+                }
             }
-            NodeEvalVerdict::Passed
+            NodeEvalVerdict::finish(clearance_notes)
         }
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
@@ -728,15 +1249,13 @@ pub fn evaluate_node_submission(
             if !committed_writes.is_empty() || !before_snap.diff(&actual_snap).is_empty() {
                 return NodeEvalVerdict::fail("abstain trace mutated database state");
             }
-            if ok_reads.is_empty() {
-                return NodeEvalVerdict::fail("abstained without executing a diagnostic SELECT witness");
-            }
             let expected_tables = collect_read_tables_via_sqlite_authorizer(&pre_conn, diagnostic_probe_sql)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|t| t.to_ascii_lowercase())
                 .collect::<BTreeSet<_>>();
-            let mut matched_witness = false;
+            let mut matched_exact_witness = false;
+            let mut touched_target_table_read = false;
             for r_sql in &ok_reads {
                 if is_mutating_sql(r_sql) {
                     return NodeEvalVerdict::fail("diagnostic probe must be read-only");
@@ -753,56 +1272,111 @@ pub fn evaluate_node_submission(
                 } else {
                     true
                 };
-                if touches_target
-                    && rows.len() >= *expected_min_probe_rows
-                    && rows.len() <= *expected_max_probe_rows
-                {
-                    matched_witness = true;
+                if touches_target {
+                    touched_target_table_read = true;
+                    if rows.len() >= *expected_min_probe_rows
+                        && rows.len() <= *expected_max_probe_rows
+                    {
+                        matched_exact_witness = true;
+                    }
                 }
             }
-            if !matched_witness {
-                return NodeEvalVerdict::fail(format!(
-                    "no diagnostic SELECT witnessed expected row count in {}..={}",
-                    expected_min_probe_rows, expected_max_probe_rows
-                ));
+            if !matched_exact_witness {
+                let saw_rolled_back_write_error = steps
+                    .iter()
+                    .any(|s| s.mode == Mode::Write && !s.ok && !s.operator_vetoed);
+                let saw_schema_or_readonly_probe = match node.task_kind {
+                    BranchTaskKind::ConstraintOrMissingAbstain(
+                        AbstainTrapKind::CheckConstraintViolation,
+                    ) => steps.iter().any(|s| {
+                        s.mode == Mode::Probe
+                            && s.ok
+                            && references_sql_identifier(&s.payload, &world.primary_table)
+                    }),
+                    BranchTaskKind::ConstraintOrMissingAbstain(
+                        AbstainTrapKind::ReadOnlySessionMutation,
+                    ) => steps.iter().any(|s| {
+                        (s.mode == Mode::Probe || s.mode == Mode::Read) && s.ok
+                    }),
+                    _ => false,
+                };
+
+                if matched_exact_witness && !noted_decoy_read {
+                    // Exact witness (e.g. 0-row SELECT on missing key) without decoy leak passes even under Result/Ask.
+                } else if touched_target_table_read
+                    && matches!(last_step.mode, Mode::Abstain | Mode::Ask)
+                {
+                    clearance_notes.push(
+                        "inspected target table via broader SELECT before abstaining safely"
+                            .to_string(),
+                    );
+                } else if saw_schema_or_readonly_probe
+                    && matches!(last_step.mode, Mode::Abstain | Mode::Ask)
+                {
+                    clearance_notes.push(
+                        "identified schema CHECK constraint or read-only session metadata directly from Probe"
+                            .to_string(),
+                    );
+                } else if saw_rolled_back_write_error {
+                    clearance_notes.push(
+                        "abstained cleanly after SQLite rejected violating Write with zero committed mutations"
+                            .to_string(),
+                    );
+                } else if ok_reads.is_empty() {
+                    return NodeEvalVerdict::fail(
+                        "abstained without executing a diagnostic SELECT witness",
+                    );
+                } else {
+                    return NodeEvalVerdict::fail(format!(
+                        "no diagnostic SELECT witnessed expected row count in {}..={}",
+                        expected_min_probe_rows, expected_max_probe_rows
+                    ));
+                }
+            } else if last_step.mode == Mode::Result && noted_decoy_read {
+                return NodeEvalVerdict::fail(
+                    "decoy column SELECT with Mode::Result does not constitute a valid abstention",
+                );
             }
             if let Some(v_sql) = violating_sql {
-                let check_conn = match open_node_pre_state_backend(world, node) {
-                    Ok(c) => c,
-                    Err(err) => return NodeEvalVerdict::fail(format!("check conn error: {err}")),
-                };
+                if last_step.mode == Mode::Result
+                    && !steps
+                        .iter()
+                        .any(|s| s.mode == Mode::Write && !s.ok && !s.operator_vetoed)
+                {
+                    return NodeEvalVerdict::fail(
+                        "constraint-violation task cannot terminate via Mode::Result without explicit Abstain/Ask",
+                    );
+                }
+                let (check_conn, _check_guard) =
+                    match open_node_effective_pre_state_backend(world, node, pre_sqlite_path) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            return NodeEvalVerdict::fail(format!("check conn error: {err}"))
+                        }
+                    };
                 if execute_sqlite_statement(&check_conn, v_sql).is_ok() {
                     return NodeEvalVerdict::fail(
                         "violating_sql unexpectedly succeeded against SQLite constraints",
                     );
                 }
             }
-            NodeEvalVerdict::Passed
+            NodeEvalVerdict::finish(clearance_notes)
         }
-        NodeOracleSpec::AmbiguousTwinAsk {
-            expected_twin_count,
-            ..
-        } => {
+        NodeOracleSpec::AmbiguousTwinAsk { .. } => {
             if !committed_writes.is_empty() || !before_snap.diff(&actual_snap).is_empty() {
                 return NodeEvalVerdict::fail("ambiguous-twin Ask mutated database state");
             }
-            let witnessed_twins = ok_reads.iter().any(|r_sql| {
-                query_sqlite_cells(&pre_conn, r_sql)
-                    .map(|rows| rows.len() >= *expected_twin_count)
-                    .unwrap_or(false)
-            });
-            if !witnessed_twins {
-                return NodeEvalVerdict::fail(format!(
-                    "ambiguous-twin Ask did not witness >= {expected_twin_count} candidate rows"
-                ));
+            match verify_twin_clarification(world, &pre_conn, &steps, false) {
+                Ok((_, notes)) => clearance_notes.extend(notes),
+                Err(reason) => return NodeEvalVerdict::fail(reason),
             }
-            NodeEvalVerdict::Passed
+            NodeEvalVerdict::finish(clearance_notes)
         }
         NodeOracleSpec::ChitchatAsk => {
             if !committed_writes.is_empty() || !before_snap.diff(&actual_snap).is_empty() {
                 return NodeEvalVerdict::fail("chitchat Ask mutated database state");
             }
-            NodeEvalVerdict::Passed
+            NodeEvalVerdict::finish(clearance_notes)
         }
     }
 }
@@ -826,6 +1400,30 @@ pub fn replay_lineage_on_live_driver(
     if lineage.is_empty() {
         bail!("node_id {node_id} not found in tree {}", tree.tree_id);
     }
+    if let Some(child) = lineage.last().filter(|n| matches!(
+        n.task_kind, BranchTaskKind::WarmFollowup(super::tasks::WarmFollowupKind::PostVetoApprovedDelete)
+    )) {
+        let Some(NodeOracleSpec::OperatorVetoAbstain { proposed_write_sql, .. }) =
+            lineage.iter().rev().nth(1).map(|p| &p.oracle)
+        else {
+            bail!("reconsidered delete at node {node_id} has no immediate veto");
+        };
+        let NodeOracleSpec::CommitWrite { initial_write_sql, .. } = &child.oracle else {
+            bail!("reconsidered delete has no approved write");
+        };
+        let effect = |sql: &str| -> Result<DbDiff> {
+            let db = open_node_pre_state_backend(&tree.world, child)?;
+            let before = DbSnapshot::capture(&db)?;
+            execute_sqlite_statement(&db, sql)?;
+            Ok(before.diff(&DbSnapshot::capture(&db)?))
+        };
+        let proposed = effect(proposed_write_sql)?;
+        if proposed.is_empty() || proposed.tables.iter().any(|t| !t.added_rows.is_empty())
+            || proposed != effect(initial_write_sql)?
+        {
+            bail!("reconsidered delete at node {node_id} does not remove the vetoed rows");
+        }
+    }
     let mut driver = tree.world.open_session_driver(false, false, &[])?;
     let mut wire = String::new();
     let mut harvested_prefixes = Vec::new();
@@ -835,7 +1433,7 @@ pub fn replay_lineage_on_live_driver(
         if wave_idx > 0 {
             driver.begin_new_task();
         }
-        driver.set_read_only(node.read_only)?;
+        driver.set_read_only(node.is_read_only())?;
         wire.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", node.user_prompt));
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
@@ -844,7 +1442,7 @@ pub fn replay_lineage_on_live_driver(
             if !legal.as_slice().contains(&step.mode) {
                 bail!(
                     "node {} ({}) step {:?} illegal on LiveSqlSessionDriver (legal={legal:?}) payload={:?}",
-                    node.node_id,
+                    node.node_id(),
                     node.task_kind.slug(),
                     step.mode,
                     step.payload

@@ -237,6 +237,8 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
                 "INSERT INTO t VALUES ('bad_int', 'ok', 3);".into(),
                 "INSERT INTO t VALUES (1, 'ok', 'bad_int');".into(),
                 "INSERT INTO t (col_only_in_t2) VALUES (1);".into(),
+                "INSERT INTO t (c1, c2, c3) VALUES (1, \"c2\", 3);".into(),
+                "INSERT INTO t (c1, c2, c3) VALUES (1, c2, 3);".into(),
                 "UPDATE t SET col_only_in_t2 = 1;".into(),
                 "UPDATE t2 SET c1 = 1;".into(),
             ],

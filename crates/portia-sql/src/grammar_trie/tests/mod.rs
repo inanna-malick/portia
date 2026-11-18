@@ -4,11 +4,9 @@ mod ast_validate;
 mod epistemic_cartridge_suite;
 mod epistemic_totality_and_seal;
 mod introspect_and_clauses;
-mod keywords_and_dialects;
-mod llguidance_batch_fuzzer;
+mod portable_lark;
 mod proptest_cartridge;
 mod typed_numeric;
-mod views_and_portable_lark;
 
 use std::sync::OnceLock;
 

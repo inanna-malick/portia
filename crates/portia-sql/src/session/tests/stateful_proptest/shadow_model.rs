@@ -86,6 +86,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) task_probes_executed: u64,
     pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
+    pub(super) task_write_rolled_back: bool,
     pub(super) db_version: u64,
     pub(super) notes_rows: BTreeMap<i64, String>,
     pub(super) next_note_id: i64,
@@ -104,6 +105,7 @@ impl Default for ShadowSqliteEpistemicModel {
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,
+            task_write_rolled_back: false,
             db_version: 0,
             notes_rows,
             next_note_id: 2,
@@ -137,13 +139,15 @@ impl ShadowSqliteEpistemicModel {
             .all(|t| self.probed_tables.contains(&TableName::from(*t)));
         let any_probed = !self.probed_tables.is_empty();
         let data_observed = self.task_reads_executed > 0 || self.task_write_executed;
-        let task_start = self.task_probes_executed == 0 && !data_observed;
+        let write_rolled_back = !data_observed && self.task_write_rolled_back;
+        let task_start = self.task_probes_executed == 0 && !data_observed && !write_rolled_back;
         // Even after OperatorVetoed, Probe and Read remain legal!
         let probe_ok = !self.catalog_discovered || !all_probed;
-        let ask_ok = !self.operator_vetoed && (task_start || data_observed);
+        let ask_ok = !self.operator_vetoed && (task_start || data_observed || write_rolled_back);
         let write_ok = any_probed && !self.read_only && !self.operator_vetoed;
         let result_ok = any_probed && data_observed && !self.operator_vetoed;
-        let abstain_ok = self.operator_vetoed || self.read_only || task_start || data_observed;
+        let abstain_ok =
+            self.operator_vetoed || self.read_only || data_observed || write_rolled_back;
 
         let mut modes = Vec::with_capacity(6);
         if probe_ok {
@@ -172,5 +176,6 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed = 0;
         self.task_reads_executed = 0;
         self.task_write_executed = false;
+        self.task_write_rolled_back = false;
     }
 }

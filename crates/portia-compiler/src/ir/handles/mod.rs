@@ -132,6 +132,14 @@ impl Locus {
         }
     }
 
+    pub(crate) const fn deterministic_wire(id: NonZeroU64) -> Self {
+        Self {
+            id,
+            origin_file: "<scale_recipe>",
+            origin_line: 0,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn id(self) -> NonZeroU64 {

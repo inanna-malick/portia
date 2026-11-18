@@ -25,6 +25,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                 for task_phase in [
                     TaskEpistemicPhase::TaskStart,
                     TaskEpistemicPhase::Probing,
+                    TaskEpistemicPhase::WriteRolledBack,
                     TaskEpistemicPhase::DataObserved,
                 ] {
                     let (all_tables, catalog) = match discovery {
@@ -59,15 +60,17 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                     let expected_abstain = write_confirm.is_vetoed()
                         || read_only
                         || empty_cat
-                        || task_phase.is_task_start()
-                        || task_phase.has_observed_data();
+                        || task_phase.has_observed_data()
+                        || task_phase.has_rolled_back_write();
                     assert_eq!(
                         modes.contains(&Mode::Abstain),
                         expected_abstain,
                         "Abstain mismatch: {context}"
                     );
                     let expected_ask = !write_confirm.is_vetoed()
-                        && (task_phase.is_task_start() || task_phase.has_observed_data());
+                        && (task_phase.is_task_start()
+                            || task_phase.has_observed_data()
+                            || task_phase.has_rolled_back_write());
                     assert_eq!(
                         modes.contains(&Mode::Ask),
                         expected_ask,
@@ -104,9 +107,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
         }
     }
 
-    assert_eq!(vetoed_count, 24);
+    assert_eq!(vetoed_count, 32);
     assert!(observed_mode_counts.keys().all(|len| *len >= 1));
-    assert_eq!(visited, 48);
+    assert_eq!(visited, 64);
 }
 
 #[test]

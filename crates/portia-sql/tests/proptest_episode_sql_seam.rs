@@ -323,8 +323,9 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     let mut w = QueueWorker::new();
     w.enqueue_turn(Mode::Probe, "Probe.", "DESCRIBE accounts;", false);
     w.enqueue_turn(Mode::Read, "Read 1.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
-    w.enqueue_turn(Mode::Read, "Read 2.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
-    let cfg = EpisodeConfig { max_turns: 5, ..EpisodeConfig::default() };
+    w.enqueue_turn(Mode::Read, "Read 2 (confirm).", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
+    w.enqueue_turn(Mode::Read, "Read 3 (stuck loop).", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
+    let cfg = EpisodeConfig { max_turns: 6, ..EpisodeConfig::default() };
     let mut m = EpisodeMachine::new("Check 101.", cfg.clone());
     let err = m.poll_step(&mut drv, &mut w).unwrap_err();
     let mut receipt = m.summarize_current_outcome(&drv, &w, RunCompletionState::Errored, Some(&err));

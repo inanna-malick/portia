@@ -18,8 +18,12 @@ pub const ACTIVE_SET_MIN_NEG_ROWS: usize = 96;
 pub const ACTIVE_SET_INIT_ON_ROWS: usize = 96;
 const ACTIVE_SET_POS_BATCH_SIZE: usize = 32;
 const ACTIVE_SET_NEG_BATCH_SIZE: usize = 64;
-const ACTIVE_SET_MAX_ROUNDS: usize = 28;
+const ACTIVE_SET_MAX_ROUNDS: usize = 40;
 const INACTIVE_VIOLATION_TOL: f64 = 1e-9;
+/// Off-cursor slack threshold (`x_r^T w <= ceiling - NEG_SLACK_EVICT_MARGIN`) below which an
+/// active halfspace is strictly interior (`lambda_r = 0` by KKT complementary slackness) and may
+/// be evicted when freeing orthonormal-subspace slots for newly violated cuts.
+const NEG_SLACK_EVICT_MARGIN: f64 = 1.0;
 /// Slight band tightening (`0.02`) on active-set cuts so post-`bf16` quantization holds with margin.
 const EXTRA_POS_BAND_PAD: f64 = 0.02;
 
@@ -137,6 +141,10 @@ pub(crate) fn solve_with_exact_active_set(
     // full `d`-space solves have tiny primal dimension so a `640`-row floor prevents Round-1
     // starvation (`64` seed + `28` cuts = `92` was aborting after 1 round at `.max(96)`).
     let max_subspace_rows = ((2 * d) / 3).saturating_sub(q_rank + n_nuis).max(640);
+    // Hard ceiling above `max_subspace_rows` when all retained cuts remain near-binding (`> -1.0`
+    // slack): `solve_single_conic_pass` automatically switches from orthonormal row-space reduction
+    // to exact full `d`-space Clarabel once `cur_total > 2d/3`.
+    let hard_max_active_rows = (d + d / 2).max(max_subspace_rows).max(960);
 
     let get_pos_row = |idx: usize| -> &[f64] {
         if idx < n_base_on {
@@ -206,12 +214,14 @@ pub(crate) fn solve_with_exact_active_set(
         }
 
         let mut max_active_neg_viol = 0.0_f64;
+        let mut active_neg_slacks: Vec<(f64, usize)> = Vec::with_capacity(active_neg.len());
         let mut violated_neg: Vec<(f64, usize)> = Vec::new();
         if let Some((neg_mat, ceiling)) = off_cursor_ceiling {
             for (r, &is_act) in neg_in_active.iter().enumerate() {
                 let viol = dot_f64(neg_mat.row(r), &w_cand) - ceiling;
                 if is_act {
                     max_active_neg_viol = max_active_neg_viol.max(viol);
+                    active_neg_slacks.push((viol, r));
                 } else if viol > INACTIVE_VIOLATION_TOL {
                     violated_neg.push((viol, r));
                 }
@@ -227,11 +237,41 @@ pub(crate) fn solve_with_exact_active_set(
             break;
         }
 
+        let want_pos = ACTIVE_SET_POS_BATCH_SIZE.min(violated_pos.len());
+        let want_neg = ACTIVE_SET_NEG_BATCH_SIZE.min(violated_neg.len());
+        let needed = want_pos + want_neg;
+
+        // Evict strictly interior off-cursor halfspaces (`viol <= -NEG_SLACK_EVICT_MARGIN`, KKT
+        // multiplier `lambda = 0`) whenever new cuts would push `active_pos + active_neg` past
+        // the fast orthonormal row-space ceiling `max_subspace_rows`.
+        if active_pos.len() + active_neg.len() + needed > max_subspace_rows
+            && active_neg_slacks.len() > ACTIVE_SET_NEG_BATCH_SIZE * 2
+        {
+            // Sort most-negative (deepest interior slack) first, keeping at least the tightest half.
+            active_neg_slacks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let min_keep = (active_neg.len() / 2).max(ACTIVE_SET_NEG_BATCH_SIZE * 2);
+            let max_evict = active_neg.len().saturating_sub(min_keep);
+            let target_evict = (active_pos.len() + active_neg.len() + needed)
+                .saturating_sub(max_subspace_rows)
+                .min(max_evict);
+            let mut evicted = 0usize;
+            for &(viol, r) in &active_neg_slacks {
+                if evicted >= target_evict || viol > -NEG_SLACK_EVICT_MARGIN {
+                    break;
+                }
+                neg_in_active[r] = false;
+                evicted += 1;
+            }
+            if evicted > 0 {
+                active_neg.retain(|&r| neg_in_active[r]);
+            }
+        }
+
         let cur_total = active_pos.len() + active_neg.len();
-        if cur_total >= max_subspace_rows {
+        if cur_total >= hard_max_active_rows {
             break;
         }
-        let mut room = max_subspace_rows - cur_total;
+        let mut room = hard_max_active_rows - cur_total;
 
         if !violated_pos.is_empty() && room > 0 {
             violated_pos.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -340,5 +380,64 @@ mod tests {
             "expected max_gn <= {}, got {max_gn}",
             cfg.g_neg_ceiling
         );
+    }
+
+    #[test]
+    fn d1024_eight_thousand_neg_rows_evicts_interior_cuts_without_640_row_bailout() {
+        let d = 1024usize;
+        let mut on_rows = Vec::with_capacity(128);
+        for i in 0..128 {
+            let mut r = vec![0.0_f64; d];
+            r[0] = 4.0;
+            r[16 + (i % 64)] = 1.0;
+            on_rows.push(r);
+        }
+        let mut neg_rows = Vec::with_capacity(8_000);
+        for i in 0..8_000 {
+            let mut r = vec![0.0_f64; d];
+            if i < 7_200 {
+                // Early probe-aligned decoy directions on axes 1..12 that become deep-interior
+                // once axis 0 separates positive from tail support vectors.
+                r[0] = -3.5;
+                r[1 + (i % 12)] = 2.0;
+            } else {
+                // 800 distinct boundary-pushing vectors across axes 100..900 requiring > 8 rounds
+                // while staying strictly feasible inside `trust_radius = 28.0` (`||w|| ~ 17.8`).
+                r[0] = 3.2;
+                r[100 + (i - 7_200)] = -18.0;
+            }
+            neg_rows.push(r);
+        }
+        let on_bf16 = StateMatrix::from_rows("on1024", &on_rows)
+            .unwrap()
+            .quantize_bf16();
+        let off_bf16 = StateMatrix::from_rows("off1024", &neg_rows)
+            .unwrap()
+            .quantize_bf16();
+        let cfg = V2SolverConfig::default();
+        let neg_bound = cfg.g_neg_ceiling - cfg.bf16_neg_pad;
+        let w = solve_conic_linear_vector(
+            "d1024_8k_evict",
+            &on_bf16,
+            &vec![cfg.g_pos_target; 128],
+            &vec![cfg.g_pos_band; 128],
+            Some((&off_bf16, neg_bound)),
+            None,
+            &cfg,
+        )
+        .expect("d=1024 with 8000 neg rows and 800 tail support vectors must converge");
+        let w_q = quantize_slice_bf16_f64(&w);
+        let min_gp = on_bf16
+            .matvec(&w_q)
+            .unwrap()
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let max_gn = off_bf16
+            .matvec(&w_q)
+            .unwrap()
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(min_gp >= cfg.g_pos_target - cfg.g_pos_band - 0.25);
+        assert!(max_gn <= cfg.g_neg_ceiling + 1e-3);
     }
 }

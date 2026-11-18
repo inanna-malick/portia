@@ -2,7 +2,7 @@
 
 use crate::stdio_client::CapturedLayerState;
 use portia_compiler::wire_layer::LayerMap;
-use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
+use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner, PrefillSegmentKind,
     RouteTag,
@@ -87,11 +87,9 @@ impl EpisodeWireSpan {
         span_index: usize,
         turn_mode: Mode,
         span: &PenSpanRecord,
-        bank_policy: &BankResolutionPolicy,
+        requested_bank: CartridgeBank,
         captured_layers: LayerMap<CapturedLayerState>,
     ) -> Self {
-        let requested_bank = span.requested_consumer_bank(turn_mode);
-        let resolved_bank = bank_policy.resolve(requested_bank);
         let inferred_mode = match span.phase {
             RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => None,
             RelayPhase::PostModePrefill
@@ -108,7 +106,7 @@ impl EpisodeWireSpan {
             },
             pen: span.pen,
             requested_bank,
-            resolved_bank,
+            resolved_bank: span.consumer_bank,
             producer_bank: span.producer_bank,
             inferred_mode,
             text: span.text.clone(),

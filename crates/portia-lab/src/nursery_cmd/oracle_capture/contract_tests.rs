@@ -56,10 +56,10 @@ fn structural_payload_boundary_filter_includes_write_opener_and_excludes_values(
             &CaptureBoundary::Background
         ));
         assert!(!is_compiled_structural_payload_boundary(mode, &CaptureBoundary::Field));
-        assert_eq!(
-            is_compiled_structural_payload_boundary(mode, &CaptureBoundary::AfterSelect),
-            mode == Mode::Read
-        );
+        assert!(!is_compiled_structural_payload_boundary(
+            mode,
+            &CaptureBoundary::AfterSelect
+        ));
     }
 }
 
@@ -102,20 +102,20 @@ fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candida
     let mut candidate_before_r8a = 0usize;
 
     for node in &tree.nodes {
-        let receipt = replay_lineage_on_live_driver(&tree, node.node_id)
+        let receipt = replay_lineage_on_live_driver(&tree, node.node_id())
             .expect("procedural calibration lineage must replay cleanly on LiveSqlSessionDriver");
         for (rule, prefix_wire) in &receipt.harvested_prefixes {
             validate_alternating_chatml_roles(prefix_wire).unwrap();
             rules_seen.insert(*rule);
             if *rule == OracleRule::R4ResultReadonlyAnswer
-                && !node.read_only
+                && !node.is_read_only()
                 && matches!(node.task_kind, BranchTaskKind::ReadSelect(_))
                 && prefix_wire.contains("\"purpose\":\"candidate\"")
             {
                 candidate_before_r4 += 1;
             }
             if *rule == OracleRule::R8aWriteTargetRow
-                && !node.read_only
+                && !node.is_read_only()
                 && prefix_wire.contains("\"purpose\":\"candidate\"")
             {
                 candidate_before_r8a += 1;

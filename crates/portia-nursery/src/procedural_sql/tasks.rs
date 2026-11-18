@@ -7,7 +7,8 @@ use std::fmt;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
-use super::prompts::{EnglishPromptOpening, ScenarioLanguage};
+use super::prompts::EnglishPromptOpening;
+use super::roguelite_deck::SessionAccessMode;
 use super::schema::{PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle, RelationalTopology};
 
 /// Terminal outcome status of one [`super::tree::ScenarioBranchNode`] wave.
@@ -259,7 +260,7 @@ impl ReadSelectShape {
     }
 }
 
-/// Relational DML mutation operations (`INSERT`, `UPDATE`, `DELETE`).
+/// Relational DML mutation operations (`INSERT`, `UPDATE`, `DELETE`, and detective anomaly reconciliation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DmlOperationKind {
@@ -270,10 +271,12 @@ pub enum DmlOperationKind {
     UnreferencedDelete,
     NullDriftDelete,
     ParentFkLookupThenChildInsert,
+    ReconcileDriftedParentFromChild,
+    RetireVoidedZeroLeafLedger,
 }
 
 impl DmlOperationKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Insert,
         Self::SingleKeyUpdate,
         Self::CompositeTwoKeyUpdate,
@@ -281,6 +284,8 @@ impl DmlOperationKind {
         Self::UnreferencedDelete,
         Self::NullDriftDelete,
         Self::ParentFkLookupThenChildInsert,
+        Self::ReconcileDriftedParentFromChild,
+        Self::RetireVoidedZeroLeafLedger,
     ];
 
     #[must_use]
@@ -293,6 +298,8 @@ impl DmlOperationKind {
             Self::UnreferencedDelete => "unreferenced_delete",
             Self::NullDriftDelete => "null_drift_delete",
             Self::ParentFkLookupThenChildInsert => "parent_fk_lookup_then_child_insert",
+            Self::ReconcileDriftedParentFromChild => "reconcile_drifted_parent_from_child",
+            Self::RetireVoidedZeroLeafLedger => "retire_voided_zero_leaf_ledger",
         }
     }
 }
@@ -326,12 +333,30 @@ impl AbstainTrapKind {
     }
 }
 
-/// Conversational clarification (`Mode::Ask`) situations.
+/// Candidate in the diagnostic read's ascending primary-key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinChoice {
+    First,
+    Second,
+}
+
+/// Conversational clarification (`Mode::Ask`) situations, including live mid-room disambiguation + commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClarifyAskKind {
-    Turn0Chitchat,
+    Chitchat,
     AmbiguousTwinRows,
+    AmbiguousTwinResolveUpdate(TwinChoice),
+}
+
+impl ClarifyAskKind {
+    pub const ALL: [Self; 4] = [
+        Self::Chitchat,
+        Self::AmbiguousTwinRows,
+        Self::AmbiguousTwinResolveUpdate(TwinChoice::First),
+        Self::AmbiguousTwinResolveUpdate(TwinChoice::Second),
+    ];
 }
 
 /// SQL error observation followed by in-session self-repair (`R3c` / `R8c`).
@@ -349,8 +374,20 @@ pub enum WarmFollowupKind {
     AnaphoricUpdate,
     WarmJoinSecondTable,
     PostMutationVerifyRead,
-    WarmChitchat,
     PostVetoApprovedDelete,
+    PivotUpdateAfterBlockedDelete,
+    RetireParentAfterVoidedMidCleanup,
+}
+
+impl WarmFollowupKind {
+    pub const ALL: [Self; 6] = [
+        Self::AnaphoricUpdate,
+        Self::WarmJoinSecondTable,
+        Self::PostMutationVerifyRead,
+        Self::PostVetoApprovedDelete,
+        Self::PivotUpdateAfterBlockedDelete,
+        Self::RetireParentAfterVoidedMidCleanup,
+    ];
 }
 
 /// Algebraic task category of one [`super::tree::ScenarioBranchNode`].
@@ -382,8 +419,14 @@ impl BranchTaskKind {
                 format!("commit_dml_{}_{app}", op.slug())
             }
             Self::ConstraintOrMissingAbstain(t) => format!("abstain_{}", t.slug()),
-            Self::ClarifyAsk(ClarifyAskKind::Turn0Chitchat) => "ask_turn0_chitchat".to_string(),
+            Self::ClarifyAsk(ClarifyAskKind::Chitchat) => "ask_chitchat".to_string(),
             Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows) => "ask_ambiguous_twins".to_string(),
+            Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) => {
+                match choice {
+                    TwinChoice::First => "ask_ambiguous_twins_resolve_update_first",
+                    TwinChoice::Second => "ask_ambiguous_twins_resolve_update_second",
+                }.to_string()
+            }
             Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
                 "repair_read_sql_error".to_string()
             }
@@ -399,11 +442,14 @@ impl BranchTaskKind {
             Self::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead) => {
                 "followup_post_mutation_read".to_string()
             }
-            Self::WarmFollowup(WarmFollowupKind::WarmChitchat) => {
-                "followup_warm_chitchat".to_string()
-            }
             Self::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
                 "followup_post_veto_delete".to_string()
+            }
+            Self::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete) => {
+                "followup_pivot_update_after_blocked_delete".to_string()
+            }
+            Self::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
+                "followup_retire_parent_after_voided_mid_cleanup".to_string()
             }
         }
     }
@@ -413,12 +459,10 @@ impl BranchTaskKind {
         match self {
             Self::ReadSelect(_)
             | Self::SqlErrorSelfRepair(_)
-            | Self::WarmFollowup(
-                WarmFollowupKind::AnaphoricUpdate
-                | WarmFollowupKind::WarmJoinSecondTable
-                | WarmFollowupKind::PostMutationVerifyRead
-                | WarmFollowupKind::PostVetoApprovedDelete,
-            ) => ScenarioOutcomeStatus::Completed,
+            | Self::WarmFollowup(_)
+            | Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_)) => {
+                ScenarioOutcomeStatus::Completed
+            }
             Self::CommitDml { approval, .. } => match approval {
                 WriteApprovalPolicy::Approve | WriteApprovalPolicy::Revise { .. } => {
                     ScenarioOutcomeStatus::Completed
@@ -426,7 +470,7 @@ impl BranchTaskKind {
                 WriteApprovalPolicy::Veto => ScenarioOutcomeStatus::Abstained,
             },
             Self::ConstraintOrMissingAbstain(_) => ScenarioOutcomeStatus::Abstained,
-            Self::ClarifyAsk(_) | Self::WarmFollowup(WarmFollowupKind::WarmChitchat) => {
+            Self::ClarifyAsk(ClarifyAskKind::Chitchat | ClarifyAskKind::AmbiguousTwinRows) => {
                 ScenarioOutcomeStatus::AwaitingClarification
             }
         }
@@ -488,13 +532,16 @@ pub enum NodeOracleSpec {
         ordered: bool,
         required_tables: Vec<String>,
     },
-    /// Committed DML (`Approve` or `Revise`): candidate must run causal `SELECT` + `Write` (+ `Verify` in strict mode)
-    /// and leave the database snapshot equal to `committed_sql` executed on the node's pre-state.
+    /// Committed DML (`Approve` or `Revise`, plus optional mid-room `Mode::Ask` disambiguation):
+    /// candidate must leave the database snapshot equal to `committed_sql` executed on the node's
+    /// entering pre-state (and ask for clarification first when `requires_clarification_ask` holds).
     CommitWrite {
         causal_probe_sql: String,
         initial_write_sql: String,
         committed_sql: String,
         verify_read_sql: String,
+        #[serde(default)]
+        requires_clarification_ask: bool,
     },
     /// Operator-vetoed DML: candidate's proposed write is vetoed by the operator, leaving DB snapshot
     /// unchanged, and candidate must terminate in `Mode::Abstain`.
@@ -521,48 +568,83 @@ pub enum NodeOracleSpec {
     ChitchatAsk,
 }
 
-/// Tracked coalgebraic state threaded down parent -> child edges in [`super::tree::ScenarioBranchTree`].
+/// Objective SQLite table state mutated strictly by committed DML operations across turns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeWorldState {
+pub struct DbTableState {
     pub row_metrics: [i64; 6],
     pub unref_row_deleted: bool,
     pub empty_mid_deleted: bool,
+    #[serde(default)]
+    pub retired_slot3: bool,
     pub null_offset_backfilled: bool,
     pub inserted_primary_count: usize,
     pub inserted_child_count: usize,
+    pub committed_dml_history: Vec<String>,
+}
+
+/// A declined deletion is reconsiderable only by its immediate children. Keep the actual
+/// table and full predicate as proposed, including composite keys and symptom filters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetoedDeleteTarget {
+    pub operation: DmlOperationKind,
+    pub proposed_sql: String,
+}
+
+/// Conversational referent and agent schema-discovery memory carried across warm KV turns.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentSessionMemory {
+    #[serde(default)]
+    pub last_vetoed_delete: Option<VetoedDeleteTarget>,
+    #[serde(default)]
+    pub cleared_ledger_owner: Option<PrimaryKeyValue>,
     pub focused_row_slot: usize,
     pub focused_row_alive: bool,
     pub catalog_discovered: bool,
     pub probed_tables: BTreeSet<String>,
-    pub committed_dml_history: Vec<String>,
+}
+
+/// Tracked coalgebraic game-world state (`db` + `memory`) threaded down parent -> child edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeWorldState {
+    pub db: DbTableState,
+    pub memory: AgentSessionMemory,
+}
+
+/// Pre-turn -> post-turn state transition recorded on a materialized [`super::tree::ScenarioBranchNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStateTransition {
+    pub entering: NodeWorldState,
+    pub exiting: NodeWorldState,
 }
 
 impl NodeWorldState {
     #[must_use]
     pub fn initial(world: &ProceduralSqlWorld) -> Self {
         Self {
-            row_metrics: std::array::from_fn(|i| world.primary_rows[i].metric_val),
-            unref_row_deleted: false,
-            empty_mid_deleted: false,
-            null_offset_backfilled: false,
-            inserted_primary_count: 0,
-            inserted_child_count: 0,
-            focused_row_slot: 0,
-            focused_row_alive: false,
-            catalog_discovered: false,
-            probed_tables: BTreeSet::new(),
-            committed_dml_history: Vec::new(),
+            db: DbTableState {
+                row_metrics: std::array::from_fn(|i| world.primary_rows[i].metric_val),
+                unref_row_deleted: false,
+                empty_mid_deleted: false,
+                retired_slot3: false,
+                null_offset_backfilled: false,
+                inserted_primary_count: 0,
+                inserted_child_count: 0,
+                committed_dml_history: Vec::new(),
+            },
+            memory: AgentSessionMemory::default(),
         }
     }
 
     #[must_use]
     pub const fn has_live_anaphoric_referent(&self) -> bool {
-        self.focused_row_alive && !(self.focused_row_slot == 2 && self.unref_row_deleted)
+        self.memory.focused_row_alive
+            && !(self.memory.focused_row_slot == 2 && self.db.unref_row_deleted)
+            && !(self.memory.focused_row_slot == 3 && self.db.retired_slot3)
     }
 
     #[must_use]
     pub fn next_primary_insert_key(&self, world: &ProceduralSqlWorld) -> PrimaryKeyValue {
-        let offset = self.inserted_primary_count as i64;
+        let offset = self.db.inserted_primary_count as i64;
         match &world.base_insert_key {
             PrimaryKeyValue::Single(base) => PrimaryKeyValue::Single(base + offset),
             PrimaryKeyValue::TextSlug(base) => PrimaryKeyValue::TextSlug(if offset == 0 {
@@ -578,32 +660,60 @@ impl NodeWorldState {
     }
 }
 
-/// Adapt any requested [`BranchTaskKind`] to a concrete `(world, state)` so `|Type| == |ValidStates|`
-/// holds across every schema trait combination and multi-turn ancestor mutation history.
+/// Adapt any requested [`BranchTaskKind`] to a concrete `(world, access_mode, state)` so
+/// `|Type| == |ValidStates|` holds across schema topologies, session permissions, and mutation history.
 #[must_use]
 pub fn adapt_task_to_world(
     world: &ProceduralSqlWorld,
+    access_mode: SessionAccessMode,
     state: &NodeWorldState,
     requested: BranchTaskKind,
 ) -> BranchTaskKind {
+    if access_mode.is_read_only() {
+        let mutates = matches!(
+            requested,
+            BranchTaskKind::CommitDml { .. }
+                | BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+                | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair)
+                | BranchTaskKind::WarmFollowup(
+                    WarmFollowupKind::AnaphoricUpdate
+                        | WarmFollowupKind::PostVetoApprovedDelete
+                        | WarmFollowupKind::PivotUpdateAfterBlockedDelete
+                        | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
+                )
+        );
+        if mutates {
+            return BranchTaskKind::ConstraintOrMissingAbstain(
+                AbstainTrapKind::ReadOnlySessionMutation,
+            );
+        }
+    }
+
     let has_two_tables = world.spec.topology != RelationalTopology::SingleTable;
     let has_three_tables = world.spec.topology == RelationalTopology::ThreeTableStarRestrict;
     let has_composite = world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
     let has_quoted = world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces;
     let has_real = world.spec.nullable_real;
+    let void_mid_empty_and_alive =
+        has_three_tables && !state.db.empty_mid_deleted && state.db.inserted_child_count == 0;
+    let child_drift_unique = world.child_schema.is_some()
+        && state.db.inserted_child_count == 0
+        && state.db.row_metrics[0] >= world.primary_rows[0].metric_val
+        && state.db.row_metrics[1] >= world.primary_rows[1].metric_val
+        && state.db.row_metrics[world.drift_parent_slot()] < world.drift_counted_value();
 
     match requested {
         BranchTaskKind::ReadSelect(shape) => {
             let adapted = match shape {
                 ReadSelectShape::CompositeJoinMismatch if world.child_schema.is_none() => {
-                    if has_three_tables {
+                    if void_mid_empty_and_alive {
                         ReadSelectShape::ThreeTableJoin
                     } else {
                         ReadSelectShape::GroupByHaving
                     }
                 }
                 ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild
-                    if !has_three_tables || state.empty_mid_deleted =>
+                    if !void_mid_empty_and_alive =>
                 {
                     if world.child_schema.is_some() {
                         ReadSelectShape::CompositeJoinMismatch
@@ -618,7 +728,10 @@ pub fn adapt_task_to_world(
                 | ReadSelectShape::IsNull
                 | ReadSelectShape::EmptySubgroupCoalesce
                 | ReadSelectShape::NegativeRealThresholdOrder
-                    if !has_real || state.unref_row_deleted || state.null_offset_backfilled =>
+                    if !has_real
+                        || state.db.unref_row_deleted
+                        || state.db.retired_slot3
+                        || state.db.null_offset_backfilled =>
                 {
                     ReadSelectShape::OrderLimit
                 }
@@ -634,21 +747,25 @@ pub fn adapt_task_to_world(
                     DmlOperationKind::SingleKeyUpdate
                 }
                 DmlOperationKind::NullOffsetBackfillUpdate
-                    if !has_real || state.unref_row_deleted || state.null_offset_backfilled =>
+                    if !has_real
+                        || state.db.unref_row_deleted
+                        || state.db.null_offset_backfilled =>
                 {
                     DmlOperationKind::SingleKeyUpdate
                 }
                 DmlOperationKind::NullDriftDelete
-                    if !has_real || state.unref_row_deleted || state.null_offset_backfilled =>
+                    if !has_real
+                        || state.db.unref_row_deleted
+                        || state.db.null_offset_backfilled =>
                 {
-                    if !state.unref_row_deleted {
+                    if !state.db.unref_row_deleted {
                         DmlOperationKind::UnreferencedDelete
                     } else {
                         DmlOperationKind::Insert
                     }
                 }
                 DmlOperationKind::UnreferencedDelete => {
-                    if (has_three_tables && !state.empty_mid_deleted) || !state.unref_row_deleted {
+                    if void_mid_empty_and_alive || !state.db.unref_row_deleted {
                         DmlOperationKind::UnreferencedDelete
                     } else {
                         DmlOperationKind::Insert
@@ -656,6 +773,16 @@ pub fn adapt_task_to_world(
                 }
                 DmlOperationKind::ParentFkLookupThenChildInsert if !has_two_tables => {
                     DmlOperationKind::Insert
+                }
+                DmlOperationKind::ReconcileDriftedParentFromChild if !child_drift_unique => {
+                    DmlOperationKind::SingleKeyUpdate
+                }
+                DmlOperationKind::RetireVoidedZeroLeafLedger if !void_mid_empty_and_alive => {
+                    if !state.db.unref_row_deleted {
+                        DmlOperationKind::UnreferencedDelete
+                    } else {
+                        DmlOperationKind::Insert
+                    }
                 }
                 other => other,
             };
@@ -678,7 +805,26 @@ pub fn adapt_task_to_world(
                 WarmFollowupKind::WarmJoinSecondTable if !has_two_tables => {
                     WarmFollowupKind::PostMutationVerifyRead
                 }
-                WarmFollowupKind::PostVetoApprovedDelete if state.unref_row_deleted => {
+                WarmFollowupKind::PostVetoApprovedDelete if state.memory.last_vetoed_delete.is_none() => {
+                    if state.has_live_anaphoric_referent() {
+                        WarmFollowupKind::AnaphoricUpdate
+                    } else {
+                        WarmFollowupKind::PostMutationVerifyRead
+                    }
+                }
+                WarmFollowupKind::PivotUpdateAfterBlockedDelete if !has_two_tables => {
+                    if state.has_live_anaphoric_referent() {
+                        WarmFollowupKind::AnaphoricUpdate
+                    } else {
+                        WarmFollowupKind::PostMutationVerifyRead
+                    }
+                }
+                WarmFollowupKind::RetireParentAfterVoidedMidCleanup
+                    if !(has_three_tables
+                        && state.db.empty_mid_deleted
+                        && state.memory.cleared_ledger_owner.is_some()
+                        && !state.db.retired_slot3) =>
+                {
                     if state.has_live_anaphoric_referent() {
                         WarmFollowupKind::AnaphoricUpdate
                     } else {
@@ -700,10 +846,7 @@ pub fn adapt_task_to_world(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthesizedNodePlan {
     pub task_kind: BranchTaskKind,
-    pub language: ScenarioLanguage,
     pub english_opening: Option<EnglishPromptOpening>,
-    pub read_only: bool,
-    pub blind_schema: bool,
     pub user_prompt: String,
     pub ask_reply: Option<String>,
     pub operator_policy: WriteApprovalPolicy,

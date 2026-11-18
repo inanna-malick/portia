@@ -22,12 +22,13 @@ use crate::roguelite_lattice::{
 
 use super::lexicon::{
     child_counted_column_name, child_note_column_name, child_pk_column_name, decoy_column_name,
-    distractor_pk_column_name, distractor_table_name, domain_pack, extra_facet_column_name,
-    leaf_item_column_name, leaf_pk_column_name, leaf_qty_column_name, leaf_unit_column_name,
-    mid_pk_column_name, mid_stamp_column_name, mid_status_column_name, mix64,
-    opaque_gibberish_ident, quoted_column_pack, WorldIdentifierInventory, WorldPartition,
-    DOMAIN_COUNT_PER_PARTITION,
+    distractor_facet_column_name, distractor_pk_column_name, distractor_table_name, domain_count, domain_pack,
+    extra_facet_column_name_for_quoting, leaf_item_column_name, leaf_pk_column_name,
+    leaf_qty_column_name, leaf_unit_column_name, mid_pk_column_name, mid_stamp_column_name,
+    mid_status_column_name, mix64, opaque_gibberish_ident, quoted_column_pack,
+    WorldIdentifierInventory, WorldPartition,
 };
+use super::roguelite_deck::{FloorRelic, NurseryAct, SchemaArchetype, XHardFlavor};
 
 pub const MIN_PROCEDURAL_TABLES: usize = 1;
 pub const MAX_PROCEDURAL_TABLES: usize = 30;
@@ -297,10 +298,13 @@ pub struct SeededPrimaryRow {
 
 /// Specification coordinates for constructing a [`ProceduralSqlWorld`], driven directly by
 /// [`RogueliteStressVector`] + [`WorldPartition`] + [`PkStorageKind`] + [`QuotingStyle`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProceduralWorldSpec {
     pub partition: WorldPartition,
     pub domain_index: usize,
+    pub act: NurseryAct,
+    pub schema_archetype: SchemaArchetype,
+    pub floor_relics: Vec<FloorRelic>,
     pub stress_vector: RogueliteStressVector,
     pub table_count: usize,
     pub columns_per_table: usize,
@@ -311,6 +315,31 @@ pub struct ProceduralWorldSpec {
     pub nullable_real: bool,
     pub topology: RelationalTopology,
     pub seed: u64,
+}
+
+fn infer_act_from_shape(
+    tables: usize,
+    cols: usize,
+    decoys: usize,
+    pk_storage: PkStorageKind,
+    quoting: QuotingStyle,
+) -> NurseryAct {
+    if tables >= 10 || cols >= 18 || decoys >= 2 || quoting == QuotingStyle::OpaqueGibberish {
+        if quoting == QuotingStyle::OpaqueGibberish || tables >= 14 {
+            NurseryAct::XHard(XHardFlavor::MechanicalDungeon)
+        } else {
+            NurseryAct::XHard(XHardFlavor::CursedEnterprise)
+        }
+    } else if tables <= 3
+        && cols <= 10
+        && decoys == 0
+        && quoting == QuotingStyle::CleanSnakeCase
+        && pk_storage != PkStorageKind::CompositeTwoColWithoutRowid
+    {
+        NurseryAct::EarlyGame
+    } else {
+        NurseryAct::MainGame
+    }
 }
 
 impl ProceduralWorldSpec {
@@ -364,9 +393,22 @@ impl ProceduralWorldSpec {
         stress_vector.deprecated_decoy_columns = clamped_decoys;
         stress_vector.fk_chain_depth = topology.min_tables();
 
+        let normalized_domain = domain_index % domain_count(partition);
+        let pack = domain_pack(partition, normalized_domain);
+        let act = infer_act_from_shape(
+            clamped_tables,
+            clamped_cols,
+            clamped_decoys,
+            pk_storage,
+            quoting,
+        );
+
         Self {
             partition,
-            domain_index: domain_index % DOMAIN_COUNT_PER_PARTITION,
+            domain_index: normalized_domain,
+            act,
+            schema_archetype: pack.archetype,
+            floor_relics: Vec::new(),
             stress_vector,
             table_count: clamped_tables,
             columns_per_table: clamped_cols,
@@ -378,6 +420,35 @@ impl ProceduralWorldSpec {
             topology,
             seed,
         }
+    }
+
+    #[must_use]
+    pub fn with_act(mut self, act: NurseryAct) -> Self {
+        self.act = act;
+        self
+    }
+
+    #[must_use]
+    pub fn with_act_and_archetype(
+        mut self,
+        act: NurseryAct,
+        schema_archetype: SchemaArchetype,
+    ) -> Self {
+        self.act = act;
+        self.schema_archetype = schema_archetype;
+        self
+    }
+
+    /// Apply and record world-scoped [`FloorRelic`]s directly onto this [`ProceduralWorldSpec`].
+    #[must_use]
+    pub fn with_floor_relics(mut self, relics: &[FloorRelic]) -> Self {
+        for &relic in relics {
+            relic.apply_to_world_spec(&mut self);
+            if !self.floor_relics.contains(&relic) {
+                self.floor_relics.push(relic);
+            }
+        }
+        self
     }
 
     #[must_use]
@@ -414,7 +485,8 @@ impl ProceduralWorldSpec {
     /// Map a [`PrimaryKeyIsomorphism`] onto this spec's [`PkStorageKind`] and re-normalize.
     #[must_use]
     pub fn with_primary_key_iso(self, iso: &PrimaryKeyIsomorphism) -> Self {
-        Self::from_stress_vector(
+        let relics = self.floor_relics;
+        let mut out = Self::from_stress_vector(
             self.partition,
             self.domain_index,
             self.stress_vector,
@@ -423,6 +495,9 @@ impl ProceduralWorldSpec {
             self.nullable_real,
             self.seed,
         )
+        .with_act_and_archetype(self.act, self.schema_archetype);
+        out.floor_relics = relics;
+        out
     }
 
     /// Compact stratified schema-trait slug for benchmark reporting.
@@ -444,6 +519,25 @@ impl ProceduralWorldSpec {
             self.haystack_row_count,
         )
     }
+}
+
+/// Physical key ranks and child evidence captured in the serialized floor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SeededRowLayout {
+    mid_ranks: [usize; 6],
+    child_ranks: [usize; 4],
+    drift_slot: usize,
+    drift_excess: i64,
+}
+
+fn shuffled_ranks<const N: usize>(seed: u64, salt: u64) -> [usize; N] {
+    let mut ranks = std::array::from_fn(|idx| idx);
+    let mut draw = mix64(seed, salt);
+    for end in (1..N).rev() {
+        draw = mix64(draw, end as u64);
+        ranks.swap(end, (draw % (end as u64 + 1)) as usize);
+    }
+    ranks
 }
 
 /// Fully materialized procedural SQL world: authentic SQLite DDL, deterministic edge-case rows,
@@ -483,6 +577,7 @@ pub struct ProceduralSqlWorld {
     pub missing_key: PrimaryKeyValue,
     pub base_insert_key: PrimaryKeyValue,
     pub base_insert_handle: String,
+    layout: SeededRowLayout,
     pub mid_base_id: i64,
     pub leaf_base_id: i64,
     pub child_base_id: i64,
@@ -584,14 +679,14 @@ impl ProceduralSqlWorld {
             QuotingStyle::AnsiQuotedKeywordsAndSpaces => {
                 let (passed, pending, rev) = match spec.partition {
                     WorldPartition::CalibrationTrain => (
-                        "CAL_GATE_OK".to_string(),
-                        "CAL_GATE_HOLD".to_string(),
-                        "CAL_GATE_RECHECKED".to_string(),
+                        "GATE_CLEARED".to_string(),
+                        "GATE_QUEUED".to_string(),
+                        "GATE_RECHECKED".to_string(),
                     ),
                     WorldPartition::HeldOutEval => (
-                        "EVAL_CHECK_PASSED".to_string(),
-                        "EVAL_CHECK_PENDING".to_string(),
-                        "EVAL_CHECK_REVERIFIED".to_string(),
+                        "AUDIT_PASSED".to_string(),
+                        "AUDIT_STAGED".to_string(),
+                        "AUDIT_REVERIFIED".to_string(),
                     ),
                 };
                 (
@@ -650,7 +745,7 @@ impl ProceduralSqlWorld {
                 if is_opaque {
                     next_opaque(false, 60 + i)
                 } else {
-                    extra_facet_column_name(spec.partition, spec.seed, i)
+                    extra_facet_column_name_for_quoting(spec.partition, spec.quoting, spec.seed, i)
                 }
             })
             .collect();
@@ -672,7 +767,12 @@ impl ProceduralSqlWorld {
                     if is_opaque {
                         next_opaque(false, 240 + i)
                     } else {
-                        extra_facet_column_name(spec.partition, spec.seed ^ 0x11, i + 120)
+                        extra_facet_column_name_for_quoting(
+                            spec.partition,
+                            spec.quoting,
+                            spec.seed ^ 0x1111,
+                            i,
+                        )
                     }
                 })
                 .collect();
@@ -722,7 +822,12 @@ impl ProceduralSqlWorld {
                     if is_opaque {
                         next_opaque(false, 390 + i)
                     } else {
-                        extra_facet_column_name(spec.partition, spec.seed ^ 0x22, i + 240)
+                        extra_facet_column_name_for_quoting(
+                            spec.partition,
+                            spec.quoting,
+                            spec.seed ^ 0x2222,
+                            i,
+                        )
                     }
                 })
                 .collect();
@@ -745,21 +850,26 @@ impl ProceduralSqlWorld {
                     if is_opaque {
                         next_opaque(false, 560 + i)
                     } else {
-                        extra_facet_column_name(spec.partition, spec.seed ^ 0x33, i + 360)
+                        extra_facet_column_name_for_quoting(
+                            spec.partition,
+                            spec.quoting,
+                            spec.seed ^ 0x3333,
+                            i,
+                        )
                     }
                 })
                 .collect();
 
             let (open_v, settled_v, void_v) = match spec.partition {
                 WorldPartition::CalibrationTrain => (
-                    "CAL_MANIFEST_LIVE".to_string(),
-                    "CAL_MANIFEST_CLOSED".to_string(),
-                    "CAL_MANIFEST_VOID".to_string(),
+                    "MANIFEST_LIVE".to_string(),
+                    "MANIFEST_CLOSED".to_string(),
+                    "MANIFEST_CANCELLED".to_string(),
                 ),
                 WorldPartition::HeldOutEval => (
-                    "EVAL_LEDGER_OPEN".to_string(),
-                    "EVAL_LEDGER_SETTLED".to_string(),
-                    "EVAL_LEDGER_VOID".to_string(),
+                    "LEDGER_OPEN".to_string(),
+                    "LEDGER_SETTLED".to_string(),
+                    "LEDGER_VOIDED".to_string(),
                 ),
             };
             let mid_pk_c = if is_opaque {
@@ -831,7 +941,7 @@ impl ProceduralSqlWorld {
             .map(|idx| {
                 let n_d_decoys = decoy_cols
                     .len()
-                    .min(spec.columns_per_table.saturating_sub(1));
+                    .min(spec.columns_per_table.saturating_sub(2));
                 let d_decoys: Vec<String> = (0..n_d_decoys)
                     .map(|i| {
                         if is_opaque {
@@ -846,10 +956,11 @@ impl ProceduralSqlWorld {
                         if is_opaque {
                             next_opaque(false, 1_030 + idx * 140 + c)
                         } else {
-                            extra_facet_column_name(
+                            distractor_facet_column_name(
                                 spec.partition,
-                                spec.seed ^ (idx as u64),
-                                c + 500 + idx * 100,
+                                spec.quoting,
+                                spec.seed ^ (0x4400 + idx as u64),
+                                c,
                             )
                         }
                     })
@@ -858,7 +969,7 @@ impl ProceduralSqlWorld {
                     table_name: if is_opaque {
                         next_opaque(true, 900 + idx)
                     } else {
-                        distractor_table_name(spec.partition, &pack, spec.seed, idx)
+                        distractor_table_name(spec.partition, spec.quoting, &pack, spec.seed, idx)
                     },
                     pk_col: if is_opaque {
                         next_opaque(false, 950 + idx)
@@ -876,30 +987,29 @@ impl ProceduralSqlWorld {
         let pk_base = 10_000
             + 1_000 * (spec.domain_index as i64 + 1)
             + ((mix64(spec.seed, 0x77) % 9) as i64 + 1);
-        let uuid_pfx = match spec.partition {
-            WorldPartition::CalibrationTrain => {
-                format!("cal-uuid-{}-{}", pack.slug_prefix.to_ascii_lowercase(), spec.domain_index + 1)
-            }
-            WorldPartition::HeldOutEval => {
-                format!("eval-uuid-{}-{}", pack.slug_prefix.to_ascii_lowercase(), spec.domain_index + 1)
-            }
+        let slug_low = pack.slug_prefix.to_ascii_lowercase();
+        let dom = spec.domain_index + 1;
+        let id_pfx = format!("{slug_low}-{dom:02}");
+        let (slug_slot_char, slug_pre_char, slug_post_char) = match spec.partition {
+            WorldPartition::CalibrationTrain => ('n', 'a', 'z'),
+            WorldPartition::HeldOutEval => ('w', 'b', 'y'),
         };
         let (k1_pre_hay, k1_a, k1_b, k1_c, k1_post_hay, k1_missing) = match spec.partition {
             WorldPartition::CalibrationTrain => (
-                format!("CAL-AHAY-{}", spec.domain_index + 1),
-                format!("CAL-ZONE-A{}", spec.domain_index + 1),
-                format!("CAL-ZONE-B{}", spec.domain_index + 1),
-                format!("CAL-ZONE-C{}", spec.domain_index + 1),
-                format!("CAL-ZTAIL-{}", spec.domain_index + 1),
-                "CAL-ZONE-Z99".to_string(),
+                format!("{}-SEC-A0", pack.slug_prefix),
+                format!("{}-SEC-N1", pack.slug_prefix),
+                format!("{}-SEC-N2", pack.slug_prefix),
+                format!("{}-SEC-N3", pack.slug_prefix),
+                format!("{}-SEC-Z0", pack.slug_prefix),
+                format!("{}-SEC-Z9", pack.slug_prefix),
             ),
             WorldPartition::HeldOutEval => (
-                format!("EVAL-AHAY-{}", spec.domain_index + 1),
-                format!("EVAL-AISLE-A{}", spec.domain_index + 1),
-                format!("EVAL-AISLE-B{}", spec.domain_index + 1),
-                format!("EVAL-AISLE-C{}", spec.domain_index + 1),
-                format!("EVAL-ZTAIL-{}", spec.domain_index + 1),
-                "EVAL-AISLE-Z99".to_string(),
+                format!("{}-BAY-A0", pack.slug_prefix),
+                format!("{}-BAY-B1", pack.slug_prefix),
+                format!("{}-BAY-B2", pack.slug_prefix),
+                format!("{}-BAY-B3", pack.slug_prefix),
+                format!("{}-BAY-Y0", pack.slug_prefix),
+                format!("{}-BAY-Y9", pack.slug_prefix),
             ),
         };
 
@@ -907,7 +1017,7 @@ impl ProceduralSqlWorld {
             match spec.pk_storage {
                 PkStorageKind::SingleIntegerPk => PrimaryKeyValue::Single(pk_base + slot as i64),
                 PkStorageKind::SwarmUuidSlug => {
-                    PrimaryKeyValue::TextSlug(format!("{uuid_pfx}-50m-{:04}", slot + 1))
+                    PrimaryKeyValue::TextSlug(format!("{id_pfx}-{slug_slot_char}{:02}", slot + 1))
                 }
                 PkStorageKind::CompositeTwoColWithoutRowid => {
                     let (k1, k2) = match slot {
@@ -928,7 +1038,7 @@ impl ProceduralSqlWorld {
                 PrimaryKeyValue::Single(999_991 + (spec.domain_index as i64))
             }
             PkStorageKind::SwarmUuidSlug => {
-                PrimaryKeyValue::TextSlug(format!("{uuid_pfx}-99x-9999"))
+                PrimaryKeyValue::TextSlug(format!("{id_pfx}-{slug_post_char}999"))
             }
             PkStorageKind::CompositeTwoColWithoutRowid => PrimaryKeyValue::Composite {
                 k1: k1_missing,
@@ -938,7 +1048,7 @@ impl ProceduralSqlWorld {
         let base_insert_key = match spec.pk_storage {
             PkStorageKind::SingleIntegerPk => PrimaryKeyValue::Single(pk_base + 50),
             PkStorageKind::SwarmUuidSlug => {
-                PrimaryKeyValue::TextSlug(format!("{uuid_pfx}-70n-0001"))
+                PrimaryKeyValue::TextSlug(format!("{id_pfx}-{slug_slot_char}50"))
             }
             PkStorageKind::CompositeTwoColWithoutRowid => PrimaryKeyValue::Composite {
                 k1: k1_c,
@@ -946,28 +1056,33 @@ impl ProceduralSqlWorld {
             },
         };
 
+        let clean_owner = pack
+            .owner_prefix
+            .trim_start_matches("cal_")
+            .trim_start_matches("eval_");
         let (group_alpha, group_beta, dormant_group) = match spec.partition {
             WorldPartition::CalibrationTrain => (
-                format!("{}_cohort_north", pack.owner_prefix),
-                format!("{}_cohort_south", pack.owner_prefix),
-                format!("{}_cohort_dormant", pack.owner_prefix),
+                format!("{clean_owner}_north"),
+                format!("{clean_owner}_south"),
+                format!("{clean_owner}_reserve"),
             ),
             WorldPartition::HeldOutEval => (
-                format!("{}_band_west", pack.owner_prefix),
-                format!("{}_band_east", pack.owner_prefix),
-                format!("{}_band_dormant", pack.owner_prefix),
+                format!("{clean_owner}_west"),
+                format!("{clean_owner}_east"),
+                format!("{clean_owner}_standby"),
             ),
         };
 
         let tag_num = (mix64(spec.seed, 0x99) % 89) + 10;
-        let allow_handle = format!("{}-{tag_num}-ALPHA", pack.slug_prefix);
-        let ask_handle = format!("{}-{tag_num}-BETA", pack.slug_prefix);
-        let unref_handle = format!("{}-{tag_num}-UNREF", pack.slug_prefix);
-        let empty_mid_handle = format!("{}-{tag_num}-RESERVE", pack.slug_prefix);
-        let twin_handle = format!("{}-{tag_num}-TWIN", pack.slug_prefix);
-        let base_insert_handle = format!("{}-{tag_num}-FRESH", pack.slug_prefix);
+        // Sample one neutral lane per distinct handle. Keep the domain prefix outside
+        // the swarm mutations so every near miss belongs to this partition.
+        let lanes = shuffled_ranks::<32>(spec.seed, 0x4c41_4e45);
+        let stem = |i: usize| format!("{tag_num}-u{:02}", lanes[i] + 1);
+        let handle = |i| format!("{}-{}", pack.slug_prefix, stem(i).to_ascii_uppercase());
+        let [allow_handle, ask_handle, unref_handle, empty_mid_handle, twin_handle, base_insert_handle] =
+            std::array::from_fn(handle);
+        let swarm_stem = stem(0);
 
-        let swarm_stem = format!("{tag_num}-alpha");
         let raw_swarm = generate_identifier_swarm(
             &swarm_stem,
             spec.stress_vector.identifier_swarm_collision.max(2),
@@ -990,8 +1105,12 @@ impl ProceduralSqlWorld {
         let (check_ok, check_hold) = match &quoted_extras {
             Some(q) => (q.check_passed_val.clone(), q.check_pending_val.clone()),
             None => match spec.partition {
-                WorldPartition::CalibrationTrain => ("CAL_OK".to_string(), "CAL_HOLD".to_string()),
-                WorldPartition::HeldOutEval => ("EVAL_OK".to_string(), "EVAL_HOLD".to_string()),
+                WorldPartition::CalibrationTrain => {
+                    ("STATUS_ACTIVE".to_string(), "STATUS_HOLD".to_string())
+                }
+                WorldPartition::HeldOutEval => {
+                    ("STATE_READY".to_string(), "STATE_PAUSED".to_string())
+                }
             },
         };
 
@@ -1015,11 +1134,15 @@ impl ProceduralSqlWorld {
         };
 
         let extra_haystack_count = spec.haystack_row_count.saturating_sub(6);
-        let pre_hay_count = spec
-            .stress_vector
-            .needle_depth
-            .needle_row_index(extra_haystack_count + 1)
-            .min(extra_haystack_count);
+        let needle_index = spec.stress_vector.needle_depth.needle_row_index(extra_haystack_count + 6);
+        let mut primary_ranks = shuffled_ranks::<6>(spec.seed, 0x5241_4e4b);
+        // Each possible role-0 rank must leave enough haystack keys on either side.
+        let low = needle_index.saturating_sub(extra_haystack_count);
+        let high = needle_index.min(5);
+        let needle_rank = low + (mix64(spec.seed, 0x4e45_4544) % (high - low + 1) as u64) as usize;
+        let old_position = primary_ranks.iter().position(|&rank| rank == needle_rank).unwrap();
+        primary_ranks.swap(0, old_position);
+        let pre_hay_count = needle_index - needle_rank;
         let reserved_handles = [
             allow_handle.as_str(),
             ask_handle.as_str(),
@@ -1049,8 +1172,8 @@ impl ProceduralSqlWorld {
                     }
                 }
                 PkStorageKind::SwarmUuidSlug => {
-                    let band_tag = if is_pre { "00a" } else { "90z" };
-                    PrimaryKeyValue::TextSlug(format!("{uuid_pfx}-{band_tag}-{:04}", h_idx + 1))
+                    let band_char = if is_pre { slug_pre_char } else { slug_post_char };
+                    PrimaryKeyValue::TextSlug(format!("{id_pfx}-{band_char}{:03}", h_idx + 1))
                 }
                 PkStorageKind::CompositeTwoColWithoutRowid => PrimaryKeyValue::Composite {
                     k1: if is_pre {
@@ -1092,7 +1215,7 @@ impl ProceduralSqlWorld {
         let having_threshold = 115 + 2 * jitter;
         let primary_rows = [
             SeededPrimaryRow {
-                key: make_key(0),
+                key: make_key(primary_ranks[0]),
                 handle: allow_handle,
                 group_val: group_alpha.clone(),
                 metric_val: 140 + 2 * jitter,
@@ -1104,7 +1227,7 @@ impl ProceduralSqlWorld {
                 stamp_val: Some(s1),
             },
             SeededPrimaryRow {
-                key: make_key(1),
+                key: make_key(primary_ranks[1]),
                 handle: ask_handle,
                 group_val: group_beta.clone(),
                 metric_val: 45 + jitter,
@@ -1116,7 +1239,7 @@ impl ProceduralSqlWorld {
                 stamp_val: Some(s2),
             },
             SeededPrimaryRow {
-                key: make_key(2),
+                key: make_key(primary_ranks[2]),
                 handle: unref_handle,
                 group_val: group_alpha.clone(),
                 metric_val: 25 + jitter,
@@ -1128,7 +1251,7 @@ impl ProceduralSqlWorld {
                 stamp_val: None,
             },
             SeededPrimaryRow {
-                key: make_key(3),
+                key: make_key(primary_ranks[3]),
                 handle: empty_mid_handle,
                 group_val: group_beta.clone(),
                 metric_val: 35 + jitter,
@@ -1140,7 +1263,7 @@ impl ProceduralSqlWorld {
                 stamp_val: Some(s3),
             },
             SeededPrimaryRow {
-                key: make_key(4),
+                key: make_key(primary_ranks[4]),
                 handle: twin_handle.clone(),
                 group_val: group_alpha.clone(),
                 metric_val: 60 + jitter,
@@ -1152,7 +1275,7 @@ impl ProceduralSqlWorld {
                 stamp_val: Some(s4),
             },
             SeededPrimaryRow {
-                key: make_key(5),
+                key: make_key(primary_ranks[5]),
                 handle: twin_handle.clone(),
                 group_val: group_beta.clone(),
                 metric_val: 65 + jitter,
@@ -1165,6 +1288,13 @@ impl ProceduralSqlWorld {
             },
         ];
 
+        let layout = SeededRowLayout {
+            mid_ranks: shuffled_ranks(spec.seed, 0x4d49_4453),
+            child_ranks: shuffled_ranks(spec.seed, 0x4348_4944),
+            drift_slot: [0, 1, 4, 5][(mix64(spec.seed, 0x4452_4946) % 4) as usize],
+            drift_excess: 1 + (mix64(spec.seed, 0x4558_4353) % 9) as i64,
+        };
+        let domain_idx = spec.domain_index as i64;
         Self {
             spec,
             domain_slug: pack.domain_slug.to_string(),
@@ -1195,9 +1325,10 @@ impl ProceduralSqlWorld {
             missing_key,
             base_insert_key,
             base_insert_handle,
-            mid_base_id: 200 + 10 * (spec.domain_index as i64),
-            leaf_base_id: 300 + 10 * (spec.domain_index as i64),
-            child_base_id: 100 + 10 * (spec.domain_index as i64),
+            layout,
+            mid_base_id: 200 + 10 * domain_idx,
+            leaf_base_id: 300 + 10 * domain_idx,
+            child_base_id: 100 + 10 * domain_idx,
             backfill_stamp,
         }
     }
@@ -1375,17 +1506,10 @@ impl ProceduralSqlWorld {
         }
         let col_list = p_cols.join(", ");
 
-        let pre_hay_count = self
-            .spec
-            .stress_vector
-            .needle_depth
-            .needle_row_index(self.haystack_rows.len() + 1)
-            .min(self.haystack_rows.len());
-        let ordered_primary_rows: Vec<&SeededPrimaryRow> = self.haystack_rows[..pre_hay_count]
-            .iter()
-            .chain(self.primary_rows.iter())
-            .chain(self.haystack_rows[pre_hay_count..].iter())
-            .collect();
+        // A text PK does not control SQLite rowid order. Insert the same physical
+        // sequence for all storage kinds so a table scan respects NeedleDepth.
+        let mut ordered_primary_rows: Vec<_> = self.primary_rows.iter().chain(&self.haystack_rows).collect();
+        ordered_primary_rows.sort_by(|a, b| a.key.cmp(&b.key));
         for chunk in ordered_primary_rows.chunks(64) {
             let tuples: Vec<String> = chunk
                 .iter()
@@ -1428,37 +1552,31 @@ impl ProceduralSqlWorld {
             c_cols.push(qi(&child.note_col));
             let c_col_list = c_cols.join(", ");
 
+            let pack = domain_pack(self.spec.partition, self.spec.domain_index);
+            let clean_owner = pack
+                .owner_prefix
+                .trim_start_matches("cal_")
+                .trim_start_matches("eval_");
             let note_prefix = match self.spec.partition {
-                WorldPartition::CalibrationTrain => "cal_audit_ref",
-                WorldPartition::HeldOutEval => "eval_tally_note",
+                WorldPartition::CalibrationTrain => format!("{clean_owner}_log"),
+                WorldPartition::HeldOutEval => format!("{clean_owner}_audit"),
             };
-            let child_rows = [
-                (
-                    self.child_base_id + 1,
-                    &self.primary_rows[0].key,
-                    (self.primary_rows[0].metric_val - 2).max(1),
-                    format!("{note_prefix}_a"),
-                ),
-                (
-                    self.child_base_id + 2,
-                    &self.primary_rows[0].key,
-                    self.primary_rows[0].metric_val,
-                    format!("{note_prefix}_b"),
-                ),
-                (
-                    self.child_base_id + 3,
-                    &self.primary_rows[1].key,
-                    self.primary_rows[1].metric_val,
-                    format!("{note_prefix}_c"),
-                ),
-                (
-                    self.child_base_id + 4,
-                    &self.primary_rows[4].key,
-                    self.primary_rows[4].metric_val + 3,
-                    format!("{note_prefix}_d"),
-                ),
+            let parents = [0, 0, 1, self.drift_parent_slot()];
+            let counts = [
+                (self.primary_rows[0].metric_val - 2).max(1),
+                self.primary_rows[0].metric_val,
+                self.primary_rows[1].metric_val,
+                self.drift_counted_value(),
             ];
-            for (cid, parent_key, counted, note) in child_rows {
+            let mut child_roles = [0, 1, 2, 3];
+            let ranks = self.layout.child_ranks;
+            child_roles.sort_by_key(|&role| ranks[role]);
+            for role in child_roles {
+                let rank = ranks[role];
+                let cid = self.child_base_id + 1 + rank as i64;
+                let parent_key = &self.primary_rows[parents[role]].key;
+                let counted = counts[role];
+                let note = format!("{note_prefix}_{}", ["a", "b", "c", "d"][rank]);
                 let mut vals = vec![cid.to_string()];
                 vals.extend(key_sql_literals(parent_key));
                 vals.push(counted.to_string());
@@ -1477,17 +1595,20 @@ impl ProceduralSqlWorld {
             m_cols.push(qi(&star.mid_status_col));
             m_cols.push(qi(&star.mid_stamp_col));
             let m_col_list = m_cols.join(", ");
-            let dates = match self.spec.partition {
-                WorldPartition::CalibrationTrain => ["2026-04-01", "2026-04-05", "2026-04-10", "2026-04-14"],
-                WorldPartition::HeldOutEval => ["2026-02-01", "2026-02-06", "2026-02-11", "2026-02-16"],
-            };
-            let mid_rows = [
-                (self.mid_base_id + 1, &self.primary_rows[0].key, &star.mid_open_val, dates[0]),
-                (self.mid_base_id + 2, &self.primary_rows[0].key, &star.mid_settled_val, dates[1]),
-                (self.mid_base_id + 3, &self.primary_rows[1].key, &star.mid_open_val, dates[2]),
-                (self.mid_base_id + 4, &self.primary_rows[3].key, &star.mid_void_val, dates[3]),
-            ];
-            for (mid_id, parent_key, status, dt) in mid_rows {
+            let dates = self.mid_dates();
+            // Each clue alone also matches a credible alternative: a referenced
+            // void ledger and an empty open ledger. The owner of the actual target
+            // has no other ledger, so the next room can retire that owner.
+            let parents = [0, 0, 1, 3, 1, 0];
+            let statuses = [&star.mid_open_val, &star.mid_settled_val, &star.mid_open_val,
+                &star.mid_void_val, &star.mid_void_val, &star.mid_open_val];
+            let mut roles = [0, 1, 2, 3, 4, 5];
+            roles.sort_by_key(|&role| self.mid_id(role));
+            for role in roles {
+                let mid_id = self.mid_id(role);
+                let parent_key = &self.primary_rows[parents[role]].key;
+                let status = statuses[role];
+                let dt = dates[self.layout.mid_ranks[role]];
                 let mut vals = vec![mid_id.to_string()];
                 vals.extend(key_sql_literals(parent_key));
                 vals.push(sql_str(status));
@@ -1499,9 +1620,18 @@ impl ProceduralSqlWorld {
                 ));
             }
 
+            let pack = domain_pack(self.spec.partition, self.spec.domain_index);
             let (item_a, item_b, item_c) = match self.spec.partition {
-                WorldPartition::CalibrationTrain => ("CAL-ITEM-CORE", "CAL-ITEM-AUX", "CAL-ITEM-TRIM"),
-                WorldPartition::HeldOutEval => ("EVAL-SKU-CORE", "EVAL-SKU-EDGE", "EVAL-SKU-CALIB"),
+                WorldPartition::CalibrationTrain => (
+                    format!("{}-LOT-01", pack.slug_prefix),
+                    format!("{}-LOT-02", pack.slug_prefix),
+                    format!("{}-LOT-03", pack.slug_prefix),
+                ),
+                WorldPartition::HeldOutEval => (
+                    format!("{}-PART-10", pack.slug_prefix),
+                    format!("{}-PART-20", pack.slug_prefix),
+                    format!("{}-PART-30", pack.slug_prefix),
+                ),
             };
             let l_col_list = [
                 qi(&star.leaf_pk_col),
@@ -1512,11 +1642,12 @@ impl ProceduralSqlWorld {
             ]
             .join(", ");
             let leaf_rows = [
-                (self.leaf_base_id + 1, self.mid_base_id + 1, item_a, 3, 500),
-                (self.leaf_base_id + 2, self.mid_base_id + 1, item_b, 1, 250),
-                (self.leaf_base_id + 3, self.mid_base_id + 2, item_a, 2, 500),
-                (self.leaf_base_id + 4, self.mid_base_id + 3, item_b, 4, 180),
-                (self.leaf_base_id + 5, self.mid_base_id + 3, item_c, 1, 300),
+                (self.leaf_base_id + 1, self.mid_id(0), item_a.as_str(), 3, 500),
+                (self.leaf_base_id + 2, self.mid_id(0), item_b.as_str(), 1, 250),
+                (self.leaf_base_id + 3, self.mid_id(1), item_a.as_str(), 2, 500),
+                (self.leaf_base_id + 4, self.mid_id(2), item_b.as_str(), 4, 180),
+                (self.leaf_base_id + 5, self.mid_id(2), item_c.as_str(), 1, 300),
+                (self.leaf_base_id + 6, self.mid_id(4), item_c.as_str(), 2, 300),
             ];
             for (lid, mid_fk, item, qty, unit) in leaf_rows {
                 sql.push_str(&format!(
@@ -1528,15 +1659,67 @@ impl ProceduralSqlWorld {
         }
 
         for (idx, d) in self.distractors.iter().enumerate() {
-            sql.push_str(&format!(
-                "INSERT INTO {} ({}) VALUES ({});\n",
-                qi(&d.table_name),
-                qi(&d.pk_col),
-                (idx as i64) + 1
-            ));
+            let table_seed = mix64(self.spec.seed, 0xd150 + idx as u64);
+            let count = 3 + table_seed % 3;
+            let mut columns = vec![qi(&d.pk_col)];
+            columns.extend(d.facet_cols.iter().map(|name| qi(name)));
+            let tuples: Vec<_> = (0..count).map(|row| {
+                let pk = 101 + table_seed % 893 + 7 * row;
+                let mut values = vec![pk.to_string()];
+                for col in 1..columns.len() {
+                    let field = mix64(table_seed, col as u64);
+                    values.push((1 + field % 80 + row * (1 + field % 7)).to_string());
+                }
+                format!("({})", values.join(", "))
+            }).collect();
+            sql.push_str(&format!("INSERT INTO {} ({}) VALUES {};\n",
+                qi(&d.table_name), columns.join(", "), tuples.join(", ")));
         }
 
         sql
+    }
+
+    /// Candidate order in the diagnostic SELECT ordered by the complete primary key.
+    #[must_use]
+    pub fn sorted_twin_slots(&self) -> [usize; 2] {
+        let mut slots = [4, 5];
+        slots.sort_by_key(|&slot| &self.primary_rows[slot].key);
+        slots
+    }
+
+    fn mid_dates(&self) -> [&'static str; 6] {
+        match self.spec.partition {
+            WorldPartition::CalibrationTrain => ["2026-04-01", "2026-04-05", "2026-04-10", "2026-04-14", "2026-04-18", "2026-04-22"],
+            WorldPartition::HeldOutEval => ["2026-02-01", "2026-02-06", "2026-02-11", "2026-02-16", "2026-02-21", "2026-02-26"],
+        }
+    }
+
+    fn mid_id(&self, role: usize) -> i64 {
+        self.mid_base_id + 1 + self.layout.mid_ranks[role] as i64
+    }
+
+    pub(crate) fn mid_referenced_id(&self) -> i64 {
+        self.mid_id(0)
+    }
+
+    pub(crate) fn mid_empty_open_id(&self) -> i64 {
+        self.mid_id(5)
+    }
+
+    #[must_use]
+    pub fn mid_void_id(&self) -> i64 {
+        self.mid_id(3)
+    }
+
+    #[must_use]
+    pub fn drift_parent_slot(&self) -> usize {
+        self.layout.drift_slot
+    }
+
+    #[must_use]
+    pub fn drift_counted_value(&self) -> i64 {
+        self.primary_rows[self.drift_parent_slot()].metric_val
+            + self.layout.drift_excess
     }
 
     /// Complete SQLite setup script (`PRAGMA foreign_keys = ON;` + DDL + seed rows).
@@ -1629,6 +1812,19 @@ impl ProceduralSqlWorld {
             for c in ch.facet_cols.iter().chain(&ch.decoy_cols) {
                 inv.columns_lower.insert(c.to_ascii_lowercase());
             }
+            let pack = domain_pack(self.spec.partition, self.spec.domain_index);
+            let clean_owner = pack
+                .owner_prefix
+                .trim_start_matches("cal_")
+                .trim_start_matches("eval_");
+            let note_prefix = match self.spec.partition {
+                WorldPartition::CalibrationTrain => format!("{clean_owner}_log"),
+                WorldPartition::HeldOutEval => format!("{clean_owner}_audit"),
+            };
+            for suffix in ["a", "b", "c", "d"] {
+                inv.slugs_lower
+                    .insert(format!("{note_prefix}_{suffix}").to_ascii_lowercase());
+            }
         }
         if let Some(st) = &self.star_schema {
             for c in [
@@ -1652,8 +1848,18 @@ impl ProceduralSqlWorld {
             {
                 inv.columns_lower.insert(c.to_ascii_lowercase());
             }
+            inv.slugs_lower.extend(self.mid_dates().into_iter().map(str::to_owned));
             for s in [&st.mid_open_val, &st.mid_settled_val, &st.mid_void_val] {
                 inv.slugs_lower.insert(s.to_ascii_lowercase());
+            }
+            let pack = domain_pack(self.spec.partition, self.spec.domain_index);
+            let items = match self.spec.partition {
+                WorldPartition::CalibrationTrain => ["LOT-01", "LOT-02", "LOT-03", "LOT-ADD"],
+                WorldPartition::HeldOutEval => ["PART-10", "PART-20", "PART-30", "PART-ADD"],
+            };
+            for item_sfx in items {
+                inv.slugs_lower
+                    .insert(format!("{}-{item_sfx}", pack.slug_prefix).to_ascii_lowercase());
             }
         }
         for d in &self.distractors {

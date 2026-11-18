@@ -1,11 +1,14 @@
-//! Rust-driven calibration harvester (`drive_teacher_forced_or_on_policy_capture_turn`)
-//! over dumb-tensor `Prefill` / `SampleToken` / `ConsumeToken` worker RPCs.
+//! Rust-driven calibration harvester (`drive_teacher_forced_or_on_policy_capture_turn` and
+//! `drive_calibration_turn_with_prefix_cache`) over dumb-tensor `Prefill` / `SampleToken` /
+//! `ConsumeToken` worker RPCs.
 
 mod forced;
 mod plan;
+mod prefix_cache;
 mod types;
 
 pub use plan::plan_ended_complete_sentence;
+pub use prefix_cache::{CalibrationPrefixSlotCache, MAX_CALIBRATION_PREFIX_SLOTS};
 pub use types::{
     canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
@@ -15,9 +18,9 @@ pub use types::{
 
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{emit_replay_spans_for_turn, partition_user_prompt_prefill_spans, EpisodeSpanKind};
+use anyhow::Result;
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
-use anyhow::Result;
 use portia_core::bpe::TOKEN_CLOSE_BRACKET;
 use portia_core::relay::{TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL};
 use portia_core::{
@@ -25,10 +28,8 @@ use portia_core::{
     PrefillSegmentKind,
 };
 
-/// Drive a single calibration capture turn (`[MODE:` -> forced `" <MODE>]"` incl. `]` `tid=60` under
-/// `OrientTrunk` -> on-policy or teacher-forced `Plan:` under `ModePlan(mode)` -> forced payload
-/// under `ModePayload(mode)` -> close-tag + `<|im_end|>\n` under `Base`) purely from Rust over
-/// dumb `Prefill` / `SampleToken` / `ConsumeToken` RPCs!
+/// Drive a single calibration capture turn without cross-turn KV slot caching
+/// (delegates to [`drive_calibration_turn_with_prefix_cache`] with `prefix_cache = None`).
 pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     turn_index: usize,
@@ -38,27 +39,63 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
     forced_payload: ForcedPayloadSpec,
     capture: &CaptureRequest,
 ) -> Result<CalibrationTurnCapture> {
+    drive_calibration_turn_with_prefix_cache(
+        worker,
+        None,
+        turn_index,
+        history,
+        oracle_mode,
+        plan_mode,
+        forced_payload,
+        capture,
+    )
+}
+
+/// Drive a single calibration capture turn (`[MODE:` -> forced `" <MODE>]"` incl. `]` `tid=60` under
+/// `OrientTrunk` -> on-policy or teacher-forced `Plan:` under `ModePlan(mode)` -> forced payload
+/// under `ModePayload(mode)` -> close-tag + `<|im_end|>\n` under `Base`), optionally reusing and
+/// snapshotting `history` KV prefixes via a bounded 6-slot [`CalibrationPrefixSlotCache`].
+#[allow(clippy::too_many_arguments)]
+pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    mut prefix_cache: Option<&mut CalibrationPrefixSlotCache>,
+    turn_index: usize,
+    history: &[CalibrationHistoryEntry],
+    oracle_mode: Mode,
+    plan_mode: CalibrationPlanMode,
+    forced_payload: ForcedPayloadSpec,
+    capture: &CaptureRequest,
+) -> Result<CalibrationTurnCapture> {
     validate_calibration_history(history)?;
     let policy = worker.bank_resolution_policy();
-    worker.reset_session()?;
+    let restored_k = match prefix_cache.as_deref_mut() {
+        Some(cache) => cache.restore_longest_prefix_into_default(worker, history)?,
+        None => 0,
+    };
+    if restored_k == 0 {
+        worker.reset_session()?;
+    }
 
-    // 1. Prefill typed history directly via `partition_user_prompt_prefill_spans`,
-    //    `emit_replay_spans_for_turn`, and `ObservationWireChunk` (0 string rescanning, 0 capture!),
-    //    then `[MODE:` under `OrientTrunk` WITH capture!
+    // 1. Reconstruct `prefix_wire` in pure Rust for any cloned prefix `history[..restored_k]`
+    //    (0 worker RPCs!), prefill remaining `history[restored_k..]` via `prefill_untraced`,
+    //    optionally snapshot `"default"` into LRU before `[MODE:`, then capture `[MODE:`!
     let mut prefix_wire = String::new();
     let mut cur_disp = KvPrefillDisposition::ResetSessionKv;
     let mut hist_turn_idx = 0usize;
-    for entry in history {
+    for (entry_idx, entry) in history.iter().enumerate() {
+        let is_cached_prefix = entry_idx < restored_k;
         match entry {
             CalibrationHistoryEntry::UserPrompt(prompt) => {
                 for seg in partition_user_prompt_prefill_spans(prompt, cur_disp, &policy) {
                     prefix_wire.push_str(&seg.text);
-                    worker.prefill_untraced(
-                        seg.resolved_bank,
-                        PenOwner::HarnessPen,
-                        seg.chunk,
-                        seg.kv_disposition,
-                    )?;
+                    if !is_cached_prefix {
+                        worker.prefill_untraced(
+                            seg.resolved_bank,
+                            PenOwner::HarnessPen,
+                            seg.chunk,
+                            seg.kv_disposition,
+                        )?;
+                    }
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
             }
@@ -72,27 +109,37 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
                 hist_turn_idx += 1;
                 for span in spans {
                     prefix_wire.push_str(&span.text);
-                    worker.prefill_untraced(
-                        span.resolved_bank,
-                        span.pen,
-                        span.to_lotl_chunk(),
-                        cur_disp,
-                    )?;
+                    if !is_cached_prefix {
+                        worker.prefill_untraced(
+                            span.resolved_bank,
+                            span.pen,
+                            span.to_lotl_chunk(),
+                            cur_disp,
+                        )?;
+                    }
                     cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
                 }
             }
             CalibrationHistoryEntry::ToolObs(obs_chunk) => {
                 prefix_wire.push_str(obs_chunk.as_str());
-                let res_bank =
-                    policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
-                worker.prefill_untraced(
-                    res_bank,
-                    PenOwner::HarnessPen,
-                    obs_chunk.clone().into_lotl(),
-                    cur_disp,
-                )?;
+                if !is_cached_prefix {
+                    let res_bank =
+                        policy.resolve(CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs));
+                    worker.prefill_untraced(
+                        res_bank,
+                        PenOwner::HarnessPen,
+                        obs_chunk.clone().into_lotl(),
+                        cur_disp,
+                    )?;
+                }
                 cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
             }
+        }
+    }
+
+    if let Some(cache) = prefix_cache {
+        if !history.is_empty() && restored_k < history.len() {
+            let _ = cache.snapshot_default_into_lru(worker, history)?;
         }
     }
     let orient_res = policy.resolve(CartridgeBank::OrientTrunk);

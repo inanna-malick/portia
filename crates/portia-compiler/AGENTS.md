@@ -1,6 +1,9 @@
 # `portia-compiler` — Agent Map (`crates/portia-compiler/AGENTS.md`)
 
-`portia-compiler` is Portia's pure-Rust gradient-free weight-space compiler (`faer` + `clarabel`). It lowers activation captures (`CompileCartridgeInputSpec` JSON + `.safetensors` matrix sidecars) and declarative `ir::Circuit` programs into `bf16` `SwiGLU`, `DeltaNet`, and `GQA` weight patches verified by post-`bf16` bisimulation.
+> **STOP — Read Before Editing Solver Parameters or Weight Math:**
+> Do **not** do exploratory weight-space research or blind scalar knob-tweaking (`gate_target`, `theta_rad`, `gamma`) inside this Rust crate. Per root [`AGENTS.md`](../../AGENTS.md) (`Weight-Space Autoresearch Loop`), all exploratory ML, visual `.png` circuit inspection (`Patchscopes`, `AtP*`, `DLA`, 24-layer cohomology curves, `Gated-DeltaNet` scope), and rapid Fisher `G_pair` / spherical sub-cone / `L15 -> L22` dark-ribbon compilation live in Python (`scripts/portia_mech_interp_workbench.py` & `scripts/mech_interp/`), which emits `WireCartridgeManifestJson` directly. Only port a mechanism into Rust once Python X-rays and held-out evaluations have proven it works.
+
+`portia-compiler` is Portia's pure-Rust weight-space linker, `WireCartridgeManifestJson` validator, `.safetensors` exporter bridge, and production solver (`faer` + `clarabel`). It lowers activation captures (`CompileCartridgeInputSpec` JSON + `.safetensors` matrix sidecars) and declarative `ir::Circuit` programs into `bf16` `SwiGLU`, `DeltaNet`, and `GQA` weight patches verified by post-`bf16` bisimulation.
 
 ---
 
@@ -8,10 +11,11 @@
 
 - `src/ir/` — Declarative circuit DSL:
   - `mod.rs`, `organ.rs`, `scope_types.rs` — `Circuit` (`then` / `>>`, `all` / `|`, `inhibits` / `&`, `subcone_union`, `mounted_on`), `HostSpan` (`HostSpan::to_span_cartridge`), 6-variant `Organ` (`ResidualRotation`, `SubmergedPointer`, `EpistemicStamp`, `EpistemicRead`, `DeltaNetControl`, `ReflexGateClamp`), `Locus`, `Axis`, `KeySpanLocus`.
+  - `scale_recipe.rs` — Multi-scale `SharedEpistemicCore + ModelScaleTier` (`Sub1B`, `Mid2B`, `Mid4B`, `Large9BPlus`) declarative `Circuit` recipe (`DarkRibbonBridgePlan`, `GqaHabitGateUnblendPlan`, `ModeWideRouterPlan`, `SentencePeriodDiodePlan`, `PayloadSpanDiodePlan`) and `LoweredSqlCircuitPlan` JSON exporter (`emit_sql_circuit_plan_from_capture_json`) consumed by PyTorch/CUDA tensor backends.
   - `handles/`, `bus/`, `gqa/`, `regalloc/`, `capture_plan.rs` — Symbol tables, epistemic bus plans, and `so(d)` slot register allocation (`allocate_neural_registers`).
 - `src/numerics/` — Linear algebra & checkpoint geometry:
   - `mod.rs`, `subspace.rs`, `sod.rs`, `stratify.rs` — `StateMatrix`, `OrthonormalSubspace` (`faer` SVD), `SubmergedFiberFrame` (`SO(d)` chordal rotation `rotate_chordal_submerged` + 1-ULP `bf16` nullspace polish `quantize_and_polish_bf16_nullspace`), and class-balanced prototype compression (`stratify.rs`).
-  - `activation_sidecar.rs` — Zero-copy `memmap2` `.safetensors` reader/writer (`geometry.*` 2D matrices stored in binary `.safetensors` sidecars so JSON specs stay `< 500 KB`).
+  - `activation_sidecar.rs` — Zero-copy `memmap2` `.safetensors` reader and `256 KiB` `BufWriter` streaming `F64` row-matrix writer (`write_f64_row_matrices_sidecar`, avoiding `O(N * d)` intermediate copies on `9B` harvests).
   - `checkpoint/` — HuggingFace `.safetensors` shard discovery, `Qwen35CheckpointConfig`, `RMSNorm` `1 + w` scaling, and `extract_compiler_weight_geometry_from_checkpoint`.
   - `eval/` — Exact Rust reference evaluators for `Qwen35GatedDeltaNetLayer` and `Qwen35GqaEvalBlock` (with partial RoPE).
 - `src/discovery/` — Contextual-secant anti-echo suppressor (`discover_and_project_anti_echo`), `gqa_bus` codebook pullback, and `epistemic` 4-axis projections.

@@ -25,6 +25,7 @@ pub mod gqa;
 pub mod handles;
 pub mod organ;
 pub mod regalloc;
+pub mod scale_recipe;
 pub mod scope_types;
 
 pub use bus as epistemic_bus;
@@ -37,6 +38,12 @@ pub use gqa_window::{GqaWindow, HeadPartition, NonEmptyHeads, PointerActuation};
 pub use handles::{Axis, KeySpanLocus, Locus, TriggerHandle, WireSymbolTable};
 pub use organ::{
     DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
+};
+pub use scale_recipe::{
+    elaborate_sql_scale_circuit_plan, DarkRibbonBridgePlan, DarkRibbonWireSpec,
+    LoweredSqlCircuitPlan, ModeReadoutMixSpec, ModeWideRouterPlan, ModelScaleTier,
+    PayloadSpanDiodePlan, ScaleTierOverlay, SentencePeriodDiodePlan, StepZeroInductionLedgeSpec,
+    StepZeroObligationDiodeSpec, SQL_CIRCUIT_PLAN_SCHEMA_VERSION,
 };
 
 use crate::error::V2CompilerError;

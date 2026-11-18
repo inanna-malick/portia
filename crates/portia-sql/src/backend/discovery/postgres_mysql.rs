@@ -59,6 +59,7 @@ pub(super) async fn discover_postgres_schemas(
                     normalize_sea_postgres_type(&c.col_type),
                     ColumnConstraint::from_pk_and_notnull(is_pk, c.not_null.is_some()),
                 )
+                .with_has_default(c.default.is_some())
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef
@@ -169,6 +170,7 @@ pub(super) async fn discover_mysql_schemas(
                     normalize_sea_mysql_type(&c.col_type),
                     ColumnConstraint::from_pk_and_notnull(is_pk, !c.null),
                 )
+                .with_has_default(c.default.is_some())
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef

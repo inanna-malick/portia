@@ -150,6 +150,8 @@ pub enum Commands {
         read_only: bool,
         #[arg(long, default_value_t = false)]
         allow_synthetic_fixture_targets: bool,
+        #[arg(long, default_value_t = false)]
+        emit_circuit_plan: bool,
         #[arg(long, default_value = "v2")]
         compiler_engine: String,
         #[arg(long)]

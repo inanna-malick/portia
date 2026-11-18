@@ -49,13 +49,13 @@ proptest! {
             prop_assert!(
                 verdict.is_pass(),
                 "reference submission failed on node {} ({:?}): {:?}",
-                node.node_id,
+                node.node_id(),
                 node.task_kind,
                 verdict.failure_reason()
             );
         }
 
-        let leaf_id = tree.nodes.last().unwrap().node_id;
+        let leaf_id = tree.nodes.last().unwrap().node_id();
         let receipt = replay_lineage_on_live_driver(&tree, leaf_id)
             .expect("multi-wave live driver replay across stress-vector world");
         prop_assert!(!receipt.observed_steps.is_empty());

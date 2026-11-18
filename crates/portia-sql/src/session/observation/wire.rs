@@ -158,10 +158,12 @@ fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_
     }
 }
 
-/// Format an environment or inquirer observation into `<|im_start|>user\n<tool_response>...`,
-/// canonicalized once through [`ObservationWireChunk::from_tool_response_json`] while
-/// preserving exact SQL `SELECT` projection column order via `serde_json::Map`.
-pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<ObservationWireChunk> {
+struct WireRows {
+    maps: Vec<serde_json::Map<String, serde_json::Value>>,
+    duplicate_cells: Option<Vec<Vec<serde_json::Value>>>,
+}
+
+fn project_wire_rows(obs: &DriverObservation) -> WireRows {
     let mut seen_cols = BTreeSet::new();
     let has_duplicate_columns = obs.columns.iter().any(|c| !seen_cols.insert(c.as_str()));
     let total_rows = obs.rows.len();
@@ -211,6 +213,26 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
             all_cells.push(c);
         }
     }
+    WireRows { maps: row_maps, duplicate_cells: row_cells }
+}
+
+/// The observable read projection, in SQL column order, with the serializer's row, cell and byte caps.
+pub fn wire_visible_read_rows(obs: &DriverObservation) -> Vec<Vec<serde_json::Value>> {
+    if !obs.ok || obs.mode != Mode::Read {
+        return Vec::new();
+    }
+    let rows = project_wire_rows(obs);
+    rows.duplicate_cells.unwrap_or_else(|| rows.maps.into_iter()
+        .map(|row| row.into_iter().map(|(_, v)| v).collect()).collect())
+}
+
+/// Format an environment or inquirer observation into `<|im_start|>user\n<tool_response>...`,
+/// canonicalized once through [`ObservationWireChunk::from_tool_response_json`] while
+/// preserving exact SQL `SELECT` projection column order via `serde_json::Map`.
+pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<ObservationWireChunk> {
+    let total_rows = obs.rows.len();
+    let WireRows { maps: row_maps, duplicate_cells: row_cells } = project_wire_rows(obs);
+    let has_duplicate_columns = row_cells.is_some();
     let kept_rows = row_maps.len();
     let rows_exceed_wire_cap = total_rows > kept_rows;
     let rows_truncated = rows_exceed_wire_cap || obs.execution_limit_hit.is_some();
@@ -263,6 +285,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     obs.execution_limit_hit
                         .as_ref()
                         .map(|hit| hit.describe(total_rows))
+                        .or_else(|| obs.message.clone())
                 };
                 WireToolResponsePayload::ReadOk {
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),

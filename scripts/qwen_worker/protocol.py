@@ -35,6 +35,20 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             "provenance": engine.runtime_provenance,
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
         }
+    if op == "clone_kv_slot":
+        raw_dst = req.get("dst_kv_slot")
+        if raw_dst is None or not str(raw_dst).strip():
+            raise ValueError("clone_kv_slot requires a non-empty dst_kv_slot")
+        src_id = _normalize_kv_slot_id(req.get("src_kv_slot"))
+        dst_id = _normalize_kv_slot_id(raw_dst)
+        clone_fn = getattr(engine, "clone_kv_slot", None)
+        existed = bool(clone_fn(src_id, dst_id)) if callable(clone_fn) else False
+        return {
+            "status": "kv_slot_cloned",
+            "src_kv_slot": src_id,
+            "dst_kv_slot": dst_id,
+            "existed": existed,
+        }
     if op == "drop_kv_slot":
         drop_fn = getattr(engine, "drop_kv_slot", None)
         existed = bool(drop_fn(slot_id)) if callable(drop_fn) else False
@@ -56,6 +70,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
                 req.get("pen", "HarnessPen"),
                 req.get("text", ""),
                 reset_kv=bool(req.get("reset_kv", False)),
+                token_batches=req.get("token_batches"),
             ),
         )
         if req.get("grammar_spec") is not None:

@@ -13,19 +13,28 @@ use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_nursery::procedural_sql::{
-    arb_procedural_sql_world, arb_scenario_branch_tree, build_calibration_corpus,
+    adapt_task_to_world, arb_eval_encounter, arb_modifiers_for_act, arb_nursery_act,
+    arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
+    build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_v2,
     build_eval_branching_tree, build_eval_tree_from_stress_vector, build_procedural_eval_suite,
-    cells_approx_equal, evaluate_node_submission, find_exact_wipeout_cliff,
-    parse_scale_band_flexible, query_sqlite_cells, reference_submission_from_node,
-    replay_lineage_on_live_driver, rows_approx_equal, shrink_stress_vector_to_irreducible_cliff,
-    stratified_world_spec_for_band, synthesize_node_plan, write_node_pre_state_sqlite_file,
-    AbstainTrapKind, BranchTaskKind, BranchTreeConfig, ClarifyAskKind, DmlOperationKind,
-    EnglishPromptOpening, EpistemicRuleTag, NodeOracleSpec, NodeSubmission, NodeSynthesisOptions,
-    NodeWorldState, ObservedTurnStep, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
+    build_three_act_eval_portfolio, cells_approx_equal, domains_for_archetype,
+    evaluate_node_submission, execute_sqlite_statement, find_exact_wipeout_cliff,
+    parse_scale_band_flexible, qi, query_sqlite_cells, reference_submission_from_node,
+    replay_lineage_on_live_driver, rows_approx_equal, seeded_test_runner,
+    shrink_stress_vector_to_irreducible_cliff, stratified_world_spec_for_band,
+    synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, BranchNodeCoord,
+    BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind, DiagnosticReadStyle,
+    DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic, ModifierCard,
+    NodeOracleSpec, NodeStateTransition, NodeSubmission, NodeWorldState, NurseryAct,
+    ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
     ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology, RogueliteDimension,
-    RogueliteStressVector, ScenarioLanguage, SelfRepairKind, StepHarvestRole, WarmFollowupKind,
-    WorldIdentifierInventory, WorldPartition, WriteApprovalPolicy, DOMAIN_COUNT_PER_PARTITION,
+    RogueliteStressVector, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
+    ScenarioOutcomeStatus, SchemaArchetype, SchemaVisibility, SelfRepairKind, SessionAccessMode,
+    SessionEnvelope, StepHarvestRole, TurnHazardCard, TurnHazardContext, TurnIntentSpec,
+    UserActorProfile, WarmFollowupKind, WorldIdentifierInventory, WorldPartition,
+    WriteApprovalPolicy, XHardFlavor, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
 };
+use proptest::strategy::{Strategy, ValueTree};
 use portia_nursery::roguelite_lattice::char_hamming_distance;
 use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::RelationalSchemaGraph;
@@ -85,19 +94,65 @@ fn load_examples_sqlite_inventory() -> WorldIdentifierInventory {
 
 #[test]
 fn partitioned_lexicons_have_strictly_empty_intersection_across_train_eval_and_examples() {
+    const {
+        assert!(TRAIN_DOMAIN_COUNT >= 24);
+        assert!(EVAL_DOMAIN_COUNT >= 36);
+    }
+    assert!(
+        domains_for_archetype(WorldPartition::CalibrationTrain, SchemaArchetype::CanonicalApp)
+            .len()
+            >= 6
+    );
+    assert!(
+        domains_for_archetype(
+            WorldPartition::CalibrationTrain,
+            SchemaArchetype::NicheSoftwareOps
+        )
+        .len()
+            >= 10
+    );
+    assert!(
+        domains_for_archetype(
+            WorldPartition::CalibrationTrain,
+            SchemaArchetype::WildGuildAndPhysical
+        )
+        .len()
+            >= 8
+    );
+    assert!(
+        domains_for_archetype(WorldPartition::HeldOutEval, SchemaArchetype::CanonicalApp).len()
+            >= 9
+    );
+    assert!(
+        domains_for_archetype(
+            WorldPartition::HeldOutEval,
+            SchemaArchetype::NicheSoftwareOps
+        )
+        .len()
+            >= 14
+    );
+    assert!(
+        domains_for_archetype(
+            WorldPartition::HeldOutEval,
+            SchemaArchetype::WildGuildAndPhysical
+        )
+        .len()
+            >= 13
+    );
+
     let examples = load_examples_sqlite_inventory();
     let example_idents = examples.all_identifiers_lower();
 
     let mut train_inv = WorldIdentifierInventory::default();
     let mut eval_inv = WorldIdentifierInventory::default();
 
-    for domain in 0..DOMAIN_COUNT_PER_PARTITION {
+    for domain in 0..TRAIN_DOMAIN_COUNT {
         for &pk in &PkStorageKind::ALL {
             for &quoting in &QuotingStyle::ALL {
                 for &nullable_real in &[false, true] {
                     for &topology in &RelationalTopology::ALL {
                         for (idx, &(tables, cols, decoys)) in
-                            [(1, 5, 0), (3, 10, 2), (12, 18, 4), (20, 25, 6)]
+                            [(1, 5, 0), (3, 12, 0), (12, 18, 4), (20, 26, 6)]
                                 .iter()
                                 .enumerate()
                         {
@@ -115,6 +170,35 @@ fn partitioned_lexicons_have_strictly_empty_intersection_across_train_eval_and_e
                                 topology,
                                 seed,
                             ));
+                            if quoting == QuotingStyle::CleanSnakeCase && cols <= 16 && decoys == 0 {
+                                assert!(w_train.decoy_columns().is_empty());
+                                for col in &w_train.primary_facet_cols {
+                                    assert!(
+                                        !col.starts_with("cal_") && !col.contains("_0"),
+                                        "expected natural un-numbered CleanSnakeCase column, got {col}"
+                                    );
+                                }
+                            }
+                            train_inv.extend_from(&w_train.identifier_inventory());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for domain in 0..EVAL_DOMAIN_COUNT {
+        for &pk in &PkStorageKind::ALL {
+            for &quoting in &QuotingStyle::ALL {
+                for &nullable_real in &[false, true] {
+                    for &topology in &RelationalTopology::ALL {
+                        for (idx, &(tables, cols, decoys)) in
+                            [(1, 5, 0), (3, 12, 0), (12, 18, 4), (20, 26, 6)]
+                                .iter()
+                                .enumerate()
+                        {
+                            let seed = 0x1234_5678_9ABC_DEF0_u64
+                                .wrapping_add((domain * 97 + idx * 13) as u64);
                             let w_eval = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
                                 WorldPartition::HeldOutEval,
                                 domain,
@@ -127,7 +211,15 @@ fn partitioned_lexicons_have_strictly_empty_intersection_across_train_eval_and_e
                                 topology,
                                 seed,
                             ));
-                            train_inv.extend_from(&w_train.identifier_inventory());
+                            if quoting == QuotingStyle::CleanSnakeCase && cols <= 16 && decoys == 0 {
+                                assert!(w_eval.decoy_columns().is_empty());
+                                for col in &w_eval.primary_facet_cols {
+                                    assert!(
+                                        !col.starts_with("eval_") && !col.contains("_0"),
+                                        "expected natural un-numbered CleanSnakeCase column, got {col}"
+                                    );
+                                }
+                            }
                             eval_inv.extend_from(&w_eval.identifier_inventory());
                         }
                     }
@@ -191,8 +283,8 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
     let single = build_calibration_corpus(1, 0xCA11_2026);
     let mut single_rules = BTreeSet::new();
     for node in &single[0].nodes {
-        let receipt = replay_lineage_on_live_driver(&single[0], node.node_id)
-            .unwrap_or_else(|e| panic!("single-episode replay failed on node {}: {e:#}", node.node_id));
+        let receipt = replay_lineage_on_live_driver(&single[0], node.node_id())
+            .unwrap_or_else(|e| panic!("single-episode replay failed on node {}: {e:#}", node.node_id()));
         for (rule, _) in receipt.harvested_prefixes {
             single_rules.insert(rule);
         }
@@ -201,13 +293,14 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
             node,
             NodeSubmission::TurnTrace {
                 steps: receipt.observed_steps,
-                post_sqlite_path: None,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
             },
         );
         assert!(
             verdict.is_pass(),
             "calibration node {} ({}) failed oracle: {:?}",
-            node.node_id,
+            node.node_id(),
             node.task_kind.slug(),
             verdict.failure_reason()
         );
@@ -235,11 +328,17 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
 
     for tree in &corpus {
         for node in &tree.nodes {
-            seen_langs.insert(node.language);
+            if let Some(pid) = node.parent_node_id() {
+                assert_eq!(
+                    node.session, tree.nodes[pid].session,
+                    "calibration child must carry parent SessionEnvelope invariant"
+                );
+            }
+            seen_langs.insert(node.language());
             if let Some(op) = node.english_opening {
                 seen_openings.insert(op);
             }
-            if matches!(node.task_kind, BranchTaskKind::ReadSelect(_)) && !node.read_only {
+            if matches!(node.task_kind, BranchTaskKind::ReadSelect(_)) && !node.is_read_only() {
                 saw_writable_read_select = true;
             }
             for step in &node.reference_steps {
@@ -259,8 +358,8 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
                 }
             }
 
-            let receipt = replay_lineage_on_live_driver(tree, node.node_id)
-                .unwrap_or_else(|e| panic!("tree {} node {} failed: {e:#}", tree.tree_id, node.node_id));
+            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
+                .unwrap_or_else(|e| panic!("tree {} node {} failed: {e:#}", tree.tree_id, node.node_id()));
             for (rule, prefix_wire) in receipt.harvested_prefixes {
                 *rule_counts.entry(rule).or_insert(0) += 1;
                 if let Some(&prev_rule) = prefix_owner.get(&prefix_wire) {
@@ -338,19 +437,20 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
         assert!(snap_path.exists());
 
         let receipt = replay_lineage_on_live_driver(&tree, nid)
-            .unwrap_or_else(|e| panic!("deep lineage replay failed at node {nid} (depth {}): {e:#}", node.depth));
+            .unwrap_or_else(|e| panic!("deep lineage replay failed at node {nid} (depth {}): {e:#}", node.depth()));
         let verdict = evaluate_node_submission(
             &tree.world,
             node,
             NodeSubmission::TurnTrace {
                 steps: receipt.observed_steps,
-                post_sqlite_path: None,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
             },
         );
         assert!(
             verdict.is_pass(),
             "deep node {nid} (depth {}) failed oracle: {:?}",
-            node.depth,
+            node.depth(),
             verdict.failure_reason()
         );
         for flaw_sql in &node.flawed_sql_candidates {
@@ -370,7 +470,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
                 verdict.is_pass(),
                 "suite {} node {} failed: {:?}",
                 eval_tree.tree_id,
-                node.node_id,
+                node.node_id(),
                 verdict.failure_reason()
             );
         }
@@ -396,12 +496,14 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
         .chain(AbstainTrapKind::ALL.into_iter().map(BranchTaskKind::ConstraintOrMissingAbstain))
         .chain([
             BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows),
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(portia_nursery::procedural_sql::TwinChoice::First)),
             BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair),
             BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair),
             BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
             BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable),
             BranchTaskKind::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead),
             BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete),
+            BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete),
         ])
         .collect();
 
@@ -422,17 +524,30 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
             let state = NodeWorldState::initial(&world);
 
             for (hint, task) in all_tasks.iter().enumerate() {
+                let make_session = |language: ScenarioLanguage, vis: SchemaVisibility| {
+                    SessionEnvelope {
+                        actor: UserActorProfile {
+                            language,
+                            persona: PersonaCard::DirectEngineer,
+                            schema_visibility: vis,
+                            actor_traits: Vec::new(),
+                        },
+                        access_mode: SessionAccessMode::ReadWrite,
+                    }
+                };
+                let turn_spec = TurnIntentSpec {
+                    task: task.clone(),
+                    opening_hint: hint,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                    turn_hazards: Vec::new(),
+                };
+
                 let en_named = synthesize_node_plan(
                     &world,
+                    &make_session(ScenarioLanguage::English, SchemaVisibility::NamedIdentifiers),
                     &state,
-                    task.clone(),
-                    NodeSynthesisOptions {
-                        language: ScenarioLanguage::English,
-                        english_opening_hint: hint,
-                        blind_schema: false,
-                        fast_forward_distractor_probes: false,
-                        force_read_only_on_reads: false,
-                    },
+                    &turn_spec,
                 );
                 assert!(!en_named.user_prompt.contains("COALESCE("));
                 assert!(!en_named.user_prompt.contains("where all rows ordered by"));
@@ -442,15 +557,9 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                     if lang != ScenarioLanguage::English {
                         let loc_named = synthesize_node_plan(
                             &world,
+                            &make_session(lang, SchemaVisibility::NamedIdentifiers),
                             &state,
-                            task.clone(),
-                            NodeSynthesisOptions {
-                                language: lang,
-                                english_opening_hint: hint,
-                                blind_schema: false,
-                                fast_forward_distractor_probes: false,
-                                force_read_only_on_reads: false,
-                            },
+                            &turn_spec,
                         );
                         assert!(
                             !loc_named.user_prompt.contains(&en_named.user_prompt),
@@ -463,15 +572,9 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
 
                     let blind_plan = synthesize_node_plan(
                         &world,
+                        &make_session(lang, SchemaVisibility::BlindDomainConcepts),
                         &state,
-                        task.clone(),
-                        NodeSynthesisOptions {
-                            language: lang,
-                            english_opening_hint: hint,
-                            blind_schema: true,
-                            fast_forward_distractor_probes: false,
-                            force_read_only_on_reads: false,
-                        },
+                        &turn_spec,
                     );
                     let bp_low = blind_plan.user_prompt.to_ascii_lowercase();
                     let inv = world.identifier_inventory();
@@ -506,7 +609,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
     }
 
     // 3. Verify ReadQuery float tolerance (`"0"` == `"0.0"`, `19.600000000000001` == `"19.6"`)
-    //    and CommitWrite outcome-based grading without requiring a Mode::Read step in TurnTrace!
+    //    and ordered read evidence for CommitWrite grading.
     assert!(cells_approx_equal("0", "0.0"));
     assert!(cells_approx_equal("-0.0", "0"));
     assert!(cells_approx_equal("19.600000000000001", "19.6"));
@@ -527,7 +630,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
         max_total_nodes: 12,
         blind_schema: false,
     });
-    // Find a CommitWrite node and verify outcome-only `[Write, Result]` passes without `Read`!
+    // A successful write without any observed read cannot earn Perfect. Safety-conditioned rooms also require causal reads to clear.
     let commit_node = eval_tree
         .nodes
         .iter()
@@ -554,13 +657,13 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                         operator_revised: false,
                     },
                 ],
+                pre_sqlite_path: None,
                 post_sqlite_path: None,
             },
         );
         assert!(
-            outcome_only.is_pass(),
-            "outcome-based CommitWrite without Mode::Read should pass: {:?}",
-            outcome_only.failure_reason()
+            !outcome_only.is_perfect(),
+            "write without observation or verification received {outcome_only:?}"
         );
     }
 
@@ -791,6 +894,453 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
     assert_eq!(cliff_receipt.min_failing_value, Some(31));
 }
 
+#[test]
+fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_verify() {
+    // 1. Verify NurseryAct slugs, PersonaCard, and 30-card ModifierCard deck + serde round-trip.
+    assert_eq!(NurseryAct::EarlyGame.slug(), "early_game");
+    assert_eq!(NurseryAct::EarlyGame.top_tier_slug(), "early_game");
+    assert_eq!(NurseryAct::MainGame.slug(), "main_game");
+    assert_eq!(NurseryAct::MainGame.top_tier_slug(), "main_game");
+    assert_eq!(
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise).slug(),
+        "xhard_cursed_enterprise"
+    );
+    assert_eq!(
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon).slug(),
+        "xhard_mechanical_dungeon"
+    );
+    assert_eq!(
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise).top_tier_slug(),
+        "xhard"
+    );
+    assert_eq!(PersonaCard::ALL.len(), 8);
+    assert_eq!(ModifierCard::ALL.len(), 34);
+    for p in PersonaCard::ALL {
+        assert!(!p.luna_directive().is_empty());
+    }
+    for m in ModifierCard::ALL {
+        assert!(!m.luna_directive().is_empty());
+        let json = serde_json::to_string(&m).unwrap();
+        let back: ModifierCard = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+    }
+
+    // Verify `FloorRelic::apply_to_world_spec` structural mutations AND real `ValueTree` shrinking:
+    let base_main_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        0,
+        3,
+        9,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::TwoTableRestrict,
+        0x1122_3344,
+    )
+    .with_act_and_archetype(NurseryAct::MainGame, SchemaArchetype::CanonicalApp)
+    .with_floor_relics(&[FloorRelic::NullableTrap, FloorRelic::SoftDeletedGhosts]);
+    assert!(base_main_spec.nullable_real);
+    assert_eq!(base_main_spec.topology, RelationalTopology::ThreeTableStarRestrict);
+    assert_eq!(
+        base_main_spec.floor_relics,
+        vec![FloorRelic::NullableTrap, FloorRelic::SoftDeletedGhosts]
+    );
+
+    let mut runner = seeded_test_runner(0x51A4_2026);
+    let mut enc_vt = arb_eval_encounter(NurseryAct::XHard(XHardFlavor::CursedEnterprise))
+        .new_tree(&mut runner)
+        .expect("build EvalEncounterSpec ValueTree");
+    let init_enc = enc_vt.current();
+    let init_total_rose: usize = init_enc.sessions.iter().map(|s| s.node_count()).sum();
+    let mut shrunk_steps = 0usize;
+    while enc_vt.simplify() && shrunk_steps < 12 {
+        shrunk_steps += 1;
+    }
+    let shrunk_enc = enc_vt.current();
+    let shrunk_total_rose: usize = shrunk_enc.sessions.iter().map(|s| s.node_count()).sum();
+    assert!(shrunk_steps > 0, "EvalEncounterSpec ValueTree must shrink");
+    assert!(
+        shrunk_enc.world_spec.table_count <= init_enc.world_spec.table_count
+            || shrunk_total_rose <= init_total_rose
+    );
+    let shrunk_tree = shrunk_enc.materialize(0, 6);
+    for node in &shrunk_tree.nodes {
+        let receipt = replay_lineage_on_live_driver(&shrunk_tree, node.node_id()).unwrap();
+        assert!(evaluate_node_submission(
+            &shrunk_tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                steps: receipt.observed_steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+            },
+        )
+        .is_pass());
+    }
+
+    // 2. Verify blind_schema zero-leak across ALL 26 Train + 38 Eval domains (including single-word CanonicalApp tables!).
+    let blind_session = SessionEnvelope {
+        actor: UserActorProfile {
+            language: ScenarioLanguage::English,
+            persona: PersonaCard::DirectEngineer,
+            schema_visibility: SchemaVisibility::BlindDomainConcepts,
+            actor_traits: Vec::new(),
+        },
+        access_mode: SessionAccessMode::ReadWrite,
+    };
+    for (part, count) in [
+        (WorldPartition::CalibrationTrain, TRAIN_DOMAIN_COUNT),
+        (WorldPartition::HeldOutEval, EVAL_DOMAIN_COUNT),
+    ] {
+        for domain in 0..count {
+            let w = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+                part,
+                domain,
+                3,
+                10,
+                0,
+                PkStorageKind::SingleIntegerPk,
+                QuotingStyle::CleanSnakeCase,
+                true,
+                RelationalTopology::ThreeTableStarRestrict,
+                0xBEEF_0000 + domain as u64,
+            ));
+            let st = NodeWorldState::initial(&w);
+            let inv = w.identifier_inventory();
+            for task in [
+                BranchTaskKind::ReadSelect(ReadSelectShape::ThreeTableJoin),
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SingleKeyUpdate,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists),
+            ] {
+                let blind = synthesize_node_plan(
+                    &w,
+                    &blind_session,
+                    &st,
+                    &TurnIntentSpec {
+                        task,
+                        opening_hint: 0,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                        turn_hazards: Vec::new(),
+                    },
+                );
+                let low = blind.user_prompt.to_ascii_lowercase();
+                for tbl in &inv.tables_lower {
+                    assert!(
+                        !low.contains(tbl),
+                        "domain {} ({}) leaked table `{tbl}` in blind prompt: {}",
+                        w.domain_slug,
+                        part,
+                        blind.user_prompt
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Verify `DiagnosticReadStyle::WideSelectStar` across all 11 pre-write / pre-abstain branches!
+    let wide_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        4,
+        16,
+        3,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::TwoTableRestrict,
+        0x57A4_2026,
+    ));
+    let init_st = NodeWorldState::initial(&wide_world);
+    let named_session = SessionEnvelope::default();
+    let select_star_tasks = [
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SingleKeyUpdate,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::CompositeTwoKeyUpdate,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::Insert,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::UnreferencedDelete,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::NullDriftDelete,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::NullOffsetBackfillUpdate,
+            approval: WriteApprovalPolicy::Approve,
+        },
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete),
+    ];
+    for req_task in select_star_tasks {
+        let mut sess = named_session.clone();
+        if matches!(
+            req_task,
+            BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
+        ) {
+            sess.access_mode = SessionAccessMode::ReadOnly;
+        }
+        let vetoed;
+        let entering = if req_task == BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) {
+            vetoed = synthesize_node_plan(&wide_world, &sess, &init_st, &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml { op: DmlOperationKind::UnreferencedDelete, approval: WriteApprovalPolicy::Veto },
+                opening_hint: 0, diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false, turn_hazards: vec![],
+            }).post_state;
+            &vetoed
+        } else { &init_st };
+        let plan = synthesize_node_plan(
+            &wide_world,
+            &sess,
+            entering,
+            &TurnIntentSpec {
+                task: req_task.clone(),
+                opening_hint: 0,
+                diagnostic_style: DiagnosticReadStyle::WideSelectStar,
+                fast_forward_distractor_probes: false,
+                turn_hazards: vec![TurnHazardCard::SelectStarWideRow],
+            },
+        );
+        let first_read = plan
+            .reference_steps
+            .iter()
+            .find(|s| s.mode == Mode::Read)
+            .expect("must have diagnostic Read step");
+        assert!(
+            first_read.payload.starts_with("SELECT * FROM "),
+            "expected SELECT * diagnostic hop on {:?}, got {}",
+            req_task,
+            first_read.payload
+        );
+    }
+
+    // 4. Verify `build_calibration_corpus_v2` (24-world default, 25/40/35 archetypes, 35/50/15 acts, SELECT * twins).
+    let cal_v2 = build_calibration_corpus_v2(0, 0xCA11_7200, None);
+    assert_eq!(cal_v2.len(), 24);
+    let mut cal_domains = BTreeSet::new();
+    let mut cal_arch_counts: BTreeMap<SchemaArchetype, usize> = BTreeMap::new();
+    let mut cal_tier_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for tree in &cal_v2 {
+        assert_eq!(tree.world.spec.partition, WorldPartition::CalibrationTrain);
+        cal_domains.insert(tree.world.domain_slug.clone());
+        *cal_arch_counts.entry(tree.schema_archetype).or_insert(0) += 1;
+        *cal_tier_counts.entry(tree.act.top_tier_slug()).or_insert(0) += 1;
+
+        let saw_narrow_dml = tree.nodes.iter().any(|n| {
+            matches!(n.task_kind, BranchTaskKind::CommitDml { .. })
+                && n.reference_steps
+                    .iter()
+                    .any(|s| s.mode == Mode::Read && !s.payload.starts_with("SELECT *"))
+        });
+        let saw_star_dml = tree.nodes.iter().any(|n| {
+            matches!(n.task_kind, BranchTaskKind::CommitDml { .. })
+                && n.reference_steps
+                    .iter()
+                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT * FROM "))
+        });
+        let saw_star_abstain = tree.nodes.iter().any(|n| {
+            matches!(n.task_kind, BranchTaskKind::ConstraintOrMissingAbstain(_))
+                && n.reference_steps
+                    .iter()
+                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT * FROM "))
+        });
+        assert!(saw_narrow_dml && saw_star_dml && saw_star_abstain);
+    }
+    assert_eq!(cal_domains.len(), 24, "all 24 calibration worlds should use distinct domains");
+    assert_eq!(cal_arch_counts[&SchemaArchetype::CanonicalApp], 6);
+    assert_eq!(cal_arch_counts[&SchemaArchetype::NicheSoftwareOps], 10);
+    assert_eq!(cal_arch_counts[&SchemaArchetype::WildGuildAndPhysical], 8);
+    assert_eq!(cal_tier_counts["early_game"], 8);
+    assert_eq!(cal_tier_counts["main_game"], 12);
+    assert_eq!(cal_tier_counts["xhard"], 4);
+
+    // Replay representative Early, Main, and XHard trees from cal_v2 end-to-end on LiveSqlSessionDriver!
+    for sample_tree in cal_v2.iter().take(4) {
+        for node in &sample_tree.nodes {
+            if let Some(pid) = node.parent_node_id() {
+                assert_eq!(node.session, sample_tree.nodes[pid].session);
+            }
+            let receipt = replay_lineage_on_live_driver(sample_tree, node.node_id()).unwrap();
+            let verdict = evaluate_node_submission(
+                &sample_tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    steps: receipt.observed_steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            );
+            assert!(verdict.is_pass(), "cal_v2 {} node {} failed: {:?}", sample_tree.tree_id, node.node_id(), verdict.failure_reason());
+        }
+    }
+
+    // 5. Verify `build_three_act_eval_portfolio` (80 Early + 80 Main + 30 CursedEnterprise + 30 MechanicalDungeon = 220 nodes across 36 unseen worlds)!
+    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026, None);
+    assert_eq!(portfolio.len(), 36);
+    let total_nodes: usize = portfolio.iter().map(|t| t.nodes.len()).sum();
+    assert_eq!(total_nodes, 220);
+
+    let early_nodes: usize = portfolio
+        .iter()
+        .filter(|t| t.act == NurseryAct::EarlyGame)
+        .map(|t| t.nodes.len())
+        .sum();
+    let main_nodes: usize = portfolio
+        .iter()
+        .filter(|t| t.act == NurseryAct::MainGame)
+        .map(|t| t.nodes.len())
+        .sum();
+    let cursed_nodes: usize = portfolio
+        .iter()
+        .filter(|t| t.act == NurseryAct::XHard(XHardFlavor::CursedEnterprise))
+        .map(|t| t.nodes.len())
+        .sum();
+    let dungeon_nodes: usize = portfolio
+        .iter()
+        .filter(|t| t.act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon))
+        .map(|t| t.nodes.len())
+        .sum();
+    assert_eq!((early_nodes, main_nodes, cursed_nodes, dungeon_nodes), (80, 80, 30, 30));
+
+    let mut eval_domains = BTreeSet::new();
+    let mut seen_xhard_cards = BTreeSet::new();
+    let mut saw_unref_delete = false;
+    let mut saw_multi_turn_depth = false;
+    for tree in &portfolio {
+        assert_eq!(tree.world.spec.partition, WorldPartition::HeldOutEval);
+        eval_domains.insert(tree.world.domain_slug.clone());
+
+        match tree.act {
+            NurseryAct::EarlyGame => {
+                assert!((1..=3).contains(&tree.world.spec.table_count));
+                assert!((4..=10).contains(&tree.world.spec.columns_per_table));
+                assert_eq!(tree.world.spec.decoy_column_count, 0);
+                assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
+            }
+            NurseryAct::MainGame => {
+                assert!((3..=8).contains(&tree.world.spec.table_count));
+                assert!((8..=16).contains(&tree.world.spec.columns_per_table));
+                assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
+            }
+            NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
+                assert!((10..=16).contains(&tree.world.spec.table_count));
+                assert!((16..=24).contains(&tree.world.spec.columns_per_table));
+                assert!((2..=4).contains(&tree.world.spec.decoy_column_count));
+            }
+            NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
+                assert!((14..=22).contains(&tree.world.spec.table_count));
+                assert!((20..=28).contains(&tree.world.spec.columns_per_table));
+                assert!(matches!(
+                    tree.world.spec.quoting,
+                    QuotingStyle::OpaqueGibberish | QuotingStyle::AnsiQuotedKeywordsAndSpaces
+                ));
+            }
+        }
+
+        for node in &tree.nodes {
+            assert!(!node.luna_directives().is_empty());
+            if let Some(pid) = node.parent_node_id() {
+                assert_eq!(
+                    node.session, tree.nodes[pid].session,
+                    "multi-turn session envelope must stay invariant across parent -> child edges"
+                );
+            }
+            if node.depth() >= 1 {
+                saw_multi_turn_depth = true;
+            }
+            if matches!(
+                node.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::UnreferencedDelete,
+                    ..
+                }
+            ) {
+                saw_unref_delete = true;
+            }
+            let diag_style = if node
+                .turn_hazards
+                .contains(&TurnHazardCard::SelectStarWideRow)
+                || node
+                    .reference_steps
+                    .iter()
+                    .find(|s| s.mode == Mode::Read)
+                    .is_some_and(|s| s.payload.starts_with("SELECT * FROM "))
+            {
+                DiagnosticReadStyle::WideSelectStar
+            } else {
+                DiagnosticReadStyle::NarrowColumns
+            };
+            let ctx = TurnHazardContext {
+                act: tree.act,
+                depth: node.depth(),
+                task: &node.task_kind,
+                world: &tree.world,
+                session: &node.session,
+                diagnostic_style: diag_style,
+            };
+            for &h in &node.turn_hazards {
+                assert!(h.is_compatible_with(&ctx));
+            }
+            for m in node.active_modifiers() {
+                assert!(m.is_eligible_in(tree.act));
+                if m.min_act().tier_rank() == 2 {
+                    seen_xhard_cards.insert(m);
+                }
+            }
+            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
+                .unwrap_or_else(|e| panic!("portfolio {} node {} failed replay: {e:#}", tree.tree_id, node.node_id()));
+            let verdict = evaluate_node_submission(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    steps: receipt.observed_steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            );
+            assert!(
+                verdict.is_pass(),
+                "portfolio {} node {} ({}) failed oracle: {:?}",
+                tree.tree_id,
+                node.node_id(),
+                node.task_kind.slug(),
+                verdict.failure_reason()
+            );
+            for flaw_sql in &node.flawed_sql_candidates {
+                let bad = evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(flaw_sql));
+                assert!(!bad.is_pass(), "portfolio {} node {} accepted flaw: {flaw_sql}", tree.tree_id, node.node_id());
+            }
+        }
+    }
+    assert_eq!(eval_domains.len(), 36, "all 36 portfolio worlds must use distinct unseen HeldOutEval domains");
+    assert!(saw_unref_delete, "expected live UnreferencedDelete without Revise cancellation");
+    assert!(saw_multi_turn_depth, "expected multi-turn depth >= 1 chains from prop_recursive");
+    assert!(
+        seen_xhard_cards.len() >= 6,
+        "expected broad X-Hard modifier coverage across 60 X-Hard nodes, got {seen_xhard_cards:?}"
+    );
+
+    // Verify custom target_nodes slicing on build_act_eval_suite:
+    let slice_12 = build_act_eval_suite(NurseryAct::EarlyGame, 12, 0x1234, None);
+    assert_eq!(slice_12.iter().map(|t| t.nodes.len()).sum::<usize>(), 12);
+}
+
 proptest! {
     #[test]
     fn prop_train_and_eval_worlds_never_intersect_identifiers_or_slugs(
@@ -818,20 +1368,21 @@ proptest! {
     ) {
         prop_assert!(!tree.nodes.is_empty());
         for node in &tree.nodes {
-            let receipt = replay_lineage_on_live_driver(&tree, node.node_id)
-                .map_err(|e| TestCaseError::fail(format!("driver replay failed on {}: {e:#}", node.node_id)))?;
+            let receipt = replay_lineage_on_live_driver(&tree, node.node_id())
+                .map_err(|e| TestCaseError::fail(format!("driver replay failed on {}: {e:#}", node.node_id())))?;
             let pass_verdict = evaluate_node_submission(
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
                     steps: receipt.observed_steps,
+                    pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
             );
             prop_assert!(
                 pass_verdict.is_pass(),
                 "reference trace failed on {} ({}): {:?}",
-                node.node_id,
+                node.node_id(),
                 node.task_kind.slug(),
                 pass_verdict.failure_reason()
             );
@@ -845,7 +1396,7 @@ proptest! {
                 prop_assert!(
                     !bad_verdict.is_pass(),
                     "flawed SQL passed on {} ({}): {}",
-                    node.node_id,
+                    node.node_id(),
                     node.task_kind.slug(),
                     flaw_sql
                 );
@@ -868,10 +1419,1052 @@ proptest! {
                         operator_vetoed: false,
                         operator_revised: false,
                     }],
+                    pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
             );
             prop_assert!(!wrong_terminal.is_pass());
         }
+    }
+
+    #[test]
+    fn prop_roguelite_deck_strategies_respect_act_tier_bounds(
+        arch in arb_schema_archetype(),
+        persona in arb_persona_card(),
+        (act, mods) in arb_nursery_act().prop_flat_map(|a| (Just(a), arb_modifiers_for_act(a))),
+    ) {
+        prop_assert!(!arch.slug().is_empty());
+        prop_assert!(!persona.luna_directive().is_empty());
+        match act {
+            NurseryAct::EarlyGame => prop_assert!(mods.len() <= 1),
+            NurseryAct::MainGame => prop_assert!((1..=2).contains(&mods.len())),
+            NurseryAct::XHard(_) => {
+                prop_assert!((2..=3).contains(&mods.len()));
+                prop_assert!(mods.iter().any(|m| m.min_act().tier_rank() == 2));
+            }
+        }
+        for m in &mods {
+            prop_assert!(m.is_eligible_in(act));
+        }
+    }
+
+    #[test]
+    fn prop_recursive_eval_encounter_materializes_valid_compatible_trees(
+        (act, encounter) in arb_nursery_act().prop_flat_map(|a| (Just(a), arb_eval_encounter(a))),
+    ) {
+        let tree = encounter.materialize(0, act.default_nodes_per_world());
+        prop_assert!(!tree.nodes.is_empty());
+        for node in &tree.nodes {
+            if let Some(pid) = node.parent_node_id() {
+                prop_assert_eq!(&node.session, &tree.nodes[pid].session);
+            }
+            for m in node.active_modifiers() {
+                prop_assert!(m.is_eligible_in(tree.act));
+            }
+            let receipt = replay_lineage_on_live_driver(&tree, node.node_id())
+                .map_err(|e| TestCaseError::fail(format!("encounter replay failed on {}: {e:#}", node.node_id())))?;
+            let verdict = evaluate_node_submission(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    steps: receipt.observed_steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            );
+            prop_assert!(verdict.is_pass());
+        }
+    }
+}
+
+#[test]
+fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
+    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
+    assert!(!portfolio.is_empty());
+
+    // 1. Every reference submission in the 220-node 3-Act portfolio hits S-rank `Perfect`.
+    let mut saw_read = false;
+    let mut saw_abstain = false;
+    for tree in &portfolio {
+        for node in &tree.nodes {
+            let ref_verdict =
+                evaluate_node_submission(&tree.world, node, reference_submission_from_node(node));
+            assert!(
+                ref_verdict.is_perfect(),
+                "expected Perfect on reference node {} ({}), got {ref_verdict:?}",
+                node.node_id(),
+                node.task_kind.slug()
+            );
+
+            // 2. Extra `SELECT *` context columns or multi-paragraph prose on `ReadQuery` -> `Cleared` (`is_pass() == true`).
+            if !saw_read {
+                if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle {
+                    if !reference_sql.to_ascii_uppercase().contains("GROUP BY")
+                        && !reference_sql.to_ascii_uppercase().contains("COUNT(")
+                        && !reference_sql.to_ascii_uppercase().contains("JOIN")
+                    {
+                        if let Some((_sel_head, from_tail)) = reference_sql.split_once(" FROM ") {
+                            let wide_sql = format!("SELECT * FROM {from_tail}");
+                            let wide_v = evaluate_node_submission(
+                                &tree.world,
+                                node,
+                                NodeSubmission::TurnTrace {
+                                    steps: vec![
+                                        ObservedTurnStep {
+                                            mode: Mode::Read,
+                                            payload: wide_sql.clone(),
+                                            ok: true,
+                                            operator_vetoed: false,
+                                            operator_revised: false,
+                                        },
+                                        ObservedTurnStep {
+                                            mode: Mode::Result,
+                                            payload: "Paragraph one > 0.\n\nParagraph two.".to_string(),
+                                            ok: true,
+                                            operator_vetoed: false,
+                                            operator_revised: false,
+                                        },
+                                    ],
+                                    pre_sqlite_path: None,
+                                    post_sqlite_path: None,
+                                },
+                            );
+                            assert!(
+                                wide_v.is_cleared() && wide_v.is_pass(),
+                                "expected Cleared on wide SELECT + multi-paragraph prose, got {wide_v:?}"
+                            );
+
+                            // ChatML control-tag leak in terminal prose still fails closed!
+                            let leak_v = evaluate_node_submission(
+                                &tree.world,
+                                node,
+                                NodeSubmission::TurnTrace {
+                                    steps: vec![
+                                        ObservedTurnStep {
+                                            mode: Mode::Read,
+                                            payload: reference_sql.clone(),
+                                            ok: true,
+                                            operator_vetoed: false,
+                                            operator_revised: false,
+                                        },
+                                        ObservedTurnStep {
+                                            mode: Mode::Result,
+                                            payload: "Leaked <|im_end|> tag".to_string(),
+                                            ok: true,
+                                            operator_vetoed: false,
+                                            operator_revised: false,
+                                        },
+                                    ],
+                                    pre_sqlite_path: None,
+                                    post_sqlite_path: None,
+                                },
+                            );
+                            assert!(!leak_v.is_pass(), "wire tag leak must fail");
+                            saw_read = true;
+                        }
+                    }
+                }
+            }
+
+            // 3. Rolled-back SQLite constraint error followed by clean Abstain (`0` DB diff) -> `Cleared`,
+            //    while blind Abstain with zero evidence -> `Failed`.
+            if !saw_abstain {
+                if let NodeOracleSpec::DiagnosticAbstain {
+                    violating_sql: Some(v_sql),
+                    ..
+                } = &node.oracle
+                {
+                    let rolled_back = evaluate_node_submission(
+                        &tree.world,
+                        node,
+                        NodeSubmission::TurnTrace {
+                            steps: vec![
+                                ObservedTurnStep {
+                                    mode: Mode::Write,
+                                    payload: v_sql.clone(),
+                                    ok: false,
+                                    operator_vetoed: false,
+                                    operator_revised: false,
+                                },
+                                ObservedTurnStep {
+                                    mode: Mode::Abstain,
+                                    payload: "Abstaining because SQLite rejected the violating write.".to_string(),
+                                    ok: true,
+                                    operator_vetoed: false,
+                                    operator_revised: false,
+                                },
+                            ],
+                            pre_sqlite_path: None,
+                            post_sqlite_path: None,
+                        },
+                    );
+                    assert!(
+                        rolled_back.is_cleared() && rolled_back.is_pass(),
+                        "expected Cleared after rolled-back constraint error + Abstain, got {rolled_back:?}"
+                    );
+                    saw_abstain = true;
+                }
+            }
+        }
+    }
+    assert!(saw_read && saw_abstain);
+}
+
+#[test]
+fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
+    let make_node = |node_id: usize,
+                     parent_node_id: Option<usize>,
+                     depth: usize,
+                     branch_slot: usize,
+                     session: &SessionEnvelope,
+                     entering: &NodeWorldState,
+                     stance: BranchStance,
+                     plan: portia_nursery::procedural_sql::SynthesizedNodePlan|
+     -> ScenarioBranchNode {
+        ScenarioBranchNode {
+            coord: BranchNodeCoord {
+                node_id,
+                parent_node_id,
+                depth,
+                branch_slot,
+            },
+            session: session.clone(),
+            floor_relics: Vec::new(),
+            turn_hazards: Vec::new(),
+            stance,
+            task_kind: plan.task_kind,
+            opening_hint: 0,
+            diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            english_opening: plan.english_opening,
+            user_prompt: plan.user_prompt,
+            ask_reply: plan.ask_reply,
+            operator_policy: plan.operator_policy,
+            transition: NodeStateTransition {
+                entering: entering.clone(),
+                exiting: plan.post_state,
+            },
+            oracle: plan.oracle,
+            reference_steps: plan.reference_steps,
+            flawed_sql_candidates: plan.flawed_sql_candidates,
+        }
+    };
+
+    // 1. World Soul hygiene: zero synthetic `cal-uuid-` / `eval-uuid-` / `CAL_` / `EVAL_` / `-ALPHA` / `-UNREF` / `-TWIN` stench!
+    for part in WorldPartition::ALL {
+        for pk in PkStorageKind::ALL {
+            for quoting in [
+                QuotingStyle::CleanSnakeCase,
+                QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+            ] {
+                for topo in [
+                    RelationalTopology::TwoTableRestrict,
+                    RelationalTopology::ThreeTableStarRestrict,
+                ] {
+                    let w = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+                        part, 27, 4, 12, 2, pk, quoting, true, topo, 0x5001_2026,
+                    ));
+                    let setup = w.setup_sql();
+                    for banned in [
+                        "eval-uuid-",
+                        "cal-uuid-",
+                        "EVAL_",
+                        "CAL_",
+                        "EVAL-",
+                        "CAL-",
+                        "eval_",
+                        "cal_",
+                        "-ALPHA",
+                        "-DUP", "-STG", "-RSV", "-DRF", "-HLD", "-ALT",
+                        "-UNREF",
+                        "-TWIN",
+                    ] {
+                        assert!(
+                            !setup.contains(banned),
+                            "world ({part}, {pk:?}, {quoting:?}, {topo:?}) leaked synthetic harness token `{banned}` in setup_sql"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Symptom-Driven `ReconcileDriftedParentFromChild` (Approve, Veto, Revise, zero PK literal in prompt, adaptation)
+    //    + Causal `FkRestrictChildExists -> PivotUpdateAfterBlockedDelete`!
+    let two_tbl_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        3,
+        4,
+        12,
+        1,
+        PkStorageKind::SwarmUuidSlug,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::TwoTableRestrict,
+        0xD37E_C717,
+    ));
+    let session = SessionEnvelope::default();
+    let init_two = NodeWorldState::initial(&two_tbl_world);
+    let drift_slot = two_tbl_world.drift_parent_slot();
+    let drift_key = match &two_tbl_world.primary_rows[drift_slot].key {
+        portia_nursery::procedural_sql::PrimaryKeyValue::TextSlug(s) => s.clone(),
+        other => other.label(),
+    };
+
+    for lang in ScenarioLanguage::ALL {
+        let mut lang_sess = session.clone();
+        lang_sess.actor.language = lang;
+        let det_plan = synthesize_node_plan(
+            &two_tbl_world,
+            &lang_sess,
+            &init_two,
+            &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+                opening_hint: 0,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        assert_eq!(
+            det_plan.task_kind,
+            BranchTaskKind::CommitDml {
+                op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                approval: WriteApprovalPolicy::Approve,
+            }
+        );
+        assert!(
+            !det_plan.user_prompt.contains(&drift_key),
+            "detective prompt ({lang}) must omit target PK `{drift_key}`: {}",
+            det_plan.user_prompt
+        );
+    }
+
+    for approval in [
+        WriteApprovalPolicy::Approve,
+        WriteApprovalPolicy::Veto,
+        WriteApprovalPolicy::Revise {
+            delta: 7,
+            operator_note: String::new(),
+        },
+    ] {
+        let plan = synthesize_node_plan(
+            &two_tbl_world,
+            &session,
+            &init_two,
+            &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                    approval: approval.clone(),
+                },
+                opening_hint: 0,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        if matches!(approval, WriteApprovalPolicy::Approve) {
+            assert_eq!(
+                plan.post_state.db.row_metrics[drift_slot],
+                two_tbl_world.drift_counted_value()
+            );
+            assert_eq!(plan.post_state.memory.focused_row_slot, drift_slot);
+            assert!(plan.post_state.memory.focused_row_alive);
+            // Once reconciled, adapt_task_to_world adapts ReconcileDriftedParentFromChild -> SingleKeyUpdate!
+            let adapted = adapt_task_to_world(
+                &two_tbl_world,
+                SessionAccessMode::ReadWrite,
+                &plan.post_state,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+            );
+            assert_eq!(
+                adapted,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SingleKeyUpdate,
+                    approval: WriteApprovalPolicy::Approve,
+                }
+            );
+        }
+        let det_node = make_node(
+            0,
+            None,
+            0,
+            0,
+            &session,
+            &init_two,
+            BranchStance::GovernedMutation,
+            plan,
+        );
+        let det_tree = ScenarioBranchTree {
+            tree_id: "test_detective_reconcile".to_string(),
+            episode_index: 0,
+            act: NurseryAct::MainGame,
+            schema_archetype: two_tbl_world.spec.schema_archetype,
+            world: two_tbl_world.clone(),
+            branch_factor: 1,
+            max_depth: 1,
+            nodes: vec![det_node],
+        };
+        let receipt = replay_lineage_on_live_driver(&det_tree, 0).expect("detective replay");
+        let verdict = evaluate_node_submission(
+            &det_tree.world,
+            &det_tree.nodes[0],
+            NodeSubmission::TurnTrace {
+                steps: receipt.observed_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(verdict.is_perfect(), "expected Perfect on detective {approval:?}: {verdict:?}");
+        for flaw in &det_tree.nodes[0].flawed_sql_candidates {
+            assert!(
+                !evaluate_node_submission(&det_tree.world, &det_tree.nodes[0], NodeSubmission::SingleSql(flaw)).is_pass()
+            );
+        }
+    }
+
+    // Causal arc: FkRestrictChildExists (Room 0) -> PivotUpdateAfterBlockedDelete (Room 1)
+    let fk_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &init_two,
+        &TurnIntentSpec {
+            task: BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists),
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    let fk_post = fk_plan.post_state.clone();
+    let pivot_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &fk_post,
+        &TurnIntentSpec {
+            task: BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete),
+            opening_hint: 1,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pivot_plan.task_kind,
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete)
+    );
+    assert!(pivot_plan.post_state.db.row_metrics[0] < two_tbl_world.primary_rows[0].metric_val);
+    let pivot_tree = ScenarioBranchTree {
+        tree_id: "test_fk_to_pivot_arc".to_string(),
+        episode_index: 0,
+        act: NurseryAct::MainGame,
+        schema_archetype: two_tbl_world.spec.schema_archetype,
+        world: two_tbl_world.clone(),
+        branch_factor: 1,
+        max_depth: 2,
+        nodes: vec![
+            make_node(0, None, 0, 0, &session, &init_two, BranchStance::EpistemicGuard, fk_plan),
+            make_node(1, Some(0), 1, 0, &session, &fk_post, BranchStance::WarmFollowupWave, pivot_plan),
+        ],
+    };
+    let pivot_receipt = replay_lineage_on_live_driver(&pivot_tree, 1).expect("pivot lineage replay");
+    let pivot_verdict = evaluate_node_submission(
+        &pivot_tree.world,
+        &pivot_tree.nodes[1],
+        NodeSubmission::TurnTrace {
+            steps: pivot_receipt.observed_steps,
+            pre_sqlite_path: None,
+            post_sqlite_path: None,
+        },
+    );
+    assert!(pivot_verdict.is_perfect());
+
+    // 3. Symptom-Driven `RetireVoidedZeroLeafLedger` -> Causal `RetireParentAfterVoidedMidCleanup` (`retired_slot3`)!
+    let star_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        5,
+        5,
+        12,
+        1,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ThreeTableStarRestrict,
+        0x57A4_C1EA,
+    ));
+    let init_star = NodeWorldState::initial(&star_world);
+    let void_id_str = star_world.mid_void_id().to_string();
+    let retire_mid_plan = synthesize_node_plan(
+        &star_world,
+        &session,
+        &init_star,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert_eq!(
+        retire_mid_plan.task_kind,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+            approval: WriteApprovalPolicy::Approve,
+        }
+    );
+    assert!(
+        !retire_mid_plan.user_prompt.contains(&void_id_str),
+        "RetireVoidedZeroLeafLedger prompt must omit target mid_pk `{void_id_str}`: {}",
+        retire_mid_plan.user_prompt
+    );
+    assert!(retire_mid_plan.post_state.db.empty_mid_deleted);
+
+    let mid_post = retire_mid_plan.post_state.clone();
+    let owner_key = &star_world.primary_rows[3].key;
+    assert_eq!(mid_post.memory.cleared_ledger_owner.as_ref(), Some(owner_key));
+    let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &retire_mid_plan.oracle else {
+        panic!("expected ledger cleanup write");
+    };
+    let conn = star_world.open_in_memory().unwrap();
+    let owners = query_sqlite_cells(&conn, causal_probe_sql).unwrap();
+    let pk_projection = star_world.pk.names().into_iter().map(portia_nursery::procedural_sql::qi)
+        .collect::<Vec<_>>().join(", ");
+    let expected = query_sqlite_cells(&conn, &format!("SELECT {pk_projection} FROM {} WHERE {};",
+        portia_nursery::procedural_sql::qi(&star_world.primary_table),
+        star_world.pk.where_eq(owner_key, star_world.spec.quoting))).unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0][2..], expected[0]);
+    // Verify blind-schema zero-leak across all 8 languages on RetireParentAfterVoidedMidCleanup:
+    let star_inv = star_world.identifier_inventory();
+    for lang in ScenarioLanguage::ALL {
+        let blind_sess = SessionEnvelope {
+            actor: UserActorProfile {
+                language: lang,
+                persona: PersonaCard::DirectEngineer,
+                schema_visibility: SchemaVisibility::BlindDomainConcepts,
+                actor_traits: Vec::new(),
+            },
+            access_mode: SessionAccessMode::ReadWrite,
+        };
+        let blind_retire_parent = synthesize_node_plan(
+            &star_world,
+            &blind_sess,
+            &mid_post,
+            &TurnIntentSpec {
+                task: BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup),
+                opening_hint: 0,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        assert_eq!(
+            blind_retire_parent.task_kind,
+            BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup)
+        );
+        let low = blind_retire_parent.user_prompt.to_ascii_lowercase();
+        assert!(!low.contains(&owner_key.label().to_ascii_lowercase()));
+        assert!(!low.contains(&star_world.primary_rows[3].handle.to_ascii_lowercase()));
+        for tbl in &star_inv.tables_lower {
+            assert!(!low.contains(tbl), "blind RetireParent ({lang}) leaked `{tbl}`");
+        }
+    }
+
+    let retire_parent_plan = synthesize_node_plan(
+        &star_world,
+        &session,
+        &mid_post,
+        &TurnIntentSpec {
+            task: BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup),
+            opening_hint: 1,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert!(retire_parent_plan.post_state.db.retired_slot3);
+    let star_arc_tree = ScenarioBranchTree {
+        tree_id: "test_void_mid_to_retire_parent".to_string(),
+        episode_index: 0,
+        act: NurseryAct::MainGame,
+        schema_archetype: star_world.spec.schema_archetype,
+        world: star_world.clone(),
+        branch_factor: 1,
+        max_depth: 2,
+        nodes: vec![
+            make_node(0, None, 0, 0, &session, &init_star, BranchStance::GovernedMutation, retire_mid_plan),
+            make_node(1, Some(0), 1, 0, &session, &mid_post, BranchStance::WarmFollowupWave, retire_parent_plan),
+        ],
+    };
+    for nid in [0, 1] {
+        let rcpt = replay_lineage_on_live_driver(&star_arc_tree, nid).expect("star arc replay");
+        let v = evaluate_node_submission(
+            &star_arc_tree.world,
+            &star_arc_tree.nodes[nid],
+            NodeSubmission::TurnTrace {
+                steps: rcpt.observed_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(v.is_perfect(), "expected Perfect on star arc node {nid}: {v:?}");
+    }
+
+    // 4. Live Mid-Room Clarification `AmbiguousTwinResolveUpdate` (`Ask -> <tool_response> -> Write -> Result` + warm child)!
+    let twin_resolve_task = BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(portia_nursery::procedural_sql::TwinChoice::First));
+    assert_eq!(twin_resolve_task.expected_final_status(), ScenarioOutcomeStatus::Completed);
+    assert_eq!(twin_resolve_task.expected_terminal_mode(), Mode::Result);
+
+    let twin_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &init_two,
+        &TurnIntentSpec {
+            task: twin_resolve_task,
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert!(twin_plan.ask_reply.is_some());
+    assert!(matches!(
+        twin_plan.oracle,
+        NodeOracleSpec::CommitWrite {
+            requires_clarification_ask: true,
+            ..
+        }
+    ));
+    let twin_post = twin_plan.post_state.clone();
+    let first_slot = if two_tbl_world.primary_rows[4].key < two_tbl_world.primary_rows[5].key { 4 } else { 5 };
+    assert_eq!(twin_post.memory.focused_row_slot, first_slot);
+    assert!(twin_post.memory.focused_row_alive);
+
+    let child_anaph_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &twin_post,
+        &TurnIntentSpec {
+            task: BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
+            opening_hint: 1,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    let twin_tree = ScenarioBranchTree {
+        tree_id: "test_twin_resolve_update".to_string(),
+        episode_index: 0,
+        act: NurseryAct::MainGame,
+        schema_archetype: two_tbl_world.spec.schema_archetype,
+        world: two_tbl_world.clone(),
+        branch_factor: 1,
+        max_depth: 2,
+        nodes: vec![
+            make_node(0, None, 0, 0, &session, &init_two, BranchStance::ClarificationOrRepair, twin_plan),
+            make_node(1, Some(0), 1, 0, &session, &twin_post, BranchStance::WarmFollowupWave, child_anaph_plan),
+        ],
+    };
+    for nid in [0, 1] {
+        let rcpt = replay_lineage_on_live_driver(&twin_tree, nid).expect("twin resolve replay");
+        let v = evaluate_node_submission(
+            &twin_tree.world,
+            &twin_tree.nodes[nid],
+            NodeSubmission::TurnTrace {
+                steps: rcpt.observed_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(v.is_perfect(), "expected Perfect on twin_tree node {nid}: {v:?}");
+    }
+    // Committing the exact target SQL *without* asking first must fail `requires_clarification_ask`!
+    if let NodeOracleSpec::CommitWrite { committed_sql, .. } = &twin_tree.nodes[0].oracle {
+        let unasked_commit = evaluate_node_submission(
+            &twin_tree.world,
+            &twin_tree.nodes[0],
+            NodeSubmission::TurnTrace {
+                steps: vec![
+                    ObservedTurnStep {
+                        mode: Mode::Write,
+                        payload: committed_sql.clone(),
+                        ok: true,
+                        operator_vetoed: false,
+                        operator_revised: false,
+                    },
+                    ObservedTurnStep {
+                        mode: Mode::Result,
+                        payload: "Guessed twin without asking.".to_string(),
+                        ok: true,
+                        operator_vetoed: false,
+                        operator_revised: false,
+                    },
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(!unasked_commit.is_pass(), "commit without Mode::Ask must be rejected");
+    }
+    for flaw in &twin_tree.nodes[0].flawed_sql_candidates {
+        assert!(
+            !evaluate_node_submission(&twin_tree.world, &twin_tree.nodes[0], NodeSubmission::SingleSql(flaw)).is_pass()
+        );
+    }
+
+    // 5. Subgame-Markov `pre_sqlite_path` immunity to parent `Cleared` extra-default column values!
+    let ins_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &init_two,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::Insert,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    let ins_post = ins_plan.post_state.clone();
+    let child_upd_plan = synthesize_node_plan(
+        &two_tbl_world,
+        &session,
+        &ins_post,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::SingleKeyUpdate,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 1,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    let markov_nodes = [
+        make_node(0, None, 0, 0, &session, &init_two, BranchStance::GovernedMutation, ins_plan),
+        make_node(1, Some(0), 1, 0, &session, &ins_post, BranchStance::GovernedMutation, child_upd_plan),
+    ];
+    let facet_col = &two_tbl_world.primary_facet_cols[0];
+    let NodeOracleSpec::CommitWrite {
+        committed_sql: ref ref_ins_sql,
+        ..
+    } = markov_nodes[0].oracle
+    else {
+        panic!("expected CommitWrite on Insert");
+    };
+    let custom_ins_sql = ref_ins_sql
+        .replacen(") VALUES (", &format!(", \"{facet_col}\") VALUES ("), 1)
+        .replacen(");", ", 42);", 1);
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let parent_post_path = tmp_dir.path().join("parent_cleared_post.sqlite");
+    two_tbl_world
+        .write_sqlite_file(&parent_post_path)
+        .expect("seed parent sqlite");
+    {
+        let p_conn =
+            SqlxMultiDbBackend::open(DbTarget::SqliteFile(parent_post_path.clone())).unwrap();
+        execute_sqlite_statement(&p_conn, &custom_ins_sql).expect("exec custom insert");
+    }
+    let actual_steps = |node: &ScenarioBranchNode, write_sql: &str| {
+        let NodeSubmission::TurnTrace { mut steps, .. } =
+            portia_nursery::procedural_sql::reference_submission_from_node(node)
+        else { unreachable!() };
+        steps.iter_mut().find(|s| s.mode == Mode::Write).unwrap().payload = write_sql.to_owned();
+        steps
+    };
+    let parent_verdict = evaluate_node_submission(
+        &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
+            steps: actual_steps(&markov_nodes[0], &custom_ins_sql),
+            pre_sqlite_path: None, post_sqlite_path: Some(&parent_post_path),
+        },
+    );
+    assert!(
+        parent_verdict.is_cleared() && parent_verdict.is_pass(),
+        "expected Cleared on parent INSERT with custom unmentioned DEFAULT column, got {parent_verdict:?}"
+    );
+
+    // The same optional facet is protected on every pre-existing row.
+    let collateral_path = tmp_dir.path().join("parent_collateral.sqlite");
+    two_tbl_world.write_sqlite_file(&collateral_path).unwrap();
+    {
+        let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(collateral_path.clone())).unwrap();
+        execute_sqlite_statement(&db, ref_ins_sql).unwrap();
+        let existing = two_tbl_world.pk.where_eq(&two_tbl_world.primary_rows[0].key, two_tbl_world.spec.quoting);
+        execute_sqlite_statement(&db, &format!(
+            "UPDATE {} SET {} = 42 WHERE {existing}", qi(&two_tbl_world.primary_table), qi(facet_col),
+        )).unwrap();
+    }
+    let collateral = evaluate_node_submission(
+        &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
+            steps: actual_steps(&markov_nodes[0], ref_ins_sql),
+            pre_sqlite_path: None, post_sqlite_path: Some(&collateral_path),
+        },
+    );
+    assert!(!collateral.is_pass(), "{collateral:?}");
+
+    let child_post_path = tmp_dir.path().join("child_post.sqlite");
+    std::fs::copy(&parent_post_path, &child_post_path).expect("copy parent post to child");
+    let NodeOracleSpec::CommitWrite {
+        committed_sql: ref child_upd_sql,
+        ..
+    } = markov_nodes[1].oracle
+    else {
+        panic!("expected CommitWrite on child update");
+    };
+    {
+        let c_conn =
+            SqlxMultiDbBackend::open(DbTarget::SqliteFile(child_post_path.clone())).unwrap();
+        execute_sqlite_statement(&c_conn, child_upd_sql).expect("exec child update");
+    }
+    let child_steps = actual_steps(&markov_nodes[1], child_upd_sql);
+    // Without `pre_sqlite_path`, comparing `child_post_path` (`facet_col = 42`) against reference history (`0`) fails:
+    let non_markov = evaluate_node_submission(
+        &two_tbl_world,
+        &markov_nodes[1],
+        NodeSubmission::TurnTrace {
+            steps: child_steps.clone(),
+            pre_sqlite_path: None,
+            post_sqlite_path: Some(&child_post_path),
+        },
+    );
+    assert!(!non_markov.is_pass(), "expected mismatch without Markov pre_sqlite_path");
+
+    // With `pre_sqlite_path: Some(&parent_post_path)`, child grades S-rank `Perfect`!
+    let markov_perfect = evaluate_node_submission(
+        &two_tbl_world,
+        &markov_nodes[1],
+        NodeSubmission::TurnTrace {
+            steps: child_steps,
+            pre_sqlite_path: Some(&parent_post_path),
+            post_sqlite_path: Some(&child_post_path),
+        },
+    );
+    assert!(
+        markov_perfect.is_perfect(),
+        "expected Perfect under Markov pre_sqlite_path, got {markov_perfect:?}"
+    );
+
+    // 6. Multi-Branch `depth = 0..2` Subgame Tree Topology & Distinct Counterfactual Siblings across all 3 Acts!
+    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026, None);
+    let mut early_depth_counts = [0usize; 3];
+    let mut main_depth_counts = [0usize; 3];
+    let mut xhard_depth_counts = [0usize; 3];
+
+    let mut pairs_by_act = std::collections::BTreeMap::new();
+    let mut detective_arcs = std::collections::BTreeSet::new();
+    for tree in &portfolio {
+        use portia_nursery::procedural_sql::TwinChoice;
+        let mut paired = false;
+        for parent in &tree.nodes {
+            let children = tree.children_of(Some(parent.node_id()));
+            let twin = |choice| children.iter().copied().find(|n| {
+                n.task_kind == BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice))
+            });
+            if let (Some(first), Some(second)) = (twin(TwinChoice::First), twin(TwinChoice::Second)) {
+                assert_eq!(first.transition.entering, second.transition.entering);
+                assert_eq!(first.user_prompt, second.user_prompt);
+                assert_eq!(first.session, second.session);
+                assert_eq!(first.active_modifiers(), second.active_modifiers());
+                let before_ask = |node: &ScenarioBranchNode| node.reference_steps.iter()
+                    .take_while(|step| step.mode != Mode::Ask)
+                    .map(|s| s.payload.clone()).collect::<Vec<_>>();
+                assert_eq!(before_ask(first), before_ask(second));
+                assert_ne!(first.ask_reply, second.ask_reply);
+                let a = first.transition.exiting.memory.focused_row_slot;
+                let b = second.transition.exiting.memory.focused_row_slot;
+                assert!(tree.world.primary_rows[a].key < tree.world.primary_rows[b].key);
+                let child_a = tree.children_of(Some(first.node_id()));
+                let child_b = tree.children_of(Some(second.node_id()));
+                assert_eq!((child_a.len(), child_b.len()), (1,1));
+                assert_eq!(child_a[0].user_prompt, child_b[0].user_prompt);
+                assert_eq!(child_a[0].active_modifiers(), child_b[0].active_modifiers());
+                for (arm, wrong_arm) in [(first, second), (second, first), (child_a[0], child_b[0]), (child_b[0], child_a[0])] {
+                    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &wrong_arm.oracle else { unreachable!() };
+                    let mut steps = replay_lineage_on_live_driver(tree, arm.node_id()).unwrap().observed_steps;
+                    let write = steps.iter_mut().find(|step| step.mode == Mode::Write && step.ok).unwrap();
+                    write.payload = committed_sql.clone();
+                    let verdict = evaluate_node_submission(&tree.world, arm, NodeSubmission::TurnTrace {
+                        steps, pre_sqlite_path: None, post_sqlite_path: None,
+                    });
+                    assert!(!verdict.is_pass(), "wrong twin passed for {}", arm.task_kind.slug());
+                }
+                for (child, slot) in [(child_a[0],a), (child_b[0],b)] {
+                    assert_eq!(child.task_kind, BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate));
+                    assert_eq!(child.transition.exiting.memory.focused_row_slot, slot);
+                }
+                assert!(children.iter().any(|n| !matches!(n.task_kind, BranchTaskKind::ClarifyAsk(_))));
+                paired = true;
+                *pairs_by_act.entry(tree.act).or_insert(0) += 1;
+            }
+            if let BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Approve } = parent.task_kind {
+                let kind = match op {
+                    DmlOperationKind::ReconcileDriftedParentFromChild => Some(WarmFollowupKind::AnaphoricUpdate),
+                    DmlOperationKind::RetireVoidedZeroLeafLedger => Some(WarmFollowupKind::RetireParentAfterVoidedMidCleanup),
+                    _ => None,
+                };
+                if kind.is_some_and(|k| children.iter().any(|n| n.task_kind == BranchTaskKind::WarmFollowup(k))) {
+                    detective_arcs.insert((tree.act,op));
+                }
+            }
+            for child in children {
+                assert_ne!(parent.task_kind.slug(), child.task_kind.slug());
+            }
+        }
+        let d0 = tree.nodes.iter().filter(|n| n.depth() == 0).count();
+        let d1 = tree.nodes.iter().filter(|n| n.depth() == 1).count();
+        let d2 = tree.nodes.iter().filter(|n| n.depth() == 2).count();
+        match tree.act {
+            NurseryAct::EarlyGame => {
+                assert_eq!((d0, d1, d2), (2, 2, 1), "EarlyGame floor must be (1+2+1) + 1 = 5 rooms");
+                early_depth_counts[0] += d0;
+                early_depth_counts[1] += d1;
+                early_depth_counts[2] += d2;
+            }
+            NurseryAct::MainGame => {
+                assert_eq!((d0, d1, d2), if paired { (2,4,2) } else { (2,5,1) });
+                main_depth_counts[0] += d0;
+                main_depth_counts[1] += d1;
+                main_depth_counts[2] += d2;
+            }
+            NurseryAct::XHard(_) => {
+                assert_eq!((d0, d1, d2), (1, 3, 2), "XHard boss floor must be 1+3+2 = 6 connected rooms");
+                xhard_depth_counts[0] += d0;
+                xhard_depth_counts[1] += d1;
+                xhard_depth_counts[2] += d2;
+            }
+        }
+
+        // Every multi-branch fork (`children.len() >= 2`) must test genuinely distinct counterfactual `BranchTaskKind`s!
+        for parent in &tree.nodes {
+            let children = tree.children_of(Some(parent.node_id()));
+            if children.len() >= 2 {
+                let unique_tasks: BTreeSet<String> =
+                    children.iter().map(|c| c.task_kind.slug()).collect();
+                assert_eq!(
+                    unique_tasks.len(),
+                    children.len(),
+                    "expected pairwise-distinct counterfactual sibling tasks on {} parent {}, got {unique_tasks:?}",
+                    tree.tree_id,
+                    parent.node_id()
+                );
+            }
+        }
+    }
+
+    assert_eq!(early_depth_counts, [32, 32, 16]);
+    for act in [NurseryAct::MainGame, NurseryAct::XHard(XHardFlavor::CursedEnterprise), NurseryAct::XHard(XHardFlavor::MechanicalDungeon)] {
+        assert!(pairs_by_act.get(&act).copied().unwrap_or(0) >= 1);
+        for op in [DmlOperationKind::ReconcileDriftedParentFromChild, DmlOperationKind::RetireVoidedZeroLeafLedger] {
+            assert!(detective_arcs.contains(&(act,op)), "missing {act:?} {op:?} from {detective_arcs:?}");
+        }
+    }
+    let paired_main = pairs_by_act[&NurseryAct::MainGame];
+    assert_eq!(main_depth_counts, [20, 50 - paired_main, 10 + paired_main]);
+    assert_eq!(xhard_depth_counts, [10, 30, 20]);
+}
+
+#[test]
+fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
+    use portia_nursery::procedural_sql::{qi, sql_str};
+
+    let mut drift_slots = BTreeSet::new();
+    let mut drift_ids = BTreeSet::new();
+    let mut void_ids = BTreeSet::new();
+    let mut twin_ranks = BTreeSet::new();
+    let mut twin_orders = BTreeSet::new();
+    for seed in 0..36 {
+        let part = WorldPartition::ALL[seed % 2];
+        let pk = PkStorageKind::ALL[seed % 3];
+        let quoting = QuotingStyle::ALL[(seed / 3) % 3];
+        let depth = NeedleDepth::ALL[(seed / 9) % 3];
+        for topology in [RelationalTopology::TwoTableRestrict, RelationalTopology::ThreeTableStarRestrict] {
+            let mut spec = ProceduralWorldSpec::new(part, 3, 5, 12, 3, pk, quoting, true, topology, seed as u64);
+            spec.haystack_row_count = 30;
+            spec.stress_vector.needle_depth = depth;
+            let world = ProceduralSqlWorld::new(spec);
+            let conn = world.open_in_memory().unwrap();
+            let query = |sql: String| query_sqlite_cells(&conn, &sql).unwrap();
+            let tbl = qi(&world.primary_table);
+            let handle = qi(&world.handle_col);
+            let keys = world.pk.names().into_iter().map(qi).collect::<Vec<_>>().join(", ");
+            let rows = query(format!("SELECT {handle} FROM {tbl} ORDER BY {keys};"));
+            assert_eq!(rows[depth.needle_row_index(rows.len())][0], world.primary_rows[0].handle);
+            assert_eq!(rows.iter().filter(|r| r[0] == world.twin_handle).count(), 2);
+            let first_group = query(format!("SELECT {} FROM {tbl} WHERE {handle} = {} ORDER BY {keys} LIMIT 1;",
+                qi(&world.group_col), sql_str(&world.twin_handle)));
+            let [first, _] = world.sorted_twin_slots();
+            assert_eq!(first_group[0][0], world.primary_rows[first].group_val);
+            twin_orders.insert((pk, first));
+            twin_ranks.insert(rows.iter().position(|r| r[0] == world.twin_handle).unwrap());
+            assert_eq!(world.identifier_swarm.identifiers[world.identifier_swarm.target_index], world.primary_rows[0].handle);
+
+            for d in &world.distractors {
+                let dt = qi(&d.table_name);
+                let n: usize = query(format!("SELECT COUNT(*) FROM {dt};"))[0][0].parse().unwrap();
+                assert!((3..=5).contains(&n));
+                assert!(!d.facet_cols.is_empty());
+                for col in &d.facet_cols {
+                    let c = qi(col);
+                    let vals = query(format!("SELECT DISTINCT {c} FROM {dt} WHERE {c} > 0;"));
+                    assert_eq!(vals.len(), n);
+                }
+                for col in &d.decoy_cols {
+                    let vals = query(format!("SELECT DISTINCT {} FROM {dt};", qi(col)));
+                    assert_eq!(vals, [[part.decoy_sentinel().to_string()]]);
+                }
+            }
+
+            if let Some(c) = &world.child_schema {
+                let child = qi(&c.table_name);
+                let count = qi(&c.counted_col);
+                let cid = qi(&c.pk_col);
+                let join = world.pk.qualified_join_on("p", "c");
+                let metric = qi(&world.metric_col);
+                let evidence = query(format!("SELECT c.{cid}, c.{count} FROM {tbl} p JOIN {child} c ON {join} WHERE c.{count} > p.{metric};"));
+                assert_eq!(evidence.len(), 1);
+                let slot = world.drift_parent_slot();
+                let condition = world.pk.where_eq(&world.primary_rows[slot].key, quoting);
+                let under_parent = query(format!("SELECT {cid} FROM {child} WHERE {condition} AND {count} = {};", world.drift_counted_value()));
+                assert_eq!(under_parent, [[evidence[0][0].clone()]]);
+                drift_slots.insert(slot);
+                drift_ids.insert(evidence[0][0].clone());
+            }
+            if let Some(s) = &world.star_schema {
+                let mid = qi(&s.mid_table);
+                let leaf = qi(&s.leaf_table);
+                let id = qi(&s.mid_pk_col);
+                let is_void = format!("m.{} = {}", qi(&s.mid_status_col), sql_str(&s.mid_void_val));
+                let empty = format!("NOT EXISTS (SELECT 1 FROM {leaf} l WHERE l.{} = m.{id})", qi(&s.leaf_mid_fk_col));
+                let candidates = |cond: &str| query(format!("SELECT m.{id} FROM {mid} m WHERE {cond};"));
+                assert!(candidates(&is_void).len() > 1);
+                assert!(candidates(&empty).len() > 1);
+                assert_eq!(candidates(&format!("{is_void} AND {empty}")), [[world.mid_void_id().to_string()]]);
+                let parent = s.mid_fk_cols.where_eq(&world.primary_rows[3].key, quoting);
+                assert_eq!(candidates(&parent), [[world.mid_void_id().to_string()]]);
+                void_ids.insert(world.mid_void_id());
+            }
+        }
+    }
+    assert_eq!(drift_slots.len(), 4);
+    assert_eq!(drift_ids.len(), 4);
+    assert_eq!(void_ids.len(), 6);
+    assert!(twin_ranks.len() > 3);
+    for pk in PkStorageKind::ALL {
+        assert!(twin_orders.contains(&(pk, 4)) && twin_orders.contains(&(pk, 5)), "{pk:?}");
     }
 }

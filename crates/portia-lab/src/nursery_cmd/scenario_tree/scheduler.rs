@@ -1,5 +1,6 @@
 //! BFS frontier-level `--jobs` worker-pool scheduler for [`super::ProceduralTreeRunConfig`].
 
+use super::bank_io::build_act_trees_for_filter;
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
 use super::node_runner::{execute_single_scenario_node, NodeParentFrontier};
@@ -10,7 +11,7 @@ use super::{
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_nursery::procedural_sql::{
     build_eval_branching_tree, BranchTreeConfig, ScenarioBranchTree, WorldPartition,
@@ -74,7 +75,93 @@ fn spawn_tree_worker_slot(
     .context("failed spawning scenario-tree worker slot")
 }
 
+fn resolve_allowed_lineage_nodes(
+    tree: &ScenarioBranchTree,
+    only_node: Option<usize>,
+) -> Result<Option<BTreeSet<usize>>> {
+    let Some(target_nid) = only_node else {
+        return Ok(None);
+    };
+    let lineage = tree.lineage_to(target_nid);
+    if lineage.is_empty() {
+        bail!(
+            "--only-node {target_nid} does not exist in episode {} ({}, {} nodes)",
+            tree.episode_index,
+            tree.tree_id,
+            tree.nodes.len()
+        );
+    }
+    Ok(Some(lineage.into_iter().map(|n| n.node_id()).collect()))
+}
+
 fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledTreeEntry>> {
+    if let Some(ref bank) = cfg.loaded_bank {
+        ensure!(
+            bank.partition == WorldPartition::HeldOutEval,
+            "--load-bank-json for scenario-tree evaluation requires a HeldOutEval bank (got {:?}; pass --oracle-capture-out for CalibrationTrain banks)",
+            bank.partition
+        );
+        let candidate_trees: Vec<ScenarioBranchTree> = bank
+            .trees
+            .iter()
+            .filter(|t| {
+                cfg.act_filter.is_none_or(|act| act.matches_act(t.act))
+                    && cfg.only_episode.is_none_or(|ep| t.episode_index == ep)
+            })
+            .cloned()
+            .collect();
+        ensure!(
+            !candidate_trees.is_empty(),
+            "loaded scenario bank matched zero trees for act={:?} only_episode={:?}",
+            cfg.act_filter,
+            cfg.only_episode
+        );
+        let mut out = Vec::with_capacity(candidate_trees.len());
+        for base_tree in candidate_trees {
+            let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
+            let (final_tree, canonical_map) = bank.prepare_tree(
+                base_tree, allowed_nodes.as_ref(), cfg.blind_schema, cfg.rewriter.as_ref(), cfg.luna_concurrency, cfg.load_bank_path.as_deref(),
+            )?;
+            out.push(ScheduledTreeEntry {
+                tree: Arc::new(final_tree),
+                allowed_nodes,
+                canonical_intents: Arc::new(canonical_map),
+            });
+        }
+        return Ok(out);
+    }
+
+    if let Some(act_filter) = cfg.act_filter {
+        let mut candidate_trees = build_act_trees_for_filter(act_filter, cfg.seed, cfg.blind_schema);
+        if let Some(ep_idx) = cfg.only_episode {
+            candidate_trees.retain(|t| t.episode_index == ep_idx);
+            ensure!(
+                !candidate_trees.is_empty(),
+                "--only-episode {ep_idx} does not exist in --act {act_filter} suite"
+            );
+        }
+        let mut out = Vec::with_capacity(candidate_trees.len());
+        for base_tree in candidate_trees {
+            let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
+            let (final_tree, canonical_map) = if let Some(ref rw) = cfg.rewriter {
+                rewrite_scenario_branch_tree(
+                    &base_tree,
+                    allowed_nodes.as_ref(),
+                    rw,
+                    cfg.luna_concurrency,
+                )?
+            } else {
+                (base_tree, BTreeMap::new())
+            };
+            out.push(ScheduledTreeEntry {
+                tree: Arc::new(final_tree),
+                allowed_nodes,
+                canonical_intents: Arc::new(canonical_map),
+            });
+        }
+        return Ok(out);
+    }
+
     let indices: Vec<usize> = match cfg.only_episode {
         Some(ep_idx) => vec![ep_idx],
         None => (0..cfg.episodes.max(1)).collect(),
@@ -91,19 +178,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             max_total_nodes: cfg.max_total_nodes.max(1),
             blind_schema: cfg.blind_schema,
         });
-        let allowed_nodes = if let Some(target_nid) = cfg.only_node {
-            let lineage = base_tree.lineage_to(target_nid);
-            if lineage.is_empty() {
-                bail!(
-                    "--only-node {target_nid} does not exist in episode {ep_idx} ({}, {} nodes)",
-                    base_tree.tree_id,
-                    base_tree.nodes.len()
-                );
-            }
-            Some(lineage.into_iter().map(|n| n.node_id).collect())
-        } else {
-            None
-        };
+        let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
         let (final_tree, canonical_map) = if let Some(ref rw) = cfg.rewriter {
             rewrite_scenario_branch_tree(
                 &base_tree,
@@ -184,14 +259,15 @@ pub fn run_procedural_nursery_tree_sweep(
                     if parent_map.is_empty() {
                         continue;
                     }
-                    for node in entry.tree.nodes.iter().filter(|n| n.depth == depth) {
+                    for node in entry.tree.nodes.iter().filter(|n| n.depth() == depth) {
+                        let nid = node.node_id();
                         if let Some(ref allowed) = entry.allowed_nodes {
-                            if !allowed.contains(&node.node_id) {
+                            if !allowed.contains(&nid) {
                                 continue;
                             }
                         }
-                        if let Some(parent_state) = parent_map.get(&node.parent_node_id) {
-                            let canonical = entry.canonical_intents.get(&node.node_id).cloned();
+                        if let Some(parent_state) = parent_map.get(&node.parent_node_id()) {
+                            let canonical = entry.canonical_intents.get(&nid).cloned();
                             depth_work.push((
                                 t_pos,
                                 Arc::clone(&entry.tree),
@@ -230,15 +306,27 @@ pub fn run_procedural_nursery_tree_sweep(
 
                 let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =
                     vec![Vec::new(); tree_count];
+                let mut depth_pass = 0usize;
+                let mut depth_total = 0usize;
                 for (t_pos, outcome) in level_outcomes {
                     let nid = outcome.receipt.node_id;
                     let ok = outcome.receipt.passed;
+                    depth_total += 1;
+                    depth_pass += usize::from(ok);
                     if let Some(pkt) = outcome.failure_packet {
                         all_failures.push(pkt);
                     }
                     node_receipts_by_tree[t_pos].push(outcome.receipt);
                     next_by_tree[t_pos].push((ok, nid, outcome.next_frontier));
                 }
+                if let Some(ref jsonl_path) = exec_cfg.failures_jsonl {
+                    let _ = write_failures_jsonl(jsonl_path, &all_failures);
+                }
+                eprintln!(
+                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} failed={} cumulative_failures={}",
+                    depth_total.saturating_sub(depth_pass),
+                    all_failures.len()
+                );
 
                 for (t_pos, candidates) in next_by_tree.into_iter().enumerate() {
                     let kept = if let Some(cap_k) = exec_cfg.beam_width.filter(|&k| k > 0) {
@@ -282,7 +370,11 @@ pub fn run_procedural_nursery_tree_sweep(
         write_failures_jsonl(jsonl_path, &retained_failures)?;
     }
 
+    let mut structural_scores = super::StructuralScores::default();
     let mut overall = BucketStats::default();
+    let mut by_act: BTreeMap<String, BucketStats> = BTreeMap::new();
+    let mut by_act_flavor: BTreeMap<String, BucketStats> = BTreeMap::new();
+    let mut by_archetype: BTreeMap<String, BucketStats> = BTreeMap::new();
     let mut by_schema_trait: BTreeMap<String, BucketStats> = BTreeMap::new();
     let mut by_task_kind: BTreeMap<String, BucketStats> = BTreeMap::new();
     let mut by_language: BTreeMap<String, BucketStats> = BTreeMap::new();
@@ -293,25 +385,47 @@ pub fn run_procedural_nursery_tree_sweep(
         let tree = entry.tree;
         let mut ep_passed = 0usize;
         for rec in &node_receipts {
+            let is_perfect = rec.passed
+                && (rec.verdict_tier == "perfect"
+                    || (rec.verdict_tier.is_empty() && rec.clearance_notes.is_empty()));
             ep_passed += usize::from(rec.passed);
-            overall.record(rec.passed);
+            overall.record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+            if !rec.act.is_empty() {
+                by_act
+                    .entry(rec.act.clone())
+                    .or_default()
+                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+            }
+            if !rec.act_flavor.is_empty() {
+                by_act_flavor
+                    .entry(rec.act_flavor.clone())
+                    .or_default()
+                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+            }
+            if !rec.schema_archetype.is_empty() {
+                by_archetype
+                    .entry(rec.schema_archetype.clone())
+                    .or_default()
+                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+            }
             by_schema_trait
                 .entry(rec.schema_trait.clone())
                 .or_default()
-                .record(rec.passed);
+                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
             by_task_kind
                 .entry(rec.task_kind.clone())
                 .or_default()
-                .record(rec.passed);
+                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
             by_language
                 .entry(rec.language.clone())
                 .or_default()
-                .record(rec.passed);
+                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
             by_depth
                 .entry(rec.depth)
                 .or_default()
-                .record(rec.passed);
+                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
         }
+        structural_scores.record(&tree, &node_receipts);
         let explored = node_receipts.len();
         episodes.push(ScenarioEpisodeTreeReceipt {
             episode_index: tree.episode_index,
@@ -327,22 +441,43 @@ pub fn run_procedural_nursery_tree_sweep(
         });
     }
 
+    let report_rewriter_model = config
+        .rewriter
+        .as_ref()
+        .map(|r| r.model_label().to_string())
+        .or_else(|| {
+            config
+                .loaded_bank
+                .as_ref()
+                .and_then(|b| b.rewriter_model.clone())
+        });
+    let report_max_depth = if config.act_filter.is_some() || config.loaded_bank.is_some() {
+        max_depth.clamp(1, 7)
+    } else {
+        config.max_depth.clamp(1, 7)
+    };
+
     Ok(ProceduralTreeSweepReport {
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: worker_cart_path
             .or_else(|| config.cartridge.as_ref().map(|p| p.display().to_string())),
         cartridge_sha256,
-        rewriter_model: config.rewriter.as_ref().map(|r| r.model_label().to_string()),
+        rewriter_model: report_rewriter_model,
         scale_band: config.scale_band,
+        act_filter: config.act_filter.map(|a| a.as_cli_slug().to_string()),
         seed: config.seed,
         jobs,
         branch_factor: config.branch_factor.clamp(1, 4),
-        max_depth: config.max_depth.clamp(1, 7),
+        max_depth: report_max_depth,
         beam_width: config.beam_width.filter(|&k| k > 0),
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
         total_episodes: episodes.len(),
         overall,
+        structural_scores: Some(structural_scores),
+        by_act,
+        by_act_flavor,
+        by_archetype,
         by_schema_trait,
         by_task_kind,
         by_language,

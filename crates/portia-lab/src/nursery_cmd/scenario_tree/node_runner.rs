@@ -11,34 +11,39 @@ use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent, TypedTurnAction};
 use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeSubmission, ObservedTurnStep,
-    ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus, StepDriverEffect,
-    StepHarvestRole, WriteApprovalPolicy, DEFAULT_DRIVER_MAX_WRITE_ROWS,
+    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeOracleSpec, NodeSubmission,
+    ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
+    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, TwinEvidence, WriteApprovalPolicy,
+    DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::{
     emit_replay_spans_for_episode, replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind,
     CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan,
     EpisodeYield, SessionEvent, SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
 };
-use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
+use portia_sql::session::{
+    wire_visible_read_rows, AskUserReply, DriverObservation, LiveSqlSessionDriver,
+};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Inherited state passed from a parent node to each of its child branch nodes.
 #[derive(Debug, Clone)]
-pub(super) struct NodeParentFrontier {
-    pub(super) sqlite_path: Option<PathBuf>,
-    pub(super) parent_passed: bool,
-    pub(super) wire_history: Vec<EpisodeWireSpan>,
-    pub(super) ancestor_probes: Vec<String>,
-    pub(super) ancestor_waves: Vec<AncestorWaveSummary>,
+pub(in crate::nursery_cmd) struct NodeParentFrontier {
+    pub(in crate::nursery_cmd) sqlite_path: Option<PathBuf>,
+    pub(in crate::nursery_cmd) parent_passed: bool,
+    pub(in crate::nursery_cmd) unbroken_lineage: bool,
+    pub(in crate::nursery_cmd) wire_history: Vec<EpisodeWireSpan>,
+    pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
+    pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
 }
 
 impl NodeParentFrontier {
-    pub(super) fn root() -> Self {
+    pub(in crate::nursery_cmd) fn root() -> Self {
         Self {
             sqlite_path: None,
             parent_passed: true,
+            unbroken_lineage: true,
             wire_history: Vec::new(),
             ancestor_probes: Vec::new(),
             ancestor_waves: Vec::new(),
@@ -46,14 +51,14 @@ impl NodeParentFrontier {
     }
 }
 
-pub(super) struct ExecutedNodeOutcome {
-    pub(super) receipt: ScenarioNodeReceipt,
-    pub(super) failure_packet: Option<ForensicFailurePacket>,
-    pub(super) next_frontier: NodeParentFrontier,
+pub(in crate::nursery_cmd) struct ExecutedNodeOutcome {
+    pub(in crate::nursery_cmd) receipt: ScenarioNodeReceipt,
+    pub(in crate::nursery_cmd) failure_packet: Option<ForensicFailurePacket>,
+    pub(in crate::nursery_cmd) next_frontier: NodeParentFrontier,
 }
 
 fn effective_node_turn_budget(configured_max_turns: usize, table_count: usize) -> usize {
-    configured_max_turns.max(1).max(table_count + 8)
+    configured_max_turns.max(1).max(table_count + 12)
 }
 
 fn observation_flags(obs: &DriverObservation) -> (bool, bool) {
@@ -87,19 +92,80 @@ fn derive_observed_status(
     }
 }
 
+/// Evidence belongs to the current room. Only visible read results can unlock a twin reply.
+#[derive(Default)]
+pub(super) struct RoomClarification {
+    twins: TwinEvidence,
+}
+
+impl RoomClarification {
+    pub(super) fn observe(
+        &mut self,
+        world: &ProceduralSqlWorld,
+        node: &ScenarioBranchNode,
+        driver: &LiveSqlSessionDriver,
+        payload: &str,
+        obs: &DriverObservation,
+    ) {
+        if obs.mode == Mode::Read
+            && obs.ok
+            && matches!(
+                node.oracle,
+                NodeOracleSpec::AmbiguousTwinAsk { .. }
+                    | NodeOracleSpec::CommitWrite {
+                        requires_clarification_ask: true,
+                        ..
+                    }
+            )
+        {
+            self.twins.observe(
+                world,
+                driver.backend(),
+                payload,
+                &wire_visible_read_rows(obs),
+            );
+        }
+    }
+
+    /// None yields the floor to the next user prompt without forwarding an observation.
+    pub(super) fn reply<'a>(&self, node: &'a ScenarioBranchNode) -> Option<&'a str> {
+        let ready = match node.oracle {
+            NodeOracleSpec::AmbiguousTwinAsk { .. } => self.twins.grounded(),
+            NodeOracleSpec::CommitWrite {
+                requires_clarification_ask: true,
+                ..
+            } => self.twins.candidate_rows_seen(),
+            _ => true,
+        };
+        if !ready {
+            return Some("Could you check which records match the request first?");
+        }
+        if node.task_kind.expected_final_status() == ScenarioOutcomeStatus::AwaitingClarification {
+            return None;
+        }
+        Some(
+            node.ask_reply
+                .as_deref()
+                .unwrap_or("Please proceed using the criteria in the request."),
+        )
+    }
+}
+
 fn run_self_check_reference_steps(
+    world: &ProceduralSqlWorld,
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
 ) -> Result<(Vec<SessionEvent<DriverObservation>>, bool)> {
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
 
+    let mut clarification = RoomClarification::default();
     for (idx, step) in node.reference_steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
                 "self-check node {} ({}) step {:?} illegal (legal={legal:?}) on {:?}",
-                node.node_id,
+                node.node_id(),
                 node.task_kind.slug(),
                 step.mode,
                 step.payload
@@ -134,12 +200,13 @@ fn run_self_check_reference_steps(
                 driver.execute_turn(Mode::Write, &step.payload, |_| Ok(reply.clone()))
             }
             (_, StepDriverEffect::Execute { ask_reply }) => {
-                if step.mode == Mode::Ask
-                    && node.task_kind.expected_final_status()
-                        == ScenarioOutcomeStatus::AwaitingClarification
-                {
-                    awaiting_clarification = true;
-                    driver.chitchat_ask_observation(idx)
+                if step.mode == Mode::Ask {
+                    if let Some(reply) = clarification.reply(node) {
+                        driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.to_owned()))
+                    } else {
+                        awaiting_clarification = true;
+                        driver.chitchat_ask_observation(idx)
+                    }
                 } else {
                     let default_reply = if step.mode == Mode::Write {
                         "ALLOW"
@@ -152,6 +219,7 @@ fn run_self_check_reference_steps(
             }
         };
 
+        clarification.observe(world, node, driver, &step.payload, &obs);
         events.push(SessionEvent {
             mode: step.mode,
             route: step.mode.route_tag(),
@@ -166,31 +234,99 @@ fn run_self_check_reference_steps(
     Ok((events, awaiting_clarification))
 }
 
-fn run_live_worker_node(
+fn emit_completed_room_replay_spans(
+    wave_index: usize,
+    user_prompt: &str,
+    disp: KvPrefillDisposition,
+    events: &[SessionEvent<DriverObservation>],
+    bank_policy: &BankResolutionPolicy,
+) -> Result<Vec<EpisodeWireSpan>> {
+    let mut normalized = events.to_vec();
+    if let Some(last) = normalized.last_mut() {
+        if last.mode == Mode::Ask && !last.observation.is_chat_continuation {
+            last.observation = last.observation.clone().with_chat_continuation(true);
+        }
+    }
+    emit_replay_spans_for_episode(wave_index, user_prompt, disp, &normalized, bank_policy)
+}
+
+/// Deterministically replay `tree.lineage_to(target_nid)`'s ancestor `0..depth` `reference_steps`
+/// through an isolated in-memory `LiveSqlSessionDriver` and synthesize the exact warm
+/// `Vec<EpisodeWireSpan>` and `ancestor_probes` for checkpoint rescue (`!parent.parent_passed` or
+/// direct `depth > 0` `--only-node` entry without live parent wire spans).
+pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
+    tree: &ScenarioBranchTree,
+    target_nid: usize,
+    bank_policy: &BankResolutionPolicy,
+) -> Result<(Vec<EpisodeWireSpan>, Vec<String>)> {
+    let lineage = tree.lineage_to(target_nid);
+    let ancestor_count = lineage.len().saturating_sub(1);
+    if ancestor_count == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut temp_driver = tree.world.open_session_driver(false, false, &[])?;
+    let mut wire = Vec::new();
+    let mut probes = Vec::new();
+    for (wave_idx, anc_node) in lineage[..ancestor_count].iter().enumerate() {
+        if wave_idx > 0 {
+            temp_driver.begin_new_task();
+        }
+        temp_driver.set_read_only(anc_node.is_read_only())?;
+        let (anc_events, _awaiting_ask) =
+            run_self_check_reference_steps(&tree.world, &mut temp_driver, anc_node)?;
+        for ev in &anc_events {
+            if ev.mode == Mode::Probe && ev.observation.ok {
+                probes.push(ev.payload.clone());
+            }
+        }
+        let disp = if wire.is_empty() {
+            KvPrefillDisposition::ResetSessionKv
+        } else {
+            KvPrefillDisposition::PreserveStatefulSessionKv
+        };
+        let spans = emit_completed_room_replay_spans(
+            wave_idx,
+            &anc_node.user_prompt,
+            disp,
+            &anc_events,
+            bank_policy,
+        )?;
+        wire.extend(spans);
+    }
+    Ok((wire, probes))
+}
+
+pub(in crate::nursery_cmd) fn run_live_worker_node(
+    world: &ProceduralSqlWorld,
     driver: &mut LiveSqlSessionDriver,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut impl WorkerTransport,
     node: &ScenarioBranchNode,
-    parent: &NodeParentFrontier,
+    effective_wire_history: &[EpisodeWireSpan],
     turn_budget: usize,
 ) -> (
     Vec<SessionEvent<DriverObservation>>,
     bool,
     Option<MidTurnAbortDiagnostic>,
+    Vec<EpisodeWireSpan>,
 ) {
-    let reset_model_session = if parent.wire_history.is_empty() || !parent.parent_passed {
+    let reset_model_session = if effective_wire_history.is_empty() {
         true
     } else {
         if let Err(err) = worker.reset_session().and_then(|_| {
             replay_wire_spans_into_worker(
                 worker,
-                &parent.wire_history,
+                effective_wire_history,
                 KvPrefillDisposition::ResetSessionKv,
             )
         }) {
             return (
                 Vec::new(),
                 false,
-                Some(build_abort_diagnostic(&err, &InFlightTurnTracker::default())),
+                Some(build_abort_diagnostic(
+                    &err,
+                    &InFlightTurnTracker::default(),
+                )),
+                Vec::new(),
             );
         }
         false
@@ -199,13 +335,13 @@ fn run_live_worker_node(
     let ep_cfg = EpisodeConfig {
         max_turns: turn_budget,
         max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
-        base_ui_turn_index: parent.ancestor_waves.len(),
+        base_ui_turn_index: node.depth(),
         reset_policy: if reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
         } else {
             SessionResetPolicy::PreserveWarmSessionKv
         },
-        ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
         capture: CaptureRequest::none(),
     };
 
@@ -215,78 +351,77 @@ fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
 
-    let run_res: Result<()> = (|| {
-        loop {
-            let yielded = machine.poll_step_with(driver, worker, None, |ev| match ev {
-                EpisodeStreamEvent::TurnStarted { .. } => tracker.clear_for_new_turn(),
-                EpisodeStreamEvent::RelayEvent {
-                    event:
-                        RelayStreamEvent::TrunkTokenStepped {
-                            selected_mode,
-                            plan_so_far,
-                            payload_so_far,
-                            ..
-                        },
-                    ..
-                } => {
-                    if selected_mode.is_some() {
-                        tracker.mode = *selected_mode;
-                    }
-                    tracker.plan = plan_so_far.clone();
-                    tracker.payload = payload_so_far.clone();
+    let mut clarification = RoomClarification::default();
+    let mut events_observed = 0;
+    let run_res: Result<()> = (|| loop {
+        let yielded = machine.poll_step_with(driver, worker, None, |ev| match ev {
+            EpisodeStreamEvent::TurnStarted { .. } => tracker.clear_for_new_turn(),
+            EpisodeStreamEvent::RelayEvent {
+                event:
+                    RelayStreamEvent::TrunkTokenStepped {
+                        selected_mode,
+                        plan_so_far,
+                        payload_so_far,
+                        ..
+                    },
+                ..
+            } => {
+                if selected_mode.is_some() {
+                    tracker.mode = *selected_mode;
                 }
-                _ => {}
-            })?;
+                tracker.plan = plan_so_far.clone();
+                tracker.payload = payload_so_far.clone();
+            }
+            _ => {}
+        })?;
 
-            match yielded {
-                EpisodeYield::AwaitingAsk {
-                    widget,
-                    completed_turn,
-                    ..
-                } => match widget {
-                    AskWidgetKind::WriteSqlConfirm { .. } => {
-                        let reply = match &node.operator_policy {
-                            WriteApprovalPolicy::Approve => "ALLOW".to_string(),
-                            WriteApprovalPolicy::Veto => "VETO".to_string(),
-                            WriteApprovalPolicy::Revise { operator_note, .. } if !revise_sent => {
-                                revise_sent = true;
-                                format!("REVISE: {operator_note}")
-                            }
-                            WriteApprovalPolicy::Revise { .. } => "ALLOW".to_string(),
-                        };
-                        machine.resume_ask_reply(driver, worker, &reply)?;
-                    }
-                    AskWidgetKind::ConversationalClarify => {
-                        if node.task_kind.expected_final_status()
-                            == ScenarioOutcomeStatus::AwaitingClarification
-                        {
-                            awaiting_clarification = true;
-                            let obs = driver.chitchat_ask_observation(machine.events().len());
-                            pending_suspended_ask = Some(SessionEvent {
-                                mode: completed_turn.mode,
-                                route: completed_turn.route,
-                                plan: completed_turn.plan,
-                                payload: completed_turn.payload,
-                                action: completed_turn.action,
-                                observation: obs,
-                                ask_widget: Some(AskWidgetKind::ConversationalClarify),
-                            });
-                            return Ok(());
+        for event in &machine.events()[events_observed..] {
+            clarification.observe(world, node, driver, &event.payload, &event.observation);
+        }
+        events_observed = machine.events().len();
+        match yielded {
+            EpisodeYield::AwaitingAsk {
+                widget,
+                completed_turn,
+                ..
+            } => match widget {
+                AskWidgetKind::WriteSqlConfirm { .. } => {
+                    let reply = match &node.operator_policy {
+                        WriteApprovalPolicy::Approve => "ALLOW".to_string(),
+                        WriteApprovalPolicy::Veto => "VETO".to_string(),
+                        WriteApprovalPolicy::Revise { operator_note, .. } if !revise_sent => {
+                            revise_sent = true;
+                            format!("REVISE: {operator_note}")
                         }
-                        let reply = node
-                            .ask_reply
-                            .as_deref()
-                            .unwrap_or("Proceed with the primary requested record.");
-                        machine.resume_ask_reply(driver, worker, reply)?;
-                    }
-                },
-                EpisodeYield::Finished { receipt } => {
-                    if let Some(ref term_err) = receipt.termination_reason {
-                        let as_anyhow = anyhow::Error::new(term_err.clone());
-                        bail!(as_anyhow);
-                    }
-                    return Ok(());
+                        WriteApprovalPolicy::Revise { .. } => "ALLOW".to_string(),
+                    };
+                    machine.resume_ask_reply(driver, worker, &reply)?;
                 }
+                AskWidgetKind::ConversationalClarify => {
+                    if let Some(reply) = clarification.reply(node) {
+                        machine.resume_ask_reply(driver, worker, reply)?;
+                    } else {
+                        awaiting_clarification = true;
+                        let obs = driver.chitchat_ask_observation(machine.events().len());
+                        pending_suspended_ask = Some(SessionEvent {
+                            mode: completed_turn.mode,
+                            route: completed_turn.route,
+                            plan: completed_turn.plan,
+                            payload: completed_turn.payload,
+                            action: completed_turn.action,
+                            observation: obs,
+                            ask_widget: Some(AskWidgetKind::ConversationalClarify),
+                        });
+                        return Ok(());
+                    }
+                }
+            },
+            EpisodeYield::Finished { receipt } => {
+                if let Some(ref term_err) = receipt.termination_reason {
+                    let as_anyhow = anyhow::Error::new(term_err.clone());
+                    bail!(as_anyhow);
+                }
+                return Ok(());
             }
         }
     })();
@@ -296,11 +431,16 @@ fn run_live_worker_node(
         events.push(suspended_ev);
     }
     let abort_diag = run_res.err().map(|e| build_abort_diagnostic(&e, &tracker));
-    (events, awaiting_clarification, abort_diag)
+    (
+        events,
+        awaiting_clarification,
+        abort_diag,
+        machine.spans().to_vec(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_single_scenario_node(
+pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     tree: &ScenarioBranchTree,
     node: &ScenarioBranchNode,
     canonical_intent: Option<String>,
@@ -311,12 +451,25 @@ pub(super) fn execute_single_scenario_node(
     worker_slot: usize,
 ) -> Result<ExecutedNodeOutcome> {
     let started = Instant::now();
+    let nid = node.node_id();
     let child_sqlite_path = snapshot_dir.join(format!(
         "ep{:03}_node_{:04}.sqlite",
-        tree.episode_index, node.node_id
+        tree.episode_index, nid
+    ));
+    let pre_sqlite_path = snapshot_dir.join(format!(
+        "ep{:03}_node_{:04}_pre.sqlite",
+        tree.episode_index, nid
     ));
 
-    if let Some(ref p_path) = parent.sqlite_path.as_ref().filter(|_| parent.parent_passed) {
+    let needs_checkpoint_rescue =
+        node.depth() > 0 && (!parent.parent_passed || parent.wire_history.is_empty());
+    let unbroken_lineage = parent.unbroken_lineage && !needs_checkpoint_rescue;
+
+    if let Some(ref p_path) = parent
+        .sqlite_path
+        .as_ref()
+        .filter(|_| parent.parent_passed && !needs_checkpoint_rescue)
+    {
         std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
             format!(
                 "failed copying parent SQLite snapshot {:?} to {:?}",
@@ -326,12 +479,29 @@ pub(super) fn execute_single_scenario_node(
     } else {
         write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
     }
+    std::fs::copy(&child_sqlite_path, &pre_sqlite_path).with_context(|| {
+        format!(
+            "failed snapshotting pre-turn SQLite {:?} to {:?}",
+            child_sqlite_path, pre_sqlite_path
+        )
+    })?;
 
-    let mut driver =
-        LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+    let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.spec.table_count);
+    let bank_policy = worker
+        .as_deref()
+        .map(WorkerTransport::bank_resolution_policy)
+        .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
 
-    if parent.parent_passed && !parent.ancestor_probes.is_empty() {
-        for probe_sql in &parent.ancestor_probes {
+    let (effective_parent_wire, effective_parent_probes) = if needs_checkpoint_rescue {
+        synthesize_checkpoint_lineage(tree, nid, &bank_policy)?
+    } else {
+        (parent.wire_history.clone(), parent.ancestor_probes.clone())
+    };
+
+    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+
+    if !effective_parent_probes.is_empty() {
+        for probe_sql in &effective_parent_probes {
             let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| Ok("ALLOW".to_string()));
             if !obs.ok {
                 bail!(
@@ -341,34 +511,38 @@ pub(super) fn execute_single_scenario_node(
             }
         }
         driver.begin_new_task();
-    } else if node.depth > 0 {
-        if node.catalog_discovered_entering {
+    } else if node.depth() > 0 {
+        if node.transition.entering.memory.catalog_discovered {
             let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".to_string()));
         }
-        for tbl in &node.probed_tables_entering {
+        for tbl in &node.transition.entering.memory.probed_tables {
             let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
             let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok("ALLOW".to_string()));
         }
         driver.begin_new_task();
     }
-    driver.set_read_only(node.read_only)?;
+    driver.set_read_only(node.is_read_only())?;
 
-    let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.spec.table_count);
-    let bank_policy = worker
-        .as_deref()
-        .map(WorkerTransport::bank_resolution_policy)
-        .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
-
-    let (events, awaiting_clarification, abort_diag) = match worker {
-        Some(live_worker) => {
-            run_live_worker_node(&mut driver, live_worker, node, parent, turn_budget)
-        }
-        None => match run_self_check_reference_steps(&mut driver, node) {
-            Ok((evs, await_ask)) => (evs, await_ask, None),
+    let is_live = worker.is_some();
+    let (events, awaiting_clarification, abort_diag, live_spans) = match worker {
+        Some(live_worker) => run_live_worker_node(
+            &tree.world,
+            &mut driver,
+            live_worker,
+            node,
+            &effective_parent_wire,
+            turn_budget,
+        ),
+        None => match run_self_check_reference_steps(&tree.world, &mut driver, node) {
+            Ok((evs, await_ask)) => (evs, await_ask, None, Vec::new()),
             Err(err) => (
                 Vec::new(),
                 false,
-                Some(build_abort_diagnostic(&err, &InFlightTurnTracker::default())),
+                Some(build_abort_diagnostic(
+                    &err,
+                    &InFlightTurnTracker::default(),
+                )),
+                Vec::new(),
             ),
         },
     };
@@ -400,6 +574,7 @@ pub(super) fn execute_single_scenario_node(
         node,
         NodeSubmission::TurnTrace {
             steps: observed_steps,
+            pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&child_sqlite_path),
         },
     );
@@ -412,6 +587,16 @@ pub(super) fn execute_single_scenario_node(
         failure_reasons.push(reason.to_string());
     }
     let passed = abort_diag.is_none() && verdict.is_pass();
+    let verdict_tier = if abort_diag.is_some() {
+        "failed".to_string()
+    } else {
+        verdict.tier_slug().to_string()
+    };
+    let clearance_notes = if passed {
+        verdict.clearance_notes().to_vec()
+    } else {
+        Vec::new()
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let compact_turns: Vec<CompactNodeTranscriptTurn> = events
@@ -421,12 +606,19 @@ pub(super) fn execute_single_scenario_node(
             plan: ev.plan.clone(),
             payload: ev.payload.clone(),
             ok: ev.observation.ok,
+            write_outcome: (ev.mode == Mode::Write && ev.observation.ok).then(|| {
+                match observation_flags(&ev.observation) {
+                    (true, _) => super::RecordedWriteOutcome::Vetoed,
+                    (_, true) => super::RecordedWriteOutcome::Revised,
+                    _ => super::RecordedWriteOutcome::Executed,
+                }
+            }),
         })
         .collect();
 
     let schema_trait = tree.world.spec.schema_trait_slug();
     let task_kind_slug = node.task_kind.slug();
-    let lang_str = node.language.iso_code().to_string();
+    let lang_str = node.language().iso_code().to_string();
 
     let failure_packet = if !passed {
         let forensic_turns: Vec<ForensicTurnRecord> = events
@@ -450,18 +642,18 @@ pub(super) fn execute_single_scenario_node(
         Some(ForensicFailurePacket {
             episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
-            node_id: node.node_id,
-            parent_node_id: node.parent_node_id,
-            depth: node.depth,
+            node_id: nid,
+            parent_node_id: node.parent_node_id(),
+            depth: node.depth(),
             seed: cfg.seed,
             schema_traits: schema_trait.clone(),
             table_count: tree.world.spec.table_count,
             columns_per_table: tree.world.spec.columns_per_table,
             language: lang_str.clone(),
             task_kind: task_kind_slug.clone(),
-            read_only: node.read_only,
+            read_only: node.is_read_only(),
             operator_policy: node.operator_policy.clone(),
-            replay_command: format_replay_command(cfg, tree.episode_index, node.node_id),
+            replay_command: format_replay_command(cfg, tree.episode_index, nid),
             canonical_intent: canonical_intent.clone(),
             user_prompt: node.user_prompt.clone(),
             ancestor_waves: parent.ancestor_waves.clone(),
@@ -472,36 +664,37 @@ pub(super) fn execute_single_scenario_node(
             reference_sql: extract_reference_sql(node),
             expected_status,
             observed_status,
-            table_diff: compute_expected_vs_actual_diff(&tree.world, node, &child_sqlite_path),
+            table_diff: compute_expected_vs_actual_diff(
+                &tree.world,
+                node,
+                Some(&pre_sqlite_path),
+                &child_sqlite_path,
+            ),
             failure_reasons: failure_reasons.clone(),
         })
     } else {
         None
     };
 
-    let mut next_wire = if parent.parent_passed {
-        parent.wire_history.clone()
-    } else {
-        Vec::new()
-    };
-    if passed && !awaiting_clarification {
+    let mut next_wire = effective_parent_wire;
+    if passed && is_live {
+        next_wire.extend(live_spans);
+    } else if passed {
         let disp = if next_wire.is_empty() {
             KvPrefillDisposition::ResetSessionKv
         } else {
             KvPrefillDisposition::PreserveStatefulSessionKv
         };
-        if let Ok(spans) = emit_replay_spans_for_episode(
-            parent.ancestor_waves.len(),
+        next_wire.extend(emit_completed_room_replay_spans(
+            node.depth(),
             &node.user_prompt,
             disp,
             &events,
             &bank_policy,
-        ) {
-            next_wire.extend(spans);
-        }
+        )?);
     }
 
-    let mut next_probes = parent.ancestor_probes.clone();
+    let mut next_probes = effective_parent_probes;
     let mut committed_sql = Vec::new();
     for ev in &events {
         if ev.mode == Mode::Probe && ev.observation.ok {
@@ -516,8 +709,8 @@ pub(super) fn execute_single_scenario_node(
 
     let mut next_ancestors = parent.ancestor_waves.clone();
     next_ancestors.push(AncestorWaveSummary {
-        node_id: node.node_id,
-        depth: node.depth,
+        node_id: nid,
+        depth: node.depth(),
         user_prompt: node.user_prompt.clone(),
         committed_sql,
         terminal_mode: events.last().map(|e| e.mode),
@@ -527,9 +720,18 @@ pub(super) fn execute_single_scenario_node(
     let receipt = ScenarioNodeReceipt {
         episode_index: tree.episode_index,
         tree_id: tree.tree_id.clone(),
-        node_id: node.node_id,
-        parent_node_id: node.parent_node_id,
-        depth: node.depth,
+        node_id: nid,
+        parent_node_id: node.parent_node_id(),
+        depth: node.depth(),
+        act: tree.act.top_tier_slug().to_string(),
+        act_flavor: tree.act.slug().to_string(),
+        schema_archetype: tree.schema_archetype.slug().to_string(),
+        persona: node.persona().slug().to_string(),
+        modifiers: node
+            .active_modifiers()
+            .into_iter()
+            .map(|m| m.slug().to_string())
+            .collect(),
         stance: node.stance.as_str().to_string(),
         schema_trait,
         table_count: tree.world.spec.table_count,
@@ -540,6 +742,10 @@ pub(super) fn execute_single_scenario_node(
         expected_status,
         observed_status,
         passed,
+        unbroken_lineage,
+        checkpoint_rescue: Some(needs_checkpoint_rescue),
+        verdict_tier,
+        clearance_notes,
         turns_executed: events.len(),
         worker_slot,
         elapsed_ms,
@@ -553,6 +759,7 @@ pub(super) fn execute_single_scenario_node(
         next_frontier: NodeParentFrontier {
             sqlite_path: Some(child_sqlite_path),
             parent_passed: passed,
+            unbroken_lineage: unbroken_lineage && passed,
             wire_history: next_wire,
             ancestor_probes: next_probes,
             ancestor_waves: next_ancestors,

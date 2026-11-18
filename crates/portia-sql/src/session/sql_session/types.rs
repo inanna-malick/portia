@@ -93,6 +93,11 @@ impl TaskWriteHistory {
     }
 
     #[must_use]
+    pub const fn has_rolled_back_attempt(self) -> bool {
+        matches!(self, Self::RolledBackAttempt)
+    }
+
+    #[must_use]
     pub const fn record_committed(self) -> Self {
         match self {
             Self::Clean | Self::RolledBackAttempt => Self::Committed(NonZeroU64::MIN),
@@ -119,6 +124,7 @@ pub struct TaskEpistemicState {
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_verification_tables: BTreeSet<TableName>,
+    pub seen_reads_at_version: Option<(u64, BTreeSet<String>)>,
 }
 
 impl TaskEpistemicState {
@@ -136,9 +142,10 @@ impl TaskEpistemicState {
     /// Project per-task probe/read/write counts onto the closed [`crate::TaskEpistemicPhase`] witness.
     #[must_use]
     pub const fn epistemic_phase(&self) -> crate::TaskEpistemicPhase {
-        crate::TaskEpistemicPhase::from_task_counts(
+        crate::TaskEpistemicPhase::from_task_state(
             self.task_probes_executed,
             self.data_observed(),
+            self.writes.has_rolled_back_attempt(),
         )
     }
 }

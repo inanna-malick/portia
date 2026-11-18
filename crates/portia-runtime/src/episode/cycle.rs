@@ -104,10 +104,15 @@ pub enum SessionRunError {
 }
 
 /// Epoch-aware cycle detector shared across CLI, REPL/TUI, JSON-RPC coroutine, and Nursery loops.
+///
+/// `Mode::Write` and `Mode::Probe` fail closed on the first duplicate at the same
+/// `(state_version, write_confirm)` epoch (`max_occurrences = 1`), while read-only `Mode::Read`
+/// allows one confirmation re-read (`max_occurrences = 2`, e.g. re-checking a primary table after
+/// inspecting a sibling table) and aborts on a third identical `SELECT`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnCycleDetector {
     epoch: Option<(u64, WriteConfirmState)>,
-    seen: BTreeMap<(Mode, String), usize>,
+    seen: BTreeMap<(Mode, String), (usize, usize)>,
 }
 
 impl TurnCycleDetector {
@@ -122,7 +127,7 @@ impl TurnCycleDetector {
         self.seen.retain(|(mode, _), _| *mode != Mode::Read);
     }
 
-    /// Observe `(mode, payload)` at `(version, write_confirm)` on `turn`, failing closed on duplicates.
+    /// Observe `(mode, payload)` at `(version, write_confirm)` on `turn`, failing closed on stuck loops.
     pub fn observe(
         &mut self,
         mode: Mode,
@@ -136,17 +141,26 @@ impl TurnCycleDetector {
             self.seen.clear();
             self.epoch = Some(current_epoch);
         }
+        let max_occurrences = match mode {
+            Mode::Read => 2usize,
+            Mode::Probe | Mode::Write | Mode::Ask | Mode::Result | Mode::Abstain => 1usize,
+        };
         let key = (mode, payload.trim().to_string());
-        if let Some(&first_turn) = self.seen.get(&key) {
-            return Err(SessionRunError::RepeatedTurn {
-                first_turn,
-                repeated_turn: turn,
-                mode,
-                payload: key.1,
-                state_version: version,
-            });
+        if let Some((first_turn, count)) = self.seen.get_mut(&key) {
+            if *count >= max_occurrences {
+                let first = *first_turn;
+                return Err(SessionRunError::RepeatedTurn {
+                    first_turn: first,
+                    repeated_turn: turn,
+                    mode,
+                    payload: key.1,
+                    state_version: version,
+                });
+            }
+            *count += 1;
+            return Ok(());
         }
-        self.seen.insert(key, turn);
+        self.seen.insert(key, (turn, 1));
         Ok(())
     }
 }

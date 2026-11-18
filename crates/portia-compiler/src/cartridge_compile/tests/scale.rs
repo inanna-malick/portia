@@ -125,6 +125,8 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
         mode_target_vectors: Some(mode_target_vectors),
         required_payload_modes: Vec::new(),
         capture_row_banks: Vec::new(),
+        row_trajectory_ids: Vec::new(),
+        lowered_circuit_plan: None,
         model_family: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
         checkpoint_revision: Some("rev-scale-test".to_string()),
         base_intermediate_size: Some(3584),

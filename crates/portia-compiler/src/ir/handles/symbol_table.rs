@@ -90,10 +90,16 @@ impl WireSymbolTable {
     }
 
     pub fn locus_for_key(&mut self, key: &str) -> Locus {
-        *self
-            .loci
-            .entry(key.to_string())
-            .or_insert_with(Locus::new_wire)
+        if let Some(&existing) = self.loci.get(key) {
+            return existing;
+        }
+        let minted = key
+            .strip_prefix("locus#")
+            .and_then(|s| s.parse::<NonZeroU64>().ok())
+            .filter(|cand| !self.loci.values().any(|l| l.id() == *cand))
+            .map_or_else(Locus::new_wire, Locus::deterministic_wire);
+        self.loci.insert(key.to_string(), minted);
+        minted
     }
 
     pub fn axis_for_key(&mut self, key: &str) -> Axis {

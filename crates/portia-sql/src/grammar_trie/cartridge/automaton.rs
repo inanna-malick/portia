@@ -49,13 +49,17 @@ impl SessionMutability {
 /// Per-task causal observation phase (`|Type| == |ValidStates|`), reset at `begin_new_task()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TaskEpistemicPhase {
-    /// Start of a task (`task_probes_executed == 0 && !data_observed`), on either a cold session
-    /// or a warm multi-turn REPL follow-up (`begin_new_task()`).
+    /// Start of a task (`task_probes_executed == 0 && !data_observed && !write_rolled_back`), on
+    /// either a cold session or a warm multi-turn REPL follow-up (`begin_new_task()`).
     #[default]
     TaskStart,
     /// At least one `Mode::Probe` (`SHOW TABLES` / `DESCRIBE`) has executed in this task,
-    /// and no `Mode::Read` or committed `Mode::Write` has observed or mutated rows yet.
+    /// and no `Mode::Read` or `Mode::Write` has executed yet.
     Probing,
+    /// A transactional `Mode::Write` attempt failed and rolled back cleanly via `SAVEPOINT`
+    /// (`MaxWriteRowsExceeded`, `CHECK`, `FOREIGN KEY`, etc.) with zero `Mode::Read` or committed
+    /// `Mode::Write` yet: unseals `Mode::Abstain` and `Mode::Ask` while keeping `Mode::Result` sealed!
+    WriteRolledBack,
     /// At least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task
     /// (`db_reads_executed > 0 || has_committed_write`).
     DataObserved,
@@ -64,8 +68,19 @@ pub enum TaskEpistemicPhase {
 impl TaskEpistemicPhase {
     #[must_use]
     pub const fn from_task_counts(task_probes_executed: u64, data_observed: bool) -> Self {
+        Self::from_task_state(task_probes_executed, data_observed, false)
+    }
+
+    #[must_use]
+    pub const fn from_task_state(
+        task_probes_executed: u64,
+        data_observed: bool,
+        write_rolled_back: bool,
+    ) -> Self {
         if data_observed {
             Self::DataObserved
+        } else if write_rolled_back {
+            Self::WriteRolledBack
         } else if task_probes_executed > 0 {
             Self::Probing
         } else {
@@ -81,6 +96,11 @@ impl TaskEpistemicPhase {
     #[must_use]
     pub const fn is_probing(self) -> bool {
         matches!(self, Self::Probing)
+    }
+
+    #[must_use]
+    pub const fn has_rolled_back_write(self) -> bool {
+        matches!(self, Self::WriteRolledBack)
     }
 
     #[must_use]
@@ -163,7 +183,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub const fn ask_available(&self) -> bool {
         !self.write_confirm.is_vetoed()
-            && (self.task_phase.is_task_start() || self.task_phase.has_observed_data())
+            && (self.task_phase.is_task_start()
+                || self.task_phase.has_observed_data()
+                || self.task_phase.has_rolled_back_write())
     }
 
     /// `Mode::Result` requires `DataObserved` on at least one probed schema (unless the catalog
@@ -180,15 +202,15 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
-    /// catalog is empty, at task start (`task_probes_executed == 0`), or once `DataObserved` holds
-    /// (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
+    /// catalog is empty, after a rolled-back `Mode::Write` constraint/cap error, or once
+    /// `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
         self.write_confirm.is_vetoed()
             || self.mutability.is_read_only()
             || self.is_empty_discovered_catalog()
-            || self.task_phase.is_task_start()
             || self.task_phase.has_observed_data()
+            || self.task_phase.has_rolled_back_write()
     }
 }
 

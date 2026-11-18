@@ -4,7 +4,7 @@
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus, replay_lineage_on_live_driver, EpistemicRuleTag, StepHarvestRole,
+    build_calibration_corpus_v2, replay_lineage_on_live_driver, EpistemicRuleTag, StepHarvestRole,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -149,12 +149,12 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
     seed: u64,
 ) -> String {
     std::fs::create_dir_all(dir).expect("create mock worker dir");
-    let trees = build_calibration_corpus(max_episodes, seed);
+    let trees = build_calibration_corpus_v2(max_episodes, seed, None);
     let mut route_map: BTreeMap<String, [usize; 2]> = BTreeMap::new();
 
     for tree in &trees {
         for node in &tree.nodes {
-            let receipt = replay_lineage_on_live_driver(tree, node.node_id)
+            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
                 .expect("procedural calibration lineage must replay");
             let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
                 .reference_steps
@@ -234,8 +234,14 @@ def payload_layer_state(idx):
     pre[74], res[75] = 2.0, 8.0
     return {"pre_mlp": pre, "residual": res}
 
-session_text, cur_mode, cur_write_dim, router_bg_step, plan_step = "", "READ", 76, 0, 0
+kv_slots = {"default": ""}
+active_slot = "default"
+cur_mode, cur_write_dim, router_bg_step, plan_step = "READ", 76, 0, 0
 lit_queue, cur_next_idx, cur_next_top = [], 60, [200]
+
+def norm_slot(raw):
+    s = "" if raw is None else str(raw).strip()
+    return s if s else "default"
 
 for raw_line in sys.stdin:
     line = raw_line.strip()
@@ -243,14 +249,38 @@ for raw_line in sys.stdin:
         continue
     req = json.loads(line)
     op = req.get("op")
+    if op == "clone_kv_slot":
+        src_id = norm_slot(req.get("src_kv_slot"))
+        dst_id = norm_slot(req.get("dst_kv_slot"))
+        existed = src_id in kv_slots
+        if existed:
+            kv_slots[dst_id] = kv_slots[src_id]
+        else:
+            kv_slots[dst_id] = ""
+        resp = {"status": "kv_slot_cloned", "src_kv_slot": src_id, "dst_kv_slot": dst_id, "existed": existed}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        continue
+    if op == "drop_kv_slot":
+        drop_id = norm_slot(req.get("kv_slot"))
+        existed = kv_slots.pop(drop_id, None) is not None
+        resp = {"status": "kv_slot_dropped", "kv_slot": drop_id, "existed": existed}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        continue
+    active_slot = norm_slot(req.get("kv_slot"))
+    if active_slot not in kv_slots:
+        kv_slots[active_slot] = ""
     if op == "reset_session":
-        session_text, router_bg_step, plan_step, lit_queue = "", 0, 0, []
+        kv_slots[active_slot] = ""
+        router_bg_step, plan_step, lit_queue = 0, 0, []
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "prefill":
         if req.get("reset_kv"):
-            session_text = ""
+            kv_slots[active_slot] = ""
         txt = req.get("text", "")
-        session_text += txt
+        kv_slots[active_slot] += txt
+        session_text = kv_slots[active_slot]
         cap_layers = req.get("capture_layers") or []
         captured, top_ids = {}, []
         if cap_layers:
@@ -325,7 +355,7 @@ for raw_line in sys.stdin:
             captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
-        resp = {"status": "error", "message": f"unexpected op {op!r}"}
+        resp = {"status": "unknown_op", "op": "" if op is None else str(op)}
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####;

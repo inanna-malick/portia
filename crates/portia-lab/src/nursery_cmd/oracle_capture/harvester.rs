@@ -9,8 +9,9 @@ use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
 use portia_runtime::{
-    drive_teacher_forced_or_on_policy_capture_turn, CalibrationHistoryEntry, CalibrationPlanMode,
-    CaptureBoundary, CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
+    drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
+    CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureBoundary,
+    CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
 };
 use portia_sql::session::{
     format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, ObservationWireChunk,
@@ -165,48 +166,134 @@ fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHist
 }
 
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
-    pub(in crate::nursery_cmd) worker: &'a mut StdioQwenWorkerClient,
+    pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
+    pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
+    pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
+    pub(in crate::nursery_cmd) active_trajectory_id: u32,
     pub(in crate::nursery_cmd) turn_counter: usize,
+    pub(in crate::nursery_cmd) aux_pre_rows: Vec<Vec<f64>>,
+    pub(in crate::nursery_cmd) aux_res_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) pre_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) res_rows: Vec<Vec<f64>>,
+    pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
     pub(in crate::nursery_cmd) groups: BTreeMap<OracleRule, Vec<usize>>,
     pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
+    pub(in crate::nursery_cmd) plan_probe_post_catalog_pos: Vec<usize>,
+    pub(in crate::nursery_cmd) plan_probe_post_catalog_neg: Vec<usize>,
     pub(in crate::nursery_cmd) payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
-    pub(in crate::nursery_cmd) read_after_select_rows: Vec<(usize, u32, u32)>,
     pub(in crate::nursery_cmd) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) row_banks: Vec<WireBankKey>,
     pub(in crate::nursery_cmd) router_background_rows: Vec<usize>,
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
-    pub(in crate::nursery_cmd) fn new(
+    pub(in crate::nursery_cmd) fn new_with_aux_layer(
         worker: &'a mut StdioQwenWorkerClient,
+        aux_layer: Option<usize>,
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
     ) -> Self {
+        Self::build_internal(
+            Some(worker),
+            aux_layer,
+            target_layer,
+            expected_hidden_dim,
+            max_plan_tokens,
+        )
+    }
+
+    pub(in crate::nursery_cmd) fn new_merge_sink(
+        aux_layer: Option<usize>,
+        target_layer: usize,
+        expected_hidden_dim: usize,
+        max_plan_tokens: usize,
+    ) -> Self {
+        Self::build_internal(
+            None,
+            aux_layer,
+            target_layer,
+            expected_hidden_dim,
+            max_plan_tokens,
+        )
+    }
+
+    fn build_internal(
+        worker: Option<&'a mut StdioQwenWorkerClient>,
+        aux_layer: Option<usize>,
+        target_layer: usize,
+        expected_hidden_dim: usize,
+        max_plan_tokens: usize,
+    ) -> Self {
+        let aux_clean = aux_layer.filter(|&l| l != target_layer);
         let groups = OracleRule::ALL.into_iter().map(|r| (r, Vec::new())).collect();
         Self {
             worker,
+            prefix_cache: CalibrationPrefixSlotCache::new(),
+            aux_layer: aux_clean,
             target_layer,
             expected_hidden_dim,
             max_plan_tokens: max_plan_tokens.max(1),
+            active_trajectory_id: 0,
             turn_counter: 0,
+            aux_pre_rows: Vec::new(),
+            aux_res_rows: Vec::new(),
             pre_rows: Vec::new(),
             res_rows: Vec::new(),
+            row_trajectory_ids: Vec::new(),
             groups,
             plan_positive_rows: BTreeMap::new(),
             plan_scope_rows: BTreeMap::new(),
+            plan_probe_post_catalog_pos: Vec::new(),
+            plan_probe_post_catalog_neg: Vec::new(),
             payload_groups: BTreeMap::new(),
-            read_after_select_rows: Vec::new(),
             payload_scope_rows: BTreeMap::new(),
             row_banks: Vec::new(),
             router_background_rows: Vec::new(),
         }
+    }
+
+    fn push_captured_state(
+        &mut self,
+        layers: &portia_compiler::wire_layer::LayerMap<CapturedLayerState>,
+        bank: WireBankKey,
+        context_label: &str,
+    ) -> Result<usize> {
+        let (pre_mlp, residual) = extract_layer_pair(
+            layers,
+            self.target_layer,
+            self.expected_hidden_dim,
+            context_label,
+        )?;
+        if let Some(aux_l) = self.aux_layer {
+            if layers.contains_key(&LayerIndex::new(aux_l)) {
+                let (aux_pre, aux_res) = extract_layer_pair(
+                    layers,
+                    aux_l,
+                    self.expected_hidden_dim,
+                    &format!("{context_label}/aux_{aux_l}"),
+                )?;
+                self.aux_pre_rows.push(aux_pre);
+                self.aux_res_rows.push(aux_res);
+            }
+        }
+        let idx = self.pre_rows.len();
+        self.pre_rows.push(pre_mlp);
+        self.res_rows.push(residual);
+        self.row_trajectory_ids.push(self.active_trajectory_id);
+        self.row_banks.push(bank);
+        Ok(idx)
+    }
+
+    pub(in crate::nursery_cmd) fn reset_world_prefix_cache(&mut self) -> Result<()> {
+        let Some(w) = self.worker.as_deref_mut() else {
+            return Ok(());
+        };
+        self.prefix_cache.reset_world_cache(w)
     }
 
     pub(in crate::nursery_cmd) fn capture_rule_turn(
@@ -223,9 +310,18 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         }
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;
-        let capture_req = CaptureRequest::pre_mlp_and_residual(vec![self.target_layer]);
-        let turn_cap = drive_teacher_forced_or_on_policy_capture_turn(
-            self.worker,
+        let req_layers = match self.aux_layer {
+            Some(aux_l) => vec![self.target_layer, aux_l],
+            None => vec![self.target_layer],
+        };
+        let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
+        let worker_ref = self
+            .worker
+            .as_deref_mut()
+            .ok_or_else(|| anyhow::anyhow!("capture_rule_turn called on workerless merge sink"))?;
+        let turn_cap = drive_calibration_turn_with_prefix_cache(
+            worker_ref,
+            Some(&mut self.prefix_cache),
             turn_idx,
             &history,
             oracle_mode,
@@ -243,57 +339,62 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
         );
 
-        let (pre_mlp, residual) = extract_layer_pair(
+        let row_idx = self.push_captured_state(
             &turn_cap.router_decision_layers,
-            self.target_layer,
-            self.expected_hidden_dim,
+            WireBankKey(CartridgeBank::OrientTrunk),
             &format!("{rule}/router_decision"),
         )?;
-        let row_idx = self.pre_rows.len();
-        self.pre_rows.push(pre_mlp);
-        self.res_rows.push(residual);
-        self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
         self.groups.entry(rule).or_default().push(row_idx);
 
         for bg_step in &turn_cap.router_background {
-            let (bg_pre, bg_res) = extract_layer_pair(
+            let bg_idx = self.push_captured_state(
                 &bg_step.captured_layers,
-                self.target_layer,
-                self.expected_hidden_dim,
+                WireBankKey(CartridgeBank::OrientTrunk),
                 &format!("{rule}/router_background/{}", bg_step.token_id),
             )?;
-            self.router_background_rows.push(self.pre_rows.len());
-            self.pre_rows.push(bg_pre);
-            self.res_rows.push(bg_res);
-            self.row_banks.push(WireBankKey(CartridgeBank::OrientTrunk));
+            self.router_background_rows.push(bg_idx);
         }
 
         let plan_bank = WireBankKey(CartridgeBank::ModePlan(oracle_mode));
         let mut raw_plan_prefix = String::new();
         for row in turn_cap.plan_rows {
-            let (pl_pre, pl_res) = extract_layer_pair(
+            let idx = self.push_captured_state(
                 &row.preceding_layers,
-                self.target_layer,
-                self.expected_hidden_dim,
+                plan_bank,
                 &format!("{rule}/plan_step/{}", row.step_index),
             )?;
-            let idx = self.pre_rows.len();
-            self.pre_rows.push(pl_pre);
-            self.res_rows.push(pl_res);
-            self.row_banks.push(plan_bank);
-            let at_short_sentence_end = raw_plan_prefix
-                .strip_suffix(['.', '。', '!', '?'])
-                .is_some_and(|s| {
-                    let mut rev = s.chars().rev();
-                    (0..2).all(|_| rev.next().is_some_and(char::is_alphabetic))
-                });
-            if row.is_close_boundary && row.target_token_id == TOKEN_NEWLINE {
+            if oracle_mode == Mode::Probe {
+                if row.step_index == 0 {
+                    if matches!(
+                        rule,
+                        OracleRule::R2aProbeAfterCatalog
+                            | OracleRule::R2bProbeOnJoinFollowup
+                            | OracleRule::R2cProbeSecondTableColdJoin
+                    ) {
+                        self.plan_probe_post_catalog_pos.push(idx);
+                    } else if rule == OracleRule::R1ProbeCatalogInitial {
+                        self.plan_probe_post_catalog_neg.push(idx);
+                    }
+                } else if !row.is_close_boundary {
+                    self.plan_probe_post_catalog_neg.push(idx);
+                }
+            }
+            let after_sentence_punct = raw_plan_prefix
+                .trim_end_matches(' ')
+                .ends_with(['.', '。', '!', '?', '！', '？', ';']);
+            if row.is_close_boundary
+                && row.target_token_id == TOKEN_NEWLINE
+                && plan_ended_complete_sentence(&raw_plan_prefix)
+            {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
                 self.plan_positive_rows
                     .entry(oracle_mode)
                     .or_default()
                     .push((idx, row.competitor_token_id));
-            } else if !at_short_sentence_end && !row.token_piece.contains('\n') {
+            } else if !row.is_close_boundary
+                && !after_sentence_punct
+                && !row.token_piece.contains('\n')
+            {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
             }
             raw_plan_prefix.push_str(&row.token_piece);
@@ -301,30 +402,20 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in turn_cap.payload_rows {
-            let (p_pre, p_res) = extract_layer_pair(
+            let idx = self.push_captured_state(
                 &row.captured_layers,
-                self.target_layer,
-                self.expected_hidden_dim,
+                payload_bank,
                 &format!("{rule}/{}", row.boundary),
             )?;
-            let idx = self.pre_rows.len();
-            self.pre_rows.push(p_pre);
-            self.res_rows.push(p_res);
-            self.row_banks.push(payload_bank);
             self.payload_scope_rows
                 .entry(oracle_mode)
                 .or_default()
                 .insert(idx);
             if is_compiled_structural_payload_boundary(oracle_mode, &row.boundary) {
-                if oracle_mode == Mode::Read && row.boundary == CaptureBoundary::AfterSelect {
-                    self.read_after_select_rows
-                        .push((idx, row.target_token_id, row.competitor_token_id));
-                } else {
-                    self.payload_groups
-                        .entry((oracle_mode, row.boundary, row.target_token_id))
-                        .or_default()
-                        .push((idx, row.competitor_token_id));
-                }
+                self.payload_groups
+                    .entry((oracle_mode, row.boundary, row.target_token_id))
+                    .or_default()
+                    .push((idx, row.competitor_token_id));
             }
         }
 

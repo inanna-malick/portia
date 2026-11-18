@@ -146,7 +146,10 @@ fn four_span_replay_and_unmounted_prefill_segment_base_collapse_match_live_turns
     };
     let mut worker = ScriptedWorker::new(policy.clone());
     worker.push_turn(Mode::Probe, "Check catalog.", "SHOW TABLES;", false);
-    worker.push_turn(Mode::Read, "Read row 7.", "SELECT id FROM accounts;", false);
+    worker.push_turn(Mode::Read, "Read row 7.", "SELECT id FROM accounts;", true);
+    worker.samples.pop_back().unwrap();
+    worker.samples.push_back((5002, "</sql".into(), vec![5002]));
+    worker.samples.push_back((5003, ">".into(), vec![5003]));
     worker.push_turn(Mode::Result, "Summarize.", r#"{"summary":"done"}"#, false);
 
     let (events, receipt, live_spans) = drive_episode_with_worker(
@@ -172,6 +175,36 @@ fn four_span_replay_and_unmounted_prefill_segment_base_collapse_match_live_turns
             assert_eq!(s.resolved_bank, CartridgeBank::Base);
         }
     }
+
+    let mut exact_worker = ScriptedWorker::new(policy.clone());
+    replay_wire_spans_into_worker(
+        &mut exact_worker,
+        &live_spans,
+        KvPrefillDisposition::ResetSessionKv,
+    )
+    .unwrap();
+    let mut replay_forwards = Vec::new();
+    let mut previous = None;
+    for (i, op) in exact_worker.ops.iter().enumerate() {
+        let RecordedOp::ReplayBatches { bank, pen, batches, reset_kv } = op else {
+            panic!("live history must replay its recorded IDs");
+        };
+        assert_eq!(*reset_kv, i == 0);
+        assert_ne!(previous.replace((*bank, *pen)), Some((*bank, *pen)));
+        replay_forwards.extend(batches.iter().map(|ids| (*bank, *pen, ids.clone())));
+    }
+    let live_forwards: Vec<_> = worker.ops.iter().filter_map(|op| match op {
+        RecordedOp::Prefill { bank, pen, text, .. } => {
+            Some((*bank, *pen, text.bytes().take(8).map(u32::from).collect()))
+        }
+        RecordedOp::ConsumeToken { bank, pen, token_id, .. } => Some((*bank, *pen, vec![*token_id])),
+        _ => None,
+    }).collect();
+    assert_eq!(replay_forwards, live_forwards);
+    assert!(replay_forwards.windows(2).any(|pair|
+        pair[0] == (CartridgeBank::ModePayload(Mode::Read), PenOwner::PayloadPen, vec![5002])
+            && pair[1] == (CartridgeBank::Base, PenOwner::PayloadPen, vec![5003])
+    ));
 
     let replay_spans = emit_replay_spans_for_episode(
         0,

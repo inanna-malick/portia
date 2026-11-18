@@ -24,7 +24,7 @@ pub use ask_protocol::{
 };
 pub use observation::{
     format_driver_observation_for_worker, format_live_schema_summary,
-    format_observation_wire_chunk, strip_markdown_code_fence, AstOperation, ColumnSchemaInfo,
+    format_observation_wire_chunk, wire_visible_read_rows, strip_markdown_code_fence, AstOperation, ColumnSchemaInfo,
     DriverObservation, EpistemicDomainEnv, EpisodeObservation, ObservationOperation, ReadPurpose,
     TableSchemaInfo, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };

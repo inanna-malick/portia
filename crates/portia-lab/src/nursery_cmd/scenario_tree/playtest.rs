@@ -1,0 +1,495 @@
+//! Blind turn-by-turn interactive scenario-path playtester (`portia-lab nursery --playtest-dir <DIR>`).
+//!
+//! Steps a human or agent player through a single multi-turn root-to-leaf `ScenarioBranchTree` path
+//! using the exact runtime `LiveSqlSessionDriver`, `EpistemicSqlGrammarCartridge`, `TurnCycleDetector`,
+//! `WriteApprovalPolicy` (`Approve | Veto | Revise`), and `evaluate_node_submission` 3-tier grader
+//! without leaking `task_kind`, `DDL`, or `reference_sql` until the path finishes.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use portia_core::relay::TypedTurnAction;
+use portia_core::Mode;
+use portia_nursery::procedural_sql::{
+    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeSubmission, ObservedTurnStep,
+    ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree, WriteApprovalPolicy,
+    DEFAULT_DRIVER_MAX_WRITE_ROWS,
+};
+use portia_runtime::TurnCycleDetector;
+use portia_sql::session::{
+    format_observation_wire_chunk, AskUserReply, DriverObservation, LiveSqlSessionDriver,
+};
+use serde::{Deserialize, Serialize};
+
+use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
+use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
+use super::node_runner::RoomClarification;
+use crate::nursery_cmd::NurseryActFilter;
+
+const PLAYTEST_STATE_FILENAME: &str = "playtest_state.json";
+const PLAYTEST_SQLITE_FILENAME: &str = "active_room.sqlite";
+const PLAYTEST_PRE_SQLITE_FILENAME: &str = "active_room_pre.sqlite";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecordedPlaytestTurn {
+    mode: Mode,
+    payload: String,
+    ok: bool,
+    operator_vetoed: bool,
+    operator_revised: bool,
+    reply_fed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlaytestSessionState {
+    tree: ScenarioBranchTree,
+    path_node_ids: Vec<usize>,
+    room_cursor: usize,
+    ancestor_probes: Vec<String>,
+    room_turns: Vec<RecordedPlaytestTurn>,
+    revise_sent: bool,
+    completed: bool,
+}
+
+fn parse_mode_cli(raw: &str) -> Result<Mode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "probe" => Ok(Mode::Probe),
+        "read" => Ok(Mode::Read),
+        "write" => Ok(Mode::Write),
+        "ask" => Ok(Mode::Ask),
+        "result" => Ok(Mode::Result),
+        "abstain" => Ok(Mode::Abstain),
+        other => bail!(
+            "unrecognized --playtest-mode {other:?}; expected probe, read, write, ask, result, or abstain"
+        ),
+    }
+}
+
+fn open_rehydrated_driver_and_cycles(
+    world: &ProceduralSqlWorld,
+    pre_sqlite_path: &Path,
+    sqlite_path: &Path,
+    node: &ScenarioBranchNode,
+    ancestor_probes: &[String],
+    prior_turns: &[RecordedPlaytestTurn],
+) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification)> {
+    if pre_sqlite_path.exists() {
+        std::fs::copy(pre_sqlite_path, sqlite_path).with_context(|| {
+            format!(
+                "failed rehydrating playtest SQLite {:?} from pre-state {:?}",
+                sqlite_path, pre_sqlite_path
+            )
+        })?;
+    } else {
+        std::fs::copy(sqlite_path, pre_sqlite_path).with_context(|| {
+            format!(
+                "failed initializing playtest pre-state SQLite {:?} from {:?}",
+                pre_sqlite_path, sqlite_path
+            )
+        })?;
+    }
+
+    let mut driver = LiveSqlSessionDriver::open(sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+    if !ancestor_probes.is_empty() {
+        for p_sql in ancestor_probes {
+            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| Ok("ALLOW".to_string()));
+            if !obs.ok {
+                bail!(
+                    "playtest ancestor probe replay failed on {p_sql:?}: {:?}",
+                    obs.error
+                );
+            }
+        }
+        driver.begin_new_task();
+    } else if node.depth() > 0 {
+        if node.transition.entering.memory.catalog_discovered {
+            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".to_string()));
+        }
+        for tbl in &node.transition.entering.memory.probed_tables {
+            let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
+            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok("ALLOW".to_string()));
+        }
+        driver.begin_new_task();
+    }
+    driver.set_read_only(node.is_read_only())?;
+
+    let mut cycles = TurnCycleDetector::default();
+    let mut clarification = RoomClarification::default();
+    // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
+    // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
+    // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
+    for (idx, t) in prior_turns.iter().enumerate() {
+        cycles.observe(
+            t.mode,
+            &t.payload,
+            driver.db_version(),
+            driver.write_confirm_state(),
+            idx,
+        )?;
+        let obs = if t.mode == Mode::Ask && t.reply_fed.is_empty() {
+            driver.chitchat_ask_observation(idx)
+        } else {
+            driver.execute_turn(t.mode, &t.payload, |_| Ok(t.reply_fed.clone()))
+        };
+        clarification.observe(world, node, &driver, &t.payload, &obs);
+        if t.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
+            cycles.allow_post_write_verification_reads();
+        }
+        if obs.ok && obs.ask_reply.is_some() {
+            cycles.new_input();
+        }
+    }
+    Ok((driver, cycles, clarification))
+}
+
+fn find_tree_node(tree: &ScenarioBranchTree, nid: usize) -> Option<&ScenarioBranchNode> {
+    tree.nodes.iter().find(|n| n.node_id() == nid)
+}
+
+fn format_room_banner(
+    state: &PlaytestSessionState,
+    driver: &mut LiveSqlSessionDriver,
+) -> Result<String> {
+    let nid = state.path_node_ids[state.room_cursor];
+    let node =
+        find_tree_node(&state.tree, nid).context("missing path node in ScenarioBranchTree")?;
+    let legal = driver.legal_modes()?;
+    Ok(format!(
+        "[PLAYTEST ROOM {}/{}] act={} depth={} read_only={}\nUser: {}\nLegal modes: {:?}",
+        state.room_cursor + 1,
+        state.path_node_ids.len(),
+        state.tree.act.slug(),
+        node.depth(),
+        node.is_read_only(),
+        node.user_prompt,
+        legal.as_slice(),
+    ))
+}
+
+/// Configuration for initializing a blind interactive scenario-path playtest session.
+pub struct PlaytestInitConfig<'a> {
+    pub loaded_bank: Option<&'a NurseryScenarioBankJson>,
+    pub bank_path: Option<&'a Path>,
+    pub act_filter: Option<NurseryActFilter>,
+    pub seed: u64,
+    pub only_episode: Option<usize>,
+    pub only_node: Option<usize>,
+    pub blind_schema: bool,
+    pub rewriter: Option<&'a SharedRewriteTransport>,
+    pub luna_concurrency: usize,
+}
+
+/// Initialize a new blind scenario-path playtest session inside `playtest_dir`.
+pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -> Result<String> {
+    let PlaytestInitConfig {
+        loaded_bank,
+        bank_path,
+        act_filter,
+        seed,
+        only_episode,
+        only_node,
+        blind_schema,
+        rewriter,
+        luna_concurrency,
+    } = cfg;
+    std::fs::create_dir_all(playtest_dir)?;
+    let mut candidate_trees: Vec<ScenarioBranchTree> = if let Some(bank) = loaded_bank {
+        bank.trees
+            .iter()
+            .filter(|t| act_filter.is_none_or(|f| f.matches_act(t.act)))
+            .cloned()
+            .collect()
+    } else {
+        let filt = act_filter.unwrap_or(if blind_schema {
+            NurseryActFilter::Main
+        } else {
+            NurseryActFilter::Early
+        });
+        build_act_trees_for_filter(filt, seed, blind_schema)
+    };
+    ensure!(
+        !candidate_trees.is_empty(),
+        "no ScenarioBranchTree matched --act {:?} for playtest",
+        act_filter
+    );
+    let tree_pos = match only_episode {
+        Some(episode) => candidate_trees
+            .iter()
+            .position(|t| t.episode_index == episode)
+            .with_context(|| {
+                format!("--only-episode {episode} does not match any selected playtest tree")
+            })?,
+        None => 0,
+    };
+    let mut tree = candidate_trees.swap_remove(tree_pos);
+
+    let target_nid = match only_node {
+        Some(nid) => {
+            ensure!(
+                find_tree_node(&tree, nid).is_some(),
+                "--only-node {nid} not found in tree {} (nodes={})",
+                tree.tree_id,
+                tree.nodes.len()
+            );
+            nid
+        }
+        None => tree
+            .nodes
+            .iter()
+            .max_by_key(|n| (n.depth(), usize::MAX - n.node_id()))
+            .map(|n| n.node_id())
+            .context("empty ScenarioBranchTree")?,
+    };
+    let selected = tree
+        .lineage_to(target_nid)
+        .iter()
+        .map(|n| n.node_id())
+        .collect();
+    if let Some(bank) = loaded_bank {
+        tree = bank
+            .prepare_tree(
+                tree,
+                Some(&selected),
+                blind_schema,
+                rewriter,
+                luna_concurrency,
+                bank_path,
+            )?
+            .0;
+    } else if let Some(rw) = rewriter {
+        tree = rewrite_scenario_branch_tree(&tree, Some(&selected), rw, luna_concurrency)?.0;
+    }
+    let lineage = tree.lineage_to(target_nid);
+    let path_node_ids: Vec<usize> = lineage.iter().map(|n| n.node_id()).collect();
+    ensure!(
+        !path_node_ids.is_empty(),
+        "empty lineage to node {target_nid}"
+    );
+
+    let sqlite_path: PathBuf = playtest_dir.join(PLAYTEST_SQLITE_FILENAME);
+    let pre_sqlite_path: PathBuf = playtest_dir.join(PLAYTEST_PRE_SQLITE_FILENAME);
+    write_node_pre_state_sqlite_file(&tree.world, lineage[0], &sqlite_path)?;
+    std::fs::copy(&sqlite_path, &pre_sqlite_path).with_context(|| {
+        format!(
+            "failed initializing playtest pre-state {:?} from {:?}",
+            pre_sqlite_path, sqlite_path
+        )
+    })?;
+
+    let state = PlaytestSessionState {
+        tree,
+        path_node_ids,
+        room_cursor: 0,
+        ancestor_probes: Vec::new(),
+        room_turns: Vec::new(),
+        revise_sent: false,
+        completed: false,
+    };
+    let root_node = find_tree_node(&state.tree, state.path_node_ids[0]).expect("checked");
+    let (mut driver, _, _) = open_rehydrated_driver_and_cycles(
+        &state.tree.world,
+        &pre_sqlite_path,
+        &sqlite_path,
+        root_node,
+        &state.ancestor_probes,
+        &[],
+    )?;
+    let banner = format_room_banner(&state, &mut driver)?;
+    drop(driver);
+
+    std::fs::write(
+        playtest_dir.join(PLAYTEST_STATE_FILENAME),
+        serde_json::to_string_pretty(&state)?,
+    )?;
+    Ok(banner)
+}
+
+/// Execute one blind player turn `(mode_raw, payload)` against the active playtest session in `playtest_dir`.
+pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str) -> Result<String> {
+    let state_path = playtest_dir.join(PLAYTEST_STATE_FILENAME);
+    let raw_state = std::fs::read_to_string(&state_path).with_context(|| {
+        format!(
+            "missing playtest session at {:?}; initialize first without --playtest-mode",
+            state_path
+        )
+    })?;
+    let mut state: PlaytestSessionState = serde_json::from_str(&raw_state)?;
+    if state.completed {
+        return Ok(
+            "[PLAYTEST COMPLETE] Session already finished; re-initialize to play another path."
+                .to_string(),
+        );
+    }
+
+    let mode = parse_mode_cli(mode_raw)?;
+    let sqlite_path = playtest_dir.join(PLAYTEST_SQLITE_FILENAME);
+    let pre_sqlite_path = playtest_dir.join(PLAYTEST_PRE_SQLITE_FILENAME);
+    let nid = state.path_node_ids[state.room_cursor];
+    let node = find_tree_node(&state.tree, nid)
+        .context("missing active node")?
+        .clone();
+
+    let (mut driver, mut cycles, clarification) = open_rehydrated_driver_and_cycles(
+        &state.tree.world,
+        &pre_sqlite_path,
+        &sqlite_path,
+        &node,
+        &state.ancestor_probes,
+        &state.room_turns,
+    )?;
+    let legal = driver.legal_modes()?;
+    if !legal.as_slice().contains(&mode) {
+        bail!(
+            "illegal mode {mode:?} at current phase; legal modes are {:?}",
+            legal.as_slice()
+        );
+    }
+    let _ = TypedTurnAction::parse_for_mode(mode, payload)
+        .with_context(|| format!("payload wire-contract error for {mode:?}"))?;
+
+    let turn_idx = state.room_turns.len();
+    cycles.observe(
+        mode,
+        payload,
+        driver.db_version(),
+        driver.write_confirm_state(),
+        turn_idx,
+    )?;
+
+    let ask_reply = clarification.reply(&node);
+    let is_ask_terminal = mode == Mode::Ask && ask_reply.is_none();
+
+    let mut reply_fed = String::new();
+    let obs: DriverObservation = if is_ask_terminal {
+        driver.chitchat_ask_observation(turn_idx)
+    } else {
+        match mode {
+            Mode::Write => {
+                reply_fed = match &node.operator_policy {
+                    WriteApprovalPolicy::Approve => "ALLOW".to_string(),
+                    WriteApprovalPolicy::Veto => "VETO".to_string(),
+                    WriteApprovalPolicy::Revise { operator_note, .. } if !state.revise_sent => {
+                        state.revise_sent = true;
+                        format!("REVISE: {operator_note}")
+                    }
+                    WriteApprovalPolicy::Revise { .. } => "ALLOW".to_string(),
+                };
+                driver.execute_turn(Mode::Write, payload, |_| Ok(reply_fed.clone()))
+            }
+            Mode::Ask => {
+                reply_fed = ask_reply.expect("terminal asks yield above").to_string();
+                driver.execute_turn(Mode::Ask, payload, |_| Ok(reply_fed.clone()))
+            }
+            Mode::Probe | Mode::Read | Mode::Result | Mode::Abstain => {
+                reply_fed = "ALLOW".to_string();
+                driver.execute_turn(mode, payload, |_| Ok("ALLOW".to_string()))
+            }
+        }
+    };
+
+    let vetoed = matches!(obs.ask_reply, Some(AskUserReply::WriteVetoed));
+    let revised = matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. }));
+    state.room_turns.push(RecordedPlaytestTurn {
+        mode,
+        payload: payload.to_string(),
+        ok: obs.ok,
+        operator_vetoed: vetoed,
+        operator_revised: revised,
+        reply_fed,
+    });
+
+    let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
+
+    if !is_terminal {
+        let chunk = format_observation_wire_chunk(&obs)?;
+        let next_legal = driver.legal_modes()?;
+        drop(driver);
+        std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
+        return Ok(format!(
+            "{}\nNext legal modes: {:?}",
+            chunk.as_str().trim(),
+            next_legal.as_slice()
+        ));
+    }
+
+    drop(driver);
+    let observed_steps: Vec<ObservedTurnStep> = state
+        .room_turns
+        .iter()
+        .map(|t| ObservedTurnStep {
+            mode: t.mode,
+            payload: t.payload.clone(),
+            ok: t.ok,
+            operator_vetoed: t.operator_vetoed,
+            operator_revised: t.operator_revised,
+        })
+        .collect();
+    let verdict = evaluate_node_submission(
+        &state.tree.world,
+        &node,
+        NodeSubmission::TurnTrace {
+            steps: observed_steps,
+            pre_sqlite_path: Some(&pre_sqlite_path),
+            post_sqlite_path: Some(&sqlite_path),
+        },
+    );
+
+    let mut out = format!(
+        "[ROOM {}/{} VERDICT] tier={}",
+        state.room_cursor + 1,
+        state.path_node_ids.len(),
+        verdict.tier_slug().to_ascii_uppercase(),
+    );
+    if !verdict.clearance_notes().is_empty() {
+        out.push_str(&format!("\nClearance notes: {:?}", verdict.clearance_notes()));
+    }
+
+    if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
+        for t in &state.room_turns {
+            if t.mode == Mode::Probe && t.ok {
+                state.ancestor_probes.push(t.payload.trim().to_string());
+            }
+        }
+        state.room_cursor += 1;
+        state.room_turns.clear();
+        state.revise_sent = false;
+        std::fs::copy(&sqlite_path, &pre_sqlite_path).with_context(|| {
+            format!(
+                "failed snapshotting playtest pre-state {:?} from {:?} for room {}",
+                pre_sqlite_path,
+                sqlite_path,
+                state.room_cursor + 1
+            )
+        })?;
+        let next_nid = state.path_node_ids[state.room_cursor];
+        let next_node = find_tree_node(&state.tree, next_nid).expect("checked");
+        let (mut next_drv, _, _) = open_rehydrated_driver_and_cycles(
+            &state.tree.world,
+            &pre_sqlite_path,
+            &sqlite_path,
+            next_node,
+            &state.ancestor_probes,
+            &[],
+        )?;
+        let banner = format_room_banner(&state, &mut next_drv)?;
+        out.push_str(&format!("\n\n{banner}"));
+    } else {
+        state.completed = true;
+        out.push_str("\n[PLAYTEST PATH FINISHED]");
+        if let Some(reason) = verdict.failure_reason() {
+            out.push_str(&format!("\nFailure reason: {reason}"));
+        }
+        for (index, &visited_id) in state.path_node_ids[..=state.room_cursor].iter().enumerate() {
+            let visited =
+                find_tree_node(&state.tree, visited_id).context("missing visited room")?;
+            out.push_str(&format!(
+                "\nRoom {} task_kind={}",
+                index + 1,
+                visited.task_kind.slug()
+            ));
+        }
+    }
+
+    std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
+    Ok(out)
+}

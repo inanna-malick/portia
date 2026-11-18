@@ -65,6 +65,7 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::Prefilled { .. }
                 | WorkerResponse::SampledToken { .. }
                 | WorkerResponse::ConsumedToken { .. }
+                | WorkerResponse::KvSlotCloned { .. }
                 | WorkerResponse::KvSlotDropped { .. },
             )
             | Err(_) => Ok(false),
