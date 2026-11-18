@@ -280,7 +280,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
             Mode::Read => {
                 let purpose = match obs.operation {
                     Some(ObservationOperation::SqlRead(read_purpose)) => read_purpose.as_str(),
-                    Some(ObservationOperation::Ast(ast_op)) => ast_op.as_str(),
                     Some(ObservationOperation::SqlWrite(write_op)) => write_op.as_str(),
                     None if obs.db_version == 0 => ReadPurpose::Candidate.as_str(),
                     None => ReadPurpose::Verification.as_str(),
@@ -349,13 +348,6 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
     Ok(ObservationWireChunk::from_tool_response_json(
         obs.mode, &obs_json,
     ))
-}
-
-/// Alias for [`format_observation_wire_chunk`].
-pub fn format_driver_observation_for_worker(
-    obs: &DriverObservation,
-) -> Result<ObservationWireChunk> {
-    format_observation_wire_chunk(obs)
 }
 
 /// Format a compact, rule-free SQL schema signature of all tables and columns using the active

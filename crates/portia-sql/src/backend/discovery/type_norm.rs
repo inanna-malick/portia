@@ -3,14 +3,18 @@
 
 use std::collections::BTreeMap;
 
-pub use portia_core::domain::{normalize_sql_type_name, CanonicalSqlType};
 use portia_core::domain::ForeignKeyDeleteRule;
+pub use portia_core::domain::{normalize_sql_type_name, CanonicalSqlType};
 use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
 use sea_schema::mysql::def::{ForeignKeyAction as MySqlFkAction, Type as MySqlType};
 use sea_schema::postgres::def::{ForeignKeyAction as PgFkAction, Type as PgType};
 use sea_schema::sea_query::ColumnType as SeaColumnType;
 
 use crate::backend::SqlDialectKind;
+
+pub(super) use super::sqlite_view_types::{
+    extract_sqlite_view_referenced_relations, infer_sqlite_view_column_types_from_ddl,
+};
 
 #[must_use]
 pub fn normalize_sea_sqlite_type(col_type: &SeaColumnType) -> CanonicalSqlType {
@@ -188,7 +192,8 @@ pub(crate) fn append_view_schemas(
             SqlDialectKind::Sqlite => t.table_name.eq_ignore_ascii_case(&vname),
             SqlDialectKind::Postgres | SqlDialectKind::MySql => t.table_name == vname,
         });
-        let view = TableSchema::new(vname, cols).with_relation_kind(portia_core::RelationKind::View);
+        let view =
+            TableSchema::new(vname, cols).with_relation_kind(portia_core::RelationKind::View);
         if let Some(existing) = entry {
             *existing = view;
         } else {

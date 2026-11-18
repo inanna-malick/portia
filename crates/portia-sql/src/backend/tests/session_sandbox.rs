@@ -195,10 +195,20 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
     };
     use crate::backend::execution::write_tx::{verify_resolved_target, WriteTxArgs};
     use crate::backend::{GuardedWriteError, SqlxMultiDbBackend};
+    use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
     use crate::engine::{
-        parse_single_write_qualified_target_and_op_for_dialect,
-        parse_single_write_statement_target_and_op, QualifiedTableRef, SqlAstError,
-        SqlObjectNameError, SqlWriteOp,
+        parse_single_write_target_table, QualifiedTableRef, SqlAstError, SqlObjectNameError,
+        SqlWriteOp,
+    };
+
+    let bind_write = |sql: &str, dialect: SqlDialectKind| -> Result<(QualifiedTableRef, SqlWriteOp), SqlAstError> {
+        match bind_sql_for_dialect(sql, dialect, None) {
+            Ok(BoundSqlStatement::Write(w)) => Ok((w.target, w.op)),
+            Ok(BoundSqlStatement::Read(_) | BoundSqlStatement::Probe(_)) => {
+                Err(SqlAstError::InvalidWriteSql("expected write".into()))
+            }
+            Err(e) => Err(e.into_write_ast_error()),
+        }
     };
 
     for (dialect, default_sch) in [
@@ -211,17 +221,15 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             ("UPDATE \"Sales\".\"order\" SET v = 1 WHERE id = 1", Some("Sales"), "order"),
             ("UPDATE \"order\" SET v = 1 WHERE id = 1", None, "order"),
         ] {
-            let (qref, op) =
-                parse_single_write_qualified_target_and_op_for_dialect(sql, dialect).unwrap();
+            let (qref, op) = bind_write(sql, dialect).unwrap();
             assert_eq!(
                 (qref.schema.as_deref(), qref.table.as_str(), op),
                 (exp_sch, exp_tbl, SqlWriteOp::Update)
             );
-            let (wire, wop) = parse_single_write_statement_target_and_op(sql).unwrap();
-            assert_eq!(wop, SqlWriteOp::Update);
+            let wire = parse_single_write_target_table(sql).unwrap();
             for encoded in [wire, qref.to_sql_qualified(dialect)] {
                 let parsed_exp = QualifiedTableRef::parse_expected(&encoded, dialect).unwrap();
-                let (stmt_ref, _, _probe) = validate_write_sql_qualified(dialect, sql, wop).unwrap();
+                let (stmt_ref, _, _probe) = validate_write_sql_qualified(dialect, sql, op).unwrap();
                 let args = WriteTxArgs {
                     sql,
                     stmt_ref: &stmt_ref,
@@ -253,17 +261,13 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
             Err(GuardedWriteError::InvalidWriteSql(_))
         ));
 
-        assert!(parse_single_write_qualified_target_and_op_for_dialect(
-            "INSERT INTO sqlite_audit_log VALUES (1)",
-            dialect
-        )
-        .is_ok());
+        assert!(bind_write("INSERT INTO sqlite_audit_log VALUES (1)", dialect).is_ok());
         for bad in ["\"Items\" trailing", "\"Sales\".\"Items\" trailing", "items trailing", ""] {
             assert!(QualifiedTableRef::parse_expected(bad, dialect).is_err());
         }
     }
 
-    let sq_err = parse_single_write_qualified_target_and_op_for_dialect(
+    let sq_err = bind_write(
         "INSERT INTO sqlite_audit_log VALUES (1)",
         SqlDialectKind::Sqlite,
     )
@@ -279,7 +283,7 @@ fn qualified_table_ref_round_trips_mixed_case_writes_across_postgres_mysql_and_s
         "CREATE TABLE \"Items\"(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO \"Items\" VALUES (1, 10);",
     )
     .unwrap();
-    let (qref, op) = parse_single_write_qualified_target_and_op_for_dialect(
+    let (qref, op) = bind_write(
         "UPDATE \"Items\" SET v = 20 WHERE id = 1",
         SqlDialectKind::Sqlite,
     )

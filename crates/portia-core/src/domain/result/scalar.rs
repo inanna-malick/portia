@@ -124,21 +124,44 @@ impl SqlScalar {
         match self {
             Self::Int(i) => Some(i128::from(*i)),
             Self::UInt(u) => Some(i128::from(*u)),
-            _ => None,
+            Self::Null | Self::Bool(_) | Self::Real(_) | Self::Text(_) | Self::Blob(_) => None,
         }
     }
 
     /// Exact SQL identity, including integral values returned under a different numeric type.
     pub fn key_eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Real(real), integer) | (integer, Self::Real(real))
-                if integer.integer().is_some() =>
-            {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::UInt(a), Self::UInt(b)) => a == b,
+            (Self::Int(i), Self::UInt(u)) | (Self::UInt(u), Self::Int(i)) => {
+                i128::from(*i) == i128::from(*u)
+            }
+            (Self::Real(a), Self::Real(b)) => a == b,
+            (Self::Real(real), integer @ (Self::Int(_) | Self::UInt(_)))
+            | (integer @ (Self::Int(_) | Self::UInt(_)), Self::Real(real)) => {
                 let f = real.get();
                 f.is_finite() && f.fract() == 0.0 && integer.integer() == Some(f as i128)
             }
-            _ if self.integer().is_some() => self.integer() == other.integer(),
-            _ => self == other,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Blob(a), Self::Blob(b)) => a == b,
+            (
+                Self::Null
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::UInt(_)
+                | Self::Real(_)
+                | Self::Text(_)
+                | Self::Blob(_),
+                Self::Null
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::UInt(_)
+                | Self::Real(_)
+                | Self::Text(_)
+                | Self::Blob(_),
+            ) => false,
         }
     }
 
@@ -152,7 +175,22 @@ impl SqlScalar {
                     && b.is_finite()
                     && (a == b || (a - b).abs() <= rel_tol * a.abs().max(b.abs()).max(1.0))
             }
-            _ => self.key_eq(other),
+            (
+                Self::Null
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::UInt(_)
+                | Self::Real(_)
+                | Self::Text(_)
+                | Self::Blob(_),
+                Self::Null
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::UInt(_)
+                | Self::Real(_)
+                | Self::Text(_)
+                | Self::Blob(_),
+            ) => self.key_eq(other),
         }
     }
 }

@@ -1,21 +1,44 @@
 use std::collections::BTreeSet;
 
 use crate::backend::{SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
+use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
 use crate::engine::{
-    collect_read_tables_via_sqlite_authorizer, dump_all_tables, parse_normalized_probe_command,
-    parse_normalized_probe_command_for_dialect, parse_read_or_probe_tables,
-    parse_read_or_probe_tables_for_dialect, parse_single_write_statement_target_and_op,
-    NormalizedProbeCommand, SqlWriteOp,
+    collect_read_tables_via_sqlite_authorizer, dump_all_tables,
+    parse_normalized_probe_command_typed_for_dialect, parse_read_or_probe_tables,
+    parse_single_write_target_table, NormalizedProbeCommand,
 };
+
+fn read_or_probe_for_dialect(
+    sql: &str,
+    dialect: SqlDialectKind,
+) -> Result<BTreeSet<String>, String> {
+    match bind_sql_for_dialect(sql, dialect, None) {
+        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)) => Ok(BTreeSet::new()),
+        Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTable(tbl))) => {
+            Ok(match dialect {
+                SqlDialectKind::Sqlite => BTreeSet::from([tbl.to_lowercase()]),
+                SqlDialectKind::Postgres | SqlDialectKind::MySql => BTreeSet::from([tbl]),
+            })
+        }
+        Ok(BoundSqlStatement::Read(q)) => Ok(q.referenced_table_strings(dialect)),
+        Ok(BoundSqlStatement::Write(w)) => Err(format!("unexpected write {}", w.op)),
+        Err(e) => Err(e.into_read_or_probe_ast_error().to_string()),
+    }
+}
 
 #[test]
 fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
     assert_eq!(
-        parse_normalized_probe_command("SHOW TABLES;").unwrap(),
+        parse_normalized_probe_command_typed_for_dialect("SHOW TABLES;", SqlDialectKind::Sqlite)
+            .unwrap(),
         Some(NormalizedProbeCommand::ShowTables)
     );
     assert_eq!(
-        parse_normalized_probe_command("  -- catalog\n  show   tables  ").unwrap(),
+        parse_normalized_probe_command_typed_for_dialect(
+            "  -- catalog\n  show   tables  ",
+            SqlDialectKind::Sqlite
+        )
+        .unwrap(),
         Some(NormalizedProbeCommand::ShowTables)
     );
     assert_eq!(
@@ -41,7 +64,7 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
         ("DESCRIBE 'loose';", "loose", "loose"),
     ] {
         assert_eq!(
-            parse_normalized_probe_command(sql).unwrap(),
+            parse_normalized_probe_command_typed_for_dialect(sql, SqlDialectKind::Sqlite).unwrap(),
             Some(NormalizedProbeCommand::DescribeTable(
                 expected_ident.to_string()
             )),
@@ -55,11 +78,19 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
     }
 
     assert_eq!(
-        parse_normalized_probe_command("SELECT * FROM show_logs;").unwrap(),
+        parse_normalized_probe_command_typed_for_dialect(
+            "SELECT * FROM show_logs;",
+            SqlDialectKind::Sqlite
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
-        parse_normalized_probe_command("PRAGMA table_info(bgp_incidents);").unwrap(),
+        parse_normalized_probe_command_typed_for_dialect(
+            "PRAGMA table_info(bgp_incidents);",
+            SqlDialectKind::Sqlite
+        )
+        .unwrap(),
         None
     );
 
@@ -75,7 +106,7 @@ fn normalized_probe_commands_parse_and_extract_table_provenance_cleanly() {
         "DESCRIBE a; DESCRIBE b;",
     ] {
         assert!(
-            parse_normalized_probe_command(bad).is_err(),
+            parse_normalized_probe_command_typed_for_dialect(bad, SqlDialectKind::Sqlite).is_err(),
             "accepted bad probe `{bad}`"
         );
         assert!(
@@ -132,35 +163,41 @@ fn unused_ctes_complete_pragma_purge_and_schema_qualified_write_targets() {
     }
 
     assert_eq!(
-        parse_single_write_statement_target_and_op(
+        parse_single_write_target_table(
             "UPDATE other.accounts SET value = 'changed' WHERE id = 1;"
         )
         .unwrap(),
-        ("other.accounts".to_string(), SqlWriteOp::Update)
+        "other.accounts".to_string()
     );
-    assert!(parse_single_write_statement_target_and_op("INSERT INTO a.b.c VALUES (1);").is_err());
-    assert!(parse_single_write_statement_target_and_op("DELETE FROM actual, protected;").is_err());
+    assert!(parse_single_write_target_table("INSERT INTO a.b.c VALUES (1);").is_err());
+    assert!(parse_single_write_target_table("DELETE FROM actual, protected;").is_err());
 }
 
 #[test]
 fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
     assert_eq!(
-        parse_normalized_probe_command_for_dialect("DESCRIBE \"Items\";", SqlDialectKind::Postgres)
-            .unwrap(),
+        parse_normalized_probe_command_typed_for_dialect(
+            "DESCRIBE \"Items\";",
+            SqlDialectKind::Postgres
+        )
+        .unwrap(),
         Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
     );
     assert_eq!(
-        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::Postgres)
-            .unwrap(),
+        parse_normalized_probe_command_typed_for_dialect(
+            "DESCRIBE Items;",
+            SqlDialectKind::Postgres
+        )
+        .unwrap(),
         Some(NormalizedProbeCommand::DescribeTable("items".to_string()))
     );
     assert_eq!(
-        parse_normalized_probe_command_for_dialect("DESCRIBE Items;", SqlDialectKind::MySql)
+        parse_normalized_probe_command_typed_for_dialect("DESCRIBE Items;", SqlDialectKind::MySql)
             .unwrap(),
         Some(NormalizedProbeCommand::DescribeTable("Items".to_string()))
     );
     assert_eq!(
-        parse_read_or_probe_tables_for_dialect(
+        read_or_probe_for_dialect(
             "SELECT * FROM \"Items\" JOIN items ON \"Items\".id = items.id;",
             SqlDialectKind::Postgres,
         )
@@ -170,7 +207,7 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
 
     for dialect in SqlDialectKind::ALL {
         assert_eq!(
-            parse_read_or_probe_tables_for_dialect(
+            read_or_probe_for_dialect(
                 "WITH orders AS (SELECT id FROM orders) SELECT * FROM orders;",
                 dialect,
             )
@@ -184,7 +221,7 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
             }
         };
         assert_eq!(
-            parse_read_or_probe_tables_for_dialect(
+            read_or_probe_for_dialect(
                 "WITH c1 AS (SELECT id FROM c2), c2 AS (SELECT id FROM orders) SELECT * FROM c1 JOIN c2 ON c1.id != c2.id;",
                 dialect,
             )
@@ -358,4 +395,161 @@ fn same_table_join_preserves_distinguished_physical_keys() {
     assert!(keys
         .iter()
         .all(|key| report.surfaced.get(key) == Some(&CandidateObservation::Distinguished)));
+}
+
+#[test]
+fn row_provenance_stmt_guard_ansi_context_quotes_grouped_counts_having_and_null_aggregates() {
+    use crate::{
+        candidate_removal_matches, inspect_row_provenance, projected_origins,
+        with_context_columns, CandidateObservation, CandidateRemovalEffect,
+    };
+    use portia_core::SqlScalar::{Int, Text};
+
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE ledger (
+             id INTEGER PRIMARY KEY,
+             owner_id TEXT NOT NULL,
+             amount INTEGER NOT NULL
+         );
+         INSERT INTO ledger VALUES (1, 'alice', 40), (2, 'bob', 60), (3, 'carol', 100);",
+    )
+    .unwrap();
+    let schema = db.discover_table_schema("ledger").unwrap();
+
+    // 1. `StmtGuard` in `projected_origins` finalizes cleanly on invalid SQL and valid SQL so
+    // subsequent DDL / `VACUUM INTO` never sees unfinalized statements:
+    assert!(projected_origins(&db, "SELECT nonexistent_col FROM ledger", "ledger").is_err());
+    assert_eq!(
+        projected_origins(&db, "SELECT owner_id, COUNT(*) FROM ledger GROUP BY owner_id", "ledger")
+            .unwrap(),
+        vec![Some("owner_id".to_string()), None]
+    );
+    let _cloned = crate::clone_backend_to_temp(&db).unwrap();
+
+    // 2. `with_context_columns` uses ANSI `"` quotes and bails on shadowing CTE, DISTINCT, & GROUP BY:
+    let extended = with_context_columns(
+        &db,
+        "SELECT l.owner_id FROM ledger AS l WHERE l.amount >= 40",
+        Some("ledger"),
+        &["id"],
+    )
+    .expect("plain SELECT extends cleanly");
+    assert!(extended.contains("l.\"id\""), "expected ANSI double-quotes, got: {extended}");
+    assert!(!extended.contains('`'), "must not emit MySQL backticks: {extended}");
+
+    assert!(
+        with_context_columns(
+            &db,
+            "WITH helper AS (SELECT 1 AS x) SELECT owner_id FROM ledger",
+            Some("ledger"),
+            &["id"],
+        )
+        .is_some(),
+        "non-shadowing CTE should still extend"
+    );
+    assert_eq!(
+        with_context_columns(
+            &db,
+            "WITH ledger AS (SELECT id, owner_id FROM ledger) SELECT owner_id FROM ledger",
+            Some("ledger"),
+            &["id"],
+        ),
+        None
+    );
+    assert_eq!(
+        with_context_columns(
+            &db,
+            "SELECT DISTINCT owner_id FROM ledger",
+            Some("ledger"),
+            &["id"],
+        ),
+        None
+    );
+    assert_eq!(
+        with_context_columns(
+            &db,
+            "SELECT owner_id FROM ledger GROUP BY owner_id",
+            Some("ledger"),
+            &["id"],
+        ),
+        None
+    );
+
+    // 3. `GROUP BY` with `COUNT(*)` and `HAVING` bail to `counterfactual::witness`, populating `report.surfaced`!
+    let candidate_keys = vec![vec![Int(1)], vec![Int(2)]];
+    let grouped_report = inspect_row_provenance(
+        &db,
+        &schema,
+        "SELECT owner_id, COUNT(*) FROM ledger WHERE id IN (1, 2) GROUP BY owner_id ORDER BY owner_id",
+        &[
+            vec![Text("alice".into()), Int(1)],
+            vec![Text("bob".into()), Int(1)],
+        ],
+        &candidate_keys,
+        &["owner_id".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        grouped_report.surfaced.get(&vec![Int(1)]),
+        Some(&CandidateObservation::Distinguished)
+    );
+    assert_eq!(
+        grouped_report.surfaced.get(&vec![Int(2)]),
+        Some(&CandidateObservation::Distinguished)
+    );
+
+    let having_count = inspect_row_provenance(
+        &db,
+        &schema,
+        "SELECT COUNT(*) FROM ledger WHERE id IN (1, 2) HAVING COUNT(*) > 0",
+        &[vec![Int(2)]],
+        &candidate_keys,
+        &[],
+    )
+    .unwrap();
+    assert!(having_count.multiplicity_counted);
+
+    // 4. `CandidateRemovalEffect::EmptyOrFalse` accepts 1-row `[[NULL]]` / `[[0, NULL]]` aggregates!
+    let alice_key = vec![vec![Int(1)]];
+    for agg_sql in [
+        "SELECT SUM(amount) FROM ledger WHERE owner_id = 'alice'",
+        "SELECT MIN(amount), MAX(amount) FROM ledger WHERE owner_id = 'alice'",
+        "SELECT AVG(amount) FROM ledger WHERE owner_id = 'alice'",
+        "SELECT COUNT(*), SUM(amount) FROM ledger WHERE owner_id = 'alice'",
+    ] {
+        assert!(
+            candidate_removal_matches(
+                &db,
+                &schema,
+                &alice_key,
+                agg_sql,
+                CandidateRemovalEffect::EmptyOrFalse,
+            )
+            .unwrap(),
+            "EmptyOrFalse must match un-grouped NULL/0 aggregate `{agg_sql}`"
+        );
+        assert!(
+            !candidate_removal_matches(
+                &db,
+                &schema,
+                &alice_key,
+                agg_sql,
+                CandidateRemovalEffect::Empty,
+            )
+            .unwrap(),
+            "Empty must not accept 1-row NULL aggregate `{agg_sql}`"
+        );
+    }
+    assert!(
+        !candidate_removal_matches(
+            &db,
+            &schema,
+            &alice_key,
+            "SELECT SUM(amount) FROM ledger",
+            CandidateRemovalEffect::EmptyOrFalse,
+        )
+        .unwrap(),
+        "remaining non-null rows must not match EmptyOrFalse"
+    );
 }

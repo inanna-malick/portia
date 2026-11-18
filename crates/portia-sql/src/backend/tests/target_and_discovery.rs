@@ -301,3 +301,138 @@ fn guarded_backend_rejects_an_updatable_view_before_any_trigger_runs() {
     }
     assert!(db.query_readonly("SELECT id FROM crews", Default::default(), None).unwrap().rows.is_empty());
 }
+
+#[test]
+fn sqlite_view_computed_columns_infer_types_out_of_order_and_preserve_numeric_lark_partition() {
+    use portia_core::{GrammarCartridgeSpec, Mode, RelationKind};
+    use crate::grammar_trie::compile_portable_lark_grammar_for_schemas;
+
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE workspaces (
+             workspace_id INTEGER PRIMARY KEY,
+             slug TEXT NOT NULL,
+             seats INTEGER NOT NULL,
+             monthly_fee REAL NOT NULL
+         );
+         CREATE TABLE seat_events (
+             event_id INTEGER PRIMARY KEY,
+             workspace_id INTEGER NOT NULL REFERENCES workspaces(workspace_id),
+             delta_seats INTEGER NOT NULL,
+             overage_charge REAL NOT NULL
+         );
+         -- Alphabetically BEFORE `workspaces` and `seat_events`!
+         CREATE VIEW active_rollup AS
+             SELECT
+                 w.workspace_id,
+                 UPPER(TRIM(w.slug)) AS norm_slug,
+                 COALESCE(SUM(e.delta_seats), 0) AS seats,
+                 COALESCE(SUM(e.overage_charge), 0.0) AS total_overage,
+                 COALESCE(SUM(w.monthly_fee), 0) AS total_fee_zero_int,
+                 COUNT(*) AS event_count,
+                 ROUND(AVG(e.overage_charge), 2) AS avg_overage,
+                 w.seats + 1 AS bumped_seats,
+                 w.seats + w.monthly_fee AS mixed_arith,
+                 CASE WHEN COUNT(*) > 0 THEN MAX(e.delta_seats) ELSE 0 END AS peak_delta,
+                 COUNT(*) > 0 AS has_events
+             FROM workspaces w
+             LEFT JOIN seat_events e ON e.workspace_id = w.workspace_id
+             GROUP BY w.workspace_id, w.slug, w.seats, w.monthly_fee;
+         -- View-over-view ordered alphabetically BEFORE `active_rollup` AND using CTE + UNION!
+         CREATE VIEW aa_chain_summary AS
+             WITH unioned AS (
+                 SELECT workspace_id, seats, 1 AS weight FROM active_rollup
+                 UNION ALL
+                 SELECT workspace_id, seats, 2.5 AS weight FROM active_rollup
+             )
+             SELECT u.*, CAST(u.seats AS REAL) AS seats_as_real
+             FROM unioned u;",
+    )
+    .unwrap();
+
+    let all_schemas = db.discover_schemas().unwrap();
+    let active = all_schemas
+        .iter()
+        .find(|s| s.table_name == "active_rollup")
+        .expect("discovered active_rollup");
+    assert_eq!(active.relation_kind, RelationKind::View);
+
+    let active_types: Vec<(&str, CanonicalSqlType)> = active
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.col_type))
+        .collect();
+    assert_eq!(
+        active_types,
+        vec![
+            ("workspace_id", CanonicalSqlType::Integer),
+            ("norm_slug", CanonicalSqlType::Text),
+            ("seats", CanonicalSqlType::Integer),
+            ("total_overage", CanonicalSqlType::Real),
+            ("total_fee_zero_int", CanonicalSqlType::Real),
+            ("event_count", CanonicalSqlType::Integer),
+            ("avg_overage", CanonicalSqlType::Real),
+            ("bumped_seats", CanonicalSqlType::Integer),
+            ("mixed_arith", CanonicalSqlType::Real),
+            ("peak_delta", CanonicalSqlType::Integer),
+            ("has_events", CanonicalSqlType::Boolean),
+        ]
+    );
+
+    let (_, desc_rows) = format_describe_table_rows(active);
+    assert_eq!(desc_rows[2][2], serde_json::json!("INTEGER"));
+    assert_eq!(desc_rows[3][2], serde_json::json!("REAL"));
+    assert_eq!(desc_rows[5][2], serde_json::json!("INTEGER"));
+    assert_eq!(desc_rows[6][2], serde_json::json!("REAL"));
+
+    let chain = all_schemas
+        .iter()
+        .find(|s| s.table_name == "aa_chain_summary")
+        .expect("discovered aa_chain_summary");
+    let chain_types: Vec<(&str, CanonicalSqlType)> = chain
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.col_type))
+        .collect();
+    assert_eq!(
+        chain_types,
+        vec![
+            ("workspace_id", CanonicalSqlType::Integer),
+            ("seats", CanonicalSqlType::Integer),
+            ("weight", CanonicalSqlType::Real),
+            ("seats_as_real", CanonicalSqlType::Real),
+        ]
+    );
+
+    // Single-view discovery delegates cleanly so base tables and intermediate views are available:
+    let single_active = db.discover_table_schema("active_rollup").unwrap();
+    assert_eq!(single_active, *active);
+    let single_chain = db.discover_table_schema("aa_chain_summary").unwrap();
+    assert_eq!(single_chain, *chain);
+
+    // Verify `numeric_exprs.rs` places `seats` (a homonym shared with `workspaces.seats`) and
+    // `total_overage` in `SCHEMA_NUM_COLUMN_IDENT` rather than `SCHEMA_NON_NUM_COLUMN_IDENT`!
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_portable_lark_grammar_for_schemas(&all_schemas, Mode::Read)
+    else {
+        panic!("expected LarkGrammar");
+    };
+    let num_line = read_lark
+        .lines()
+        .find(|l| l.starts_with("SCHEMA_NUM_COLUMN_IDENT"))
+        .expect("SCHEMA_NUM_COLUMN_IDENT line");
+    let non_num_line = read_lark
+        .lines()
+        .find(|l| l.starts_with("SCHEMA_NON_NUM_COLUMN_IDENT"))
+        .expect("SCHEMA_NON_NUM_COLUMN_IDENT line");
+    for num_col in ["seats", "total_overage", "event_count", "avg_overage"] {
+        assert!(
+            num_line.contains(num_col),
+            "expected `{num_col}` in SCHEMA_NUM_COLUMN_IDENT: {num_line}"
+        );
+        assert!(
+            !non_num_line.contains(num_col),
+            "`{num_col}` must NOT leak into SCHEMA_NON_NUM_COLUMN_IDENT: {non_num_line}"
+        );
+    }
+}

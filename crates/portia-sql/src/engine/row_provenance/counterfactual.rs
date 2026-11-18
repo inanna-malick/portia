@@ -135,8 +135,12 @@ pub fn candidate_removal_matches(
     }
     Ok(after.rows.is_empty()
         || matches!(effect, CandidateRemovalEffect::EmptyOrFalse)
-            && matches!(after.rows.as_slice(), [row] if matches!(row.as_slice(), [cell]
-            if SqlScalar::try_from(cell.clone()).is_ok_and(|v| v == SqlScalar::Bool(false) || v.key_eq(&SqlScalar::Int(0))))))
+            && matches!(after.rows.as_slice(), [row] if !row.is_empty() && row.iter().all(|cell| {
+                SqlScalar::try_from(cell.clone()).is_ok_and(|v| {
+                    matches!(v, SqlScalar::Null | SqlScalar::Bool(false))
+                        || v.key_eq(&SqlScalar::Int(0))
+                })
+            })))
 }
 
 /// Deleting one candidate in isolation must remove a matching visible projected tuple.
@@ -153,6 +157,7 @@ pub(super) fn witness(
     wire: &[Vec<serde_json::Value>],
     strong: bool,
     count: bool,
+    count_index: Option<usize>,
     report: &mut RowProvenanceReport,
 ) -> Result<(), EngineError> {
     let qi = SqlDialectKind::quote_ansi_ident;
@@ -169,19 +174,25 @@ pub(super) fn witness(
         .take_while(|(row, actual)| row == *actual)
         .map(|(row, _)| row)
         .collect();
-    let count_baseline = visible
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|c| c.as_u64())
-        == Some(keys.len() as u64);
-    if visible.is_empty() || (count && !count_baseline) || (!count && cols.is_empty()) {
+    let count_col = if let Some(idx) = count_index {
+        (visible.len() == 1
+            && visible[0].get(idx).and_then(|c| c.as_u64()) == Some(keys.len() as u64))
+        .then_some(idx)
+    } else if count
+        && matches!(visible.as_slice(), [row] if row.len() == 1 && row[0].as_u64() == Some(keys.len() as u64))
+    {
+        Some(0)
+    } else {
+        None
+    };
+    if visible.is_empty() || (cols.is_empty() && count_col.is_none()) {
         return Ok(());
     }
     let mut matched_counts = 0;
     let shadow = clone_backend_to_temp(db)?;
     for key in keys {
         let predicate = key_predicate(pk, key)?;
-        let select_cols = if count {
+        let select_cols = if cols.is_empty() {
             "1".to_owned()
         } else {
             cols.iter()
@@ -204,11 +215,18 @@ pub(super) fn witness(
         if after.limit_hit.is_some() {
             continue;
         }
-        if count {
-            if matches!(after.rows.as_slice(), [row] if row.len()==1 && row[0].as_u64()==Some(keys.len() as u64-1))
-            {
+        if let Some(c_idx) = count_col {
+            let expected_rem = keys.len() as u64 - 1;
+            let count_decremented = (expected_rem == 0 && after.rows.is_empty())
+                || matches!(
+                    after.rows.as_slice(),
+                    [row] if row.get(c_idx).and_then(|v| v.as_u64()) == Some(expected_rem)
+                );
+            if count_decremented {
                 matched_counts += 1;
             }
+        }
+        if cols.is_empty() {
             continue;
         }
         for row in &visible {
@@ -242,7 +260,7 @@ pub(super) fn witness(
             }
         }
     }
-    report.multiplicity_counted |= count && matched_counts == keys.len();
+    report.multiplicity_counted |= count_col.is_some() && matched_counts == keys.len();
     Ok(())
 }
 

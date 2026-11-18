@@ -1,7 +1,7 @@
 //! Epoch tracking, schema discovery, and epistemic grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
 use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState};
-use crate::engine::{SqlRow, SqlValue};
+use crate::engine::{scalar_from_wire_json, SqlRow};
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
     compile_epistemic_span_grammar, CatalogDiscovery, EpistemicSqlGrammarCartridge,
@@ -235,11 +235,11 @@ impl LiveSqlSessionDriver {
                     out.columns
                         .iter()
                         .cloned()
-                        .zip(vals.into_iter().map(|v| SqlValue::from_json_value(&v)))
+                        .zip(vals.iter().map(scalar_from_wire_json))
                         .collect()
                 })
                 .collect();
-            rows_out.sort_by_cached_key(|row| serde_json::to_string(row).unwrap_or_default());
+            rows_out.sort();
             snapshot.insert(sc.table_name, rows_out);
         }
         Ok(snapshot)

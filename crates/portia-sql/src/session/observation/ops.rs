@@ -1,4 +1,4 @@
-//! Typed operation tags (`ReadPurpose`, `AstOperation`, `ObservationOperation`) and
+//! Typed operation tags (`ReadPurpose`, `ObservationOperation`) and
 //! `SqlExecutionLimitHit` witnesses carried by [`super::observation::DriverObservation`].
 
 use crate::engine::SqlWriteOp;
@@ -32,48 +32,13 @@ impl ReadPurpose {
     }
 }
 
-/// Typed operation tag for `LiveRustAstDailyDriver` (`rust-hylo`) observations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum AstOperation {
-    #[serde(rename = "AST_PROBE")]
-    Probe,
-    #[serde(rename = "AST_READ_FN")]
-    ReadFn,
-    #[serde(rename = "AST_ASK")]
-    Ask,
-    #[serde(rename = "AST_SPLICE_HOLE")]
-    SpliceHole,
-    #[serde(rename = "RESULT")]
-    Result,
-    #[serde(rename = "ABSTAIN")]
-    Abstain,
-    #[serde(rename = "HYLO_FANOUT_OCTOMERGE")]
-    HyloFanoutOctomerge,
-}
-
-impl AstOperation {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Probe => "AST_PROBE",
-            Self::ReadFn => "AST_READ_FN",
-            Self::Ask => "AST_ASK",
-            Self::SpliceHole => "AST_SPLICE_HOLE",
-            Self::Result => "RESULT",
-            Self::Abstain => "ABSTAIN",
-            Self::HyloFanoutOctomerge => "HYLO_FANOUT_OCTOMERGE",
-        }
-    }
-}
-
 /// Strongly-typed operation descriptor on [`super::observation::DriverObservation`], serializing
 /// directly to the canonical flat wire strings (`"read_only"`, `"candidate"`, `"verification"`,
-/// `"INSERT"`, `"UPDATE"`, `"DELETE"`, `"AST_PROBE"`, `"AST_READ_FN"`, etc.).
+/// `"INSERT"`, `"UPDATE"`, `"DELETE"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObservationOperation {
     SqlRead(ReadPurpose),
     SqlWrite(SqlWriteOp),
-    Ast(AstOperation),
 }
 
 impl ObservationOperation {
@@ -82,7 +47,6 @@ impl ObservationOperation {
         match self {
             Self::SqlRead(purpose) => purpose.as_str(),
             Self::SqlWrite(op) => op.as_str(),
-            Self::Ast(op) => op.as_str(),
         }
     }
 
@@ -94,13 +58,6 @@ impl ObservationOperation {
             "INSERT" => Some(Self::SqlWrite(SqlWriteOp::Insert)),
             "UPDATE" => Some(Self::SqlWrite(SqlWriteOp::Update)),
             "DELETE" => Some(Self::SqlWrite(SqlWriteOp::Delete)),
-            "AST_PROBE" => Some(Self::Ast(AstOperation::Probe)),
-            "AST_READ_FN" => Some(Self::Ast(AstOperation::ReadFn)),
-            "AST_ASK" => Some(Self::Ast(AstOperation::Ask)),
-            "AST_SPLICE_HOLE" => Some(Self::Ast(AstOperation::SpliceHole)),
-            "RESULT" => Some(Self::Ast(AstOperation::Result)),
-            "ABSTAIN" => Some(Self::Ast(AstOperation::Abstain)),
-            "HYLO_FANOUT_OCTOMERGE" => Some(Self::Ast(AstOperation::HyloFanoutOctomerge)),
             _ => None,
         }
     }

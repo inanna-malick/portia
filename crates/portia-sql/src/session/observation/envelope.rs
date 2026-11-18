@@ -2,8 +2,7 @@
 
 use crate::session::ask_protocol::AskUserReply;
 pub use super::ops::{
-    AstOperation, ColumnSchemaInfo, ObservationOperation, ReadPurpose, SqlExecutionLimitHit,
-    TableSchemaInfo,
+    ColumnSchemaInfo, ObservationOperation, ReadPurpose, SqlExecutionLimitHit, TableSchemaInfo,
 };
 pub use crate::table_name::TableName;
 use super::wire::format_observation_wire_chunk;

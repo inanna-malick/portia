@@ -1,8 +1,11 @@
 //! Recover SQL tie groups using the backend's own ordering, collation and NULL semantics.
+use super::types::scalar_from_wire_json;
 use super::EngineError;
 use crate::{bind_sql_for_dialect, BoundSqlStatement, SqlxMultiDbBackend};
+use portia_core::SqlScalar;
 use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement, Value};
 use sqlparser::parser::Parser;
+use std::collections::{BTreeMap, VecDeque};
 
 /// One dense SQL rank per reference row, including LIMIT and OFFSET. Unordered results
 /// share a single rank. Fail if execution is truncated or an output cannot be aligned.
@@ -124,8 +127,7 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
             "ranked reference result truncated or inconsistent".into(),
         ));
     }
-    let mut rank_by_row =
-        std::collections::HashMap::<String, std::collections::VecDeque<i64>>::new();
+    let mut rank_by_row = BTreeMap::<Vec<SqlScalar>, VecDeque<i64>>::new();
     for row in &ranked.rows {
         let (rank, cells) = row
             .split_last()
@@ -133,18 +135,17 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
         let rank = rank
             .as_i64()
             .ok_or_else(|| EngineError::Backend("invalid dense rank".into()))?;
-        rank_by_row
-            .entry(serde_json::to_string(cells).expect("JSON cells"))
-            .or_default()
-            .push_back(rank);
+        let row_key: Vec<SqlScalar> = cells.iter().map(scalar_from_wire_json).collect();
+        rank_by_row.entry(row_key).or_default().push_back(rank);
     }
     let ranks: Vec<_> = baseline
         .rows
         .iter()
         .map(|row| {
+            let row_key: Vec<SqlScalar> = row.iter().map(scalar_from_wire_json).collect();
             rank_by_row
-                .get_mut(&serde_json::to_string(row).expect("JSON cells"))
-                .and_then(|r| r.pop_front())
+                .get_mut(&row_key)
+                .and_then(VecDeque::pop_front)
                 .ok_or_else(|| EngineError::Backend("ranked reference row set differs".into()))
         })
         .collect::<Result<_, _>>()?;

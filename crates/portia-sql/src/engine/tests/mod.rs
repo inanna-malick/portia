@@ -108,12 +108,21 @@ fn composite_primary_keys_and_row_multiplicity_are_preserved_in_shadow_diff() {
     assert_eq!(tdiff.deleted_rows.len(), 0);
     assert_eq!(
         tdiff.modified_rows[0].expected_row.get("val"),
-        Some(&SqlValue::Text("x".to_string()))
+        Some(&SqlScalar::Text("x".to_string()))
     );
     assert_eq!(
         tdiff.modified_rows[0].actual_row.get("val"),
-        Some(&SqlValue::Text("z".to_string()))
+        Some(&SqlScalar::Text("z".to_string()))
     );
+
+    // Verify `SqlScalar` canonical `-0.0 == 0.0` `Ord`-sorted snapshot equivalence:
+    let f_a = SqlxMultiDbBackend::open_in_memory().unwrap();
+    let f_b = SqlxMultiDbBackend::open_in_memory().unwrap();
+    f_a.execute_raw_setup("CREATE TABLE metrics(id INT PRIMARY KEY, r REAL); INSERT INTO metrics VALUES (1, -0.0), (2, 3.5);")
+        .unwrap();
+    f_b.execute_raw_setup("CREATE TABLE metrics(id INT PRIMARY KEY, r REAL); INSERT INTO metrics VALUES (2, 3.5), (1, 0.0);")
+        .unwrap();
+    assert!(verify_shadow_equivalence(&f_a, &f_b).unwrap());
 }
 
 #[test]

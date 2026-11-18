@@ -22,27 +22,15 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         )),
         WriteConfirmState::Ready,
     );
-    let insert_wire = format_driver_observation_for_worker(&insert_obs).unwrap();
+    let insert_wire = format_observation_wire_chunk(&insert_obs).unwrap();
     assert!(insert_wire.contains("\"operation\":\"INSERT\""));
     assert!(insert_wire.contains("\"status\":\"APPLIED\""));
 
     let delete_obs = insert_obs.clone().with_operation(Some(ObservationOperation::SqlWrite(
         portia_sql::SqlWriteOp::Delete,
     )));
-    let delete_wire = format_driver_observation_for_worker(&delete_obs).unwrap();
+    let delete_wire = format_observation_wire_chunk(&delete_obs).unwrap();
     assert!(delete_wire.contains("\"operation\":\"DELETE\""));
-
-    let ast_read_obs = DriverObservation::ok_read(
-        "ast-obs-0001",
-        0,
-        BTreeMap::new(),
-        vec!["fn_name".to_string()],
-        vec![vec![serde_json::json!("step_01")]],
-        Some(ObservationOperation::Ast(AstOperation::ReadFn)),
-        WriteConfirmState::Ready,
-    );
-    let ast_read_wire = format_driver_observation_for_worker(&ast_read_obs).unwrap();
-    assert!(ast_read_wire.contains("\"purpose\":\"AST_READ_FN\""));
 
     let veto_obs = DriverObservation::ok_write_vetoed(
         "obs-0002",
@@ -53,7 +41,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         )),
     );
     assert_eq!(veto_obs.write_confirm, WriteConfirmState::OperatorVetoed);
-    let veto_wire = format_driver_observation_for_worker(&veto_obs).unwrap();
+    let veto_wire = format_observation_wire_chunk(&veto_obs).unwrap();
     assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));
     assert!(veto_wire.contains("\"rows_affected\":0"));
 
@@ -67,7 +55,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         "Scope UPDATE to wallet_id = 102".to_string(),
     );
     assert_eq!(revise_obs.write_confirm, WriteConfirmState::Ready);
-    let revise_wire = format_driver_observation_for_worker(&revise_obs).unwrap();
+    let revise_wire = format_observation_wire_chunk(&revise_obs).unwrap();
     assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
     assert!(revise_wire.contains("\"operator_note\":\"Scope UPDATE to wallet_id = 102\""));
 
@@ -84,7 +72,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         }),
         WriteConfirmState::Ready,
     );
-    let clarify_wire = format_driver_observation_for_worker(&clarify_obs).unwrap();
+    let clarify_wire = format_observation_wire_chunk(&clarify_obs).unwrap();
     assert!(clarify_wire.contains("\"clarification\":\"wallet 102\""));
     assert!(clarify_wire.contains("\"status\":\"CLARIFIED\""));
 
@@ -100,7 +88,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         None,
         WriteConfirmState::Ready,
     );
-    let multi_wire = format_driver_observation_for_worker(&multi_clar_obs).unwrap();
+    let multi_wire = format_observation_wire_chunk(&multi_clar_obs).unwrap();
     assert!(multi_wire.contains(
         "\"clarification\":\"101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)\""
     ));
@@ -117,7 +105,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         None,
         WriteConfirmState::Ready,
     );
-    let json_multi_wire = format_driver_observation_for_worker(&json_multi_obs).unwrap();
+    let json_multi_wire = format_observation_wire_chunk(&json_multi_obs).unwrap();
     assert!(json_multi_wire.contains("\"clarification\":\"101, 102\""));
     assert!(json_multi_wire.contains("\"status\":\"CLARIFIED\""));
 }

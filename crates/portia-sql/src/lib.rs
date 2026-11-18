@@ -40,19 +40,14 @@ pub use backend::{
     SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 pub use engine::{
-    reference_order_ranks, probe_mutation, candidate_removal_matches, CandidateRemovalEffect, inspect_row_provenance, inspect_row_provenance_with_handles, computed_context_column, projected_origins, with_context_columns, CandidateObservation, RowProvenanceReport, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
-    collect_tables_from_sql_query_ast, collect_tables_from_sql_query_ast_for_dialect,
-    diff_shadow_databases, dump_all_tables, list_sqlite_user_tables,
-    parse_normalized_probe_command, parse_normalized_probe_command_for_dialect,
-    parse_normalized_probe_command_typed, parse_normalized_probe_command_typed_for_dialect,
-    parse_read_or_probe_tables, parse_read_or_probe_tables_for_dialect,
-    parse_read_or_probe_tables_typed, parse_read_or_probe_tables_typed_for_dialect,
-    parse_single_write_qualified_target_and_op,
-    parse_single_write_qualified_target_and_op_for_dialect,
-    parse_single_write_statement_target_and_op,
-    parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
-    verify_shadow_equivalence, ColumnRef, EngineError, NormalizedProbeCommand, QualifiedTableRef,
-    SqlAstError, SqlObjectNameError, SqlRow, SqlValue, SqlWriteOp,
+    candidate_removal_matches, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
+    computed_context_column, diff_shadow_databases, dump_all_tables, inspect_row_provenance,
+    inspect_row_provenance_with_handles, list_sqlite_user_tables,
+    parse_normalized_probe_command_typed_for_dialect, parse_read_or_probe_tables,
+    parse_single_write_target_table, probe_mutation, projected_origins, reference_order_ranks,
+    verify_shadow_equivalence, with_context_columns, CandidateObservation, CandidateRemovalEffect,
+    ColumnRef, EngineError, NormalizedProbeCommand, QualifiedTableRef, RowProvenanceReport,
+    SqlAstError, SqlObjectNameError, SqlRow, SqlScalar, SqlWriteOp,
 };
 pub use relational_ast::{
     col, qualified_col, ForeignKeyEdge, MutantMatchBasis, MutantMatchDiagnosis,
@@ -62,14 +57,12 @@ pub use relational_ast::{
 };
 pub use session::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,
-    format_ask_payload_for_display, format_driver_observation_for_worker,
-    format_live_schema_summary, format_observation_wire_chunk, parse_ask_user_reply,
-    parse_clarification_reply, strip_markdown_code_fence, AskChitchatPolicy, AskInteractionMode,
-    AskUserReply, AskWidgetKind, AstOperation, CachedTurnGrammar, ColumnSchemaInfo,
+    format_ask_payload_for_display, format_live_schema_summary, format_observation_wire_chunk,
+    parse_ask_user_reply, parse_clarification_reply, strip_markdown_code_fence, AskChitchatPolicy,
+    AskInteractionMode, AskUserReply, AskWidgetKind, CachedTurnGrammar, ColumnSchemaInfo,
     CoroutineStepEffect, DatabaseSnapshot, DriverInterruptHandle, DriverObservation,
     EpistemicDomainEnv, EpisodeObservation, LiveSqlSessionDriver, ObservationOperation,
     ObservationWireChunk, ReadPreviewSnapshot, ReadPurpose, SqlExecutionBudget,
-    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState,
-    TurnStepDisposition, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
-    DEFAULT_MAX_QUERY_ELAPSED,
+    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState, TurnStepDisposition,
+    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };

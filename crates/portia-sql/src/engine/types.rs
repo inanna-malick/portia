@@ -2,63 +2,23 @@
 
 use std::collections::BTreeMap;
 
-use portia_core::Mode;
+use portia_core::{Mode, SqlScalar};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Canonical SQL cell value for deterministic relational state comparisons and JSON serialization.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SqlValue {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-impl Eq for SqlValue {}
-
-impl SqlValue {
-    #[must_use]
-    pub fn from_json_value(v: &serde_json::Value) -> Self {
-        match v {
-            serde_json::Value::Null => SqlValue::Null,
-            serde_json::Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    SqlValue::Integer(i)
-                } else if let Some(u) = n.as_u64() {
-                    SqlValue::Integer(u as i64)
-                } else {
-                    let f = n.as_f64().unwrap_or(0.0);
-                    SqlValue::Real(if f == -0.0 { 0.0 } else { f })
-                }
-            }
-            serde_json::Value::String(s) => SqlValue::Text(s.clone()),
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                SqlValue::Text(serde_json::to_string(v).unwrap_or_default())
-            }
+/// Convert a wire/backend `serde_json::Value` cell into a lossless [`SqlScalar`].
+#[must_use]
+pub(crate) fn scalar_from_wire_json(v: &serde_json::Value) -> SqlScalar {
+    match v {
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            SqlScalar::Text(v.to_string())
         }
-    }
-
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            SqlValue::Integer(i) => Some(*i),
-            SqlValue::Null | SqlValue::Real(_) | SqlValue::Text(_) | SqlValue::Blob(_) => None,
-        }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            SqlValue::Text(s) => Some(s.as_str()),
-            SqlValue::Null | SqlValue::Integer(_) | SqlValue::Real(_) | SqlValue::Blob(_) => None,
-        }
+        flat => SqlScalar::try_from(flat.clone()).expect("flat JSON value converts to SqlScalar"),
     }
 }
 
-/// A single row represented as an ordered map of `column_name -> SqlValue`.
-pub type SqlRow = BTreeMap<String, SqlValue>;
+/// A single row represented as an ordered map of `column_name -> SqlScalar`.
+pub type SqlRow = BTreeMap<String, SqlScalar>;
 
 /// Whole-database canonical dump: `table_name -> Vec<SqlRow>`.
 pub type DatabaseSnapshot = BTreeMap<String, Vec<SqlRow>>;
@@ -66,14 +26,14 @@ pub type DatabaseSnapshot = BTreeMap<String, Vec<SqlRow>>;
 /// A database row paired with its extracted primary key value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyedRow {
-    pub primary_key: SqlValue,
+    pub primary_key: SqlScalar,
     pub row: SqlRow,
 }
 
 /// A row modification between the expected shadow state and actual database state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowModification {
-    pub primary_key: SqlValue,
+    pub primary_key: SqlScalar,
     pub expected_row: SqlRow,
     pub actual_row: SqlRow,
 }

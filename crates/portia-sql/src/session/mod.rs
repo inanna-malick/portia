@@ -10,10 +10,8 @@ pub mod sql_session;
 mod tests;
 
 pub use crate::engine::{
-    collect_read_tables_via_sqlite_authorizer, collect_tables_from_sql_query_ast,
-    list_sqlite_user_tables, parse_read_or_probe_tables,
-    parse_single_write_statement_target_and_op, parse_single_write_target_table, EngineError,
-    SqlWriteOp,
+    collect_read_tables_via_sqlite_authorizer, list_sqlite_user_tables,
+    parse_read_or_probe_tables, parse_single_write_target_table, EngineError, SqlWriteOp,
 };
 pub use crate::table_name::{IdentifierCaseSemantics, TableName};
 
@@ -23,10 +21,10 @@ pub use ask_protocol::{
     AskInteractionMode, AskUserReply, CoroutineStepEffect, WriteConfirmReply, WriteConfirmState,
 };
 pub use observation::{
-    format_driver_observation_for_worker, format_live_schema_summary,
-    format_observation_wire_chunk, wire_visible_read_rows, strip_markdown_code_fence, AstOperation, ColumnSchemaInfo,
-    DriverObservation, EpistemicDomainEnv, EpisodeObservation, ObservationOperation, ReadPurpose,
-    TableSchemaInfo, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
+    format_live_schema_summary, format_observation_wire_chunk, strip_markdown_code_fence,
+    wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
+    EpisodeObservation, ObservationOperation, ReadPurpose, TableSchemaInfo,
+    MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
 pub use portia_runtime::{
     allocate_unique_json_column_keys, truncate_wire_cell_value, AskChitchatPolicy, AskWidgetKind,

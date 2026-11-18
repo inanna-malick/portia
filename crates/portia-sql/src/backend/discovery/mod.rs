@@ -4,6 +4,7 @@
 
 mod postgres_mysql;
 mod sqlite;
+mod sqlite_view_types;
 mod type_norm;
 
 use anyhow::Result;

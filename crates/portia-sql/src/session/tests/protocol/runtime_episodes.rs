@@ -277,7 +277,7 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     assert_eq!(receipt.status, SessionOutcomeStatus::Completed);
     assert_eq!(driver.db_version(), 1);
     let snap = driver.database_snapshot().unwrap();
-    assert_eq!(snap["vaults"][0].get("balance"), Some(&crate::SqlValue::Integer(650)));
+    assert_eq!(snap["vaults"][0].get("balance"), Some(&crate::SqlScalar::Int(650)));
 
     let replay_spans = emit_replay_spans_for_episode(
         0,

@@ -7,8 +7,8 @@
 
 use portia_sql::{
     col, collect_read_tables_via_sqlite_authorizer, parse_read_or_probe_tables,
-    parse_single_write_statement_target_and_op, MutantMatchBasis, RelationalSchemaGraph,
-    SqlColumnRef, SqlPredicateAst, SqlPredicateFrame, SqlWriteOp, SqlxMultiDbBackend,
+    parse_single_write_target_table, MutantMatchBasis, RelationalSchemaGraph, SqlColumnRef,
+    SqlPredicateAst, SqlPredicateFrame, SqlxMultiDbBackend,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,17 +44,17 @@ fn test_sqlite_bytecode_authorizer_table_provenance_and_write_target() {
 
     // 2. Write target parser extracts single table and rejects multi-statement SQL or DDL
     assert_eq!(
-        parse_single_write_statement_target_and_op(
+        parse_single_write_target_table(
             "UPDATE instruments SET calibration_kpa = 350 WHERE inst_id = 101;"
         )
         .unwrap(),
-        ("instruments".to_string(), SqlWriteOp::Update)
+        "instruments".to_string()
     );
-    assert!(parse_single_write_statement_target_and_op(
+    assert!(parse_single_write_target_table(
         "UPDATE instruments SET calibration_kpa = 0; DROP TABLE instruments;"
     )
     .is_err());
-    assert!(parse_single_write_statement_target_and_op("DROP TABLE instruments;").is_err());
+    assert!(parse_single_write_target_table("DROP TABLE instruments;").is_err());
 
     // 3. `parse_read_or_probe_tables` handles normalized `DESCRIBE` probes and rejects raw `PRAGMA`
     assert_eq!(

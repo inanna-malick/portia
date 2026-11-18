@@ -249,27 +249,30 @@ pub fn inspect_row_provenance_with_handles(
     // possible count against each individual candidate on rollback-only copies.
     let scalar_count = matches!(visible_rows, [row] if matches!(row.as_slice(), [cell]
         if cell.to_wire_value().as_u64() == Some(keys.len() as u64)));
-    let counterfactual =
-        |report: &mut RowProvenanceReport, count: bool| -> Result<(), EngineError> {
-            if strong || weak || count {
-                counterfactual::witness(
-                    db,
-                    table_schema,
-                    sql,
-                    &pk,
-                    &keys,
-                    &origins,
-                    visible_rows,
-                    &wire,
-                    strong,
-                    count,
-                    report,
-                )?;
-            }
-            Ok(())
-        };
+    let counterfactual = |report: &mut RowProvenanceReport,
+                          count: bool,
+                          count_index: Option<usize>|
+     -> Result<(), EngineError> {
+        if strong || weak || count || count_index.is_some() {
+            counterfactual::witness(
+                db,
+                table_schema,
+                sql,
+                &pk,
+                &keys,
+                &origins,
+                visible_rows,
+                &wire,
+                strong,
+                count,
+                count_index,
+                report,
+            )?;
+        }
+        Ok(())
+    };
     let SetExpr::Select(sel) = query.body.as_mut() else {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, None)?;
         return Ok(report);
     };
     let count_index = (sel.projection.len() == origins.len())
@@ -283,9 +286,10 @@ pub fn inspect_row_provenance_with_handles(
     let count = count_index.is_some();
     if keys.len() > 128
         || sel.distinct.is_some()
-        || (!count && !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty()))
+        || sel.having.is_some()
+        || !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
     {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, count_index)?;
         return Ok(report);
     }
     let relations: Vec<_> = sel
@@ -316,26 +320,27 @@ pub fn inspect_row_provenance_with_handles(
             .then(|| alias.as_ref().map_or(&leaf.value, |a| &a.name.value))
     });
     let Some(binding) = names.next() else {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, count_index)?;
         return Ok(report);
     };
     if names.next().is_some() {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, count_index)?;
         return Ok(report);
     }
 
     if !count && !strong && !weak {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, count_index)?;
         return Ok(report);
     }
-    if !count
+    if (!count
         && sel.projection.iter().any(|item| {
             matches!(item,
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e,.. }
             if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
-        })
+        }))
+        || (count && sel.projection.len() > 1)
     {
-        counterfactual(&mut report, scalar_count)?;
+        counterfactual(&mut report, scalar_count, count_index)?;
         return Ok(report);
     }
     let qi = SqlDialectKind::quote_ansi_ident;

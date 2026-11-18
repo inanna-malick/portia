@@ -4,33 +4,41 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use portia_core::SqlScalar;
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 use crate::backend::{LiveSqlxPool, SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
 
 use super::authorizer::list_sqlite_user_tables;
 use super::types::{
-    DatabaseSnapshot, EngineError, KeyedRow, RelationalDiff, RowModification, SqlRow, SqlValue,
-    TableDiff,
+    scalar_from_wire_json, DatabaseSnapshot, EngineError, KeyedRow, RelationalDiff,
+    RowModification, SqlRow, TableDiff,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RowBucketKey {
+    PrimaryKey(Vec<SqlScalar>),
+    FirstCell(SqlScalar),
+    Positional(usize),
+}
 
 fn decode_sqlite_row_lossless(row: &sqlx::sqlite::SqliteRow) -> Result<SqlRow, EngineError> {
     let mut map = BTreeMap::new();
     for (idx, col) in row.columns().iter().enumerate() {
         let raw = row.try_get_raw(idx)?;
         let val = if raw.is_null() {
-            SqlValue::Null
+            SqlScalar::Null
         } else {
             match raw.type_info().name() {
-                "INTEGER" => SqlValue::Integer(row.try_get_unchecked::<i64, _>(idx)?),
+                "INTEGER" => SqlScalar::Int(row.try_get_unchecked::<i64, _>(idx)?),
                 "REAL" => {
                     let f: f64 = row.try_get_unchecked(idx)?;
-                    SqlValue::Real(if f == -0.0 { 0.0 } else { f })
+                    SqlScalar::Real(f.into())
                 }
-                "BLOB" => SqlValue::Blob(row.try_get_unchecked::<Vec<u8>, _>(idx)?),
+                "BLOB" => SqlScalar::Blob(row.try_get_unchecked::<Vec<u8>, _>(idx)?),
                 _ => {
                     let bytes: Vec<u8> = row.try_get_unchecked(idx)?;
-                    SqlValue::Text(String::from_utf8_lossy(&bytes).into_owned())
+                    SqlScalar::Text(String::from_utf8_lossy(&bytes).into_owned())
                 }
             }
         };
@@ -54,7 +62,7 @@ pub fn dump_all_tables(db: &SqlxMultiDbBackend) -> Result<DatabaseSnapshot, Engi
                     .iter()
                     .map(decode_sqlite_row_lossless)
                     .collect::<Result<Vec<_>, _>>()?;
-                rows_out.sort_by_cached_key(|r| serde_json::to_string(r).unwrap_or_default());
+                rows_out.sort();
                 snapshot.insert(table, rows_out);
             }
         }
@@ -84,11 +92,11 @@ pub fn dump_all_tables(db: &SqlxMultiDbBackend) -> Result<DatabaseSnapshot, Engi
                         out.columns
                             .iter()
                             .zip(vals.iter())
-                            .map(|(c, v)| (c.clone(), SqlValue::from_json_value(v)))
+                            .map(|(c, v)| (c.clone(), scalar_from_wire_json(v)))
                             .collect()
                     })
                     .collect();
-                rows_out.sort_by_cached_key(|r| serde_json::to_string(r).unwrap_or_default());
+                rows_out.sort();
                 snapshot.insert(table, rows_out);
             }
         }
@@ -154,22 +162,29 @@ pub fn diff_shadow_databases(
             .cloned()
             .unwrap_or_default();
 
-        let mut a_buckets: BTreeMap<String, Vec<KeyedRow>> = BTreeMap::new();
+        let mut a_buckets: BTreeMap<RowBucketKey, Vec<KeyedRow>> = BTreeMap::new();
         for (i, row) in a_rows.into_iter().enumerate() {
-            let (k_str, primary_key, _) = extract_row_primary_key(&row, &pk_cols, i);
-            a_buckets.entry(k_str).or_default().push(KeyedRow { primary_key, row });
+            let (bucket_key, primary_key) = extract_row_primary_key(&row, &pk_cols, i);
+            a_buckets
+                .entry(bucket_key)
+                .or_default()
+                .push(KeyedRow { primary_key, row });
         }
-        let mut r_buckets: BTreeMap<String, Vec<KeyedRow>> = BTreeMap::new();
+        let mut r_buckets: BTreeMap<RowBucketKey, Vec<KeyedRow>> = BTreeMap::new();
         for (i, row) in r_rows.into_iter().enumerate() {
-            let (k_str, primary_key, _) = extract_row_primary_key(&row, &pk_cols, i);
-            r_buckets.entry(k_str).or_default().push(KeyedRow { primary_key, row });
+            let (bucket_key, primary_key) = extract_row_primary_key(&row, &pk_cols, i);
+            r_buckets
+                .entry(bucket_key)
+                .or_default()
+                .push(KeyedRow { primary_key, row });
         }
 
-        let all_keys: BTreeSet<String> = a_buckets.keys().chain(r_buckets.keys()).cloned().collect();
+        let all_keys: BTreeSet<RowBucketKey> =
+            a_buckets.keys().chain(r_buckets.keys()).cloned().collect();
         let mut tdiff = TableDiff::default();
-        for k_str in all_keys {
-            let mut a_list = a_buckets.remove(&k_str).unwrap_or_default();
-            let mut r_list = r_buckets.remove(&k_str).unwrap_or_default();
+        for b_key in all_keys {
+            let mut a_list = a_buckets.remove(&b_key).unwrap_or_default();
+            let mut r_list = r_buckets.remove(&b_key).unwrap_or_default();
 
             let mut a_idx = 0;
             while a_idx < a_list.len() {
@@ -220,24 +235,26 @@ fn extract_row_primary_key(
     row: &SqlRow,
     pk_cols: &[String],
     fallback_idx: usize,
-) -> (String, SqlValue, Option<i64>) {
+) -> (RowBucketKey, SqlScalar) {
     if pk_cols.len() == 1 {
         if let Some(val) = row.get(&pk_cols[0]) {
-            let k_str = serde_json::to_string(val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
-            return (k_str, val.clone(), val.as_i64());
+            return (RowBucketKey::PrimaryKey(vec![val.clone()]), val.clone());
         }
     } else if pk_cols.len() > 1 {
-        let pk_vals: Vec<SqlValue> = pk_cols
+        let pk_vals: Vec<SqlScalar> = pk_cols
             .iter()
-            .map(|c| row.get(c).cloned().unwrap_or(SqlValue::Null))
+            .map(|c| row.get(c).cloned().unwrap_or(SqlScalar::Null))
             .collect();
-        let k_str = serde_json::to_string(&pk_vals).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
-        let rowid_opt = pk_vals.first().and_then(SqlValue::as_i64);
-        return (k_str.clone(), SqlValue::Text(k_str), rowid_opt);
+        let pk_display = SqlScalar::Text(
+            serde_json::to_string(&pk_vals).unwrap_or_else(|_| format!("idx:{fallback_idx}")),
+        );
+        return (RowBucketKey::PrimaryKey(pk_vals), pk_display);
     }
     if let Some((_, first_val)) = row.iter().next() {
-        let k_str = serde_json::to_string(first_val).unwrap_or_else(|_| format!("idx:{fallback_idx}"));
-        return (k_str, first_val.clone(), first_val.as_i64());
+        return (RowBucketKey::FirstCell(first_val.clone()), first_val.clone());
     }
-    (format!("idx:{fallback_idx}"), SqlValue::Integer(fallback_idx as i64), None)
+    (
+        RowBucketKey::Positional(fallback_idx),
+        SqlScalar::Int(fallback_idx as i64),
+    )
 }

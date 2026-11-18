@@ -268,6 +268,6 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
     let snap_invalid = driver.database_snapshot().unwrap();
     assert_eq!(
         snap_invalid["entries"][0].get("value"),
-        Some(&crate::SqlValue::Integer(10))
+        Some(&crate::SqlScalar::Int(10))
     );
 }

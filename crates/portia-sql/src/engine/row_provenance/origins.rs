@@ -4,6 +4,20 @@ use crate::{EngineError, LiveSqlxPool, SqlxMultiDbBackend};
 use libsqlite3_sys as sqlite;
 use std::ffi::{CStr, CString};
 
+struct StmtGuard(*mut sqlite::sqlite3_stmt);
+
+impl Drop for StmtGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was initialized by `sqlite3_prepare_v2` on a locked connection
+            // handle and is finalized at most once on drop.
+            unsafe {
+                sqlite::sqlite3_finalize(self.0);
+            }
+        }
+    }
+}
+
 /// Return the physical target-column origin at each output position of a SQLite read.
 pub fn projected_origins(
     db: &SqlxMultiDbBackend,
@@ -20,25 +34,31 @@ pub fn projected_origins(
         let mut conn = pool.acquire().await?;
         let mut handle = conn.lock_handle().await?;
         let raw = handle.as_raw_handle().as_ptr();
-        let mut stmt = std::ptr::null_mut();
+        let mut raw_stmt = std::ptr::null_mut();
         // SAFETY: lock_handle grants exclusive access. sql is NUL-terminated and
         // lives throughout preparation. SQLite owns the metadata strings until
-        // statement finalization. We copy them before finalizing and never step SQL.
+        // statement finalization (`StmtGuard` Drop). We copy them before finalizing and never step SQL.
         unsafe {
-            if sqlite::sqlite3_prepare_v2(raw, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-                != sqlite::SQLITE_OK
-            {
+            let rc = sqlite::sqlite3_prepare_v2(
+                raw,
+                sql.as_ptr(),
+                -1,
+                &mut raw_stmt,
+                std::ptr::null_mut(),
+            );
+            let stmt = StmtGuard(raw_stmt);
+            if rc != sqlite::SQLITE_OK {
                 return Err(EngineError::Backend(
                     CStr::from_ptr(sqlite::sqlite3_errmsg(raw))
                         .to_string_lossy()
                         .into_owned(),
                 ));
             }
-            let origins = (0..sqlite::sqlite3_column_count(stmt))
+            let origins = (0..sqlite::sqlite3_column_count(stmt.0))
                 .map(|i| {
-                    let table_name = sqlite::sqlite3_column_table_name(stmt, i);
-                    let origin = sqlite::sqlite3_column_origin_name(stmt, i);
-                    let db_name = sqlite::sqlite3_column_database_name(stmt, i);
+                    let table_name = sqlite::sqlite3_column_table_name(stmt.0, i);
+                    let origin = sqlite::sqlite3_column_origin_name(stmt.0, i);
+                    let db_name = sqlite::sqlite3_column_database_name(stmt.0, i);
                     if origin.is_null()
                         || table_name.is_null()
                         || db_name.is_null()
@@ -57,21 +77,23 @@ pub fn projected_origins(
                     }
                 })
                 .collect();
-            sqlite::sqlite3_finalize(stmt);
+            drop(stmt);
             Ok(origins)
         }
     })
 }
 
 /// Extend a reference SELECT in its original scope, preserving predicates, joins,
-/// ordering and limits. Backtick-quoted unknown identifiers fail in SQLite.
+/// ordering and limits, using ANSI double-quoted identifiers.
 pub fn with_context_columns(
     db: &SqlxMultiDbBackend,
     sql: &str,
     table: Option<&str>,
     names: &[&str],
 ) -> Option<String> {
-    use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::ast::{
+        Expr, GroupByExpr, Ident, SelectItem, SetExpr, Statement, TableFactor,
+    };
     use sqlparser::parser::Parser;
     let mut statements = Parser::parse_sql(db.dialect().sqlparser_dialect(), sql).ok()?;
     let [Statement::Query(query)] = statements.as_mut_slice() else {
@@ -80,7 +102,19 @@ pub fn with_context_columns(
     let SetExpr::Select(select) = query.body.as_mut() else {
         return None;
     };
+    if select.distinct.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
+    {
+        return None;
+    }
     let qualifier = if let Some(table) = table {
+        if query.with.as_ref().is_some_and(|w| {
+            w.cte_tables
+                .iter()
+                .any(|cte| cte.alias.name.value.eq_ignore_ascii_case(table))
+        }) {
+            return None;
+        }
         let mut bindings = select
             .from
             .iter()
@@ -106,7 +140,7 @@ pub fn with_context_columns(
         None
     };
     select.projection.extend(names.iter().map(|name| {
-        let column = Ident::with_quote('`', *name);
+        let column = Ident::with_quote('"', *name);
         SelectItem::UnnamedExpr(match &qualifier {
             Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), column]),
             None => Expr::Identifier(column),

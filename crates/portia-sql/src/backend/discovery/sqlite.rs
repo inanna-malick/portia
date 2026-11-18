@@ -1,10 +1,10 @@
 //! Canonical SQLite catalog discovery (`sqlite_master`, `PRAGMA table_info`,
-//! `PRAGMA foreign_key_list`, and `CHECK (...)` DDL extraction).
+//! `PRAGMA foreign_key_list`, `CREATE VIEW` computed column-type inference, and `CHECK (...)` DDL extraction).
 //!
 //! Serves as the single source of truth for SQLite schema introspection across `backend`,
 //! `grammar_trie`, `session`, and `relational_ast` (`0` duplicate `PRAGMA` stacks).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use portia_core::domain::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
@@ -14,12 +14,24 @@ use sqlx::{Row, SqlitePool};
 use crate::backend::SqlDialectKind;
 use crate::engine::EngineError;
 
-use super::type_norm::extract_sqlite_check_exprs_from_ddl;
+use super::type_norm::{
+    extract_sqlite_check_exprs_from_ddl, extract_sqlite_view_referenced_relations,
+    infer_sqlite_view_column_types_from_ddl,
+};
 
-async fn query_pragma_table_info_columns(
+struct RawPragmaColumn {
+    cid: i64,
+    name: String,
+    ctype: String,
+    notnull: bool,
+    has_default: bool,
+    pk_idx: i64,
+}
+
+async fn query_pragma_table_info_raw(
     pool: &SqlitePool,
     table_name: &str,
-) -> std::result::Result<(Vec<ColumnSchema>, Option<String>), sqlx::Error> {
+) -> std::result::Result<(Vec<RawPragmaColumn>, Option<String>), sqlx::Error> {
     let q = SqlDialectKind::Sqlite.quote_ident(table_name);
     let rows = sqlx::query(&format!("PRAGMA table_info({q})"))
         .fetch_all(pool)
@@ -40,19 +52,66 @@ async fn query_pragma_table_info_columns(
         if pk_idx > 0 {
             pk_cols.push((pk_idx, col_name.clone()));
         }
-        cols.push(
-            ColumnSchema::with_cid(
-                cid,
-                col_name,
-                normalize_sql_type_name(&ctype),
-                ColumnConstraint::from_pk_and_notnull(pk_idx > 0, notnull),
-            )
-            .with_has_default(has_default),
-        );
+        cols.push(RawPragmaColumn {
+            cid,
+            name: col_name,
+            ctype,
+            notnull,
+            has_default,
+            pk_idx,
+        });
     }
     pk_cols.sort_by_key(|(idx, _)| *idx);
     let first_pk = pk_cols.into_iter().next().map(|(_, c)| c);
     Ok((cols, first_pk))
+}
+
+fn materialize_base_columns(raw_cols: Vec<RawPragmaColumn>) -> Vec<ColumnSchema> {
+    raw_cols
+        .into_iter()
+        .map(|col| {
+            ColumnSchema::with_cid(
+                col.cid,
+                col.name,
+                normalize_sql_type_name(&col.ctype),
+                ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
+            )
+            .with_has_default(col.has_default)
+        })
+        .collect()
+}
+
+fn materialize_view_columns(
+    raw_cols: Vec<RawPragmaColumn>,
+    ddl_opt: Option<&str>,
+    known_schemas: &BTreeMap<String, TableSchema>,
+) -> Vec<ColumnSchema> {
+    let inferred = if raw_cols.iter().any(|c| c.ctype.trim().is_empty()) {
+        ddl_opt.and_then(|ddl| infer_sqlite_view_column_types_from_ddl(ddl, known_schemas))
+    } else {
+        None
+    };
+    raw_cols
+        .into_iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let col_type = if col.ctype.trim().is_empty() {
+                inferred
+                    .as_ref()
+                    .and_then(|types| types.get(idx).copied().flatten())
+                    .unwrap_or_else(|| normalize_sql_type_name(&col.ctype))
+            } else {
+                normalize_sql_type_name(&col.ctype)
+            };
+            ColumnSchema::with_cid(
+                col.cid,
+                col.name,
+                col_type,
+                ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
+            )
+            .with_has_default(col.has_default)
+        })
+        .collect()
 }
 
 async fn resolve_implicit_parent_pk(
@@ -63,7 +122,7 @@ async fn resolve_implicit_parent_pk(
     if let Some(Some(pk)) = pk_cache.and_then(|m| m.get(&parent_table.to_lowercase())) {
         return Ok(pk.clone());
     }
-    let (_, first_pk) = query_pragma_table_info_columns(pool, parent_table).await?;
+    let (_, first_pk) = query_pragma_table_info_raw(pool, parent_table).await?;
     Ok(first_pk.unwrap_or_else(|| "rowid".to_string()))
 }
 
@@ -122,20 +181,16 @@ pub(super) async fn discover_sqlite_schemas(
     let mut by_name: BTreeMap<String, TableSchema> = BTreeMap::new();
     let mut pk_map: BTreeMap<String, Option<String>> = BTreeMap::new();
 
+    // Pass 1: Discover all base tables (`type = 'table'`) and their foreign-key edges first so
+    // views ordered alphabetically before their base tables always see resolved table columns.
     for (name, kind, ddl_opt) in &rels {
-        let is_view = kind.eq_ignore_ascii_case("view");
-        let (cols, first_pk) = match query_pragma_table_info_columns(pool, name).await {
-            Ok((cols, pk)) => {
-                if is_view && cols.is_empty() {
-                    continue;
-                }
-                (cols, pk)
-            }
-            Err(_) if is_view => continue,
-            Err(err) => return Err(err.into()),
-        };
+        if !kind.eq_ignore_ascii_case("table") {
+            continue;
+        }
+        let (raw_cols, first_pk) = query_pragma_table_info_raw(pool, name).await?;
+        let cols = materialize_base_columns(raw_cols);
 
-        let cnt: i64 = if include_counts && !is_view {
+        let cnt: i64 = if include_counts {
             let q = SqlDialectKind::Sqlite.quote_ident(name);
             sqlx::query_scalar(&format!("SELECT COUNT(*) FROM (SELECT 1 FROM {q} LIMIT 100000)"))
                 .fetch_one(pool)
@@ -145,20 +200,16 @@ pub(super) async fn discover_sqlite_schemas(
             0
         };
 
-        let checks = if is_view {
-            Vec::new()
-        } else {
-            ddl_opt
-                .as_deref()
-                .map(extract_sqlite_check_exprs_from_ddl)
-                .unwrap_or_default()
-        };
+        let checks = ddl_opt
+            .as_deref()
+            .map(extract_sqlite_check_exprs_from_ddl)
+            .unwrap_or_default();
 
         pk_map.insert(name.to_lowercase(), first_pk);
         by_name.insert(
             name.clone(),
             TableSchema::new(name.clone(), cols)
-                .with_relation_kind(if is_view {RelationKind::View} else {RelationKind::BaseTable})
+                .with_relation_kind(RelationKind::BaseTable)
                 .with_row_count(cnt.max(0) as usize)
                 .with_check_constraints(checks),
         );
@@ -176,6 +227,81 @@ pub(super) async fn discover_sqlite_schemas(
         }
     }
 
+    // Pass 2: Discover views (`type = 'view'`) in bounded fixed-point dependency order so
+    // computed/aggregate projections over base tables or earlier views resolve cleanly.
+    if include_views {
+        struct PendingView<'a> {
+            name: &'a str,
+            ddl_opt: Option<&'a str>,
+            raw_cols: Vec<RawPragmaColumn>,
+            deps: BTreeSet<String>,
+        }
+
+        let mut pending = Vec::new();
+        for (name, kind, ddl_opt) in &rels {
+            if !kind.eq_ignore_ascii_case("view") {
+                continue;
+            }
+            let Ok((raw_cols, _)) = query_pragma_table_info_raw(pool, name).await else {
+                continue;
+            };
+            if raw_cols.is_empty() {
+                continue;
+            }
+            let deps = ddl_opt
+                .as_deref()
+                .map(extract_sqlite_view_referenced_relations)
+                .unwrap_or_default();
+            pending.push(PendingView {
+                name,
+                ddl_opt: ddl_opt.as_deref(),
+                raw_cols,
+                deps,
+            });
+        }
+
+        let max_rounds = pending.len();
+        for _ in 0..max_rounds {
+            if pending.is_empty() {
+                break;
+            }
+            let unresolved_names: BTreeSet<String> =
+                pending.iter().map(|v| v.name.to_ascii_lowercase()).collect();
+            let mut still_pending = Vec::with_capacity(pending.len());
+            let mut progressed = false;
+
+            for view in pending {
+                let lower_self = view.name.to_ascii_lowercase();
+                let blocked = view
+                    .deps
+                    .iter()
+                    .any(|dep| dep != &lower_self && unresolved_names.contains(dep));
+                if blocked {
+                    still_pending.push(view);
+                } else {
+                    let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
+                    by_name.insert(
+                        view.name.to_string(),
+                        TableSchema::new(view.name, cols).with_relation_kind(RelationKind::View),
+                    );
+                    progressed = true;
+                }
+            }
+            pending = still_pending;
+            if !progressed {
+                break;
+            }
+        }
+
+        for view in pending {
+            let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
+            by_name.insert(
+                view.name.to_string(),
+                TableSchema::new(view.name, cols).with_relation_kind(RelationKind::View),
+            );
+        }
+    }
+
     Ok(by_name.into_values().collect())
 }
 
@@ -183,8 +309,8 @@ pub(super) async fn discover_single_sqlite_schema(
     pool: &SqlitePool,
     table_name: &str,
 ) -> Result<TableSchema> {
-    let (cols, _) = query_pragma_table_info_columns(pool, table_name).await?;
-    if cols.is_empty() {
+    let (raw_cols, _) = query_pragma_table_info_raw(pool, table_name).await?;
+    if raw_cols.is_empty() {
         return Ok(TableSchema::new(table_name, Vec::new()));
     }
 
@@ -201,13 +327,18 @@ pub(super) async fn discover_single_sqlite_schema(
         .or_else(|| master_entries.first());
 
     let Some((_, kind, ddl_opt)) = matched else {
-        return Ok(TableSchema::new(table_name, cols));
+        return Ok(TableSchema::new(
+            table_name,
+            materialize_base_columns(raw_cols),
+        ));
     };
 
     if kind.eq_ignore_ascii_case("view") {
-        return Ok(TableSchema::new(table_name, cols).with_relation_kind(RelationKind::View));
+        let schemas = discover_sqlite_schemas(pool, false, true).await?;
+        return Ok(super::resolve_discovered_table_schema(schemas, table_name));
     }
 
+    let cols = materialize_base_columns(raw_cols);
     let checks = ddl_opt
         .as_deref()
         .map(extract_sqlite_check_exprs_from_ddl)

@@ -73,7 +73,11 @@ impl LiveSqlSessionDriver {
                 (text.clone(), "CLARIFIED", AskUserReply::Clarification { clarification: text }),
             SessionInterruptReply::PrematureAskNudge(text) if !text.trim().is_empty() =>
                 (text.clone(), "NUDGED", AskUserReply::PrematureNudge { message: text }),
-            _ => {
+            SessionInterruptReply::ClarifyAnswer(_)
+            | SessionInterruptReply::PrematureAskNudge(_)
+            | SessionInterruptReply::ApproveWrite
+            | SessionInterruptReply::VetoWrite
+            | SessionInterruptReply::ReviseWrite { .. } => {
                 self.rollback_event_id();
                 return self.fail_obs(event_id, Mode::Ask, "Invalid or empty clarification reply".into(), None);
             }
