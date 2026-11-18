@@ -13,9 +13,9 @@ pub mod archetypes;
 pub mod modifiers;
 
 pub use act_eval::{
-    arb_act_eval_tree, arb_act_eval_tree_on_world, 
+    arb_act_eval_tree, arb_act_eval_tree_on_world,
     arb_encounter_forest_for_world, arb_encounter_rose_tree, arb_encounter_session,
-    arb_eval_encounter, arb_eval_language, 
+    arb_eval_encounter, arb_eval_language,
     arb_session_envelope,
     EncounterSessionSpec, EvalEncounterSpec,
 };

@@ -55,7 +55,11 @@ pub(super) fn synthesize_read_select(
         | ReadSelectShape::ThreeTableJoin
         | ReadSelectShape::LeftJoinEmptyChild => EnglishPromptOpening::Join,
         ReadSelectShape::EmptySubgroupCoalesce => EnglishPromptOpening::ForRows,
-        _ => read_openings[ctx.opening_hint % read_openings.len()],
+        ReadSelectShape::Point | ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup
+        | ReadSelectShape::SummaryViewRollup | ReadSelectShape::ActiveGroupMembers | ReadSelectShape::OrderLimit
+        | ReadSelectShape::Distinct | ReadSelectShape::TwoHopLookup | ReadSelectShape::LeftJoinZeroCount
+        | ReadSelectShape::IsNull | ReadSelectShape::GroupByHaving | ReadSelectShape::NullableCoalesce
+        | ReadSelectShape::NegativeRealThresholdOrder | ReadSelectShape::QuotedSpacedExpr => read_openings[ctx.opening_hint % read_openings.len()],
     };
 
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
@@ -124,7 +128,8 @@ pub(super) fn synthesize_read_select(
                     format!("SELECT rowid, {handle_c}, {metric_c} FROM {pt} WHERE {where_k};"),
                     format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)),
                 ],
-                _ => {
+                (PrimaryKeyColumns::Single { .. } | PrimaryKeyColumns::TextSlug { .. }, _)
+                | (PrimaryKeyColumns::CompositeWithoutRowid { .. }, PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_)) => {
                     let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }

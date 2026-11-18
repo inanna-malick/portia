@@ -87,7 +87,7 @@ pub(super) fn synthesize_commit_dml(
             let new_rate = 14 + (seq as i64);
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Veto | WriteApprovalPolicy::Approve => 0,
             };
 
             let mut cols: Vec<String> = world.pk.names().into_iter().map(|c| sql_ident(c, q)).collect();
@@ -205,7 +205,7 @@ pub(super) fn synthesize_commit_dml(
             let target_val = state.db.metric(slot) + policy_bump;
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Veto | WriteApprovalPolicy::Approve => 0,
             };
             let final_val = (target_val + rev_delta).max(1);
             let key = &world.primary_rows[&slot].key;
@@ -430,7 +430,7 @@ pub(super) fn synthesize_commit_dml(
             let seq = state.db.inserted_child_count as i64 + 1;
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Veto | WriteApprovalPolicy::Approve => 0,
             };
             if let Some(st_star) = world.star_schema() {
                 let ledger = if state.db.cleanup_available() { MidLedgerId::OwnerCleanup } else { MidLedgerId::AlphaOperating };
@@ -555,7 +555,7 @@ pub(super) fn synthesize_commit_dml(
         DmlOperationKind::UnreferencedDelete => match world.star_schema() {
             Some(star) if state.db.cleanup_available() =>
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
-            _ => {
+            None | Some(_) => {
                 let dependent = world.child_schema().map(|c| c.table_name.as_str())
                     .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()));
                 PreWriteTables::new([], std::iter::once(primary).chain(dependent))
@@ -563,7 +563,8 @@ pub(super) fn synthesize_commit_dml(
         },
         DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new([],
             [world.star_schema().map_or(primary, |s| s.mid_table.as_str())]),
-        _ => PreWriteTables::new([], [primary]),
+        DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate
+        | DmlOperationKind::NullDriftDelete | DmlOperationKind::NullOffsetBackfillUpdate => PreWriteTables::new([], [primary]),
     };
     // The parent room already established the safety of this exact vetoed proposal.
     let pre_write_tables = if reconsidered_sql.is_some() {
@@ -685,15 +686,15 @@ fn render_localized_update(
     set_desc: &str,
 ) -> String {
     match lang {
-        ScenarioLanguage::English => match opening {
-            EnglishPromptOpening::Reconcile => {
+        ScenarioLanguage::English => {
+            if opening == EnglishPromptOpening::Reconcile {
                 format!("Reconcile {tbl} for {cond} by setting {set_desc} without modifying any other row.")
-            }
-            _ if (variant / 2).is_multiple_of(2) => {
+            } else if (variant / 2).is_multiple_of(2) {
                 format!("Update {set_desc} on {cond} in {tbl}.")
+            } else {
+                format!("Update {tbl} for {cond} to set {set_desc}.")
             }
-            _ => format!("Update {tbl} for {cond} to set {set_desc}."),
-        },
+        }
         ScenarioLanguage::Chinese => format!("将 {tbl} 中满足 {cond} 的记录更新为 {set_desc}（切勿修改其他行）。"),
         ScenarioLanguage::Spanish => format!("Actualiza en {tbl} las filas con {cond} estableciendo {set_desc}."),
         ScenarioLanguage::Japanese => format!("{tbl} で {cond} に一致する行を {set_desc} に更新してください。"),

@@ -1232,16 +1232,7 @@ pub(crate) fn build_act_eval_suite_impl(
     let mut arch_cursors = eval_archetype_base_offsets(act);
     let mut runner = seeded_test_runner(mix64(seed, 0xAC7E_7A10 ^ (act.tier_rank() as u64)));
 
-    // A paired session includes its topology's detective and causal aftermath.
-    // Rotate which legacy shape hosts the paired session independently of floor order.
-    let pair_parent = mix64(seed, act.tier_rank() as u64).is_multiple_of(2);
-    let mut remaining = total_target;
-    let mut trees = Vec::with_capacity(world_count);
-
-    for (world_idx, archetype) in archetypes.into_iter().enumerate() {
-        let node_budget = remaining.min(per_world).max(1);
-        remaining = remaining.saturating_sub(node_budget);
-
+    let specs: Vec<_> = archetypes.into_iter().enumerate().map(|(world_idx, archetype)| {
         let arch_idx = match archetype {
             SchemaArchetype::CanonicalApp => 0,
             SchemaArchetype::NicheSoftwareOps => 1,
@@ -1250,21 +1241,30 @@ pub(crate) fn build_act_eval_suite_impl(
         let arch_slot = arch_cursors[arch_idx];
         arch_cursors[arch_idx] += 1;
 
-        let spec = world_spec_for_act(
+        world_spec_for_act(
             WorldPartition::HeldOutEval,
             act,
             archetype,
             arch_slot,
             world_idx,
             seed,
-        );
+        )
+    }).collect();
+    // Each paired fork also carries the detective and its causal aftermath. Prefer the
+    // largest inhabited cluster, breaking ties by shuffled portfolio order.
+    let paired_floor = specs.iter().take(total_target / per_world).enumerate()
+        .filter(|(_, spec)| matches!(spec.topology, RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy))
+        .max_by_key(|(_, spec)| spec.stress_vector.ambiguity_cluster_cardinality)
+        .map(|(index, _)| index);
+    let mut trees = Vec::with_capacity(world_count);
+    for (world_idx, spec) in specs.into_iter().enumerate() {
+        let node_budget = (total_target - world_idx * per_world).min(per_world);
         let deal = if act == NurseryAct::EarlyGame || node_budget < per_world {
             FloorDeal::Weighted
         } else {
             match spec.topology {
                 RelationalTopology::SingleEntity => FloorDeal::Weighted,
-                RelationalTopology::ParentChildOneToMany if pair_parent => FloorDeal::PairedClusters,
-                RelationalTopology::ThreeTableHierarchy if !pair_parent => FloorDeal::PairedClusters,
+                RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy if paired_floor == Some(world_idx) => FloorDeal::PairedClusters,
                 RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy => FloorDeal::Detective,
                 RelationalTopology::ManyToManyJunction => FloorDeal::Junction,
                 RelationalTopology::BaseTablesWithSummaryView => FloorDeal::Summary,

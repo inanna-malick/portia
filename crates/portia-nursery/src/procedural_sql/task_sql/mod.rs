@@ -818,7 +818,18 @@ fn required_tables_for_task(
                 vec![pt]
             }
         }
-        _ => vec![pt],
+        BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers | ReadSelectShape::Point
+            | ReadSelectShape::OrderLimit | ReadSelectShape::Distinct | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::NullableCoalesce | ReadSelectShape::IsNull | ReadSelectShape::EmptySubgroupCoalesce
+            | ReadSelectShape::NegativeRealThresholdOrder | ReadSelectShape::QuotedSpacedExpr)
+        | BranchTaskKind::CommitDml { op: DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SingleKeyUpdate
+            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::Insert | DmlOperationKind::NullOffsetBackfillUpdate
+            | DmlOperationKind::NullDriftDelete, .. }
+        | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation | AbstainTrapKind::MissingKeyZeroRows
+            | AbstainTrapKind::ReadOnlySessionMutation)
+        | BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate | WarmFollowupKind::PivotUpdateAfterBlockedDelete
+            | WarmFollowupKind::PostMutationVerifyRead)
+        | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(_) => vec![pt],
     }
 }
 
