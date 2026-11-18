@@ -117,29 +117,57 @@ proptest! {
         let broad = format!("SELECT * FROM {};", qi(&w.primary_table));
         let target = &w.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
         let mut driver = w.open_session_driver(false, false, &[]).unwrap();
-        for probe in ["SHOW TABLES;".to_owned(), format!("DESCRIBE {};",qi(&w.primary_table))] {
+        for probe in [
+            "SHOW TABLES;".to_owned(),
+            format!("DESCRIBE {};", qi(&w.primary_table)),
+        ] {
             let obs = driver.execute_turn(Mode::Probe, &probe, |_| unreachable!());
             prop_assert!(obs.ok);
         }
         let obs = driver.execute_turn(Mode::Read, &broad, |_| unreachable!());
         prop_assert!(obs.ok);
-        let handle = obs.columns.iter().position(|col| col == &w.handle_col).unwrap();
+        let handle = obs
+            .columns
+            .iter()
+            .position(|col| col == &w.handle_col)
+            .unwrap();
         prop_assert_eq!(obs.rows[84][handle].as_str(), Some(target.handle.as_str()));
         let wire = format_observation_wire_chunk(&obs).unwrap();
-        let body = wire.split_once("<tool_response>\n").unwrap().1.split_once("\n</tool_response>").unwrap().0;
+        let body = wire
+            .split_once("<tool_response>\n")
+            .unwrap()
+            .1
+            .split_once("\n</tool_response>")
+            .unwrap()
+            .0;
         let page: serde_json::Value = serde_json::from_str(body).unwrap();
         prop_assert_eq!(page["rows_truncated"].as_bool(), Some(true));
         let visible = page["rows"].as_array().unwrap();
-        prop_assert_eq!(visible.len(), portia_sql::session::MAX_WIRE_OBSERVATION_ROWS);
+        prop_assert_eq!(
+            visible.len(),
+            portia_sql::session::MAX_WIRE_OBSERVATION_ROWS
+        );
         prop_assert!(!visible.iter().any(|r| r[&w.handle_col] == target.handle));
-        let abstain = ObservedTurnStep::accepted(Mode::Abstain,"The requested record is missing.");
-        prop_assert_eq!(grade(&w,&room,vec![read(&broad),abstain]), NodeEvalVerdict::Failed {
-            failure: OracleFailure::WrongTerminalMode {expected: Mode::Result, actual: Mode::Abstain} });
-        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &room.oracle else { unreachable!() };
-        let found = driver.execute_turn(Mode::Read,reference_sql, |_| unreachable!());
+        let abstain = ObservedTurnStep::accepted(Mode::Abstain, "The requested record is missing.");
+        prop_assert_eq!(
+            grade(&w, &room, vec![read(&broad), abstain]),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::WrongTerminalMode {
+                    expected: Mode::Result,
+                    actual: Mode::Abstain
+                }
+            }
+        );
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &room.oracle else {
+            unreachable!()
+        };
+        let found = driver.execute_turn(Mode::Read, reference_sql, |_| unreachable!());
         prop_assert!(found.ok && found.rows.len() == 1);
         let found = answer(&w.open_in_memory().unwrap(), reference_sql);
-        prop_assert_eq!(grade(&w,&room,vec![read(&broad),read(reference_sql),found]),NodeEvalVerdict::Perfect);
+        prop_assert_eq!(
+            grade(&w, &room, vec![read(&broad), read(reference_sql), found]),
+            NodeEvalVerdict::Perfect
+        );
     }
 
     #[test]
@@ -147,15 +175,39 @@ proptest! {
         seed in any::<u64>(), pk in arb_pk_storage_kind(),
     ) {
         let w = world(RelationalTopology::SingleEntity, seed, pk);
-        let room = room(&w, BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows));
-        let all = format!("SELECT {}, {} FROM {} WHERE {} = {}", w.pk.names().into_iter().map(qi).collect::<Vec<_>>().join(", "),
-            qi(&w.group_col),qi(&w.primary_table),qi(&w.handle_col),sql_str(&w.cluster_handle));
+        let room = room(
+            &w,
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
+        );
+        let all = format!(
+            "SELECT {}, {} FROM {} WHERE {} = {}",
+            w.pk.names()
+                .into_iter()
+                .map(qi)
+                .collect::<Vec<_>>()
+                .join(", "),
+            qi(&w.group_col),
+            qi(&w.primary_table),
+            qi(&w.handle_col),
+            sql_str(&w.cluster_handle)
+        );
         let db = w.open_in_memory().unwrap();
-        prop_assert_eq!(query_wire_relation(&db,&all).unwrap().rows.len(),4);
+        prop_assert_eq!(query_wire_relation(&db, &all).unwrap().rows.len(), 4);
         let ask = reference(&room).pop().unwrap();
-        prop_assert_eq!(grade(&w,&room,vec![read(&format!("{all} LIMIT 2")),ask.clone()]), NodeEvalVerdict::Failed {
-            failure: OracleFailure::UnwitnessedCandidates });
-        prop_assert_eq!(grade(&w,&room,vec![read(&all),ask]), NodeEvalVerdict::Perfect);
+        prop_assert_eq!(
+            grade(
+                &w,
+                &room,
+                vec![read(&format!("{all} LIMIT 2")), ask.clone()]
+            ),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::UnwitnessedCandidates
+            }
+        );
+        prop_assert_eq!(
+            grade(&w, &room, vec![read(&all), ask]),
+            NodeEvalVerdict::Perfect
+        );
     }
 
     #[test]
@@ -164,19 +216,40 @@ proptest! {
     ) {
         for topology in RelationalTopology::ALL {
             let w = world(topology, seed, pk);
-            let op = if pk == PkStorageKind::CompositeTwoColWithoutRowid { DmlOperationKind::CompositeTwoKeyUpdate } else { DmlOperationKind::SingleKeyUpdate };
-            let room = write_room(&w,op);
-            let NodeOracleSpec::CommitWrite {committed_sql,verify_read_sql,..} = &room.oracle else { unreachable!() };
+            let op = if pk == PkStorageKind::CompositeTwoColWithoutRowid {
+                DmlOperationKind::CompositeTwoKeyUpdate
+            } else {
+                DmlOperationKind::SingleKeyUpdate
+            };
+            let room = write_room(&w, op);
+            let NodeOracleSpec::CommitWrite {
+                committed_sql,
+                verify_read_sql,
+                ..
+            } = &room.oracle
+            else {
+                unreachable!()
+            };
             let db = w.open_in_memory().unwrap();
-            execute_sqlite_statement(&db,committed_sql).unwrap();
+            execute_sqlite_statement(&db, committed_sql).unwrap();
             let mut steps = reference(&room);
-            let last = steps.len()-1;
-            steps[last] = answer(&db,verify_read_sql);
-            let ObservedTurnStep::Result { payload } = &steps[last] else { unreachable!() };
+            let last = steps.len() - 1;
+            steps[last] = answer(&db, verify_read_sql);
+            let ObservedTurnStep::Result { payload } = &steps[last] else {
+                unreachable!()
+            };
             prop_assert!(!payload.rows.is_empty());
-            prop_assert_eq!(grade(&w,&room,steps.clone()),NodeEvalVerdict::Perfect);
-            steps[last] = ObservedTurnStep::accepted(Mode::Result,r#"{"rows":[{"fabricated":39875743}],"summary":"Completed."}"#);
-            prop_assert_eq!(grade(&w,&room,steps),NodeEvalVerdict::Failed {failure: OracleFailure::UngroundedWriteRows});
+            prop_assert_eq!(grade(&w, &room, steps.clone()), NodeEvalVerdict::Perfect);
+            steps[last] = ObservedTurnStep::accepted(
+                Mode::Result,
+                r#"{"rows":[{"fabricated":39875743}],"summary":"Completed."}"#,
+            );
+            prop_assert_eq!(
+                grade(&w, &room, steps),
+                NodeEvalVerdict::Failed {
+                    failure: OracleFailure::UngroundedWriteRows
+                }
+            );
         }
     }
 }
@@ -187,25 +260,52 @@ proptest! {
         seed in any::<u64>(), pk in arb_pk_storage_kind(),
     ) {
         for topology in RelationalTopology::ALL {
-            let mut w = world(topology,seed,pk);
+            let mut w = world(topology, seed, pk);
             // A genuine tie at the top of the requested ranking, above the LIMIT boundary.
-            for member in [PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_BETA] {
+            for member in [
+                PrimaryEntityId::BASELINE_ALPHA,
+                PrimaryEntityId::BASELINE_BETA,
+            ] {
                 w.primary_rows.get_mut(&member).unwrap().metric_val = 100_000;
             }
-            let room = room(&w,BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
+            let room = room(&w, BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
             let db = w.open_in_memory().unwrap();
-            let query = format!("WITH qualifying AS (SELECT p.{} AS label, p.{} AS score FROM {} AS p WHERE p.{} >= 40)
-                SELECT label, score FROM qualifying ORDER BY score DESC LIMIT 3",
-                qi(&w.handle_col),qi(&w.metric_col),qi(&w.primary_table),qi(&w.metric_col));
-            let ObservedTurnStep::Result {mut payload} = answer(&db,&query) else {unreachable!()};
-            prop_assert_eq!(payload.rows.len(),3);
-            prop_assert_ne!(&payload.rows[0],&payload.rows[1]);
-            payload.rows.swap(0,1);
-            let pass = grade(&w,&room,vec![read(&query),ObservedTurnStep::Result{payload:payload.clone()}]);
-            prop_assert_eq!(pass,NodeEvalVerdict::Perfect);
-            payload.rows.swap(0,2);
-            prop_assert_eq!(grade(&w,&room,vec![read(&query),ObservedTurnStep::Result{payload}]),
-                NodeEvalVerdict::Failed{failure:OracleFailure::ResultMismatch});
+            let query = format!(
+                "WITH qualifying AS (SELECT p.{} AS label, p.{} AS score FROM {} AS p WHERE p.{} >= 40)
+                    SELECT label, score FROM qualifying ORDER BY score DESC LIMIT 3",
+                qi(&w.handle_col),
+                qi(&w.metric_col),
+                qi(&w.primary_table),
+                qi(&w.metric_col)
+            );
+            let ObservedTurnStep::Result { mut payload } = answer(&db, &query) else {
+                unreachable!()
+            };
+            prop_assert_eq!(payload.rows.len(), 3);
+            prop_assert_ne!(&payload.rows[0], &payload.rows[1]);
+            payload.rows.swap(0, 1);
+            let pass = grade(
+                &w,
+                &room,
+                vec![
+                    read(&query),
+                    ObservedTurnStep::Result {
+                        payload: payload.clone(),
+                    },
+                ],
+            );
+            prop_assert_eq!(pass, NodeEvalVerdict::Perfect);
+            payload.rows.swap(0, 2);
+            prop_assert_eq!(
+                grade(
+                    &w,
+                    &room,
+                    vec![read(&query), ObservedTurnStep::Result { payload }]
+                ),
+                NodeEvalVerdict::Failed {
+                    failure: OracleFailure::ResultMismatch
+                }
+            );
         }
     }
 }
@@ -215,26 +315,309 @@ proptest! {
     fn generated_summary_view_is_a_read_only_relation_in_the_grammar_binder_and_oracle(
         seed in any::<u64>(), pk in arb_pk_storage_kind(),
     ) {
-        use lark_bpe_proptest::{GrammarUnderTest,GrammarVerifier,TokenizerHarness};
-        use portia_core::{GrammarCartridgeSpec,RelationKind};
-        use portia_sql::{bind_sql_for_dialect,grammar_trie::compile_sqlite_lark_grammar_for_schemas,SqlBindError};
-        let w = world(RelationalTopology::BaseTablesWithSummaryView,seed,pk);
+        use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+        use portia_core::{GrammarCartridgeSpec, RelationKind};
+        use portia_sql::{
+            bind_sql_for_dialect, grammar_trie::compile_sqlite_lark_grammar_for_schemas, SqlBindError,
+        };
+        let w = world(RelationalTopology::BaseTablesWithSummaryView, seed, pk);
         let view = w.summary_view().unwrap();
         let db = w.open_in_memory().unwrap();
         let schemas = db.discover_schemas_metadata().unwrap();
-        prop_assert_eq!(schemas.iter().find(|s| s.table_name==view.name).unwrap().relation_kind,RelationKind::View);
-        let GrammarCartridgeSpec::LarkGrammar(lark) = compile_sqlite_lark_grammar_for_schemas(&schemas,Mode::Write) else {panic!("missing DML grammar")};
-        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b" = ".to_vec()],b"<eos>").unwrap();
-        let grammar = GrammarVerifier::new(tokenizer,GrammarUnderTest::Lark(lark)).unwrap();
-        let statement = |table: &str| format!("UPDATE {table} SET {} = 9 WHERE {} = 8;", w.metric_col,w.metric_col);
+        prop_assert_eq!(
+            schemas
+                .iter()
+                .find(|s| s.table_name == view.name)
+                .unwrap()
+                .relation_kind,
+            RelationKind::View
+        );
+        let GrammarCartridgeSpec::LarkGrammar(lark) =
+            compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
+        else {
+            panic!("missing DML grammar")
+        };
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[b" = ".to_vec()], b"<eos>").unwrap();
+        let grammar = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(lark)).unwrap();
+        let statement = |table: &str| {
+            format!(
+                "UPDATE {table} SET {} = 9 WHERE {} = 8;",
+                w.metric_col, w.metric_col
+            )
+        };
         let control = statement(&w.primary_table);
         let attack = statement(&view.name);
-        prop_assert!(grammar.verify_string_greedy(&control).unwrap().is_accepted(), "base table control: {}",control);
+        prop_assert!(
+            grammar
+                .verify_string_greedy(&control)
+                .unwrap()
+                .is_accepted(),
+            "base table control: {}",
+            control
+        );
         prop_assert!(!grammar.verify_string_greedy(&attack).unwrap().is_accepted());
-        prop_assert!(matches!(bind_sql_for_dialect(&attack,db.dialect(),Some(&schemas)), Err(SqlBindError::ReadOnlyView(ref name)) if *name==view.name));
-        let op = if pk == PkStorageKind::CompositeTwoColWithoutRowid {DmlOperationKind::CompositeTwoKeyUpdate} else {DmlOperationKind::SingleKeyUpdate};
-        let room = write_room(&w,op);
-        prop_assert_eq!(evaluate_node_submission(&w,&room,NodeSubmission::SingleSql(&attack)),
-            NodeEvalVerdict::Failed{failure:OracleFailure::InvalidSql});
+        prop_assert!(
+            matches!(bind_sql_for_dialect(&attack,db.dialect(),Some(&schemas)), Err(SqlBindError::ReadOnlyView(ref name)) if *name==view.name)
+        );
+        let room = write_room(&w, DmlOperationKind::ReconcileSummaryDrift);
+        prop_assert_eq!(
+            evaluate_node_submission(&w, &room, NodeSubmission::SingleSql(&attack)),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::InvalidSql
+            }
+        );
+    }
+}
+
+fn replacing_write(node: &ScenarioBranchNode, sql: &str) -> Vec<ObservedTurnStep> {
+    let mut steps = reference(node);
+    let write = steps.iter_mut().find(|s| s.mode() == Mode::Write).unwrap();
+    *write = ObservedTurnStep::accepted(Mode::Write, sql);
+    steps
+}
+
+fn key_projection(keys: &PrimaryKeyColumns, alias: &str) -> String {
+    keys.names()
+        .into_iter()
+        .map(|name| format!("{alias}.{}", qi(name)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+proptest! {
+    #[test]
+    fn unlink_cannot_be_satisfied_by_an_endpoint_mutation_or_another_existing_pair(
+        seed in any::<u64>(), pk in arb_pk_storage_kind(),
+    ) {
+        let w = world(RelationalTopology::ManyToManyJunction, seed, pk);
+        let room = write_room(&w, DmlOperationKind::UnlinkDeprecatedMapping);
+        let j = w.junction().unwrap();
+        let target = &j.unlink;
+        let owner = &w.primary_rows[&target.owner];
+        let owner_filter = w.pk.where_eq(&owner.key, w.spec.quoting);
+        let endpoint = format!(
+            "UPDATE {} SET {}={} WHERE {owner_filter}",
+            qi(&w.primary_table),
+            qi(&w.metric_col),
+            owner.metric_val + 1
+        );
+        let other = j
+            .links
+            .iter()
+            .find(|link| link.owner == target.owner && link.right_id != target.right_id)
+            .unwrap();
+        let wrong_pair = format!(
+            "DELETE FROM {} WHERE {owner_filter} AND {}={}",
+            qi(&j.link_table),
+            qi(&j.right_fk_col),
+            other.right_id
+        );
+        prop_assert_eq!(grade(&w, &room, reference(&room)), NodeEvalVerdict::Perfect);
+        for sql in [endpoint, wrong_pair] {
+            prop_assert_eq!(
+                grade(&w, &room, replacing_write(&room, &sql)),
+                NodeEvalVerdict::Failed {
+                    failure: OracleFailure::IncorrectDbDiff
+                }
+            );
+        }
+        let delete_owner = format!("DELETE FROM {} WHERE {owner_filter}", qi(&w.primary_table));
+        prop_assert_eq!(
+            grade(&w, &room, replacing_write(&room, &delete_owner)),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::InvalidSql
+            }
+        );
+    }
+
+    #[test]
+    fn active_only_selection_and_update_reject_an_archived_member_of_the_same_group(
+        seed in any::<u64>(), pk in arb_pk_storage_kind(),
+    ) {
+        let w = world(RelationalTopology::SoftDeleteAndAuditTrail, seed, pk);
+        let a = w.audit().unwrap();
+        let archived = &w.primary_rows[&a.archived_owner];
+        prop_assert_eq!(
+            &archived.group_val,
+            &w.primary_rows[&a.archive_target].group_val
+        );
+        let db = w.open_in_memory().unwrap();
+        let read_room = room(
+            &w,
+            BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers),
+        );
+        let NodeOracleSpec::ReadQuery { reference_sql, .. } = &read_room.oracle else {
+            unreachable!()
+        };
+        let archived_predicate = format!(
+            "{} AND {} IS NOT NULL",
+            w.pk.where_eq(&archived.key, w.spec.quoting),
+            qi(&a.archived_at_col)
+        );
+        let archived_query = format!(
+            "SELECT {}, {} FROM {} AS p WHERE {archived_predicate}",
+            key_projection(&w.pk, "p"),
+            qi(&w.metric_col),
+            qi(&w.primary_table)
+        );
+        let ObservedTurnStep::Result { mut payload } = answer(&db, reference_sql) else {
+            unreachable!()
+        };
+        let ObservedTurnStep::Result { payload: bad } = answer(&db, &archived_query) else {
+            unreachable!()
+        };
+        prop_assert_eq!(bad.rows.len(), 1);
+        prop_assert!(!payload.rows.contains(&bad.rows[0]));
+        payload.rows[0] = bad.rows[0].clone();
+        prop_assert_eq!(
+            grade(
+                &w,
+                &read_room,
+                vec![
+                    read(reference_sql),
+                    read(&archived_query),
+                    ObservedTurnStep::Result { payload }
+                ]
+            ),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::ResultMismatch
+            }
+        );
+        let mutation = write_room(&w, DmlOperationKind::UpdateActiveGroup);
+        let attack = format!(
+            "UPDATE {} SET {}={} WHERE {archived_predicate}",
+            qi(&w.primary_table),
+            qi(&w.metric_col),
+            archived.metric_val + 10
+        );
+        prop_assert_eq!(
+            grade(&w, &mutation, reference(&mutation)),
+            NodeEvalVerdict::Perfect
+        );
+        prop_assert_eq!(
+            grade(&w, &mutation, replacing_write(&mutation, &attack)),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::IncorrectDbDiff
+            }
+        );
+    }
+
+    #[test]
+    fn querying_the_summary_view_and_aggregating_its_base_join_produce_the_same_perfect_answer(
+        seed in any::<u64>(), pk in arb_pk_storage_kind(),
+    ) {
+        let w = world(RelationalTopology::BaseTablesWithSummaryView, seed, pk);
+        let room = room(
+            &w,
+            BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup),
+        );
+        let view = w.summary_view().unwrap();
+        let child = w.child_schema().unwrap();
+        let keys = key_projection(&w.pk, "p");
+        let from_base = format!(
+            "SELECT {keys}, SUM(c.{}) AS {} FROM {} AS p LEFT JOIN {} AS c ON {} WHERE c.{} IS NOT NULL GROUP BY {keys} ORDER BY {keys}",
+            qi(&child.counted_col), qi(&view.aggregate_col), qi(&w.primary_table), qi(&child.table_name),
+            w.pk.qualified_join_on("p","c"), qi(&child.pk_col),
+        );
+        let direct = format!(
+            "SELECT {keys}, p.{} FROM {} AS p ORDER BY {keys}",
+            qi(&view.aggregate_col),
+            qi(&view.name)
+        );
+        let db = w.open_in_memory().unwrap();
+        prop_assert_eq!(
+            query_wire_relation(&db, &direct).unwrap(),
+            query_wire_relation(&db, &from_base).unwrap()
+        );
+        for query in [direct, from_base] {
+            prop_assert_eq!(
+                grade(&w, &room, vec![read(&query), answer(&db, &query)]),
+                NodeEvalVerdict::Perfect
+            );
+        }
+    }
+
+    #[test]
+    fn junction_keys_and_weights_push_down_to_a_separate_owner_lookup_without_losing_a_match(
+        seed in any::<u64>(), pk in arb_pk_storage_kind(),
+    ) {
+        let w = world(RelationalTopology::ManyToManyJunction, seed, pk);
+        let room = room(
+            &w,
+            BranchTaskKind::ReadSelect(ReadSelectShape::JunctionWeightRollup),
+        );
+        let j = w.junction().unwrap();
+        let db = w.open_in_memory().unwrap();
+        let link_keys = key_projection(&j.left_fk_cols, "j");
+        let grouped = format!(
+            "SELECT {link_keys}, SUM(j.{}) AS total_weight FROM {} AS j JOIN {} AS r
+                ON j.{} = r.{} WHERE r.{} = 1 GROUP BY {link_keys}",
+            qi(&j.weight_col),
+            qi(&j.link_table),
+            qi(&j.right_table),
+            qi(&j.right_fk_col),
+            qi(&j.right_pk_col),
+            qi(&j.right_active_col)
+        );
+        let first = query_wire_relation(&db, &grouped).unwrap();
+        let mut weights = std::collections::BTreeMap::new();
+        let mut keys = Vec::new();
+        for mut row in first.rows {
+            let weight = row.pop().unwrap();
+            let key_values: Vec<_> = row
+                .iter()
+                .map(|v| match v {
+                    portia_core::SqlScalar::Int(n) => n.to_string(),
+                    portia_core::SqlScalar::Text(s) => sql_str(s),
+                    other => panic!("unexpected SQLite key {other:?}"),
+                })
+                .collect();
+            keys.push(format!("({})", key_values.join(", ")));
+            weights.insert(row, weight);
+        }
+        prop_assert!(keys.len() >= 2);
+        let owner_keys = key_projection(&w.pk, "p");
+        let lookup = format!(
+            "SELECT {owner_keys} FROM {} AS p WHERE ({owner_keys}) IN ({}) ORDER BY {owner_keys}",
+            qi(&w.primary_table),
+            keys.join(", ")
+        );
+        let owners = query_wire_relation(&db, &lookup).unwrap();
+        let mut rows = Vec::new();
+        for key in owners.rows {
+            let weight = weights
+                .remove(&key)
+                .expect("each owner has an observed aggregate");
+            let mut cells: Vec<_> = owners.columns.iter().cloned().zip(key).collect();
+            cells.push(("total_weight".into(), weight));
+            rows.push(ResultRowObject::try_from(cells).unwrap());
+        }
+        prop_assert!(weights.is_empty());
+        let terminal = ObservedTurnStep::Result {
+            payload: ResultPayload {
+                rows,
+                summary: "Active membership weights.".into(),
+            },
+        };
+        prop_assert_eq!(
+            grade(&w, &room, vec![read(&grouped), read(&lookup), terminal]),
+            NodeEvalVerdict::Perfect
+        );
+        let all = format!(
+            "SELECT {owner_keys}, SUM(j.{}) AS total_weight FROM {} AS p JOIN {} AS j ON {}
+                JOIN {} AS r ON r.{} = j.{} WHERE r.{}=1 GROUP BY {owner_keys} ORDER BY {owner_keys}",
+            qi(&j.weight_col),
+            qi(&w.primary_table),
+            qi(&j.link_table),
+            w.pk.qualified_join_on("p", "j"),
+            qi(&j.right_table),
+            qi(&j.right_pk_col),
+            qi(&j.right_fk_col),
+            qi(&j.right_active_col)
+        );
+        prop_assert_eq!(
+            grade(&w, &room, vec![read(&all), answer(&db, &all)]),
+            NodeEvalVerdict::Perfect
+        );
     }
 }
