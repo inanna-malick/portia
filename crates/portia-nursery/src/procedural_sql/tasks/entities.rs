@@ -183,6 +183,11 @@ impl WorldEntityGraph {
             && self.junction_links.get(&target).is_none_or(BTreeMap::is_empty)
     }
 
+    pub(crate) fn missing_offset_outside_group(&self, group: &str) -> bool {
+        self.primary.values().any(|row| row.group_val != group &&
+            matches!(row.state, PrimaryEntityState::Alive { offset_state: OffsetState::Missing, .. }))
+    }
+
     pub fn link_weight(&self, owner: PrimaryEntityId, right_id: i64) -> Option<i64> {
         self.junction_links.get(&owner)?.get(&right_id).copied()
     }
