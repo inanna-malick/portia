@@ -12,6 +12,7 @@ pub enum CandidateRemovalEffect {
 /// paths roll it back before the connection returns to the pool.
 pub(super) fn probe_mutation(
     shadow: &SqlxMultiDbBackend,
+    target_table: &str,
     mutation: &str,
     sql: &str,
 ) -> Result<Option<crate::ReadonlyQueryOutcome>, EngineError> {
@@ -34,6 +35,20 @@ pub(super) fn probe_mutation(
             let mut tx = conn.begin().await?;
             let mut savepoint = tx.begin().await?;
             let result = async {
+                // An isolated intervention changes just the candidate row. A trigger could
+                // otherwise manufacture the same observation by changing a different table.
+                let triggers: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE",
+                )
+                .bind(target_table)
+                .fetch_all(&mut *savepoint)
+                .await?;
+                for trigger in triggers {
+                    let name = SqlDialectKind::quote_ansi_ident(&trigger);
+                    sqlx::query(&format!("DROP TRIGGER main.{name}"))
+                        .execute(&mut *savepoint)
+                        .await?;
+                }
                 match sqlx::query(mutation).execute(&mut *savepoint).await {
                     Ok(receipt) if receipt.rows_affected() == 0 => return Ok(None),
                     Ok(_) => {}
@@ -69,18 +84,6 @@ pub(super) fn probe_mutation(
     })
 }
 
-fn has_triggers(db: &SqlxMultiDbBackend, table: &str) -> Result<bool, EngineError> {
-    let name = key_literal(&SqlScalar::Text(table.to_owned()))?;
-    Ok(!db
-        .query_readonly(
-            &format!("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name={name}"),
-            Default::default(),
-            None,
-        )?
-        .rows
-        .is_empty())
-}
-
 fn key_predicate(pk: &[String], key: &[SqlScalar]) -> Result<String, EngineError> {
     if pk.is_empty() || pk.len() != key.len() {
         return Err(EngineError::Backend(
@@ -112,9 +115,6 @@ pub fn candidate_removal_matches(
         return Ok(false);
     }
     let shadow = clone_backend_to_temp(db)?;
-    if has_triggers(&shadow, &schema.table_name)? {
-        return Ok(false);
-    }
     let pk = schema
         .columns
         .iter()
@@ -127,7 +127,7 @@ pub fn candidate_removal_matches(
         .map(|key| key_predicate(&pk, key))
         .collect::<Result<Vec<_>, _>>()?;
     let deletion = format!("DELETE FROM {table} WHERE {}", predicates.join(" OR "));
-    let Some(after) = probe_mutation(&shadow, &deletion, sql)? else {
+    let Some(after) = probe_mutation(&shadow, &schema.table_name, &deletion, sql)? else {
         return Ok(false);
     };
     if after.limit_hit.is_some() {
@@ -179,9 +179,6 @@ pub(super) fn witness(
     }
     let mut matched_counts = 0;
     let shadow = clone_backend_to_temp(db)?;
-    if has_triggers(&shadow, &schema.table_name)? {
-        return Ok(());
-    }
     for key in keys {
         let predicate = key_predicate(pk, key)?;
         let select_cols = if count {
@@ -201,7 +198,7 @@ pub(super) fn witness(
             continue;
         };
         let deletion = format!("DELETE FROM {table} WHERE {predicate}");
-        let Some(after) = probe_mutation(&shadow, &deletion, sql)? else {
+        let Some(after) = probe_mutation(&shadow, &schema.table_name, &deletion, sql)? else {
             continue;
         };
         if after.limit_hit.is_some() {
@@ -259,6 +256,9 @@ mod tests {
         db.execute_raw_setup(
             "CREATE TABLE crews(id INTEGER PRIMARY KEY);
              CREATE TABLE assignments(crew INTEGER REFERENCES crews(id) ON DELETE CASCADE);
+             CREATE TRIGGER audit_crew AFTER DELETE ON crews BEGIN
+                 DELETE FROM assignments WHERE crew=OLD.id;
+             END;
              INSERT INTO crews VALUES (1), (2); INSERT INTO assignments VALUES (1);",
         )
         .unwrap();
@@ -268,18 +268,22 @@ mod tests {
             .query_readonly(read, Default::default(), None)
             .unwrap();
         let delete = "DELETE FROM crews WHERE id = 1";
-        let removed = probe_mutation(&shadow, delete, read).unwrap().unwrap();
+        let removed = probe_mutation(&shadow, "crews", delete, read).unwrap().unwrap();
         assert_eq!(removed.rows, vec![vec![serde_json::json!(2)]]);
-        let unchanged = probe_mutation(&shadow, delete, "SELECT crew FROM assignments")
+        let unchanged = probe_mutation(&shadow, "crews", delete, "SELECT crew FROM assignments")
             .unwrap()
             .unwrap();
         assert_eq!(unchanged.rows, vec![vec![serde_json::json!(1)]]);
         assert!(
-            probe_mutation(&shadow, "INSERT INTO crews VALUES (2)", read)
+            probe_mutation(&shadow, "crews", "INSERT INTO crews VALUES (2)", read)
                 .unwrap()
                 .is_none()
         );
-        assert!(probe_mutation(&shadow, delete, "SELECT missing_column FROM crews").is_err());
+        assert!(probe_mutation(&shadow, "crews", delete, "SELECT missing_column FROM crews").is_err());
+        let trigger = shadow.query_readonly(
+            "SELECT name FROM sqlite_schema WHERE type='trigger'", Default::default(), None,
+        ).unwrap();
+        assert_eq!(trigger.rows, vec![vec![serde_json::json!("audit_crew")]]);
         assert_eq!(
             shadow
                 .query_readonly(read, Default::default(), None)

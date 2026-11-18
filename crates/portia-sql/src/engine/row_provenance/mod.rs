@@ -85,23 +85,10 @@ fn missing_key_witness(
     {
         return Ok(false);
     }
-    // Trigger side effects could independently create rows that satisfy the read.
-    let target = key_literal(&SqlScalar::Text(schema.table_name.clone()))?;
-    if !shadow
-        .query_readonly(
-            &format!("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = {target}"),
-            Default::default(),
-            None,
-        )?
-        .rows
-        .is_empty()
-    {
-        return Ok(false);
-    }
     let keys = pk.iter().map(|s| qi(s)).collect::<Vec<_>>().join(", ");
     let vals = literals.join(", ");
     let insert = format!("INSERT INTO {table} ({keys}) VALUES ({vals})");
-    let after = if let Some(result) = counterfactual::probe_mutation(&shadow, &insert, sql)? {
+    let after = if let Some(result) = counterfactual::probe_mutation(&shadow, &schema.table_name, &insert, sql)? {
         result
     } else {
         let cols = schema
@@ -121,7 +108,7 @@ fn missing_key_witness(
             .collect::<Vec<_>>()
             .join(", ");
         let copy = format!("INSERT INTO {table} ({cols}) SELECT {copied} FROM {table} LIMIT 1");
-        let Some(result) = counterfactual::probe_mutation(&shadow, &copy, sql)? else {
+        let Some(result) = counterfactual::probe_mutation(&shadow, &schema.table_name, &copy, sql)? else {
             return Ok(false);
         };
         result
@@ -258,6 +245,10 @@ pub fn inspect_row_provenance_with_handles(
     let weak = handle_columns
         .iter()
         .any(|c| report.projected_columns.contains(&c.to_ascii_lowercase()));
+    // The public scalar may come through a CTE, derived table or set expression. Test a
+    // possible count against each individual candidate on rollback-only copies.
+    let scalar_count = matches!(visible_rows, [row] if matches!(row.as_slice(), [cell]
+        if cell.to_wire_value().as_u64() == Some(keys.len() as u64)));
     let counterfactual =
         |report: &mut RowProvenanceReport, count: bool| -> Result<(), EngineError> {
             if strong || weak || count {
@@ -278,7 +269,7 @@ pub fn inspect_row_provenance_with_handles(
             Ok(())
         };
     let SetExpr::Select(sel) = query.body.as_mut() else {
-        counterfactual(&mut report, false)?;
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     };
     let count_index = (sel.projection.len() == origins.len())
@@ -290,12 +281,11 @@ pub fn inspect_row_provenance_with_handles(
         })
         .flatten();
     let count = count_index.is_some();
-    let sole_count = count && origins.len() == 1;
     if keys.len() > 128
         || sel.distinct.is_some()
         || (!count && !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty()))
     {
-        counterfactual(&mut report, sole_count)?;
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     }
     let relations: Vec<_> = sel
@@ -326,15 +316,16 @@ pub fn inspect_row_provenance_with_handles(
             .then(|| alias.as_ref().map_or(&leaf.value, |a| &a.name.value))
     });
     let Some(binding) = names.next() else {
-        counterfactual(&mut report, sole_count)?;
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     };
     if names.next().is_some() {
-        counterfactual(&mut report, sole_count)?;
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     }
 
     if !count && !strong && !weak {
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     }
     if !count
@@ -344,7 +335,7 @@ pub fn inspect_row_provenance_with_handles(
             if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
         })
     {
-        counterfactual(&mut report, false)?;
+        counterfactual(&mut report, scalar_count)?;
         return Ok(report);
     }
     let qi = SqlDialectKind::quote_ansi_ident;

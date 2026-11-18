@@ -510,6 +510,10 @@ fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
             &[format!("SELECT COUNT(*) FROM {table} WHERE {matching}")],
             false,
         );
+        let derived_count = grade(&[format!(
+            "WITH totals AS (SELECT COUNT(*) AS n FROM {table} WHERE {matching}) SELECT n FROM totals"
+        )], false);
+        assert_eq!(count, derived_count, "wrapping a count preserves its evidence");
         if matches!(room.oracle, NodeOracleSpec::AmbiguousClusterAsk { .. }) {
             assert!(count.is_cleared());
         } else {
