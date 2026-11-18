@@ -300,7 +300,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     purpose,
                     row_cells,
                     already_observed_unchanged: obs.repeated_read.as_ref().map(|_| true),
-                    repeat: obs.repeated_read.as_ref(),
+                    repeat: obs.repeated_read.as_deref(),
                     row_count: obs.repeated_read.as_ref().map_or(total_rows, |r| r.prior_row_count),
                     rows: row_maps,
                     status: "OK",

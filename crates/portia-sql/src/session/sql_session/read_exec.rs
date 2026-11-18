@@ -174,14 +174,14 @@ impl LiveSqlSessionDriver {
                 .with_execution_limit_hit(limit_hit_obs)
                 .with_rows_affected(count);
                 if repeated {
-                    observation.repeated_read = Some(RepeatedRead {
+                    observation.repeated_read = Some(Box::new(RepeatedRead {
                         prior_row_count: count,
                         unread_probed_tables: self
                             .probed_table_names
                             .difference(&self.task.read_tables)
                             .map(ToString::to_string)
                             .collect(),
-                    });
+                    }));
                 }
                 observation
             }

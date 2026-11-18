@@ -74,7 +74,7 @@ struct DriverObservationWire {
     #[serde(default)]
     execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(default)]
-    repeated_read: Option<RepeatedRead>,
+    repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default)]
     foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
     #[serde(default)]
@@ -158,7 +158,7 @@ pub struct DriverObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repeated_read: Option<RepeatedRead>,
+    pub repeated_read: Option<Box<RepeatedRead>>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
 }
