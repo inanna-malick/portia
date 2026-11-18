@@ -218,7 +218,7 @@ fn run_self_check_reference_steps(
                     } else {
                         "CLARIFY"
                     };
-                    let reply = ask_reply.as_deref().unwrap_or(default_reply).to_string();
+                    let reply = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply }.to_string();
                     driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                 }
             }

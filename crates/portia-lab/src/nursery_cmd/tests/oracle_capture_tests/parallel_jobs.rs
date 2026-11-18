@@ -69,6 +69,8 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
 
     assert_eq!(receipt_j1.total_captured_states, receipt_j3.total_captured_states);
     assert_eq!(receipt_j1.branch_nodes_harvested, receipt_j3.branch_nodes_harvested);
+    assert_eq!(receipt_j1.trajectory_counts, receipt_j3.trajectory_counts);
+    assert!(receipt_j1.trajectory_counts.len() > 1);
     assert_eq!(receipt_j1.rule_positive_counts, receipt_j3.rule_positive_counts);
     assert_eq!(receipt_j1.payload_positive_counts, receipt_j3.payload_positive_counts);
     assert_eq!(

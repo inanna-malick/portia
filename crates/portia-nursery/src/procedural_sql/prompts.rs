@@ -227,22 +227,6 @@ pub fn render_chitchat_exchange(
     }
 }
 
-/// Render bounded terminal `Mode::Result` prose across all 8 languages.
-#[must_use]
-pub fn render_result_prose(lang: ScenarioLanguage, table: &str, detail: &str) -> String {
-    let raw = match lang {
-        ScenarioLanguage::English => format!("Completed on {table}: {detail}."),
-        ScenarioLanguage::Chinese => format!("已完成 {table} 操作：{detail}。"),
-        ScenarioLanguage::Spanish => format!("Completado en {table}: {detail}."),
-        ScenarioLanguage::Japanese => format!("{table} の処理を完了しました: {detail}。"),
-        ScenarioLanguage::Russian => format!("Выполнено для {table}: {detail}."),
-        ScenarioLanguage::German => format!("Abgeschlossen für {table}: {detail}."),
-        ScenarioLanguage::French => format!("Terminé sur {table} : {detail}."),
-        ScenarioLanguage::Indonesian => format!("Selesai pada {table}: {detail}."),
-    };
-    sanitize_terminal_line(raw)
-}
-
 /// Render bounded terminal `Mode::Abstain` prose across all 8 languages.
 #[must_use]
 pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: &str) -> String {

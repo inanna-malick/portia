@@ -1,6 +1,7 @@
 //! Mock-transport unit and end-to-end tests for `scenario_tree::luna_rewriter` (`--synth-user luna | openai`
 //! welded directly onto `ScenarioBranchTree` and `oracle_capture`).
 
+use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use super::*;
 use portia_nursery::procedural_sql::{
     build_eval_branching_tree, ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
@@ -476,12 +477,12 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
     )
     .expect("twin resolve rewrite succeeds");
 
-    let culprit_k1 = match &child_tree.world.primary_rows[child_tree.world.drift_parent_slot()].key {
+    let culprit_k1 = match &child_tree.world.primary_rows[&child_tree.world.drift_parent_role()].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
     };
     let void_id_str = star_tree.world.mid_void_id().to_string();
-    let twin_k1 = match &star_tree.world.primary_rows[4].key {
+    let twin_k1 = match &star_tree.world.primary_rows[&PrimaryEntityRole::TwinFirst].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
     };
@@ -591,7 +592,7 @@ fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_re
     );
 
     let mut secrets = Vec::new();
-    for row in &tree.world.primary_rows[4..6] {
+    for row in [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond].map(|r| &tree.world.primary_rows[&r]) {
         secrets.push(match &row.key {
             PrimaryKeyValue::Single(id) => id.to_string(),
             PrimaryKeyValue::TextSlug(val) => val.clone(),
@@ -620,8 +621,8 @@ fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_re
     }
     // The transport is called on the first arm. Its first sample would be legal
     // for that arm alone but discloses the other arm's selected group.
-    let other_slot = followups[1].transition.entering.memory.focused_row_slot;
-    let peer_group = tree.world.primary_rows[other_slot].group_val.clone();
+    let other_slot = followups[1].transition.entering.memory.focused_referent.unwrap();
+    let peer_group = tree.world.primary_rows[&other_slot].group_val.clone();
     let peer_leaker = SharedRewriteTransport::new(LeakOnce {
         secret: peer_group.clone(), calls: 0, captured: vec![],
     }, "mock");
@@ -708,7 +709,7 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
                 )
             }) {
                 let row =
-                    &tree.world.primary_rows[node.transition.entering.memory.focused_row_slot];
+                    &tree.world.primary_rows[&node.transition.entering.memory.focused_referent.unwrap()];
                 let secret = match &row.key {
                     PrimaryKeyValue::Single(id) => id.to_string(),
                     PrimaryKeyValue::TextSlug(text) => text.clone(),

@@ -67,8 +67,8 @@ turns = [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1004, "Report verified Rust AST splice.\n", [1004, 198]),
-        (2004, "{\"status\":\"SPLICED_AND_VERIFIED\",\"module\":\"clamped_metric_mod\"}", [2004]),
-        (198, "\n</to_user>", [198, 523]),
+        (2004, '{"rows":[{"module":"clamped_metric_mod","status":"SPLICED_AND_VERIFIED"}],"summary":"Verified Rust AST splice."}', [2004]),
+        (198, "\n</result>", [198, 523]),
     ],
 ]
 turn_idx = 0
@@ -202,5 +202,5 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert!(payload_grammar_reqs[3]["grammar_spec"]["spec"]
         .as_str()
         .unwrap()
-        .contains("\\n</to_user>"));
+        .contains("\\n</result>"));
 }

@@ -363,7 +363,7 @@ fn execute_reference_step_on_driver(
         }
         (_, StepDriverEffect::Execute { ask_reply }) => {
             let default_reply = if step.mode == Mode::Write { "ALLOW" } else { "CLARIFY" };
-            let reply_str = ask_reply.as_deref().unwrap_or(default_reply).to_string();
+            let reply_str = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply }.to_string();
             let obs = driver.execute_turn(step.mode, &step.payload, |_| Ok(reply_str.clone()));
             if !obs.ok {
                 bail!(

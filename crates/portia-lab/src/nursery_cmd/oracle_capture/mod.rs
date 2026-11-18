@@ -3,6 +3,7 @@
 //! (`40` slots, `theta_rad = 0.65`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
+pub use procedural::CalibrationTrajectoryVariant;
 pub use self::rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
     OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, OracleRule,
@@ -217,6 +218,8 @@ pub(super) fn finalize_oracle_capture_harvest(
         setup.resolved_layer,
         setup.base_intermediate_size,
         config.widened_slots,
+        portia_compiler::ir::ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim),
+        &setup.checkpoint_dir.join("tokenizer.json"),
     )?;
     eprintln!(
         "[oracle-capture] states={total_rows} obligations={} extracting pure-Rust checkpoint geometry",
@@ -307,6 +310,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         .with_context(|| format!("failed flushing oracle capture bundle to {output_path:?}"))?;
 
     Ok(OracleCaptureHarvestReceipt {
+        trajectory_counts: harvester.trajectory_counts,
         status: OracleCaptureHarvestStatus::Ok,
         model_family: setup.model_family.clone(),
         target_layer: setup.resolved_layer,

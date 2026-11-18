@@ -173,6 +173,7 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
     ]);
     let mut synth_user = OpenAiChatSynthUserEnv::new(transport, "gpt-5-mini");
 
+    let row_count = world.spec.haystack_row_count;
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let worker_log = tempfile::NamedTempFile::new().unwrap();
     let mock_py = format!(
@@ -182,9 +183,9 @@ turns = [
     [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe catalog.\n", [1000, 198]), (2000, "SHOW TABLES;", [2000]), (198, "\n</sql>", [198, 522])],
     [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Describe primary.\n", [1000, 198]), (2000, 'DESCRIBE "{tbl}";', [2000]), (198, "\n</sql>", [198, 522])],
     [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Count rows.\n", [1001, 198]), (2001, 'SELECT COUNT(*) FROM "{tbl}";', [2001]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 count.\n", [1002, 198]), (2002, "Count verified.", [2002]), (198, "\n</to_user>", [198, 523])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 count.\n", [1002, 198]), (2002, '{{"rows":[{{"COUNT(*)":{row_count}}}],"summary":"Count verified."}}', [2002]), (198, "\n</result>", [198, 523])],
     [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read count in Wave 1.\n", [1003, 198]), (2003, 'SELECT COUNT(*) FROM "{tbl}";', [2003]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 count.\n", [1004, 198]), (2004, "Still verified.", [2004]), (198, "\n</to_user>", [198, 523])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 count.\n", [1004, 198]), (2004, '{{"rows":[{{"COUNT(*)":{row_count}}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = 0
 tok_idx = 0

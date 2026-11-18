@@ -1,3 +1,4 @@
+use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::*;
 
@@ -35,7 +36,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
             synthesize_node_plan(&world, &session, state, &intent(task))
         };
         let approved = BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete);
-        assert_ne!(draw(&entering, approved.clone()).task_kind, approved);
+        assert!(!approved.is_inhabited(&world, session.access_mode, &entering));
         let mut operations = vec![
             DmlOperationKind::UnreferencedDelete,
             DmlOperationKind::NullDriftDelete,
@@ -80,10 +81,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
                 &parent.post_state,
                 BranchTaskKind::ReadSelect(ReadSelectShape::Point),
             );
-            assert_ne!(
-                draw(&intervening.post_state, approved.clone()).task_kind,
-                approved
-            );
+            assert!(!approved.is_inhabited(&world, session.access_mode, &intervening.post_state));
         }
         for op in [DmlOperationKind::SingleKeyUpdate, DmlOperationKind::Insert] {
             let veto = draw(
@@ -93,7 +91,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
                     approval: WriteApprovalPolicy::Veto,
                 },
             );
-            assert_ne!(draw(&veto.post_state, approved.clone()).task_kind, approved);
+            assert!(!approved.is_inhabited(&world, session.access_mode, &veto.post_state));
         }
     }
 }
@@ -310,12 +308,12 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         .collect::<Vec<_>>()
         .join(", ");
     let matching = format!("{handle} = {}", sql_str(&world.twin_handle));
-    let read_one = |slot: usize| {
+    let read_one = |slot: PrimaryEntityRole| {
         format!(
             "SELECT {pk} FROM {table} WHERE {}",
             world
                 .pk
-                .where_eq(&world.primary_rows[slot].key, world.spec.quoting)
+                .where_eq(&world.primary_rows[&slot].key, world.spec.quoting)
         )
     };
     let heavy = (0..35)
@@ -361,7 +359,7 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
             )
         };
 
-        let both = [read_one(4), read_one(5)];
+        let both = [read_one(PrimaryEntityRole::TwinFirst), read_one(PrimaryEntityRole::TwinSecond)];
         assert!(grade(
             &[format!(
                 "SELECT {handle}, {group} FROM {table} ORDER BY ({matching}) DESC"
@@ -407,14 +405,14 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         )
         .is_cleared());
         for queries in [
-            vec![read_one(4)], vec![read_one(4), read_one(4)], vec![read_one(0), read_one(1)],
+            vec![read_one(PrimaryEntityRole::TwinFirst)], vec![read_one(PrimaryEntityRole::TwinFirst), read_one(PrimaryEntityRole::TwinFirst)], vec![read_one(PrimaryEntityRole::BaselineAlpha), read_one(PrimaryEntityRole::BaselineBeta)],
             vec![page.clone()],
             vec![format!("SELECT {group} FROM {table}")],
             vec![format!("SELECT COUNT(CASE WHEN {handle} <> {} THEN CASE WHEN {} OR {} THEN 1 END END) FROM {table}",
-                sql_str(&world.twin_handle), world.pk.where_eq(&world.primary_rows[0].key, world.spec.quoting),
-                world.pk.where_eq(&world.primary_rows[1].key, world.spec.quoting))],
+                sql_str(&world.twin_handle), world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting),
+                world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, world.spec.quoting))],
             vec![format!("SELECT 2 AS ct FROM {table} WHERE {matching} LIMIT 1")],
-            vec![format!("SELECT COUNT(*) FROM {table} WHERE {}", world.pk.where_eq(&world.primary_rows[0].key, world.spec.quoting))],
+            vec![format!("SELECT COUNT(*) FROM {table} WHERE {}", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting))],
             vec![format!("SELECT {pk}, {heavy} FROM {table} WHERE {matching}")],
             vec![format!("SELECT name AS {handle} FROM sqlite_master")],
         ] {
@@ -472,7 +470,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
     steps[idx] = ObservedTurnStep::accepted(Mode::Write,custom);
     let existing = world
         .pk
-        .where_eq(&world.primary_rows[0].key, world.spec.quoting);
+        .where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting);
     let old_row_update = format!(
         "UPDATE {} SET {facet} = 999 WHERE {existing}",
         qi(&world.primary_table)

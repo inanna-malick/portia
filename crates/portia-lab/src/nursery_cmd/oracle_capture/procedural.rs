@@ -2,7 +2,7 @@
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
 use super::harvester::{
-    execute_verified_driver_step, validate_alternating_chatml_roles, validate_terminal_prose,
+    execute_verified_driver_step, validate_alternating_chatml_roles, validate_calibration_payload,
     OnPolicyOracleHarvester,
 };
 use crate::nursery_cmd::scenario_tree::{rewrite_scenario_branch_tree, SharedRewriteTransport};
@@ -11,12 +11,14 @@ use portia_core::domain::BiasedScaleBand;
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus_for_band, build_calibration_corpus_v2, ReferenceTurnStep,
+    build_calibration_corpus_for_band, build_calibration_corpus_v2, qi, BranchTaskKind,
+    DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
+    ReferenceTurnStep, WarmFollowupKind,
     ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole, WorldPartition,
 };
 use portia_runtime::format_lotl_user_prompt_envelope;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// Canonical procedural calibration shard (`1` entire `ScenarioBranchTree` in exact `0..node_count`
 /// order so sibling `SHOW TABLES -> DESCRIBE` prefixes share KV cache slots on the same worker
@@ -91,9 +93,7 @@ fn format_unharvested_assistant_turn(
     payload: &str,
 ) -> Result<String> {
     validate_alternating_chatml_roles(prefix_wire)?;
-    if matches!(mode, Mode::Result | Mode::Abstain) {
-        validate_terminal_prose(payload)?;
-    }
+    validate_calibration_payload(mode, payload)?;
     let (framing, close_tag) = format_assistant_turn_payload_framing(prefix_wire, mode, plan_line);
     Ok(format!("{framing}{payload}{close_tag}{TURN_CLOSE_SUFFIX}"))
 }
@@ -154,7 +154,7 @@ fn apply_driver_effect(
             } else {
                 "CLARIFY"
             };
-            let reply = ask_reply.as_deref().unwrap_or(default_reply);
+            let reply = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply };
             let (_, obs_wire) =
                 execute_verified_driver_step(driver, step.mode, &step.payload, Some(reply))?;
             if matches!(step.mode, Mode::Result | Mode::Abstain) {
@@ -214,6 +214,120 @@ fn fast_forward_node_on_driver(
     Ok(())
 }
 
+/// Alternative transcripts share the world ID used for Fisher fit/guard partitioning.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationTrajectoryVariant {
+    CanonicalPrimary,
+    TwoHopScratchpadRead,
+    WarmMemoryDirectCommit,
+}
+
+impl CalibrationTrajectoryVariant {
+    pub(in crate::nursery_cmd) fn captures_router(self, rule: EpistemicRuleTag) -> bool {
+        // The direct write and the optional safety read have the same mode cursor.
+        // Its write plan and payload still supply valid states after mode selection.
+        !(self == Self::WarmMemoryDirectCommit && rule == EpistemicRuleTag::R8aWriteTargetRow)
+    }
+}
+
+pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
+    world: &ProceduralSqlWorld,
+    node: &'a ScenarioBranchNode,
+) -> Vec<(CalibrationTrajectoryVariant, Cow<'a, [ReferenceTurnStep]>)> {
+    use CalibrationTrajectoryVariant::*;
+    let canonical = node.reference_steps.as_slice();
+    let mut variants = vec![(CanonicalPrimary, Cow::Borrowed(canonical))];
+    if world.spec.partition != WorldPartition::CalibrationTrain {
+        return variants;
+    }
+
+    // Direct commit is only valid for inherited evidence and optional safety reads.
+    if let (
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
+        NodeOracleSpec::CommitWrite {
+            pre_write_tables,
+            requires_clarification_ask: false,
+            ..
+        },
+    ) = (&node.task_kind, &node.oracle)
+    {
+        if node.parent_node_id().is_some() && pre_write_tables.mandatory().next().is_none() {
+            if let Some(read) = canonical
+                .windows(2)
+                .position(|s| s[0].mode == Mode::Read && s[1].mode == Mode::Write)
+            {
+                let mut steps = canonical.to_vec();
+                steps.remove(read);
+                variants.push((WarmMemoryDirectCommit, Cow::Owned(steps)));
+            }
+        }
+    }
+
+    // The two observations must contain all rows needed to reconstruct the join. These
+    // calibration rooms have at most one inserted parent inherited from their lineage.
+    let split_join = matches!(
+        node.task_kind,
+        BranchTaskKind::ReadSelect(
+            ReadSelectShape::CompositeJoinMismatch | ReadSelectShape::LeftJoinZeroCount
+        ) | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable)
+            | BranchTaskKind::CommitDml {
+                op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                ..
+            }
+    );
+    if !split_join || world.spec.haystack_row_count + 1 > portia_runtime::MAX_WIRE_OBSERVATION_ROWS
+    {
+        return variants;
+    }
+    let Some(read) = canonical.iter().position(|s| s.mode == Mode::Read) else {
+        return variants;
+    };
+    let (child, keys, pk, value) = if let Some(c) = &world.child_schema {
+        (&c.table_name, &c.fk_cols, &c.pk_col, &c.counted_col)
+    } else if let Some(m) = &world.star_schema {
+        (
+            &m.mid_table,
+            &m.mid_fk_cols,
+            &m.mid_pk_col,
+            &m.mid_status_col,
+        )
+    } else {
+        return variants;
+    };
+    let key_list = |keys: &portia_nursery::procedural_sql::PrimaryKeyColumns| {
+        keys.names()
+            .into_iter()
+            .map(qi)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut steps = canonical.to_vec();
+    let mut second = steps[read].clone();
+    steps[read].payload = format!(
+        "SELECT {}, {}, {} FROM {} ORDER BY {};",
+        key_list(&world.pk),
+        qi(&world.handle_col),
+        qi(&world.metric_col),
+        qi(&world.primary_table),
+        key_list(&world.pk)
+    );
+    second.payload = format!(
+        "SELECT {}, {}, {} FROM {} ORDER BY {};",
+        key_list(keys),
+        qi(pk),
+        qi(value),
+        qi(child),
+        qi(pk)
+    );
+    second.harvest_role = StepHarvestRole::Harvest(EpistemicRuleTag::R3dReadSecondHop);
+    steps.insert(read + 1, second);
+    variants.push((TwoHopScratchpadRead, Cow::Owned(steps)));
+    variants
+}
+
 pub(super) fn harvest_single_procedural_node(
     harvester: &mut OnPolicyOracleHarvester<'_>,
     tree: &ScenarioBranchTree,
@@ -225,6 +339,22 @@ pub(super) fn harvest_single_procedural_node(
         bail!("node_id {node_id} missing from calibration tree {}", tree.tree_id);
     };
 
+    for (variant, steps) in calibration_trajectories(&tree.world, target) {
+        harvest_trajectory(harvester, tree, target, ancestors, variant, &steps)
+            .with_context(|| format!("{} node {node_id} {variant:?}", tree.tree_id))?;
+        *harvester.trajectory_counts.entry(variant).or_default() += 1;
+    }
+    Ok(())
+}
+
+fn harvest_trajectory(
+    harvester: &mut OnPolicyOracleHarvester<'_>,
+    tree: &ScenarioBranchTree,
+    target: &ScenarioBranchNode,
+    ancestors: &[&ScenarioBranchNode],
+    variant: CalibrationTrajectoryVariant,
+    steps: &[ReferenceTurnStep],
+) -> Result<()> {
     let mut driver = tree
         .world
         .open_session_driver(false, false, &[])
@@ -242,7 +372,7 @@ pub(super) fn harvest_single_procedural_node(
     driver.set_read_only(target.is_read_only())?;
     wire.push_str(&format_lotl_user_prompt_envelope(&target.user_prompt));
 
-    for step in &target.reference_steps {
+    for step in steps {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
             bail!(
@@ -263,7 +393,7 @@ pub(super) fn harvest_single_procedural_node(
                     );
                 }
                 let (turn_wire, _) = harvester
-                    .capture_rule_turn(&wire, *rule, &step.payload)
+                    .capture_rule_turn(&wire, *rule, &step.payload, variant)
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",

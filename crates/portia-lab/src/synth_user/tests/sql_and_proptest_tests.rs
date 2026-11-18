@@ -43,6 +43,7 @@ fn procedural_sql_driver_and_synth_user_episode_handle_permission_grant_cleanly(
     ]);
     let mut synth_user = OpenAiChatSynthUserEnv::new(transport, "gpt-4.1-mini");
 
+    let row_count = world.spec.haystack_row_count;
     let mock_worker = tempfile::NamedTempFile::new().expect("temp sql mock worker");
     let mock_py_code = format!(
         r####"import json, sys
@@ -51,7 +52,7 @@ turns = [
     [(5140, " PRO", [5140]), (11261, "BE", [11261]), (60, "]", [60]), (1002, "Inspect primary schema.\n", [1002, 198]), (2002, 'DESCRIBE "{tbl}";', [2002]), (198, "\n</sql>", [198, 522])],
     [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Count rows.\n", [1003, 198]), (2003, 'SELECT COUNT(*) FROM "{tbl}";', [2003]), (198, "\n</sql>", [198, 522])],
     [(21541, " ASK", [21541]), (60, "]", [60]), (1004, "Confirm with user.\n", [1004, 198]), (2004, "[permission] Confirm summary report?", [2004]), (198, "\n</to_user>", [198, 523])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1005, "Report count.\n", [1005, 198]), (2005, "Verified row count in primary table.", [2005]), (198, "\n</to_user>", [198, 523])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1005, "Report count.\n", [1005, 198]), (2005, '{{"rows":[{{"COUNT(*)":{row_count}}}],"summary":"Verified row count in primary table."}}', [2005]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = 0
 tok_idx = 0

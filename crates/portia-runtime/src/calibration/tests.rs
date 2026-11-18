@@ -609,3 +609,50 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         assert!(!cached_w.slots.contains_key(&name));
     }
 }
+
+#[test]
+fn result_close_predicted_before_newline_and_detached_on_final_subtoken() {
+    let mut worker = BudgetExhaustedPlanWorker {
+        policy: BankResolutionPolicy::AllRequestedMounted,
+        sampled_plan: VecDeque::new(),
+        consumed_log: vec![],
+        prefill_log: vec![],
+    };
+    let capture = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut worker,
+        0,
+        &[CalibrationHistoryEntry::UserPrompt("Summarize.".into())],
+        Mode::Result,
+        CalibrationPlanMode::TeacherForced {
+            plan_line: "Finish.".into(),
+            plan_tokens: vec![(501, " Finish.".into()), (TOKEN_NEWLINE, "\n".into())],
+        },
+        ForcedPayloadSpec::PreTokenized {
+            body_tokens: vec![(601, r#"{"rows":[],"summary":"Done."}"#.into())],
+            close_tag_tokens: vec![
+                (701, "\n</".into()),
+                (702, "result".into()),
+                (703, ">".into()),
+            ],
+        },
+        &CaptureRequest::none(),
+    )
+    .unwrap();
+    let close = capture
+        .payload_rows
+        .iter()
+        .find(|r| r.boundary == CaptureBoundary::CloseTag { subtoken_index: 0 })
+        .unwrap();
+    assert_eq!((close.position, close.target_token_id), (1, 701));
+    let bank = CartridgeBank::ModePayload(Mode::Result);
+    assert!(worker.consumed_log.ends_with(&[
+        (bank, 601),
+        (bank, 701),
+        (bank, 702),
+        (CartridgeBank::Base, 703)
+    ]));
+    assert!(capture.spans[2].text.ends_with("\n</result"));
+    assert!(capture.spans[2].token_ids.ends_with(&[601, 701, 702]));
+    assert_eq!(capture.spans[3].text, "><|im_end|>\n");
+    assert_eq!(capture.spans[3].token_ids[0], 703);
+}

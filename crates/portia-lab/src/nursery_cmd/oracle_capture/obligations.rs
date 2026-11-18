@@ -9,6 +9,8 @@ use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
 };
+use portia_compiler::ir::scale_recipe::{ModelScaleTier, ScaleTierOverlay};
+use lark_bpe_proptest::TokenizerHarness;
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
 use portia_runtime::CaptureBoundary;
@@ -28,7 +30,10 @@ pub(super) fn assemble_oracle_obligations(
     resolved_layer: usize,
     base_intermediate_size: usize,
     widened_slots: usize,
+    tier: ModelScaleTier,
+    tokenizer_path: &std::path::Path,
 ) -> Result<AssembledOracleObligations> {
+    let targets = tier.harvest_targets();
     let payload_slot_base = 2 * OracleRule::ALL.len();
     if payload_slot_base > widened_slots {
         bail!(
@@ -89,9 +94,9 @@ pub(super) fn assemble_oracle_obligations(
             negative_prompt_indices: neg_idx,
             background_prompt_indices: router_bg.clone(),
             v_target: Vec::new(),
-            theta_rad: 0.72,
-            gate_target: 4.2,
-            gate_neg_target: -8.3,
+            theta_rad: targets.orient.theta_rad,
+            gate_target: targets.orient.gate_target,
+            gate_neg_target: targets.orient.gate_neg_target,
             expected_mode: Some(mode),
         });
     }
@@ -136,9 +141,9 @@ pub(super) fn assemble_oracle_obligations(
             ),
             background_prompt_indices: Vec::new(),
             v_target: Vec::new(),
-            theta_rad: 0.35,
-            gate_target: 3.5,
-            gate_neg_target: -8.5,
+            theta_rad: targets.payload.theta_rad,
+            gate_target: targets.payload.gate_target,
+            gate_neg_target: targets.payload.gate_neg_target,
             expected_mode: Some(*mode),
         });
         *slot_offset += 2;
@@ -154,6 +159,8 @@ pub(super) fn assemble_oracle_obligations(
         &mut payload_positive_counts,
         &mut distinct_payload_positives,
         &mut obligations,
+        tier,
+        tokenizer_path,
     )?;
 
     Ok(AssembledOracleObligations {
@@ -190,6 +197,35 @@ fn build_payload_suppress_tokens(
     suppress_set.into_iter().collect()
 }
 
+pub(in crate::nursery_cmd) fn resolve_starter_contrast(
+    tokenizer: &TokenizerHarness,
+    starter: &portia_compiler::ir::StepZeroObligationDiodeSpec,
+) -> Result<TokenReadoutContrastSpec> {
+    let single_token = |word: &str| -> Result<TokenId> {
+        match tokenizer.tokenize_str(word).as_slice() {
+            [id] if tokenizer.tok_env().tok_trie().decode(&[*id]) == word.as_bytes() => {
+                Ok(TokenId::new(*id))
+            }
+            ids => bail!("plan starter {word:?} must round-trip as one token, got {ids:?}"),
+        }
+    };
+    let promote = single_token(&starter.promote_starter)?;
+    let suppress = starter
+        .suppress_starters
+        .iter()
+        .map(|s| single_token(s))
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !suppress.contains(&promote),
+        "plan starter collides with a suppressed token"
+    );
+    Ok(TokenReadoutContrastSpec {
+        promote_token_ids: vec![promote],
+        suppress_token_ids: suppress,
+        suppress_weight: starter.suppress_weight,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_mode_plan_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
@@ -201,12 +237,14 @@ fn append_mode_plan_obligations(
     payload_positive_counts: &mut BTreeMap<String, usize>,
     distinct_payload_positives: &mut usize,
     obligations: &mut Vec<PipeSlotObligationSpec>,
+    tier: ModelScaleTier,
+    tokenizer_path: &std::path::Path,
 ) -> Result<()> {
     let mut next_plan_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
 
-    if !harvester.plan_probe_post_catalog_pos.is_empty()
-        && !harvester.plan_probe_post_catalog_neg.is_empty()
-    {
+    let overlay = ScaleTierOverlay::for_tier(tier);
+    let targets = tier.harvest_targets();
+    for starter in &overlay.step_zero_obligation_diodes {
         let pos_distinct = distinct_rows(
             &harvester.pre_rows,
             harvester.plan_probe_post_catalog_pos.iter().copied(),
@@ -220,50 +258,51 @@ fn append_mode_plan_obligations(
             harvester.plan_probe_post_catalog_neg.iter().copied(),
             &pos_keys,
         );
-        if !pos_distinct.is_empty() && !neg_distinct.is_empty() {
-            let slot_off = next_plan_slot_by_mode
-                .entry(Mode::Probe)
-                .or_insert(payload_slot_base);
-            if *slot_off + 2 > widened_slots {
-                bail!("ModePlan(Probe) post-catalog obligation exceeds widened slot capacity");
-            }
-            payload_tokens.extend([9437_u32, 4109, 353]);
-            let ob_id = "plan_probe_post_catalog_in_9437".to_string();
-            payload_positive_counts.insert(
-                ob_id.clone(),
-                harvester.plan_probe_post_catalog_pos.len(),
-            );
-            *distinct_payload_positives += pos_distinct.len();
-            obligations.push(PipeSlotObligationSpec {
-                organ: None,
-                readout_contrast: Some(TokenReadoutContrastSpec {
-                    promote_token_ids: vec![TokenId::new(9437)],
-                    suppress_token_ids: vec![TokenId::new(4109), TokenId::new(353)],
-                    suppress_weight: 0.85,
-                }),
-                obligation_id: ob_id,
-                mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePlan(
-                    Mode::Probe,
-                ))),
-                layer: LayerIndex::new(resolved_layer),
-                slots: SlotRange::pair(base_intermediate_size + *slot_off),
-                positive_prompt_indices: pos_distinct,
-                negative_prompt_indices: neg_distinct,
-                background_prompt_indices: Vec::new(),
-                v_target: Vec::new(),
-                theta_rad: 0.40,
-                gate_target: 3.8,
-                gate_neg_target: -8.5,
-                expected_mode: Some(Mode::Probe),
-            });
-            *slot_off += 2;
+        if pos_distinct.is_empty() || neg_distinct.is_empty() {
+            continue;
         }
+        let slot_off = next_plan_slot_by_mode
+            .entry(Mode::Probe)
+            .or_insert(payload_slot_base);
+        if *slot_off + 2 > widened_slots {
+            bail!("ModePlan(Probe) post-catalog obligation exceeds widened slot capacity");
+        }
+        let tokenizer = TokenizerHarness::from_hf_tokenizer_json(tokenizer_path)?;
+        let contrast = resolve_starter_contrast(&tokenizer, starter)?;
+        payload_tokens.extend(contrast.promote_token_ids.iter().chain(&contrast.suppress_token_ids).map(|id| id.get()));
+        let ob_id = starter.obligation_id.clone();
+        payload_positive_counts.insert(
+            ob_id.clone(),
+            harvester.plan_probe_post_catalog_pos.len(),
+        );
+        *distinct_payload_positives += pos_distinct.len();
+        obligations.push(PipeSlotObligationSpec {
+            organ: None,
+            readout_contrast: Some(contrast),
+            obligation_id: ob_id,
+            mount: MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ModePlan(
+                Mode::Probe,
+            ))),
+            layer: LayerIndex::new(resolved_layer),
+            slots: SlotRange::pair(base_intermediate_size + *slot_off),
+            positive_prompt_indices: pos_distinct,
+            negative_prompt_indices: neg_distinct,
+            background_prompt_indices: Vec::new(),
+            v_target: Vec::new(),
+            theta_rad: targets.plan_starter.theta_rad,
+            gate_target: targets.plan_starter.gate_target,
+            gate_neg_target: targets.plan_starter.gate_neg_target,
+            expected_mode: Some(Mode::Probe),
+        });
+        *slot_off += 2;
     }
-
-    // Ensure Period-Unblending Diode & Step-0 Induction-Ledge contrast unembeddings
-    // (`' '`, `' I'`, `' The'`, `' Since'`, `' This'`, `' From'`, `' Now'`, `' Ins'`)
-    // are always present in `compiler_weight_geometry.named_token_unembeddings`!
-    payload_tokens.extend([220_u32, 353, 561, 1061, 4543, 5369, 8439, 9437, TOKEN_NEWLINE]);
+    let period = portia_compiler::ir::scale_recipe::shared_sentence_period_diode_plan();
+    payload_tokens.insert(period.promote_token_id);
+    payload_tokens.extend(period.fixed_suppress_token_weights.iter().map(|(id, _)| *id));
+    for ledge in overlay.step_zero_induction_ledges {
+        payload_tokens.insert(ledge.promote_token_id);
+        payload_tokens.extend(ledge.suppress_token_ids);
+    }
 
     for mode in Mode::ALL {
         let Some(rows) = harvester.plan_positive_rows.get(&mode) else {
@@ -315,9 +354,9 @@ fn append_mode_plan_obligations(
             ),
             background_prompt_indices: Vec::new(),
             v_target: Vec::new(),
-            theta_rad: 0.45,
-            gate_target: 3.5,
-            gate_neg_target: -8.5,
+            theta_rad: targets.plan_close.theta_rad,
+            gate_target: targets.plan_close.gate_target,
+            gate_neg_target: targets.plan_close.gate_neg_target,
             expected_mode: Some(mode),
         });
         *slot_off += 2;

@@ -40,7 +40,7 @@ impl TwinEvidence {
 
     pub fn observe(&mut self, world: &ProceduralSqlWorld, db: &SqlxMultiDbBackend, sql: &str, visible_rows: &[Vec<serde_json::Value>]) {
         if visible_rows.is_empty() || self.distinguished() { return; }
-        let keys = world.sorted_twin_slots().map(|idx| primary_key(&world.primary_rows[idx].key));
+        let keys = world.sorted_twin_roles().map(|role| primary_key(&world.primary_rows[&role].key));
         let Ok(schema) = db.discover_table_schema(&world.primary_table) else { return };
         let rows = visible_rows.iter().map(|r| r.iter().cloned().map(SqlScalar::try_from).collect()).collect::<anyhow::Result<Vec<_>>>();
         let Ok(rows) = rows else { return };

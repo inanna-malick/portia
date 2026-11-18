@@ -25,7 +25,7 @@ use crate::procedural_sql::schema::{
 };
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
-    adapt_task_to_world, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState,
+    inhabited_tasks_for_room, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState,
     ReadSelectShape, SelfRepairKind, TwinChoice, WarmFollowupKind, WriteApprovalPolicy,
 };
 use crate::procedural_sql::tree::{
@@ -672,19 +672,7 @@ fn arb_lane_followup_for_parent(
                     .boxed(),
                 ));
             }
-            let parent_owned = parent_task.cloned();
-            Union::new_weighted(choices)
-                .prop_map(move |cand| {
-                    if parent_owned.as_ref() == Some(&cand) {
-                        BranchTaskKind::CommitDml {
-                            op: DmlOperationKind::Insert,
-                            approval: WriteApprovalPolicy::Approve,
-                        }
-                    } else {
-                        cand
-                    }
-                })
-                .boxed()
+            Union::new_weighted(choices).boxed()
         }
         CounterfactualLane::ReadOrCrossTableJoin => {
             let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> =
@@ -707,20 +695,7 @@ fn arb_lane_followup_for_parent(
                     .boxed(),
                 ));
             }
-            let parent_owned = parent_task.cloned();
-            Union::new_weighted(choices)
-                .prop_map(move |cand| {
-                    if parent_owned.as_ref() == Some(&cand) {
-                        if cand == BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit) {
-                            BranchTaskKind::ReadSelect(ReadSelectShape::Distinct)
-                        } else {
-                            BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit)
-                        }
-                    } else {
-                        cand
-                    }
-                })
-                .boxed()
+            Union::new_weighted(choices).boxed()
         }
         CounterfactualLane::GuardOrTwist if four_way_split => {
             let mut traps: Vec<AbstainTrapKind> = vec![
@@ -730,58 +705,10 @@ fn arb_lane_followup_for_parent(
             if has_two_tables {
                 traps.push(AbstainTrapKind::FkRestrictChildExists);
             }
-            let parent_owned = parent_task.cloned();
-            prop::sample::select(traps)
-                .prop_map(move |t| {
-                    let cand = BranchTaskKind::ConstraintOrMissingAbstain(t);
-                    if parent_owned.as_ref() == Some(&cand) {
-                        let alt = if t == AbstainTrapKind::MissingKeyZeroRows {
-                            AbstainTrapKind::CheckConstraintViolation
-                        } else {
-                            AbstainTrapKind::MissingKeyZeroRows
-                        };
-                        BranchTaskKind::ConstraintOrMissingAbstain(alt)
-                    } else {
-                        cand
-                    }
-                })
-                .boxed()
+            prop::sample::select(traps).prop_map(BranchTaskKind::ConstraintOrMissingAbstain).boxed()
         }
         CounterfactualLane::GuardOrTwist => {
-            let parent_owned = parent_task.cloned();
-            arb_guard_or_ask_for_act(act, world, session, allow_leaf_only)
-                .prop_map(move |cand| {
-                    if parent_owned.as_ref() == Some(&cand) {
-                        if act == NurseryAct::EarlyGame {
-                            if cand
-                                == BranchTaskKind::ConstraintOrMissingAbstain(
-                                    AbstainTrapKind::MissingKeyZeroRows,
-                                )
-                            {
-                                BranchTaskKind::ConstraintOrMissingAbstain(
-                                    AbstainTrapKind::CheckConstraintViolation,
-                                )
-                            } else {
-                                BranchTaskKind::ConstraintOrMissingAbstain(
-                                    AbstainTrapKind::MissingKeyZeroRows,
-                                )
-                            }
-                        } else if cand
-                            == BranchTaskKind::ClarifyAsk(
-                                ClarifyAskKind::AmbiguousTwinResolveUpdate(TwinChoice::First),
-                            )
-                        {
-                            BranchTaskKind::ConstraintOrMissingAbstain(
-                                AbstainTrapKind::CheckConstraintViolation,
-                            )
-                        } else {
-                            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(TwinChoice::First))
-                        }
-                    } else {
-                        cand
-                    }
-                })
-                .boxed()
+            arb_guard_or_ask_for_act(act, world, session, allow_leaf_only).boxed()
         }
         CounterfactualLane::ClarifyOrRepairOnly => {
             if act == NurseryAct::EarlyGame {
@@ -824,22 +751,7 @@ fn arb_lane_followup_for_parent(
                         .boxed(),
                     ));
                 }
-                let parent_owned = parent_task.cloned();
-                Union::new_weighted(choices)
-                    .prop_map(move |cand| {
-                        if parent_owned.as_ref() == Some(&cand) {
-                            if cand == BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) {
-                                BranchTaskKind::ClarifyAsk(
-                                    ClarifyAskKind::AmbiguousTwinResolveUpdate(TwinChoice::First),
-                                )
-                            } else {
-                                BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
-                            }
-                        } else {
-                            cand
-                        }
-                    })
-                    .boxed()
+                Union::new_weighted(choices).boxed()
             }
         }
     }
@@ -1138,6 +1050,7 @@ fn build_uniform_rose_blueprint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn arb_rose_from_blueprint(
     act: NurseryAct,
     world: &ProceduralSqlWorld,
@@ -1146,31 +1059,72 @@ fn arb_rose_from_blueprint(
     depth: usize,
     parent_task: Option<&BranchTaskKind>,
     blueprint: RoseBlueprint,
+    state: NodeWorldState,
+    occupied: Vec<String>,
 ) -> BoxedStrategy<EncounterRoseNode> {
     let allow_leaf_only = blueprint.children.is_empty();
     let task_strat = if let Some(task) = blueprint.required_task {
+        assert!(task.is_inhabited(world, session.access_mode, &state));
         Just(task).boxed()
-    } else if depth == 0 {
-        match root_stance_override {
-            Some(stance) => arb_task_for_stance(act, world, session, stance, allow_leaf_only),
-            None => arb_root_task_for_act(act, world, session, allow_leaf_only),
-        }
     } else {
-        match blueprint.lane {
-            Some(lane) => arb_lane_followup_for_parent(
-                act,
-                lane,
-                blueprint.four_way_split,
-                parent_task,
-                world,
-                session,
-                allow_leaf_only,
-            ),
-            None => arb_followup_for_parent(act, parent_task, world, session, allow_leaf_only),
-        }
+        let task_strat = if depth == 0 {
+            match root_stance_override {
+                Some(stance) => arb_task_for_stance(act, world, session, stance, allow_leaf_only),
+                None => arb_root_task_for_act(act, world, session, allow_leaf_only),
+            }
+        } else {
+            match blueprint.lane {
+                Some(lane) => arb_lane_followup_for_parent(
+                    act,
+                    lane,
+                    blueprint.four_way_split,
+                    parent_task,
+                    world,
+                    session,
+                    allow_leaf_only,
+                ),
+                None => arb_followup_for_parent(act, parent_task, world, session, allow_leaf_only),
+            }
+        };
+        let forbidden = occupied;
+        let access = session.access_mode;
+        let pool = inhabited_tasks_for_room(
+            world,
+            access,
+            &state,
+            [
+                BranchTaskKind::ReadSelect(ReadSelectShape::Point),
+                BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
+                BranchTaskKind::ReadSelect(ReadSelectShape::Distinct),
+                BranchTaskKind::ConstraintOrMissingAbstain(
+                    AbstainTrapKind::CheckConstraintViolation,
+                ),
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat),
+            ],
+        )
+        .into_iter()
+        .filter(|t| !forbidden.contains(&t.slug()))
+        .collect::<Vec<_>>();
+        let check_world = world.clone();
+        let check_state = state.clone();
+        prop::collection::vec(task_strat, 4)
+            .prop_flat_map(move |candidates| {
+                let eligible: Vec<_> =
+                    inhabited_tasks_for_room(&check_world, access, &check_state, candidates)
+                        .into_iter()
+                        .filter(|t| !forbidden.contains(&t.slug()))
+                        .collect();
+                prop::sample::select(if eligible.is_empty() {
+                    pool.clone()
+                } else {
+                    eligible
+                })
+            })
+            .boxed()
     };
-
     let turn_strat = arb_turn_intent_from_task_strat(act, world, session, depth, task_strat);
+    let world = world.clone();
+    let session = session.clone();
     if blueprint.children.is_empty() {
         return turn_strat
             .prop_map(|turn| EncounterRoseNode {
@@ -1179,29 +1133,43 @@ fn arb_rose_from_blueprint(
             })
             .boxed();
     }
-
-    let world_clone = world.clone();
-    let session_clone = session.clone();
-    let child_bps = blueprint.children;
     turn_strat
         .prop_flat_map(move |turn| {
-            let p_task = turn.task.clone();
-            let child_strats: Vec<BoxedStrategy<EncounterRoseNode>> = child_bps
-                .iter()
-                .cloned()
-                .map(|cbp| {
-                    arb_rose_from_blueprint(
-                        act,
-                        &world_clone,
-                        &session_clone,
-                        None,
-                        depth + 1,
-                        Some(&p_task),
-                        cbp,
-                    )
-                })
-                .collect();
-            child_strats.prop_map(move |children| EncounterRoseNode {
+            let post = crate::procedural_sql::synthesize_node_plan(&world, &session, &state, &turn)
+                .post_state;
+            let mut siblings = Just(Vec::<EncounterRoseNode>::new()).boxed();
+            for child in blueprint.children.clone() {
+                let (world, session, post, parent) = (
+                    world.clone(),
+                    session.clone(),
+                    post.clone(),
+                    turn.task.clone(),
+                );
+                siblings = siblings
+                    .prop_flat_map(move |previous| {
+                        let occupied = std::iter::once(parent.slug())
+                            .chain(previous.iter().map(|n| n.turn.task.slug()))
+                            .collect();
+                        arb_rose_from_blueprint(
+                            act,
+                            &world,
+                            &session,
+                            None,
+                            depth + 1,
+                            Some(&parent),
+                            child.clone(),
+                            post.clone(),
+                            occupied,
+                        )
+                        .prop_map(move |node| {
+                            let mut next = previous.clone();
+                            next.push(node);
+                            next
+                        })
+                    })
+                    .boxed();
+            }
+            siblings.prop_map(move |children| EncounterRoseNode {
                 turn: turn.clone(),
                 children,
             })
@@ -1228,7 +1196,7 @@ fn arb_session_from_blueprint(
                 root_stance_override,
                 0,
                 None,
-                blueprint.clone(),
+                blueprint.clone(), NodeWorldState::initial(&world_clone), Vec::new(),
             )
             .prop_map(move |root| EncounterSessionSpec {
                 session: s_clone.clone(),
@@ -1268,6 +1236,8 @@ pub fn arb_encounter_rose_tree(
             0,
             None,
             RoseBlueprint::leaf(None, false),
+            NodeWorldState::initial(world),
+            Vec::new(),
         );
     }
 
@@ -1285,6 +1255,8 @@ pub fn arb_encounter_rose_tree(
                 0,
                 None,
                 bp,
+                NodeWorldState::initial(&world_clone),
+                Vec::new(),
             )
         });
         if min_ch >= 1 {
@@ -1298,6 +1270,8 @@ pub fn arb_encounter_rose_tree(
             0,
             None,
             RoseBlueprint::leaf(None, false),
+            NodeWorldState::initial(world),
+            Vec::new(),
         );
         return prop_oneof![
             1 => leaf_tree,
@@ -1306,124 +1280,40 @@ pub fn arb_encounter_rose_tree(
         .boxed();
     }
 
-    // Deep `O(b^d)` (`max_depth = 4..=7`, e.g. `1,092`-node trees): `Strategy::prop_recursive`
-    // assigning each sibling slot `0..k` to its distinct `CounterfactualLane`!
-    let leaf_lanes: Vec<BoxedStrategy<EncounterRoseNode>> = lanes_for_width(bf)
-        .into_iter()
-        .map(|(lane, split4)| {
-            let task = arb_lane_followup_for_parent(
-                act, lane, split4, None, world, session, true,
-            );
-            arb_turn_intent_from_task_strat(act, world, session, 1, task)
-                .prop_map(|turn| EncounterRoseNode {
-                    turn,
-                    children: Vec::new(),
-                })
-                .boxed()
-        })
-        .collect();
-    let base_leaf = Union::new(leaf_lanes).boxed();
-
-    let world_rec = world.clone();
-    let session_rec = session.clone();
-    let rec_levels = (clamped_depth - 2) as u32;
-    let sub_desired = desired_size.max(8) as u32;
-    let sub_tree = base_leaf
-        .prop_recursive(rec_levels, sub_desired, bf as u32, move |child_strat| {
-            let internal_task =
-                arb_followup_for_parent(act, None, &world_rec, &session_rec, false);
-            let internal_turn =
-                arb_turn_intent_from_task_strat(act, &world_rec, &session_rec, 1, internal_task);
-            let w_inner = world_rec.clone();
-            let s_inner = session_rec.clone();
-            (
-                internal_turn,
-                prop::collection::vec(child_strat, min_ch.max(1)..=bf),
-            )
-                .prop_flat_map(move |(turn, children)| {
-                    let slot_lanes = lanes_for_width(children.len());
-                    let p_task = turn.task.clone();
-                    let lane_turns: Vec<BoxedStrategy<TurnIntentSpec>> = slot_lanes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, (lane, split4))| {
-                            let is_leaf = children[idx].children.is_empty();
-                            let t_strat = arb_lane_followup_for_parent(
-                                act,
-                                lane,
-                                split4,
-                                Some(&p_task),
-                                &w_inner,
-                                &s_inner,
-                                is_leaf,
-                            );
-                            arb_turn_intent_from_task_strat(act, &w_inner, &s_inner, 1, t_strat)
-                        })
-                        .collect();
-                    lane_turns.prop_map(move |retagged_turns| {
-                        let updated_children = children
-                            .iter()
-                            .zip(retagged_turns)
-                            .map(|(ch, new_turn)| EncounterRoseNode {
-                                turn: new_turn,
-                                children: ch.children.clone(),
-                            })
-                            .collect();
-                        EncounterRoseNode {
-                            turn: turn.clone(),
-                            children: updated_children,
-                        }
-                    })
-                })
-        })
-        .boxed();
-
-    let root_expandable_task = match root_stance_override {
-        Some(stance) => arb_task_for_stance(act, world, session, stance, false),
-        None => arb_root_task_for_act(act, world, session, false),
+    // Draw a shrinkable shape first, then inhabit its rooms top-down against
+    // the actual post-state of each parent.
+    let fork = move |mut children: Vec<RoseBlueprint>| {
+        let lanes = lanes_for_width(children.len());
+        for (child, (lane, split)) in children.iter_mut().zip(lanes) {
+            child.lane = Some(lane);
+            child.four_way_split = split;
+        }
+        RoseBlueprint {
+            children,
+            ..RoseBlueprint::leaf(None, false)
+        }
     };
-    let root_expandable_turn =
-        arb_turn_intent_from_task_strat(act, world, session, 0, root_expandable_task);
-    let w_root = world.clone();
-    let s_root = session.clone();
-    (
-        root_expandable_turn,
-        prop::collection::vec(sub_tree, min_ch.max(1)..=bf),
-    )
-        .prop_flat_map(move |(root_turn, children)| {
-            let slot_lanes = lanes_for_width(children.len());
-            let p_task = root_turn.task.clone();
-            let lane_turns: Vec<BoxedStrategy<TurnIntentSpec>> = slot_lanes
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (lane, split4))| {
-                    let is_leaf = children[idx].children.is_empty();
-                    let t_strat = arb_lane_followup_for_parent(
-                        act,
-                        lane,
-                        split4,
-                        Some(&p_task),
-                        &w_root,
-                        &s_root,
-                        is_leaf,
-                    );
-                    arb_turn_intent_from_task_strat(act, &w_root, &s_root, 1, t_strat)
-                })
-                .collect();
-            lane_turns.prop_map(move |retagged_turns| {
-                let updated_children = children
-                    .iter()
-                    .zip(retagged_turns)
-                    .map(|(ch, new_turn)| EncounterRoseNode {
-                        turn: new_turn,
-                        children: ch.children.clone(),
-                    })
-                    .collect();
-                EncounterRoseNode {
-                    turn: root_turn.clone(),
-                    children: updated_children,
-                }
-            })
+    let subtree = Just(RoseBlueprint::leaf(None, false)).prop_recursive(
+        (clamped_depth - 2) as u32,
+        desired_size.max(8) as u32,
+        bf as u32,
+        move |sub| prop::collection::vec(sub, min_ch.max(1)..=bf).prop_map(fork),
+    );
+    let world = world.clone();
+    let session = session.clone();
+    prop::collection::vec(subtree, min_ch.max(1)..=bf)
+        .prop_flat_map(move |children| {
+            arb_rose_from_blueprint(
+                act,
+                &world,
+                &session,
+                root_stance_override,
+                0,
+                None,
+                fork(children),
+                NodeWorldState::initial(&world),
+                Vec::new(),
+            )
         })
         .boxed()
 }
@@ -1807,122 +1697,6 @@ pub fn arb_act_eval_tree(
         .boxed()
 }
 
-fn normalize_task_for_depth(
-    depth: usize,
-    parent_task: Option<&BranchTaskKind>,
-    task: BranchTaskKind,
-) -> BranchTaskKind {
-    if depth == 0 {
-        match task {
-            BranchTaskKind::WarmFollowup(
-                WarmFollowupKind::AnaphoricUpdate | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
-            ) => BranchTaskKind::CommitDml {
-                op: DmlOperationKind::SingleKeyUpdate,
-                approval: WriteApprovalPolicy::Approve,
-            },
-            BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable) => {
-                BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup)
-            }
-            BranchTaskKind::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead) => {
-                BranchTaskKind::ReadSelect(ReadSelectShape::Point)
-            }
-            BranchTaskKind::WarmFollowup(
-                WarmFollowupKind::PostVetoApprovedDelete
-                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup,
-            ) => BranchTaskKind::CommitDml {
-                op: DmlOperationKind::UnreferencedDelete,
-                approval: WriteApprovalPolicy::Approve,
-            },
-            other => other,
-        }
-    } else {
-        let parent_blocked_fk = matches!(
-            parent_task,
-            Some(BranchTaskKind::ConstraintOrMissingAbstain(
-                AbstainTrapKind::FkRestrictChildExists
-            ))
-        );
-        if parent_blocked_fk
-            && matches!(
-                task,
-                BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-            )
-        {
-            BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete)
-        } else {
-            task
-        }
-    }
-}
-
-/// Distinct continuations are a property of the realized room. State and permissions
-/// can collapse several otherwise distinct requested tasks onto a single operation.
-fn distinct_continuation(
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    entry: &SessionQueueEntry<'_>,
-    nodes: &[ScenarioBranchNode],
-    requested: BranchTaskKind,
-) -> BranchTaskKind {
-    let adapt = |task| adapt_task_to_world(world, session.access_mode, &entry.entering_state, task);
-    let actual = adapt(requested);
-    let Some(parent_id) = entry.parent_id else {
-        return actual;
-    };
-    // Both breadth-first traversals enqueue siblings consecutively in branch-slot order.
-    let siblings = &nodes[nodes.len() - entry.slot..];
-    let fresh = |task: &BranchTaskKind| {
-        let slug = task.slug();
-        nodes[parent_id].task_kind.slug() != slug
-            && !siblings.iter().any(|n| n.task_kind.slug() == slug)
-    };
-    if fresh(&actual) {
-        return actual;
-    }
-    let same_lane = match actual {
-        BranchTaskKind::ConstraintOrMissingAbstain(_) => Some(
-            BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
-        ),
-        BranchTaskKind::CommitDml { .. } => Some(BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            approval: WriteApprovalPolicy::Approve,
-        }),
-        _ => None,
-    };
-    same_lane
-        .into_iter()
-        .chain(
-            [
-                ReadSelectShape::Point,
-                ReadSelectShape::OrderLimit,
-                ReadSelectShape::Distinct,
-                ReadSelectShape::GroupByHaving,
-                ReadSelectShape::LeftJoinZeroCount,
-                ReadSelectShape::TwoHopLookup,
-            ]
-            .into_iter()
-            .map(BranchTaskKind::ReadSelect),
-        )
-        .chain([
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat),
-            BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation),
-        ])
-        .map(adapt)
-        .find(fresh)
-        .expect("four-way forks have at most four occupied parent/sibling roles")
-}
-
-fn sanitize_session_for_turn_zero(session: &SessionEnvelope, root_task: &BranchTaskKind) -> SessionEnvelope {
-    let mut out = session.clone();
-    if matches!(
-        root_task,
-        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
-    ) {
-        out.access_mode = SessionAccessMode::ReadOnly;
-    }
-    out
-}
-
 fn reconcile_turn_hazards(
     ctx: &TurnHazardContext<'_>,
     floor_relics: &[FloorRelic],
@@ -1995,7 +1769,6 @@ fn reconcile_turn_hazards(
 
 struct SessionQueueEntry<'a> {
     parent_id: Option<usize>,
-    parent_task: Option<BranchTaskKind>,
     session: SessionEnvelope,
     depth: usize,
     slot: usize,
@@ -2028,17 +1801,8 @@ pub(crate) fn materialize_session_forest_on_world(
             if nodes.len() >= max_total_nodes {
                 break;
             }
-            let normalized_task = normalize_task_for_depth(
-                entry.depth,
-                entry.parent_task.as_ref(),
-                entry.rose.turn.task.clone(),
-            );
-            let session = if entry.depth == 0 {
-                sanitize_session_for_turn_zero(&entry.session, &normalized_task)
-            } else {
-                entry.session.clone()
-            };
-            let normalized_task = distinct_continuation(&world, &session, &entry, nodes, normalized_task);
+            let session = entry.session.clone();
+            let normalized_task = entry.rose.turn.task.clone();
             let active_floor_relics: Vec<FloorRelic> = world
                 .spec
                 .floor_relics
@@ -2101,7 +1865,6 @@ pub(crate) fn materialize_session_forest_on_world(
                 for (child_slot, child_rose) in entry.rose.children.iter().enumerate() {
                     queue.push_back(SessionQueueEntry {
                         parent_id: Some(nid),
-                        parent_task: Some(actual_task.clone()),
                         session: session.clone(),
                         depth: entry.depth + 1,
                         slot: child_slot,
@@ -2121,7 +1884,6 @@ pub(crate) fn materialize_session_forest_on_world(
                 }
                 queue.push_back(SessionQueueEntry {
                     parent_id: None,
-                    parent_task: None,
                     session: sess_spec.session.clone(),
                     depth: 0,
                     slot,
@@ -2135,7 +1897,6 @@ pub(crate) fn materialize_session_forest_on_world(
             for (slot, sess_spec) in sessions.iter().enumerate() {
                 queue.push_back(SessionQueueEntry {
                     parent_id: None,
-                    parent_task: None,
                     session: sess_spec.session.clone(),
                     depth: 0,
                     slot,

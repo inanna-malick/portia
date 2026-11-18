@@ -23,6 +23,17 @@ pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
     });
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
 
+    let starters = [" Ins", " Check", " I"];
+    let tok = json!({
+        "version":"1.0", "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":true},
+        "added_tokens": starters.iter().chain([&"<eos>"]).enumerate().map(|(i,text)| json!({
+            "id":i+1, "content":text, "single_word":false,"lstrip":false,"rstrip":false,
+            "normalized":false,"special": *text=="<eos>"
+        })).collect::<Vec<_>>(),
+        "model":{"type":"BPE","vocab":{"x":0},"merges":[]}
+    });
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+
     let mut emb = vec![0.0_f64; vocab * d];
     for r in 0..vocab {
         emb[r * d + 79] = 1.0;
@@ -154,39 +165,45 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
 
     for tree in &trees {
         for node in &tree.nodes {
-            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
-                .expect("procedural calibration lineage must replay");
-            let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
-                .reference_steps
-                .iter()
-                .filter_map(|s| match s.harvest_role {
-                    StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
-                    _ => None,
-                })
-                .collect();
-            let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
-            for ((rule_a, prefix_wire), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
-                .iter()
-                .zip(harvested_payloads)
-            {
-                assert_eq!(rule_a, &rule_b);
-                let rule_idx = EpistemicRuleTag::ALL
+            for (variant, steps) in crate::nursery_cmd::oracle_capture::procedural::calibration_trajectories(&tree.world, node) {
+                let mut branch = tree.clone();
+                branch.nodes[node.node_id()].reference_steps = steps.into_owned();
+                let node = &branch.nodes[node.node_id()];
+                let receipt = replay_lineage_on_live_driver(&branch, node.node_id())
+                    .expect("procedural calibration lineage must replay");
+                let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
+                    .reference_steps
                     .iter()
-                    .position(|r| r == rule_a)
-                    .expect("known rule");
-                let verb_dim = if rule_a.expected_mode() == Mode::Write {
-                    classify_dml_verb_dim(payload)
-                } else {
-                    76
-                };
-                let key = normalize_plan_lines_in_wire(prefix_wire);
-                if let Some(&existing) = route_map.get(&key) {
-                    assert_eq!(
-                        existing[0], rule_idx,
-                        "distinct OracleRules collided on normalized prefix wire"
-                    );
+                    .filter_map(|s| match s.harvest_role {
+                        StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
+                        _ => None,
+                    })
+                    .collect();
+                let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
+                for ((rule_a, prefix_wire), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+                    .iter()
+                    .zip(harvested_payloads)
+                {
+                    assert_eq!(rule_a, &rule_b);
+                    if !variant.captures_router(*rule_a) { continue; }
+                    let rule_idx = EpistemicRuleTag::ALL
+                        .iter()
+                        .position(|r| r == rule_a)
+                        .expect("known rule");
+                    let verb_dim = if rule_a.expected_mode() == Mode::Write {
+                        classify_dml_verb_dim(payload)
+                    } else {
+                        76
+                    };
+                    let key = normalize_plan_lines_in_wire(prefix_wire);
+                    if let Some(&existing) = route_map.get(&key) {
+                        assert_eq!(
+                            existing[0], rule_idx,
+                            "distinct OracleRules collided on normalized prefix wire"
+                        );
+                    }
+                    route_map.insert(key, [rule_idx, verb_dim]);
                 }
-                route_map.insert(key, [rule_idx, verb_dim]);
             }
         }
     }

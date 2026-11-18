@@ -51,7 +51,7 @@ pub(super) fn diagnostic(world:&ProceduralSqlWorld,node:&ScenarioBranchNode,db:&
             let blocking=query_sqlite_relation(db,probe)?;
             (table.as_str(),blocking.rows,vec![])
         }
-        AbstainTrapKind::ReadOnlySessionMutation|AbstainTrapKind::CheckConstraintViolation=>(world.primary_table.as_str(),vec![primary_key(&world.primary_rows[1].key)],vec![world.metric_col.clone()]),
+        AbstainTrapKind::ReadOnlySessionMutation|AbstainTrapKind::CheckConstraintViolation=>(world.primary_table.as_str(),vec![primary_key(&world.primary_rows[&crate::procedural_sql::PrimaryEntityRole::BaselineBeta].key)],vec![world.metric_col.clone()]),
     };
     for read in reads{
         let report=witnesses(db,table,&keys,&cols,read)?;
