@@ -12,7 +12,7 @@ pub use replay::{
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{
     CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PrefillSegmentKind,
@@ -34,6 +34,9 @@ pub const MAX_WIRE_CELL_CHARS: usize = 512;
 pub struct ObservationWireChunk(LotlNormalizedWireChunk);
 
 impl ObservationWireChunk {
+    const OPEN: &'static str = "<|im_start|>user\n<tool_response>\n";
+    const CLOSE: &'static str = "\n</tool_response><|im_end|>\n";
+
     #[must_use]
     pub const fn from_normalized(chunk: LotlNormalizedWireChunk) -> Self {
         Self(chunk)
@@ -43,8 +46,17 @@ impl ObservationWireChunk {
     #[must_use]
     pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {
         let safe_json = escape_json_angle_brackets_for_wire(obs_json);
-        let raw = format!("<|im_start|>user\n<tool_response>\n{safe_json}\n</tool_response><|im_end|>\n");
+        let raw = format!("{}{safe_json}{}", Self::OPEN, Self::CLOSE);
         Self(LotlNormalizedWireChunk::normalize(&raw, Some(mode)))
+    }
+
+    /// Decode exactly one recorded public observation, including its original wire bounds.
+    pub fn decode_tool_response<'wire, T: Deserialize<'wire>>(wire: &'wire str) -> Result<T> {
+        let json = wire
+            .strip_prefix(Self::OPEN)
+            .and_then(|body| body.strip_suffix(Self::CLOSE))
+            .context("expected a complete tool-response envelope")?;
+        Ok(serde_json::from_str(json)?)
     }
 
     #[must_use]

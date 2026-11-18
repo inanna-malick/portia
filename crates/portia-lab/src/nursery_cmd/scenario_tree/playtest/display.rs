@@ -7,13 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub(super) fn visible_observation(wire: &str) -> Result<Map<String, Value>> {
-    let (_, body) = wire
-        .split_once("<tool_response>\n")
-        .context("missing recorded observation")?;
-    let (json, _) = body
-        .split_once("\n</tool_response>")
-        .context("incomplete recorded observation")?;
-    Ok(serde_json::from_str(json)?)
+    portia_runtime::ObservationWireChunk::decode_tool_response(wire)
 }
 
 // Match only complete metadata shapes so that a new or extended probe retains every field.
