@@ -142,7 +142,7 @@ fn open_rehydrated_driver_and_cycles(
                     .ok_or_else(|| anyhow::anyhow!("missing recorded interrupt"))
             })
         };
-        clarification.observe(world, node, &driver, &t.payload, &obs);
+        clarification.observe(world, node, &driver, &t.payload, &obs)?;
         if t.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
             cycles.allow_post_write_verification_reads();
         }

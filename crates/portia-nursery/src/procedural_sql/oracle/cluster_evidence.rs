@@ -71,25 +71,22 @@ impl CandidateCluster {
         db: &SqlxMultiDbBackend,
         sql: &str,
         visible_rows: &[Vec<serde_json::Value>],
-    ) {
+    ) -> anyhow::Result<()> {
         if visible_rows.is_empty() || self.distinguished() {
-            return;
+            return Ok(());
         }
         let keys: Vec<_> = self
             .observations
             .keys()
             .map(|id| primary_key(&world.primary_rows[id].key))
             .collect();
-        let Ok(schema) = db.discover_table_schema(&world.primary_table) else {
-            return;
-        };
+        let schema = db.discover_table_schema(&world.primary_table)?;
         let rows = visible_rows
             .iter()
             .map(|r| r.iter().cloned().map(SqlScalar::try_from).collect())
-            .collect::<anyhow::Result<Vec<_>>>();
-        let Ok(rows) = rows else { return };
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let sql = portia_sql::session::strip_markdown_code_fence(sql);
-        let Ok(report) = inspect_row_provenance_with_handles(
+        let report = inspect_row_provenance_with_handles(
             db,
             &schema,
             sql,
@@ -97,19 +94,16 @@ impl CandidateCluster {
             &keys,
             std::slice::from_ref(&world.group_col),
             std::slice::from_ref(&world.handle_col),
-        ) else {
-            return;
-        };
+        )?;
         // A directory of unrelated people sharing these group labels does not identify
         // the candidates. Without their handle, the query must isolate the candidates.
         if !report.surfaced.is_empty()
             && !report
                 .projected_columns
                 .contains(&world.handle_col.to_ascii_lowercase())
-            && !candidate_removal_matches(db, &schema, &keys, sql, CandidateRemovalEffect::Empty)
-                .unwrap_or(false)
+            && !candidate_removal_matches(db, &schema, &keys, sql, CandidateRemovalEffect::Empty)?
         {
-            return;
+            return Ok(());
         }
         if report.multiplicity_counted {
             self.multiplicity = Multiplicity::Counted;
@@ -119,5 +113,6 @@ impl CandidateCluster {
                 *level = (*level).max(observed);
             }
         }
+        Ok(())
     }
 }

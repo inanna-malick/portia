@@ -24,7 +24,7 @@ pub(super) fn candidates(
                         .iter()
                         .map(|r| r.iter().map(SqlScalar::to_wire_value).collect())
                         .collect::<Vec<_>>();
-                    evidence.observe(world, db, sql, &rows)
+                    evidence.observe(world, db, sql, &rows)?;
                 }
             }
             ObservedTurnStep::Ask { resolution, .. } => {
@@ -60,6 +60,42 @@ fn witnesses(
         .map_err(|e| F::Evaluation(e.to_string()))?;
     inspect_row_provenance(db, &schema, read.1, &read.2.rows, keys, columns)
         .map_err(|e| F::Evaluation(e.to_string()))
+}
+
+/// A point answer must observe every projected physical field of the selected row.
+/// Separate narrow queries can accumulate fields; each witness comes from the wire-visible page.
+pub(super) fn keyed_result(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    reference: &str,
+    reads: &[ReadEvidence<'_>],
+) -> Check {
+    let table = &world.primary_table;
+    let origins = portia_sql::projected_origins(db, reference, table)
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    let needed: BTreeSet<_> = origins.iter().flatten().map(|column| column.to_ascii_lowercase()).collect();
+    if needed.is_empty() {
+        return Ok(OracleCheck::default());
+    }
+    let expanded = portia_sql::with_context_columns(db, reference, Some(table), &world.pk.names())
+        .ok_or_else(|| F::Evaluation("could not resolve the source record for a keyed result".into()))?;
+    let relation = query_wire_relation(db, &expanded)?;
+    let schema = db.discover_table_schema(table).map_err(|e| F::Evaluation(e.to_string()))?;
+    for row in &relation.rows {
+        let key = row[origins.len()..].to_vec();
+        let mut missing = needed.clone();
+        for (_, query, visible) in reads {
+            let fields: Vec<_> = missing.iter().cloned().collect();
+            let report = inspect_row_provenance(db, &schema, query, &visible.rows, std::slice::from_ref(&key), &fields)
+                .map_err(|e| F::Evaluation(e.to_string()))?;
+            if report.surfaced.contains_key(&key) {
+                missing.retain(|field| !report.projected_columns.contains(field));
+                if missing.is_empty() { break; }
+            }
+        }
+        if !missing.is_empty() { return Err(F::UngroundedReadRows); }
+    }
+    Ok(OracleCheck::default())
 }
 
 pub(super) fn owner(
