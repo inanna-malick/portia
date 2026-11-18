@@ -208,7 +208,10 @@ impl PrimaryKeyColumns {
                 sql_str(k1),
                 sql_ident(k2_col, quoting),
             ),
-            _ => unreachable!("PrimaryKeyColumns and PrimaryKeyValue match by WorldSpec"),
+            (Self::Single { .. }, PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. })
+            | (Self::TextSlug { .. }, PrimaryKeyValue::Single(_) | PrimaryKeyValue::Composite { .. })
+            | (Self::CompositeWithoutRowid { .. }, PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_)) =>
+                unreachable!("PrimaryKeyColumns and PrimaryKeyValue match by WorldSpec"),
         }
     }
 

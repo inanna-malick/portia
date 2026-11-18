@@ -149,6 +149,40 @@ fn multiset_diff(left: &[Vec<SqlScalar>], right: &[Vec<SqlScalar>]) -> Vec<Vec<S
     out
 }
 
+impl crate::procedural_sql::WorldIdentifierInventory {
+    /// Read physical names and text values, including columns projected by SQLite views.
+    pub fn extend_from_sqlite(&mut self, db: &SqlxMultiDbBackend) -> Result<()> {
+        let pool = sqlite_pool(db)?;
+        let relations: Vec<String> = db.block_on(sqlx::query_scalar(
+            "SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetch_all(pool))?;
+        for name in relations {
+            self.tables_lower.insert(name.to_ascii_lowercase());
+            let relation = query_sqlite_relation(db, &format!("SELECT * FROM {}", crate::procedural_sql::qi(&name)))?;
+            self.columns_lower.extend(relation.columns.iter().map(|name| name.to_ascii_lowercase()));
+            for value in relation.rows.into_iter().flatten() {
+                if let SqlScalar::Text(text) = value {
+                    self.slugs_lower.insert(text.to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Union the materialized identifiers and text values of all SQLite files in a corpus.
+    pub fn from_sqlite_directory(path: &Path) -> Result<Self> {
+        let mut inventory = Self::default();
+        for entry in std::fs::read_dir(path)? {
+            let file = entry?.path();
+            if file.extension().is_some_and(|ext| ext == "sqlite") {
+                let db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.clone()), true)?;
+                inventory.extend_from_sqlite(&db).with_context(|| format!("read inventory of {file:?}"))?;
+            }
+        }
+        Ok(inventory)
+    }
+}
+
 impl TypedDbSnapshot {
     pub fn capture(conn: &SqlxMultiDbBackend) -> Result<Self> {
         let pool = sqlite_pool(conn)?;

@@ -113,7 +113,11 @@ fn world_spec_with_layout(
                     needle_depth: depth,
                     identifier_swarm_collision: swarm,
                     collision_locus: locus,
-                    schema_graph_topology: tables,
+                    schema_graph_topology: if act == NurseryAct::EarlyGame && shape == RelationalTopology::SingleEntity {
+                        1
+                    } else {
+                        tables
+                    },
                     fk_chain_depth: shape.min_tables(),
                     column_width_arity: columns,
                     deprecated_decoy_columns: decoys,

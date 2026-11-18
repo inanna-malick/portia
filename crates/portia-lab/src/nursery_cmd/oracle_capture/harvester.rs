@@ -22,7 +22,7 @@ pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<
     match mode {
         Mode::Result => { portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?; }
         Mode::Abstain => validate_terminal_prose(payload)?,
-        _ => {}
+        Mode::Probe | Mode::Read | Mode::Ask | Mode::Write => {}
     }
     Ok(())
 }

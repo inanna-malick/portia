@@ -44,7 +44,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     let counted = world.drift_counted_value();
     let rev_delta = match approval {
         WriteApprovalPolicy::Revise { delta, .. } => *delta,
-        _ => 0,
+        WriteApprovalPolicy::Approve | WriteApprovalPolicy::Veto => 0,
     };
     let final_val = (counted + rev_delta).max(1);
 

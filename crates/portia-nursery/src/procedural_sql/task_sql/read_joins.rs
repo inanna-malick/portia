@@ -321,7 +321,9 @@ pub(super) fn render_localized_read(
                     (None, Some(o)) => format!("For rows in {tbl}, return {proj}, {o}."),
                     (None, None) => format!("For rows in {tbl}, return {proj}."),
                 },
-                _ => format!("Return {proj} from {tbl}{tail}."),
+                EnglishPromptOpening::Return | EnglishPromptOpening::Join | EnglishPromptOpening::Reconcile
+                | EnglishPromptOpening::Update | EnglishPromptOpening::Insert | EnglishPromptOpening::DeleteOrAbstain =>
+                    format!("Return {proj} from {tbl}{tail}."),
             }
         }
         ScenarioLanguage::Chinese => match (filter, order) {

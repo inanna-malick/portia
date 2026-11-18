@@ -50,47 +50,10 @@ fn query_sqlite_cells(conn: &SqlxMultiDbBackend, sql: &str) -> anyhow::Result<Ve
 fn load_examples_sqlite_inventory() -> WorldIdentifierInventory {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let examples_dir = manifest_dir.join("../../examples");
-    let mut inv = WorldIdentifierInventory::default();
-    let mut sqlite_files = 0usize;
-
-    for entry in std::fs::read_dir(&examples_dir).expect("read ../../examples directory") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|s| s.to_str()) != Some("sqlite") {
-            continue;
-        }
-        sqlite_files += 1;
-        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.clone()), true)
-            .unwrap_or_else(|e| panic!("open {path:?}: {e}"));
-        let tables = query_sqlite_cells(
-            &conn,
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%';",
-        )
-        .expect("list example tables");
-        for row in tables {
-            let tbl = &row[0];
-            inv.tables_lower.insert(tbl.to_ascii_lowercase());
-            let escaped = tbl.replace('"', "\"\"");
-            for col_row in
-                query_sqlite_cells(&conn, &format!("PRAGMA table_info(\"{escaped}\");"))
-                    .expect("pragma table_info")
-            {
-                inv.columns_lower.insert(col_row[1].to_ascii_lowercase());
-            }
-            for data_row in query_sqlite_cells(&conn, &format!("SELECT * FROM \"{escaped}\";"))
-                .expect("select example rows")
-            {
-                for cell in data_row {
-                    if cell != "NULL" {
-                        inv.slugs_lower.insert(cell.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        sqlite_files >= 6,
-        "expected >= 6 examples/*.sqlite files, found {sqlite_files}"
-    );
+    let sqlite_files = std::fs::read_dir(&examples_dir).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sqlite")).count();
+    assert!(sqlite_files >= 6, "expected six or more SQLite examples");
+    let inv = WorldIdentifierInventory::from_sqlite_directory(&examples_dir).expect("materialized example inventory");
     assert!(
         inv.all_identifiers_lower().len() >= 250,
         "expected rich identifier inventory from examples/*.sqlite"

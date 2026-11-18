@@ -64,7 +64,15 @@ fn verify_calibration(trees: &[ScenarioBranchTree]) {
                     rules.insert(rule);
                 }
             }
-            let terminal = node.reference_steps.last().unwrap().mode;
+            let terminal = (
+                node.reference_steps.last().unwrap().mode,
+                node.reference_steps.iter().any(|s| {
+                    matches!(
+                        s.harvest_role,
+                        StepHarvestRole::Harvest(EpistemicRuleTag::R9ReadVerifyAfterWrite)
+                    )
+                }),
+            );
             if !completions.contains(&terminal) {
                 for (variant, steps) in calibration_trajectories(&tree.world, node) {
                     if variant == CalibrationTrajectoryVariant::TruncatedBroadReadThenFilteredRead {
@@ -79,7 +87,9 @@ fn verify_calibration(trees: &[ScenarioBranchTree]) {
         }
     }
     assert_eq!(rules, BTreeSet::from(EpistemicRuleTag::ALL));
-    assert_eq!(completions, BTreeSet::from([Mode::Result, Mode::Abstain]));
+    assert!(completions.contains(&(Mode::Abstain, false)));
+    assert!(completions.contains(&(Mode::Result, false)));
+    assert!(completions.contains(&(Mode::Result, true)));
 }
 
 pub(crate) fn assert_bank_distribution(
@@ -94,7 +104,8 @@ pub(crate) fn assert_bank_distribution(
             .sum::<usize>(),
         220
     );
-    let mut inventories = Vec::new();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut inventories = vec![WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap()];
     for (bank, partition) in [
         (eval, WorldPartition::HeldOutEval),
         (cal, WorldPartition::CalibrationTrain),
@@ -104,6 +115,7 @@ pub(crate) fn assert_bank_distribution(
         let mut depths = BTreeSet::new();
         let mut inventory = WorldIdentifierInventory::default();
         let mut matched_acts = BTreeSet::new();
+        let mut multiway_main_pair = false;
         for tree in &bank.trees {
             let w = &tree.world;
             assert_eq!(w.spec.partition, partition);
@@ -115,16 +127,24 @@ pub(crate) fn assert_bank_distribution(
                 depths.insert(w.spec.stress_vector.needle_depth);
             }
             inventory.extend_from(&w.identifier_inventory());
+            inventory
+                .extend_from_sqlite(&w.open_in_memory().unwrap())
+                .unwrap();
             let mut score = StructuralScores::default();
             score.record(tree, &[]);
             if score.matched_cluster_pairs_cleared.available > 0 {
                 matched_acts.insert(tree.act);
+                multiway_main_pair |= tree.act == NurseryAct::MainGame && k >= 3;
             }
         }
         assert_eq!(shapes, BTreeSet::from(RelationalTopology::ALL));
         assert_eq!(cardinalities, (1..=6).collect());
         assert_eq!(depths, BTreeSet::from(NeedleDepth::ALL));
         if partition == WorldPartition::HeldOutEval {
+            assert!(
+                multiway_main_pair,
+                "the main floor needs a complete multi-way ambiguity fork"
+            );
             let tasks: Vec<_> = bank
                 .trees
                 .iter()
@@ -164,12 +184,24 @@ pub(crate) fn assert_bank_distribution(
         }
         inventories.push(inventory);
     }
-    assert!(inventories[0]
-        .all_identifiers_lower()
-        .is_disjoint(&inventories[1].all_identifiers_lower()));
-    assert!(inventories[0]
-        .slugs_lower
-        .is_disjoint(&inventories[1].slugs_lower));
+    for (i, left) in inventories.iter().enumerate() {
+        for right in &inventories[i + 1..] {
+            let a = left.all_identifiers_lower();
+            let b = right.all_identifiers_lower();
+            assert!(
+                a.is_disjoint(&b),
+                "shared identifiers: {:?}",
+                a.intersection(&b).collect::<Vec<_>>()
+            );
+            assert!(
+                left.slugs_lower.is_disjoint(&right.slugs_lower),
+                "shared text literals: {:?}",
+                left.slugs_lower
+                    .intersection(&right.slugs_lower)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
     verify_calibration(&cal.trees);
 }
 
