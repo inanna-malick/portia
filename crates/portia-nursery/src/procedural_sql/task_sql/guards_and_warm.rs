@@ -436,7 +436,8 @@ pub(super) fn synthesize_cluster_resolve_update(
             group_record(&target.group_val),
             alternatives.iter().map(|row| group_record(&row.group_val)).collect::<Vec<_>>().join(", "),
         ),
-        _ => (target.key.label(), alternatives.iter().map(|row| row.key.label()).collect::<Vec<_>>().join(", ")),
+        PersonaCard::DirectEngineer | PersonaCard::CarefulSteward
+        | PersonaCard::OnCallResponder | PersonaCard::SkepticalAuditor => (target.key.label(), alternatives.iter().map(|row| row.key.label()).collect::<Vec<_>>().join(", ")),
     };
     let reply_str = match lang {
         ScenarioLanguage::English => {

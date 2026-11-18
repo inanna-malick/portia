@@ -84,6 +84,21 @@ pub struct WorldCatalog {
 }
 
 impl WorldCatalog {
+    /// Relation, projected key and foreign key for checking references before deleting a primary row.
+    pub(crate) fn primary_referrer(&self) -> Option<(&str, &str, &PrimaryKeyColumns)> {
+        match &self.graph {
+            SchemaGraphSpec::SingleEntity => None,
+            SchemaGraphSpec::ParentChildOneToMany(child) | SchemaGraphSpec::BaseTablesWithSummaryView(child) =>
+                Some((&child.table_name, &child.pk_col, &child.fk_cols)),
+            SchemaGraphSpec::ThreeTableHierarchy(star) =>
+                Some((&star.mid_table, &star.mid_pk_col, &star.mid_fk_cols)),
+            SchemaGraphSpec::ManyToManyJunction(junction) =>
+                Some((&junction.link_table, &junction.right_fk_col, &junction.left_fk_cols)),
+            SchemaGraphSpec::SoftDeleteAndAuditTrail(audit) =>
+                Some((&audit.audit_table, &audit.event_pk_col, &audit.owner_fk_cols)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         spec: &ProceduralWorldSpec,

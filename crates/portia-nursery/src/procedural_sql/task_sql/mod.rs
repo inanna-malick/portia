@@ -800,10 +800,8 @@ fn required_tables_for_task(
                 } else {
                     vec![pt, st.mid_table.clone()]
                 }
-            } else if let Some(ch) = world.child_schema() {
-                vec![pt, ch.table_name.clone()]
             } else {
-                vec![pt]
+                std::iter::once(pt).chain(world.catalog.primary_referrer().map(|(table, _, _)| table.to_owned())).collect()
             }
         }
         BranchTaskKind::CommitDml {
@@ -818,7 +816,18 @@ fn required_tables_for_task(
                 vec![pt]
             }
         }
-        _ => vec![pt],
+        BranchTaskKind::ReadSelect(ReadSelectShape::Point | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::NullableCoalesce | ReadSelectShape::IsNull | ReadSelectShape::EmptySubgroupCoalesce
+            | ReadSelectShape::NegativeRealThresholdOrder | ReadSelectShape::QuotedSpacedExpr
+            | ReadSelectShape::OrderLimit | ReadSelectShape::Distinct | ReadSelectShape::ActiveGroupMembers)
+        | BranchTaskKind::CommitDml { op: DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+            | DmlOperationKind::NullDriftDelete | DmlOperationKind::UpdateActiveGroup, .. }
+        | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows
+            | AbstainTrapKind::CheckConstraintViolation | AbstainTrapKind::ReadOnlySessionMutation)
+        | BranchTaskKind::ClarifyAsk(_) | BranchTaskKind::SqlErrorSelfRepair(_)
+        | BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate
+            | WarmFollowupKind::PostMutationVerifyRead | WarmFollowupKind::PivotUpdateAfterBlockedDelete) => vec![pt],
     }
 }
 

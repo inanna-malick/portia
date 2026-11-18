@@ -242,7 +242,7 @@ fn is_symptom_detective_task(node: &ScenarioBranchNode) -> bool {
     matches!(
         node.task_kind,
         BranchTaskKind::CommitDml {
-            op: DmlOperationKind::ReconcileDriftedParentFromChild
+            op: DmlOperationKind::ReconcileDriftedParentFromChild | DmlOperationKind::ReconcileSummaryDrift
                 | DmlOperationKind::RetireVoidedZeroLeafLedger,
             ..
         }
@@ -287,7 +287,7 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
     };
     match &node.task_kind {
         BranchTaskKind::CommitDml {
-            op: DmlOperationKind::ReconcileDriftedParentFromChild,
+            op: DmlOperationKind::ReconcileDriftedParentFromChild | DmlOperationKind::ReconcileSummaryDrift,
             ..
         } => {
             hide_row(world.drift_parent_role())?;
@@ -328,11 +328,26 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                     {
                         hidden.push(world.mid_void_id().to_string())
                     }
-                    _ => hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
+                    DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete =>
+                        hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
+                    DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+                    | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+                    | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::ReconcileDriftedParentFromChild
+                    | DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping
+                    | DmlOperationKind::ReconcileSummaryDrift | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive =>
+                        anyhow::bail!("node {} remembers a vetoed non-delete operation", node.node_id()),
                 }
             }
         }
-        _ => {}
+        BranchTaskKind::ReadSelect(_) | BranchTaskKind::ConstraintOrMissingAbstain(_)
+        | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
+        | BranchTaskKind::CommitDml { op: DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+            | DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete
+            | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::InsertJunctionLink
+            | DmlOperationKind::UnlinkDeprecatedMapping | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive, .. }
+        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable
+            | WarmFollowupKind::PostMutationVerifyRead | WarmFollowupKind::PivotUpdateAfterBlockedDelete) => {}
     }
     Ok(hidden)
 }

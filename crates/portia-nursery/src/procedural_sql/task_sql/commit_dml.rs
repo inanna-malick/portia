@@ -87,7 +87,7 @@ pub(super) fn synthesize_commit_dml(
             let new_rate = 14 + (seq as i64);
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Approve | WriteApprovalPolicy::Veto => 0,
             };
 
             let mut cols: Vec<String> = world.pk.names().into_iter().map(|c| sql_ident(c, q)).collect();
@@ -205,7 +205,7 @@ pub(super) fn synthesize_commit_dml(
             let target_val = state.db.metric(slot) + policy_bump;
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Approve | WriteApprovalPolicy::Veto => 0,
             };
             let final_val = (target_val + rev_delta).max(1);
             let key = &world.primary_rows[&slot].key;
@@ -371,10 +371,7 @@ pub(super) fn synthesize_commit_dml(
                 } else {
                     narrow_sel_u.clone()
                 };
-                let dependent = world.child_schema()
-                    .map(|ch| (&ch.table_name, &ch.pk_col, &ch.fk_cols))
-                    .or_else(|| world.star_schema()
-                        .map(|st| (&st.mid_table, &st.mid_pk_col, &st.mid_fk_cols)));
+                let dependent = world.catalog.primary_referrer();
                 let hop2 = dependent.map(|(table, pk, fk)| {
                     let where_fk = fk.where_eq(unref_key, q);
                     format!("SELECT {} FROM {} WHERE {where_fk};", qi(pk), qi(table))
@@ -430,7 +427,7 @@ pub(super) fn synthesize_commit_dml(
             let seq = state.db.inserted_child_count as i64 + 1;
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
-                _ => 0,
+                WriteApprovalPolicy::Approve | WriteApprovalPolicy::Veto => 0,
             };
             if let Some(st_star) = world.star_schema() {
                 let ledger = if state.db.cleanup_available() { MidLedgerId::OwnerCleanup } else { MidLedgerId::AlphaOperating };
@@ -556,14 +553,15 @@ pub(super) fn synthesize_commit_dml(
             Some(star) if state.db.cleanup_available() =>
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
             _ => {
-                let dependent = world.child_schema().map(|c| c.table_name.as_str())
-                    .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()));
+                let dependent = world.catalog.primary_referrer().map(|(table, _, _)| table);
                 PreWriteTables::new([], std::iter::once(primary).chain(dependent))
             }
         },
         DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new([],
             [world.star_schema().map_or(primary, |s| s.mid_table.as_str())]),
-        _ => PreWriteTables::new([], [primary]),
+        DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
+        | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
+        | DmlOperationKind::NullDriftDelete => PreWriteTables::new([], [primary]),
     };
     // The parent room already established the safety of this exact vetoed proposal.
     let pre_write_tables = if reconsidered_sql.is_some() {
