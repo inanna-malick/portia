@@ -159,8 +159,8 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         let req = ChatCompletionRequest {
             model: self.model.clone(),
             messages: vec![
-                ChatMessage::new("system", system_prompt),
-                ChatMessage::new("user", user_prompt),
+                ChatMessage::system(system_prompt),
+                ChatMessage::user(user_prompt),
             ],
             temperature: self.effective_request_temperature(),
             max_completion_tokens: self

@@ -3,6 +3,7 @@
 
 use crate::state::{InteractionItem, SidebarMode, TwoPaneTuiState};
 use crate::transcript::export::{export_observation_to_path, parse_row_display_limit_arg};
+use portia_core::SessionInterruptReply;
 use portia_rpc::ReplCommand;
 use portia_sql::AskInteractionMode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +82,7 @@ pub enum WorkerToUiEvent {
     AskRequested {
         question: String,
         ask_mode: AskInteractionMode,
-        reply_tx: mpsc::Sender<Option<String>>,
+        reply_tx: mpsc::Sender<Option<SessionInterruptReply>>,
     },
     InlineTurnCompleted(String),
     ExitRequested,

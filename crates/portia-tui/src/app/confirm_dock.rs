@@ -1,7 +1,7 @@
 //! Interactive `iocraft` out-of-context `[MODE: WRITE]` SQL confirmation (`Button` + revision note)
 //! and `[MODE: ASK]` clarification dock.
 
-pub use super::ask_session::{ActiveAskKind, ActiveAskSession, WRITE_CONFIRM_OPTIONS};
+pub use super::ask_session::{ActiveAskKind, ActiveAskSession, WriteConfirmMenuChoice};
 use crate::transcript::sql_highlight::highlight_sql_mixed_lines;
 use iocraft::prelude::*;
 use portia_rpc::sanitize_terminal_single_line;
@@ -10,7 +10,7 @@ use portia_rpc::sanitize_terminal_single_line;
 #[derive(Default, Props)]
 pub struct ConfirmDockProps {
     pub ask: Option<ActiveAskSession>,
-    pub on_select_write_option: Handler<usize>,
+    pub on_select_write_option: Handler<WriteConfirmMenuChoice>,
 }
 
 /// Interactive `iocraft` `[MODE: WRITE]` SQL Confirmation & `[MODE: ASK]` Clarification dock.
@@ -39,7 +39,7 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
     let body = match &ask.kind {
         ActiveAskKind::WriteConfirm {
             sql,
-            cursor,
+            choice,
             revise_mode,
         } => {
             let sql_lines = highlight_sql_mixed_lines(sql, true);
@@ -48,30 +48,27 @@ pub fn ConfirmDock(props: &ConfirmDockProps) -> impl Into<AnyElement<'static>> {
                     "  Type your SQL revision note in the input box below and press Enter (Esc returns to ALLOW/DENY).",
                 )
             } else {
-                let cur = *cursor;
+                let selected = *choice;
                 let base_cb = props.on_select_write_option.clone();
-                let items: Vec<_> = WRITE_CONFIRM_OPTIONS.iter().copied().enumerate().collect();
                 element! {
                     View(flex_direction: FlexDirection::Column, margin_top: 1) {
-                        #(items.into_iter().map(|(idx, choice)| {
-                            let is_sel = idx == cur;
+                        #(WriteConfirmMenuChoice::ALL.into_iter().map(|opt| {
+                            let is_sel = opt == selected;
                             let cb = base_cb.clone();
                             let prefix = if is_sel { "❯ " } else { "  " };
-                            let fg = if is_sel {
-                                Color::Yellow
-                            } else if idx == 2 {
-                                Color::Grey
-                            } else {
-                                Color::Cyan
+                            let fg = match (is_sel, opt) {
+                                (true, _) => Color::Yellow,
+                                (false, WriteConfirmMenuChoice::Revise) => Color::Grey,
+                                (false, WriteConfirmMenuChoice::Approve | WriteConfirmMenuChoice::Deny) => Color::Cyan,
                             };
                             element! {
                                 Button(
                                     has_focus: false,
-                                    handler: move |_| cb(idx),
+                                    handler: move |_| cb(opt),
                                 ) {
                                     View(width: 100pct) {
                                         Text(
-                                            content: format!("{prefix}{choice}"),
+                                            content: format!("{prefix}{}", opt.label()),
                                             color: fg,
                                             weight: if is_sel { Weight::Bold } else { Weight::Normal },
                                         )

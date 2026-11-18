@@ -12,10 +12,10 @@ pub fn format_codex_exec_stdin_prompt(messages: &[ChatMessage]) -> String {
         if idx > 0 {
             out.push_str("\n\n");
         }
-        let role_tag = match msg.role.trim().to_ascii_lowercase().as_str() {
-            "system" | "developer" => "[SYSTEM]",
-            "assistant" => "[ASSISTANT]",
-            _ => "[USER]",
+        let role_tag = match msg.role {
+            ChatRole::System => "[SYSTEM]",
+            ChatRole::User => "[USER]",
+            ChatRole::Assistant => "[ASSISTANT]",
         };
         out.push_str(role_tag);
         out.push('\n');

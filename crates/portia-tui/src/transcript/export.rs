@@ -1,9 +1,9 @@
 //! Result inspection helpers: CSV (RFC-4180 via `csv::Writer`) & JSON `/export` and `/rows <N|all>`.
 
 use anyhow::{bail, Context, Result};
+pub use portia_runtime::allocate_unique_json_column_keys;
 use portia_sql::DriverObservation;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -97,30 +97,6 @@ pub fn format_observation_csv(obs: &DriverObservation) -> String {
     }
     let bytes = wtr.into_inner().expect("in-memory CSV flush");
     String::from_utf8(bytes).expect("UTF-8 CSV output")
-}
-
-/// Allocate collision-free JSON object keys across `cols` (`["x", "x#3", "x"]` -> `["x", "x#3", "x#4"]`).
-#[must_use]
-pub fn allocate_unique_json_column_keys(cols: &[String]) -> Vec<String> {
-    let literal_set: BTreeSet<&str> = cols.iter().map(String::as_str).collect();
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    cols.iter()
-        .enumerate()
-        .map(|(idx, col)| {
-            if used.insert(col.clone()) {
-                col.clone()
-            } else {
-                let mut suffix = idx + 1;
-                loop {
-                    let cand = format!("{col}#{suffix}");
-                    if !literal_set.contains(cand.as_str()) && used.insert(cand.clone()) {
-                        break cand;
-                    }
-                    suffix += 1;
-                }
-            }
-        })
-        .collect()
 }
 
 /// Serialize `obs` as a pretty JSON array of `{column: value}` row objects, disambiguating

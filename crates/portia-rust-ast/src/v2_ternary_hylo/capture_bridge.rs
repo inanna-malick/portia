@@ -69,10 +69,10 @@ fn resolve_torch_python() -> String {
 
 #[derive(Serialize)]
 struct PyCaptureRequest<'a> {
-    snapshot_dir: &'a str,
+    snapshot_dir: &'a Path,
     l22_groups: &'a BTreeMap<String, Vec<String>>,
     rollback_episodes: &'a [RollbackEpisodeSpec],
-    bin_out_path: &'a str,
+    bin_out_path: &'a Path,
 }
 
 #[derive(Deserialize)]
@@ -222,37 +222,36 @@ pub fn capture_real_qwen35_bundle(
     l22_groups: &BTreeMap<String, Vec<String>>,
     rollback_episodes: &[RollbackEpisodeSpec],
 ) -> Result<RealModelCaptureBundle, V2CompilerError> {
-    let pid = std::process::id();
-    let req_path = std::env::temp_dir().join(format!("portia_v2_cap_req_{pid}.json"));
-    let bin_path = std::env::temp_dir().join(format!("portia_v2_cap_bin_{pid}.f32"));
+    let io_err = |e: std::io::Error| V2CompilerError::InvalidConfig {
+        context: "capture_real_qwen35_bundle(io)",
+        reason: e.to_string(),
+    };
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("portia_v2_cap_")
+        .tempdir()
+        .map_err(io_err)?;
+    let req_path = tmp_dir.path().join("request.json");
+    let bin_path = tmp_dir.path().join("states.f32");
     let req = PyCaptureRequest {
-        snapshot_dir: snapshot_dir.to_str().unwrap_or_default(),
+        snapshot_dir,
         l22_groups,
         rollback_episodes,
-        bin_out_path: bin_path.to_str().unwrap_or_default(),
+        bin_out_path: &bin_path,
     };
     let req_json = serde_json::to_vec(&req).map_err(|e| V2CompilerError::InvalidConfig {
         context: "capture_real_qwen35_bundle(serialize)",
         reason: e.to_string(),
     })?;
-    let io_err = |e: std::io::Error| V2CompilerError::InvalidConfig {
-        context: "capture_real_qwen35_bundle(io)",
-        reason: e.to_string(),
-    };
     std::fs::write(&req_path, req_json).map_err(io_err)?;
 
     let py = resolve_torch_python();
     let out = Command::new(&py)
-        .args([
-            "-c",
-            PY_CAPTURE_SCRIPT,
-            req_path.to_str().unwrap_or_default(),
-        ])
+        .arg("-c")
+        .arg(PY_CAPTURE_SCRIPT)
+        .arg(&req_path)
         .output()
         .map_err(io_err)?;
-    let _ = std::fs::remove_file(&req_path);
     if !out.status.success() {
-        let _ = std::fs::remove_file(&bin_path);
         return Err(V2CompilerError::InvalidConfig {
             context: "capture_real_qwen35_bundle(python)",
             reason: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -266,14 +265,12 @@ pub fn capture_real_qwen35_bundle(
         .find(|l| l.starts_with('{'))
         .unwrap_or("{}");
     let idx: PyCaptureIndex = serde_json::from_str(last_line).map_err(|e| {
-        let _ = std::fs::remove_file(&bin_path);
         V2CompilerError::InvalidConfig {
             context: "capture_real_qwen35_bundle(index)",
             reason: format!("{e}: {last_line}"),
         }
     })?;
     let raw_bytes = std::fs::read(&bin_path).map_err(io_err)?;
-    let _ = std::fs::remove_file(&bin_path);
     let floats: Vec<f32> = raw_bytes
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))

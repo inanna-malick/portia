@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
 use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
-use super::node_runner::RoomClarification;
+use super::node_runner::{warm_driver_for_node, RoomClarification};
 use crate::nursery_cmd::NurseryActFilter;
 
 const PLAYTEST_STATE_FILENAME: &str = "playtest_state.json";
@@ -32,8 +32,6 @@ const PLAYTEST_PRE_SQLITE_FILENAME: &str = "active_room_pre.sqlite";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecordedPlaytestTurn {
-    mode: Mode,
-    payload: String,
     action: ObservedTurnStep,
     reply_fed: Option<portia_core::SessionInterruptReply>,
     #[serde(default)]
@@ -99,34 +97,8 @@ fn open_rehydrated_driver_and_cycles(
     }
 
     let mut driver = LiveSqlSessionDriver::open(sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
-    if !ancestor_probes.is_empty() {
-        for p_sql in ancestor_probes {
-            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-            if !obs.ok {
-                bail!(
-                    "playtest ancestor probe replay failed on {p_sql:?}: {:?}",
-                    obs.error
-                );
-            }
-        }
-        driver.begin_new_task();
-    } else if node.depth() > 0 {
-        if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-        }
-        for tbl in &node.transition.entering.memory.probed_tables {
-            let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| {
-                Ok(portia_core::SessionInterruptReply::ApproveWrite)
-            });
-        }
-        driver.begin_new_task();
-    }
-    driver.set_read_only(node.is_read_only())?;
+    warm_driver_for_node(&mut driver, node, ancestor_probes)
+        .context("playtest ancestor probe replay failed")?;
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification = RoomClarification::new(world, node);
@@ -134,24 +106,26 @@ fn open_rehydrated_driver_and_cycles(
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
     for (idx, t) in prior_turns.iter().enumerate() {
+        let step_mode = t.action.mode();
+        let step_payload = t.action.text();
         cycles.observe(
-            t.mode,
-            &t.payload,
+            step_mode,
+            step_payload,
             driver.db_version(),
             driver.write_confirm_state(),
             idx,
         )?;
-        let obs = if t.mode == Mode::Ask && t.reply_fed.is_none() {
+        let obs = if step_mode == Mode::Ask && t.reply_fed.is_none() {
             driver.chitchat_ask_observation(idx)
         } else {
-            driver.execute_turn(t.mode, &t.payload, |_| {
+            driver.execute_turn(step_mode, step_payload, |_| {
                 t.reply_fed
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing recorded interrupt"))
             })
         };
-        clarification.observe(world, node, &driver, &t.payload, &obs)?;
-        if t.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
+        clarification.observe(world, node, &driver, step_payload, &obs)?;
+        if step_mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
             cycles.allow_post_write_verification_reads();
         }
         if obs.ok && obs.ask_reply.is_some() {
@@ -457,8 +431,6 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
     let wire = format_observation_wire_chunk(&obs)?.into_string();
     let display = (!is_terminal).then(|| display::render(mode, &wire)).transpose()?;
     state.room_turns.push(RecordedPlaytestTurn {
-        mode,
-        payload: payload.to_owned(),
         action: super::node_runner::observed_action(mode, payload, &obs),
         reply_fed,
         observation: wire,
@@ -530,8 +502,8 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
             turns: state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect(),
         });
         for t in &state.room_turns {
-            if t.mode == Mode::Probe && t.action.succeeded() {
-                state.ancestor_probes.push(t.payload.trim().to_string());
+            if let ObservedTurnStep::Probe { sql } = &t.action {
+                state.ancestor_probes.push(sql.trim().to_string());
             }
         }
         state.room_cursor += 1;

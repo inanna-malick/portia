@@ -155,7 +155,7 @@ impl LiveRustAstDailyDriver {
         // Step 4: Hylomorphic OctoMerge (`try_expand_and_collapse` over `RoseFrame`) + `rustc` verification
         let merged_source = hylo_octo_merge_rust_holes(&skeleton_source, &patches)?;
         self.session.current_source = merged_source.clone();
-        if let Some(path) = &self.file_path {
+        if let Some(path) = self.workspace_source.file_path() {
             std::fs::write(path, &merged_source)
                 .with_context(|| format!("failed to write octo-merged Rust file {:?}", path))?;
         }

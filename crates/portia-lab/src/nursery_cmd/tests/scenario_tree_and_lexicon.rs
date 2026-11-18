@@ -230,7 +230,10 @@ for line in sys.stdin:
         .abort_diagnostic
         .as_ref()
         .expect("must capture MidTurnAbortDiagnostic on TokenBudgetExceeded");
-    assert!(abort.abort_kind.starts_with("token_budget_exceeded:"));
+    assert!(matches!(
+        &abort.abort_kind,
+        AbortKind::TokenBudgetExceeded { phase } if !phase.is_empty()
+    ));
     assert!(
         abort.offending_payload_preview.chars().count() <= MAX_ABORT_PREVIEW_CHARS,
         "preview exceeded 512 chars: {}",

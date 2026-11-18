@@ -1,6 +1,6 @@
 # `portia-runtime` — Agent Map (`crates/portia-runtime/AGENTS.md`)
 
-`portia-runtime` drives multi-turn episodes between any `EpistemicDomainEnv` (`portia-sql`'s `LiveSqlSessionDriver` or `portia-lab`'s `LiveRustAstDailyDriver`) and the Python PyTorch/llguidance stdio worker (`scripts/portia_qwen_stdio_worker.py`). It depends on `portia-core` and `portia-compiler` (`LayerMap`, `model_identity`, `WireCartridgeManifestJson`).
+`portia-runtime` drives multi-turn episodes between any `EpistemicDomainEnv` (`portia-sql`'s `LiveSqlSessionDriver` or `portia-rust-ast`'s `LiveRustAstDailyDriver`) and the Python PyTorch/llguidance stdio worker (`scripts/portia_qwen_stdio_worker.py`). It depends on `portia-core` and `portia-compiler` (`LayerMap`, `model_identity`, `WireCartridgeManifestJson`).
 
 ---
 

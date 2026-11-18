@@ -10,7 +10,7 @@ pub mod snapshot;
 pub mod workspace_view;
 
 pub use chrome::{confirm_status_badge, db_basename, HeaderStatusBar};
-pub use confirm_dock::{ActiveAskKind, ActiveAskSession, ConfirmDock};
+pub use confirm_dock::{ActiveAskKind, ActiveAskSession, ConfirmDock, WriteConfirmMenuChoice};
 pub use snapshot::{
     detect_terminal_size, format_surfaced_error_ansi, format_surfaced_error_note,
     render_two_pane_tui_frame,
@@ -112,23 +112,24 @@ pub fn PortiaTuiApp(
         }
     });
 
-    let on_select_write_option: Handler<usize> = Handler::from(move |idx: usize| {
-        let mut ask_state = active_ask;
-        let mut guard = ask_state.write();
-        if let Some(session) = guard.as_mut() {
-            if let ActiveAskKind::WriteConfirm { cursor, .. } = &mut session.kind {
-                *cursor = idx;
-            }
-            if let Some(ans) = session.resolve_enter_choice() {
-                if !matches!(
-                    session.reply_tx.try_send(Some(ans)),
-                    Err(TrySendError::Full(_))
-                ) {
-                    *guard = None;
+    let on_select_write_option: Handler<WriteConfirmMenuChoice> =
+        Handler::from(move |selected: WriteConfirmMenuChoice| {
+            let mut ask_state = active_ask;
+            let mut guard = ask_state.write();
+            if let Some(session) = guard.as_mut() {
+                if let ActiveAskKind::WriteConfirm { choice, .. } = &mut session.kind {
+                    *choice = selected;
+                }
+                if let Some(ans) = session.resolve_enter_choice() {
+                    if !matches!(
+                        session.reply_tx.try_send(Some(ans)),
+                        Err(TrySendError::Full(_))
+                    ) {
+                        *guard = None;
+                    }
                 }
             }
-        }
-    });
+        });
 
     hooks.use_terminal_events({
         let cmd_tx = cmd_tx.clone();

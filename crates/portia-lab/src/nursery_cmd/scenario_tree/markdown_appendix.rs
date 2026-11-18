@@ -2,6 +2,7 @@
 //! (`portia-lab nursery --out-md <path>` / `--from-report-json <in.json> --out-md <path>`).
 
 use super::{BucketStats, ProceduralTreeSweepReport};
+use portia_nursery::procedural_sql::{ScenarioLanguage, SchemaArchetype, XHardFlavor};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -83,23 +84,24 @@ fn write_bucket_row(out: &mut String, label: &str, stats: &BucketStats, lineage_
     );
 }
 
-fn format_act_display_label(slug: &str) -> &str {
-    match slug {
-        "early_game" => "Early Game (`early_game`)",
-        "main_game" => "Main Game (`main_game`)",
-        "xhard" => "X-Hard (`xhard`)",
-        "xhard_cursed_enterprise" => "X-Hard: Cursed Enterprise (`xhard_cursed_enterprise`)",
-        "xhard_mechanical_dungeon" => "X-Hard: Mechanical Dungeon (`xhard_mechanical_dungeon`)",
-        other => other,
+fn format_flavor_display_label(flavor: XHardFlavor) -> &'static str {
+    match flavor {
+        XHardFlavor::CursedEnterprise => {
+            "X-Hard: Cursed Enterprise (`xhard_cursed_enterprise`)"
+        }
+        XHardFlavor::MechanicalDungeon => {
+            "X-Hard: Mechanical Dungeon (`xhard_mechanical_dungeon`)"
+        }
     }
 }
 
-fn format_archetype_display_label(slug: &str) -> &str {
-    match slug {
-        "canonical_app" => "CanonicalApp (`canonical_app`)",
-        "niche_software_ops" => "NicheSoftwareOps (`niche_software_ops`)",
-        "wild_guild_and_physical" => "WildGuildAndPhysical (`wild_guild_and_physical`)",
-        other => other,
+fn format_archetype_display_label(archetype: SchemaArchetype) -> &'static str {
+    match archetype {
+        SchemaArchetype::CanonicalApp => "CanonicalApp (`canonical_app`)",
+        SchemaArchetype::NicheSoftwareOps => "NicheSoftwareOps (`niche_software_ops`)",
+        SchemaArchetype::WildGuildAndPhysical => {
+            "WildGuildAndPhysical (`wild_guild_and_physical`)"
+        }
     }
 }
 
@@ -341,31 +343,16 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 "| Roguelite Act | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
-            let canonical_acts = ["early_game", "main_game", "xhard"];
-            for key in canonical_acts {
-                if let Some(stats) = self.by_act.get(key) {
-                    write_display_bucket_row(
-                        &mut out,
-                        format_act_display_label(key),
-                        stats,
-                        lineage_recorded,
-                    );
-                }
+            for (&tier, stats) in &self.by_act {
+                write_display_bucket_row(&mut out, tier.display_label(), stats, lineage_recorded);
             }
-            for flavor_key in ["xhard_cursed_enterprise", "xhard_mechanical_dungeon"] {
-                if let Some(stats) = self.by_act_flavor.get(flavor_key) {
-                    write_display_bucket_row(
-                        &mut out,
-                        format_act_display_label(flavor_key),
-                        stats,
-                        lineage_recorded,
-                    );
-                }
-            }
-            for (extra_key, stats) in &self.by_act {
-                if !canonical_acts.contains(&extra_key.as_str()) {
-                    write_bucket_row(&mut out, extra_key, stats, lineage_recorded);
-                }
+            for (&flavor, stats) in &self.by_act_flavor {
+                write_display_bucket_row(
+                    &mut out,
+                    format_flavor_display_label(flavor),
+                    stats,
+                    lineage_recorded,
+                );
             }
             let _ = writeln!(out);
         }
@@ -383,25 +370,13 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 "| Schema Archetype | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
-            let canonical_archs = [
-                "canonical_app",
-                "niche_software_ops",
-                "wild_guild_and_physical",
-            ];
-            for key in canonical_archs {
-                if let Some(stats) = self.by_archetype.get(key) {
-                    write_display_bucket_row(
-                        &mut out,
-                        format_archetype_display_label(key),
-                        stats,
-                        lineage_recorded,
-                    );
-                }
-            }
-            for (extra_key, stats) in &self.by_archetype {
-                if !canonical_archs.contains(&extra_key.as_str()) {
-                    write_bucket_row(&mut out, extra_key, stats, lineage_recorded);
-                }
+            for (&arch, stats) in &self.by_archetype {
+                write_display_bucket_row(
+                    &mut out,
+                    format_archetype_display_label(arch),
+                    stats,
+                    lineage_recorded,
+                );
             }
             let _ = writeln!(out);
         }
@@ -439,16 +414,16 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             "| Language | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
-        let mut langs: Vec<(&String, &BucketStats)> = self.by_language.iter().collect();
+        let mut langs: Vec<(&ScenarioLanguage, &BucketStats)> = self.by_language.iter().collect();
         langs.sort_by(|a, b| {
             b.1.pass_rate
                 .partial_cmp(&a.1.pass_rate)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.1.nodes.cmp(&a.1.nodes))
-                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.0.iso_code().cmp(b.0.iso_code()))
         });
         for (lang, stats) in langs {
-            write_bucket_row(&mut out, lang, stats, lineage_recorded);
+            write_bucket_row(&mut out, lang.iso_code(), stats, lineage_recorded);
         }
         let _ = writeln!(out);
 

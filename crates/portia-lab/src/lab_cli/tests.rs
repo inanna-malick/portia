@@ -324,10 +324,10 @@ fn archived_v2_report_renders_and_roundtrips_without_regrading() {
 #[test]
 fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end() {
     use crate::{
-        load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter,
+        load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter, NurseryActTier,
         ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
-    use portia_nursery::procedural_sql::WorldPartition;
+    use portia_nursery::procedural_sql::{WorldPartition, XHardFlavor};
 
     for (raw, expected) in [
         ("early", NurseryActFilter::Early),
@@ -393,11 +393,11 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(eval_rep.total_episodes, 36);
     assert_eq!(eval_rep.overall.nodes, 220);
     assert_eq!(eval_rep.overall.passed, 220);
-    assert_eq!(eval_rep.by_act["early_game"].nodes, 80);
-    assert_eq!(eval_rep.by_act["main_game"].nodes, 80);
-    assert_eq!(eval_rep.by_act["xhard"].nodes, 60);
-    assert_eq!(eval_rep.by_act_flavor["xhard_cursed_enterprise"].nodes, 30);
-    assert_eq!(eval_rep.by_act_flavor["xhard_mechanical_dungeon"].nodes, 30);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::EarlyGame].nodes, 80);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::MainGame].nodes, 80);
+    assert_eq!(eval_rep.by_act[&NurseryActTier::XHard].nodes, 60);
+    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::CursedEnterprise].nodes, 30);
+    assert_eq!(eval_rep.by_act_flavor[&XHardFlavor::MechanicalDungeon].nodes, 30);
     assert_eq!(eval_rep.by_archetype.len(), 3);
     assert!(eval_rep
         .episodes

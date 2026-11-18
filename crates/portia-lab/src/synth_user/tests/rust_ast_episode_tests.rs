@@ -239,10 +239,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     validate_opening_prompt_no_leakage(&coord, &receipt.opening_prompt).unwrap();
     assert_eq!(synth_user.transport().requests.len(), 2);
     assert_eq!(synth_user.history().len(), 5);
-    assert_eq!(synth_user.history()[0].role, "system");
-    assert_eq!(synth_user.history()[2].role, "assistant");
+    assert_eq!(synth_user.history()[0].role, ChatRole::System);
+    assert_eq!(synth_user.history()[2].role, ChatRole::Assistant);
     assert_eq!(synth_user.history()[2].content, receipt.opening_prompt);
-    assert_eq!(synth_user.history()[4].role, "assistant");
+    assert_eq!(synth_user.history()[4].role, ChatRole::Assistant);
     assert_eq!(synth_user.history()[4].content, *text);
 
     let ep_summary = rust_env

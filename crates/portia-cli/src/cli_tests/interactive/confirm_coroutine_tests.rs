@@ -43,6 +43,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
         route: Mode::Read.route_tag(),
         plan: "Read all rows in alpine_levain_campaigns.".to_string(),
         payload: "SELECT * FROM alpine_levain_campaigns;".to_string(),
+        result: None,
         single_pen_verified: PenScheduleVerification::Verified,
     });
     tui_state.interactions.push(InteractionItem::Observation {
@@ -158,6 +159,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
         route: Mode::Write.route_tag(),
         plan: "Update campaign 102 altitude_m to 2600.".to_string(),
         payload: upd_sql.to_string(),
+        result: None,
         single_pen_verified: PenScheduleVerification::Verified,
     });
 

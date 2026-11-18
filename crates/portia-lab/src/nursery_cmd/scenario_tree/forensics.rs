@@ -4,7 +4,7 @@
 use super::ProceduralTreeRunConfig;
 use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
-use portia_core::Mode;
+use portia_core::{CoreProtocolError, Mode};
 use portia_nursery::procedural_sql::{
     execute_sqlite_statement, open_node_effective_pre_state_backend, TypedDbSnapshot, NodeOracleSpec,
     ProceduralSqlWorld, ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
@@ -64,11 +64,25 @@ pub struct ForensicTurnRecord {
     pub observation_error: Option<String>,
 }
 
+/// Closed taxonomy of mid-turn session or protocol aborts (`0` error-message substring sniffing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AbortKind {
+    TokenBudgetExceeded { phase: String },
+    RepeatedTurn,
+    Cancelled { phase: String },
+    BoundaryViolation,
+    InvalidModeLabel,
+    SinglePenViolation,
+    IllegalModeForState { mode: Mode },
+    SessionAbort,
+}
+
 /// Structured mid-turn abort diagnostic (`TokenBudgetExceeded`, `RepeatedTurn`, `BoundaryViolation`,
 /// or worker/parse failure) carrying a bounded `<= 512`-char head+tail preview of the offending span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidTurnAbortDiagnostic {
-    pub abort_kind: String,
+    pub abort_kind: AbortKind,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight_mode: Option<Mode>,
@@ -146,14 +160,16 @@ pub(in crate::nursery_cmd) fn build_abort_diagnostic(
                     partial_text.as_str()
                 };
                 MidTurnAbortDiagnostic {
-                    abort_kind: format!("token_budget_exceeded:{phase_at_exhaustion}"),
+                    abort_kind: AbortKind::TokenBudgetExceeded {
+                        phase: phase_at_exhaustion.clone(),
+                    },
                     message: run_err.to_string(),
                     in_flight_mode: tracker.mode,
                     offending_payload_preview: head_tail_preview(raw, MAX_ABORT_PREVIEW_CHARS),
                 }
             }
             SessionRunError::RepeatedTurn { mode, payload, .. } => MidTurnAbortDiagnostic {
-                abort_kind: "repeated_turn".to_string(),
+                abort_kind: AbortKind::RepeatedTurn,
                 message: run_err.to_string(),
                 in_flight_mode: Some(*mode),
                 offending_payload_preview: head_tail_preview(payload, MAX_ABORT_PREVIEW_CHARS),
@@ -161,7 +177,9 @@ pub(in crate::nursery_cmd) fn build_abort_diagnostic(
             SessionRunError::Cancelled {
                 phase_at_cancel, ..
             } => MidTurnAbortDiagnostic {
-                abort_kind: format!("cancelled:{phase_at_cancel}"),
+                abort_kind: AbortKind::Cancelled {
+                    phase: phase_at_cancel.clone(),
+                },
                 message: run_err.to_string(),
                 in_flight_mode: tracker.mode,
                 offending_payload_preview: head_tail_preview(
@@ -172,16 +190,23 @@ pub(in crate::nursery_cmd) fn build_abort_diagnostic(
         };
     }
 
-    let full_msg = format!("{err:#}");
-    let abort_kind = if full_msg.contains("Boundary")
-        || full_msg.contains("boundary")
-        || full_msg.contains("ChatML")
-        || full_msg.contains("close_tag")
+    let abort_kind = if let Some(proto_err) = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<CoreProtocolError>())
     {
-        "boundary_violation".to_string()
+        match proto_err {
+            CoreProtocolError::BoundaryViolation(_) => AbortKind::BoundaryViolation,
+            CoreProtocolError::InvalidModeLabel(_) => AbortKind::InvalidModeLabel,
+            CoreProtocolError::SinglePenViolation { .. } => AbortKind::SinglePenViolation,
+            CoreProtocolError::IllegalModeForState { mode, .. } => {
+                AbortKind::IllegalModeForState { mode: *mode }
+            }
+        }
     } else {
-        "session_abort".to_string()
+        AbortKind::SessionAbort
     };
+
+    let full_msg = format!("{err:#}");
     let candidate = if !tracker.payload.is_empty() {
         tracker.payload.as_str()
     } else if !tracker.plan.is_empty() {

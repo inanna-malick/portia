@@ -3,16 +3,15 @@
 use super::*;
 
 pub(in crate::synth_user) fn language_display_name(lang: ScenarioLanguage) -> &'static str {
-    match lang.iso_code() {
-        "en" => "English (en)",
-        "zh" => "Simplified Chinese (zh)",
-        "es" => "Spanish (es)",
-        "ja" => "Japanese (ja)",
-        "ru" => "Russian (ru)",
-        "de" => "German (de)",
-        "fr" => "French (fr)",
-        "id" => "Indonesian (id)",
-        _ => "English (en)",
+    match lang {
+        ScenarioLanguage::English => "English (en)",
+        ScenarioLanguage::Chinese => "Simplified Chinese (zh)",
+        ScenarioLanguage::Spanish => "Spanish (es)",
+        ScenarioLanguage::Japanese => "Japanese (ja)",
+        ScenarioLanguage::Russian => "Russian (ru)",
+        ScenarioLanguage::German => "German (de)",
+        ScenarioLanguage::French => "French (fr)",
+        ScenarioLanguage::Indonesian => "Indonesian (id)",
     }
 }
 

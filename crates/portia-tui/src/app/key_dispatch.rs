@@ -264,8 +264,14 @@ fn submit_composer_enter(
     {
         let mut ask_guard = active_ask.write();
         if let Some(ask) = ask_guard.as_ref() {
-            let formatted_reply = ask.format_composer_submission(&trimmed);
-            match ask.reply_tx.try_send(Some(formatted_reply)) {
+            let reply = match ask.parse_composer_submission(&trimmed) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    status_hint.set(Some(err.to_string()));
+                    return;
+                }
+            };
+            match ask.reply_tx.try_send(Some(reply)) {
                 Ok(()) => {
                     *ask_guard = None;
                     drop(ask_guard);

@@ -6,7 +6,9 @@ use super::forensics::{
     format_replay_command, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
     InFlightTurnTracker, MidTurnAbortDiagnostic,
 };
-use super::{CompactNodeTranscriptTurn, ProceduralTreeRunConfig, ScenarioNodeReceipt};
+use super::{
+    CompactNodeTranscriptTurn, LineageContinuity, ProceduralTreeRunConfig, ScenarioNodeReceipt,
+};
 use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent, TypedTurnAction};
 use portia_core::{KvPrefillDisposition, Mode};
@@ -31,8 +33,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub(in crate::nursery_cmd) struct NodeParentFrontier {
     pub(in crate::nursery_cmd) sqlite_path: Option<PathBuf>,
-    pub(in crate::nursery_cmd) parent_passed: bool,
-    pub(in crate::nursery_cmd) unbroken_lineage: bool,
+    pub(in crate::nursery_cmd) lineage: LineageContinuity,
     pub(in crate::nursery_cmd) wire_history: Vec<EpisodeWireSpan>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
     inherited_history: Vec<PublicRoomEvidence>,
@@ -43,8 +44,7 @@ impl NodeParentFrontier {
     pub(in crate::nursery_cmd) fn root() -> Self {
         Self {
             sqlite_path: None,
-            parent_passed: true,
-            unbroken_lineage: true,
+            lineage: LineageContinuity::Unbroken,
             wire_history: Vec::new(),
             ancestor_probes: Vec::new(),
             ancestor_waves: Vec::new(),
@@ -288,7 +288,10 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
         return Ok(NodeParentFrontier::root());
     }
     let mut temp_driver = tree.world.open_session_driver(false, false, &[])?;
-    let mut frontier = NodeParentFrontier::root();
+    let mut frontier = NodeParentFrontier {
+        lineage: LineageContinuity::CheckpointRescued,
+        ..NodeParentFrontier::root()
+    };
     for (wave_idx, anc_node) in lineage[..ancestor_count].iter().enumerate() {
         if wave_idx > 0 {
             temp_driver.begin_new_task();
@@ -455,6 +458,43 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
 
 }
 
+/// Replay `ancestor_probes` (or Entering-Memory catalog/schema probes on `depth > 0`) and apply
+/// `node.is_read_only()` on a freshly opened [`LiveSqlSessionDriver`].
+pub(super) fn warm_driver_for_node(
+    driver: &mut LiveSqlSessionDriver,
+    node: &ScenarioBranchNode,
+    ancestor_probes: &[String],
+) -> Result<()> {
+    if !ancestor_probes.is_empty() {
+        for probe_sql in ancestor_probes {
+            let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
+            if !obs.ok {
+                bail!(
+                    "ancestor probe replay failed on {probe_sql:?}: {:?}",
+                    obs.error
+                );
+            }
+        }
+        driver.begin_new_task();
+    } else if node.depth() > 0 {
+        if node.transition.entering.memory.catalog_discovered {
+            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
+        }
+        for tbl in &node.transition.entering.memory.probed_tables {
+            let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
+            let _ = driver.execute_turn(Mode::Probe, &desc, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
+        }
+        driver.begin_new_task();
+    }
+    driver.set_read_only(node.is_read_only())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     tree: &ScenarioBranchTree,
@@ -477,14 +517,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         tree.episode_index, nid
     ));
 
+    let parent_failed = parent.lineage == LineageContinuity::BrokenAncestor;
     let needs_checkpoint_rescue =
-        node.depth() > 0 && (!parent.parent_passed || parent.wire_history.is_empty());
-    let unbroken_lineage = parent.unbroken_lineage && !needs_checkpoint_rescue;
+        node.depth() > 0 && (parent_failed || parent.wire_history.is_empty());
+    let unbroken_lineage = parent.lineage.unbroken() && !needs_checkpoint_rescue;
 
     if let Some(ref p_path) = parent
         .sqlite_path
         .as_ref()
-        .filter(|_| parent.parent_passed && !needs_checkpoint_rescue)
+        .filter(|_| !parent_failed && !needs_checkpoint_rescue)
     {
         std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
             format!(
@@ -518,29 +559,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
-
-    if !effective_parent_probes.is_empty() {
-        for probe_sql in &effective_parent_probes {
-            let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
-            if !obs.ok {
-                bail!(
-                    "ancestor probe replay failed on {probe_sql:?}: {:?}",
-                    obs.error
-                );
-            }
-        }
-        driver.begin_new_task();
-    } else if node.depth() > 0 {
-        if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
-        }
-        for tbl in &node.transition.entering.memory.probed_tables {
-            let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
-        }
-        driver.begin_new_task();
-    }
-    driver.set_read_only(node.is_read_only())?;
+    warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
 
     let is_live = worker.is_some();
     let LiveRoomRunOutcome{events, awaiting_clarification, abort_diag, live_spans} = match worker {
@@ -713,8 +732,13 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         failure_packet,
         next_frontier: NodeParentFrontier {
             sqlite_path: Some(child_sqlite_path),
-            parent_passed: passed,
-            unbroken_lineage: unbroken_lineage && passed,
+            lineage: if !passed {
+                LineageContinuity::BrokenAncestor
+            } else if unbroken_lineage {
+                LineageContinuity::Unbroken
+            } else {
+                LineageContinuity::CheckpointRescued
+            },
             wire_history: next_wire,
             ancestor_probes: next_probes,
             ancestor_waves: next_ancestors,

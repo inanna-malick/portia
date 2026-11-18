@@ -76,6 +76,8 @@ pub enum InteractionItem {
         route: RouteTag,
         plan: String,
         payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<portia_core::ResultPayload>,
         single_pen_verified: PenScheduleVerification,
     },
     Observation {

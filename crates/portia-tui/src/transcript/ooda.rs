@@ -76,6 +76,7 @@ pub(super) fn build_ooda_trace_lines(
                 mode,
                 plan,
                 payload,
+                result,
                 ..
             } => {
                 let route_name = mode
@@ -123,8 +124,8 @@ pub(super) fn build_ooda_trace_lines(
                         .italic(),
                 ]));
 
-                if !payload.is_empty() {
-                    render_trace_payload(*mode, payload, &step_effect, &mut out);
+                if !payload.is_empty() || result.is_some() {
+                    render_trace_payload(*mode, payload, result.as_ref(), &step_effect, &mut out);
                 }
                 out.push(TranscriptLine::blank());
             }
@@ -194,6 +195,7 @@ pub(super) fn build_ooda_trace_lines(
 fn render_trace_payload(
     mode: Mode,
     payload: &str,
+    result: Option<&portia_core::ResultPayload>,
     step_effect: &CoroutineStepEffect,
     out: &mut Vec<TranscriptLine>,
 ) {
@@ -235,7 +237,7 @@ fn render_trace_payload(
                     .color(Color::Green)
                     .weight(Weight::Bold),
             ]));
-            for block in format_clean_result_blocks(payload) {
+            for block in format_clean_result_blocks(result, payload) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }

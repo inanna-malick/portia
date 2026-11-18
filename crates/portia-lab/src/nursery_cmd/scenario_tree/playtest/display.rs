@@ -167,8 +167,6 @@ mod tests {
         assert!(!output.contains("<tool_response>"));
         assert!(output.contains("rows_truncated: true"));
         let recorded = super::super::RecordedPlaytestTurn {
-            mode: Mode::Read,
-            payload: "SELECT ...".into(),
             observation: wire.clone(),
             action: ObservedTurnStep::Read {
                 sql: "SELECT ...".into(),

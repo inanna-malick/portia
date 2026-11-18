@@ -298,6 +298,7 @@ proptest! {
             route: Mode::Read.route_tag(),
             plan: format!("Plan {}", plan_text),
             payload: sql_payload,
+            result: None,
             single_pen_verified: PenScheduleVerification::Verified,
         });
         state.interactions.push(InteractionItem::Observation { turn_index: 0, observation: obs_ok });

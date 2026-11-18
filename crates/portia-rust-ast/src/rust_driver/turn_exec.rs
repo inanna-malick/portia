@@ -54,13 +54,14 @@ impl LiveRustAstDailyDriver {
                     SessionInterruptReply::ClarifyAnswer(answer)
                     | SessionInterruptReply::PrematureAskNudge(answer),
                 ) => {
-                    let outcome = if self.is_live_workspace_file {
+                    let is_live = self.workspace_source.is_live_workspace_file();
+                    let outcome = if is_live {
                         self.session.record_live_user_clarification(payload)
                     } else {
                         self.session.step_turn(mode, payload)
                     };
                     let response = outcome.tool_response.as_deref().unwrap_or_default();
-                    let message = if self.is_live_workspace_file || response.is_empty() {
+                    let message = if is_live || response.is_empty() {
                         answer
                     } else if answer.trim().is_empty() {
                         response.to_owned()
@@ -81,11 +82,13 @@ impl LiveRustAstDailyDriver {
                 Err(error) => AstTurnEffect::Failed(error.to_string()),
             },
             Mode::Probe | Mode::Read | Mode::Write | Mode::Result | Mode::Abstain => {
-                let previous =
-                    (mode == Mode::Write && self.file_path.is_some()).then(|| self.session.clone());
+                let previous = (mode == Mode::Write && self.workspace_source.file_path().is_some())
+                    .then(|| self.session.clone());
                 let mut outcome = self.session.step_turn(mode, payload);
                 if mode == Mode::Write && outcome.is_ok() {
-                    if let (Some(path), Some(previous)) = (&self.file_path, previous) {
+                    if let (Some(path), Some(previous)) =
+                        (self.workspace_source.file_path(), previous)
+                    {
                         if let Err(error) = std::fs::write(path, &self.session.current_source) {
                             self.session = previous;
                             outcome.fail_with(error.to_string());

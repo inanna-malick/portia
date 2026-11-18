@@ -1,6 +1,7 @@
 //! Unit & integration test suite for `portia_lab::nursery_cmd` (`<= 8` `.rs` files per dir).
 
 pub(super) use super::*;
+pub(super) use crate::synth_user::{ChatCompletionRequest, ChatCompletionTransport};
 pub(super) use portia_core::LayerIndex;
 pub(super) use portia_core::Mode;
 pub(super) use portia_runtime::StdioQwenWorkerClient;
