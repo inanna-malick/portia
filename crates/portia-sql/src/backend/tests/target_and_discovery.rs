@@ -282,3 +282,22 @@ fn canonical_discovery_populates_check_constraints_fks_and_skips_broken_sqlite_v
         single.check_constraints
     );
 }
+
+#[test]
+fn guarded_backend_rejects_an_updatable_view_before_any_trigger_runs() {
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE crews(id INTEGER PRIMARY KEY);
+         CREATE VIEW public_crews AS SELECT id FROM crews;
+         CREATE TRIGGER add_crew INSTEAD OF INSERT ON public_crews
+         BEGIN INSERT INTO crews VALUES (NEW.id); END;",
+    ).unwrap();
+    for relation in ["public_crews", "main.public_crews"] {
+        let error = db.execute_guarded_write(
+            &format!("INSERT INTO {relation}(id) VALUES (1)"), relation, SqlWriteOp::Insert,
+            1, WriteConfirmState::Ready, None,
+        ).unwrap_err();
+        assert!(matches!(error, crate::GuardedWriteError::InvalidWriteSql(_)));
+    }
+    assert!(db.query_readonly("SELECT id FROM crews", Default::default(), None).unwrap().rows.is_empty());
+}

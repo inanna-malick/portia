@@ -52,6 +52,15 @@ pub(crate) fn verify_resolved_target(
     })
 }
 
+fn reject_view(is_view: bool, target: &QualifiedTableRef) -> Result<(), GuardedWriteError> {
+    if is_view {
+        return Err(GuardedWriteError::InvalidWriteSql(
+            crate::SqlBindError::ReadOnlyView(target.to_wire_target()).to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn finish_write_checks(
     affected: usize,
     args: &WriteTxArgs<'_>,
@@ -72,7 +81,15 @@ pub(crate) async fn run_sqlite_write(
     conn: &mut SqliteConnection,
     args: &WriteTxArgs<'_>,
 ) -> std::result::Result<usize, GuardedWriteError> {
-    let _resolved = verify_resolved_target(SqlDialectKind::Sqlite, "main", args)?;
+    let resolved = verify_resolved_target(SqlDialectKind::Sqlite, "main", args)?;
+    // SQLite searches temp, main, then attached databases for an unqualified name.
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT t.type FROM pragma_table_list t JOIN pragma_database_list d ON d.name=t.schema
+         WHERE t.name=? COLLATE NOCASE AND (? IS NULL OR t.schema=? COLLATE NOCASE)
+         ORDER BY CASE t.schema WHEN 'temp' THEN -1 ELSE d.seq END LIMIT 1",
+    ).bind(&args.stmt_ref.table).bind(&args.stmt_ref.schema).bind(&args.stmt_ref.schema)
+        .fetch_optional(&mut *conn).await?;
+    reject_view(kind.as_deref() == Some("view"), &resolved)?;
     let t0: i64 = sqlx::query_scalar("SELECT total_changes()")
         .fetch_one(&mut *conn)
         .await
@@ -138,7 +155,12 @@ pub(crate) async fn run_postgres_write(
     let active: String = sqlx::query_scalar("SELECT COALESCE(current_schema(), 'public')")
         .fetch_one(&mut *conn)
         .await?;
-    let _resolved = verify_resolved_target(SqlDialectKind::Postgres, &active, args)?;
+    let resolved = verify_resolved_target(SqlDialectKind::Postgres, &active, args)?;
+    let is_view: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
+         WHERE oid=pg_catalog.to_regclass($1) AND relkind IN ('v','m'))",
+    ).bind(args.stmt_ref.quoted(SqlDialectKind::Postgres)).fetch_one(&mut *conn).await?;
+    reject_view(is_view, &resolved)?;
     const PG_XACT_TUP_SQL: &str = "SELECT schemaname, relname, (n_tup_ins + n_tup_upd + n_tup_del)::bigint FROM pg_stat_xact_user_tables WHERE (n_tup_ins + n_tup_upd + n_tup_del) > 0";
     let pg0: Vec<(String, String, i64)> = sqlx::query_as(PG_XACT_TUP_SQL)
         .fetch_all(&mut *conn)
@@ -167,7 +189,12 @@ pub(crate) async fn run_mysql_write(
     let active: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')")
         .fetch_one(&mut *conn)
         .await?;
-    let _resolved = verify_resolved_target(SqlDialectKind::MySql, &active, args)?;
+    let resolved = verify_resolved_target(SqlDialectKind::MySql, &active, args)?;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",
+    ).bind(resolved.schema.as_deref().unwrap_or(&active)).bind(&resolved.table)
+        .fetch_optional(&mut *conn).await?;
+    reject_view(kind.as_deref() == Some("VIEW"), &resolved)?;
     const MY_TUP_SQL: &str = "SELECT CAST(COALESCE(SUM(CAST(VARIABLE_VALUE AS UNSIGNED)), 0) AS SIGNED) FROM performance_schema.session_status WHERE VARIABLE_NAME IN ('Handler_write', 'Handler_update', 'Handler_delete')";
     let my0: i64 = sqlx::query_scalar(MY_TUP_SQL)
         .fetch_one(&mut *conn)
