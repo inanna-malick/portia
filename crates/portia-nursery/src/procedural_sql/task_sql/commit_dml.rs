@@ -294,10 +294,13 @@ pub(super) fn synthesize_commit_dml(
             };
             let upd = format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} IS NULL;");
             let verify = format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key, q));
-            let fl = vec![
-                format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {off_c} IS NULL;"),
+            let mut fl = vec![
+                format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit};"),
                 format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} = NULL;"),
             ];
+            if state.db.missing_offset_outside_group(&world.group_alpha) {
+                fl.push(format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {off_c} IS NULL;"));
+            }
             let opening = if ctx.opening_hint.is_multiple_of(2) {
                 EnglishPromptOpening::Update
             } else {
