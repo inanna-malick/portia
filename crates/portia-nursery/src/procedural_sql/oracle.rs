@@ -95,6 +95,7 @@ pub enum NodeSubmission<'a> {
     /// and live `post_sqlite_path` `.sqlite` files).
     TurnTrace {
         steps: Vec<ObservedTurnStep>,
+        inherited_history: &'a [PublicRoomEvidence],
         pre_sqlite_path: Option<&'a Path>,
         post_sqlite_path: Option<&'a Path>,
     },
@@ -225,6 +226,7 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
         })
         .collect();
     NodeSubmission::TurnTrace {
+        inherited_history: &[],
         steps,
         pre_sqlite_path: None,
         post_sqlite_path: None,
