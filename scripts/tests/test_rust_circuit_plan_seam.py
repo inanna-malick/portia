@@ -14,6 +14,7 @@ import torch
 
 from scripts.mech_interp.fisher_compiler import (
     compile_fisher_cartridge_from_captures,
+    _residual_scales,
     resolve_lowered_circuit_plan,
     segment_capture_episodes,
 )
@@ -111,6 +112,11 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         episodes = segment_capture_episodes(meta, len(worlds), world_ids=worlds)
         self.assertEqual(episodes, [0] * 12 + [1] * 2 + [2] * 13 + [3] * 5)
 
+    def test_9b_residual_scaling_preserves_angle_and_bounds_auxiliary_write(self):
+        target, aux = _residual_scales(2.0, 191.6, 18.4)
+        self.assertAlmostEqual(target, 8.89, places=2)
+        self.assertAlmostEqual(aux, 2.0)
+
     def test_result_interior_and_overlapping_world_folds_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
@@ -122,7 +128,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 bank_name="ModePayload:Result", obligation_id="payload_result_field_198"
             )
             path.write_text(json.dumps(bundle))
-            with self.assertRaisesRegex(ValueError, "first closing-suffix prediction"):
+            with self.assertRaisesRegex(ValueError, "cannot contain weight slots"):
                 compile_fisher_cartridge_from_captures(path)
 
     def test_guard_capture_mutation_cannot_change_fitted_banks(self):
@@ -139,6 +145,12 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 "base_amp": 1.0,
             }]
             bundle["lowered_circuit_plan"] = plan
+            period = bundle["obligations"][-1]
+            period["positive_prompt_indices"].append(11)
+            period["negative_prompt_indices"].remove(11)
+            period["readout_contrast"]["suppress_token_ids"] = []
+            competitors = {"9": 220, "11": 561}
+            period["readout_contrast"]["competitor_by_row"] = competitors
 
             def fit():
                 path.write_text(json.dumps(bundle))
@@ -155,6 +167,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                             rows[i] = [value * 100 for value in rows[i]]
             # Fit row 8 follows guard row 7 in the flat array, across a world reset.
             bundle["capture_row_banks"][7] = "ModePlan:Read"
+            competitors["11"] = 1061
             changed = fit()
             self.assertTrue(original["manifest"]["banks"]["OrientTrunk"])
             self.assertEqual(original["manifest"]["banks"], changed["manifest"]["banks"])

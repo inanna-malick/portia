@@ -26,7 +26,10 @@ def _attach_capture_fields(
 
 
 def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict[str, Any]:
-    op, top_k = req.get("op"), int(req.get("top_k_competitors", 2))
+    op = req.get("op")
+    # Three newline-family candidates can outrank the first sentence continuation.
+    plan_fork = op == "sample_token" and req.get("phase") == "PlanBody"
+    top_k = int(req.get("top_k_competitors", 4 if plan_fork else 2))
     slot_id = _normalize_kv_slot_id(req.get("kv_slot"))
     top_fn = getattr(engine, "top_competitor_token_ids", lambda _k: [])
     if op == "runtime_metadata":

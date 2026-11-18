@@ -161,6 +161,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![portia_core::TokenId::new((100 + 2 * idx) as u32)],
+                competitor_by_row: Default::default(),
                 suppress_token_ids: vec![portia_core::TokenId::new((101 + 2 * idx) as u32)],
                 suppress_weight: 0.5,
             }),

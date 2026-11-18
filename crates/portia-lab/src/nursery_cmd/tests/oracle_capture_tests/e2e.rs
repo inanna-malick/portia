@@ -106,17 +106,30 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
 
-    // 6 CloseTag_0 + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 15 (0 AfterSelect column injection)!
-    assert_eq!(receipt.payload_positive_counts.len(), 15);
+    // The warm direct commit and its optional safety read share a captured
+    // activation. Both actions must stay outside the other's suppression rows.
+    let rows_for = |rule: EpistemicRuleTag, field: &str| -> std::collections::BTreeSet<u64> {
+        orient_obs.iter().find(|ob| ob["obligation_id"] == rule.as_str()).unwrap()[field]
+            .as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
+    };
+    let read = EpistemicRuleTag::R3bReadOnFollowupPrompt;
+    let write = EpistemicRuleTag::R8aWriteTargetRow;
+    let read_positive = rows_for(read, "positive_prompt_indices");
+    let write_positive = rows_for(write, "positive_prompt_indices");
+    assert!(!read_positive.is_disjoint(&write_positive));
+    for rule in [read, write] {
+        let positive = rows_for(rule, "positive_prompt_indices");
+        assert!(positive.is_disjoint(&rows_for(rule, "negative_prompt_indices")));
+    }
+
+    // 5 CloseTag_0 + 3 Write Opener (UPDATE/INSERT/DELETE) + 6 ModePlan = 14 (0 AfterSelect column injection)!
+    assert_eq!(receipt.payload_positive_counts.len(), 14);
     assert!(!receipt
         .payload_positive_counts
         .contains_key("payload_read_explicit_proj"));
     let result_obligations: Vec<_> = raw_cap["obligations"].as_array().unwrap().iter()
         .filter(|ob| ob["bank_name"] == "ModePayload:Result").collect();
-    assert_eq!(result_obligations.len(), 1);
-    let result = result_obligations[0];
-    let close_target = result["readout_contrast"]["promote_token_ids"][0].as_u64().unwrap();
-    assert_eq!(result["obligation_id"], format!("payload_result_close_0_{close_target}"));
+    assert!(result_obligations.is_empty());
     for verb_tid in [220u32, 221, 222] {
         let w_key = format!("payload_write_opener_{verb_tid}");
         assert!(
@@ -195,6 +208,10 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
 
     for mode in Mode::ALL {
         let payload_key = portia_core::WireBankKey(portia_core::CartridgeBank::ModePayload(mode));
+        if mode == Mode::Result {
+            assert!(!compiled_bundle.banks.contains_key(&payload_key));
+            continue;
+        }
         let payload_bank = &compiled_bundle.banks[&payload_key];
         if mode == Mode::Read {
             assert_eq!(payload_bank[&LayerIndex::new(22)].len(), 1);

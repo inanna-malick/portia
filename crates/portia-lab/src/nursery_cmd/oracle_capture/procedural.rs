@@ -215,14 +215,6 @@ pub enum CalibrationTrajectoryVariant {
     WarmMemoryDirectCommit,
 }
 
-impl CalibrationTrajectoryVariant {
-    pub(in crate::nursery_cmd) fn captures_router(self, rule: EpistemicRuleTag) -> bool {
-        // The direct write and the optional safety read have the same mode cursor.
-        // Its write plan and payload still supply valid states after mode selection.
-        !(self == Self::WarmMemoryDirectCommit && rule == EpistemicRuleTag::R8aWriteTargetRow)
-    }
-}
-
 pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
     world: &ProceduralSqlWorld,
     node: &'a ScenarioBranchNode,
@@ -330,7 +322,7 @@ pub(super) fn harvest_single_procedural_node(
     };
 
     for (variant, steps) in calibration_trajectories(&tree.world, target) {
-        harvest_trajectory(harvester, tree, target, ancestors, variant, &steps)
+        harvest_trajectory(harvester, tree, target, ancestors, &steps)
             .with_context(|| format!("{} node {node_id} {variant:?}", tree.tree_id))?;
         *harvester.trajectory_counts.entry(variant).or_default() += 1;
     }
@@ -342,7 +334,6 @@ fn harvest_trajectory(
     tree: &ScenarioBranchTree,
     target: &ScenarioBranchNode,
     ancestors: &[&ScenarioBranchNode],
-    variant: CalibrationTrajectoryVariant,
     steps: &[ReferenceTurnStep],
 ) -> Result<()> {
     let mut driver = tree
@@ -383,7 +374,7 @@ fn harvest_trajectory(
                     );
                 }
                 let (turn_wire, _) = harvester
-                    .capture_rule_turn(&wire, *rule, &step.payload, variant)
+                    .capture_rule_turn(&wire, *rule, &step.payload)
                     .with_context(|| {
                         format!(
                             "capture_rule_turn failed on {} node {target_nid} ({rule})",

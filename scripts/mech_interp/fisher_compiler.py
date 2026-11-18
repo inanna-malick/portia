@@ -14,6 +14,7 @@ Architecture (`Path B` Frontend/Backend Split):
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -260,6 +261,26 @@ def split_into_spherical_subcones(
         if worst_cos >= min_internal_cos or k == max_subcones:
             return clusters
     return [X]
+
+
+def _orient_fit_indices(meta, traj_ids, fit_trajs):
+    return {
+        ob["obligation_id"]: [
+            i for i in ob["positive_prompt_indices"]
+            if fit_trajs is None or traj_ids[i] in fit_trajs
+        ]
+        for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"
+    }
+
+
+def _residual_scales(width_scale, r_med, r_aux_med):
+    target = width_scale
+    if r_med is not None and r_med > 1.0:
+        target = max(0.52 * width_scale, min(6.0 * width_scale, r_med / 21.55))
+    aux = target * 1.15
+    if r_aux_med is not None and r_aux_med > 1.0:
+        aux = min(target * 1.35, r_aux_med / 9.20)
+    return target, aux
 
 
 def build_orient_stage_tables(
@@ -566,11 +587,8 @@ def compile_l15_to_l22_ribbon_from_captures(
     target_act_15 = float(F.silu(torch.tensor(4.3, dtype=torch.float64)).item())
     carrier_amp = (float(ribbon_plan.get("base_carrier_amp", 9.2)) * 3.93 / target_act_15) * width_scale
 
-    expected_mode_by_rule = {
-        ob["obligation_id"]: ob.get("expected_mode")
-        for ob in meta.get("obligations", [])
-        if ob.get("bank_name") == "OrientTrunk"
-    }
+    fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
+    orient = {ob["obligation_id"]: ob for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"}
 
     for w_idx, w_spec in enumerate(wires_spec):
         pos_k = w_spec["rule_id"]
@@ -610,17 +628,15 @@ def compile_l15_to_l22_ribbon_from_captures(
             )
             Xp_eval_15 = Xp_raw
 
-        my_mode = expected_mode_by_rule.get(pos_k)
-        seen_neg_15: set[str] = set()
         neg_list = []
+        negatives = set(orient[pos_k]["negative_prompt_indices"])
+        twin_rules = set(w_spec.get("counterfactual_twin_repel", []))
         for nk in all_orient_rules:
-            if nk != pos_k and raw_15[nk].shape[0] > 0 and expected_mode_by_rule.get(nk) != my_mode:
-                seen_neg_15.add(nk)
-                neg_list.append(raw_15[nk])
-        for twin_k in w_spec.get("counterfactual_twin_repel", []):
-            if twin_k not in seen_neg_15 and twin_k in raw_15 and raw_15[twin_k].shape[0] > 0:
-                seen_neg_15.add(twin_k)
-                neg_list.append(raw_15[twin_k])
+            if nk not in twin_rules and orient[nk]["expected_mode"] == orient[pos_k]["expected_mode"]:
+                continue
+            rows = [i for i in fit_indices[nk] if i in negatives]
+            if rows:
+                neg_list.append(X_15[rows])
         within_list = [raw_15[nk] for nk in all_orient_rules if raw_15[nk].shape[0] > 1]
 
         sub_pairs_15: List[Tuple[torch.Tensor, torch.Tensor]] = []
@@ -771,13 +787,17 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     raw_src, traj_means_src, X_bg_src = build_orient_stage_tables(
         meta, X_src, traj_ids, fit_trajs, episode_ids=ep_ids
     )
-    data_obs_rules = [r for r in (unblend_plan.get("data_observed_rules") or []) if r in raw_src and raw_src[r].shape[0] > 0]
-    keep_open_rules = [r for r in (unblend_plan.get("keep_open_rules") or []) if r in raw_src and raw_src[r].shape[0] > 0]
-    if not data_obs_rules or not keep_open_rules:
+    dispositions = unblend_plan["rules_by_disposition"]
+    fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
+    data_obs_rules = [r for r in dispositions["close_habit_heads"] if fit_indices.get(r)]
+    keep_open_rules = [r for r in dispositions["keep_open"] if fit_indices.get(r)]
+    close_rows = {i for r in data_obs_rules for i in fit_indices[r]}
+    open_rows = {i for r in keep_open_rules for i in fit_indices[r]}
+    # Both dispositions are admissible on a shared prefix. Leave it unlabelled.
+    if not (close_rows - open_rows and open_rows - close_rows):
         return [], {}
-
-    Xp_cat = torch.cat([raw_src[r] for r in data_obs_rules], dim=0)
-    Xn_list = [raw_src[r] for r in keep_open_rules]
+    Xp_cat = X_src[sorted(close_rows - open_rows)]
+    Xn_list = [X_src[sorted(open_rows - close_rows)]]
 
     geom = meta.get("compiler_weight_geometry") or {}
     named = geom.get("named_token_unembeddings") or {}
@@ -1174,9 +1194,7 @@ def compile_fisher_cartridge_from_captures(
 
     for obligation in meta["obligations"]:
         if obligation["bank_name"] == "ModePayload:Result":
-            promote = obligation.get("readout_contrast", {}).get("promote_token_ids", [])
-            if len(promote) != 1 or obligation["obligation_id"] != f"payload_result_close_0_{promote[0]}":
-                raise ValueError("ModePayload:Result only permits the first closing-suffix prediction")
+            raise ValueError("ModePayload:Result is grammar-owned and cannot contain weight slots")
 
     layer = int(plan.get("target_layer") or meta["obligations"][0]["layer"])
     aux_layer = int(plan["aux_layer"]) if plan.get("aux_layer") is not None else -1
@@ -1209,16 +1227,10 @@ def compile_fisher_cartridge_from_captures(
     # Constant-angle geodesic scaling (`rot_sod`): scale residual writes by measured
     # `median(||R_target||_2) / 21.55` (`0.46` on 0.8B `L22`, `1.41` on 2B `L22`, `2.46` on 4B
     # `L30` where `||R_30|| = 53.0`, and `8.89` on 9B `L30` where `||R_30|| = 191.6`).
-    eff_scale = width_scale
     r_med = _fit_residual_median(R_all, traj_ids, fit_trajs)
-    if r_med is not None and r_med > 1.0:
-        eff_scale = max(0.52 * width_scale, min(3.20 * width_scale, r_med / 21.55))
-
-    eff_aux_scale = eff_scale * 1.15
     R_aux_all = tensors.get(f"residuals.{aux_layer}") if aux_layer >= 0 else None
     r_aux_med = _fit_residual_median(R_aux_all, traj_ids, fit_trajs)
-    if r_aux_med is not None and r_aux_med > 1.0:
-        eff_aux_scale = max(eff_scale * 0.80, min(eff_scale * 1.35, r_aux_med / 9.20))
+    eff_scale, eff_aux_scale = _residual_scales(width_scale, r_med, r_aux_med)
 
     gamma_l22_cpu = _resolve_gamma_dst(meta, layer, d, model=model)
     anti_echo_blk = _extract_anti_echo_block(meta, tensors, layer, d, model=model) if use_anti_echo else None
@@ -1399,6 +1411,7 @@ def compile_fisher_cartridge_from_captures(
     raw_slots_by_rule: Dict[str, List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
     slots_by_mode: Dict[str, List[Tuple[str, int, torch.Tensor, torch.Tensor]]] = {}
 
+    fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
     for ob in orient_obs:
         rid = ob["obligation_id"]
         my_mode = ob.get("expected_mode")
@@ -1415,6 +1428,7 @@ def compile_fisher_cartridge_from_captures(
         if X_all_eff is not X_all and rid in eff_fit and eff_fit[rid].shape[0] > 0:
             within_blocks.append(eff_fit[rid])
 
+        negative_indices = set(ob["negative_prompt_indices"])
         for other_ob in orient_obs:
             orid = other_ob["obligation_id"]
             if orid == rid:
@@ -1422,6 +1436,19 @@ def compile_fisher_cartridge_from_captures(
             within_blocks.append(raw_fit[orid])
             other_mode = str(other_ob.get("expected_mode"))
             if other_mode != str(my_mode):
+                eligible_rows = [i for i in fit_indices[orid] if i in negative_indices]
+                if len(eligible_rows) != len(fit_indices[orid]):
+                    # Cached sub-cones and ribbon arcs include inadmissible
+                    # negatives. Rebuild the negative examples from legal anchors.
+                    if eligible_rows:
+                        anchors = X_all[eligible_rows]
+                        neg_blocks.append(anchors)
+                        if X_all_eff is not X_all:
+                            neg_blocks.append(X_all_eff[eligible_rows])
+                        arc = _build_ribbon_geodesic_arc(orid, anchors)
+                        if arc is not None:
+                            neg_blocks.append(arc)
+                    continue
                 neg_blocks.extend(subcones_by_rule[orid])
                 if orid in raw_fit and raw_fit[orid].shape[0] > 0:
                     neg_blocks.append(raw_fit[orid])
@@ -1637,8 +1664,6 @@ def compile_fisher_cartridge_from_captures(
 
     newline_family_set = {int(t) for t in period_plan.get("newline_family_token_ids", [198, 271, 695])}
     promote_period_tid = int(period_plan.get("promote_token_id", 198))
-    fixed_supp_weights = period_plan.get("fixed_suppress_token_weights") or []
-    emp_comp_w = float(period_plan.get("empirical_competitor_weight", 0.28))
     mgr_sub_scale = float(period_plan.get("manager_subtract_scale", 0.92))
     period_base_amp = float(period_plan.get("base_amp", 3.40))
 
@@ -1698,25 +1723,19 @@ def compile_fisher_cartridge_from_captures(
                     irls_steps=6, irls_neg_thresh=-4.0, irls_neg_mult=3.0,
                     centroid_ray_up=use_centroid_ray_up,
                 )
-                mgr_parts: List[Tuple[float, torch.Tensor]] = []
-                for tid_pair in fixed_supp_weights:
-                    tid_i, w_f = int(tid_pair[0]), float(tid_pair[1])
-                    vt = _tok_eff(tid_i)
-                    if vt is not None:
-                        mgr_parts.append((w_f, vt))
-
-                rc_ob = ob.get("readout_contrast") or {}
-                emp_supp_vecs = [
-                    _tok_eff(int(tid_s))
-                    for tid_s in rc_ob.get("suppress_token_ids", [])
-                    if int(tid_s) not in newline_family_set and _tok_eff(int(tid_s)) is not None
-                ]
-                if emp_supp_vecs and emp_comp_w > 0.0:
-                    mgr_parts.append((emp_comp_w, torch.stack(emp_supp_vecs, dim=0).mean(dim=0)))
-                if not mgr_parts:
+                # Each harvested occurrence contributes one competitor readout.
+                # A frequency histogram avoids allocating a vector per occurrence.
+                contrast = ob["readout_contrast"]
+                counts = Counter(contrast["suppress_token_ids"])
+                counts.update(token for row, token in contrast.get("competitor_by_row", {}).items()
+                              if fit_trajs is None or traj_ids[int(row)] in fit_trajs)
+                vectors = [(count, _tok_eff(int(tid))) for tid, count in counts.items()
+                           if int(tid) not in newline_family_set]
+                vectors = [(count, vec) for count, vec in vectors if vec is not None]
+                if not vectors:
                     continue
-                w_sum = sum(w for w, _ in mgr_parts)
-                v_mgr = sum((w / w_sum) * vec for w, vec in mgr_parts)
+                total = sum(count for count, _ in vectors)
+                v_mgr = sum((count / total) * vec for count, vec in vectors)
                 d_dot = v_nl - mgr_sub_scale * v_mgr
                 d_dot = project_out_downstream_anti_echo(
                     d_dot / d_dot.norm().clamp_min(1e-8),

@@ -26,8 +26,7 @@ pub use parallel::{
     run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
 };
 
-use portia_core::EpistemicRuleTag;
-use self::harvester::{activation_key, OnPolicyOracleHarvester};
+use self::harvester::OnPolicyOracleHarvester;
 use self::procedural::build_procedural_work_units;
 use anyhow::{bail, Context, Result};
 use obligations::assemble_oracle_obligations;
@@ -213,7 +212,6 @@ pub(super) fn finalize_oracle_capture_harvest(
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let total_rows = harvester.pre_rows.len();
-    verify_disjoint_router_rule_rows(&harvester)?;
     let assembled = assemble_oracle_obligations(
         &harvester,
         setup.resolved_layer,
@@ -286,7 +284,7 @@ pub(super) fn finalize_oracle_capture_harvest(
         status: CaptureStatus::Activations,
         activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
         obligations: Some(assembled.obligations),
-        required_payload_modes: Mode::ALL.to_vec(),
+        required_payload_modes: Mode::ALL.into_iter().filter(|mode| *mode != Mode::Result).collect(),
         capture_row_banks: harvester.row_banks,
         row_trajectory_ids: harvester.row_trajectory_ids,
         lowered_circuit_plan: Some(lowered_circuit_plan),
@@ -327,23 +325,4 @@ pub(super) fn finalize_oracle_capture_harvest(
         payload_distinct_positive_rows: assembled.distinct_payload_positives,
         output_path: output_path.to_path_buf(),
     })
-}
-
-fn verify_disjoint_router_rule_rows(harvester: &OnPolicyOracleHarvester<'_>) -> Result<()> {
-    let mut row_owner: BTreeMap<Vec<u64>, EpistemicRuleTag> = BTreeMap::new();
-    for rule in EpistemicRuleTag::ALL {
-        for &idx in harvester.groups.get(&rule).map(Vec::as_slice).unwrap_or(&[]) {
-            let key = activation_key(&harvester.pre_rows[idx]);
-            match row_owner.get(&key).copied() {
-                Some(other) if other != rule => bail!(
-                    "unimodal oracle rules {other} and {rule} harvested an identical activation row {idx}; the router diodes would be infeasible"
-                ),
-                Some(_) => {}
-                None => {
-                    row_owner.insert(key, rule);
-                }
-            }
-        }
-    }
-    Ok(())
 }

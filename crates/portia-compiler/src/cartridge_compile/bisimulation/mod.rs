@@ -257,6 +257,11 @@ pub fn verify_wire_cartridge_bisimulation(
                 expected_canonical_mode,
                 decode_basis,
                 spec.expected_mode,
+                &if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+                    orient_modes.admissible_modes(layer_idx, spec.positive_prompt_indices[r])
+                } else {
+                    BTreeSet::new()
+                },
                 &mut decode_checked,
                 &mut decode_matches,
             )?;

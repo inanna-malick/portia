@@ -35,10 +35,10 @@ fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
 #[test]
 fn structural_payload_boundary_filter_includes_write_opener_and_excludes_values() {
     for mode in Mode::ALL {
-        assert!(is_compiled_structural_payload_boundary(
+        assert_eq!(is_compiled_structural_payload_boundary(
             mode,
             &CaptureBoundary::CloseTag { subtoken_index: 0 }
-        ));
+        ), mode != Mode::Result);
         for sub_idx in 1..=4 {
             assert!(!is_compiled_structural_payload_boundary(
                 mode,

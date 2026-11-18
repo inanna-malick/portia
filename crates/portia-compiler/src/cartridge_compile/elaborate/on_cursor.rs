@@ -73,6 +73,11 @@ impl OrientTrunkModeSets {
         }
     }
 
+    pub(crate) fn admissible_modes(&self, layer: LayerIndex, row: usize) -> BTreeSet<Mode> {
+        Mode::ALL.into_iter().filter(|mode| self.by_layer_mode
+            .get(&(layer, *mode)).is_some_and(|rows| rows.contains(&row))).collect()
+    }
+
     /// Union of positive rows for `(OrientTrunk, layer, Some(my_mode))`, if applicable.
     #[must_use]
     pub(crate) fn same_mode_positive_rows(
