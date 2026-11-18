@@ -9,7 +9,8 @@ pub struct ProseEvidence {
     pub language: crate::procedural_sql::ScenarioLanguage,
     pub schema_visibility: crate::procedural_sql::SchemaVisibility,
     pub physical_identifiers: std::collections::BTreeSet<String>,
-    pub inherited_observations: Vec<String>,
+    #[serde(default, alias = "inherited_observations")]
+    pub inherited_history: Vec<PublicRoomEvidence>,
     pub turns: Vec<EvidenceTurn>,
     pub diff: TypedDbDiff,
     pub required_action: BranchTaskKind,
@@ -21,7 +22,50 @@ pub struct ProseEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceTurn {
     pub action: ObservedTurnStep,
-    pub observation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<String>,
+}
+
+impl EvidenceTurn {
+    /// Terminal actions belong to the conversation, but have no following tool reply.
+    /// Old receipts can contain the driver's synthetic acknowledgment for these actions.
+    pub fn from_recorded(action: ObservedTurnStep, wire: &str) -> Self {
+        let replied = match &action {
+            ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::Abstain { .. }
+            | ObservedTurnStep::Ask {
+                resolution: AskResolution::YieldedToUser,
+                ..
+            } => false,
+            ObservedTurnStep::Ask {
+                resolution:
+                    AskResolution::PrematureNudgeDelivered | AskResolution::OperatorClarified,
+                ..
+            }
+            | ObservedTurnStep::Probe { .. }
+            | ObservedTurnStep::Read { .. }
+            | ObservedTurnStep::Write { .. } => true,
+            ObservedTurnStep::Rejected { attempted, .. } => {
+                !matches!(attempted, Mode::Result | Mode::Abstain)
+            }
+        };
+        Self {
+            action,
+            observation: (replied && !wire.is_empty()).then(|| wire.to_owned()),
+        }
+    }
+}
+
+/// Legacy receipts preserved only tool responses. New receipts pair every public
+/// action and its wire-visible outcome within the room whose request it answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PublicRoomEvidence {
+    Room {
+        request: String,
+        turns: Vec<EvidenceTurn>,
+    },
+    LegacyObservation(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +103,7 @@ impl ProseEvidence {
         node: &ScenarioBranchNode,
         turns: Vec<EvidenceTurn>,
         snapshots: (&Path, &Path),
-        inherited_observations: &[String],
+        inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
         let before = TypedDbSnapshot::capture_file(snapshots.0)?;
         let diff = before.diff(&TypedDbSnapshot::capture_file(snapshots.1)?);
@@ -76,7 +120,7 @@ impl ProseEvidence {
             language: node.language(),
             schema_visibility: node.session.actor.schema_visibility,
             physical_identifiers: world.identifier_inventory().all_identifiers_lower(),
-            inherited_observations: inherited_observations.to_vec(),
+            inherited_history: inherited_history.to_vec(),
             turns,
             diff,
             required_action: node.task_kind.clone(),

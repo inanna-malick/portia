@@ -173,7 +173,7 @@ pub struct CompactNodeTranscriptTurn {
 
 impl CompactNodeTranscriptTurn {
     fn evidence(&self) -> portia_nursery::procedural_sql::EvidenceTurn {
-        portia_nursery::procedural_sql::EvidenceTurn {action:self.action.clone(),observation:self.observation.clone()}
+        portia_nursery::procedural_sql::EvidenceTurn::from_recorded(self.action.clone(), &self.observation)
     }
 }
 
@@ -203,8 +203,8 @@ pub struct ScenarioNodeReceipt {
     pub verdict: portia_nursery::procedural_sql::NodeEvalVerdict,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub prose_rubric: Option<RubricRecord>,
-    #[serde(default, skip_serializing_if="Vec::is_empty")]
-    pub inherited_observations: Vec<String>,
+    #[serde(default, alias="inherited_observations", skip_serializing_if="Vec::is_empty")]
+    pub inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,

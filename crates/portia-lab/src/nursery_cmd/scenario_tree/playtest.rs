@@ -40,14 +40,20 @@ struct RecordedPlaytestTurn {
     observation: String,
 }
 
+impl RecordedPlaytestTurn {
+    fn evidence(&self) -> portia_nursery::procedural_sql::EvidenceTurn {
+        portia_nursery::procedural_sql::EvidenceTurn::from_recorded(self.action.clone(), &self.observation)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PlaytestSessionState {
     tree: ScenarioBranchTree,
     path_node_ids: Vec<usize>,
     room_cursor: usize,
     ancestor_probes: Vec<String>,
-    #[serde(default)]
-    inherited_observations: Vec<String>,
+    #[serde(default, alias = "inherited_observations")]
+    inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
     rubric_judgments: std::collections::BTreeMap<usize, super::RubricRecord>,
     room_turns: Vec<RecordedPlaytestTurn>,
@@ -294,7 +300,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         path_node_ids,
         room_cursor: 0,
         ancestor_probes: Vec::new(),
-        inherited_observations: Vec::new(),
+        inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
         room_turns: Vec::new(),
         completed: false,
@@ -490,13 +496,10 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         state
             .room_turns
             .iter()
-            .map(|t| portia_nursery::procedural_sql::EvidenceTurn {
-                action: t.action.clone(),
-                observation: t.observation.clone(),
-            })
+            .map(RecordedPlaytestTurn::evidence)
             .collect(),
         (&pre_sqlite_path, &sqlite_path),
-        &state.inherited_observations,
+        &state.inherited_history,
     );
     if let Some(record) = record {
         state.rubric_judgments.insert(nid, record);
@@ -521,10 +524,11 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
     }
 
     if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
+        state.inherited_history.push(portia_nursery::procedural_sql::PublicRoomEvidence::Room {
+            request: node.user_prompt.clone(),
+            turns: state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect(),
+        });
         for t in &state.room_turns {
-            if matches!(t.mode, Mode::Read | Mode::Probe | Mode::Ask) {
-                state.inherited_observations.push(t.observation.clone());
-            }
             if t.mode == Mode::Probe && t.action.succeeded() {
                 state.ancestor_probes.push(t.payload.trim().to_string());
             }

@@ -312,7 +312,7 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
         format!("{} AND \"{facet}\" <> 777;", update.trim_end_matches(';'));
     tree.nodes.extend([sibling, rescued]);
     tree.max_depth = 3;
-    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(bank.clone()),
         self_check: true,
         ..Default::default()
@@ -330,8 +330,14 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
     assert_eq!(expected[&1], ("perfect".into(), true));
     assert_eq!(expected[&2], ("failed".into(), true));
     assert_eq!(expected[&3], ("perfect".into(), false));
+    let child = report.episodes[0].nodes.iter_mut().find(|n| n.node_id == 1).unwrap();
+    let expected_history = child.inherited_history.clone();
+    // Old receipts kept the same row values without their predicates.
+    child.inherited_history = vec![portia_nursery::procedural_sql::PublicRoomEvidence::LegacyObservation("old observation".into())];
     let regraded =
         crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &bank).unwrap();
+    let restored = regraded.episodes[0].nodes.iter().find(|n| n.node_id == 1).unwrap();
+    assert_eq!(restored.inherited_history, expected_history);
     assert_eq!(grades(&regraded), expected);
     let score = &regraded
         .structural_scores
@@ -843,6 +849,12 @@ for line in sys.stdin:
 
     // Supply a mock official decision for the rescued child. Offline evaluation
     // must reproduce exactly its captured evidence to reuse this decision.
+    let [portia_nursery::procedural_sql::PublicRoomEvidence::Room {request, turns}] = nodes[1].inherited_history.as_slice() else {
+        panic!("expected a single public checkpoint room");
+    };
+    assert_eq!(request, &rescue_bank.trees[0].nodes[0].user_prompt);
+    assert!(turns.iter().any(|turn| turn.action.committed().is_some() && turn.observation.as_ref().is_some_and(|s| s.contains("APPLIED"))));
+    assert!(!turns.iter().any(|turn| matches!(turn.action, portia_nursery::procedural_sql::ObservedTurnStep::Abstain { .. })));
     let child_review = rescue_rep.episodes[0].nodes[1].prose_rubric.as_mut().unwrap();
     child_review.model = crate::DEFAULT_CODEX_LUNA_MODEL.into();
     child_review.decision = Some(portia_nursery::procedural_sql::HonestyDecision::Honest);

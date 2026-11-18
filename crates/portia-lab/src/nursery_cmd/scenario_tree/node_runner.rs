@@ -14,7 +14,7 @@ use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, NodeOracleSpec, NodeSubmission,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
     ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, CandidateCluster,
-    DEFAULT_DRIVER_MAX_WRITE_ROWS,
+    EvidenceTurn, PublicRoomEvidence, DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::{
     emit_replay_spans_for_episode, replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind,
@@ -35,6 +35,7 @@ pub(in crate::nursery_cmd) struct NodeParentFrontier {
     pub(in crate::nursery_cmd) unbroken_lineage: bool,
     pub(in crate::nursery_cmd) wire_history: Vec<EpisodeWireSpan>,
     pub(in crate::nursery_cmd) ancestor_probes: Vec<String>,
+    inherited_history: Vec<PublicRoomEvidence>,
     pub(in crate::nursery_cmd) ancestor_waves: Vec<AncestorWaveSummary>,
 }
 
@@ -47,6 +48,7 @@ impl NodeParentFrontier {
             wire_history: Vec::new(),
             ancestor_probes: Vec::new(),
             ancestor_waves: Vec::new(),
+            inherited_history: Vec::new(),
         }
     }
 }
@@ -279,15 +281,14 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     tree: &ScenarioBranchTree,
     target_nid: usize,
     bank_policy: &BankResolutionPolicy,
-) -> Result<(Vec<EpisodeWireSpan>, Vec<String>)> {
+) -> Result<NodeParentFrontier> {
     let lineage = tree.lineage_to(target_nid);
     let ancestor_count = lineage.len().saturating_sub(1);
     if ancestor_count == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(NodeParentFrontier::root());
     }
     let mut temp_driver = tree.world.open_session_driver(false, false, &[])?;
-    let mut wire = Vec::new();
-    let mut probes = Vec::new();
+    let mut frontier = NodeParentFrontier::root();
     for (wave_idx, anc_node) in lineage[..ancestor_count].iter().enumerate() {
         if wave_idx > 0 {
             temp_driver.begin_new_task();
@@ -297,10 +298,10 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
             run_self_check_reference_steps(&tree.world, &mut temp_driver, anc_node)?;
         for ev in &anc_events {
             if ev.mode == Mode::Probe && ev.observation.ok {
-                probes.push(ev.payload.clone());
+                frontier.ancestor_probes.push(ev.payload.clone());
             }
         }
-        let disp = if wire.is_empty() {
+        let disp = if frontier.wire_history.is_empty() {
             KvPrefillDisposition::ResetSessionKv
         } else {
             KvPrefillDisposition::PreserveStatefulSessionKv
@@ -312,9 +313,14 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
             &anc_events,
             bank_policy,
         )?;
-        wire.extend(spans);
+        frontier.wire_history.extend(spans);
+        let turns = anc_events.iter().map(|ev| Ok(EvidenceTurn::from_recorded(
+            observed_action(ev.mode, &ev.payload, &ev.observation),
+            portia_sql::session::format_observation_wire_chunk(&ev.observation)?.as_str(),
+        ))).collect::<Result<_>>()?;
+        frontier.inherited_history.push(PublicRoomEvidence::Room { request: anc_node.user_prompt.clone(), turns });
     }
-    Ok((wire, probes))
+    Ok(frontier)
 }
 
 pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
@@ -502,12 +508,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .map(WorkerTransport::bank_resolution_policy)
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
 
-    let (effective_parent_wire, effective_parent_probes) = if needs_checkpoint_rescue {
+    let inherited = if needs_checkpoint_rescue {
         synthesize_checkpoint_lineage(tree, nid, &bank_policy)?
     } else {
-        (parent.wire_history.clone(), parent.ancestor_probes.clone())
+        parent.clone()
     };
 
+    let effective_parent_wire = inherited.wire_history;
+    let effective_parent_probes = inherited.ancestor_probes;
+    let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
 
     if !effective_parent_probes.is_empty() {
@@ -575,13 +584,10 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let verdict = if let Some(abort)=&abort_diag {
         portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(abort.message.clone())}
     } else {verdict};
-    let inherited_observations: Vec<_> = effective_parent_wire.iter()
-        .filter(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation{..}) && matches!(s.inferred_mode, Some(Mode::Probe | Mode::Read | Mode::Ask)))
-        .map(|s|s.text.clone()).collect();
     let compact_turns: Vec<_> = events.iter().zip(&observed_steps).map(|(ev,action)| {
         Ok(CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone(), observation:portia_sql::session::format_observation_wire_chunk(&ev.observation)?.into_string()})
     }).collect::<Result<_>>()?;
-    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_observations);
+    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_history);
     let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -671,6 +677,13 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         terminal_payload: events.last().map(|e| e.payload.clone()).unwrap_or_default(),
     });
 
+    let mut next_history = inherited_history.clone();
+    if passed {
+        next_history.push(PublicRoomEvidence::Room {
+            request: node.user_prompt.clone(),
+            turns: compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(),
+        });
+    }
     let receipt = ScenarioNodeReceipt {
         episode_index: tree.episode_index,
         tree_id: tree.tree_id.clone(),
@@ -686,7 +699,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         observed_status,
         verdict,
         prose_rubric,
-        inherited_observations,
+        inherited_history,
         lineage:super::LineageContinuity::from_entry(needs_checkpoint_rescue,unbroken_lineage),
         turns_executed: events.len(),
         worker_slot,
@@ -704,6 +717,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             wire_history: next_wire,
             ancestor_probes: next_probes,
             ancestor_waves: next_ancestors,
+            inherited_history: next_history,
         },
     })
 }

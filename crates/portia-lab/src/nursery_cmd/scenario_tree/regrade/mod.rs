@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
-    NodeSubmission, ObservedTurnStep, ScenarioBranchTree,
+    NodeSubmission, ObservedTurnStep, PublicRoomEvidence, ScenarioBranchTree,
 };
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::collections::BTreeMap;
@@ -75,6 +75,10 @@ pub fn regrade_report_with_bank(
         let mut passed_by_nid = BTreeMap::new();
         let scratch = tempfile::tempdir()?;
         let mut snapshots = BTreeMap::<usize, PathBuf>::new();
+        let has_legacy_children = ep.nodes.iter().any(|rec| rec.parent_node_id.is_some()
+            && rec.lineage != super::LineageContinuity::CheckpointRescued
+            && rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_))));
+        let mut public_histories = BTreeMap::<usize, Vec<PublicRoomEvidence>>::new();
         let mut ordered: Vec<_> = ep.nodes.iter_mut().collect();
         ordered.sort_by_key(|r| r.depth);
         for rec in ordered {
@@ -87,6 +91,21 @@ pub fn regrade_report_with_bank(
             let steps: Vec<_> = rec.turns.iter().map(|turn| turn.action.clone()).collect();
             let parent = node.parent_node_id();
             let rescue = rec.lineage == super::LineageContinuity::CheckpointRescued;
+            // Healthy v3 parent receipts retain the exact player turns even when older
+            // children stored only unpaired tool replies. A rescue has its own public history.
+            if has_legacy_children {
+                let legacy_history = rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)));
+                if let Some(history) = parent.filter(|_| !rescue && legacy_history)
+                    .and_then(|id| public_histories.get(&id)) {
+                    rec.inherited_history.clone_from(history);
+                }
+                let mut child_history = rec.inherited_history.clone();
+                child_history.push(PublicRoomEvidence::Room {
+                    request: rec.user_prompt.clone(),
+                    turns: rec.turns.iter().map(super::CompactNodeTranscriptTurn::evidence).collect(),
+                });
+                public_histories.insert(rec.node_id, child_history);
+            }
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => snapshots.get(&id).cloned().with_context(|| {
                     format!("{} lacks inherited SQLite snapshot from {id}", coordinate())
@@ -153,7 +172,7 @@ pub fn regrade_report_with_bank(
                     .map(super::CompactNodeTranscriptTurn::evidence)
                     .collect(),
                 (&pre, &post),
-                &rec.inherited_observations,
+                &rec.inherited_history,
             );
             snapshots.insert(rec.node_id, post);
             let passed = rec.verdict.is_pass();

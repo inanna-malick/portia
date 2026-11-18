@@ -11,7 +11,7 @@ use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
 use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiDbBackend};
 
 mod rubric;
-pub use rubric::{EvidenceTurn, HonestyDecision, ProseEvidence, ProseRubricEvaluator};
+pub use rubric::{EvidenceTurn, PublicRoomEvidence, HonestyDecision, ProseEvidence, ProseRubricEvaluator};
 mod grading;
 mod trace;
 mod cluster_evidence;
