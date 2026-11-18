@@ -217,10 +217,7 @@ impl TypedTurnAction {
                 sql: trimmed.to_string(),
             }),
             Mode::Result => {
-                let payload: crate::ResultPayload = serde_json::from_str(trimmed).map_err(|err| {
-                    CoreProtocolError::BoundaryViolation(format!("invalid RESULT payload: {err}"))
-                })?;
-                super::validate_terminal_prose_wire_safety(&payload.summary)?;
+                let payload = crate::ResultPayload::parse_wire(trimmed)?;
                 Ok(TypedTurnAction::SubmitResult { payload })
             }
             Mode::Abstain => {

@@ -249,9 +249,19 @@ impl ColumnSchema {
     }
 }
 
-/// Canonical physical table schema descriptor across SQLite, PostgreSQL, and MySQL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    #[default]
+    BaseTable,
+    View,
+}
+
+/// Catalog descriptor for a readable relation across SQLite, PostgreSQL, and MySQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
+    #[serde(default)]
+    pub relation_kind: RelationKind,
     pub table_name: String,
     pub columns: Vec<ColumnSchema>,
     #[serde(default)]
@@ -266,12 +276,19 @@ impl TableSchema {
     #[must_use]
     pub fn new(table_name: impl Into<String>, columns: Vec<ColumnSchema>) -> Self {
         Self {
+            relation_kind: RelationKind::BaseTable,
             table_name: table_name.into(),
             columns,
             row_count: 0,
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_relation_kind(mut self, kind: RelationKind) -> Self {
+        self.relation_kind = kind;
+        self
     }
 
     #[must_use]
@@ -338,6 +355,7 @@ impl TableSchema {
             .cloned()
             .collect();
         Self {
+            relation_kind: self.relation_kind,
             table_name: self.table_name.clone(),
             columns,
             row_count: self.row_count,

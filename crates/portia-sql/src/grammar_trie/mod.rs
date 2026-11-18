@@ -19,7 +19,7 @@ pub use portia_core::{ColumnSchema, TableSchema};
 
 pub use cartridge::{
     compile_epistemic_span_grammar, sealed_mode_empty_payload_spec, CatalogDiscovery,
-    EpistemicSqlGrammarCartridge, SessionMutability, TaskEpistemicPhase,
+    EpistemicSqlGrammarCartridge, SessionMutability, DiscoveryPhase, PendingWriteObligation, EpistemicPhaseState,
 };
 pub use catalog_bridge::{
     inspect_all_table_schemas, inspect_table_schema, is_quarantined_grammar_trie_decoy_column,

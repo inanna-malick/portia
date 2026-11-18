@@ -1,6 +1,6 @@
 //! Epoch tracking, schema discovery, and epistemic grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
-use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState, TaskWriteHistory};
+use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState};
 use crate::engine::{SqlRow, SqlValue};
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
@@ -61,7 +61,7 @@ impl LiveSqlSessionDriver {
                     *ver += delta;
                 }
             }
-            self.task.pending_verification_tables.clear();
+            // Another connection changing a table cannot verify our pending write.
             return true;
         }
         false
@@ -142,23 +142,18 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
-    pub const fn task_epistemic_phase(&self) -> crate::TaskEpistemicPhase {
+    pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
         self.task.epistemic_phase()
     }
 
     #[must_use]
-    pub const fn task_write_history(&self) -> TaskWriteHistory {
-        self.task.writes
-    }
-
-    #[must_use]
     pub const fn task_writes_committed(&self) -> u64 {
-        self.task.writes.committed_count()
+        self.task.writes_committed
     }
 
     #[must_use]
     pub const fn task_write_executed(&self) -> bool {
-        self.task.writes.has_committed_write()
+        self.task.writes_committed > 0
     }
 
     fn with_epistemic_cartridge<T>(
@@ -177,8 +172,7 @@ impl LiveSqlSessionDriver {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            task_phase: self.task.epistemic_phase(),
-            write_confirm: self.task.write_confirm,
+            phase: self.task.epistemic_phase(),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {

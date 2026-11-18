@@ -12,7 +12,7 @@ use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fmt};
+use std::{collections::BTreeSet, fmt};
 
 /// An ordered JSON object. A duplicate key is an error even when its value
 /// agrees with the earlier entry.
@@ -29,7 +29,7 @@ impl TryFrom<Vec<(String, SqlScalar)>> for ResultRowObject {
     type Error = anyhow::Error;
 
     fn try_from(mut cells: Vec<(String, SqlScalar)>) -> Result<Self> {
-        let mut seen = HashSet::with_capacity(cells.len());
+        let mut seen = BTreeSet::new();
         for (key, scalar) in &mut cells {
             ensure!(seen.insert(key.as_str()), "duplicate result column {key:?}");
             // Programmatically constructed result rows have exactly the same
@@ -38,7 +38,7 @@ impl TryFrom<Vec<(String, SqlScalar)>> for ResultRowObject {
                 SqlScalar::Blob(_) | SqlScalar::Real(_) | SqlScalar::UInt(_) => {
                     *scalar = SqlScalar::try_from(scalar.to_wire_value())?
                 }
-                _ => {}
+                SqlScalar::Null | SqlScalar::Bool(_) | SqlScalar::Int(_) | SqlScalar::Text(_) => {}
             }
         }
         Ok(Self(cells))
@@ -93,7 +93,7 @@ fn deserialize_rows<'de, D: Deserializer<'de>>(
 
 fn validate_row_keys(rows: &[ResultRowObject]) -> Result<()> {
     if let Some((first, rest)) = rows.split_first() {
-        let keys: HashSet<_> = first.iter().map(|(k, _)| k).collect();
+        let keys: BTreeSet<_> = first.iter().map(|(k, _)| k).collect();
         for row in rest {
             ensure!(
                 row.0.len() == keys.len() && row.iter().all(|(k, _)| keys.contains(k)),
@@ -105,11 +105,27 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<()> {
 }
 
 impl ResultPayload {
+    /// Parse a terminal completion using the same JSON and prose framing rules as the relay.
+    pub fn parse_wire(raw: &str) -> Result<Self, crate::CoreProtocolError> {
+        let payload: Self = serde_json::from_str(raw.trim()).map_err(|err|
+            crate::CoreProtocolError::BoundaryViolation(format!("invalid RESULT payload: {err}")))?;
+        crate::relay::validate_terminal_prose_wire_safety(&payload.summary)?;
+        Ok(payload)
+    }
+
     /// Payload grammar includes the exact relay detachment suffix.
     pub fn span_grammar() -> crate::GrammarCartridgeSpec {
+        Self::span_grammar_with_row_limit(None)
+    }
+
+    pub fn span_grammar_with_row_limit(max_items: Option<usize>) -> crate::GrammarCartridgeSpec {
+        let mut schema = Self::json_schema();
+        if let Some(limit) = max_items {
+            schema["properties"]["rows"]["maxItems"] = json!(limit);
+        }
         crate::GrammarCartridgeSpec::LarkGrammar(format!(
             "start: result \"\\n</result>\"\nresult: %json {}",
-            Self::json_schema()
+            schema
         ))
     }
 

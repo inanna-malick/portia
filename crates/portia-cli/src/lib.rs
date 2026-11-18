@@ -29,7 +29,7 @@ pub use driver::{
     extract_ask_interaction_mode, parse_ask_user_reply, parse_clarification_reply,
     strip_markdown_code_fence, AskInteractionMode, AskUserReply, AskWidgetKind, ColumnSchemaInfo,
     CoroutineStepEffect, DriverObservation, EpistemicDomainEnv, LiveSqlSessionDriver,
-    ReadPreviewSnapshot, TableSchemaInfo, TaskEpistemicState, TaskWriteHistory,
+    ReadPreviewSnapshot, TableSchemaInfo, TaskEpistemicState,
 };
 pub use portia_core::{WriteConfirmReply, WriteConfirmState};
 pub use portia_rpc::SessionId;

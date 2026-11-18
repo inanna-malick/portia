@@ -216,7 +216,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     // Warm follow-up `begin_new_task()` (`TaskStart` with previously probed schema) keeps `Ask`
     // (`R0` chitchat) legal while sealing `Result` and writable non-vetoed `Abstain` until data is observed:
     let warm_task_start_cart = EpistemicSqlGrammarCartridge {
-        task_phase: TaskEpistemicPhase::TaskStart,
+        phase: EpistemicPhaseState { discovery: DiscoveryPhase::TaskStart, ..Default::default() },
         ..probing_partial_cart
     };
     assert_eq!(
@@ -281,7 +281,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
 
     // OperatorVetoed seals Write, Ask, and Result while keeping Probe, Read, and Abstain legal!
     let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
-        write_confirm: WriteConfirmState::OperatorVetoed,
+        phase: EpistemicPhaseState { write_confirm: WriteConfirmState::OperatorVetoed, ..partial_probed_cart.phase },
         ..partial_probed_cart
     };
     assert_eq!(
@@ -296,7 +296,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     }
 
     let vetoed_all_probed_cart = EpistemicSqlGrammarCartridge {
-        write_confirm: WriteConfirmState::OperatorVetoed,
+        phase: EpistemicPhaseState { write_confirm: WriteConfirmState::OperatorVetoed, ..all_probed_cart.phase },
         ..all_probed_cart
     };
     assert_eq!(
@@ -316,7 +316,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     for wc in [WriteConfirmState::Ready, WriteConfirmState::OperatorVetoed] {
         let ro_cart = EpistemicSqlGrammarCartridge {
             mutability: SessionMutability::ReadOnly,
-            write_confirm: wc,
+            phase: EpistemicPhaseState { write_confirm: wc, ..partial_probed_cart.phase },
             ..partial_probed_cart
         };
         assert!(!ro_cart.legal_modes().contains(&Mode::Write));

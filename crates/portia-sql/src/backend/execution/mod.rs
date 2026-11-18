@@ -3,6 +3,7 @@
 
 pub(crate) mod executor;
 pub(crate) mod row_decode;
+pub(crate) mod sqlite_read;
 pub(crate) mod write_error;
 pub(crate) mod write_tx;
 

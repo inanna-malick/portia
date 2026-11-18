@@ -8,7 +8,7 @@ use crate::engine::EngineError;
 use crate::session::observation::{
     strip_markdown_code_fence, DriverObservation, ObservationOperation,
 };
-use crate::{GuardedWriteError, SqlDialectKind};
+use crate::{GuardedWriteError, PendingWriteObligation, SqlDialectKind};
 use anyhow::Result;
 use portia_core::{Mode, SessionInterruptReply};
 use std::collections::BTreeSet;
@@ -101,6 +101,7 @@ impl LiveSqlSessionDriver {
                     );
                 }
                 SessionInterruptReply::ReviseWrite { operator_note: note } if !note.trim().is_empty() => {
+                    self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
                     return DriverObservation::ok_write_revised(
                         event_id,
                         self.db_version,
@@ -109,7 +110,10 @@ impl LiveSqlSessionDriver {
                         note,
                     );
                 }
-                _ => {
+                SessionInterruptReply::ReviseWrite { .. }
+                | SessionInterruptReply::ClarifyAnswer(_)
+                | SessionInterruptReply::PrematureAskNudge(_)
+                | SessionInterruptReply::YieldTerminalAsk => {
                     self.rollback_event_id();
                     return self.fail_obs(event_id, Mode::Write, "Invalid or empty write confirmation reply".into(), Some(write_op));
                 }
@@ -142,16 +146,18 @@ impl LiveSqlSessionDriver {
                 });
                 let target_tbl_name = self.dialect_table_name(&target_ref.table);
                 if affected > 0 {
-                    self.task.writes = self.task.writes.record_committed();
+                    self.task.writes_committed += 1;
+                    self.task.pending_write = PendingWriteObligation::None;
                     if target_in_active_schema {
                         self.task
                             .pending_verification_tables
                             .insert(target_tbl_name.clone());
                     }
                 } else if pre_epoch.is_none() && !outcome.mutated_tables.is_empty() {
-                    self.task.writes = self.task.writes.record_committed();
+                    self.task.writes_committed += 1;
+                    self.task.pending_write = PendingWriteObligation::None;
                 } else {
-                    self.task.writes = self.task.writes.record_uncommitted_attempt();
+                    self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                 }
                 let post_epoch = self.sqlite_epoch_fingerprint();
                 if let (Some(pre_epoch), Some(post_epoch)) = (pre_epoch, post_epoch) {
@@ -201,7 +207,7 @@ impl LiveSqlSessionDriver {
                 )
             }
             Err(e) => {
-                self.task.writes = self.task.writes.record_uncommitted_attempt();
+                self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                 let interrupt_code = match dialect {
                     SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",

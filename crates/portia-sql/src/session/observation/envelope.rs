@@ -37,10 +37,18 @@ pub fn strip_markdown_code_fence(raw: &str) -> &str {
 /// Foreign-key and `CHECK` constraints attached to a `DESCRIBE <table>;` probe observation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeTableConstraints {
+    pub relation_kind: portia_core::RelationKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_constraints: Vec<String>,
+}
+
+/// A repeated read at the same database epoch whose complete result was observed earlier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatedRead {
+    pub prior_row_count: usize,
+    pub unread_probed_tables: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +74,11 @@ struct DriverObservationWire {
     #[serde(default)]
     execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(default)]
+    repeated_read: Option<RepeatedRead>,
+    #[serde(default)]
     foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
+    #[serde(default)]
+    relation_kind: Option<portia_core::RelationKind>,
     #[serde(default)]
     check_constraints: Vec<String>,
 }
@@ -105,9 +117,11 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             write_confirm: wire.write_confirm,
             is_chat_continuation: wire.is_chat_continuation,
             execution_limit_hit: wire.execution_limit_hit,
-            probe_constraints: (!wire.foreign_keys.is_empty() || !wire.check_constraints.is_empty())
+            repeated_read: wire.repeated_read,
+            probe_constraints: (wire.relation_kind.is_some() || !wire.foreign_keys.is_empty() || !wire.check_constraints.is_empty())
                 .then(|| {
                     Box::new(ProbeTableConstraints {
+                        relation_kind: wire.relation_kind.unwrap_or_default(),
                         foreign_keys: wire.foreign_keys,
                         check_constraints: wire.check_constraints,
                     })
@@ -143,6 +157,8 @@ pub struct DriverObservation {
     pub is_chat_continuation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_limit_hit: Option<SqlExecutionLimitHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_read: Option<RepeatedRead>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
 }
@@ -171,6 +187,7 @@ impl DriverObservation {
             write_confirm,
             is_chat_continuation: false,
             execution_limit_hit: None,
+            repeated_read: None,
             probe_constraints: None,
         }
     }
@@ -357,15 +374,13 @@ impl DriverObservation {
     #[must_use]
     pub fn with_table_constraints(
         mut self,
+        relation_kind: portia_core::RelationKind,
         foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
         check_constraints: Vec<String>,
     ) -> Self {
-        if !foreign_keys.is_empty() || !check_constraints.is_empty() {
-            self.probe_constraints = Some(Box::new(ProbeTableConstraints {
-                foreign_keys,
-                check_constraints,
-            }));
-        }
+        self.probe_constraints = Some(Box::new(ProbeTableConstraints {
+            relation_kind, foreign_keys, check_constraints,
+        }));
         self
     }
 }

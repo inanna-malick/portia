@@ -132,7 +132,7 @@ fn compile_table_update_assign(
 fn compile_table_dml_specs(schemas: &[TableSchema], dialect: SqlDialectKind) -> Vec<CompiledTableDmlSpec> {
     let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     let mut specs = Vec::with_capacity(dedup.len());
-    for (idx, sc) in dedup.into_iter().enumerate() {
+    for (idx, sc) in dedup.into_iter().filter(|sc| sc.relation_kind == portia_core::RelationKind::BaseTable).enumerate() {
         let tbl_term_name = format!("SCHEMA_TBL_{idx}_IDENT");
         let Some(tbl_term_def) = compile_schema_ident_terminal(
             std::iter::once(sc.table_name.as_str()), &tbl_term_name, dialect,

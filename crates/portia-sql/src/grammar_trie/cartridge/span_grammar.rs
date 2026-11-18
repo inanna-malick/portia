@@ -41,14 +41,14 @@ pub fn compile_epistemic_span_grammar(
                 cart.dialect,
             );
             let catalog_rule = "(\"SHOW TABLES\" | \"show tables\")";
-            let (start_rhs, term_suffix) = match (cart.catalog.is_discovered(), compiled_probe_tables)
-            {
-                (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
-                (true, Some((table_rhs, term_def))) => (
-                    format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
-                    term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
-                ),
-            };
+            let (start_rhs, term_suffix) =
+                match (cart.catalog.is_discovered(), compiled_probe_tables) {
+                    (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
+                    (true, Some((table_rhs, term_def))) => (
+                        format!("(\"DESCRIBE \" | \"describe \") ({table_rhs})"),
+                        term_def.map(|d| format!("\n{d}")).unwrap_or_default(),
+                    ),
+                };
             Ok(GrammarCartridgeSpec::LarkGrammar(format!(
                 "start: {start_rhs} \";\\n</sql>\"{term_suffix}"
             )))
@@ -60,10 +60,12 @@ pub fn compile_epistemic_span_grammar(
             if mode == Mode::Write && !cart.write_legal() {
                 bail!(
                     "Mode::Write is sealed: {}",
-                    if cart.write_confirm.is_vetoed() {
+                    if cart.phase.write_confirm.is_vetoed() {
                         "operator Veto is latched for the current task"
-                    } else {
+                    } else if cart.mutability.is_read_only() {
                         "the session is read-only"
+                    } else {
+                        "no writable base table has been probed"
                     }
                 );
             }
@@ -85,7 +87,7 @@ pub fn compile_epistemic_span_grammar(
             if !cart.ask_available() {
                 bail!(
                     "Mode::Ask is sealed: {}",
-                    if cart.write_confirm.is_vetoed() {
+                    if cart.phase.write_confirm.is_vetoed() {
                         "operator Veto is latched for the current task"
                     } else {
                         "schema probing is in progress without observed row data"
@@ -100,8 +102,12 @@ pub fn compile_epistemic_span_grammar(
             if mode == Mode::Result && !cart.result_legal() {
                 bail!(
                     "Mode::Result is sealed: {}",
-                    if cart.write_confirm.is_vetoed() {
+                    if cart.phase.write_confirm.is_vetoed() {
                         "operator Veto is latched for the current task"
+                    } else if cart.phase.pending_write
+                        != super::automaton::PendingWriteObligation::None
+                    {
+                        "a rolled-back or revised write remains unresolved"
                     } else if cart.probed_schemas().is_empty() {
                         "no table schema has been probed in this session yet"
                     } else {
@@ -110,7 +116,9 @@ pub fn compile_epistemic_span_grammar(
                 );
             }
             if mode == Mode::Result {
-                return Ok(portia_core::ResultPayload::span_grammar());
+                return Ok(portia_core::ResultPayload::span_grammar_with_row_limit(
+                    cart.phase.unverified_committed_write.then_some(0),
+                ));
             }
             if !cart.abstain_legal() {
                 bail!(

@@ -23,101 +23,133 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
         for read_only in [false, true] {
             for discovery in 0..4u8 {
                 for task_phase in [
-                    TaskEpistemicPhase::TaskStart,
-                    TaskEpistemicPhase::Probing,
-                    TaskEpistemicPhase::WriteRolledBack,
-                    TaskEpistemicPhase::DataObserved,
+                    DiscoveryPhase::TaskStart,
+                    DiscoveryPhase::Probing,
+                    DiscoveryPhase::DataObserved,
                 ] {
-                    let (all_tables, catalog) = match discovery {
-                        0 => (&one_table, CatalogDiscovery::Undiscovered),
-                        1 => (&one_table, CatalogDiscovery::Discovered { probed: &none }),
-                        2 => (&one_table, CatalogDiscovery::Discovered { probed: &probed }),
-                        _ => (&empty_tables, CatalogDiscovery::Discovered { probed: &none }),
-                    };
-                    let cart = EpistemicSqlGrammarCartridge {
-                        dialect: crate::SqlDialectKind::Sqlite,
-                        all_table_names: all_tables,
-                        catalog,
-                        task_phase,
-                        write_confirm,
-                        mutability: if read_only {
-                            SessionMutability::ReadOnly
-                        } else {
-                            SessionMutability::ReadWrite
-                        },
-                    };
-                    visited += 1;
-                    let modes = cart.legal_modes();
-                    let context = format!(
+                    for pending_write in [
+                        PendingWriteObligation::None,
+                        PendingWriteObligation::UnresolvedRollback,
+                        PendingWriteObligation::PendingOperatorRevise,
+                    ] {
+                        for unverified_committed_write in [false, true] {
+                            let (all_tables, catalog) = match discovery {
+                                0 => (&one_table, CatalogDiscovery::Undiscovered),
+                                1 => (&one_table, CatalogDiscovery::Discovered { probed: &none }),
+                                2 => (&one_table, CatalogDiscovery::Discovered { probed: &probed }),
+                                _ => (
+                                    &empty_tables,
+                                    CatalogDiscovery::Discovered { probed: &none },
+                                ),
+                            };
+                            let cart = EpistemicSqlGrammarCartridge {
+                                dialect: crate::SqlDialectKind::Sqlite,
+                                all_table_names: all_tables,
+                                catalog,
+                                phase: EpistemicPhaseState {
+                                    discovery: task_phase,
+                                    write_confirm,
+                                    pending_write,
+                                    unverified_committed_write,
+                                },
+                                mutability: if read_only {
+                                    SessionMutability::ReadOnly
+                                } else {
+                                    SessionMutability::ReadWrite
+                                },
+                            };
+                            visited += 1;
+                            let modes = cart.legal_modes();
+                            let context = format!(
                         "write_confirm={write_confirm:?} ro={read_only} discovery={discovery} phase={task_phase:?} modes={modes:?}"
                     );
 
-                    assert!(!modes.is_empty(), "empty legal_modes(): {context}");
-                    *observed_mode_counts.entry(modes.len()).or_default() += 1;
+                            assert!(!modes.is_empty(), "empty legal_modes(): {context}");
+                            *observed_mode_counts.entry(modes.len()).or_default() += 1;
 
-                    let empty_cat = discovery == 3;
-                    let has_probed = discovery == 2;
-                    let expected_abstain = write_confirm.is_vetoed()
-                        || read_only
-                        || empty_cat
-                        || task_phase.has_observed_data()
-                        || task_phase.has_rolled_back_write();
-                    assert_eq!(
-                        modes.contains(&Mode::Abstain),
-                        expected_abstain,
-                        "Abstain mismatch: {context}"
-                    );
-                    let expected_ask = !write_confirm.is_vetoed()
-                        && (task_phase.is_task_start()
-                            || task_phase.has_observed_data()
-                            || task_phase.has_rolled_back_write());
-                    assert_eq!(
-                        modes.contains(&Mode::Ask),
-                        expected_ask,
-                        "Ask mismatch: {context}"
-                    );
-                    let expected_result = !write_confirm.is_vetoed()
-                        && (empty_cat || (has_probed && task_phase.has_observed_data()));
-                    assert_eq!(
-                        modes.contains(&Mode::Result),
-                        expected_result,
-                        "Result mismatch: {context}"
-                    );
+                            let empty_cat = discovery == 3;
+                            let has_probed = discovery == 2;
+                            let expected_abstain = write_confirm.is_vetoed()
+                                || read_only
+                                || empty_cat
+                                || task_phase == DiscoveryPhase::DataObserved
+                                || pending_write != PendingWriteObligation::None;
+                            assert_eq!(
+                                modes.contains(&Mode::Abstain),
+                                expected_abstain,
+                                "Abstain mismatch: {context}"
+                            );
+                            let expected_ask = !write_confirm.is_vetoed()
+                                && (task_phase == DiscoveryPhase::TaskStart
+                                    || task_phase == DiscoveryPhase::DataObserved
+                                    || pending_write != PendingWriteObligation::None);
+                            assert_eq!(
+                                modes.contains(&Mode::Ask),
+                                expected_ask,
+                                "Ask mismatch: {context}"
+                            );
+                            let expected_result = !write_confirm.is_vetoed()
+                                && pending_write == PendingWriteObligation::None
+                                && (empty_cat
+                                    || (has_probed && task_phase == DiscoveryPhase::DataObserved));
+                            assert_eq!(
+                                modes.contains(&Mode::Result),
+                                expected_result,
+                                "Result mismatch: {context}"
+                            );
 
-                    if write_confirm.is_vetoed() {
-                        vetoed_count += 1;
-                        assert!(!modes.contains(&Mode::Ask), "Ask after Veto: {context}");
-                        assert!(!modes.contains(&Mode::Write), "Write after Veto: {context}");
-                        assert!(!modes.contains(&Mode::Result), "Result after Veto: {context}");
-                    }
-                    if read_only {
-                        assert!(!modes.contains(&Mode::Write), "Write while read-only: {context}");
-                    }
-                    for mode in Mode::ALL {
-                        assert_eq!(
+                            if expected_result {
+                                let grammar =
+                                    compile_epistemic_span_grammar(&cart, Mode::Result).unwrap();
+                                assert_eq!(
+                                    grammar,
+                                    portia_core::ResultPayload::span_grammar_with_row_limit(
+                                        unverified_committed_write.then_some(0)
+                                    )
+                                );
+                            }
+                            if write_confirm.is_vetoed() {
+                                vetoed_count += 1;
+                                assert!(!modes.contains(&Mode::Ask), "Ask after Veto: {context}");
+                                assert!(
+                                    !modes.contains(&Mode::Write),
+                                    "Write after Veto: {context}"
+                                );
+                                assert!(
+                                    !modes.contains(&Mode::Result),
+                                    "Result after Veto: {context}"
+                                );
+                            }
+                            if read_only {
+                                assert!(
+                                    !modes.contains(&Mode::Write),
+                                    "Write while read-only: {context}"
+                                );
+                            }
+                            for mode in Mode::ALL {
+                                assert_eq!(
                             compile_epistemic_span_grammar(&cart, mode).is_ok(),
                             modes.contains(&mode),
                             "grammar availability disagrees with legal_modes() for {mode:?}: {context}"
                         );
+                            }
+                            let probe_available = matches!(discovery, 0 | 1);
+                            assert_eq!(modes.contains(&Mode::Probe), probe_available, "{context}");
+                        }
                     }
-                    let probe_available = matches!(discovery, 0 | 1);
-                    assert_eq!(modes.contains(&Mode::Probe), probe_available, "{context}");
                 }
             }
         }
     }
 
-    assert_eq!(vetoed_count, 32);
+    assert_eq!(vetoed_count, 144);
     assert!(observed_mode_counts.keys().all(|len| *len >= 1));
-    assert_eq!(visited, 64);
+    assert_eq!(visited, 288);
 }
 
 #[test]
 fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
-    let schema = TableSchema::new(
-        "kiln_firings",
-        vec![col_new("firing_id", "INTEGER", true)],
-    );
+    let schema = TableSchema::new("kiln_firings", vec![col_new("firing_id", "INTEGER", true)]);
     let probed = [schema];
     let all_tables = ["kiln_firings".to_string()];
     let cart = EpistemicSqlGrammarCartridge {
@@ -131,7 +163,10 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
 
     for sealed in [Mode::Write, Mode::Probe] {
         let spec = cart.grammar_cartridge_spec(sealed);
-        assert!(spec.is_constrained(), "{sealed:?} must not be Unconstrained");
+        assert!(
+            spec.is_constrained(),
+            "{sealed:?} must not be Unconstrained"
+        );
         assert!(
             spec.to_llguidance_lark().is_some(),
             "{sealed:?} must lower to a real grammar, not `None` (unconstrained)"

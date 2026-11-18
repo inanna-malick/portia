@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 use lark_bpe_proptest::{
     GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, SuiteAuditReceipt, TokenizerHarness,
 };
-use portia_core::WriteConfirmState;
 
 use super::*;
 
@@ -25,8 +24,7 @@ pub(super) fn cart_undiscovered<'a>(
         dialect: crate::SqlDialectKind::Sqlite,
         all_table_names,
         catalog: CatalogDiscovery::Undiscovered,
-        task_phase: TaskEpistemicPhase::TaskStart,
-        write_confirm: WriteConfirmState::Ready,
+        phase: EpistemicPhaseState { discovery: DiscoveryPhase::TaskStart, ..Default::default() },
         mutability: SessionMutability::ReadWrite,
     }
 }
@@ -38,7 +36,7 @@ pub(super) fn cart_probed<'a>(
 ) -> EpistemicSqlGrammarCartridge<'a> {
     EpistemicSqlGrammarCartridge {
         catalog: CatalogDiscovery::Discovered { probed },
-        task_phase: TaskEpistemicPhase::DataObserved,
+        phase: EpistemicPhaseState { discovery: DiscoveryPhase::DataObserved, ..Default::default() },
         ..cart_undiscovered(all_table_names)
     }
 }
@@ -50,7 +48,7 @@ pub(super) fn cart_probing_unobserved<'a>(
 ) -> EpistemicSqlGrammarCartridge<'a> {
     EpistemicSqlGrammarCartridge {
         catalog: CatalogDiscovery::Discovered { probed },
-        task_phase: TaskEpistemicPhase::Probing,
+        phase: EpistemicPhaseState { discovery: DiscoveryPhase::Probing, ..Default::default() },
         ..cart_undiscovered(all_table_names)
     }
 }

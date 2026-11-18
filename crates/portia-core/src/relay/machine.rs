@@ -142,7 +142,7 @@ impl RelayMachine {
             }
             RelayPhase::PayloadBody => self
                 .selected_mode
-                .map(|m| if m == Mode::Result { crate::ResultPayload::span_grammar() } else { grammar.grammar_cartridge_spec(m) })
+                .map(|mode| grammar.grammar_cartridge_spec(mode))
                 .unwrap_or(GrammarCartridgeSpec::Unconstrained),
             RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill

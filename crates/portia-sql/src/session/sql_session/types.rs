@@ -5,9 +5,9 @@ pub use super::super::observation::SqlExecutionLimitHit;
 use super::super::observation::TableName;
 pub use crate::engine::DatabaseSnapshot;
 use crate::SqlQueryBudget;
+use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation};
 use portia_core::WriteConfirmState;
-use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,62 +69,19 @@ pub struct ReadPreviewSnapshot {
     pub referenced_tables: BTreeSet<String>,
 }
 
-/// Per-task SQL write outcome history (`|Type| == |ValidStates|`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TaskWriteHistory {
-    #[default]
-    Clean,
-    RolledBackAttempt,
-    Committed(NonZeroU64),
-}
-
-impl TaskWriteHistory {
-    #[must_use]
-    pub const fn committed_count(self) -> u64 {
-        match self {
-            Self::Clean | Self::RolledBackAttempt => 0,
-            Self::Committed(n) => n.get(),
-        }
-    }
-
-    #[must_use]
-    pub const fn has_committed_write(self) -> bool {
-        matches!(self, Self::Committed(_))
-    }
-
-    #[must_use]
-    pub const fn has_rolled_back_attempt(self) -> bool {
-        matches!(self, Self::RolledBackAttempt)
-    }
-
-    #[must_use]
-    pub const fn record_committed(self) -> Self {
-        match self {
-            Self::Clean | Self::RolledBackAttempt => Self::Committed(NonZeroU64::MIN),
-            Self::Committed(n) => Self::Committed(n.saturating_add(1)),
-        }
-    }
-
-    #[must_use]
-    pub const fn record_uncommitted_attempt(self) -> Self {
-        match self {
-            Self::Clean | Self::RolledBackAttempt => Self::RolledBackAttempt,
-            Self::Committed(n) => Self::Committed(n),
-        }
-    }
-}
-
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
-    pub writes: TaskWriteHistory,
+    pub writes_committed: u64,
+    pub pending_write: PendingWriteObligation,
     pub task_probes_executed: u64,
     pub db_reads_executed: u64,
     pub write_confirm: WriteConfirmState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_verification_tables: BTreeSet<TableName>,
-    pub seen_reads_at_version: Option<(u64, BTreeSet<String>)>,
+    pub seen_reads_at_version: Option<(u64, BTreeMap<String, [u8; 32]>)>,
+    pub read_tables: BTreeSet<TableName>,
 }
 
 impl TaskEpistemicState {
@@ -136,16 +93,22 @@ impl TaskEpistemicState {
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
     #[must_use]
     pub const fn data_observed(&self) -> bool {
-        self.db_reads_executed > 0 || self.writes.has_committed_write()
+        self.db_reads_executed > 0 || self.writes_committed > 0
     }
 
-    /// Project per-task probe/read/write counts onto the closed [`crate::TaskEpistemicPhase`] witness.
     #[must_use]
-    pub const fn epistemic_phase(&self) -> crate::TaskEpistemicPhase {
-        crate::TaskEpistemicPhase::from_task_state(
-            self.task_probes_executed,
-            self.data_observed(),
-            self.writes.has_rolled_back_attempt(),
-        )
+    pub fn epistemic_phase(&self) -> EpistemicPhaseState {
+        let discovery = match (self.data_observed(), self.task_probes_executed) {
+            (true, _) => DiscoveryPhase::DataObserved,
+            (false, 0) => DiscoveryPhase::TaskStart,
+            (false, _) => DiscoveryPhase::Probing,
+        };
+        EpistemicPhaseState {
+            discovery,
+            pending_write: self.pending_write,
+            write_confirm: self.write_confirm,
+            unverified_committed_write: self.writes_committed > 0
+                && !self.pending_verification_tables.is_empty(),
+        }
     }
 }

@@ -4,11 +4,13 @@
 use super::{LiveSqlSessionDriver, ReadPreviewSnapshot, MAX_PREVIEW_READ_ROWS};
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlBindError};
 use crate::session::observation::{
-    strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose,
+    strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose, RepeatedRead,
+    TableName,
 };
 use crate::{ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget};
 use portia_core::Mode;
 use portia_runtime::truncate_wire_cell_value;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
@@ -81,9 +83,25 @@ impl LiveSqlSessionDriver {
                 referenced_tables,
                 limit_hit,
             }) => {
+                // A view names a logical relation while SQLite opens its backing tables.
+                // Only physical reads can discharge a pending write on a base table.
+                let physical_tables = match dialect {
+                    SqlDialectKind::Sqlite => match self.backend.sqlite_vdbe_read_tables(sql) {
+                        Ok(tables) => tables,
+                        Err(e) => {
+                            return self.fail_obs(
+                                event_id,
+                                Mode::Read,
+                                format!("ReadProvenanceError: {e}"),
+                                None,
+                            )
+                        }
+                    },
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => referenced_tables.clone(),
+                };
                 let read_operation = Some(ObservationOperation::SqlRead(if self.is_read_only() {
                     ReadPurpose::ReadOnly
-                } else if referenced_tables.iter().any(|table| {
+                } else if physical_tables.iter().any(|table| {
                     self.task
                         .pending_verification_tables
                         .contains(&self.dialect_table_name(table.as_str()))
@@ -93,25 +111,25 @@ impl LiveSqlSessionDriver {
                     ReadPurpose::Candidate
                 }));
                 let limit_hit_obs = limit_hit;
-                let canonical_read = sql.trim().to_string();
-                let is_repeat_read = match &mut self.task.seen_reads_at_version {
-                    Some((ver, seen)) if *ver == self.db_version => !seen.insert(canonical_read),
-                    slot => {
-                        let mut seen = std::collections::BTreeSet::new();
-                        seen.insert(canonical_read);
-                        *slot = Some((self.db_version, seen));
-                        false
-                    }
+                let version = self.db_version;
+                let (epoch, seen) = self
+                    .task
+                    .seen_reads_at_version
+                    .get_or_insert_with(|| (version, Default::default()));
+                if *epoch != version {
+                    seen.clear();
+                    *epoch = version;
+                }
+                // Non-deterministic expressions and data on another connection can change
+                // independently of our write epoch. Only suppress an identical result.
+                let repeated = limit_hit_obs.is_none() && {
+                    let mut hash = Sha256::new();
+                    serde_json::to_writer(&mut hash, &(&columns, &rows))
+                        .expect("serializing JSON cells into a digest cannot fail");
+                    let signature: [u8; 32] = hash.finalize().into();
+                    seen.insert(sql.trim().to_owned(), signature) == Some(signature)
                 };
-                let exec_limit_msg = limit_hit_obs
-                    .as_ref()
-                    .map(|hit| hit.describe(rows.len()))
-                    .or_else(|| {
-                        is_repeat_read.then(|| {
-                            "Identical SELECT already executed at current database state; rows are unchanged."
-                                .to_string()
-                        })
-                    });
+                let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
 
@@ -130,24 +148,42 @@ impl LiveSqlSessionDriver {
                     self.session_last_read = Some(snapshot);
                 }
 
+                for table in referenced_tables.union(&physical_tables) {
+                    self.task
+                        .read_tables
+                        .insert(TableName::for_dialect(table, dialect));
+                }
                 if limit_hit_obs.is_none() {
-                    for tbl in referenced_tables {
+                    for tbl in physical_tables {
                         let key = self.dialect_table_name(tbl);
                         self.task.pending_verification_tables.remove(&key);
                     }
                 }
 
-                DriverObservation::ok_read(
+                let count = rows.len();
+                let mut observation = DriverObservation::ok_read(
                     event_id,
                     self.db_version,
                     self.table_versions.clone(),
                     columns,
-                    rows,
+                    if repeated { Vec::new() } else { rows },
                     read_operation,
                     self.task.write_confirm,
                 )
                 .with_message(exec_limit_msg)
                 .with_execution_limit_hit(limit_hit_obs)
+                .with_rows_affected(count);
+                if repeated {
+                    observation.repeated_read = Some(RepeatedRead {
+                        prior_row_count: count,
+                        unread_probed_tables: self
+                            .probed_table_names
+                            .difference(&self.task.read_tables)
+                            .map(ToString::to_string)
+                            .collect(),
+                    });
+                }
+                observation
             }
             Err(e) => {
                 let interrupt_code = match dialect {

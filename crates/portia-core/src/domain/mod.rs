@@ -24,6 +24,6 @@ pub use scale_bands::{
     SWEET_SPOT_WEIGHT,
 };
 pub use schema::{
-    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema,
+    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind, TableSchema,
 };
 pub use write_confirm::{SessionInterruptReply, WriteConfirmReply, WriteConfirmState};

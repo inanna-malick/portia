@@ -43,7 +43,7 @@ fn key_literal(cell: &SqlScalar) -> Result<String, EngineError> {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             format!("X'{hex}'")
         }
-        _ => {
+        SqlScalar::Null | SqlScalar::UInt(_) | SqlScalar::Text(_) | SqlScalar::Real(_) => {
             return Err(EngineError::Backend(
                 "unsupported SQLite primary-key value".into(),
             ))
@@ -99,10 +99,10 @@ fn missing_key_witness(
     }
     let keys = pk.iter().map(|s| qi(s)).collect::<Vec<_>>().join(", ");
     let vals = literals.join(", ");
-    if shadow
-        .execute_raw_setup(&format!("INSERT INTO {table} ({keys}) VALUES ({vals})"))
-        .is_err()
-    {
+    let insert = format!("INSERT INTO {table} ({keys}) VALUES ({vals})");
+    let after = if let Some(result) = counterfactual::probe_mutation(&shadow, &insert, sql)? {
+        result
+    } else {
         let cols = schema
             .columns
             .iter()
@@ -119,19 +119,13 @@ fn missing_key_witness(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        if shadow
-            .execute_raw_setup(&format!(
-                "INSERT INTO {table} ({cols}) SELECT {copied} FROM {table} LIMIT 1"
-            ))
-            .is_err()
-        {
+        let copy = format!("INSERT INTO {table} ({cols}) SELECT {copied} FROM {table} LIMIT 1");
+        let Some(result) = counterfactual::probe_mutation(&shadow, &copy, sql)? else {
             return Ok(false);
-        }
-    }
-    Ok(!shadow
-        .query_readonly(sql, Default::default(), None)?
-        .rows
-        .is_empty())
+        };
+        result
+    };
+    Ok(after.limit_hit.is_none() && !after.rows.is_empty())
 }
 
 fn count_star(expr: &Expr) -> bool {
@@ -214,9 +208,9 @@ pub fn inspect_row_provenance_with_handles(
     else {
         return Ok(report);
     };
-    if !bound
-        .referenced_tables
-        .contains(&TableName::for_dialect(&table_schema.table_name, dialect))
+    let target_name = TableName::for_dialect(&table_schema.table_name, dialect);
+    if !bound.referenced_tables.contains(&target_name)
+        && !db.sqlite_vdbe_read_tables(sql)?.contains(&target_name.as_str().to_lowercase())
     {
         return Ok(report);
     }

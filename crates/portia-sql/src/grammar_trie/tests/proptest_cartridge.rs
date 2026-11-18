@@ -106,7 +106,8 @@ proptest! {
         col_stem in "col_[a-z]{3,7}",
         decoy_col in "shadow_[a-z]{3,6}_decoy",
         catalog_discovered in any::<bool>(),
-        phase_idx in 0u8..3u8,
+        task_phase in prop::sample::select(vec![DiscoveryPhase::TaskStart, DiscoveryPhase::Probing, DiscoveryPhase::DataObserved]),
+        pending_write in prop::sample::select(vec![PendingWriteObligation::None, PendingWriteObligation::UnresolvedRollback, PendingWriteObligation::PendingOperatorRevise]),
         vetoed in any::<bool>(),
         read_only in any::<bool>(),
     ) {
@@ -138,12 +139,6 @@ proptest! {
         } else {
             CatalogDiscovery::Undiscovered
         };
-        let task_phase = match phase_idx {
-            0 => TaskEpistemicPhase::TaskStart,
-            1 => TaskEpistemicPhase::Probing,
-            2 => TaskEpistemicPhase::WriteRolledBack,
-            _ => TaskEpistemicPhase::DataObserved,
-        };
         let write_confirm = if vetoed {
             WriteConfirmState::OperatorVetoed
         } else {
@@ -153,8 +148,7 @@ proptest! {
             dialect: crate::SqlDialectKind::Sqlite,
             all_table_names: &all_table_names,
             catalog,
-            task_phase,
-            write_confirm,
+            phase: EpistemicPhaseState { discovery: task_phase, write_confirm, pending_write, unverified_committed_write: false },
             mutability: if read_only {
                 SessionMutability::ReadOnly
             } else {
@@ -166,14 +160,14 @@ proptest! {
         let probe_available = !catalog_discovered || !unprobed_empty;
         let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
         let ask_ok = !vetoed
-            && (task_phase.is_task_start()
-                || task_phase.has_observed_data()
-                || task_phase.has_rolled_back_write());
+            && (task_phase == DiscoveryPhase::TaskStart
+                || task_phase == DiscoveryPhase::DataObserved
+                || pending_write != PendingWriteObligation::None);
         let abstain_ok = vetoed
             || read_only
             || empty_discovered_cat
-            || task_phase.has_observed_data()
-            || task_phase.has_rolled_back_write();
+            || task_phase == DiscoveryPhase::DataObserved
+            || pending_write != PendingWriteObligation::None;
         let modes = cart.legal_modes();
         prop_assert!(!modes.is_empty());
 
@@ -182,7 +176,7 @@ proptest! {
             prop_assert!(!modes.contains(&Mode::Write));
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && pending_write == PendingWriteObligation::None);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
             prop_assert!(modes.contains(&Mode::Read));
@@ -190,7 +184,7 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
             prop_assert_eq!(
                 modes.contains(&Mode::Result),
-                !vetoed && task_phase.has_observed_data()
+                !vetoed && pending_write == PendingWriteObligation::None && task_phase == DiscoveryPhase::DataObserved
             );
             prop_assert_eq!(modes.contains(&Mode::Write), !read_only && !vetoed);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);

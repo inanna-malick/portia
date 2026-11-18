@@ -175,23 +175,26 @@ fn grade(
         } => {
             let tables =
                 read_tables(&db, reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
-            let mut bound_tables = BTreeSet::new();
-            for (_, sql, _) in reads {
-                if let Ok(BoundSqlStatement::Read(read)) =
-                    bind_sql_for_dialect(sql, db.dialect(), Some(&schemas))
-                {
-                    bound_tables.extend(read.referenced_table_strings(db.dialect()));
+            let mut required_physical = BTreeSet::new();
+            for name in required_tables {
+                let Some(schema) = schemas.iter().find(|s| s.table_name.eq_ignore_ascii_case(name)) else {
+                    return Err(F::MissingTableRead);
+                };
+                match schema.relation_kind {
+                    portia_core::RelationKind::BaseTable => {
+                        required_physical.insert(name.to_ascii_lowercase());
+                    }
+                    portia_core::RelationKind::View => {
+                        let scan = format!("SELECT * FROM {}", db.dialect().quote_ident(name));
+                        required_physical.extend(read_tables(&db, [scan.as_str()]).map_err(F::Evaluation)?);
+                    }
                 }
             }
             let ObservedTurnStep::Result { payload } = last else {
                 return Err(F::InvalidCompletion);
             };
             OracleCheck::require(
-                !reads.is_empty()
-                    && required_tables.iter().all(|t| {
-                        tables.contains(&t.to_ascii_lowercase())
-                            && bound_tables.contains(&t.to_ascii_lowercase())
-                    }),
+                !reads.is_empty() && required_physical.is_subset(&tables),
                 F::MissingTableRead,
             )?
             .and(answer_match(&db, reference_sql, *ordered, payload, reads))

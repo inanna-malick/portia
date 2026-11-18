@@ -184,14 +184,15 @@ pub(crate) fn append_view_schemas(
         ));
     }
     for (vname, cols) in grouped {
-        let already_exists = match dialect {
-            SqlDialectKind::Sqlite => out.iter().any(|t| t.table_name.eq_ignore_ascii_case(&vname)),
-            SqlDialectKind::Postgres | SqlDialectKind::MySql => {
-                out.iter().any(|t| t.table_name == vname)
-            }
-        };
-        if !already_exists {
-            out.push(TableSchema::new(vname, cols).with_row_count(0));
+        let entry = out.iter_mut().find(|t| match dialect {
+            SqlDialectKind::Sqlite => t.table_name.eq_ignore_ascii_case(&vname),
+            SqlDialectKind::Postgres | SqlDialectKind::MySql => t.table_name == vname,
+        });
+        let view = TableSchema::new(vname, cols).with_relation_kind(portia_core::RelationKind::View);
+        if let Some(existing) = entry {
+            *existing = view;
+        } else {
+            out.push(view);
         }
     }
 }

@@ -12,7 +12,7 @@
 - `src/domain/` — Shared database schema, scale-band, & confirmation types:
   - `result/` — Flat public result rows, canonical SQL scalar values, and typed relation comparison.
   - `epistemic.rs` — The 20 shared calibration and compiler rules, mode decisions, stable wire slugs, and natural-language plans.
-  - `schema.rs`, `foreign_key.rs` — `TableSchema`, `ColumnSchema` (incl. `has_default`), `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge`, `ForeignKeyDeleteRule`.
+  - `schema.rs`, `foreign_key.rs` — `TableSchema` with `RelationKind::{BaseTable, View}`, `ColumnSchema` (incl. `has_default`), `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge`, `ForeignKeyDeleteRule`.
   - `write_confirm.rs` — `WriteConfirmState { Ready, OperatorVetoed }`, typed `SessionInterruptReply`, and `WriteConfirmReply { Approve, Veto, Revise(String) }`.
   - `scale_bands.rs` — 4-band `BiasedScaleBand` (`SubSweetSpotFloor`, `TacticalSweetSpot`, `DeepDungeon`, `ExtremeBossFloor`), `NeedleDepthBand`, and `CollisionLocus` shared with `portia-nursery`.
   - `benchmark_decoys.rs` — Quarantined decoy column classifiers (`ColumnAliasClass`, `matched_decoy_pattern`, `is_quarantined_decoy_column_name`) used strictly by evaluation/test oracles (never runtime `.lark` generation).
@@ -35,7 +35,7 @@
 - **Outbound Wire Pass-Through Registration:** `normalize_lotl_wire_chunk` (`src/relay/wire_spec.rs`) gates verbatim pass-through on `is_verbatim_structured_span` (`scanners.rs`) and `is_user_prompt_envelope` (`wire_spec.rs`); register any new structured wire tag there so it is not rewritten.
 - **Widening `Mode`:** Touching `Mode` requires coordinated updates across `src/lib.rs`, `src/bpe.rs` (`is_valid_mode_label_prefix`), `src/mount_policy.rs`, `src/relay/types.rs` (`TypedTurnAction`), and `WriteConfirmState::OperatorVetoed` sealing rules.
 
-- The relay mounts `ResultPayload::span_grammar()` at the result payload cursor, including the closing `</result>` tag.
+- The relay mounts the domain’s Result grammar at the payload cursor. The default flat JSON grammar includes the closing `</result>` tag. SQL specializes its row bound while a committed write awaits verification.
 
 ## Verification
 

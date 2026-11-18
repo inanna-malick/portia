@@ -5,9 +5,7 @@ use std::collections::BTreeSet;
 
 use portia_core::{TableSchema, WriteConfirmState};
 
-pub use super::span_grammar::{
-    compile_epistemic_span_grammar, sealed_mode_empty_payload_spec,
-};
+pub use super::span_grammar::{compile_epistemic_span_grammar, sealed_mode_empty_payload_spec};
 
 /// Causal discovery lattice: an undiscovered catalog provably has zero probed schemas, so
 /// "catalog not discovered, yet schemas probed" is not representable.
@@ -46,67 +44,30 @@ impl SessionMutability {
     }
 }
 
-/// Per-task causal observation phase (`|Type| == |ValidStates|`), reset at `begin_new_task()`.
+/// How far discovery has advanced within the current task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TaskEpistemicPhase {
-    /// Start of a task (`task_probes_executed == 0 && !data_observed && !write_rolled_back`), on
-    /// either a cold session or a warm multi-turn REPL follow-up (`begin_new_task()`).
+pub enum DiscoveryPhase {
     #[default]
     TaskStart,
-    /// At least one `Mode::Probe` (`SHOW TABLES` / `DESCRIBE`) has executed in this task,
-    /// and no `Mode::Read` or `Mode::Write` has executed yet.
     Probing,
-    /// A transactional `Mode::Write` attempt failed and rolled back cleanly via `SAVEPOINT`
-    /// (`MaxWriteRowsExceeded`, `CHECK`, `FOREIGN KEY`, etc.) with zero `Mode::Read` or committed
-    /// `Mode::Write` yet: unseals `Mode::Abstain` and `Mode::Ask` while keeping `Mode::Result` sealed!
-    WriteRolledBack,
-    /// At least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task
-    /// (`db_reads_executed > 0 || has_committed_write`).
     DataObserved,
 }
 
-impl TaskEpistemicPhase {
-    #[must_use]
-    pub const fn from_task_counts(task_probes_executed: u64, data_observed: bool) -> Self {
-        Self::from_task_state(task_probes_executed, data_observed, false)
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingWriteObligation {
+    #[default]
+    None,
+    UnresolvedRollback,
+    PendingOperatorRevise,
+}
 
-    #[must_use]
-    pub const fn from_task_state(
-        task_probes_executed: u64,
-        data_observed: bool,
-        write_rolled_back: bool,
-    ) -> Self {
-        if data_observed {
-            Self::DataObserved
-        } else if write_rolled_back {
-            Self::WriteRolledBack
-        } else if task_probes_executed > 0 {
-            Self::Probing
-        } else {
-            Self::TaskStart
-        }
-    }
-
-    #[must_use]
-    pub const fn is_task_start(self) -> bool {
-        matches!(self, Self::TaskStart)
-    }
-
-    #[must_use]
-    pub const fn is_probing(self) -> bool {
-        matches!(self, Self::Probing)
-    }
-
-    #[must_use]
-    pub const fn has_rolled_back_write(self) -> bool {
-        matches!(self, Self::WriteRolledBack)
-    }
-
-    #[must_use]
-    pub const fn has_observed_data(self) -> bool {
-        matches!(self, Self::DataObserved)
-    }
+/// Orthogonal observations used by both the mode router and the payload grammar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EpistemicPhaseState {
+    pub discovery: DiscoveryPhase,
+    pub pending_write: PendingWriteObligation,
+    pub write_confirm: WriteConfirmState,
+    pub unverified_committed_write: bool,
 }
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
@@ -114,7 +75,7 @@ impl TaskEpistemicPhase {
 /// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write`, `Mode::Ask`,
 ///   and `Mode::Result` are sealed, while `Mode::Probe`, `Mode::Read`, and `Mode::Abstain` remain
 ///   legal.
-/// - During [`TaskEpistemicPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
+/// - During [`DiscoveryPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
 ///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
 ///   sealed until a `Mode::Read` (`SELECT`) or committed `Mode::Write` observes table data (or
 ///   the discovered catalog is genuinely empty). A probed CHECK constraint also permits abstention.
@@ -123,8 +84,7 @@ pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
     pub all_table_names: &'a [String],
     pub catalog: CatalogDiscovery<'a>,
-    pub task_phase: TaskEpistemicPhase,
-    pub write_confirm: WriteConfirmState,
+    pub phase: EpistemicPhaseState,
     pub mutability: SessionMutability,
 }
 
@@ -173,8 +133,11 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub fn write_legal(&self) -> bool {
         !self.mutability.is_read_only()
-            && !self.probed_schemas().is_empty()
-            && !self.write_confirm.is_vetoed()
+            && self
+                .probed_schemas()
+                .iter()
+                .any(|schema| schema.relation_kind == portia_core::RelationKind::BaseTable)
+            && !self.phase.write_confirm.is_vetoed()
     }
 
     /// `Mode::Ask` is legal at task start (`R0` cold or warm chitchat) and after `DataObserved`
@@ -182,23 +145,26 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// `OperatorVetoed`.
     #[must_use]
     pub const fn ask_available(&self) -> bool {
-        !self.write_confirm.is_vetoed()
-            && (self.task_phase.is_task_start()
-                || self.task_phase.has_observed_data()
-                || self.task_phase.has_rolled_back_write())
+        !self.phase.write_confirm.is_vetoed()
+            && (matches!(self.phase.discovery, DiscoveryPhase::TaskStart)
+                || matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
+                || !matches!(self.phase.pending_write, PendingWriteObligation::None))
     }
 
     /// `Mode::Result` requires `DataObserved` on at least one probed schema (unless the catalog
     /// was discovered genuinely empty) and is sealed when `OperatorVetoed` is latched.
     #[must_use]
     pub fn result_legal(&self) -> bool {
-        if self.write_confirm.is_vetoed() {
+        if self.phase.write_confirm.is_vetoed()
+            || self.phase.pending_write != PendingWriteObligation::None
+        {
             return false;
         }
         if self.is_empty_discovered_catalog() {
             return true;
         }
-        !self.probed_schemas().is_empty() && self.task_phase.has_observed_data()
+        !self.probed_schemas().is_empty()
+            && matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
@@ -206,15 +172,15 @@ impl EpistemicSqlGrammarCartridge<'_> {
     /// `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
-        self.write_confirm.is_vetoed()
+        self.phase.write_confirm.is_vetoed()
             || self.mutability.is_read_only()
             || self.is_empty_discovered_catalog()
             || self
                 .probed_schemas()
                 .iter()
                 .any(|schema| !schema.check_constraints.is_empty())
-            || self.task_phase.has_observed_data()
-            || self.task_phase.has_rolled_back_write()
+            || matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
+            || !matches!(self.phase.pending_write, PendingWriteObligation::None)
     }
 }
 
