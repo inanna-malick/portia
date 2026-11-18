@@ -193,6 +193,7 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
             &tree.world,
             node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -247,6 +248,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
             world,
             room,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -376,6 +378,7 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
                 &floor.world,
                 room,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -409,6 +412,7 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
             &floor.world,
             room,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -559,6 +563,7 @@ fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
                 world,
                 room,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: events,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -696,6 +701,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
         world,
         node,
         NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps,
             pre_sqlite_path: None,
             post_sqlite_path: None,
@@ -747,6 +753,7 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
             &tree.world,
             node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -764,5 +771,5 @@ fn a_fabricated_scratch_read_cannot_ground_public_write_rows() {
     let last=steps.len()-1;
     steps.insert(last,ObservedTurnStep::accepted(Mode::Read,"SELECT 87491273 AS imaginary"));
     *steps.last_mut().unwrap()=ObservedTurnStep::accepted(Mode::Result,r#"{"rows":[{"imaginary":87491273}],"summary":"Done."}"#);
-    assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{steps,pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
+    assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{inherited_history:&[],steps,pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
 }

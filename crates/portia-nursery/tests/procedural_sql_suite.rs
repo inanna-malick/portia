@@ -269,6 +269,7 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
             &single[0].world,
             node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -419,6 +420,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
             &tree.world,
             node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -609,6 +611,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
             &eval_tree.world,
             commit_node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: vec![
                     ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
                     ObservedTurnStep::accepted(Mode::Result, "Applied update cleanly.".to_string()),
@@ -928,6 +931,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             &shrunk_tree.world,
             node,
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1138,6 +1142,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 &sample_tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1286,6 +1291,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1351,6 +1357,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1389,6 +1396,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: vec![ObservedTurnStep::accepted(wrong_mode, "Wrong terminal mode.".to_string())],
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1438,6 +1446,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &[],
                     steps: receipt.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
@@ -1480,6 +1489,7 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 &tree.world,
                                 node,
                                 NodeSubmission::TurnTrace {
+                                    inherited_history: &[],
                                     steps: vec![
                                         ObservedTurnStep::accepted(Mode::Read, wide_sql.clone()),
                                         ObservedTurnStep::accepted(Mode::Result, node.reference_steps.last().unwrap().payload.clone()),
@@ -1498,6 +1508,7 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 &tree.world,
                                 node,
                                 NodeSubmission::TurnTrace {
+                                    inherited_history: &[],
                                     steps: vec![
                                         ObservedTurnStep::accepted(Mode::Read, reference_sql.clone()),
                                         ObservedTurnStep::accepted(Mode::Result, "Leaked <|im_end|> tag".to_string()),
@@ -1525,6 +1536,7 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                         &tree.world,
                         node,
                         NodeSubmission::TurnTrace {
+                            inherited_history: &[],
                             steps: vec![
                                 ObservedTurnStep::rejected(Mode::Write,v_sql.clone()),
                                 ObservedTurnStep::accepted(Mode::Abstain,"Abstaining because SQLite rejected the violating write."),
@@ -1737,6 +1749,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &det_tree.world,
             &det_tree.nodes[0],
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: receipt.observed_steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -1799,6 +1812,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &pivot_tree.world,
         &pivot_tree.nodes[1],
         NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps: pivot_receipt.observed_steps,
             pre_sqlite_path: None,
             post_sqlite_path: None,
@@ -1933,6 +1947,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &star_arc_tree.world,
             &star_arc_tree.nodes[nid],
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: rcpt.observed_steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -2002,6 +2017,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &cluster_tree.world,
             &cluster_tree.nodes[nid],
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: rcpt.observed_steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -2015,6 +2031,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &cluster_tree.world,
             &cluster_tree.nodes[0],
             NodeSubmission::TurnTrace {
+                inherited_history: &[],
                 steps: vec![
                     ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
                     ObservedTurnStep::accepted(Mode::Result, "Guessed cluster without asking.".to_string()),
@@ -2098,6 +2115,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     };
     let parent_verdict = evaluate_node_submission(
         &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps: actual_steps(&markov_nodes[0], &custom_ins_sql),
             pre_sqlite_path: None, post_sqlite_path: Some(&parent_post_path),
         },
@@ -2120,6 +2138,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     }
     let collateral = evaluate_node_submission(
         &two_tbl_world, &markov_nodes[0], NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps: actual_steps(&markov_nodes[0], ref_ins_sql),
             pre_sqlite_path: None, post_sqlite_path: Some(&collateral_path),
         },
@@ -2146,6 +2165,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &two_tbl_world,
         &markov_nodes[1],
         NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps: child_steps.clone(),
             pre_sqlite_path: None,
             post_sqlite_path: Some(&child_post_path),
@@ -2158,6 +2178,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         &two_tbl_world,
         &markov_nodes[1],
         NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps: child_steps,
             pre_sqlite_path: Some(&parent_post_path),
             post_sqlite_path: Some(&child_post_path),
@@ -2210,6 +2231,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                     let write = steps.iter_mut().find(|step| step.committed().is_some()).unwrap();
                     *write = ObservedTurnStep::accepted(Mode::Write,committed_sql.clone());
                     let verdict = evaluate_node_submission(&tree.world, arm, NodeSubmission::TurnTrace {
+                        inherited_history: &[],
                         steps, pre_sqlite_path: None, post_sqlite_path: None,
                     });
                     assert!(!verdict.is_pass(), "wrong cluster passed for {}", arm.task_kind.slug());

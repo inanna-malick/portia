@@ -67,6 +67,7 @@ fn grade(
         world,
         room,
         NodeSubmission::TurnTrace {
+            inherited_history: &[],
             steps,
             pre_sqlite_path: None,
             post_sqlite_path: None,
@@ -676,4 +677,160 @@ proptest! {
             NodeEvalVerdict::Perfect
         );
     }
+}
+
+#[test]
+fn soft_archive_needs_a_still_current_visible_active_key_before_the_archive_transition() {
+    let w = world(
+        RelationalTopology::SoftDeleteAndAuditTrail,
+        29,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+    );
+    let node = write_room(&w, DmlOperationKind::SoftArchive);
+    let audit = w.audit().unwrap();
+    let target = &w.primary_rows[&audit.archive_target];
+    let key = w.pk.where_eq(&target.key, w.spec.quoting);
+    let other =
+        w.pk.where_eq(&w.primary_rows[&audit.archived_owner].key, w.spec.quoting);
+    let table = qi(&w.primary_table);
+    let keys =
+        w.pk.names()
+            .iter()
+            .map(|c| qi(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+    let marker = qi(&audit.archived_at_col);
+    let metric = qi(&w.metric_col);
+    let db = w.open_in_memory().unwrap();
+    let record = |sql: &str| {
+        let q = db.query_readonly(sql, Default::default(), None).unwrap();
+        let obs = portia_sql::DriverObservation::ok_read(
+            "",
+            0,
+            Default::default(),
+            q.columns,
+            q.rows,
+            None,
+            Default::default(),
+        );
+        EvidenceTurn::from_recorded(
+            read(sql),
+            format_observation_wire_chunk(&obs).unwrap().as_str(),
+        )
+    };
+    let active = format!("SELECT {keys}, {metric} FROM {table} WHERE {key} AND {marker} IS NULL");
+    let full = format!("SELECT * FROM {table} WHERE {key}");
+    let clipped = format!("SELECT * FROM {table} ORDER BY CASE WHEN {key} THEN 1 ELSE 0 END");
+    let audit_read = format!("SELECT * FROM {} WHERE {key}", qi(&audit.audit_table));
+    let write = |sql: &str| ObservedTurnStep::accepted(Mode::Write, sql);
+    let change = |predicate: &str, delta: i32| {
+        write(&format!(
+            "UPDATE {table} SET {metric} = {metric} + ({delta}) WHERE {predicate}"
+        ))
+    };
+    let run = |earlier: Vec<EvidenceTurn>, mut steps: Vec<ObservedTurnStep>| {
+        let history = [PublicRoomEvidence::Room {
+            request: "Inspect active records".into(),
+            turns: earlier,
+        }];
+        let rest = reference(&node);
+        steps
+            .extend_from_slice(&rest[rest.iter().position(|s| s.committed().is_some()).unwrap()..]);
+        evaluate_node_submission(
+            &w,
+            &node,
+            NodeSubmission::TurnTrace {
+                steps,
+                inherited_history: &history,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+    let opaque = PublicRoomEvidence::LegacyObservation("old tool response".into());
+    let recent = PublicRoomEvidence::Room {
+        request: "Inspect active records".into(),
+        turns: vec![record(&active)],
+    };
+    let after_barrier = |history: &[PublicRoomEvidence]| {
+        let steps = reference(&node)
+            .into_iter()
+            .skip_while(|s| s.committed().is_none())
+            .collect();
+        evaluate_node_submission(
+            &w,
+            &node,
+            NodeSubmission::TurnTrace {
+                inherited_history: history,
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+    assert_eq!(
+        after_barrier(&[opaque.clone(), recent.clone()]),
+        NodeEvalVerdict::Perfect
+    );
+    let denied = NodeEvalVerdict::Failed {
+        failure: OracleFailure::MissingCausalRead,
+    };
+    assert_eq!(after_barrier(&[recent, opaque]), denied);
+    for sql in [&active, &full] {
+        assert_eq!(
+            run(vec![record(sql)], vec![read(&audit_read)]),
+            NodeEvalVerdict::Perfect
+        );
+        assert_eq!(run(vec![], vec![read(sql)]), NodeEvalVerdict::Perfect);
+    }
+    for missing in [
+        clipped,
+        format!("SELECT * FROM {table} WHERE {other}"),
+        format!("SELECT {keys} FROM {table} WHERE {key}"),
+        format!(
+            "SELECT {keys} FROM {table} WHERE {key} AND {marker} IS DISTINCT FROM {}",
+            audit.archive_epoch
+        ),
+    ] {
+        assert_eq!(run(vec![record(&missing)], vec![read(&audit_read)]), denied);
+        assert_eq!(run(vec![], vec![read(&missing)]), denied);
+    }
+    let mut stale = record(&active);
+    let unrelated_page = record(&format!(
+        "SELECT {keys}, {metric} FROM {table} WHERE {other}"
+    ));
+    stale.observation = unrelated_page.observation;
+    assert_eq!(run(vec![stale], vec![read(&audit_read)]), denied);
+    // A no-op before discovery does not close the witness window. Changing this row
+    // invalidates its earlier receipt even if a later write restores the original values.
+    assert_eq!(
+        run(vec![], vec![change(&key, 0), read(&full)]),
+        NodeEvalVerdict::Perfect
+    );
+    assert_eq!(
+        run(
+            vec![record(&active)],
+            vec![change(&key, 1), change(&key, -1)]
+        ),
+        denied
+    );
+    assert_eq!(
+        run(
+            vec![record(&active)],
+            vec![change(&other, 1), change(&other, -1)]
+        ),
+        NodeEvalVerdict::Perfect
+    );
+    let changed_history = |predicate: &str| {
+        vec![
+            record(&active),
+            EvidenceTurn::from_recorded(change(predicate, 1), ""),
+            EvidenceTurn::from_recorded(change(predicate, -1), ""),
+        ]
+    };
+    assert_eq!(run(changed_history(&key), vec![read(&audit_read)]), denied);
+    assert_eq!(
+        run(changed_history(&other), vec![read(&audit_read)]),
+        NodeEvalVerdict::Perfect
+    );
 }

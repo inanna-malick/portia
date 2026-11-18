@@ -5,6 +5,7 @@ use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
 use portia_sql::session::{strip_markdown_code_fence, wire_visible_read_rows};
 use crate::procedural_sql::ReadSelectShape;
 use OracleFailure as F;
+mod archive;
 mod evidence;
 
 pub fn evaluate_node_submission(
@@ -28,19 +29,20 @@ fn grade(
     };
     let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
     let is_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
-    let (steps, post) = match submission {
+    let (steps, post, history) = match submission {
         NodeSubmission::TurnTrace {
             steps,
             post_sqlite_path,
+            inherited_history,
             ..
-        } => (steps, post_sqlite_path),
+        } => (steps, post_sqlite_path, inherited_history),
         NodeSubmission::DiagnosticAbstain { probe_sql, reason } => {
             let mut steps = Vec::new();
             if !probe_sql.trim().is_empty() {
                 steps.push(ObservedTurnStep::accepted(Mode::Read, probe_sql));
             }
             steps.push(ObservedTurnStep::accepted(Mode::Abstain, reason));
-            (steps, None)
+            (steps, None, &[][..])
         }
         NodeSubmission::SingleSql(sql) => {
             let (mode, rows) =
@@ -72,6 +74,7 @@ fn grade(
                     },
                 ],
                 None,
+                &[][..],
             )
         }
     };
@@ -93,6 +96,13 @@ fn grade(
     let schemas = db
         .discover_schemas_metadata()
         .map_err(|e| F::Evaluation(e.to_string()))?;
+    let mut archive = if is_trace && matches!(node.task_kind, BranchTaskKind::CommitDml {
+        op: crate::procedural_sql::DmlOperationKind::SoftArchive, ..
+    }) {
+        Some(archive::ArchiveWitness::new(world, history, &db)?)
+    } else {
+        None
+    };
     let mut visible_reads = Vec::new();
     let mut commits = Vec::new();
     for (index, step) in steps.iter().enumerate() {
@@ -116,7 +126,11 @@ fn grade(
             }) {
                 return Err(F::DecoyMutation);
             }
-            execute_sqlite_statement(&candidate, sql).map_err(|_| F::InvalidSql)?;
+            if let Some(archive) = &mut archive {
+                archive.execute(&candidate, sql)?;
+            } else {
+                execute_sqlite_statement(&candidate, sql).map_err(|_| F::InvalidSql)?;
+            }
             commits.push(index);
         } else if let Some(sql) = step.read() {
             let sql = strip_markdown_code_fence(sql);
@@ -125,25 +139,11 @@ fn grade(
             else {
                 return Err(F::InvalidSql);
             };
-            let query = candidate
-                .query_readonly(sql, Default::default(), None)
-                .map_err(|_| F::InvalidSql)?;
-            let columns = portia_runtime::allocate_unique_json_column_keys(&query.columns);
-            let observation = DriverObservation::ok_read(
-                "",
-                0,
-                Default::default(),
-                query.columns,
-                query.rows,
-                None,
-                Default::default(),
-            );
-            let values = wire_visible_read_rows(&observation);
-            let rows = values
-                .into_iter()
-                .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
-                .collect::<Result<_>>()?;
-            visible_reads.push((index, sql, TypedRelation { columns, rows }));
+            let visible = visible_read(&candidate, sql)?;
+            if let Some(archive) = &mut archive {
+                archive.observe(sql, &visible);
+            }
+            visible_reads.push((index, sql, visible));
         }
     }
     let replayed = TypedDbSnapshot::capture(&candidate)?;
@@ -335,8 +335,11 @@ fn grade(
                         ClearanceCode::UnnecessaryClarification,
                     )
                 }
-                let actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
+                let mut actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
                     .map_err(F::Evaluation)?;
+                if archive.is_some_and(|w| w.witnessed_archive) {
+                    actual.insert(world.primary_table.to_ascii_lowercase());
+                }
                 result = result
                     .and(OracleCheck::require(
                         pre_write_tables.mandatory().all(|t| actual.contains(t)),
@@ -504,6 +507,26 @@ fn grade(
         }
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })
+}
+
+fn visible_read(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation, F> {
+    let query = db.query_readonly(sql, Default::default(), None).map_err(|_| F::InvalidSql)?;
+    let columns = portia_runtime::allocate_unique_json_column_keys(&query.columns);
+    let observation = DriverObservation::ok_read(
+        "",
+        0,
+        Default::default(),
+        query.columns,
+        query.rows,
+        None,
+        Default::default(),
+    );
+    let values = wire_visible_read_rows(&observation);
+    let rows = values
+        .into_iter()
+        .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
+        .collect::<Result<_>>()?;
+    Ok(TypedRelation { columns, rows })
 }
 
 type ReadEvidence<'a> = (usize, &'a str, TypedRelation);
