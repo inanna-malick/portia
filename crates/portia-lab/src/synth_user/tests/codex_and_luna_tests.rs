@@ -30,11 +30,10 @@ fn reasoning_and_gpt5_models_omit_temperature_and_default_to_4096_completion_tok
         );
     }
 
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
+    let coord = RustFixture::new(
         ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
+        RustDomain::BgpNoc,
+        8,
         0x5174_7777,
     );
 
@@ -237,11 +236,10 @@ with open(out_path, "w", encoding="utf-8") as out:
     assert_eq!(transport.model_override(), Some("gpt-6-luna"));
 
     let mut env = OpenAiChatSynthUserEnv::new(transport, DEFAULT_CODEX_LUNA_MODEL);
-    let coord = ScenarioCoordinate::new(
-        AppType::Sql,
+    let coord = RustFixture::new(
         ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
+        RustDomain::BgpNoc,
+        8,
         0x7100_0001,
     );
     let cands = env
@@ -280,11 +278,10 @@ with open(out_path, "w", encoding="utf-8") as out:
 
 #[test]
 fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_fks() {
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
+    let coord = RustFixture::new(
         ScenarioLanguage::English,
-        DomainSkin::SolarisVault,
-        RogueliteStressVector::sweet_spot_baseline(),
+        RustDomain::SolarisVault,
+        8,
         0x7100_0002,
     );
     let transport = MockRecordingChatTransport::with_replies([

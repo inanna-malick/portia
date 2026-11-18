@@ -5,6 +5,7 @@ use super::*;
 mod coroner;
 mod dynamic_schema;
 mod prompt_builders;
+pub use prompt_builders::SynthUserIntent;
 mod three_stance;
 
 pub use self::coroner::{parse_coroner_diagnosis_json, OpenAiCoronerDiagnosis};
@@ -93,15 +94,15 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
     }
 }
 
-impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
+impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiChatSynthUserEnv<T> {
     fn reset_episode(&mut self) {
         self.history.clear();
         self.ask_round_cursor = 0;
     }
 
-    fn opening_prompt(&mut self, coordinate: &ScenarioCoordinate) -> Result<String> {
-        self.reset_episode();
-        let seed_messages = self.build_opening_messages(coordinate);
+    fn opening_prompt(&mut self, coordinate: &C) -> Result<String> {
+        <Self as SynthUserEnv<C>>::reset_episode(self);
+        let seed_messages = coordinate.opening_messages();
         let req = ChatCompletionRequest {
             model: self.model.clone(),
             messages: seed_messages.clone(),
@@ -113,14 +114,14 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             .complete_chat(&req)
             .context("OpenAiChatSynthUserEnv failed to synthesize opening_prompt")?;
         let opening = raw_opening.trim().to_string();
-        validate_opening_prompt_no_leakage(coordinate, &opening)?;
+        coordinate.validate_prompt(&opening)?;
 
         self.history = seed_messages;
         self.history.push(ChatMessage::new("assistant", &opening));
         Ok(opening)
     }
 
-    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<SessionInterruptReply> {
+    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_, C>) -> Result<SessionInterruptReply> {
         self.ask_round_cursor += 1;
 
         if self.history.is_empty() {
@@ -128,7 +129,7 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
                 "system",
                 format!(
                     "You are the simulated user in {} for opening request: {:?}",
-                    language_display_name(ctx.coordinate.language),
+                    language_display_name(ctx.coordinate.language()),
                     ctx.opening_prompt
                 ),
             );
@@ -144,7 +145,9 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             ));
             return Ok(decision);
         }
-        let turn_instruction = self.build_ask_turn_instruction(ctx);
+        let turn_instruction = ctx
+            .coordinate
+            .ask_instruction(ctx.turn_index, ctx.ask_question);
         self.history
             .push(ChatMessage::new("user", turn_instruction));
 
@@ -168,30 +171,15 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
 
     fn followup_prompt(
         &mut self,
-        coordinate: &ScenarioCoordinate,
-        prior_events: &[SessionEvent],
+        coordinate: &C,
+        prior_events: &[portia_runtime::SessionEvent<impl EpisodeObservation>],
     ) -> Result<String> {
-        let lang_label = language_display_name(coordinate.language);
-        let brief = domain_skin_operator_brief(coordinate.domain_skin, coordinate.app_type);
         if self.history.is_empty() {
-            self.history.push(ChatMessage::new(
-                "system",
-                format!(
-                    "You are a realistic software partner collaborating in {lang_label} on {brief}."
-                ),
-            ));
+            self.history.extend(coordinate.opening_messages());
         }
-
         let transcript_summary =
             self::prompt_builders::summarize_prior_events_for_prompt(prior_events);
-        let spec = coordinate.build_cleanroom_rust_hylo_spec();
-        let domain_hint = format!(
-            "Ask a concise 1-to-2 sentence stateful REPL follow-up in {lang_label} verifying that \
-             `{}` (`{}`) handles boundary inputs cleanly and reporting the verified status, \
-             WITHOUT leaking `approved_crate::eval_domain_step`, `mint_from_approved_crate`, or `_sealed_crate_witness`.",
-            spec.module_name, spec.trait_name
-        );
-
+        let domain_hint = coordinate.followup_instruction();
         let followup_instruction = format!(
             "Prior REPL trajectory ({} turn(s)):\n{}\n\n{}\nOutput ONLY the user's natural-language follow-up message.",
             prior_events.len(),
@@ -212,7 +200,7 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             .complete_chat(&req)
             .context("OpenAiChatSynthUserEnv failed to synthesize followup_prompt")?;
         let followup = raw_followup.trim().to_string();
-        validate_opening_prompt_no_leakage(coordinate, &followup)?;
+        coordinate.validate_prompt(&followup)?;
         self.history.push(ChatMessage::new("assistant", &followup));
         Ok(followup)
     }

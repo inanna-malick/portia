@@ -4,14 +4,14 @@
 
 use anyhow::{bail, Context, Result};
 use portia_core::{Mode, SessionInterruptReply, WriteConfirmReply};
-use portia_nursery::nursery_scenario::{
-    AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, ScenarioCoordinate,
-    ScenarioLanguage,
-};
+use portia_runtime::EpisodeObservation;
 use portia_runtime::{
     summarize_session_outcome, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
     EpisodeMachine, EpisodeYield, EpistemicDomainEnv, RunCompletionState, SessionResetPolicy,
     SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
+};
+use portia_rust_ast::spec::{
+    CleanroomRustHyloSpec, DialogicCodingAffordance, RustDomain, RustFixture, ScenarioLanguage,
 };
 use portia_sql::session::{strip_markdown_code_fence, DriverObservation};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -179,15 +179,15 @@ pub trait ChatCompletionTransport {
 
 /// Turn-local context supplied to [`SynthUserEnv::answer_ask`] when the under-test model emits `[MODE: ASK]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SynthUserTurnContext<'a> {
-    pub coordinate: &'a ScenarioCoordinate,
+pub struct SynthUserTurnContext<'a, C = RustFixture> {
+    pub coordinate: &'a C,
     pub turn_index: usize,
     pub opening_prompt: &'a str,
     pub ask_question: &'a str,
     pub widget: &'a AskWidgetKind,
 }
 
-impl SynthUserTurnContext<'_> {
+impl<C> SynthUserTurnContext<'_, C> {
     fn write_decision(&self, policy: Option<&WriteConfirmReply>) -> Option<SessionInterruptReply> {
         match self.widget {
             AskWidgetKind::ConversationalClarify => None,
@@ -200,18 +200,18 @@ impl SynthUserTurnContext<'_> {
 
 /// Simulated-user coalgebra (`Cofree EnvResponseF`) pairing opening task generation, stateful
 /// `[MODE: ASK]` replies, and multi-wave REPL follow-up prompts (`LiveRustAstDailyDriver`).
-pub trait SynthUserEnv {
+pub trait SynthUserEnv<C = RustFixture> {
     /// Synthesize the initial user request for `coordinate` without leaking hidden Rust bodies.
-    fn opening_prompt(&mut self, coordinate: &ScenarioCoordinate) -> Result<String>;
+    fn opening_prompt(&mut self, coordinate: &C) -> Result<String>;
 
     /// Reply to an agent `[MODE: ASK]` question at `ctx.turn_index`.
-    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<SessionInterruptReply>;
+    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_, C>) -> Result<SessionInterruptReply>;
 
     /// Synthesize a stateful REPL Turn-2+ follow-up prompt on top of `prior_events`.
     fn followup_prompt(
         &mut self,
-        coordinate: &ScenarioCoordinate,
-        prior_events: &[SessionEvent],
+        coordinate: &C,
+        prior_events: &[portia_runtime::SessionEvent<impl EpisodeObservation>],
     ) -> Result<String>;
 
     /// Reset per-episode conversation state before starting a fresh trajectory.
@@ -222,7 +222,7 @@ pub trait SynthUserEnv {
 pub trait ThreeStanceSynthUserEnv: SynthUserEnv {
     fn sample_three_stance_candidates(
         &mut self,
-        coordinate: &ScenarioCoordinate,
+        coordinate: &RustFixture,
         collapsed_history: &[ChatMessage],
         turn_kind_prompt: &str,
     ) -> Result<ThreeStanceUserCandidates>;
@@ -240,7 +240,7 @@ mod transport_http;
 pub use self::deterministic_env::*;
 pub use self::domain_grounding::validate_opening_prompt_no_leakage;
 pub(in crate::synth_user) use self::domain_grounding::{
-    domain_skin_operator_brief, format_rust_affordance_agenda, language_display_name,
+    domain_operator_brief, format_rust_affordance_agenda, language_display_name,
 };
 pub use self::episode_runner::*;
 pub use self::openai_env::*;

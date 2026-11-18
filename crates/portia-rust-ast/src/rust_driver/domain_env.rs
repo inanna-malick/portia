@@ -1,0 +1,133 @@
+//! Dialogic `[MODE: ASK]` classification, `CoroutineStepEffect` routing, and
+//! [`EpistemicDomainEnv`] implementation for [`LiveRustAstDailyDriver`].
+
+use super::{observation::AstTurnEffect, RustAstObservation};
+use crate::rust_ast_lens::scenario::{AnsweredAffordance, RustAstSessionPhase};
+use crate::rust_ast_lens::RustAstHoleGrammarCartridge;
+use anyhow::Result;
+use portia_core::relay::TypedTurnAction;
+use portia_core::{Mode, WriteConfirmState};
+use portia_runtime::AskWidgetKind;
+use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
+
+use super::LiveRustAstDailyDriver;
+
+impl LiveRustAstDailyDriver {
+    /// Human-readable candidate choices for remaining `todo!("...")` holes in the module.
+    pub fn remaining_hole_choices(&self) -> Vec<String> {
+        self.remaining_todo_holes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| format!("fn {} — todo!(\"{}\")", h.fn_name, h.intent_message))
+            .collect()
+    }
+
+    /// Return whether any dialogic `[MODE: ASK]` affordance on the session remains pending.
+    pub fn has_pending_dialogic_affordances(&self) -> bool {
+        !self
+            .session
+            .answered
+            .contains(&AnsweredAffordance::Clarification)
+            || !self
+                .session
+                .answered
+                .contains(&AnsweredAffordance::CrateRequest)
+            || !self
+                .session
+                .answered
+                .contains(&AnsweredAffordance::ScaffoldReview)
+    }
+}
+
+impl EpistemicDomainEnv for LiveRustAstDailyDriver {
+    type Observation = RustAstObservation;
+
+    fn begin_new_task(&mut self) {
+        LiveRustAstDailyDriver::begin_new_task(self);
+    }
+
+    fn reset_epistemic_session(&mut self) {
+        self.begin_new_task();
+        self.session.phase = RustAstSessionPhase::Unprobed;
+        self.session.inspected_fn_holes.clear();
+        self.session.wipeout_diagnoses.clear();
+    }
+
+    fn state_version(&self) -> u64 {
+        self.ast_version
+    }
+
+    fn write_confirm_state(&self) -> WriteConfirmState {
+        self.write_confirm
+    }
+
+    fn legal_modes(&self) -> Result<portia_core::LegalModeSet> {
+        if self.session.phase == RustAstSessionPhase::Unprobed {
+            return Ok(portia_core::LegalModeSet::new([
+                Mode::Probe,
+                Mode::Ask,
+                Mode::Abstain,
+            ]));
+        }
+        let holes_empty = self.remaining_todo_holes()?.is_empty();
+        let mut modes = vec![Mode::Probe, Mode::Read, Mode::Ask];
+        if !holes_empty {
+            modes.push(Mode::Write);
+        }
+        if holes_empty {
+            modes.push(Mode::Result);
+        }
+        modes.push(Mode::Abstain);
+        Ok(portia_core::LegalModeSet::new(modes))
+    }
+
+    fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
+        let mut hole_cart = self.session.hole_grammar_cartridge();
+        if matches!(mode, Mode::Probe | Mode::Read) && hole_cart.hole_fn_names.is_empty() {
+            hole_cart = RustAstHoleGrammarCartridge::new(
+                self.session
+                    .spec
+                    .todo_holes
+                    .iter()
+                    .map(|h| h.fn_name.clone())
+                    .collect(),
+                hole_cart.approved_crate_name,
+            );
+        }
+        Ok(hole_cart.span_grammar_cartridge_spec(mode))
+    }
+
+    fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition {
+        match mode {
+            Mode::Probe | Mode::Read | Mode::Write => TurnStepDisposition::AutoContinueDb,
+            Mode::Ask
+                if self.session.phase == RustAstSessionPhase::OutlineObserved
+                    && self.has_pending_dialogic_affordances() =>
+            {
+                TurnStepDisposition::SuspendForAsk {
+                    lead_in_prose: payload.trim().into(),
+                    widget: AskWidgetKind::ConversationalClarify,
+                }
+            }
+            Mode::Result | Mode::Ask | Mode::Abstain => TurnStepDisposition::YieldToPrompt,
+        }
+    }
+
+    fn execute_action(
+        &mut self,
+        action: &TypedTurnAction,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
+    ) -> RustAstObservation {
+        self.execute_typed_action(action, ask_callback)
+    }
+
+    fn chitchat_ask_observation(&self, ui_turn_index: usize) -> RustAstObservation {
+        RustAstObservation {
+            event_id: format!("chitchat-{ui_turn_index:04}"),
+            mode: Mode::Ask,
+            effect: AstTurnEffect::ChatContinuation,
+            ast_version: self.ast_version,
+            fn_versions: self.fn_versions.clone(),
+        }
+    }
+}

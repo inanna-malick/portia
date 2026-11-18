@@ -4,11 +4,11 @@
 //! serialization (`0` mid-UTF-8 panics, `0` `<tool_response>` 36-byte truncations, `0` forged `"OK"`).
 
 use portia_core::{Mode, WriteConfirmState};
-use portia_lab::nursery_cmd::{
+use portia_runtime::validate_alternating_chatml_roles;
+use portia_rust_ast::offline_sweep::{
     format_completed_assistant_turn_chunk, format_observation_wire_or_ok, NurseryTranscriptStepper,
     FALLBACK_ERROR_OBSERVATION_WIRE, TURN_OPEN_SUFFIX,
 };
-use portia_runtime::validate_alternating_chatml_roles;
 use portia_sql::session::{DriverObservation, ObservationOperation, ReadPurpose};
 use proptest::prelude::*;
 use std::collections::BTreeMap;

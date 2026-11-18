@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-pub use crate::nursery_scenario::WorldPartition;
+pub use crate::partition::WorldPartition;
 use super::roguelite_deck::SchemaArchetype;
 use super::schema::QuotingStyle;
 

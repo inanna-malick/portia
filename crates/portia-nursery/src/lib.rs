@@ -1,23 +1,10 @@
-//! `portia-nursery` — Unified Procedural SQL Worlds, Partitioned Scenario Trees, Roguelite Stress
-//! Lattices, & Verified Rust AST Hylomorphism Lenses (`nursery_scenario`, `roguelite_lattice`,
-//! `procedural_sql`, `rust_ast_lens`, `v2_ternary_hylo`).
-//!
-//! Keeps procedural `proptest` shrinkers (`RogueliteStressVector`, `ScenarioCoordinate`),
-//! partitioned `CalibrationTrain` vs `HeldOutEval` SQL scenario trees (`ScenarioBranchTree`), and
-//! `tree-sitter-rust` / `syn` AST hole lenses cleanly decoupled from `portia-core`'s minimal
-//! wire-protocol and single-pen relay kernel.
+//! Procedural SQL worlds, scenario trees and stress lattices.
 
-pub mod nursery_scenario;
+pub mod partition;
 pub mod procedural_sql;
 pub mod roguelite_lattice;
-pub mod rust_ast_lens;
-pub mod v2_ternary_hylo;
 
-pub use nursery_scenario::{
-    arb_app_type, arb_domain_skin, arb_scenario_coordinate, arb_scenario_language,
-    parse_scale_band_flexible, AppType, DomainSkin, ScenarioCoordinate, ScenarioLanguage,
-    WorldPartition,
-};
+pub use partition::{WorldPartition, ScenarioLanguage, parse_scale_band_flexible};
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
 pub use procedural_sql::{
     arb_modifiers_for_act, arb_nursery_act, arb_persona_card, arb_pk_storage_kind,
@@ -45,4 +32,3 @@ pub use roguelite_lattice::{
     shrink_stress_vector_to_irreducible_cliff, IdentifierSwarm, PrimaryKeyIsomorphism,
     RogueliteDimension, RogueliteStressVector,
 };
-pub use rust_ast_lens::ByteSpan;

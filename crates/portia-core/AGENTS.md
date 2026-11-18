@@ -7,6 +7,7 @@
 ## Module Map
 
 - `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`, `Result` = `<result>..</result>`), Qwen3.5 `[MODE:` first and continuation BPE token IDs (`qwen35_first_token_id`, `qwen35_continuation_token_ids`), `RouterSlotPair`, and `CoreProtocolError`.
+- `src/language.rs` defines the eight scenario languages shared by the SQL nursery and Rust fixtures. It owns their ISO codes, flexible CLI parsing and localized task preambles.
 - `src/slot_types.rs` — Strongly-typed coordinate newtypes (`LayerIndex`, `TokenId`, `BaseIntermediateSize`, `RelativeSlotOffset`, `PhysicalSlotIndex`) preventing raw `usize` / `u32` mix-ups across compiler and runtime seams.
 - `src/mount_policy.rs` — `CartridgeBank` (`Base`, `OrientTrunk`, `ModePlan(Mode)`, `ModePayload(Mode)`, `PrefillSegment(PrefillSegmentKind)`), `MountPolicy`, `PenOwner` (`HarnessPen`, `RouterPen`, `PayloadPen`), `BankResolutionPolicy`, and persisted `WireBankKey` (`wire_key` / `from_wire_key`).
 - `src/domain/` — Shared database schema, scale-band, & confirmation types:

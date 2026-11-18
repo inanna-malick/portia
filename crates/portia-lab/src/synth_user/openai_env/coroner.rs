@@ -79,32 +79,14 @@ pub fn parse_coroner_diagnosis_json(raw: &str) -> Result<OpenAiCoronerDiagnosis>
 
 impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
     /// Diagnose a failed or non-completed [`SynthUserEpisodeReceipt`] by sending the full
-    /// [`ScenarioCoordinate`] invariants, `opening_prompt`, `ask_exchanges`, and turn-by-turn
+    /// [`RustFixture`] invariants, `opening_prompt`, `ask_exchanges`, and turn-by-turn
     /// `(mode, plan, payload, observation)` transcript to the OpenAI reasoning/chat transport.
-    pub fn diagnose_failed_episode(
+    pub fn diagnose_failed_episode<O: EpisodeObservation + Serialize, C: SynthUserIntent>(
         &mut self,
-        receipt: &SynthUserEpisodeReceipt,
+        receipt: &SynthUserEpisodeReceipt<O, C>,
     ) -> Result<OpenAiCoronerDiagnosis> {
         let coord = &receipt.coordinate;
-        let invariant_context = match coord.app_type {
-            AppType::RustAstHylo => {
-                let spec = coord.build_cleanroom_rust_hylo_spec();
-                let holes: Vec<&str> = spec.todo_holes.iter().map(|h| h.fn_name.as_str()).collect();
-                let affordances = format_rust_affordance_agenda(&spec, "scaffold crate underflow");
-                format!(
-                    "AppType::RustAstHylo | module=`{}` trait=`{}` holes={:?}\nAffordance invariants:\n{}",
-                    spec.module_name, spec.trait_name, holes, affordances
-                )
-            }
-            AppType::Sql => {
-                format!(
-                    "AppType::Sql | domain_skin=`{}` language=`{}`",
-                    coord.domain_skin.slug(),
-                    coord.language.iso_code(),
-                )
-            }
-        };
-
+        let invariant_context = coord.describe();
         let ask_log = if receipt.ask_exchanges.is_empty() {
             "(none)".to_string()
         } else {
@@ -130,7 +112,7 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
                 .enumerate()
                 .map(|(idx, ev)| {
                     let obs_json = serde_json::to_string(&ev.observation)
-                        .unwrap_or_else(|_| format!("ok={}", ev.observation.ok));
+                        .unwrap_or_else(|_| format!("ok={}", ev.observation.is_ok()));
                     let obs_trunc: String = obs_json.chars().take(600).collect();
                     format!(
                         "  Turn {idx}: mode={} route={:?}\n    plan: {:?}\n    payload: {:?}\n    observation: {}",
@@ -156,19 +138,13 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
              \"root_cause\": \"...\", \"shrink_contrast_hint\": \"...\"}";
 
         let user_prompt = format!(
-            "Coordinate: seed={} app_type={:?} language={:?} domain_skin={:?} stress_vector={:?}\n\
-             Invariants:\n{}\n\n\
+            "Invariants: {}\n\n\
              Opening prompt: {:?}\n\
              Follow-up prompts: {:?}\n\
              Summary outcome: status={} turns={} writes_attempted={} writes_committed={}\n\
              ASK exchanges:\n{}\n\n\
              Turn-by-turn transcript:\n{}\n\n\
              Return the strict JSON diagnosis object.",
-            coord.seed,
-            coord.app_type,
-            coord.language,
-            coord.domain_skin,
-            coord.stress_vector,
             invariant_context,
             receipt.opening_prompt,
             receipt.followup_prompts,

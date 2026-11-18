@@ -1,13 +1,12 @@
 //! Unit and property tests for `synth_user` (`<= 350` LOC per file, pure `portia-lab` crate graph).
 
 pub(super) use super::*;
-pub(super) use crate::rust_driver::LiveRustAstDailyDriver;
-pub(super) use portia_nursery::nursery_scenario::{
-    arb_scenario_coordinate, render_sealed_witness_and_approved_crate_block, HyloCartridgeLevel,
+pub(super) use portia_runtime::SessionOutcomeStatus;
+pub(super) use portia_rust_ast::rust_driver::LiveRustAstDailyDriver;
+pub(super) use portia_rust_ast::spec::{
+    arb_rust_fixture, render_sealed_witness_and_approved_crate_block, HyloCartridgeLevel,
     HyloCartridgePhase, RustHyloPipelineStage, RustTodoHoleSpec,
 };
-pub(super) use portia_nursery::roguelite_lattice::RogueliteStressVector;
-pub(super) use portia_runtime::SessionOutcomeStatus;
 pub(super) use std::collections::VecDeque;
 
 #[derive(Debug, Default)]

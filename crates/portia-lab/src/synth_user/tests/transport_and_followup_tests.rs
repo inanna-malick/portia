@@ -158,13 +158,14 @@ fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagno
         ),
     );
     let tbl = world.primary_table.clone();
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
-        ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
+    let tree = portia_nursery::procedural_sql::tree::build_calibration_fanout_on_world(
+        world.clone(),
+        0,
         0x5174_0202,
+        "synth",
+        None,
     );
+    let coord = (&world, tree.nodes.first().unwrap());
 
     let mut sql_env = world.open_session_driver(false, true, &[]).unwrap();
     let transport = MockRecordingChatTransport::with_replies([

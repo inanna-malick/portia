@@ -16,11 +16,8 @@ serde_json.workspace = true
 recursion.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-tree-sitter.workspace = true
-tree-sitter-rust.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
-syn.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }

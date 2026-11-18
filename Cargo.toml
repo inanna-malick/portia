@@ -4,6 +4,7 @@ members = [
     "crates/portia-core",
     "crates/portia-compiler",
     "crates/portia-nursery",
+    "crates/portia-rust-ast",
     "crates/portia-garak",
     "crates/portia-sql",
     "crates/portia-runtime",

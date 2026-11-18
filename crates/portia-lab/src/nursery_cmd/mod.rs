@@ -1,7 +1,6 @@
 //! Culture Mind Nursery Runner (`portia-lab nursery`) — Unified Procedural SQL Scenario-Tree
 //! Evaluator, Counterfactual Calibration Harvester, & `RustAstHylo` Coordinate Harness.
 
-use crate::rust_driver::LiveRustAstDailyDriver;
 #[allow(unused_imports)]
 pub use crate::synth_user::{
     format_codex_exec_stdin_prompt, model_supports_custom_temperature,
@@ -15,27 +14,14 @@ pub use crate::synth_user::{
     ThreeStanceUserCandidates, UserPragmaticStance, DEFAULT_CODEX_BIN, DEFAULT_CODEX_LUNA_MODEL,
     DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS, DEFAULT_OPENAI_SYNTH_MODEL,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use portia_core::domain::BiasedScaleBand;
-use portia_core::Mode;
-use portia_nursery::nursery_scenario::{
-    AppType, DomainSkin, ScenarioCoordinate, ScenarioEpisodeSummary, ScenarioLanguage,
-    ScenarioWipeoutDiagnosis,
-};
-use portia_nursery::procedural_sql::{parse_scale_band_flexible, NurseryAct, XHardFlavor};
-use portia_nursery::roguelite_lattice::RogueliteStressVector;
-use portia_runtime::StdioQwenWorkerClient;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::str::FromStr;
 
-/// Default maximum turn horizon for a `RustAstHylo` coordinate episode before forced termination.
-pub const DEFAULT_NURSERY_MAX_TURNS: usize = 32;
-/// Canonical full-mode menu exposed to the agent policy closure at each turn.
-pub const NURSERY_ALLOWED_MODES: [Mode; 6] = Mode::ALL;
-/// Boxed turn-by-turn agent policy closure `(turn_index, prompt_prefix, allowed_modes) -> (mode, plan, payload)`.
-pub type BoxedNurseryPolicy<'a> =
-    Box<dyn FnMut(usize, &str, &[Mode]) -> (Mode, String, String) + 'a>;
+use portia_nursery::procedural_sql::{parse_scale_band_flexible, NurseryAct, XHardFlavor};
+
+use serde::{Deserialize, Serialize};
+
+use std::str::FromStr;
 
 /// Parse `--scale-band` (`stratified` -> `None`, or `sweet-spot` / `deep-dungeon` / `boss-floor` -> `Some(...)`).
 pub fn parse_nursery_scale_band(raw: &str) -> Result<Option<BiasedScaleBand>> {
@@ -149,89 +135,6 @@ pub fn parse_nursery_act_filter(raw: Option<&str>) -> Result<Option<NurseryActFi
     s.parse::<NurseryActFilter>().map(Some)
 }
 
-/// Single harvested divergence counterexample for `RustAstHylo` coordinate runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarvestedCounterexampleState {
-    pub case_id: String,
-    pub coordinate: ScenarioCoordinate,
-    pub turn_index: usize,
-    pub prompt_prefix: String,
-    pub observed_mode: Mode,
-    pub expected_mode: Mode,
-    pub diagnosis: ScenarioWipeoutDiagnosis,
-}
-
-/// Complete receipt emitted by a `RustAstHylo` coordinate episode run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CounterexampleHarvestReceipt {
-    pub coordinate: ScenarioCoordinate,
-    pub episode_summary: ScenarioEpisodeSummary,
-    pub harvested_counterexamples: Vec<HarvestedCounterexampleState>,
-}
-
-/// Aggregate batch-sweep summary across `RustAstHylo` [`ScenarioCoordinate`]s.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NurseryBatchSweepSummary {
-    pub total_episodes: usize,
-    pub cleared_episodes: usize,
-    pub failed_episodes: usize,
-    pub rust_ast_hylo_episodes: usize,
-    pub total_harvested_counterexamples: usize,
-    pub diagnosis_histogram: BTreeMap<String, usize>,
-    pub receipts: Vec<CounterexampleHarvestReceipt>,
-    pub harvested_counterexamples: Vec<HarvestedCounterexampleState>,
-}
-
-impl NurseryBatchSweepSummary {
-    pub fn to_json_pretty(&self) -> Result<String> {
-        serde_json::to_string_pretty(self)
-            .context("failed to serialize NurseryBatchSweepSummary to JSON")
-    }
-}
-
-/// Build the initial Pretrain-LOTL user prompt for a [`LiveRustAstDailyDriver`] at `coord`.
-pub fn build_rust_hylo_nursery_initial_user_prompt(
-    coord: &ScenarioCoordinate,
-    driver: &LiveRustAstDailyDriver,
-) -> String {
-    let spec = &driver.session().spec;
-    let (crate_name, crate_purpose) = coord.domain_skin.approved_ecosystem_crate();
-    let hole_names: Vec<&str> = spec.todo_holes.iter().map(|h| h.fn_name.as_str()).collect();
-    let preamble = coord.language.localized_task_preamble();
-    format!(
-        "<|im_start|>user\n[Module `{}` · Trait `{}` · State `{}` · Holes: {hole_names:?}]\n{preamble} Complete all {} `todo!(...)` holes in `{}` using approved crate `{crate_name}` ({crate_purpose}) after clarifying ambiguous invariants.<|im_end|>\n",
-        spec.module_name, spec.trait_name, spec.state_struct_name, spec.todo_holes.len(), spec.module_name
-    )
-}
-
-/// Execute a single `AppType::RustAstHylo` coordinate episode using `policy`.
-/// (`AppType::Sql` runs exclusively on the procedural `scenario_tree` engine.)
-pub fn execute_nursery_coordinate_episode<F>(
-    coord: ScenarioCoordinate,
-    mut policy: F,
-) -> Result<CounterexampleHarvestReceipt>
-where
-    F: FnMut(usize, &str, &[Mode]) -> (Mode, String, String),
-{
-    execute_nursery_coordinate_episode_with_source(coord, &mut policy)
-}
-
-pub(crate) fn execute_nursery_coordinate_episode_with_source<S: TurnDecisionSource + ?Sized>(
-    coord: ScenarioCoordinate,
-    policy: &mut S,
-) -> Result<CounterexampleHarvestReceipt> {
-    match coord.app_type {
-        AppType::RustAstHylo => {
-            offline_sweep::execute_rust_ast_hylo_nursery_episode_with_source(coord, policy)
-        }
-        AppType::Sql => {
-            bail!(
-                "SQL evaluation runs exclusively on the unified procedural scenario-tree engine (run_procedural_nursery_tree_sweep)"
-            )
-        }
-    }
-}
-
 /// Simulated-user execution mode for `portia-lab nursery --synth-user <MODE>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -313,54 +216,29 @@ impl FromStr for NurseryAppFilter {
     }
 }
 
-/// Closed coordinate partition separating calibration (`[0..MAX_ORACLE_TRAIN_EPISODES)`)
-/// from held-out evaluation (`[MAX_ORACLE_TRAIN_EPISODES .. MAX_ORACLE_TRAIN_EPISODES + count)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum NurseryCoordPartition {
-    CalibrationTrain,
-    HeldOutEval,
-}
-
-/// Deterministically construct [`ScenarioCoordinate`]s across the 8-language `ScenarioLanguage × DomainSkin`
-/// lattice within `partition`, filtered by `app_filter`.
-#[must_use]
-pub fn build_nursery_sweep_coordinates(
-    partition: NurseryCoordPartition,
-    episodes: usize,
-    app_filter: NurseryAppFilter,
-) -> Vec<ScenarioCoordinate> {
-    let stress = RogueliteStressVector::sweet_spot_baseline();
-    let (start_idx, count) = match partition {
-        NurseryCoordPartition::CalibrationTrain => {
-            (0usize, episodes.clamp(1, MAX_ORACLE_TRAIN_EPISODES))
-        }
-        NurseryCoordPartition::HeldOutEval => (MAX_ORACLE_TRAIN_EPISODES, episodes.max(1)),
+/// Enumerate deterministic Rust fixtures across all languages and domains.
+pub fn build_rust_sweep_fixtures(partition: WorldPartition, episodes: usize) -> Vec<RustFixture> {
+    let (start, count) = match partition {
+        WorldPartition::CalibrationTrain => (0, episodes.clamp(1, MAX_ORACLE_TRAIN_EPISODES)),
+        WorldPartition::HeldOutEval => (MAX_ORACLE_TRAIN_EPISODES, episodes.max(1)),
     };
-    let mut coords = Vec::with_capacity(count);
-    for idx in start_idx..start_idx + count {
-        let app_type = match app_filter {
-            NurseryAppFilter::All => AppType::ALL[idx % AppType::ALL.len()],
-            NurseryAppFilter::Sql => AppType::Sql,
-            NurseryAppFilter::RustAstHylo => AppType::RustAstHylo,
-        };
-        let language = ScenarioLanguage::ALL[idx % ScenarioLanguage::ALL.len()];
-        let skin = DomainSkin::ALL[(idx / 2) % DomainSkin::ALL.len()];
-        let seed = 0x4100_0001u64.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9));
-        coords.push(ScenarioCoordinate::new(
-            app_type, language, skin, stress, seed,
-        ));
-    }
-    coords
+    (start..start + count)
+        .map(|idx| {
+            RustFixture::new(
+                ScenarioLanguage::ALL[idx % ScenarioLanguage::ALL.len()],
+                RustDomain::ALL[(idx / 2) % RustDomain::ALL.len()],
+                8,
+                0x4100_0001u64.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9)),
+            )
+        })
+        .collect()
 }
-
-pub use self::offline_sweep::*;
 pub use self::oracle_capture::*;
 pub use self::scenario_tree::*;
-pub use self::turn_step::*;
+use portia_nursery::WorldPartition;
+use portia_rust_ast::spec::{RustDomain, RustFixture, ScenarioLanguage};
 
-mod offline_sweep;
 mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]
 mod tests;
-mod turn_step;

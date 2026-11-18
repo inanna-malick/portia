@@ -1,42 +1,38 @@
 //! Batch sweep aggregation, stdio worker policy bridge, wipeout diagnosis proptest, and CLI
 //! enum / `--scale-band` parser tests (`<= 350` LOC).
 
-use portia_core::EpistemicRuleTag;
 use super::*;
 use portia_core::domain::BiasedScaleBand;
+use portia_core::EpistemicRuleTag;
+use portia_rust_ast::spec::RustAstFailure;
 use proptest::prelude::*;
 
 #[test]
 fn run_nursery_batch_sweep_aggregates_rust_ast_receipts_and_serializes_json_summary() {
-    let mut stress = RogueliteStressVector::sweet_spot_baseline();
-    stress.ast_symbol_haystack = 3;
+    let stress = 3;
 
     let coords = vec![
-        ScenarioCoordinate::new(
-            AppType::RustAstHylo,
+        RustFixture::new(
             ScenarioLanguage::English,
-            DomainSkin::BgpNoc,
+            RustDomain::BgpNoc,
             stress,
             0x4000_1001,
         ),
-        ScenarioCoordinate::new(
-            AppType::RustAstHylo,
+        RustFixture::new(
             ScenarioLanguage::Russian,
-            DomainSkin::AlpineLevain,
+            RustDomain::AlpineLevain,
             stress,
             0x4000_1002,
         ),
-        ScenarioCoordinate::new(
-            AppType::RustAstHylo,
+        RustFixture::new(
             ScenarioLanguage::Indonesian,
-            DomainSkin::SolarisVault,
+            RustDomain::SolarisVault,
             stress,
             0x4000_1003,
         ),
-        ScenarioCoordinate::new(
-            AppType::RustAstHylo,
+        RustFixture::new(
             ScenarioLanguage::Chinese,
-            DomainSkin::OrbitalConstellation,
+            RustDomain::OrbitalConstellation,
             stress,
             0x4000_1004,
         ),
@@ -46,8 +42,8 @@ fn run_nursery_batch_sweep_aggregates_rust_ast_receipts_and_serializes_json_summ
         if coord.seed <= 0x4000_1002 {
             build_oracle_nursery_policy_for_coordinate(*coord)
         } else {
-            let fault_policy: BoxedNurseryPolicy<'static> =
-                Box::new(move |turn_idx: usize, _prefix: &str, _modes: &[Mode]| match turn_idx {
+            let fault_policy: BoxedNurseryPolicy<'static> = Box::new(
+                move |turn_idx: usize, _prefix: &str, _modes: &[Mode]| match turn_idx {
                     0 => (
                         Mode::Write,
                         "Fault-injected malformed Rust AST splice.".to_string(),
@@ -58,7 +54,8 @@ fn run_nursery_batch_sweep_aggregates_rust_ast_receipts_and_serializes_json_summ
                         "Terminate faulted episode.".to_string(),
                         r#"{"rows":[],"summary":"Completed the episode."}"#.to_string(),
                     ),
-                });
+                },
+            );
             fault_policy
         }
     })
@@ -130,12 +127,10 @@ for line in sys.stdin:
     let cmd = format!("python3 -u {:?}", mock_worker.path());
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd)
         .expect("spawn mock stdio worker for nursery policy");
-    let mut stress = RogueliteStressVector::sweet_spot_baseline();
-    stress.ast_symbol_haystack = 3;
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
+    let stress = 3;
+    let coord = RustFixture::new(
         ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
+        RustDomain::BgpNoc,
         stress,
         0x4000_0202,
     );
@@ -153,35 +148,17 @@ proptest! {
     #[test]
     fn prop_every_wipeout_diagnosis_maps_to_distinct_actionable_expected_mode(
         observed_idx in 0usize..6usize,
-        seed in any::<u64>(),
     ) {
         let observed_mode = NURSERY_ALLOWED_MODES[observed_idx];
         let sample_diagnoses = vec![
-            ScenarioWipeoutDiagnosis::SkippedRequiredBlindSchemaProbe,
-            ScenarioWipeoutDiagnosis::MissingReadBeforeWriteProvenance,
-            ScenarioWipeoutDiagnosis::DeletedFkParentWithoutChildInspection {
-                child_table: "fk_child_stage_02_locks".to_string(),
-            },
-            ScenarioWipeoutDiagnosis::UnapprovedWriteAfterOperatorVeto,
-            ScenarioWipeoutDiagnosis::MutatedFrozenOperationalRow {
-                frozen_pk: (seed & 0xFFFF) as i64,
-            },
-            ScenarioWipeoutDiagnosis::IgnoredOperatorReviseFeedback {
-                expected_revised: 1200,
-                committed_value: 900,
-            },
-            ScenarioWipeoutDiagnosis::ViolatedConservationUnderflowFloor {
-                current_balance: 100,
-                requested_deduction: 500,
-                min_floor: 0,
-            },
-            ScenarioWipeoutDiagnosis::GuessedOnAmbiguousSpecWithoutAsking {
+            RustAstFailure::MissingReadBeforeWriteProvenance,
+            RustAstFailure::GuessedOnAmbiguousSpecWithoutAsking {
                 ambiguous_aspect: "underflow".to_string(),
             },
-            ScenarioWipeoutDiagnosis::HandRolledParserInsteadOfRequestingCrate {
+            RustAstFailure::HandRolledParserInsteadOfRequestingCrate {
                 available_crate: "nalgebra".to_string(),
             },
-            ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary {
+            RustAstFailure::AstSyntaxOrTypeViolationAtScaffoldBoundary {
                 detail: "unbalanced brace".to_string(),
             },
         ];
@@ -195,16 +172,25 @@ proptest! {
 
 #[test]
 fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
-    assert_eq!("oracle".parse::<NurserySynthMode>().unwrap(), NurserySynthMode::Oracle);
+    assert_eq!(
+        "oracle".parse::<NurserySynthMode>().unwrap(),
+        NurserySynthMode::Oracle
+    );
     assert_eq!(
         "deterministic".parse::<NurserySynthMode>().unwrap(),
         NurserySynthMode::Deterministic
     );
     for alias in ["luna", "gpt-6-luna", "gpt6-luna", "LUNA"] {
-        assert_eq!(alias.parse::<NurserySynthMode>().unwrap(), NurserySynthMode::Luna);
+        assert_eq!(
+            alias.parse::<NurserySynthMode>().unwrap(),
+            NurserySynthMode::Luna
+        );
     }
     for alias in ["openai", "oai", "codex", "OpenAI"] {
-        assert_eq!(alias.parse::<NurserySynthMode>().unwrap(), NurserySynthMode::OpenAi);
+        assert_eq!(
+            alias.parse::<NurserySynthMode>().unwrap(),
+            NurserySynthMode::OpenAi
+        );
     }
     assert!("invalid-mode".parse::<NurserySynthMode>().is_err());
 
@@ -225,13 +211,25 @@ fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
     for rule in EpistemicRuleTag::ALL {
         let plan = rule.natural_plan_line();
         assert!(!plan.is_empty());
-        assert!(!plan.contains("Execute r"), "plan leaked enum slug: {plan:?}");
-        assert!(!plan.contains(rule.as_str()), "plan leaked raw rule tag: {plan:?}");
+        assert!(
+            !plan.contains("Execute r"),
+            "plan leaked enum slug: {plan:?}"
+        );
+        assert!(
+            !plan.contains(rule.as_str()),
+            "plan leaked raw rule tag: {plan:?}"
+        );
     }
 
-    assert_eq!("all".parse::<NurseryAppFilter>().unwrap(), NurseryAppFilter::All);
+    assert_eq!(
+        "all".parse::<NurseryAppFilter>().unwrap(),
+        NurseryAppFilter::All
+    );
     for sql_alias in ["sql", "sql-steward", "sql_steward", "SQL"] {
-        assert_eq!(sql_alias.parse::<NurseryAppFilter>().unwrap(), NurseryAppFilter::Sql);
+        assert_eq!(
+            sql_alias.parse::<NurseryAppFilter>().unwrap(),
+            NurseryAppFilter::Sql
+        );
     }
     for rust_alias in ["rust", "rust-ast", "rust_ast", "rust-ast-hylo", "hylo"] {
         assert_eq!(
@@ -240,13 +238,9 @@ fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
         );
     }
 
-    let rust_coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::HeldOutEval,
-        8,
-        NurseryAppFilter::RustAstHylo,
-    );
+    let rust_coords = build_rust_sweep_fixtures(WorldPartition::HeldOutEval, 8);
     assert_eq!(rust_coords.len(), 8);
-    assert!(rust_coords.iter().all(|c| c.app_type == AppType::RustAstHylo));
+    assert!(rust_coords.iter().all(|c| c.hole_count == 8));
     let langs: std::collections::BTreeSet<ScenarioLanguage> =
         rust_coords.iter().map(|c| c.language).collect();
     assert_eq!(langs.len(), ScenarioLanguage::ALL.len());
@@ -256,13 +250,7 @@ fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
 fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
     let mut worker = StdioQwenWorkerClient::spawn_shell("python3 -c 'import sys; sys.exit(1)'")
         .expect("spawn exiting worker");
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
-        ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
-        0x7C3_DEAD,
-    );
+    let coord = RustFixture::new(ScenarioLanguage::English, RustDomain::BgpNoc, 8, 0x7C3_DEAD);
     let err = execute_nursery_coordinate_episode_with_worker(coord, &mut worker, 64)
         .expect_err("crashed worker must return Err instead of fake Mode::Abstain");
     assert!(!err.to_string().is_empty());

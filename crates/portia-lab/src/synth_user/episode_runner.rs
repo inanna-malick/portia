@@ -12,32 +12,35 @@ pub struct SynthUserAskExchange {
 
 /// Complete trajectory & verification receipt emitted by [`run_synth_user_epistemic_episode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SynthUserEpisodeReceipt {
-    pub coordinate: ScenarioCoordinate,
+pub struct SynthUserEpisodeReceipt<
+    O = portia_rust_ast::rust_driver::RustAstObservation,
+    C = RustFixture,
+> {
+    pub coordinate: C,
     pub opening_prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followup_prompts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followup_event_start_indices: Vec<usize>,
     pub ask_exchanges: Vec<SynthUserAskExchange>,
-    pub events: Vec<SessionEvent>,
+    pub events: Vec<portia_runtime::SessionEvent<O>>,
     pub summary: SessionSummaryReceipt,
 }
 
 /// Drive a full multi-turn [`EpistemicDomainEnv`] episode (`LiveRustAstDailyDriver` or
 /// `LiveSqlSessionDriver`) over OS pipes against [`StdioQwenWorkerClient`] using `synth_user`
 /// (`Cofree EnvResponseF`) to generate the opening task and answer every interactive `[MODE: ASK]` turn.
-pub fn run_synth_user_epistemic_episode<E, U>(
+pub fn run_synth_user_epistemic_episode<E, U, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
     worker: &mut StdioQwenWorkerClient,
-    coordinate: &ScenarioCoordinate,
+    coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
-) -> Result<SynthUserEpisodeReceipt>
+) -> Result<SynthUserEpisodeReceipt<E::Observation, C>>
 where
-    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
-    U: SynthUserEnv + ?Sized,
+    E: EpistemicDomainEnv + ?Sized,
+    U: SynthUserEnv<C> + ?Sized,
 {
     run_synth_user_epistemic_episode_with_followups(
         env,
@@ -50,24 +53,24 @@ where
     )
 }
 
-struct SynthWaveParams<'a> {
-    coordinate: &'a ScenarioCoordinate,
+struct SynthWaveParams<'a, C> {
+    coordinate: &'a C,
     wave_prompt: &'a str,
     max_turns: usize,
     reset_model_session: bool,
 }
 
-fn drive_single_synth_wave<E, U>(
+fn drive_single_synth_wave<E, U, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
     worker: &mut StdioQwenWorkerClient,
-    params: SynthWaveParams<'_>,
-    events: &mut Vec<SessionEvent>,
+    params: SynthWaveParams<'_, C>,
+    events: &mut Vec<portia_runtime::SessionEvent<E::Observation>>,
     ask_exchanges: &mut Vec<SynthUserAskExchange>,
 ) -> Result<()>
 where
-    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
-    U: SynthUserEnv + ?Sized,
+    E: EpistemicDomainEnv + ?Sized,
+    U: SynthUserEnv<C> + ?Sized,
 {
     let config = EpisodeConfig {
         max_turns: params.max_turns,
@@ -123,18 +126,18 @@ where
 
 /// Drive a multi-turn [`EpistemicDomainEnv`] episode plus `followup_waves` stateful REPL follow-up
 /// waves (`reset_model_session = false` on follow-ups so worker KV state persists across waves).
-pub fn run_synth_user_epistemic_episode_with_followups<E, U>(
+pub fn run_synth_user_epistemic_episode_with_followups<E, U, C: Clone>(
     env: &mut E,
     synth_user: &mut U,
     worker: &mut StdioQwenWorkerClient,
-    coordinate: &ScenarioCoordinate,
+    coordinate: &C,
     max_turns: usize,
     reset_model_session: bool,
     followup_waves: usize,
-) -> Result<SynthUserEpisodeReceipt>
+) -> Result<SynthUserEpisodeReceipt<E::Observation, C>>
 where
-    E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
-    U: SynthUserEnv + ?Sized,
+    E: EpistemicDomainEnv + ?Sized,
+    U: SynthUserEnv<C> + ?Sized,
 {
     synth_user.reset_episode();
     let opening_prompt = synth_user.opening_prompt(coordinate)?;
@@ -175,7 +178,7 @@ where
         match run_res {
             Ok(()) => {
                 let wave_completed = events[wave_event_start..].last().is_some_and(|ev| {
-                    ev.mode == Mode::Result || ev.observation.event_id.starts_with("chitchat-")
+                    ev.mode == Mode::Result || ev.observation.is_chat_continuation()
                 });
                 if !wave_completed {
                     break;
@@ -204,7 +207,7 @@ where
                     || (events.len() > wave_event_start
                         && events
                             .last()
-                            .is_some_and(|ev| ev.mode == Mode::Result && !ev.observation.ok));
+                            .is_some_and(|ev| ev.mode == Mode::Result && !ev.observation.is_ok()));
                 if is_domain_failure {
                     completion = RunCompletionState::Errored;
                     break;
@@ -227,7 +230,7 @@ where
     }
 
     Ok(SynthUserEpisodeReceipt {
-        coordinate: *coordinate,
+        coordinate: coordinate.clone(),
         opening_prompt,
         followup_prompts,
         followup_event_start_indices,

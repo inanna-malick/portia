@@ -1,4 +1,4 @@
-# `portia-nursery` — Property-Based (`proptest`) Roguelite SQL & Rust AST Crèche
+# `portia-nursery` — Property-Based (`proptest`) Roguelite SQL Worlds
 
 > Back to **[`README.md`](../../README.md)** · Runner CLI: **[`portia-lab`](../portia-lab/AGENTS.md)** (`portia-lab nursery`) · LLM module map: **[`AGENTS.md`](AGENTS.md)**
 
@@ -59,7 +59,7 @@ You can playtest any generated floor blind—stepping turn-by-turn without seein
 
 - **[`src/procedural_sql/`](src/procedural_sql/mod.rs)** — Partitioned domain lexicons, `ProceduralSqlWorld`, 3-Act `roguelite_deck` `proptest` combinators, counterfactual calibration builders, and shadow-SQLite `evaluate_node_submission`.
 - **[`src/roguelite_lattice/`](src/roguelite_lattice/mod.rs)** — 7-axis `RogueliteStressVector`, lookalike `IdentifierSwarm` samplers, and multi-axis cliff shrinkers (`find_exact_wipeout_cliff`).
-- **[`src/nursery_scenario/`](src/nursery_scenario/mod.rs)** & **[`src/rust_ast_lens/`](src/rust_ast_lens/mod.rs)** — Shared `ScenarioCoordinate` spine and interactive `syn` / `tree-sitter-rust` `todo!("...")` hole sessions verified via `rustc --test`.
+- [`src/partition.rs`](src/partition.rs) supplies partition and language selection. The [Rust AST crate](../portia-rust-ast/AGENTS.md) owns typed-hole experiments.
 
 ```bash
 cargo clippy -p portia-nursery --tests -- -D warnings

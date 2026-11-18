@@ -2,15 +2,41 @@
 
 use super::*;
 
-impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
-    pub(super) fn build_opening_messages(
-        &self,
-        coordinate: &ScenarioCoordinate,
-    ) -> Vec<ChatMessage> {
-        let lang_label = language_display_name(coordinate.language);
-        let preamble_hint = coordinate.language.localized_task_preamble();
-        let brief = domain_skin_operator_brief(coordinate.domain_skin, coordinate.app_type);
-        let spec = coordinate.build_cleanroom_rust_hylo_spec();
+pub trait SynthUserIntent {
+    fn language(&self) -> ScenarioLanguage;
+    fn opening_messages(&self) -> Vec<ChatMessage>;
+    fn ask_instruction(&self, turn: usize, question: &str) -> String;
+    fn followup_instruction(&self) -> String;
+    fn validate_prompt(&self, prompt: &str) -> Result<()>;
+    fn describe(&self) -> String;
+}
+impl SynthUserIntent for RustFixture {
+    fn language(&self) -> ScenarioLanguage {
+        self.language
+    }
+    fn describe(&self) -> String {
+        let spec = self.build_cleanroom_rust_hylo_spec();
+        format!(
+            "module={} trait={} language={} seed={} holes={} affordances={:?}",
+            spec.module_name,
+            spec.trait_name,
+            self.language,
+            self.seed,
+            self.hole_count,
+            spec.dialogic_affordances
+        )
+    }
+    fn validate_prompt(&self, prompt: &str) -> Result<()> {
+        validate_opening_prompt_no_leakage(self, prompt)
+    }
+    fn followup_instruction(&self) -> String {
+        format!("Ask in {} for verification that {} handles boundary inputs cleanly, withholding implementation details.", self.language.full_name(),self.domain.primary_rust_module())
+    }
+    fn opening_messages(&self) -> Vec<ChatMessage> {
+        let lang_label = language_display_name(self.language);
+        let preamble_hint = self.language.localized_task_preamble();
+        let brief = domain_operator_brief(self.domain);
+        let spec = self.build_cleanroom_rust_hylo_spec();
         let hole_preview: Vec<&str> = spec
             .todo_holes
             .iter()
@@ -34,14 +60,9 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
 
         let user_seed = format!(
             "Compose the opening pair-programming user message in {} for coordinate seed={} \
-             (module `{}`, trait `{}`, representative stubs {:?}, ast_symbol_haystack={}). \
+             (module `{}`, trait `{}`, representative stubs {:?}, hole_count={}). \
              Output ONLY the user's natural-language message.",
-            lang_label,
-            coordinate.seed,
-            spec.module_name,
-            spec.trait_name,
-            hole_preview,
-            coordinate.stress_vector.ast_symbol_haystack
+            lang_label, self.seed, spec.module_name, spec.trait_name, hole_preview, self.hole_count
         );
         vec![
             ChatMessage::new("system", system),
@@ -49,42 +70,75 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         ]
     }
 
-    pub(super) fn build_ask_turn_instruction(&self, ctx: &SynthUserTurnContext<'_>) -> String {
-        let lang_label = language_display_name(ctx.coordinate.language);
-        let spec = ctx.coordinate.build_cleanroom_rust_hylo_spec();
-        let agenda_notes = format_rust_affordance_agenda(&spec, ctx.ask_question);
+    fn ask_instruction(&self, turn: usize, question: &str) -> String {
+        let lang_label = language_display_name(self.language);
+        let spec = self.build_cleanroom_rust_hylo_spec();
+        let agenda_notes = format_rust_affordance_agenda(&spec, question);
         format!(
             "The agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
              Answer in {} using this hidden ground-truth agenda:\n{}\n\
              Reply directly as the pair-programming partner without writing full function bodies.",
-            ctx.turn_index, ctx.ask_question, lang_label, agenda_notes,
+            turn, question, lang_label, agenda_notes,
         )
     }
 }
 
-pub(super) fn summarize_prior_events_for_prompt(events: &[SessionEvent]) -> String {
+impl SynthUserIntent
+    for (
+        &portia_nursery::ProceduralSqlWorld,
+        &portia_nursery::ScenarioBranchNode,
+    )
+{
+    fn language(&self) -> ScenarioLanguage {
+        self.1.language()
+    }
+    fn opening_messages(&self) -> Vec<ChatMessage> {
+        vec![ChatMessage::new("system",format!("Rephrase the canonical database request in {}. Preserve the actors, constraints, requested operation and public identifiers. Return the user request as plain text.",self.1.language().full_name())), ChatMessage::new("user", &self.1.user_prompt)]
+    }
+    fn ask_instruction(&self, _turn: usize, question: &str) -> String {
+        format!(
+            "Question: {question}\nOperator clarification: {}",
+            self.1.ask_reply.as_deref().unwrap_or(&self.1.user_prompt)
+        )
+    }
+    fn followup_instruction(&self) -> String {
+        format!(
+            "In {} follow up on the request: {}",
+            self.1.language(),
+            self.1.user_prompt
+        )
+    }
+    fn validate_prompt(&self, prompt: &str) -> Result<()> {
+        crate::validate_rewritten_utterance(self.0, self.1, prompt)
+    }
+    fn describe(&self) -> String {
+        format!(
+            "archetype={:?} task={:?} modifiers={:?} oracle={:?}",
+            self.0.spec.schema_archetype,
+            self.1.task_kind,
+            self.1.active_modifiers(),
+            self.1.oracle
+        )
+    }
+}
+pub(super) fn summarize_prior_events_for_prompt(
+    events: &[portia_runtime::SessionEvent<impl EpisodeObservation>],
+) -> String {
     if events.is_empty() {
         return "(no prior turns recorded)".to_string();
     }
     let mut lines = Vec::with_capacity(events.len());
     for (idx, ev) in events.iter().enumerate() {
         let payload_preview: String = ev.payload.trim().chars().take(240).collect();
-        let obs_note = if let Some(err) = ev.observation.error.as_deref() {
-            format!("err={err}")
-        } else if let Some(msg) = ev.observation.message.as_deref() {
-            let m: String = msg.chars().take(160).collect();
-            format!("msg={m}")
-        } else {
-            format!(
-                "rows={} rows_affected={}",
-                ev.observation.rows.len(),
-                ev.observation.rows_affected
-            )
-        };
+        let obs_note = ev
+            .observation
+            .format_wire_chunk()
+            .map(|chunk| chunk.as_str().chars().take(200).collect::<String>())
+            .unwrap_or_else(|err| err.to_string());
         lines.push(format!(
             "  Turn {idx}: mode={} ok={} plan={:?} payload={:?} ({obs_note})",
             ev.mode.as_str(),
-            ev.observation.ok,
+            ev.observation.is_ok(),
             ev.plan.trim(),
             payload_preview
         ));

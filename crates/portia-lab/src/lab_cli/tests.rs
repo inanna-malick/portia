@@ -1,28 +1,26 @@
-use crate::{
-    parse_domain_skin_flexible, parse_nursery_scale_band, parse_scenario_language_flexible, LabCli,
-    LabCommands, DEFAULT_NURSERY_NODE_MAX_TURNS,
-};
+use crate::{parse_nursery_scale_band, LabCli, LabCommands, DEFAULT_NURSERY_NODE_MAX_TURNS};
 use clap::Parser;
 use portia_core::domain::BiasedScaleBand;
+use portia_rust_ast::rust_driver::{parse_domain_flexible, parse_scenario_language_flexible};
 use std::path::Path;
 
 #[test]
 fn flexible_skin_lang_and_scale_band_parsers_resolve_canonical_coordinates() {
     assert_eq!(
-        parse_domain_skin_flexible("orbital").unwrap(),
-        portia_nursery::nursery_scenario::DomainSkin::OrbitalConstellation
+        parse_domain_flexible("orbital").unwrap(),
+        portia_rust_ast::spec::RustDomain::OrbitalConstellation
     );
     assert_eq!(
         parse_scenario_language_flexible("ja").unwrap(),
-        portia_nursery::nursery_scenario::ScenarioLanguage::Japanese
+        portia_rust_ast::spec::ScenarioLanguage::Japanese
     );
     assert_eq!(
         parse_scenario_language_flexible("zh").unwrap(),
-        portia_nursery::nursery_scenario::ScenarioLanguage::Chinese
+        portia_rust_ast::spec::ScenarioLanguage::Chinese
     );
     assert_eq!(
         parse_scenario_language_flexible("fr").unwrap(),
-        portia_nursery::nursery_scenario::ScenarioLanguage::French
+        portia_rust_ast::spec::ScenarioLanguage::French
     );
 
     assert_eq!(parse_nursery_scale_band("stratified").unwrap(), None);
@@ -273,9 +271,12 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     assert!(md_a.contains("## 2. Overall & By-Depth Pass Rate"));
     assert!(md_a.contains("## 3. Breakdown by Task Kind"));
     assert!(md_a.contains("By Roguelite Act (`Early Game | Main Game | X-Hard`)"));
-    assert!(md_a.contains("By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"));
+    assert!(md_a.contains(
+        "By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"
+    ));
 
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
     assert_eq!(json["schema_version"], "portia-nursery-report-v3");
 }
 
@@ -289,9 +290,16 @@ fn archived_v2_report_renders_and_roundtrips_without_regrading() {
     let md = dir.path().join("out.md");
     std::fs::write(&archive, raw).unwrap();
     let command = LabCli::try_parse_from([
-        "portia-lab", "nursery", "--from-report-json", archive.to_str().unwrap(),
-        "--out-json", json.to_str().unwrap(), "--out-md", md.to_str().unwrap(),
-    ]).unwrap();
+        "portia-lab",
+        "nursery",
+        "--from-report-json",
+        archive.to_str().unwrap(),
+        "--out-json",
+        json.to_str().unwrap(),
+        "--out-md",
+        md.to_str().unwrap(),
+    ])
+    .unwrap();
     crate::execute_lab_command(command.command).unwrap();
     assert_eq!(raw, std::fs::read_to_string(json).unwrap());
     let markdown = std::fs::read_to_string(md).unwrap();
@@ -299,11 +307,18 @@ fn archived_v2_report_renders_and_roundtrips_without_regrading() {
     assert!(markdown.contains("unrecorded"));
     assert!(markdown.contains("`2 / 2`"));
     let command = LabCli::try_parse_from([
-        "portia-lab", "nursery", "--from-report-json", archive.to_str().unwrap(),
-        "--load-bank-json", "unopened-bank.json",
-    ]).unwrap();
+        "portia-lab",
+        "nursery",
+        "--from-report-json",
+        archive.to_str().unwrap(),
+        "--load-bank-json",
+        "unopened-bank.json",
+    ])
+    .unwrap();
     let err = crate::execute_lab_command(command.command).unwrap_err();
-    assert!(err.to_string().contains("archived v2 reports are read-only"));
+    assert!(err
+        .to_string()
+        .contains("archived v2 reports are read-only"));
 }
 
 #[test]
@@ -323,10 +338,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         ("three-act", NurseryActFilter::ThreeAct),
         ("all-acts", NurseryActFilter::ThreeAct),
     ] {
-        assert_eq!(
-            parse_nursery_act_filter(Some(raw)).unwrap(),
-            Some(expected)
-        );
+        assert_eq!(parse_nursery_act_filter(Some(raw)).unwrap(), Some(expected));
     }
     assert!(parse_nursery_act_filter(Some("nonexistent-act")).is_err());
 
@@ -373,7 +385,8 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         eval_md_path.to_str().unwrap(),
     ])
     .expect("parse load eval bank");
-    crate::execute_lab_command(load_eval_cli.command).expect("run self-check on loaded 220-node bank");
+    crate::execute_lab_command(load_eval_cli.command)
+        .expect("run self-check on loaded 220-node bank");
 
     let eval_rep: ProceduralTreeSweepReport =
         serde_json::from_str(&std::fs::read_to_string(&eval_report_path).unwrap()).unwrap();
@@ -390,7 +403,9 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         .episodes
         .iter()
         .flat_map(|ep| &ep.nodes)
-        .all(|n| !n.act.slug().is_empty() && !n.schema_archetype.slug().is_empty() && !n.persona.slug().is_empty()));
+        .all(|n| !n.act.slug().is_empty()
+            && !n.schema_archetype.slug().is_empty()
+            && !n.persona.slug().is_empty()));
 
     let md = std::fs::read_to_string(&eval_md_path).unwrap();
     assert!(md.contains("Early Game (`early_game`)"));

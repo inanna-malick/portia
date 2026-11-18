@@ -97,7 +97,7 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 
 ---
 
-## Workspace Directory & 12-Crate Index
+## Workspace Directory & 13-Crate Index
 
 ### Core Spine, Compiler, & Low-Level Utilities
 - [`crates/portia-core/AGENTS.md`](crates/portia-core/AGENTS.md) — Shared domain types (`Mode`, `TableSchema`, `WriteConfirmState`), `CartridgeBank` / `MountPolicy` / `PenOwner`, `LayerIndex` / `TokenId`, `SpanCartridge`, and `RelayMachine` token-boundary state machine.
@@ -113,7 +113,8 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 - [`crates/portia-cli/AGENTS.md`](crates/portia-cli/AGENTS.md) — Daily-driver CLI (`run`, `repl`, `tui`, `inspect`, `batch`, `session`, `rpc`, `compile`, `compile-garak`, `export-safetensors`, `fingerprint`, `verify-schedule`).
 
 ### Procedural Worlds, Lab Evaluator, Static Anti-Confabulation, & Python Worker
-- [`crates/portia-nursery/AGENTS.md`](crates/portia-nursery/AGENTS.md) — Partitioned (`CalibrationTrain` vs. `HeldOutEval`) `RogueliteStressVector` + `ProceduralSqlWorld` generator, $O(b^d)$ `ScenarioBranchTree` + counterfactual calibration fanout, shadow-SQLite `DbSnapshot` oracle, `hylo_shrinker` cliff finder, and `rust_ast_lens` `todo!()` hole sessions.
+- [`crates/portia-nursery/AGENTS.md`](crates/portia-nursery/AGENTS.md) — Partitioned (`CalibrationTrain` vs. `HeldOutEval`) `RogueliteStressVector` + `ProceduralSqlWorld` generator, $O(b^d)$ `ScenarioBranchTree` + counterfactual calibration fanout, shadow-SQLite `DbSnapshot` oracle and product-poset failure shrinking.
+- [`crates/portia-rust-ast/AGENTS.md`](crates/portia-rust-ast/AGENTS.md) — Rust typed holes, interactive AST sessions, `rustc` verification and ternary hylo experiments.
 - [`crates/portia-lab/AGENTS.md`](crates/portia-lab/AGENTS.md) — Single `portia-lab nursery` runner: `--jobs` prewarmed worker pool, `ScenarioBranchTree` evaluator (`oracle`, `deterministic`, and `luna` / `openai` natural-language intent rewriter), `ForensicFailurePacket` retention + `--only-node` replay, counterfactual `--oracle-capture-out` harvester, and `LiveRustAstDailyDriver`.
 - [`crates/portia-garak/AGENTS.md`](crates/portia-garak/AGENTS.md) — Static permanent-scope `.safetensors` honesty & anti-confabulation surgery (`Snowball`, `Misleading`, `PackageHallucination`), `sham_c1` matched-norm falsifiers, and `tree-sitter-rust` / Python AST import detectors.
 - [`scripts/AGENTS.md`](scripts/AGENTS.md) — Dumb-tensor PyTorch + `llguidance` stdio worker (`portia_qwen_stdio_worker.py` / `qwen_worker/`) and `garak` GPU lab runner (`portia_six_organ_gpu_lab.py` / `garak_lab/`).

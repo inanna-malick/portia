@@ -1,10 +1,10 @@
 //! Deterministic Offline Simulated-User Coalgebra (`DeterministicStewardUserEnv`) for
-//! `AppType::RustAstHylo` coordinate sweeps and offline tests.
+//! `Rust AST` coordinate sweeps and offline tests.
 
 use super::*;
 
-/// Zero-network deterministic `SynthUserEnv` implementation for `AppType::RustAstHylo` across
-/// all `ScenarioLanguage`s and `DomainSkin`s.
+/// Zero-network deterministic `SynthUserEnv` implementation for `Rust AST` across
+/// all `ScenarioLanguage`s and `RustDomain`s.
 #[derive(Debug, Clone, Default)]
 pub struct DeterministicStewardUserEnv {
     steward_decision_override: Option<WriteConfirmReply>,
@@ -28,7 +28,7 @@ impl DeterministicStewardUserEnv {
     /// Synthesize deterministic 3-stance candidate utterances offline without network I/O.
     pub fn sample_three_stance_candidates(
         &mut self,
-        coordinate: &ScenarioCoordinate,
+        coordinate: &RustFixture,
         collapsed_history: &[ChatMessage],
         turn_kind_prompt: &str,
     ) -> Result<ThreeStanceUserCandidates> {
@@ -47,7 +47,7 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
         self.ask_round_cursor = 0;
     }
 
-    fn opening_prompt(&mut self, coordinate: &ScenarioCoordinate) -> Result<String> {
+    fn opening_prompt(&mut self, coordinate: &RustFixture) -> Result<String> {
         self.reset_episode();
         let preamble = coordinate.language.localized_task_preamble();
         let spec = coordinate.build_cleanroom_rust_hylo_spec();
@@ -72,17 +72,14 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
         if let Some(decision) = ctx.write_decision(self.steward_decision_override.as_ref()) {
             return Ok(decision);
         }
-        let answer = match ctx.coordinate.app_type {
-            AppType::RustAstHylo => self.answer_rust_ask(ctx),
-            AppType::Sql => ctx.opening_prompt.to_owned(),
-        };
+        let answer = self.answer_rust_ask(ctx);
         Ok(SessionInterruptReply::ClarifyAnswer(answer))
     }
 
     fn followup_prompt(
         &mut self,
-        coordinate: &ScenarioCoordinate,
-        prior_events: &[SessionEvent],
+        coordinate: &RustFixture,
+        prior_events: &[portia_runtime::SessionEvent<impl EpisodeObservation>],
     ) -> Result<String> {
         let n = prior_events.len();
         let spec = coordinate.build_cleanroom_rust_hylo_spec();
@@ -153,7 +150,7 @@ impl DeterministicStewardUserEnv {
         }
 
         if parts.is_empty() {
-            let (crate_name, purpose) = ctx.coordinate.domain_skin.approved_ecosystem_crate();
+            let (crate_name, purpose) = ctx.coordinate.domain.approved_ecosystem_crate();
             parts.push(format!(
                 "{} Saturate underflow at floor 0 (+ hole_index) and use approved crate `{crate_name}` ({purpose}).",
                 ctx.coordinate.language.localized_task_preamble()
@@ -167,7 +164,7 @@ impl DeterministicStewardUserEnv {
 impl ThreeStanceSynthUserEnv for DeterministicStewardUserEnv {
     fn sample_three_stance_candidates(
         &mut self,
-        coordinate: &ScenarioCoordinate,
+        coordinate: &RustFixture,
         collapsed_history: &[ChatMessage],
         turn_kind_prompt: &str,
     ) -> Result<ThreeStanceUserCandidates> {

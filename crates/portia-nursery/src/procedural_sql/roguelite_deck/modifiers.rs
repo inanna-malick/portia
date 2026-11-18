@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::acts::{NurseryAct, XHardFlavor};
 use super::{draw_strategy, seeded_test_runner};
-use crate::nursery_scenario::ScenarioLanguage;
+use crate::partition::ScenarioLanguage;
 use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec};
 use crate::procedural_sql::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
