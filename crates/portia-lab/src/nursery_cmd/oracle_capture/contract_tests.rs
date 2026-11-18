@@ -7,7 +7,7 @@ use super::{
     validate_alternating_chatml_roles, validate_terminal_prose, OracleCaptureHarvestConfig,
     OracleCaptureHarvestStatus, OracleRule, DEFAULT_ORACLE_CAPTURE_SEED,
 };
-use portia_core::Mode;
+use portia_core::{Mode, SessionInterruptReply};
 use portia_nursery::procedural_sql::{
     build_calibration_world_and_fanout, replay_lineage_on_live_driver, BranchTaskKind,
 };
@@ -148,11 +148,21 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     )
     .unwrap();
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    let (yielded, yield_wire) = execute_verified_driver_step(
+        &mut driver,
+        Mode::Ask,
+        "Which target row?",
+        Some(&SessionInterruptReply::YieldTerminalAsk),
+    )
+    .unwrap();
+    assert!(yielded.is_chat_continuation && yield_wire.is_empty());
     let (_, revise_wire) = execute_verified_driver_step(
         &mut driver,
         Mode::Write,
         &format!("DELETE FROM \"{}\" WHERE 1 = 0;", tree.world.primary_table),
-        Some("REVISE: Adjust target metric"),
+        Some(&SessionInterruptReply::ReviseWrite {
+            operator_note: "Adjust target metric".into(),
+        }),
     )
     .unwrap();
     assert!(revise_wire.contains("\"status\":\"REJECTED_WITH_FEEDBACK\""));
@@ -160,7 +170,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
         &mut driver,
         Mode::Write,
         &format!("DELETE FROM \"{}\" WHERE 1 = 0;", tree.world.primary_table),
-        Some("VETO"),
+        Some(&SessionInterruptReply::VetoWrite),
     )
     .unwrap();
     assert!(veto_wire.contains("\"status\":\"REJECTED_BY_OPERATOR\""));

@@ -7,7 +7,7 @@ pub use portia_runtime::validate_alternating_chatml_roles;
 use super::is_compiled_structural_payload_boundary;
 use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
-use portia_core::{CartridgeBank, LayerIndex, Mode, WireBankKey};
+use portia_core::{CartridgeBank, LayerIndex, Mode, SessionInterruptReply, WireBankKey};
 use portia_runtime::{
     drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CaptureBoundary,
@@ -73,22 +73,28 @@ pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     driver: &mut LiveSqlSessionDriver,
     mode: Mode,
     payload: &str,
-    ask_reply: Option<&str>,
+    interrupt_reply: Option<&SessionInterruptReply>,
 ) -> Result<(DriverObservation, String)> {
     let legal = driver.legal_modes()?;
     if !legal.as_slice().contains(&mode) {
         bail!("illegal lattice step {mode:?} on {payload:?}: legal={legal:?}");
     }
-    let reply = if mode == Mode::Write { portia_core::SessionInterruptReply::ApproveWrite }
-        else { portia_core::SessionInterruptReply::ClarifyAnswer(ask_reply.unwrap_or_default().to_owned()) };
-    let obs = driver.execute_turn(mode, payload, |_q| Ok(reply.clone()));
+    let obs = driver.execute_turn(mode, payload, |_| match interrupt_reply {
+        Some(reply) => Ok(reply.clone()),
+        None if mode == Mode::Write => Ok(SessionInterruptReply::ApproveWrite),
+        None => bail!("missing calibration interrupt reply for {mode:?}"),
+    });
     if !obs.ok {
         bail!(
             "oracle SQLite step failed in {mode:?} on {payload:?}: {:?}",
             obs.error
         );
     }
-    let wire_chunk = format_observation_wire_chunk(&obs)?.as_ref().to_string();
+    let wire_chunk = if obs.is_chat_continuation || matches!(mode, Mode::Result | Mode::Abstain) {
+        String::new()
+    } else {
+        format_observation_wire_chunk(&obs)?.as_ref().to_string()
+    };
     Ok((obs, wire_chunk))
 }
 

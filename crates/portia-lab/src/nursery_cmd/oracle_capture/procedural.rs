@@ -149,19 +149,9 @@ fn apply_driver_effect(
             Ok(format!("{turn_wire}{obs_wire}"))
         }
         StepDriverEffect::Execute { ask_reply } => {
-            let default_reply = if step.mode == Mode::Write {
-                "ALLOW"
-            } else {
-                "CLARIFY"
-            };
-            let reply = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply };
             let (_, obs_wire) =
-                execute_verified_driver_step(driver, step.mode, &step.payload, Some(reply))?;
-            if matches!(step.mode, Mode::Result | Mode::Abstain) {
-                Ok(turn_wire)
-            } else {
-                Ok(format!("{turn_wire}{obs_wire}"))
-            }
+                execute_verified_driver_step(driver, step.mode, &step.payload, ask_reply.as_ref())?;
+            Ok(format!("{turn_wire}{obs_wire}"))
         }
     }
 }
