@@ -112,7 +112,7 @@ proptest! {
             PkStorageKind::SingleIntegerPk,
             QuotingStyle::OpaqueGibberish,
             false,
-            RelationalTopology::TwoTableRestrict,
+            RelationalTopology::ParentChildOneToMany,
             world_seed,
         ));
         let conn = world.open_in_memory().unwrap();

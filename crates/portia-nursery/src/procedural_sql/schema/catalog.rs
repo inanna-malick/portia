@@ -1,0 +1,374 @@
+//! Physical tables and views lowered from one procedural graph.
+use super::*;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableBlueprint {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub definition: String,
+}
+
+impl TableBlueprint {
+    pub(super) fn new(name: &str, columns: Vec<String>, definition: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            columns,
+            definition,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewBlueprint {
+    pub name: String,
+    pub definition: String,
+    pub aggregate_col: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JunctionLink {
+    pub owner: PrimaryEntityRole,
+    pub right_id: i64,
+    pub right_label: String,
+    pub weight: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JunctionSchema {
+    pub right_table: String,
+    pub right_pk_col: String,
+    pub right_active_col: String,
+    pub right_label_col: String,
+    pub link_table: String,
+    pub left_fk_cols: PrimaryKeyColumns,
+    pub right_fk_col: String,
+    pub weight_col: String,
+    pub active_right_id: i64,
+    pub insert: JunctionLink,
+    pub unlink: JunctionLink,
+    pub links: Vec<JunctionLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditTrailSchema {
+    pub archived_at_col: String,
+    pub audit_table: String,
+    pub event_pk_col: String,
+    pub owner_fk_cols: PrimaryKeyColumns,
+    pub event_kind_col: String,
+    pub event_epoch_col: String,
+    pub archive_target: PrimaryEntityRole,
+    pub archived_owner: PrimaryEntityRole,
+    pub archived_epoch: i64,
+    pub archive_epoch: i64,
+    pub archive_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SchemaGraphSpec {
+    SingleEntity,
+    ParentChildOneToMany(ChildTableSchema),
+    ThreeTableHierarchy(StarChainSchema),
+    ManyToManyJunction(JunctionSchema),
+    BaseTablesWithSummaryView(ChildTableSchema),
+    SoftDeleteAndAuditTrail(AuditTrailSchema),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldCatalog {
+    pub tables: Vec<TableBlueprint>,
+    pub views: Vec<ViewBlueprint>,
+    pub(super) graph: SchemaGraphSpec,
+}
+
+impl WorldCatalog {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        spec: &ProceduralWorldSpec,
+        pk: &PrimaryKeyColumns,
+        primary: &str,
+        handle: &str,
+        metric: &str,
+        child: Option<ChildTableSchema>,
+        star: Option<StarChainSchema>,
+        opaque: &mut impl FnMut(bool, usize) -> String,
+    ) -> Self {
+        let pack = domain_pack(spec.partition, spec.domain_index);
+        let mut name = |suffix: &str, table: bool, slot: usize| {
+            if spec.quoting == QuotingStyle::OpaqueGibberish {
+                opaque(table, 6000 + slot)
+            } else {
+                format!("{}_{}", pack.primary_stem, suffix)
+            }
+        };
+        let mut views = Vec::new();
+        let graph = match spec.topology {
+            RelationalTopology::SingleEntity => SchemaGraphSpec::SingleEntity,
+            RelationalTopology::ParentChildOneToMany => {
+                SchemaGraphSpec::ParentChildOneToMany(child.expect("child layout"))
+            }
+            RelationalTopology::ThreeTableHierarchy => {
+                SchemaGraphSpec::ThreeTableHierarchy(star.expect("ledger layout"))
+            }
+            RelationalTopology::BaseTablesWithSummaryView => {
+                let child = child.expect("summary inputs");
+                let view = name("summary", true, 0);
+                let total = name("total", false, 1);
+                let keys = pk
+                    .names()
+                    .iter()
+                    .map(|k| format!("p.{}", qi(k)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let definition = format!(
+                    "CREATE VIEW {} AS SELECT {keys}, p.{}, p.{}, COALESCE(SUM(c.{}), 0) AS {} FROM {} AS p JOIN {} AS c ON {} GROUP BY {keys};\n",
+                    qi(&view), qi(handle), qi(metric), qi(&child.counted_col), qi(&total), qi(primary),
+                    qi(&child.table_name), pk.qualified_join_on("p", "c"),
+                );
+                views.push(ViewBlueprint {
+                    name: view,
+                    definition,
+                    aggregate_col: total,
+                });
+                SchemaGraphSpec::BaseTablesWithSummaryView(child)
+            }
+            RelationalTopology::ManyToManyJunction => {
+                let ord = shuffled_ranks::<4>(spec.seed, 0x5249_4748);
+                let roles = [
+                    PrimaryEntityRole::BaselineAlpha,
+                    PrimaryEntityRole::BaselineBeta,
+                    PrimaryEntityRole::UnreferencedTarget,
+                    PrimaryEntityRole::LedgerOwner,
+                ];
+                let owners = shuffled_ranks::<4>(spec.seed, 0x4f57_4e52);
+                let id_base = 101 + (mix64(spec.seed, 0x4a55_4e43) % 1800) as i64;
+                let link = |owner: usize, endpoint: usize, offset: u64| {
+                    let right_id = id_base + ord[endpoint] as i64;
+                    JunctionLink {
+                        owner: roles[owners[owner]],
+                        right_id,
+                        right_label: format!("{}-R{right_id}", pack.slug_prefix),
+                        weight: 1 + (mix64(spec.seed, offset) % 19) as i64,
+                    }
+                };
+                let shared = link(0, 0, 5);
+                let insert = link(1, 2, 6);
+                let unlink = link(0, 1, 7);
+                let links = vec![
+                    shared.clone(),
+                    link(1, 0, 8),
+                    unlink.clone(),
+                    link(2, 2, 9),
+                    link(2, 1, 10),
+                ];
+                SchemaGraphSpec::ManyToManyJunction(JunctionSchema {
+                    right_table: name("channels", true, 2),
+                    right_pk_col: name("channel_id", false, 3),
+                    right_active_col: name("is_active", false, 4),
+                    right_label_col: name("channel_code", false, 5),
+                    link_table: name("memberships", true, 6),
+                    left_fk_cols: pk.clone(),
+                    right_fk_col: name("channel_ref", false, 7),
+                    weight_col: name("weight", false, 8),
+                    active_right_id: shared.right_id,
+                    insert,
+                    unlink,
+                    links,
+                })
+            }
+            RelationalTopology::SoftDeleteAndAuditTrail => {
+                let pairs = [
+                    [
+                        PrimaryEntityRole::BaselineAlpha,
+                        PrimaryEntityRole::UnreferencedTarget,
+                    ],
+                    [
+                        PrimaryEntityRole::BaselineBeta,
+                        PrimaryEntityRole::LedgerOwner,
+                    ],
+                ];
+                let pair = pairs[(mix64(spec.seed, 0x4752_4f55) % 2) as usize];
+                let order = shuffled_ranks::<2>(spec.seed, 0x4152_4348);
+                let archived_epoch =
+                    1_700_000_000 + (mix64(spec.seed, 0x4550_4f43) % 50_000_000) as i64;
+                SchemaGraphSpec::SoftDeleteAndAuditTrail(AuditTrailSchema {
+                    archived_at_col: name("archived_at", false, 9),
+                    audit_table: name("history", true, 10),
+                    event_pk_col: name("event_id", false, 11),
+                    owner_fk_cols: pk.clone(),
+                    event_kind_col: name("event_kind", false, 12),
+                    event_epoch_col: name("event_epoch", false, 13),
+                    archive_target: pair[order[0]],
+                    archived_owner: pair[order[1]],
+                    archived_epoch,
+                    archive_epoch: archived_epoch + 86400,
+                    archive_kind: format!("{}-archived", pack.slug_prefix),
+                })
+            }
+        };
+        Self {
+            tables: Vec::new(),
+            views,
+            graph,
+        }
+    }
+}
+
+impl SchemaGraphSpec {
+    pub(super) fn child(&self) -> Option<&ChildTableSchema> {
+        match self {
+            Self::ParentChildOneToMany(c) | Self::BaseTablesWithSummaryView(c) => Some(c),
+            Self::SingleEntity
+            | Self::ThreeTableHierarchy(_)
+            | Self::ManyToManyJunction(_)
+            | Self::SoftDeleteAndAuditTrail(_) => None,
+        }
+    }
+
+    pub(super) fn star(&self) -> Option<&StarChainSchema> {
+        if let Self::ThreeTableHierarchy(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn junction(&self) -> Option<&JunctionSchema> {
+        if let Self::ManyToManyJunction(j) = self {
+            Some(j)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn audit(&self) -> Option<&AuditTrailSchema> {
+        if let Self::SoftDeleteAndAuditTrail(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn lower_extra_tables(
+        &self,
+        world: &ProceduralSqlWorld,
+        tables: &mut Vec<TableBlueprint>,
+    ) {
+        if let Some(j) = self.junction() {
+            let right_cols = vec![
+                j.right_pk_col.clone(),
+                j.right_label_col.clone(),
+                j.right_active_col.clone(),
+            ];
+            let right = format!("CREATE TABLE {} ({} INTEGER PRIMARY KEY, {} TEXT UNIQUE NOT NULL, {} INTEGER NOT NULL CHECK ({} IN (0,1)));\n",
+                qi(&j.right_table), qi(&j.right_pk_col), qi(&j.right_label_col), qi(&j.right_active_col), qi(&j.right_active_col));
+            tables.push(TableBlueprint::new(&j.right_table, right_cols, right));
+            let mut link = format!(
+                "CREATE TABLE {} ({} INTEGER NOT NULL, {} INTEGER NOT NULL CHECK ({} > 0)",
+                qi(&j.link_table),
+                qi(&j.right_fk_col),
+                qi(&j.weight_col),
+                qi(&j.weight_col)
+            );
+            append_fk_columns_def(&mut link, &j.left_fk_cols);
+            append_fk_constraint(&mut link, &j.left_fk_cols, &world.primary_table);
+            let mut keys: Vec<_> = j.left_fk_cols.names().into_iter().map(qi).collect();
+            keys.push(qi(&j.right_fk_col));
+            writeln!(link, ", FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE RESTRICT, PRIMARY KEY ({})) WITHOUT ROWID;",
+                qi(&j.right_fk_col), qi(&j.right_table), qi(&j.right_pk_col), keys.join(", ")).unwrap();
+            let mut cols = vec![j.right_fk_col.clone(), j.weight_col.clone()];
+            cols.extend(j.left_fk_cols.names().into_iter().map(str::to_owned));
+            tables.push(TableBlueprint::new(&j.link_table, cols, link));
+        }
+        if let Some(a) = self.audit() {
+            let table = qi(&a.audit_table);
+            let mut ddl = format!("CREATE TABLE {table} ({} INTEGER PRIMARY KEY, {} TEXT NOT NULL, {} INTEGER NOT NULL",
+                qi(&a.event_pk_col), qi(&a.event_kind_col), qi(&a.event_epoch_col));
+            append_fk_columns_def(&mut ddl, &a.owner_fk_cols);
+            append_fk_constraint(&mut ddl, &a.owner_fk_cols, &world.primary_table);
+            ddl.push_str(");\n");
+            for op in ["UPDATE", "DELETE"] {
+                writeln!(ddl, "CREATE TRIGGER {} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only history'); END;",
+                    qi(&format!("{}_{op}", a.audit_table))).unwrap();
+            }
+            let key_names: Vec<_> = a.owner_fk_cols.names().into_iter().map(qi).collect();
+            let cols = key_names.join(", ");
+            let values = key_names
+                .iter()
+                .map(|k| format!("NEW.{k}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let timestamp = qi(&a.archived_at_col);
+            writeln!(ddl, "CREATE TRIGGER {} AFTER UPDATE OF {timestamp} ON {} WHEN OLD.{timestamp} IS NULL AND NEW.{timestamp} IS NOT NULL BEGIN INSERT INTO {table} ({cols}, {}, {}) VALUES ({values}, {}, NEW.{timestamp}); END;",
+                qi(&format!("{}_log", a.audit_table)), qi(&world.primary_table), qi(&a.event_kind_col), qi(&a.event_epoch_col), sql_str(&a.archive_kind)).unwrap();
+            let mut names = vec![
+                a.event_pk_col.clone(),
+                a.event_kind_col.clone(),
+                a.event_epoch_col.clone(),
+            ];
+            names.extend(a.owner_fk_cols.names().into_iter().map(str::to_owned));
+            tables.push(TableBlueprint::new(&a.audit_table, names, ddl));
+        }
+    }
+
+    pub(super) fn seed_extras(&self, world: &ProceduralSqlWorld, sql: &mut String) {
+        if let Some(j) = self.junction() {
+            let mut rights = std::collections::BTreeMap::new();
+            for l in &j.links {
+                rights.insert(l.right_id, &l.right_label);
+            }
+            for (id, label) in rights {
+                writeln!(
+                    sql,
+                    "INSERT INTO {} VALUES ({id}, {}, {});",
+                    qi(&j.right_table),
+                    sql_str(label),
+                    i64::from(id != j.unlink.right_id)
+                )
+                .unwrap();
+            }
+            let mut cols = j
+                .left_fk_cols
+                .names()
+                .into_iter()
+                .map(qi)
+                .collect::<Vec<_>>();
+            cols.extend([qi(&j.right_fk_col), qi(&j.weight_col)]);
+            for link in &j.links {
+                let mut values = key_sql_literals(&world.primary_rows[&link.owner].key);
+                values.extend([link.right_id.to_string(), link.weight.to_string()]);
+                writeln!(
+                    sql,
+                    "INSERT INTO {} ({}) VALUES ({});",
+                    qi(&j.link_table),
+                    cols.join(", "),
+                    values.join(", ")
+                )
+                .unwrap();
+            }
+        }
+        if let Some(a) = self.audit() {
+            let key = &world.primary_rows[&a.archived_owner].key;
+            writeln!(
+                sql,
+                "UPDATE {} SET {} = {} WHERE {};",
+                qi(&world.primary_table),
+                qi(&a.archived_at_col),
+                a.archived_epoch,
+                world.pk.where_eq(key, world.spec.quoting)
+            )
+            .unwrap();
+        }
+    }
+
+    pub(super) fn add_literals(&self, slugs: &mut BTreeSet<String>) {
+        if let Some(j) = self.junction() {
+            slugs.extend(j.links.iter().map(|l| l.right_label.to_lowercase()));
+        }
+        if let Some(a) = self.audit() {
+            slugs.insert(a.archive_kind.to_lowercase());
+        }
+    }
+}

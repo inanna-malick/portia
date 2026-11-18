@@ -209,8 +209,8 @@ pub fn arb_dml_task_for_act(
 ) -> BoxedStrategy<BranchTaskKind> {
     let spec = &world.spec;
     let has_two_tables = spec.table_count >= 2;
-    let has_child = world.child_schema.is_some();
-    let has_star = world.star_schema.is_some();
+    let has_child = world.child_schema().is_some();
+    let has_star = world.star_schema().is_some();
     let has_composite = spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
     let has_real = spec.nullable_real;
 
@@ -305,8 +305,8 @@ pub fn arb_read_task_for_act(
     world: &ProceduralSqlWorld,
 ) -> BoxedStrategy<BranchTaskKind> {
     let has_two_tables = world.spec.table_count >= 2;
-    let has_star = world.star_schema.is_some();
-    let has_child = world.child_schema.is_some();
+    let has_star = world.star_schema().is_some();
+    let has_child = world.child_schema().is_some();
     let has_composite = world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
     let has_quoted = world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces;
     let has_real = world.spec.nullable_real;
@@ -563,7 +563,7 @@ fn arb_lane_followup_for_parent(
     allow_leaf_only: bool,
 ) -> BoxedStrategy<BranchTaskKind> {
     let has_two_tables = world.spec.table_count >= 2;
-    let has_star = world.star_schema.is_some();
+    let has_star = world.star_schema().is_some();
 
     if session.access_mode.is_read_only() {
         return match lane {
@@ -1435,7 +1435,7 @@ enum FloorDeal {
 }
 
 fn detective_arc(world: &ProceduralSqlWorld) -> (BranchTaskKind, BranchTaskKind) {
-    let (op, aftermath) = if world.child_schema.is_some() {
+    let (op, aftermath) = if world.child_schema().is_some() {
         (
             DmlOperationKind::ReconcileDriftedParentFromChild,
             WarmFollowupKind::AnaphoricUpdate,
@@ -1541,7 +1541,7 @@ fn arb_floor_deal(
 
     let can_pair = act != NurseryAct::EarlyGame
         && budget >= act.default_nodes_per_world()
-        && (world.child_schema.is_some() || world.star_schema.is_some());
+        && (world.child_schema().is_some() || world.star_schema().is_some());
     let paired = if can_pair && deal == FloorDeal::Weighted {
         prop::bool::weighted(0.18).boxed()
     } else {

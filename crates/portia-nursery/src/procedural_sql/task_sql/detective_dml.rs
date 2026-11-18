@@ -19,7 +19,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
 ) -> DmlPlanParts {
     let lang = ctx.language();
     let q = world.spec.quoting;
-    let ch = world.child_schema.as_ref().expect("inhabited child_schema");
+    let ch = world.child_schema().expect("inhabited child_schema");
     let pt = sql_ident(&world.primary_table, q);
     let metric_c = sql_ident(&world.metric_col, q);
     let pk_proj = world
@@ -199,7 +199,7 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
     nouns: &PromptNouns,
 ) -> DmlPlanParts {
     let lang = ctx.language();
-    let st_star = world.star_schema.as_ref().expect("inhabited star_schema");
+    let st_star = world.star_schema().expect("inhabited star_schema");
     let void_id = world.mid_void_id();
     let void_val = &st_star.mid_void_val;
 

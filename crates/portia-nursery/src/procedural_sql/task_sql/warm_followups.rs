@@ -120,7 +120,7 @@ pub(super) fn synthesize_warm_followup(
         }
         WarmFollowupKind::WarmJoinSecondTable => {
             let (second_tbl, second_col, second_pk, col_lbl, pk_lbl) =
-                if let Some(ch) = &world.child_schema {
+                if let Some(ch) = world.child_schema() {
                     (
                         &ch.table_name,
                         &ch.counted_col,
@@ -129,7 +129,7 @@ pub(super) fn synthesize_warm_followup(
                         nouns.child_pk.clone(),
                     )
                 } else {
-                    let st = world.star_schema.as_ref().expect("inhabited 2-or-3 table");
+                    let st = world.star_schema().expect("inhabited 2-or-3 table");
                     (
                         &st.mid_table,
                         &st.mid_status_col,
@@ -390,7 +390,7 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
-            let st_star = world.star_schema.as_ref().expect("inhabited star_schema");
+            let st_star = world.star_schema().expect("inhabited star_schema");
             let owner_key = state.memory.cleared_ledger_owner.as_ref()
                 .expect("inhabited cleanup with observed owner");
             let owner_filter = world.pk.where_eq(owner_key, q);

@@ -38,7 +38,7 @@ fn build_markov_custom_default_two_room_bank() -> (
         PkStorageKind::SingleIntegerPk,
         QuotingStyle::CleanSnakeCase,
         false,
-        RelationalTopology::SingleTable,
+        RelationalTopology::SingleEntity,
         0x51B6_A4E0,
     );
     let world = ProceduralSqlWorld::new(spec);

@@ -29,7 +29,7 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
             pk,
             QuotingStyle::AnsiQuotedKeywordsAndSpaces,
             true,
-            RelationalTopology::TwoTableRestrict,
+            RelationalTopology::ParentChildOneToMany,
             5,
         ));
         let session = SessionEnvelope::default();
@@ -89,8 +89,8 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
 #[test]
 fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
     for topology in [
-        RelationalTopology::TwoTableRestrict,
-        RelationalTopology::ThreeTableStarRestrict,
+        RelationalTopology::ParentChildOneToMany,
+        RelationalTopology::ThreeTableHierarchy,
     ] {
         let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
             WorldPartition::HeldOutEval,
@@ -115,7 +115,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
             DmlOperationKind::UnreferencedDelete,
             DmlOperationKind::NullDriftDelete,
         ];
-        if world.star_schema.is_some() {
+        if world.star_schema().is_some() {
             operations.push(DmlOperationKind::RetireVoidedZeroLeafLedger);
         }
         for op in operations {
@@ -239,7 +239,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
             Some((&tree.world, room))
         })
         .expect("Main includes the voided-ledger mystery");
-    let star = world.star_schema.as_ref().unwrap();
+    let star = world.star_schema().unwrap();
     let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room) else {
         unreachable!()
     };
@@ -506,7 +506,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
         PkStorageKind::CompositeTwoColWithoutRowid,
         QuotingStyle::AnsiQuotedKeywordsAndSpaces,
         true,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         44,
     ));
     let tree = build_calibration_fanout_on_world(world, 0, 44, "default_facet", None);
@@ -579,10 +579,10 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
         PkStorageKind::CompositeTwoColWithoutRowid,
         QuotingStyle::CleanSnakeCase,
         false,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         23,
     ));
-    assert!(world.star_schema.is_none() && world.child_schema.is_some());
+    assert!(world.star_schema().is_none() && world.child_schema().is_some());
     let tree = build_calibration_fanout_on_world(world, 0, 23, "literal_targets", None);
     for op in [
         DmlOperationKind::UnreferencedDelete,

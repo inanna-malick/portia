@@ -324,7 +324,7 @@ pub(super) fn synthesize_read_select(
 
             let where_r0 = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
             let hop1 = format!("SELECT {pk_proj}, {group_c} FROM {pt} WHERE {where_r0};");
-            let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = &world.child_schema {
+            let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = world.child_schema() {
                 let c_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {c_where} ORDER BY {} ASC;",
@@ -337,7 +337,7 @@ pub(super) fn synthesize_read_select(
                 );
                 (h2, nouns.child_pk.clone(), nouns.child_counted.clone(), fl)
             } else {
-                let st = world.star_schema.as_ref().expect("2-or-3 table world");
+                let st = world.star_schema().expect("2-or-3 table world");
                 let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {m_where} ORDER BY {} ASC;",

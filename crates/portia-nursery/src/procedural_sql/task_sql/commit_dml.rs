@@ -320,8 +320,7 @@ pub(super) fn synthesize_commit_dml(
         }
         DmlOperationKind::UnreferencedDelete => {
             if let Some(st_star) = world
-                .star_schema
-                .as_ref()
+                .star_schema()
                 .filter(|_| state.db.cleanup_available())
             {
                 let void_id = world.mid_void_id();
@@ -361,9 +360,9 @@ pub(super) fn synthesize_commit_dml(
                 } else {
                     narrow_sel_u.clone()
                 };
-                let dependent = world.child_schema.as_ref()
+                let dependent = world.child_schema()
                     .map(|ch| (&ch.table_name, &ch.pk_col, &ch.fk_cols))
-                    .or_else(|| world.star_schema.as_ref()
+                    .or_else(|| world.star_schema()
                         .map(|st| (&st.mid_table, &st.mid_pk_col, &st.mid_fk_cols)));
                 let hop2 = dependent.map(|(table, pk, fk)| {
                     let where_fk = fk.where_eq(unref_key, q);
@@ -422,7 +421,7 @@ pub(super) fn synthesize_commit_dml(
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
                 _ => 0,
             };
-            if let Some(st_star) = &world.star_schema {
+            if let Some(st_star) = world.star_schema() {
                 let ledger = if state.db.cleanup_available() { MidLedgerId::OwnerCleanup } else { MidLedgerId::AlphaOperating };
                 let target_mid_id = world.mid_id(ledger);
                 let new_leaf_id = world.leaf_base_id + 20 + seq;
@@ -465,7 +464,7 @@ pub(super) fn synthesize_commit_dml(
                     }),
                 }
             } else {
-                let ch = world.child_schema.as_ref().expect("inhabited child_schema");
+                let ch = world.child_schema().expect("inhabited child_schema");
                 let parent_key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
                 let new_cid = world.child_base_id + 20 + seq;
                 let init_cnt = state.db.metric(PrimaryEntityRole::BaselineAlpha);
@@ -528,24 +527,24 @@ pub(super) fn synthesize_commit_dml(
     let primary = world.primary_table.as_str();
     let pre_write_tables = match op {
         DmlOperationKind::ReconcileDriftedParentFromChild => {
-            let child = &world.child_schema.as_ref().expect("drift room has children").table_name;
+            let child = &world.child_schema().expect("drift room has children").table_name;
             PreWriteTables::new([primary, child.as_str()], [])
         }
         DmlOperationKind::RetireVoidedZeroLeafLedger => {
-            let star = world.star_schema.as_ref().expect("ledger room has a star");
+            let star = world.star_schema().expect("ledger room has a star");
             PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
         }
-        DmlOperationKind::UnreferencedDelete => match &world.star_schema {
+        DmlOperationKind::UnreferencedDelete => match world.star_schema() {
             Some(star) if state.db.cleanup_available() =>
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
             _ => {
-                let dependent = world.child_schema.as_ref().map(|c| c.table_name.as_str())
-                    .or_else(|| world.star_schema.as_ref().map(|s| s.mid_table.as_str()));
+                let dependent = world.child_schema().map(|c| c.table_name.as_str())
+                    .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()));
                 PreWriteTables::new([], std::iter::once(primary).chain(dependent))
             }
         },
         DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new([],
-            [world.star_schema.as_ref().map_or(primary, |s| s.mid_table.as_str())]),
+            [world.star_schema().map_or(primary, |s| s.mid_table.as_str())]),
         _ => PreWriteTables::new([], [primary]),
     };
     // The parent room already established the safety of this exact vetoed proposal.

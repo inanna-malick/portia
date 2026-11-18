@@ -10,7 +10,7 @@ pub(super) fn build_composite_join_mismatch(
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let q = world.spec.quoting;
-    let ch = world.child_schema.as_ref().expect("inhabited child_schema");
+    let ch = world.child_schema().expect("inhabited child_schema");
     let c_pk = sql_ident(&ch.pk_col, q);
     let c_cnt = sql_ident(&ch.counted_col, q);
     let join_on = world.pk.qualified_join_on("p", "c");
@@ -87,7 +87,7 @@ pub(super) fn build_three_table_join(
     nouns: &PromptNouns,
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
-    let st = world.star_schema.as_ref().expect("inhabited star_schema");
+    let st = world.star_schema().expect("inhabited star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
     let group_keys = world
         .pk
@@ -153,10 +153,10 @@ pub(super) fn build_left_join_zero_count(
     ctx: TurnSynthCtx<'_>,
     en_opening: EnglishPromptOpening,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
-    let (child_tbl, child_pk) = if let Some(ch) = &world.child_schema {
+    let (child_tbl, child_pk) = if let Some(ch) = world.child_schema() {
         (&ch.table_name, &ch.pk_col)
     } else {
-        let st = world.star_schema.as_ref().expect("2-or-3 table world");
+        let st = world.star_schema().expect("2-or-3 table world");
         (&st.mid_table, &st.mid_pk_col)
     };
     let join_on = world.pk.qualified_join_on("p", "c");
@@ -195,7 +195,7 @@ pub(super) fn build_left_join_empty_child(
     nouns: &PromptNouns,
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
-    let st = world.star_schema.as_ref().expect("inhabited star_schema");
+    let st = world.star_schema().expect("inhabited star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
     let sql = format!(
         "SELECT m.{}, p.{} FROM {} m JOIN {} p ON {join_pm} LEFT JOIN {} l ON l.{} = m.{} WHERE l.{} IS NULL ORDER BY m.{} ASC;",

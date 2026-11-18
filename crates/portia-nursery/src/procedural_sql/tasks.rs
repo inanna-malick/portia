@@ -536,7 +536,7 @@ impl BranchTaskKind {
     ) -> bool {
         use PrimaryEntityRole::*;
         let writable = !access.is_read_only();
-        let related = world.spec.topology != RelationalTopology::SingleTable;
+        let related = world.spec.topology != RelationalTopology::SingleEntity;
         let null_target = matches!(
             state.db.state(UnreferencedTarget),
             Some(PrimaryEntityState::Alive {
@@ -546,9 +546,9 @@ impl BranchTaskKind {
         );
         match self {
             Self::ReadSelect(shape) => match shape {
-                ReadSelectShape::CompositeJoinMismatch => world.child_schema.is_some(),
+                ReadSelectShape::CompositeJoinMismatch => world.child_schema().is_some(),
                 ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild => {
-                    world.star_schema.is_some()
+                    world.star_schema().is_some()
                 }
                 ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => related,
                 ReadSelectShape::NullableCoalesce
@@ -582,7 +582,7 @@ impl BranchTaskKind {
                         }
                         DmlOperationKind::ParentFkLookupThenChildInsert => related,
                         DmlOperationKind::ReconcileDriftedParentFromChild => {
-                            world.child_schema.is_some()
+                            world.child_schema().is_some()
                                 && state.db.inserted_child_count == 0
                                 && [BaselineAlpha, BaselineBeta].into_iter().all(|role| {
                                     state.db.metric(role) >= world.primary_rows[&role].metric_val

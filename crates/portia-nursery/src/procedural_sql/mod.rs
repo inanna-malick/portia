@@ -56,7 +56,7 @@ pub use roguelite_deck::{
     TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
 };
 pub use schema::{
-    qi, sql_ident, sql_str, ChildTableSchema, DistractorTableSchema, NullableRealColumns,
+    qi, sql_ident, sql_str, AuditTrailSchema, JunctionLink, JunctionSchema, WorldCatalog, TableBlueprint, ViewBlueprint, ChildTableSchema, DistractorTableSchema, NullableRealColumns,
     PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld, ProceduralWorldSpec,
     QuotedKeywordExtraColumns, QuotingStyle, RelationalTopology, SeededPrimaryRow, StarChainSchema,
     DEFAULT_DRIVER_MAX_WRITE_ROWS, MAX_PROCEDURAL_COLUMNS, MAX_PROCEDURAL_DECOYS,

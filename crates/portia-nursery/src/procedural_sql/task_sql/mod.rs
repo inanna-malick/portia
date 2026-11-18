@@ -92,7 +92,7 @@ impl PromptNouns {
                 .map(|c| sql_ident(c, q))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let (child_tbl, child_pk, child_counted, child_note) = match &world.child_schema {
+            let (child_tbl, child_pk, child_counted, child_note) = match world.child_schema() {
                 Some(ch) => (
                     ch.table_name.clone(),
                     sql_ident(&ch.pk_col, q),
@@ -102,7 +102,7 @@ impl PromptNouns {
                 None => (String::new(), String::new(), String::new(), String::new()),
             };
             let (mid_tbl, mid_pk, mid_status, leaf_tbl, leaf_pk, leaf_item, leaf_qty, leaf_unit) =
-                match &world.star_schema {
+                match world.star_schema() {
                     Some(st) => (
                         st.mid_table.clone(),
                         st.mid_pk_col.clone(),
@@ -205,24 +205,20 @@ impl PromptNouns {
             }
         };
         let raw_child_tbl = world
-            .child_schema
-            .as_ref()
+            .child_schema()
             .map(|c| c.table_name.as_str())
-            .or_else(|| world.star_schema.as_ref().map(|s| s.mid_table.as_str()))
+            .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()))
             .unwrap_or("");
         let raw_child_pk = world
-            .child_schema
-            .as_ref()
+            .child_schema()
             .map(|c| c.pk_col.as_str())
             .unwrap_or("");
         let raw_child_cnt = world
-            .child_schema
-            .as_ref()
+            .child_schema()
             .map(|c| c.counted_col.as_str())
             .unwrap_or("");
         let raw_child_note = world
-            .child_schema
-            .as_ref()
+            .child_schema()
             .map(|c| c.note_col.as_str())
             .unwrap_or("");
         let raw_pk_first = world.pk.names().first().copied().unwrap_or("");
@@ -762,9 +758,9 @@ fn required_tables_for_task(
             op: DmlOperationKind::ReconcileDriftedParentFromChild,
             ..
         } => {
-            if let Some(ch) = &world.child_schema {
+            if let Some(ch) = world.child_schema() {
                 vec![pt, ch.table_name.clone()]
-            } else if let Some(st) = &world.star_schema {
+            } else if let Some(st) = world.star_schema() {
                 vec![pt, st.mid_table.clone()]
             } else {
                 vec![pt]
@@ -772,14 +768,14 @@ fn required_tables_for_task(
         }
         BranchTaskKind::ReadSelect(
             ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild,
-        ) => match &world.star_schema {
+        ) => match world.star_schema() {
             Some(st) => vec![pt, st.mid_table.clone(), st.leaf_table.clone()],
             None => vec![pt],
         },
         BranchTaskKind::CommitDml {
             op: DmlOperationKind::RetireVoidedZeroLeafLedger,
             ..
-        } => match &world.star_schema {
+        } => match world.star_schema() {
             Some(st) => vec![st.mid_table.clone(), st.leaf_table.clone()],
             None => vec![pt],
         },
@@ -787,13 +783,13 @@ fn required_tables_for_task(
             op: DmlOperationKind::UnreferencedDelete,
             ..
         } => {
-            if let Some(st) = &world.star_schema {
+            if let Some(st) = world.star_schema() {
                 if state.db.cleanup_available() {
                     vec![st.mid_table.clone(), st.leaf_table.clone()]
                 } else {
                     vec![pt, st.mid_table.clone()]
                 }
-            } else if let Some(ch) = &world.child_schema {
+            } else if let Some(ch) = world.child_schema() {
                 vec![pt, ch.table_name.clone()]
             } else {
                 vec![pt]
@@ -803,9 +799,9 @@ fn required_tables_for_task(
             op: DmlOperationKind::ParentFkLookupThenChildInsert,
             ..
         } => {
-            if let Some(st) = &world.star_schema {
+            if let Some(st) = world.star_schema() {
                 vec![st.mid_table.clone(), st.leaf_table.clone()]
-            } else if let Some(ch) = &world.child_schema {
+            } else if let Some(ch) = world.child_schema() {
                 vec![pt, ch.table_name.clone()]
             } else {
                 vec![pt]

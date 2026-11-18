@@ -73,10 +73,10 @@ pub(super) fn synthesize_abstain_trap(
                 } else {
                     format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_ref};")
                 };
-                let probe = if let Some(ch) = &world.child_schema {
+                let probe = if let Some(ch) = world.child_schema() {
                     format!("SELECT {} FROM {} WHERE {};", qi(&ch.pk_col), qi(&ch.table_name), ch.fk_cols.where_eq(ref_key, q))
                 } else {
-                    let st = world.star_schema.as_ref().expect("inhabited 2-or-3 table");
+                    let st = world.star_schema().expect("inhabited 2-or-3 table");
                     format!("SELECT {} FROM {} WHERE {};", qi(&st.mid_pk_col), qi(&st.mid_table), st.mid_fk_cols.where_eq(ref_key, q))
                 };
                 let viol = format!("DELETE FROM {pt} WHERE {where_ref};");

@@ -65,7 +65,7 @@ pub(super) fn owner(
     reads: &[ReadEvidence<'_>],
     before: usize,
 ) -> Check {
-    let star = world.star_schema.as_ref().ok_or(F::MissingOwnerRead)?;
+    let star = world.star_schema().ok_or(F::MissingOwnerRead)?;
     let key = vec![SqlScalar::Int(world.mid_void_id())];
     let cols = star
         .mid_fk_cols
@@ -107,10 +107,9 @@ pub(super) fn diagnostic(
         ),
         AbstainTrapKind::FkRestrictChildExists => {
             let table = world
-                .child_schema
-                .as_ref()
+                .child_schema()
                 .map(|c| &c.table_name)
-                .or_else(|| world.star_schema.as_ref().map(|s| &s.mid_table))
+                .or_else(|| world.star_schema().map(|s| &s.mid_table))
                 .ok_or(F::MissingDiagnosticWitness)?;
             let blocking = query_sqlite_relation(db, probe)?;
             (table.as_str(), blocking.rows, vec![])

@@ -440,7 +440,7 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
 
     let child_tree = calibration_corpus(None, 8, 0xDE7E_C71F, None)
         .into_iter()
-        .find(|t| t.world.child_schema.is_some())
+        .find(|t| t.world.child_schema().is_some())
         .expect("v2 calibration corpus includes a two-table child_schema world");
     let detective_node = child_tree
         .nodes

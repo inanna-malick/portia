@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::acts::{NurseryAct, XHardFlavor};
 use super::{draw_strategy, seeded_test_runner};
 use crate::partition::ScenarioLanguage;
-use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec};
+use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec, RelationalTopology};
 use crate::procedural_sql::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
     WarmFollowupKind,
@@ -287,6 +287,7 @@ impl FloorRelic {
     pub fn apply_to_world_spec(self, spec: &mut ProceduralWorldSpec) {
         let act = spec.act;
         let arch = spec.schema_archetype;
+        let topology = spec.topology;
         let existing_relics = spec.floor_relics.clone();
         let mut sv = spec.stress_vector;
         let mut nullable_real = spec.nullable_real;
@@ -338,6 +339,12 @@ impl FloorRelic {
                 spec.seed,
             )
             .with_act_and_archetype(act, arch);
+            match topology {
+                RelationalTopology::ManyToManyJunction | RelationalTopology::BaseTablesWithSummaryView
+                | RelationalTopology::SoftDeleteAndAuditTrail => *spec = spec.clone().with_topology(topology),
+                RelationalTopology::SingleEntity | RelationalTopology::ParentChildOneToMany
+                | RelationalTopology::ThreeTableHierarchy => {}
+            }
             spec.floor_relics = existing_relics;
         }
     }

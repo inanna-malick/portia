@@ -163,7 +163,7 @@ impl WorldEntityGraph {
             .collect();
         let ledgers = MidLedgerId::ALL
             .into_iter()
-            .filter(|_| world.star_schema.is_some())
+            .filter(|_| world.star_schema().is_some())
             .map(|id| {
                 let (_, status, leaf_count) = id.initial();
                 (id, MidLedgerState::Present { status, leaf_count })

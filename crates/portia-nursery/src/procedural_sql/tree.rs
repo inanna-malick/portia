@@ -676,14 +676,14 @@ pub fn build_calibration_fanout_on_world(
             true,
         ));
     }
-    if world.child_schema.is_some() {
+    if world.child_schema().is_some() {
         dml_specs.push((
             DmlOperationKind::ReconcileDriftedParentFromChild,
             WriteApprovalPolicy::Approve,
             false,
         ));
     }
-    if world.star_schema.is_some() {
+    if world.star_schema().is_some() {
         dml_specs.push((
             DmlOperationKind::RetireVoidedZeroLeafLedger,
             WriteApprovalPolicy::Approve,
@@ -753,7 +753,7 @@ pub fn build_calibration_fanout_on_world(
     //    narrow `SELECT {pk}, {col}` AND matched `SELECT *` siblings!
     let mut fk_restrict_root_out: Option<(usize, NodeWorldState)> = None;
     for trap in AbstainTrapKind::ALL {
-        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleTable { continue; }
+        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleEntity { continue; }
         let narrow_slot = nodes.len();
         let narrow_trap_res = push_calibration_node(
             &world,
@@ -934,7 +934,7 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
-        if world.spec.topology != RelationalTopology::SingleTable {
+        if world.spec.topology != RelationalTopology::SingleEntity {
         push_calibration_node(
             &world,
             &mut nodes,

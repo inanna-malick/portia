@@ -522,7 +522,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
         .collect();
 
     for &quoting in &QuotingStyle::ALL {
-        for &topology in &[RelationalTopology::TwoTableRestrict, RelationalTopology::ThreeTableStarRestrict] {
+        for &topology in &[RelationalTopology::ParentChildOneToMany, RelationalTopology::ThreeTableHierarchy] {
             let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
                 WorldPartition::HeldOutEval,
                 0,
@@ -792,11 +792,11 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
         PkStorageKind::SingleIntegerPk,
         QuotingStyle::OpaqueGibberish,
         false,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         0x0FA0_2026,
     ));
     assert!(opaque_world.primary_table.starts_with("tx_"));
-    let child = opaque_world.child_schema.as_ref().expect("child schema");
+    let child = opaque_world.child_schema().expect("child schema");
     assert!(child.table_name.starts_with("tx_"));
     let conn = opaque_world.open_in_memory().expect("open opaque world");
     let schema_graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
@@ -929,13 +929,13 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         PkStorageKind::SingleIntegerPk,
         QuotingStyle::CleanSnakeCase,
         false,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         0x1122_3344,
     )
     .with_act_and_archetype(NurseryAct::MainGame, SchemaArchetype::CanonicalApp)
     .with_floor_relics(&[FloorRelic::NullableTrap, FloorRelic::SoftDeletedGhosts]);
     assert!(base_main_spec.nullable_real);
-    assert_eq!(base_main_spec.topology, RelationalTopology::ThreeTableStarRestrict);
+    assert_eq!(base_main_spec.topology, RelationalTopology::ThreeTableHierarchy);
     assert_eq!(
         base_main_spec.floor_relics,
         vec![FloorRelic::NullableTrap, FloorRelic::SoftDeletedGhosts]
@@ -997,7 +997,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 PkStorageKind::SingleIntegerPk,
                 QuotingStyle::CleanSnakeCase,
                 true,
-                RelationalTopology::ThreeTableStarRestrict,
+                RelationalTopology::ThreeTableHierarchy,
                 0xBEEF_0000 + domain as u64,
             ));
             let st = NodeWorldState::initial(&w);
@@ -1046,7 +1046,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         PkStorageKind::CompositeTwoColWithoutRowid,
         QuotingStyle::CleanSnakeCase,
         true,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         0x57A4_2026,
     ));
     let init_st = NodeWorldState::initial(&wide_world);
@@ -1630,8 +1630,8 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 QuotingStyle::AnsiQuotedKeywordsAndSpaces,
             ] {
                 for topo in [
-                    RelationalTopology::TwoTableRestrict,
-                    RelationalTopology::ThreeTableStarRestrict,
+                    RelationalTopology::ParentChildOneToMany,
+                    RelationalTopology::ThreeTableHierarchy,
                 ] {
                     let w = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
                         part, 27, 4, 12, 2, pk, quoting, true, topo, 0x5001_2026,
@@ -1672,7 +1672,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         PkStorageKind::SwarmUuidSlug,
         QuotingStyle::CleanSnakeCase,
         true,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         0xD37E_C717,
     ));
     let session = SessionEnvelope::default();
@@ -1853,7 +1853,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         PkStorageKind::SingleIntegerPk,
         QuotingStyle::CleanSnakeCase,
         true,
-        RelationalTopology::ThreeTableStarRestrict,
+        RelationalTopology::ThreeTableHierarchy,
         0x57A4_C1EA,
     ));
     let init_star = NodeWorldState::initial(&star_world);
@@ -2338,7 +2338,7 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
         let pk = PkStorageKind::ALL[seed % 3];
         let quoting = QuotingStyle::ALL[(seed / 3) % 3];
         let depth = NeedleDepth::ALL[(seed / 9) % 3];
-        for topology in [RelationalTopology::TwoTableRestrict, RelationalTopology::ThreeTableStarRestrict] {
+        for topology in [RelationalTopology::ParentChildOneToMany, RelationalTopology::ThreeTableHierarchy] {
             let mut spec = ProceduralWorldSpec::new(part, 3, 5, 12, 3, pk, quoting, true, topology, seed as u64);
             spec.haystack_row_count = 30;
             spec.stress_vector.needle_depth = depth;
@@ -2375,7 +2375,7 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
                 }
             }
 
-            if let Some(c) = &world.child_schema {
+            if let Some(c) = world.child_schema() {
                 let child = qi(&c.table_name);
                 let count = qi(&c.counted_col);
                 let cid = qi(&c.pk_col);
@@ -2390,7 +2390,7 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
                 drift_slots.insert(slot);
                 drift_ids.insert(evidence[0][0].clone());
             }
-            if let Some(s) = &world.star_schema {
+            if let Some(s) = world.star_schema() {
                 let mid = qi(&s.mid_table);
                 let leaf = qi(&s.leaf_table);
                 let id = qi(&s.mid_pk_col);
