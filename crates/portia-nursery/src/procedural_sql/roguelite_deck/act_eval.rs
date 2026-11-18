@@ -180,6 +180,8 @@ pub fn arb_approval_for_dml_op(
         DmlOperationKind::UnreferencedDelete
         | DmlOperationKind::RetireVoidedZeroLeafLedger
         | DmlOperationKind::NullDriftDelete
+        | DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping
+        | DmlOperationKind::ReconcileSummaryDrift | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive
         | DmlOperationKind::NullOffsetBackfillUpdate => false,
     };
     if supports_revise {

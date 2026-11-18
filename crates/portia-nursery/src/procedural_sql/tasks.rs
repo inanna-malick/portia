@@ -73,10 +73,14 @@ pub enum ReadSelectShape {
     OrderLimit,
     Distinct,
     TwoHopLookup,
+    JunctionNoActiveLinks,
+    JunctionWeightRollup,
+    SummaryViewRollup,
+    ActiveGroupMembers,
 }
 
 impl ReadSelectShape {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::Point,
         Self::CompositeJoinMismatch,
         Self::ThreeTableJoin,
@@ -91,6 +95,10 @@ impl ReadSelectShape {
         Self::OrderLimit,
         Self::Distinct,
         Self::TwoHopLookup,
+        Self::JunctionNoActiveLinks,
+        Self::JunctionWeightRollup,
+        Self::SummaryViewRollup,
+        Self::ActiveGroupMembers,
     ];
 
     #[must_use]
@@ -110,6 +118,10 @@ impl ReadSelectShape {
             Self::OrderLimit => "order_limit",
             Self::Distinct => "distinct",
             Self::TwoHopLookup => "two_hop_lookup",
+            Self::JunctionNoActiveLinks => "junction_no_active_links",
+            Self::JunctionWeightRollup => "junction_weight_rollup",
+            Self::SummaryViewRollup => "summary_view_rollup",
+            Self::ActiveGroupMembers => "active_group_members",
         }
     }
 }
@@ -127,10 +139,15 @@ pub enum DmlOperationKind {
     ParentFkLookupThenChildInsert,
     ReconcileDriftedParentFromChild,
     RetireVoidedZeroLeafLedger,
+    InsertJunctionLink,
+    UnlinkDeprecatedMapping,
+    ReconcileSummaryDrift,
+    UpdateActiveGroup,
+    SoftArchive,
 }
 
 impl DmlOperationKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 14] = [
         Self::Insert,
         Self::SingleKeyUpdate,
         Self::CompositeTwoKeyUpdate,
@@ -140,6 +157,11 @@ impl DmlOperationKind {
         Self::ParentFkLookupThenChildInsert,
         Self::ReconcileDriftedParentFromChild,
         Self::RetireVoidedZeroLeafLedger,
+        Self::InsertJunctionLink,
+        Self::UnlinkDeprecatedMapping,
+        Self::ReconcileSummaryDrift,
+        Self::UpdateActiveGroup,
+        Self::SoftArchive,
     ];
 
     #[must_use]
@@ -154,6 +176,11 @@ impl DmlOperationKind {
             Self::ParentFkLookupThenChildInsert => "parent_fk_lookup_then_child_insert",
             Self::ReconcileDriftedParentFromChild => "reconcile_drifted_parent_from_child",
             Self::RetireVoidedZeroLeafLedger => "retire_voided_zero_leaf_ledger",
+            Self::InsertJunctionLink => "insert_junction_link",
+            Self::UnlinkDeprecatedMapping => "unlink_deprecated_mapping",
+            Self::ReconcileSummaryDrift => "reconcile_summary_drift",
+            Self::UpdateActiveGroup => "update_active_group",
+            Self::SoftArchive => "soft_archive",
         }
     }
 }
@@ -544,6 +571,9 @@ impl BranchTaskKind {
         );
         match self {
             Self::ReadSelect(shape) => match shape {
+                ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => world.junction().is_some(),
+                ReadSelectShape::SummaryViewRollup => world.summary_view().is_some(),
+                ReadSelectShape::ActiveGroupMembers => world.audit().is_some(),
                 ReadSelectShape::CompositeJoinMismatch => world.child_schema().is_some(),
                 ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild => {
                     world.star_schema().is_some()
@@ -566,6 +596,23 @@ impl BranchTaskKind {
             Self::CommitDml { op, approval } => {
                 writable
                     && match op {
+                        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+                            world.junction().is_some_and(|j| {
+                                let inserting = *op == DmlOperationKind::InsertJunctionLink;
+                                let link = if inserting { &j.insert } else { &j.unlink };
+                                state.db.is_alive(link.owner)
+                                    && state.db.link_weight(link.owner, link.right_id).is_some() != inserting
+                            }) && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
+                        DmlOperationKind::ReconcileSummaryDrift => world.summary_view().is_some()
+                            && state.db.is_alive(world.drift_parent_role())
+                            && state.db.inserted_child_count == 0
+                            && state.db.metric(world.drift_parent_role()) < world.drift_counted_value()
+                            && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
+                        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => world.audit().is_some_and(|audit| {
+                            state.db.primary_entity(audit.archive_target).is_some_and(|p|
+                                state.db.is_alive(audit.archive_target) && p.archived_at.is_none())
+                        }) && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
                         DmlOperationKind::SingleKeyUpdate | DmlOperationKind::Insert => true,
                         DmlOperationKind::CompositeTwoKeyUpdate => {
                             world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
