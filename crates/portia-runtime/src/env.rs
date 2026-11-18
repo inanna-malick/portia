@@ -91,7 +91,7 @@ pub trait EpistemicDomainEnv {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> Self::Observation;
     /// Construct the terminal observation for a conversational `Mode::Ask` turn that yields
     /// directly back to an interactive REPL/TUI prompt (`is_chat_continuation() == true`).

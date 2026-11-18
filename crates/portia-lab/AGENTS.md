@@ -54,6 +54,8 @@
 5. **Subgame-Markov Pre-State Grading (`node_runner.rs`, `playtest.rs`, `forensics.rs`):** Every room snapshots its entering SQLite file (`ep{ep}_node_{nid}_pre.sqlite` in `node_runner.rs`, `active_room_pre.sqlite` in `playtest.rs`) before `LiveSqlSessionDriver` executes any turns and passes `pre_sqlite_path: Some(...)` to `evaluate_node_submission` and `compute_expected_vs_actual_diff`, preventing `Cleared` parent rooms (e.g., custom values on unmentioned `DEFAULT` columns) from poisoning child-room diffs.
 6. **Warm Lineage Continuity & Unbroken Run Survival (`node_runner.rs`, `scheduler.rs`, `bank_io.rs`, `markdown_appendix.rs`):** Passed rooms (including `ChitchatAsk` / `AwaitingClarification` greetings) always append `EpisodeWireSpan`s to `next_wire`; when an ancestor fails (`!parent.parent_passed`) or `--only-node` enters `depth > 0` without live wire spans, `synthesize_checkpoint_lineage` replays ancestor `0..depth` `reference_steps` to populate warm KV history for anaphoric follow-ups while marking `ScenarioNodeReceipt::unbroken_lineage = false` so `BucketStats::unbroken_passed` separates true multi-room survival from checkpoint-rescued clears.
 
+- Oracle capture, playtest and Rust AST session adapters pass typed operator decisions into the episode machine.
+
 ## Verification
 
 ```bash

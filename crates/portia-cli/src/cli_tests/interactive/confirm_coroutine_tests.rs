@@ -27,7 +27,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     driver.begin_new_task();
     let read_obs =
         driver.execute_turn(Mode::Read, "SELECT * FROM alpine_levain_campaigns;", |_| {
-            Ok("ALLOW".to_string())
+            Ok(portia_core::SessionInterruptReply::ApproveWrite)
         });
     assert!(read_obs.ok);
     assert_eq!(read_obs.rows.len(), 5);
@@ -84,7 +84,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
 
     // Revise note keeps DB untouched and leaves WriteConfirmState::Ready so model can retry:
     let rev_obs = driver.execute_turn(Mode::Write, del_sql, |_| {
-        Ok("REVISE: update altitude_m instead of deleting row 201".to_string())
+        Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "update altitude_m instead of deleting row 201".into() })
     });
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);
@@ -98,7 +98,7 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     );
 
     // Approve commits the write cleanly:
-    let del_obs = driver.execute_turn(Mode::Write, del_sql, |_| Ok("ALLOW".to_string()));
+    let del_obs = driver.execute_turn(Mode::Write, del_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     assert!(del_obs.ok, "DELETE failed: {:?}", del_obs.error);
     assert_eq!(del_obs.rows_affected, 1);
     assert_eq!(driver.db_version(), 1);
@@ -161,7 +161,7 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
         single_pen_verified: PenScheduleVerification::Verified,
     });
 
-    let veto_obs = driver.execute_turn(Mode::Write, upd_sql, |_| Ok("DENY".to_string()));
+    let veto_obs = driver.execute_turn(Mode::Write, upd_sql, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
     assert!(veto_obs.ok);
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::OperatorVetoed);
     tui_gui.interactions.push(InteractionItem::Observation {

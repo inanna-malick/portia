@@ -240,6 +240,8 @@ pub struct SessionTurnTraceEntry {
     pub route: WireRouteOpenTag,
     pub plan: String,
     pub payload: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<portia_core::ResultPayload>,
     pub ok: bool,
     pub db_version: u64,
     pub rows_affected: usize,
@@ -272,6 +274,7 @@ impl SessionTurnTraceEntry {
             route: WireRouteOpenTag(ev.route),
             plan: ev.plan.trim().to_string(),
             payload: ev.payload.trim().to_string(),
+            result: match &ev.action { portia_core::relay::TypedTurnAction::SubmitResult { payload } => Some(payload.clone()), _ => None },
             ok: ev.observation.ok,
             db_version: ev.observation.db_version,
             rows_affected: ev.observation.rows_affected,

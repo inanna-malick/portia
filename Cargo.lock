@@ -2490,6 +2490,7 @@ dependencies = [
  "futures",
  "half",
  "lark-bpe-proptest",
+ "libsqlite3-sys",
  "percent-encoding",
  "portia-compiler",
  "portia-core",

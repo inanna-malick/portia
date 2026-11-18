@@ -63,9 +63,9 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
             confirm_calls += 1;
             assert!(sql.contains("101"));
             if confirm_calls == 1 {
-                Ok("REVISE: add 50 credits instead of 25".to_string())
+                Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "add 50 credits instead of 25".into() })
             } else {
-                Ok("ALLOW".to_string())
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
             }
         },
     )

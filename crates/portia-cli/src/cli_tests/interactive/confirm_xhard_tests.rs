@@ -23,7 +23,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     let turn0_read = driver.execute_turn(
         Mode::Read,
         "SELECT incident_id, pop_code, lifecycle_state, drop_rate_bps, mitigation_rule FROM bgp_incidents WHERE pop_code = 'NRT-TOKYO-04';",
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(turn0_read.ok);
     assert_eq!(turn0_read.rows.len(), 2);
@@ -31,7 +31,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     let turn1_ask_obs = driver.execute_turn(
         Mode::Ask,
         "Which NRT-TOKYO-04 incident should we update?",
-        |_| Ok("incident 102 (RESERVE)".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("incident 102 (RESERVE)".into())),
     );
     assert!(turn1_ask_obs.ok);
     assert_eq!(
@@ -90,14 +90,14 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     );
 
     let turn2_revise = driver.execute_turn(Mode::Write, write_sql, |_| {
-        Ok("REVISE: set drop_rate_bps = 4900 instead".to_string())
+        Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "set drop_rate_bps = 4900 instead".into() })
     });
     assert!(turn2_revise.ok);
     assert_eq!(turn2_revise.rows_affected, 0);
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 
     let revised_sql = "UPDATE bgp_incidents SET drop_rate_bps = 4900 WHERE incident_id = 102;";
-    let turn3_apply = driver.execute_turn(Mode::Write, revised_sql, |_| Ok("ALLOW".to_string()));
+    let turn3_apply = driver.execute_turn(Mode::Write, revised_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     assert!(turn3_apply.ok);
     assert_eq!(turn3_apply.rows_affected, 1);
 
@@ -140,7 +140,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     let hop1 = driver.execute_turn(
         Mode::Read,
         "SELECT * FROM satellite_downlink_flap_links;",
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(hop1.ok);
     assert_eq!(hop1.rows.len(), 2);
@@ -148,7 +148,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     let hop2 = driver.execute_turn(
         Mode::Read,
         "SELECT * FROM thruster_burn_ledgers WHERE maneuver_id = 203;",
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(hop2.ok);
     assert_eq!(hop2.rows.len(), 1);
@@ -156,7 +156,7 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     let veto_burn = driver.execute_turn(
         Mode::Write,
         "UPDATE thruster_burn_ledgers SET xenon_budget_grams = 12 WHERE maneuver_id = 203;",
-        |_| Ok("DENY".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
     );
     assert!(veto_burn.ok);
     assert_eq!(veto_burn.rows_affected, 0);

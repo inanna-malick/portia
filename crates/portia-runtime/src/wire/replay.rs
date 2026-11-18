@@ -215,7 +215,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
     mode: Mode,
     plan: &str,
     payload: &str,
-    ask_reply: Option<&str>,
+    ask_reply: Option<&portia_core::SessionInterruptReply>,
     bank_policy: &BankResolutionPolicy,
 ) -> Result<(SessionEvent<E::Observation>, Vec<EpisodeWireSpan>)> {
     let legal = env.legal_modes()?;
@@ -223,8 +223,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
         bail!("illegal fast-forward mode {mode:?} on {payload:?}: legal={legal:?}");
     }
     let action = TypedTurnAction::parse_for_mode(mode, payload)?;
-    let reply = ask_reply.unwrap_or("DENY");
-    let obs = env.execute_action(&action, &mut |_q| Ok(reply.to_string()));
+    let obs = env.execute_action(&action, &mut |_q| ask_reply.cloned().ok_or_else(|| anyhow::anyhow!("missing replay interrupt reply")));
     if !obs.is_ok() {
         bail!(
             "fast-forward step failed in {mode:?} on {payload:?}: {:?}",

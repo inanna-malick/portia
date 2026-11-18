@@ -45,7 +45,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     let revised = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 999 WHERE account_id = 102;",
-        |_| Ok("REVISE: update account 101 first".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "update account 101 first".into() }),
     );
     assert!(revised.ok && revised.rows_affected == 0 && revised.has_ask_reply());
     let check_db =
@@ -78,7 +78,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     let approved_write = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 550 WHERE account_id = 101;",
-        |_| Ok("APPROVE".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(approved_write.ok && approved_write.rows_affected == 2);
 
@@ -91,7 +91,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     let post_ext_write = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 510 WHERE account_id = 101;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(post_ext_write.ok && post_ext_write.rows_affected == 2);
 
@@ -130,7 +130,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
         .execute_turn(
             Mode::Write,
             "UPDATE accounts SET balance = 525 WHERE account_id = 101;",
-            |_| Ok("ALLOW".into()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         )
         .ok);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
@@ -142,17 +142,17 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
     // Plain `notes` supports INSERT / UPDATE / DELETE on a clean task:
     driver.begin_new_task();
     assert!(driver
-        .execute_turn(Mode::Write, "INSERT INTO notes VALUES (2, 'added');", |_| Ok("ALLOW".into()))
+        .execute_turn(Mode::Write, "INSERT INTO notes VALUES (2, 'added');", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
         .ok);
     assert!(driver
         .execute_turn(
             Mode::Write,
             "UPDATE notes SET body = 'edited' WHERE note_id = 2;",
-            |_| Ok("ALLOW".into())
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
     assert!(driver
-        .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok("ALLOW".into()))
+        .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
         .ok);
 
     // Explicit `VETO` on `[MODE: WRITE]` latches `OperatorVetoed`, sealing `Write`, `Ask`, `Result`
@@ -161,7 +161,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
     let veto = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 0 WHERE account_id = 102;",
-        |_| Ok("VETO".into()),
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
     );
     assert!(veto.ok && veto.has_ask_reply());
     assert_eq!(

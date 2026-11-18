@@ -291,7 +291,7 @@ impl DriverObservation {
         message: Option<String>,
         write_confirm: WriteConfirmState,
     ) -> Self {
-        debug_assert!(matches!(mode, Mode::Result | Mode::Abstain));
+        debug_assert!(matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain));
         Self::base_ok(event_id, mode, db_version, table_versions, write_confirm)
             .with_message(message)
     }

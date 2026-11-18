@@ -120,7 +120,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         "Implement compute_clamped_metric so tests pass.",
         cfg,
         None,
-        |_, _| Ok("ALLOW".to_string()),
+        |_, _| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("ALLOW".into())),
         |_ev| {
             stream_event_count += 1;
         },

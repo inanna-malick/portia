@@ -55,7 +55,7 @@ for line in sys.stdin:
         4,
         true,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .expect_err("a sealed mode must abort the turn");
     let err_text = format!("{err:#}");

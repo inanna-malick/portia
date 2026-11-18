@@ -57,7 +57,7 @@ impl ManagedSqlSession {
                     Ok(SuspendedAskResolution::CancelTurn) => {
                         self.cancel_suspended_ask_task(suspended)
                     }
-                    Ok(SuspendedAskResolution::SubmitWireReply(wire_reply)) => {
+                    Ok(SuspendedAskResolution::SubmitReply(wire_reply)) => {
                         self.resume_suspended_ask_task(suspended, &wire_reply, args.max_turns)
                     }
                     Err(validation_err) => {
@@ -113,7 +113,7 @@ impl ManagedSqlSession {
     fn resume_suspended_ask_task(
         &mut self,
         mut suspended: Box<SuspendedAskState>,
-        wire_reply: &str,
+        wire_reply: &portia_core::SessionInterruptReply,
         max_turns_override: Option<usize>,
     ) -> Result<Value> {
         if let Err(err) = suspended.task.machine.resume_ask_reply_with(

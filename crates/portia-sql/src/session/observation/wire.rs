@@ -116,6 +116,7 @@ fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_
                     status: "CLARIFIED",
                 };
             }
+            AskUserReply::PrematureNudge { message } => return WireToolResponsePayload::AskClarified { clarification: message.clone(), status: "NUDGED" },
             AskUserReply::WriteVetoed => {
                 return WireToolResponsePayload::WriteRejectedByOperator {
                     status: "REJECTED_BY_OPERATOR",
@@ -318,7 +319,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                         operator_note,
                     }
                 }
-                None | Some(AskUserReply::Clarification { .. }) => {
+                None | Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. }) => {
                     WireToolResponsePayload::WriteOk {
                         operation: &obs.operation,
                         rows_affected: obs.rows_affected,

@@ -159,11 +159,38 @@ fn sanitize_json_cell(val: &serde_json::Value) -> String {
     }
 }
 
+/// Render the committed row set before its terminal summary in the CLI and TUI.
+pub fn format_result_lines(result: &portia_core::ResultPayload) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Ok(relation) = portia_core::TypedRelation::try_from(result.rows.as_slice()) {
+        if !relation.columns.is_empty() {
+            lines.push(
+                relation
+                    .columns
+                    .iter()
+                    .map(|c| sanitize_terminal_single_line(c))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+            lines.extend(relation.rows.iter().map(|row| {
+                row.iter()
+                    .map(|v| sanitize_json_cell(&v.to_wire_value()))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }));
+        }
+    }
+    lines.extend(
+        sanitize_terminal_text(&result.summary)
+            .lines()
+            .map(str::to_owned),
+    );
+    lines
+}
+
 /// Format completed [`SessionEvent`] turns as sanitized human-readable lines for REPL and inline output.
 #[must_use]
-pub fn format_human_readable_session_events(
-    events: &[SessionEvent<DriverObservation>],
-) -> String {
+pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObservation>]) -> String {
     let mut lines = Vec::new();
     for ev in events {
         let route_name = ev
@@ -219,8 +246,12 @@ pub fn format_human_readable_session_events(
             }
             Mode::Result => {
                 lines.push("╰─ [OODA: RESULT -> result] Assistant:".to_string());
-                for pl_line in clean_payload.lines() {
-                    lines.push(format!("     {pl_line}"));
+                if let portia_core::relay::TypedTurnAction::SubmitResult { payload } = &ev.action {
+                    lines.extend(
+                        format_result_lines(payload)
+                            .into_iter()
+                            .map(|s| format!("     {s}")),
+                    );
                 }
             }
             Mode::Abstain => {
@@ -261,9 +292,7 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
         ));
     } else if obs.mode == Mode::Ask {
         if obs.is_chat_continuation {
-            lines.push(
-                "├─ [OODA: COROUTINE CONTINUE] Proceeding to next OODA step...".to_string(),
-            );
+            lines.push("├─ [OODA: COROUTINE CONTINUE] Proceeding to next OODA step...".to_string());
         } else if let Some(msg) = &obs.message {
             lines.push(format!(
                 "├─ [OODA: CONFIRM REPLY] You: {}",
@@ -302,7 +331,8 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
                     sanitize_terminal_text(operator_note)
                 ));
             }
-            Some(AskUserReply::Clarification { .. }) | None => {
+            Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. })
+            | None => {
                 lines.push(format!(
                     "├─ [OODA: OBSERVE <- DB] Applied ({} row(s) updated)",
                     obs.rows_affected

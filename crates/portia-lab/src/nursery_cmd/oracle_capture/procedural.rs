@@ -109,7 +109,7 @@ fn execute_expected_sql_error_step(
     }
     let snapshot_before = driver.database_snapshot()?;
     let writes_before = driver.task_writes_committed();
-    let obs = driver.execute_turn(mode, bad_sql, |_| Ok("ALLOW".to_string()));
+    let obs = driver.execute_turn(mode, bad_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     let err_msg = obs.error.as_deref().unwrap_or_default();
     if obs.ok
         || obs.rows_affected != 0
@@ -132,7 +132,7 @@ fn apply_driver_effect(
     match &step.driver_effect {
         StepDriverEffect::ChitchatYield => Ok(turn_wire),
         StepDriverEffect::InterceptOperatorVeto => {
-            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok("VETO".to_string()));
+            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on LiveSqlSessionDriver: {obs:?}");
             }
@@ -140,7 +140,7 @@ fn apply_driver_effect(
             Ok(format!("{turn_wire}{obs_wire}"))
         }
         StepDriverEffect::InterceptOperatorRevise { operator_note } => {
-            let reply = format!("REVISE: {operator_note}");
+            let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(reply.clone()));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorRevise failed on LiveSqlSessionDriver: {obs:?}");

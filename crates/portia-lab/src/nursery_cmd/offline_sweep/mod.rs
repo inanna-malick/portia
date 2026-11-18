@@ -55,7 +55,7 @@ pub(crate) fn execute_rust_ast_hylo_nursery_episode_with_source<S: TurnDecisionS
 
     for turn_idx in 0..DEFAULT_NURSERY_MAX_TURNS {
         let (prompt_prefix, mode, plan, payload) = stepper.step_decision(turn_idx, policy)?;
-        let obs = driver.execute_turn(mode, &payload, |_question| Ok("ALLOW".to_string()));
+        let obs = driver.execute_turn(mode, &payload, |_question| Ok(portia_core::SessionInterruptReply::ApproveWrite));
 
         if let Some(outcome) = driver.last_turn_outcome() {
             let mut turn_diags = outcome.turn_wipeout_diagnoses.clone();

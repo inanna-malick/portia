@@ -70,12 +70,9 @@ pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     if !legal.as_slice().contains(&mode) {
         bail!("illegal lattice step {mode:?} on {payload:?}: legal={legal:?}");
     }
-    let reply = ask_reply.unwrap_or(if mode == Mode::Write {
-        "ALLOW"
-    } else {
-        "CLARIFY"
-    });
-    let obs = driver.execute_turn(mode, payload, |_q| Ok(reply.to_string()));
+    let reply = if mode == Mode::Write { portia_core::SessionInterruptReply::ApproveWrite }
+        else { portia_core::SessionInterruptReply::ClarifyAnswer(ask_reply.unwrap_or_default().to_owned()) };
+    let obs = driver.execute_turn(mode, payload, |_q| Ok(reply.clone()));
     if !obs.ok {
         bail!(
             "oracle SQLite step failed in {mode:?} on {payload:?}: {:?}",

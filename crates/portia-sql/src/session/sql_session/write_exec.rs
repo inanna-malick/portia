@@ -10,7 +10,7 @@ use crate::session::observation::{
 };
 use crate::{GuardedWriteError, SqlDialectKind};
 use anyhow::Result;
-use portia_core::{Mode, WriteConfirmReply};
+use portia_core::{Mode, SessionInterruptReply};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
@@ -19,7 +19,7 @@ impl LiveSqlSessionDriver {
         &mut self,
         event_id: String,
         raw_sql: &str,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
@@ -89,21 +89,9 @@ impl LiveSqlSessionDriver {
                     );
                 }
             };
-            let parsed_reply = match WriteConfirmReply::parse(&raw_reply) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.rollback_event_id();
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Write,
-                        format!("{e:#}"),
-                        Some(write_op),
-                    );
-                }
-            };
-            match parsed_reply {
-                WriteConfirmReply::Approve => {}
-                WriteConfirmReply::Veto => {
+            match raw_reply {
+                SessionInterruptReply::ApproveWrite => {}
+                SessionInterruptReply::VetoWrite => {
                     self.task.record_operator_veto();
                     return DriverObservation::ok_write_vetoed(
                         event_id,
@@ -112,7 +100,7 @@ impl LiveSqlSessionDriver {
                         Some(write_op),
                     );
                 }
-                WriteConfirmReply::Revise(note) => {
+                SessionInterruptReply::ReviseWrite { operator_note: note } if !note.trim().is_empty() => {
                     return DriverObservation::ok_write_revised(
                         event_id,
                         self.db_version,
@@ -120,6 +108,10 @@ impl LiveSqlSessionDriver {
                         Some(write_op),
                         note,
                     );
+                }
+                _ => {
+                    self.rollback_event_id();
+                    return self.fail_obs(event_id, Mode::Write, "Invalid or empty write confirmation reply".into(), Some(write_op));
                 }
             }
         }

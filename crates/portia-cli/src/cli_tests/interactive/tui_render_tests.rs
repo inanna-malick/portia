@@ -43,7 +43,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         "Add 50 credits to Inanna's wallet.",
         8,
         Some(&mut tui_state),
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert_eq!(events.len(), 4);
@@ -147,7 +147,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
         cjk_prompt,
         4,
         Some(&mut tui_state),
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 

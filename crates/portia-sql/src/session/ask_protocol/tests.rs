@@ -98,7 +98,7 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
 
     // 1. Revise(note) executes 0 SQL statements, keeps Ready, sets has_ask_reply() == true:
     let rev_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| {
-        Ok("REVISE: verify row 101 first".into())
+        Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "verify row 101 first".into() })
     });
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);
@@ -112,7 +112,7 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
     assert!(rev_wire.contains(r#""operator_note":"verify row 101 first""#), "{rev_wire}");
 
     // 2. Approve commits and emits 100% byte-identical `<tool_response>` wire chunk to `yolo: true`:
-    let app_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| Ok("APPROVE".into()));
+    let app_obs = drv_confirm.execute_turn(Mode::Write, sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     let yolo_obs = drv_yolo.execute_turn(Mode::Write, sql, |_| unreachable!());
     assert!(app_obs.ok && yolo_obs.ok);
     assert!(!portia_runtime::EpisodeObservation::has_ask_reply(&app_obs));
@@ -131,7 +131,7 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
     let veto_obs = drv_confirm.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 0 WHERE account_id = 102;",
-        |_| Ok("VETO".into()),
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
     );
     assert!(veto_obs.ok);
     assert_eq!(veto_obs.rows_affected, 0);

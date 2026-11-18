@@ -98,7 +98,8 @@ impl RustAstHoleGrammarCartridge {
                 "start: /[^\\r\\n<>]{2,320}/ (\"\\n\" /[^\\r\\n<>]{1,320}/){0,3} \"\\n</to_user>\""
                     .to_string(),
             ),
-            Mode::Result | Mode::Abstain => GrammarCartridgeSpec::LarkGrammar(
+            Mode::Result => portia_core::ResultPayload::span_grammar(),
+            Mode::Abstain => GrammarCartridgeSpec::LarkGrammar(
                 "start: /[^\\r\\n<>]{2,400}/ (\"\\n\" /[^\\r\\n<>]{1,400}/){0,5} \"\\n</to_user>\""
                     .to_string(),
             ),
@@ -128,7 +129,8 @@ impl PayloadGrammarAutomaton for RustAstHoleGrammarCartridge {
                     "start: hole_fn_name \" => \" hole_body\nhole_fn_name: {hole_alts}\nhole_body: {body_rule}\n"
                 ))
             }
-            Mode::Result | Mode::Ask | Mode::Abstain => GrammarCartridgeSpec::Unconstrained,
+            Mode::Result => GrammarCartridgeSpec::JsonSchema(portia_core::ResultPayload::json_schema()),
+            Mode::Ask | Mode::Abstain => GrammarCartridgeSpec::Unconstrained,
         }
     }
 }

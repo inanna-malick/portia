@@ -37,17 +37,29 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     let sc = sample_schemas();
 
     assert_eq!(
-        bind_sql_for_dialect("/* comment */ SHOW TABLES;", SqlDialectKind::Postgres, Some(&sc))
-            .unwrap(),
+        bind_sql_for_dialect(
+            "/* comment */ SHOW TABLES;",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        )
+        .unwrap(),
         BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
     );
     assert_eq!(
-        bind_sql_for_dialect("-- line comment\nSHOW TABLES;", SqlDialectKind::MySql, Some(&sc))
-            .unwrap(),
+        bind_sql_for_dialect(
+            "-- line comment\nSHOW TABLES;",
+            SqlDialectKind::MySql,
+            Some(&sc)
+        )
+        .unwrap(),
         BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables)
     );
     assert_eq!(
-        bind_sql_for_dialect("/* outer /* nested */ comment */", SqlDialectKind::Postgres, Some(&sc)),
+        bind_sql_for_dialect(
+            "/* outer /* nested */ comment */",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        ),
         Err(SqlBindError::EmptySql)
     );
     assert_eq!(
@@ -93,7 +105,10 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     assert_eq!(upd.op, SqlWriteOp::Update);
     assert_eq!(
         upd.target,
-        QualifiedTableRef { schema: None, table: "orders".to_string() }
+        QualifiedTableRef {
+            schema: None,
+            table: "orders".to_string()
+        }
     );
     assert_eq!(
         upd.scope_probe,
@@ -104,11 +119,13 @@ fn single_pass_binder_unifies_probe_read_write_and_cte_reachability() {
     );
     assert_eq!(
         bind_sql_for_dialect("DELETE FROM sqlite_audit;", SqlDialectKind::Sqlite, None),
-        Err(SqlBindError::ObjectName(SqlObjectNameError::SystemTableNotWritable(
-            "sqlite_audit".to_string()
-        )))
+        Err(SqlBindError::ObjectName(
+            SqlObjectNameError::SystemTableNotWritable("sqlite_audit".to_string())
+        ))
     );
-    assert!(bind_sql_for_dialect("DELETE FROM sqlite_audit;", SqlDialectKind::Postgres, None).is_ok());
+    assert!(
+        bind_sql_for_dialect("DELETE FROM sqlite_audit;", SqlDialectKind::Postgres, None).is_ok()
+    );
 }
 
 #[test]
@@ -121,7 +138,7 @@ fn algebraic_bound_relation_cols_handles_correlated_ctes_joins_pg_case_and_reser
                 portia_core::ColumnConstraint::PrimaryKey
             } else {
                 portia_core::ColumnConstraint::NotNull
-            }
+            },
         )
     };
     let sc = vec![
@@ -175,23 +192,39 @@ fn algebraic_bound_relation_cols_handles_correlated_ctes_joins_pg_case_and_reser
 
     // 4. Postgres column case rules (`unquoted -> lowercase`, `quoted -> exact case`) vs SQLite/MySQL case-insensitive!
     assert!(
-        bind_sql_for_dialect("SELECT amount FROM orders;", SqlDialectKind::Postgres, Some(&sc))
-            .is_err(),
+        bind_sql_for_dialect(
+            "SELECT amount FROM orders;",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        )
+        .is_err(),
         "Postgres unquoted `amount` folds lowercase and must not match mixed-case `\"Amount\"`"
     );
     assert!(
-        bind_sql_for_dialect("SELECT \"Amount\" FROM orders;", SqlDialectKind::Postgres, Some(&sc))
-            .is_ok(),
+        bind_sql_for_dialect(
+            "SELECT \"Amount\" FROM orders;",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        )
+        .is_ok(),
         "Postgres quoted `\"Amount\"` must match exact `Amount`"
     );
     assert!(
-        bind_sql_for_dialect("SELECT \"ID\" FROM orders;", SqlDialectKind::Postgres, Some(&sc))
-            .is_err(),
+        bind_sql_for_dialect(
+            "SELECT \"ID\" FROM orders;",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        )
+        .is_err(),
         "Postgres quoted `\"ID\"` must not match lowercase `id`"
     );
     assert!(
-        bind_sql_for_dialect("SELECT ID FROM orders;", SqlDialectKind::Postgres, Some(&sc))
-            .is_ok(),
+        bind_sql_for_dialect(
+            "SELECT ID FROM orders;",
+            SqlDialectKind::Postgres,
+            Some(&sc)
+        )
+        .is_ok(),
         "Postgres unquoted `ID` folds to `id` and must match `id`"
     );
     for ci_dialect in [SqlDialectKind::Sqlite, SqlDialectKind::MySql] {
@@ -241,10 +274,81 @@ fn physical_columns_keep_wildcards_distinct_and_discard_unused_ctes() {
     let BoundSqlStatement::Read(read) = bind_sql_for_dialect(
         "WITH unused AS (SELECT legacy_code FROM items) SELECT o.* FROM orders o WHERE o.amount > 4",
         dialect, Some(&schemas)).unwrap() else { panic!("expected read") };
-    assert_eq!(read.column_refs, BTreeSet::from([(table.clone(), None), (table.clone(), Some("amount".into()))]));
+    assert_eq!(
+        read.column_refs,
+        BTreeSet::from([
+            (table.clone(), None),
+            (table.clone(), Some("amount".into()))
+        ])
+    );
     let BoundSqlStatement::Write(write) = bind_sql_for_dialect(
-        "INSERT INTO orders (id, amount) VALUES (1, 4)", dialect, Some(&schemas)).unwrap() else { panic!("expected write") };
+        "INSERT INTO orders (id, amount) VALUES (1, 4)",
+        dialect,
+        Some(&schemas),
+    )
+    .unwrap() else {
+        panic!("expected write")
+    };
     let insert = write.insert_columns.unwrap();
     assert_eq!(insert.target_table, table);
-    assert_eq!(insert.explicit_columns, BTreeSet::from(["id".into(), "amount".into()]));
+    assert_eq!(
+        insert.explicit_columns,
+        BTreeSet::from(["id".into(), "amount".into()])
+    );
+}
+
+#[test]
+fn with_dml_classification_and_derived_wildcards_keep_physical_lineage() {
+    let dialect = SqlDialectKind::Sqlite;
+    let schemas = sample_schemas();
+    let orders = TableName::for_dialect("orders", dialect);
+    for (body, op) in [
+        (
+            "UPDATE orders SET amount=0 WHERE id IN (SELECT k FROM c)",
+            SqlWriteOp::Update,
+        ),
+        (
+            "DELETE FROM orders WHERE id IN (SELECT k FROM c)",
+            SqlWriteOp::Delete,
+        ),
+        (
+            "INSERT INTO orders (id) SELECT k FROM c",
+            SqlWriteOp::Insert,
+        ),
+    ] {
+        let sql = format!("WITH c AS (SELECT customer_id AS k FROM orders) {body}");
+        let BoundSqlStatement::Write(bound) =
+            bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(bound.op, op);
+        assert!(bound
+            .column_refs
+            .contains(&(orders.clone(), Some("customer_id".into()))));
+    }
+    let BoundSqlStatement::Read(bound) = bind_sql_for_dialect(
+        "WITH c AS (SELECT * FROM orders) SELECT customer_id FROM c",
+        dialect,
+        Some(&schemas),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert!(bound
+        .column_refs
+        .contains(&(orders, Some("customer_id".into()))));
+    let sql = "INSERT OR REPLACE INTO orders (id) VALUES (1)";
+    assert!(bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_err());
+    let BoundSqlStatement::Write(bound) =
+        super::inspect_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        bound
+            .insert_columns
+            .unwrap()
+            .has_destructive_conflict_clause
+    );
 }

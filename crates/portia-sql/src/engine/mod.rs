@@ -2,6 +2,7 @@
 //! schema-qualified DML target verification, and `SqlxMultiDbBackend` shadow diffing.
 
 mod authorizer;
+mod order;
 mod query_ast;
 mod row_provenance;
 mod shadow_diff;
@@ -14,6 +15,7 @@ pub use authorizer::{
     collect_read_tables_via_sqlite_authorizer, list_sqlite_user_tables,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
 };
+pub use order::reference_order_ranks;
 pub use query_ast::{
     collect_tables_from_sql_query_ast, collect_tables_from_sql_query_ast_for_dialect,
     insert_has_destructive_conflict_clause, parse_normalized_probe_command,
@@ -27,7 +29,7 @@ pub use query_ast::{
     parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
     NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlWriteOp,
 };
-pub use row_provenance::{inspect_row_provenance, CandidateObservation, RowProvenanceReport};
+pub use row_provenance::{inspect_row_provenance, inspect_row_provenance_with_handles, CandidateObservation, RowProvenanceReport};
 pub use shadow_diff::{
     clone_backend_to_temp, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,
 };

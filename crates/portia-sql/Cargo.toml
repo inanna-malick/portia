@@ -17,6 +17,7 @@ clap.workspace = true
 futures.workspace = true
 tokio.workspace = true
 sqlx.workspace = true
+libsqlite3-sys = "0.30.1"
 sea-schema.workspace = true
 tempfile.workspace = true
 url = "2.5"

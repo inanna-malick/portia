@@ -96,7 +96,7 @@ pub(super) fn run_epistemic_env_turn_sequence_with_hooks<E>(
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
+    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     mut on_tui_frame: impl FnMut(&TwoPaneTuiState),
     mut on_turn_tui_sync: impl FnMut(&E, Mode, &DriverObservation, &mut TwoPaneTuiState),
 ) -> Result<()>
