@@ -191,12 +191,21 @@ fn grade(
                     }
                 }
             }
+            let mut rollup_sources = Vec::new();
             let rollup_changes = match node.task_kind {
                 BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) => {
                     let child = world.child_schema().ok_or(F::MissingTableRead)?;
                     let table = db.dialect().quote_ident(&child.table_name);
                     let units = db.dialect().quote_ident(&child.counted_col);
                     let id = db.dialect().quote_ident(&child.pk_col);
+                    let keys = child
+                        .fk_cols
+                        .names()
+                        .into_iter()
+                        .map(|c| db.dialect().quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rollup_sources.push(format!("SELECT {keys}, {units} FROM {table}"));
                     vec![(
                         child.table_name.as_str(),
                         format!("UPDATE {table} SET {units} = 2 * {units} + {id} + 1"),
@@ -211,6 +220,19 @@ fn grade(
                         quote(&j.right_fk_col),
                     );
                     let (right, active) = (quote(&j.right_table), quote(&j.right_active_col));
+                    let keys = j
+                        .left_fk_cols
+                        .names()
+                        .into_iter()
+                        .map(|c| format!("j.{}", quote(c)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let right_pk = quote(&j.right_pk_col);
+                    let sources = format!("FROM {links} j JOIN {right} r ON j.{right_fk} = r.{right_pk}");
+                    rollup_sources.push(format!(
+                        "SELECT {keys}, j.{weight} {sources} WHERE r.{active} = 1"
+                    ));
+                    rollup_sources.push(format!("SELECT {keys}, j.{weight}, r.{active} {sources}"));
                     vec![
                         (
                             j.link_table.as_str(),
@@ -263,7 +285,14 @@ fn grade(
             )?
             .and(answer_match(&db, reference_sql, *ordered, payload, reads))?
             .and(if !rollup_changes.is_empty() {
-                evidence::rollup_result(&db, &candidate, reference_sql, reads, &rollup_changes)
+                let mut witnessed = false;
+                for relation in std::iter::once(reference_sql.as_str()).chain(rollup_sources.iter().map(String::as_str)) {
+                    if evidence::rollup_result(&db, &candidate, relation, world.pk.names().len(), reads, &rollup_changes)? {
+                        witnessed = true;
+                        break;
+                    }
+                }
+                OracleCheck::require(witnessed, F::UngroundedReadRows)
             } else {
                 Ok(OracleCheck::default())
             })

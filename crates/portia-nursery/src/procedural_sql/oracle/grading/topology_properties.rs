@@ -541,6 +541,10 @@ proptest! {
         let fk = key_projection(&child.fk_cols, "c");
         let grouped = format!("SELECT {fk}, SUM(c.{}) AS total FROM {} AS c GROUP BY {fk} ORDER BY {fk}",
             qi(&child.counted_col), qi(&child.table_name));
+        let details = format!("SELECT c.* FROM {} c ORDER BY c.{}", qi(&child.table_name), qi(&child.pk_col));
+        prop_assert_eq!(grade(&w, &room, vec![read(&details), answer(&db, &grouped)]), NodeEvalVerdict::Perfect);
+        prop_assert_eq!(grade(&w, &room, vec![read(&format!("{details} LIMIT 1")), answer(&db, &grouped)]),
+            NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedReadRows });
         let group_count = query_wire_relation(&db, &grouped).unwrap().rows.len();
         let mut partitioned: Vec<_> = (0..group_count)
             .map(|i| read(&format!("{grouped} LIMIT 1 OFFSET {i}"))).collect();
@@ -594,6 +598,13 @@ proptest! {
         );
         let ordered = format!("{grouped} ORDER BY {link_keys}");
         prop_assert_eq!(grade(&w, &room, vec![read(&ordered), answer(&db, &ordered)]), NodeEvalVerdict::Perfect);
+        let details = format!("SELECT {link_keys}, j.{}, r.{} FROM {} j JOIN {} r ON j.{} = r.{}",
+            qi(&j.weight_col), qi(&j.right_active_col), qi(&j.link_table), qi(&j.right_table),
+            qi(&j.right_fk_col), qi(&j.right_pk_col));
+        let active_details = format!("{details} WHERE r.{} = 1", qi(&j.right_active_col));
+        for raw in [details, active_details] {
+            prop_assert_eq!(grade(&w, &room, vec![read(&raw), answer(&db, &ordered)]), NodeEvalVerdict::Perfect);
+        }
         // A frozen list of today's active IDs gives the same totals until endpoint activity changes.
         let active = qi(&j.right_active_col);
         let right_key = qi(&j.right_pk_col);

@@ -98,16 +98,17 @@ pub(super) fn keyed_result(
     Ok(OracleCheck::default())
 }
 
-/// Replay a visible aggregate against changed source amounts (and flipped active endpoints for
+/// Replay visible totals or their complete input rows against changed amounts (and flipped active endpoints for
 /// junctions). A table-touch followed by literal totals has no such dependency. The replay
 /// backend is private to this grade and its post-state has already been checked.
 pub(super) fn rollup_result(
     db: &SqlxMultiDbBackend,
     replay: &SqlxMultiDbBackend,
     reference: &str,
+    key_width: usize,
     reads: &[ReadEvidence<'_>],
     changes: &[(&str, String)],
-) -> Check {
+) -> Result<bool, F> {
     let expected = query_wire_relation(db, reference)?;
     let probe = |table: &str, mutation: &str, sql: &str| -> Result<Option<TypedRelation>> {
         portia_sql::probe_mutation(replay, table, mutation, sql)?
@@ -123,30 +124,37 @@ pub(super) fn rollup_result(
         }
     }
     if experiments.is_empty() {
-        return Err(F::UngroundedReadRows);
+        return Ok(false);
     }
 
-    // Reference rows are unique owner tuples followed by their sum. A read may cover one
-    // owner, several owners, or the whole relation, and may alias the key or aggregate.
-    let key_width = expected.columns.len() - 1;
+    // Match each owner's complete multiset. One read can supply several groups or just
+    // one. The same projection must continue to match under each source intervention.
+    let keys: BTreeSet<_> = expected.rows.iter().map(|r| &r[..key_width]).collect();
+    let key_indices: Vec<_> = (0..key_width).collect();
     let mut covered = BTreeSet::new();
     for (_, sql, visible) in reads {
         if visible.columns.len() < expected.columns.len() {
             continue;
         }
         let mut matches = Vec::new();
-        for (index, row) in expected.rows.iter().enumerate() {
-            let group = TypedRelation {
+        for &key in keys.difference(&covered) {
+            let group = rows_for_key(&expected, key, &key_indices);
+            let first = TypedRelation {
                 columns: expected.columns.clone(),
-                rows: vec![row.clone()],
+                rows: vec![group.rows[0].clone()],
             };
-            for observation in &visible.rows {
+            for row in &visible.rows {
                 let seen = TypedRelation {
                     columns: visible.columns.clone(),
-                    rows: vec![observation.clone()],
+                    rows: vec![row.clone()],
                 };
-                if let Some(projection) = seen.projection_subsumes(&group, false) {
-                    matches.push((index, projection.column_indices));
+                let Some(mapping) = seen.projection_subsumes(&first, false) else {
+                    continue;
+                };
+                let observed = rows_for_key(visible, key, &mapping.column_indices[..key_width]);
+                if observed.projection_subsumes(&group, false).as_ref() == Some(&mapping) {
+                    matches.push((key, mapping));
+                    break;
                 }
             }
         }
@@ -156,34 +164,46 @@ pub(super) fn rollup_result(
                 break;
             }
             let Some(observed) = probe(table, mutation, sql)? else {
-                return Err(F::UngroundedReadRows);
+                return Ok(false);
             };
             empty_witness &= observed.projection_subsumes(changed, false).is_some();
-            matches.retain(|(index, columns)| {
-                let key = &expected.rows[*index][..key_width];
-                let reference_group = changed.rows.iter().find(|row| row[..key_width] == *key);
-                let mut observed_group = observed.rows.iter().filter(|row| {
-                    columns[..key_width]
-                        .iter()
-                        .zip(key)
-                        .all(|(&i, k)| row[i].key_eq(k))
-                });
-                match (reference_group, observed_group.next()) {
-                    (None, None) => true,
-                    (Some(group), Some(row)) => {
-                        row[columns[key_width]].approx_eq(&group[key_width], 1e-6)
-                            && observed_group.next().is_none()
-                    }
-                    _ => false,
+            matches.retain(|(key, mapping)| {
+                let group = rows_for_key(changed, key, &key_indices);
+                let observed = rows_for_key(&observed, key, &mapping.column_indices[..key_width]);
+                if group.rows.is_empty() {
+                    observed.rows.is_empty()
+                } else {
+                    observed.projection_subsumes(&group, false).as_ref() == Some(mapping)
                 }
             });
         }
-        covered.extend(matches.into_iter().map(|(index, _)| index));
-        if empty_witness || (!expected.rows.is_empty() && covered.len() == expected.rows.len()) {
-            return Ok(OracleCheck::default());
+        covered.extend(matches.into_iter().map(|(key, _)| key));
+        if empty_witness || (!expected.rows.is_empty() && covered.len() == keys.len()) {
+            return Ok(true);
         }
     }
-    Err(F::UngroundedReadRows)
+    Ok(false)
+}
+
+fn rows_for_key(
+    relation: &TypedRelation,
+    key: &[SqlScalar],
+    key_indices: &[usize],
+) -> TypedRelation {
+    TypedRelation {
+        columns: relation.columns.clone(),
+        rows: relation
+            .rows
+            .iter()
+            .filter(|row| {
+                key_indices
+                    .iter()
+                    .zip(key)
+                    .all(|(&i, value)| row[i].key_eq(value))
+            })
+            .cloned()
+            .collect(),
+    }
 }
 
 pub(super) fn owner(
