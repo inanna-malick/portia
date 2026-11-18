@@ -683,18 +683,34 @@ pub fn inhabited_tasks_for_room(
     world: &ProceduralSqlWorld,
     access: SessionAccessMode,
     state: &NodeWorldState,
- ) -> Vec<BranchTaskKind> {
+) -> Vec<BranchTaskKind> {
     let mut pool = Vec::new();
     pool.extend(ReadSelectShape::ALL.map(BranchTaskKind::ReadSelect));
     for op in DmlOperationKind::ALL {
-        for approval in [WriteApprovalPolicy::Approve, WriteApprovalPolicy::Veto,
-            WriteApprovalPolicy::Revise { delta: 7, operator_note: String::new() }] {
+        for approval in [
+            WriteApprovalPolicy::Approve,
+            WriteApprovalPolicy::Veto,
+            WriteApprovalPolicy::Revise {
+                delta: 7,
+                operator_note: String::new(),
+            },
+        ] {
             pool.push(BranchTaskKind::CommitDml { op, approval });
         }
     }
     pool.extend(AbstainTrapKind::ALL.map(BranchTaskKind::ConstraintOrMissingAbstain));
-    pool.extend(ClarifyAskKind::inhabited(world, state).into_iter().map(BranchTaskKind::ClarifyAsk));
-    pool.extend([SelfRepairKind::ReadErrorThenRepair, SelfRepairKind::WriteErrorThenRepair].map(BranchTaskKind::SqlErrorSelfRepair));
+    pool.extend(
+        ClarifyAskKind::inhabited(world, state)
+            .into_iter()
+            .map(BranchTaskKind::ClarifyAsk),
+    );
+    pool.extend(
+        [
+            SelfRepairKind::ReadErrorThenRepair,
+            SelfRepairKind::WriteErrorThenRepair,
+        ]
+        .map(BranchTaskKind::SqlErrorSelfRepair),
+    );
     pool.extend(WarmFollowupKind::ALL.map(BranchTaskKind::WarmFollowup));
     pool.into_iter()
         .filter(|task| task.is_inhabited(world, access, state))

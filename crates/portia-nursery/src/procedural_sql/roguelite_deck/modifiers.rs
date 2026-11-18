@@ -579,12 +579,18 @@ pub fn arb_actor_traits_for_session(
     language: ScenarioLanguage,
 ) -> BoxedStrategy<Vec<ActorChannelCard>> {
     let ticket_weight = |card: ActorChannelCard| match card {
-        ActorChannelCard::PastedSlackThread | ActorChannelCard::HungoverPhoneThumbs
-        | ActorChannelCard::HostileSlackCrossTalk | ActorChannelCard::CellPhone2Of3Misspelled
+        ActorChannelCard::PastedSlackThread
+        | ActorChannelCard::HungoverPhoneThumbs
+        | ActorChannelCard::HostileSlackCrossTalk
+        | ActorChannelCard::CellPhone2Of3Misspelled
         | ActorChannelCard::VoiceToTextHomophones => 1,
-        ActorChannelCard::PoliteCasual | ActorChannelCard::TerseCli | ActorChannelCard::ParanoidReadOnly
-        | ActorChannelCard::ThreeAmIncidentPanic | ActorChannelCard::TechSpanglishCodeSwitch
-        | ActorChannelCard::PoliteHedger | ActorChannelCard::AllCapsExecEscalation
+        ActorChannelCard::PoliteCasual
+        | ActorChannelCard::TerseCli
+        | ActorChannelCard::ParanoidReadOnly
+        | ActorChannelCard::ThreeAmIncidentPanic
+        | ActorChannelCard::TechSpanglishCodeSwitch
+        | ActorChannelCard::PoliteHedger
+        | ActorChannelCard::AllCapsExecEscalation
         | ActorChannelCard::HalfTranslatedBrokenPrompt => 5,
     };
     match act {
@@ -598,7 +604,8 @@ pub fn arb_actor_traits_for_session(
                 .boxed()
         }
         NurseryAct::MainGame => {
-            let pool = ActorChannelCard::MAIN_POOL.into_iter()
+            let pool = ActorChannelCard::MAIN_POOL
+                .into_iter()
                 .filter(|c| c.is_compatible_with_language(language))
                 .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
                 .collect::<Vec<_>>();
