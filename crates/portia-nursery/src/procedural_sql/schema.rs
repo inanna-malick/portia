@@ -1707,6 +1707,20 @@ impl ProceduralSqlWorld {
         slots
     }
 
+    pub(crate) fn alternative_id(&self, chosen: PrimaryEntityId) -> PrimaryEntityId {
+        let candidates = self.sorted_candidate_ids();
+        if candidates.contains(&chosen) {
+            if let Some(other) = candidates.into_iter().find(|&id| id != chosen) {
+                return other;
+            }
+        }
+        if chosen == PrimaryEntityId::BASELINE_ALPHA {
+            PrimaryEntityId::BASELINE_BETA
+        } else {
+            PrimaryEntityId::BASELINE_ALPHA
+        }
+    }
+
     fn mid_dates(&self) -> [&'static str; 6] {
         match self.spec.partition {
             WorldPartition::CalibrationTrain => ["2026-04-01", "2026-04-05", "2026-04-10", "2026-04-14", "2026-04-18", "2026-04-22"],

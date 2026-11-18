@@ -58,7 +58,7 @@ pub(super) fn synthesize_warm_followup(
 
             post_state.db.committed_dml_history.push(upd.clone());
 
-            let other_slot = slot.alternative();
+            let other_slot = world.alternative_id(slot);
             let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
             let mut flaws =
                 vec![format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};")];
@@ -222,7 +222,7 @@ pub(super) fn synthesize_warm_followup(
             post_state.memory.focused_referent = Some(slot);
 
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let other_slot = slot.alternative();
+            let other_slot = world.alternative_id(slot);
             let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
             let mut flaws =
                 vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong_where};")];
@@ -419,7 +419,7 @@ pub(super) fn synthesize_warm_followup(
             post_state.db.committed_dml_history.push(del.clone());
 
             let ref_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
-            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key, q);
+            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {ref_where};"),
                 format!("DELETE FROM {pt} WHERE {unrelated};"),
