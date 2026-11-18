@@ -28,6 +28,8 @@
 - **KV Coherence Flag (`needs_session_reset`, `src/runtime/actor.rs:247-268`):** Cancel and error paths must set `needs_session_reset` and invoke `worker.reset_session()` alongside `reset_kv_window_tracking` (`reset_interactive_sql_session` in `runner.rs` is the single `/reset` trunk).
 - **Mandatory Terminal Sanitization:** Every untrusted DB cell, error, or model string rendered into `iocraft::MixedTextContent` must pass `sanitize_terminal_text` / `sanitize_terminal_single_line` + `strip_wire_route_tags` (verified by `tests/proptest_composer_and_ansi_sanitization.rs`).
 
+- Terminal result cards render the committed row objects above the summary. The SQL actor returns typed interrupt replies to the episode machine.
+
 ## Verification
 
 ```bash

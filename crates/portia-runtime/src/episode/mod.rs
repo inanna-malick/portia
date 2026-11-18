@@ -25,7 +25,7 @@ use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{emit_replay_spans_for_turn, EpisodeWireSpan};
 use anyhow::{bail, Result};
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
-use portia_core::{Mode, WriteConfirmReply};
+use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone)]
@@ -151,7 +151,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         }
     }
 
-    pub fn resume_ask_reply<E, W>(&mut self, env: &mut E, worker: &mut W, reply: &str) -> Result<Obs>
+    pub fn resume_ask_reply<E, W>(&mut self, env: &mut E, worker: &mut W, reply: &SessionInterruptReply) -> Result<Obs>
     where
         E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
@@ -163,7 +163,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         &mut self,
         env: &mut E,
         worker: &mut W,
-        reply: &str,
+        reply: &SessionInterruptReply,
         mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
     ) -> Result<Obs>
     where
@@ -180,12 +180,14 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
                 bail!("EpisodeMachine::resume_ask_reply called when not in SuspendedAsk")
             }
         };
-        if completed.mode == Mode::Write {
-            WriteConfirmReply::parse(reply)?;
-        } else if completed.mode == Mode::Ask && reply.trim().is_empty() {
-            bail!("Empty [MODE: ASK] clarification reply");
+        match (completed.mode, reply) {
+            (Mode::Write, SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite) |
+            (Mode::Ask, SessionInterruptReply::YieldTerminalAsk) => {}
+            (Mode::Write, SessionInterruptReply::ReviseWrite { operator_note }) if !operator_note.trim().is_empty() => {}
+            (Mode::Ask, SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text)) if !text.trim().is_empty() => {}
+            (mode, _) => bail!("Invalid or empty reply for {mode:?}"),
         }
-        let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.to_string()));
+        let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.clone()));
         if completed.mode == Mode::Ask && !obs.is_ok() {
             bail!(
                 "{}",
@@ -199,8 +201,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         if obs.has_ask_reply() {
             self.cycles.new_input();
         }
-        let prefill_res = self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs);
-        let obs_span_recorded = prefill_res.is_ok();
+        let prefill_res = if obs.is_chat_continuation() { Ok(()) } else { self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs) };
+        let obs_span_recorded = prefill_res.is_ok() && !obs.is_chat_continuation();
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
@@ -220,7 +222,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
             return Err(prefill_err);
         }
-        self.phase = EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 };
+        self.phase = if matches!(reply, SessionInterruptReply::YieldTerminalAsk) {
+            EpisodePhase::Finished { completion: RunCompletionState::Clean }
+        } else { EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 } };
         Ok(obs)
     }
 
@@ -308,7 +312,7 @@ pub fn drive_episode_with_worker<E, W>(
     user_prompt: &str,
     config: EpisodeConfig,
     cancel_requested: Option<&AtomicBool>,
-    mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<String>,
+    mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     mut on_event: impl FnMut(EpisodeStreamEvent<'_, E::Observation>),
 ) -> Result<EpisodeRunOutput<E::Observation>>
 where

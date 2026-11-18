@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AskUserReply {
     Clarification { clarification: String },
+    PrematureNudge { message: String },
     WriteVetoed,
     WriteRevised { operator_note: String },
 }
@@ -141,7 +142,7 @@ pub fn extract_clarification_from_ask_observation(obs: &DriverObservation) -> Op
         Some(AskUserReply::Clarification { clarification }) => {
             return Some(clarification.trim().to_string());
         }
-        Some(AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => return None,
+        Some(AskUserReply::PrematureNudge { .. } | AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => return None,
         None => {}
     }
     if let Some(first_row) = obs.rows.first() {

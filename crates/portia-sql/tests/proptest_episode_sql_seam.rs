@@ -115,11 +115,11 @@ impl WorkerTransport for QueueWorker {
 enum ConfirmChoice { Approve, Veto, Revise }
 
 impl ConfirmChoice {
-    fn raw_reply(self, idx: usize) -> String {
+    fn reply(self, idx: usize) -> portia_core::SessionInterruptReply {
         match self {
-            Self::Approve => "APPROVE".to_string(),
-            Self::Veto => "VETO".to_string(),
-            Self::Revise => format!("REVISE: double-check step {idx}"),
+            Self::Approve => portia_core::SessionInterruptReply::ApproveWrite,
+            Self::Veto => portia_core::SessionInterruptReply::VetoWrite,
+            Self::Revise => portia_core::SessionInterruptReply::ReviseWrite {operator_note: format!("double-check step {idx}")},
         }
     }
 }
@@ -205,7 +205,7 @@ proptest! {
         w_coro.enqueue_turn(Mode::Probe, "Inspect audit_log.", "DESCRIBE audit_log;", merged_nl);
         w_batch.enqueue_turn(Mode::Probe, "Inspect audit_log.", "DESCRIBE audit_log;", merged_nl);
 
-        let mut reply_script: VecDeque<(String, bool, bool)> = VecDeque::new();
+        let mut reply_script: VecDeque<(portia_core::SessionInterruptReply, bool, bool)> = VecDeque::new();
         let mut sim_vetoed = false;
         for (idx, step) in steps.iter().enumerate() {
             let (mode, payload) = match step {
@@ -218,29 +218,29 @@ proptest! {
                     format!("SELECT account_id, balance, {idx} AS tag FROM accounts WHERE account_id = 102;"),
                 ),
                 EpisodeStepSpec::AskClarification { invalid_first_try } if !sim_vetoed => {
-                    reply_script.push_back((format!("focus on step {idx}"), *invalid_first_try, false));
+                    reply_script.push_back((portia_core::SessionInterruptReply::ClarifyAnswer(format!("focus on step {idx}")), *invalid_first_try, false));
                     (Mode::Ask, format!("Which currency applies to step {idx}?"))
                 }
                 EpisodeStepSpec::WriteUpdate { delta, choice, invalid_first_try } if !sim_vetoed => {
                     if matches!(choice, ConfirmChoice::Veto) {
                         sim_vetoed = true;
                     }
-                    reply_script.push_back((choice.raw_reply(idx), *invalid_first_try, true));
+                    reply_script.push_back((choice.reply(idx), *invalid_first_try, true));
                     (Mode::Write, format!("UPDATE accounts SET balance = balance + {delta} WHERE account_id = 101;"))
                 }
                 EpisodeStepSpec::WriteIdempotent { choice } if !sim_vetoed => {
                     if matches!(choice, ConfirmChoice::Veto) {
                         sim_vetoed = true;
                     }
-                    reply_script.push_back((choice.raw_reply(idx), false, true));
+                    reply_script.push_back((choice.reply(idx), false, true));
                     (Mode::Write, "UPDATE accounts SET slug = 'ALPHA' WHERE account_id = 101;".to_string())
                 }
                 EpisodeStepSpec::WriteUniqueConflict { invalid_first_try } if !sim_vetoed => {
-                    reply_script.push_back(("APPROVE".to_string(), *invalid_first_try, true));
+                    reply_script.push_back((portia_core::SessionInterruptReply::ApproveWrite, *invalid_first_try, true));
                     (Mode::Write, "INSERT INTO accounts VALUES (901, 'ALPHA', 10, 'OPEN');".to_string())
                 }
                 EpisodeStepSpec::WriteFkConflict { invalid_first_try } if !sim_vetoed => {
-                    reply_script.push_back(("APPROVE".to_string(), *invalid_first_try, true));
+                    reply_script.push_back((portia_core::SessionInterruptReply::ApproveWrite, *invalid_first_try, true));
                     (Mode::Write, "DELETE FROM accounts WHERE account_id = 101;".to_string())
                 }
                 EpisodeStepSpec::SubmitResult if !sim_vetoed => (Mode::Result, r#"{"rows":[],"summary":"Summary reported."}"#.to_string()),
@@ -271,13 +271,13 @@ proptest! {
             match machine.poll_step(&mut drv_coro, &mut w_coro) {
                 Ok(EpisodeYield::AwaitingAsk { widget, .. }) => {
                     let (reply, invalid_first, expect_write_widget) =
-                        coro_replies.pop_front().unwrap_or_else(|| ("APPROVE".into(), false, false));
+                        coro_replies.pop_front().unwrap_or((portia_core::SessionInterruptReply::ApproveWrite, false, false));
                     prop_assert_eq!(
                         matches!(widget, AskWidgetKind::WriteSqlConfirm { .. }),
                         expect_write_widget
                     );
                     if invalid_first {
-                        prop_assert!(machine.resume_ask_reply(&mut drv_coro, &mut w_coro, "   ").is_err());
+                        prop_assert!(machine.resume_ask_reply(&mut drv_coro, &mut w_coro, &portia_core::SessionInterruptReply::ClarifyAnswer("   ".into())).is_err());
                         prop_assert!(machine.is_awaiting_ask());
                     }
                     // Even if SQLite raises UNIQUE or ON DELETE RESTRICT FK error on Approve,
@@ -296,7 +296,7 @@ proptest! {
             prompt,
             cfg,
             None,
-            |_, _| Ok(batch_replies.pop_front().map_or_else(|| "APPROVE".into(), |(r, _, _)| r)),
+            |_, _| Ok(batch_replies.pop_front().map_or_else(|| portia_core::SessionInterruptReply::ApproveWrite, |(r, _, _)| r)),
             |_| {},
         );
 

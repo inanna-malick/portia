@@ -186,34 +186,29 @@ fn run_self_check_reference_steps(
             }
             (StepHarvestRole::InjectedSqlError { .. }, _) => {
                 let err_obs =
-                    driver.execute_turn(step.mode, &step.payload, |_| Ok("ALLOW".to_string()));
+                    driver.execute_turn(step.mode, &step.payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
                 if err_obs.ok {
                     bail!("self-check InjectedSqlError unexpectedly succeeded: {err_obs:?}");
                 }
                 err_obs
             }
             (_, StepDriverEffect::InterceptOperatorVeto) => {
-                driver.execute_turn(Mode::Write, &step.payload, |_| Ok("VETO".to_string()))
+                driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite))
             }
             (_, StepDriverEffect::InterceptOperatorRevise { operator_note }) => {
-                let reply = format!("REVISE: {operator_note}");
+                let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
                 driver.execute_turn(Mode::Write, &step.payload, |_| Ok(reply.clone()))
             }
-            (_, StepDriverEffect::Execute { ask_reply }) => {
+            (_, StepDriverEffect::Execute { .. }) => {
                 if step.mode == Mode::Ask {
                     if let Some(reply) = clarification.reply(node) {
-                        driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.to_owned()))
+                        driver.execute_turn(step.mode, &step.payload, |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(reply.to_owned())))
                     } else {
                         awaiting_clarification = true;
                         driver.chitchat_ask_observation(idx)
                     }
                 } else {
-                    let default_reply = if step.mode == Mode::Write {
-                        "ALLOW"
-                    } else {
-                        "CLARIFY"
-                    };
-                    let reply = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply }.to_string();
+                    let reply=ask_reply.clone().unwrap_or(portia_core::SessionInterruptReply::ApproveWrite);
                     driver.execute_turn(step.mode, &step.payload, |_| Ok(reply.clone()))
                 }
             }
@@ -387,19 +382,19 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
             } => match widget {
                 AskWidgetKind::WriteSqlConfirm { .. } => {
                     let reply = match &node.operator_policy {
-                        WriteApprovalPolicy::Approve => "ALLOW".to_string(),
-                        WriteApprovalPolicy::Veto => "VETO".to_string(),
+                        WriteApprovalPolicy::Approve => portia_core::SessionInterruptReply::ApproveWrite,
+                        WriteApprovalPolicy::Veto => portia_core::SessionInterruptReply::VetoWrite,
                         WriteApprovalPolicy::Revise { operator_note, .. } if !revise_sent => {
                             revise_sent = true;
-                            format!("REVISE: {operator_note}")
+                            portia_core::SessionInterruptReply::ReviseWrite {operator_note: operator_note.clone()}
                         }
-                        WriteApprovalPolicy::Revise { .. } => "ALLOW".to_string(),
+                        WriteApprovalPolicy::Revise { .. } => portia_core::SessionInterruptReply::ApproveWrite,
                     };
                     machine.resume_ask_reply(driver, worker, &reply)?;
                 }
                 AskWidgetKind::ConversationalClarify => {
                     if let Some(reply) = clarification.reply(node) {
-                        machine.resume_ask_reply(driver, worker, reply)?;
+                        machine.resume_ask_reply(driver, worker, &portia_core::SessionInterruptReply::ClarifyAnswer(reply.into()))?;
                     } else {
                         awaiting_clarification = true;
                         let obs = driver.chitchat_ask_observation(machine.events().len());
@@ -502,7 +497,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
 
     if !effective_parent_probes.is_empty() {
         for probe_sql in &effective_parent_probes {
-            let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| Ok("ALLOW".to_string()));
+            let obs = driver.execute_turn(Mode::Probe, probe_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
             if !obs.ok {
                 bail!(
                     "ancestor probe replay failed on {probe_sql:?}: {:?}",
@@ -513,11 +508,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         driver.begin_new_task();
     } else if node.depth() > 0 {
         if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".to_string()));
+            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         }
         for tbl in &node.transition.entering.memory.probed_tables {
             let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok("ALLOW".to_string()));
+            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         }
         driver.begin_new_task();
     }

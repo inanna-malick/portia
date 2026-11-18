@@ -19,6 +19,7 @@ use super::{BoundReadQuery, QualifiedTableRef, SqlBindError, SqlObjectNameError}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct QueryScopeAcc {
+    pub(super) output_origins: super::scope_cols::OutputOrigins,
     pub(super) column_refs: BTreeSet<(TableName, Option<String>)>,
     pub(super) direct_tables: BTreeSet<TableName>,
     pub(super) direct_qualified: BTreeSet<QualifiedTableRef>,
@@ -90,8 +91,16 @@ impl<'a> QueryBinder<'a> {
             }
             SetExpr::SetOperation { left, right, .. } => {
                 let (_, (left_cols, left_arity)) = self.bind_set_expr(left, env, acc)?;
+                let mut output_origins = std::mem::take(&mut acc.output_origins);
                 let (_, (_, right_arity)) = self.bind_set_expr(right, env, acc)?;
-                if let (true, Some(l_n), Some(r_n)) = (self.schemas.is_some(), left_arity, right_arity) {
+                for ((_, origins), (_, other)) in output_origins.iter_mut().zip(&acc.output_origins)
+                {
+                    origins.extend(other.iter().cloned());
+                }
+                acc.output_origins = output_origins;
+                if let (true, Some(l_n), Some(r_n)) =
+                    (self.schemas.is_some(), left_arity, right_arity)
+                {
                     if l_n != r_n {
                         return Err(SqlBindError::Schema(format!(
                             "Compound query arity mismatch: left projects {l_n} columns, right projects {r_n}"
@@ -102,6 +111,7 @@ impl<'a> QueryBinder<'a> {
             }
             SetExpr::Query(sub) => {
                 let (sub_acc, proj) = self.bind_query_scoped_with_proj(sub, env)?;
+                acc.output_origins = sub_acc.output_origins.clone();
                 acc.merge(sub_acc);
                 Ok((None, proj))
             }
@@ -135,7 +145,9 @@ impl<'a> QueryBinder<'a> {
                     ));
                 };
                 if is_reserved_unquoted_for_dialect(tbl_name, self.dialect) {
-                    return Err(SqlObjectNameError::UnquotedReservedKeyword(tbl_name.clone()).into());
+                    return Err(
+                        SqlObjectNameError::UnquotedReservedKeyword(tbl_name.clone()).into(),
+                    );
                 }
                 let obj = match &tbl.schema_name {
                     Some(sch) => {
@@ -148,7 +160,10 @@ impl<'a> QueryBinder<'a> {
                 if tbl.schema_name.is_none() {
                     if let Some(&cte_id) = env.ctes.get(&resolved) {
                         acc.referenced_cte_ids.insert(cte_id);
-                        return Ok((None, (self.cte_output_cols.get(cte_id).cloned().flatten(), None)));
+                        return Ok((
+                            None,
+                            (self.cte_output_cols.get(cte_id).cloned().flatten(), None),
+                        ));
                     }
                 }
                 if is_ignored_sqlite_system_table(resolved.as_str(), self.dialect) {
@@ -196,13 +211,13 @@ impl<'a> QueryBinder<'a> {
             .map(|(acc, (cols, _))| (acc, cols))
     }
 
-    pub(super) fn bind_query_scoped_with_proj(
+    pub(super) fn bind_ctes(
         &mut self,
-        query: &Query,
+        with: Option<&sqlparser::ast::With>,
         outer_env: ScopeEnv<'a, '_>,
-    ) -> Result<ScopedQueryProj, SqlBindError> {
+    ) -> Result<BTreeMap<TableName, usize>, SqlBindError> {
         let mut body_ctes = outer_env.ctes.clone();
-        if let Some(with) = &query.with {
+        if let Some(with) = with {
             let base_id = self.cte_defs.len();
             let mut cte_meta = Vec::with_capacity(with.cte_tables.len());
             for (offset, cte) in with.cte_tables.iter().enumerate() {
@@ -228,22 +243,23 @@ impl<'a> QueryBinder<'a> {
                     TableName::from_ast_ident(&cte.alias.name, self.dialect),
                     cte.query.as_ref(),
                     explicit_cols,
+                    &cte.alias.columns,
                 ));
             }
             self.cte_defs
                 .resize_with(base_id + cte_meta.len(), QueryScopeAcc::default);
             self.cte_output_cols
                 .resize_with(base_id + cte_meta.len(), || None);
-            for (cte_id, _, _, explicit_cols) in &cte_meta {
+            for (cte_id, _, _, explicit_cols, _) in &cte_meta {
                 self.cte_output_cols[*cte_id] = explicit_cols.clone();
             }
 
             let mut all_scoped = outer_env.ctes.clone();
-            for (cte_id, cte_name, _, _) in &cte_meta {
+            for (cte_id, cte_name, _, _, _) in &cte_meta {
                 all_scoped.insert(cte_name.clone(), *cte_id);
             }
             let mut prefix_scoped = outer_env.ctes.clone();
-            for (cte_id, cte_name, cte_query, explicit_cols) in cte_meta {
+            for (cte_id, cte_name, cte_query, explicit_cols, names) in cte_meta {
                 let inner_ctes = match self.dialect {
                     SqlDialectKind::Sqlite => {
                         let mut env = all_scoped.clone();
@@ -268,8 +284,11 @@ impl<'a> QueryBinder<'a> {
                     ctes: &inner_ctes,
                     outer_scope: outer_env.outer_scope,
                 };
-                let (cte_acc, inferred_cols) =
+                let (mut cte_acc, inferred_cols) =
                     self.bind_query_scoped_with_cols(cte_query, cte_env)?;
+                for ((name, _), alias) in cte_acc.output_origins.iter_mut().zip(names) {
+                    *name = normalize_column_ident(alias, self.dialect);
+                }
                 self.cte_defs[cte_id] = cte_acc;
                 if explicit_cols.is_none() {
                     self.cte_output_cols[cte_id] = inferred_cols;
@@ -279,12 +298,22 @@ impl<'a> QueryBinder<'a> {
             body_ctes = all_scoped;
         }
 
+        Ok(body_ctes)
+    }
+
+    pub(super) fn bind_query_scoped_with_proj(
+        &mut self,
+        query: &Query,
+        outer_env: ScopeEnv<'a, '_>,
+    ) -> Result<ScopedQueryProj, SqlBindError> {
+        let body_ctes = self.bind_ctes(query.with.as_ref(), outer_env)?;
         let body_env = ScopeEnv {
             ctes: &body_ctes,
             outer_scope: outer_env.outer_scope,
         };
         let mut acc = QueryScopeAcc::default();
-        let (select_scope, (out_cols, out_arity)) = self.bind_set_expr(&query.body, body_env, &mut acc)?;
+        let (select_scope, (out_cols, out_arity)) =
+            self.bind_set_expr(&query.body, body_env, &mut acc)?;
 
         if let Some(order_by) = &query.order_by {
             if let Some(sel) = &select_scope {

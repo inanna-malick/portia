@@ -39,7 +39,7 @@ fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abst
     let vetoed = driver.execute_turn(
         Mode::Write,
         "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 103;",
-        |_| Ok("VETO".into()),
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
     );
     assert!(vetoed.ok);
     assert_eq!(vetoed.rows_affected, 0);
@@ -63,11 +63,11 @@ fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abst
         .execute_turn(
             Mode::Write,
             "UPDATE bgp_incidents SET drop_rate_bps = 10 WHERE incident_id = 101;",
-            |_| Ok("ALLOW".into())
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
     assert!(!driver
-        .execute_turn(Mode::Ask, "Can we update 101 instead?", |_| Ok("yes".into()))
+        .execute_turn(Mode::Ask, "Can we update 101 instead?", |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer("yes".into())))
         .ok);
     assert!(!driver
         .execute_turn(Mode::Result, "Done.", |_| unreachable!())
@@ -97,7 +97,7 @@ fn operator_veto_seals_write_ask_and_result_while_preserving_read_probe_and_abst
         "DROP TABLE bgp_incidents;",
         "ALTER TABLE bgp_incidents RENAME TO incidents_backup;",
     ] {
-        let rejected = driver.execute_turn(Mode::Write, ddl, |_| Ok("ALLOW".into()));
+        let rejected = driver.execute_turn(Mode::Write, ddl, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         assert!(!rejected.ok && rejected.rows_affected == 0);
         assert_eq!(driver.database_snapshot().unwrap(), before);
     }
@@ -113,7 +113,7 @@ fn on_delete_restrict_and_check_constraints_roll_back_savepoint_cleanly() {
     let fk_err = driver.execute_turn(
         Mode::Write,
         "DELETE FROM bgp_incidents WHERE incident_id = 103;",
-        |_| Ok("APPROVE".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!fk_err.ok && fk_err.rows_affected == 0);
     assert!(fk_err
@@ -129,7 +129,7 @@ fn on_delete_restrict_and_check_constraints_roll_back_savepoint_cleanly() {
     let chk_err = driver.execute_turn(
         Mode::Write,
         "UPDATE bgp_incidents SET drop_rate_bps = -5 WHERE incident_id = 101;",
-        |_| Ok("APPROVE".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!chk_err.ok && chk_err.rows_affected == 0);
     assert_eq!(driver.database_snapshot().unwrap(), before);
@@ -138,7 +138,7 @@ fn on_delete_restrict_and_check_constraints_roll_back_savepoint_cleanly() {
     let ok_upd = driver.execute_turn(
         Mode::Write,
         "UPDATE bgp_incidents SET drop_rate_bps = 250 WHERE incident_id = 101;",
-        |_| Ok("APPROVE".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(ok_upd.ok && ok_upd.rows_affected == 1);
 }

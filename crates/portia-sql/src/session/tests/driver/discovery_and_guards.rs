@@ -161,13 +161,13 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
     let write_campaign = driver.execute_turn(
         Mode::Write,
         "UPDATE campaigns SET status = 'ACTIVE' WHERE campaign_id = 102;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(write_campaign.ok, "{:?}", write_campaign.error);
     let write_ledger = driver.execute_turn(
         Mode::Write,
         "UPDATE ledger_entries SET amount = 450 WHERE entry_id = 3;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(write_ledger.ok, "{:?}", write_ledger.error);
 }

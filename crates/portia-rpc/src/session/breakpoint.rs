@@ -4,7 +4,7 @@
 
 use crate::types::{ask_interaction_mode_slug, ResumeSessionArgs, SuspendedAskState};
 use anyhow::{bail, Result};
-use portia_core::WriteConfirmReply;
+use portia_core::{WriteConfirmReply, SessionInterruptReply};
 use portia_sql::{
     format_ask_payload_for_display, parse_clarification_reply, AskInteractionMode,
 };
@@ -79,7 +79,7 @@ pub enum SuspendedAskResolution {
     /// Equivalent to pressing `Esc`: abort only the paused in-flight turn.
     CancelTurn,
     /// Validated wire reply string to feed into `<tool_response>` on the warm KV cache.
-    SubmitWireReply(String),
+    SubmitReply(SessionInterruptReply),
 }
 
 pub fn resolve_suspended_ask_input(
@@ -96,7 +96,7 @@ pub fn resolve_suspended_ask_input(
     }
 }
 
-fn format_revision_wire_reply(raw_note: &str) -> Result<String> {
+fn revision_reply(raw_note: &str) -> Result<SessionInterruptReply> {
     let trimmed = raw_note.trim();
     if trimmed.is_empty() {
         bail!("empty revision note in session.resume");
@@ -108,7 +108,7 @@ fn format_revision_wire_reply(raw_note: &str) -> Result<String> {
     if body.is_empty() {
         bail!("empty revision note after 'REVISE:' prefix");
     }
-    Ok(format!("REVISE: {body}"))
+    Ok(SessionInterruptReply::ReviseWrite { operator_note: body.to_owned() })
 }
 
 fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<SuspendedAskResolution> {
@@ -134,8 +134,8 @@ fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<Suspended
                 "'revise' cannot be combined with 'decision', 'choice', or option index selection"
             );
         }
-        return Ok(SuspendedAskResolution::SubmitWireReply(
-            format_revision_wire_reply(raw_revise)?,
+        return Ok(SuspendedAskResolution::SubmitReply(
+            revision_reply(raw_revise)?,
         ));
     }
 
@@ -151,17 +151,17 @@ fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<Suspended
         let trimmed = raw_dec.trim();
         let upper = trimmed.to_ascii_uppercase();
         if matches!(upper.as_str(), "ALLOW" | "APPROVE") {
-            return Ok(SuspendedAskResolution::SubmitWireReply("ALLOW".to_string()));
+            return Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::ApproveWrite));
         }
         if matches!(upper.as_str(), "DENY" | "VETO" | "REJECT") {
-            return Ok(SuspendedAskResolution::SubmitWireReply("DENY".to_string()));
+            return Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::VetoWrite));
         }
         if trimmed
             .split_once(':')
             .is_some_and(|(p, _)| p.trim().eq_ignore_ascii_case("REVISE"))
         {
-            return Ok(SuspendedAskResolution::SubmitWireReply(
-                format_revision_wire_reply(trimmed)?,
+            return Ok(SuspendedAskResolution::SubmitReply(
+                revision_reply(trimmed)?,
             ));
         }
         bail!("invalid choice/decision {raw_dec:?}: expected 'ALLOW' or 'DENY'");
@@ -172,12 +172,8 @@ fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<Suspended
     }
 
     if let Some(raw_reply) = args.reply.as_deref().or(args.message.as_deref()) {
-        let wire = match WriteConfirmReply::parse(raw_reply)? {
-            WriteConfirmReply::Approve => "ALLOW".to_string(),
-            WriteConfirmReply::Veto => "DENY".to_string(),
-            WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
-        };
-        return Ok(SuspendedAskResolution::SubmitWireReply(wire));
+        let wire = WriteConfirmReply::parse(raw_reply)?.into();
+        return Ok(SuspendedAskResolution::SubmitReply(wire));
     }
 
     bail!(
@@ -235,8 +231,8 @@ fn resolve_write_confirm_option_index(args: &ResumeSessionArgs) -> Result<Suspen
             picked.len()
         );
     }
-    Ok(SuspendedAskResolution::SubmitWireReply(
-        WRITE_CONFIRM_OPTIONS[picked[0]].to_string(),
+    Ok(SuspendedAskResolution::SubmitReply(
+        if picked[0] == 0 { SessionInterruptReply::ApproveWrite } else { SessionInterruptReply::VetoWrite },
     ))
 }
 
@@ -263,5 +259,5 @@ fn resolve_conversational_clarify_input(
         bail!("empty [MODE: ASK] reply; provide 'reply'/'message' or 'cancel: true'");
     };
     let clarification = parse_clarification_reply(raw_msg)?;
-    Ok(SuspendedAskResolution::SubmitWireReply(clarification))
+    Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::ClarifyAnswer(clarification)))
 }

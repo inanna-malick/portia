@@ -7,14 +7,13 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 pub use portia_rpc::{parse_repl_command, sanitize_terminal_single_line, ReplCommand};
 
-fn validate_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> Result<String> {
+fn validate_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> Result<portia_core::SessionInterruptReply> {
     let trimmed = raw.trim();
     match mode {
         AskInteractionMode::WriteSqlConfirm { .. } => {
-            let _ = WriteConfirmReply::parse(trimmed)?;
-            Ok(trimmed.to_string())
+            Ok(WriteConfirmReply::parse(trimmed)?.into())
         }
-        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed),
+        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed).map(portia_core::SessionInterruptReply::ClarifyAnswer),
     }
 }
 
@@ -37,7 +36,7 @@ pub fn read_interactive_ask_reply_from_reader_with_mode(
     question: &str,
     canned_reply: Option<&str>,
     mode: &AskInteractionMode,
-) -> Result<String> {
+) -> Result<portia_core::SessionInterruptReply> {
     if let Some(ans) = canned_reply {
         return validate_reply_for_mode(mode, ans);
     }
@@ -66,7 +65,7 @@ pub fn read_interactive_ask_reply_from_reader(
     reader: &mut dyn BufRead,
     question: &str,
     canned_reply: Option<&str>,
-) -> Result<String> {
+) -> Result<portia_core::SessionInterruptReply> {
     read_interactive_ask_reply_from_reader_with_mode(
         reader,
         question,
@@ -123,7 +122,7 @@ impl<'a> LineInputFrontend<'a> {
         question: &str,
         canned_reply: Option<&str>,
         ask_mode: &AskInteractionMode,
-    ) -> Result<String> {
+    ) -> Result<portia_core::SessionInterruptReply> {
         if let Some(ans) = canned_reply {
             return validate_reply_for_mode(ask_mode, ans);
         }
@@ -140,7 +139,7 @@ impl<'a> LineInputFrontend<'a> {
                             );
                         }
                         let validated = validate_reply_for_mode(ask_mode, trimmed)?;
-                        let _ = rl.add_history_entry(&validated);
+                        let _ = rl.add_history_entry(trimmed);
                         Ok(validated)
                     }
                     Err(

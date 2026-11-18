@@ -100,7 +100,7 @@ pub fn run_headless_epistemic_turn_sequence_into<E>(
     max_turns: usize,
     reset_model_session: bool,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
@@ -124,7 +124,7 @@ pub fn run_headless_epistemic_turn_sequence_with_widget_into<E>(
     max_turns: usize,
     reset_model_session: bool,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
+    mut ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()>
 where
     E: EpistemicDomainEnv<Observation = DriverObservation> + ?Sized,
@@ -321,7 +321,7 @@ pub fn run_headless_worker_session_with_widget_into(
     user_prompt: &str,
     max_turns: usize,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()> {
     run_headless_epistemic_turn_sequence_with_widget_into(
         driver,
@@ -341,7 +341,7 @@ pub fn run_headless_worker_session_into(
     user_prompt: &str,
     max_turns: usize,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()> {
     run_headless_worker_session_with_widget_into(
         driver,
@@ -359,7 +359,7 @@ pub fn run_headless_worker_session(
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<Vec<SessionEvent>> {
     let mut events = Vec::new();
     run_headless_worker_session_into(driver, worker, user_prompt, max_turns, &mut events, ask_callback)?;

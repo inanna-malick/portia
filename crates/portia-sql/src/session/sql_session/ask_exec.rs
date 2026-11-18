@@ -2,10 +2,10 @@
 //! helpers for [`LiveSqlSessionDriver`].
 
 use super::LiveSqlSessionDriver;
-use crate::session::ask_protocol::{parse_clarification_reply, AskUserReply};
+use crate::session::ask_protocol::AskUserReply;
 use crate::session::observation::{DriverObservation, ObservationOperation};
 use anyhow::Result;
-use portia_core::Mode;
+use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl LiveSqlSessionDriver {
@@ -47,7 +47,7 @@ impl LiveSqlSessionDriver {
         &mut self,
         event_id: String,
         payload: &str,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         if self.task.write_confirm.is_vetoed() {
             return self.fail_obs(
@@ -66,17 +66,22 @@ impl LiveSqlSessionDriver {
                 return self.fail_obs(event_id, Mode::Ask, e.to_string(), None);
             }
         };
-        let clarification = match parse_clarification_reply(&reply) {
-            Ok(c) => c,
-            Err(parse_err) => {
+        let (clarification, status, outcome) = match reply {
+            SessionInterruptReply::YieldTerminalAsk => return DriverObservation::ok_terminal(
+                event_id, Mode::Ask, self.db_version, self.table_versions.clone(), None, self.task.write_confirm).with_chat_continuation(true),
+            SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() =>
+                (text.clone(), "CLARIFIED", AskUserReply::Clarification { clarification: text }),
+            SessionInterruptReply::PrematureAskNudge(text) if !text.trim().is_empty() =>
+                (text.clone(), "NUDGED", AskUserReply::PrematureNudge { message: text }),
+            _ => {
                 self.rollback_event_id();
-                return self.fail_obs(event_id, Mode::Ask, parse_err.to_string(), None);
+                return self.fail_obs(event_id, Mode::Ask, "Invalid or empty clarification reply".into(), None);
             }
         };
         let cols = vec!["clarification".to_string(), "status".to_string()];
         let ask_rows = vec![vec![
             serde_json::Value::String(clarification.clone()),
-            serde_json::Value::String("CLARIFIED".to_string()),
+            serde_json::Value::String(status.to_owned()),
         ]];
         DriverObservation::ok_ask(
             event_id,
@@ -85,8 +90,8 @@ impl LiveSqlSessionDriver {
             cols,
             ask_rows,
             1,
-            Some(reply),
-            Some(AskUserReply::Clarification { clarification }),
+            Some(clarification),
+            Some(outcome),
             self.task.write_confirm,
         )
     }

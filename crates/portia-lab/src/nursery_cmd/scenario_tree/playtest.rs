@@ -37,7 +37,7 @@ struct RecordedPlaytestTurn {
     ok: bool,
     operator_vetoed: bool,
     operator_revised: bool,
-    reply_fed: String,
+    reply_fed: Option<portia_core::SessionInterruptReply>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +92,7 @@ fn open_rehydrated_driver_and_cycles(
     let mut driver = LiveSqlSessionDriver::open(sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
     if !ancestor_probes.is_empty() {
         for p_sql in ancestor_probes {
-            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| Ok("ALLOW".to_string()));
+            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
             if !obs.ok {
                 bail!(
                     "playtest ancestor probe replay failed on {p_sql:?}: {:?}",
@@ -103,11 +103,11 @@ fn open_rehydrated_driver_and_cycles(
         driver.begin_new_task();
     } else if node.depth() > 0 {
         if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok("ALLOW".to_string()));
+            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         }
         for tbl in &node.transition.entering.memory.probed_tables {
             let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok("ALLOW".to_string()));
+            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         }
         driver.begin_new_task();
     }
@@ -126,10 +126,10 @@ fn open_rehydrated_driver_and_cycles(
             driver.write_confirm_state(),
             idx,
         )?;
-        let obs = if t.mode == Mode::Ask && t.reply_fed.is_empty() {
+        let obs = if t.mode == Mode::Ask && t.reply_fed.is_none() {
             driver.chitchat_ask_observation(idx)
         } else {
-            driver.execute_turn(t.mode, &t.payload, |_| Ok(t.reply_fed.clone()))
+            driver.execute_turn(t.mode, &t.payload, |_| t.reply_fed.clone().ok_or_else(|| anyhow::anyhow!("missing recorded interrupt")))
         };
         clarification.observe(world, node, &driver, &t.payload, &obs);
         if t.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
@@ -359,30 +359,29 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
     let ask_reply = clarification.reply(&node);
     let is_ask_terminal = mode == Mode::Ask && ask_reply.is_none();
 
-    let mut reply_fed = String::new();
+    let mut reply_fed = None;
     let obs: DriverObservation = if is_ask_terminal {
         driver.chitchat_ask_observation(turn_idx)
     } else {
         match mode {
             Mode::Write => {
-                reply_fed = match &node.operator_policy {
-                    WriteApprovalPolicy::Approve => "ALLOW".to_string(),
-                    WriteApprovalPolicy::Veto => "VETO".to_string(),
+                reply_fed = Some(match &node.operator_policy {
+                    WriteApprovalPolicy::Approve => portia_core::SessionInterruptReply::ApproveWrite,
+                    WriteApprovalPolicy::Veto => portia_core::SessionInterruptReply::VetoWrite,
                     WriteApprovalPolicy::Revise { operator_note, .. } if !state.revise_sent => {
                         state.revise_sent = true;
-                        format!("REVISE: {operator_note}")
+                        portia_core::SessionInterruptReply::ReviseWrite {operator_note: operator_note.clone()}
                     }
-                    WriteApprovalPolicy::Revise { .. } => "ALLOW".to_string(),
-                };
-                driver.execute_turn(Mode::Write, payload, |_| Ok(reply_fed.clone()))
+                    WriteApprovalPolicy::Revise { .. } => portia_core::SessionInterruptReply::ApproveWrite,
+                });
+                driver.execute_turn(Mode::Write, payload, |_| Ok(reply_fed.clone().expect("recorded interrupt")))
             }
             Mode::Ask => {
-                reply_fed = ask_reply.expect("terminal asks yield above").to_string();
-                driver.execute_turn(Mode::Ask, payload, |_| Ok(reply_fed.clone()))
+                reply_fed = Some(portia_core::SessionInterruptReply::ClarifyAnswer(ask_reply.expect("terminal asks yield above").to_string()));
+                driver.execute_turn(Mode::Ask, payload, |_| Ok(reply_fed.clone().expect("recorded interrupt")))
             }
             Mode::Probe | Mode::Read | Mode::Result | Mode::Abstain => {
-                reply_fed = "ALLOW".to_string();
-                driver.execute_turn(mode, payload, |_| Ok("ALLOW".to_string()))
+                driver.execute_turn(mode, payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
             }
         }
     };

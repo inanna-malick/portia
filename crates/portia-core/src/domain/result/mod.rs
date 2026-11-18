@@ -105,6 +105,14 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<()> {
 }
 
 impl ResultPayload {
+    /// Payload grammar includes the exact relay detachment suffix.
+    pub fn span_grammar() -> crate::GrammarCartridgeSpec {
+        crate::GrammarCartridgeSpec::LarkGrammar(format!(
+            "start: result \"\\n</result>\"\nresult: %json {}",
+            Self::json_schema()
+        ))
+    }
+
     pub fn json_schema() -> Value {
         json!({
             "type": "object",

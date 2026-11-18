@@ -110,7 +110,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         true,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 
@@ -144,14 +144,14 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert!(prefill_text.contains("<to_inquirer>"));
     assert!(prefill_text.contains("\nPlan: "));
 
-    let has_manifest_json_schema = logged.iter().any(|r| {
+    let has_result_schema = logged.iter().any(|r| {
         r["op"] == "sample_token"
             && r["phase"] == "PayloadBody"
-            && r["grammar_spec"]["kind"] == serde_json::json!("json_schema")
+            && r["grammar_spec"] == serde_json::json!(portia_core::ResultPayload::span_grammar())
     });
     assert!(
-        has_manifest_json_schema,
-        "expected PayloadBody sample_token with manifest JsonSchema in logged requests: {logged:#?}"
+        has_result_schema,
+        "expected PayloadBody sample_token with the structured RESULT grammar in logged requests: {logged:#?}"
     );
 
     let consume_reqs: Vec<&serde_json::Value> = logged

@@ -25,7 +25,7 @@ WRITE_COLD_SCRIPT = [
     turn(18104, "READ", 102, "Read widgets.", 202, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
     turn(37272, "WRITE", 104, "Bump qty on id 1.", 204, "UPDATE widgets SET qty = qty + 1 WHERE id = 1", "</sql>"),
     turn(18104, "READ", 105, "Verify widgets.", 205, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(27604, "RESULT", 106, "Done.", 206, '{"updated": 1}', "</to_user>"),
+    turn(27604, "RESULT", 106, "Done.", 206, '{"rows": [{"updated": 1}], "summary": "Verified."}', "</result>"),
 ]
 VETO_FOLLOWUP = [
     turn(13732, "ABSTAIN", 107, "Respect operator veto.", 207, "Operator vetoed SQL write.", "</to_user>"),
@@ -33,7 +33,7 @@ VETO_FOLLOWUP = [
 REVISE_FOLLOWUP = [
     turn(37272, "WRITE", 108, "Apply revised target id 2.", 208, "UPDATE widgets SET qty = qty + 1 WHERE id = 2", "</sql>"),
     turn(18104, "READ", 109, "Verify widgets.", 209, "SELECT id, qty FROM widgets ORDER BY id", "</sql>"),
-    turn(27604, "RESULT", 110, "Done.", 210, '{"updated": 2}', "</to_user>"),
+    turn(27604, "RESULT", 110, "Done.", 210, '{"rows": [{"updated": 2}], "summary": "Verified."}', "</result>"),
 ]
 sessions = {}
 for line in sys.stdin:

@@ -253,9 +253,9 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
     let join_row = &paused["sql_trace"][3]["rows"][0];
     assert_eq!(join_row[0], json!("edge-nrt-01"));
     assert_eq!(join_row[1], json!(65101));
-    assert_eq!(join_row[3], json!(42.75));
+    assert_eq!(join_row[3], json!("42.75"));
     assert_eq!(join_row[4], json!(true));
-    assert_eq!(join_row[5]["peer"], json!("198.51.100.1"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(join_row[5].as_str().unwrap()).unwrap()["peer"], json!("198.51.100.1"));
     assert!(join_row[6].as_str().unwrap().contains("2026-11-14"));
     assert!(join_row[7].as_str().unwrap().starts_with("<blob: 4 bytes, hex=deadbeef"));
 

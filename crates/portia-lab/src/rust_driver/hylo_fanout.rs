@@ -64,7 +64,7 @@ impl LiveRustAstDailyDriver {
 
         // Step 1: Scaffold::TypeCart -> Scaffold::ValueCart (`Mode::Probe` AST outline)
         let probe_obs = self.execute_turn(Mode::Probe, "inspect rust ast outline", |_| {
-            Ok("ALLOW".to_string())
+            Ok(portia_core::SessionInterruptReply::ApproveWrite)
         });
         if !probe_obs.ok {
             bail!(
@@ -85,9 +85,9 @@ impl LiveRustAstDailyDriver {
             "Please clarify the ambiguous underflow invariant, approve crate {approved_crate}, and review scaffold before fanout."
         );
         let ask_obs = self.execute_turn(Mode::Ask, &ask_question, |_| {
-            Ok(format!(
+            Ok(portia_core::SessionInterruptReply::ClarifyAnswer(format!(
                 "Use saturating floor at 0, approve crate {approved_crate}, and review scaffold."
-            ))
+            )))
         });
         if !ask_obs.ok {
             bail!(
@@ -105,7 +105,7 @@ impl LiveRustAstDailyDriver {
 
         for hole in &holes {
             let read_obs =
-                self.execute_turn(Mode::Read, &hole.fn_name, |_| Ok("ALLOW".to_string()));
+                self.execute_turn(Mode::Read, &hole.fn_name, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
             if !read_obs.ok {
                 bail!(
                     "Leaf Mode::Read failed for `{}`: {}",
@@ -127,7 +127,7 @@ impl LiveRustAstDailyDriver {
             // Commit the leaf write to the session provenance tracker:
             let write_payload = format!("{} => {}", hole.fn_name, replacement_body);
             let write_obs =
-                self.execute_turn(Mode::Write, &write_payload, |_| Ok("ALLOW".to_string()));
+                self.execute_turn(Mode::Write, &write_payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
             if !write_obs.ok {
                 bail!(
                     "Leaf Mode::Write failed for `{}`: {}",
@@ -163,7 +163,7 @@ impl LiveRustAstDailyDriver {
         let result_obs = self.execute_turn(
             Mode::Result,
             "{\"status\": \"HYLO_2X2_OCTO_MERGED_AND_RUSTC_VERIFIED\"}",
-            |_| Ok("ALLOW".to_string()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         if !result_obs.ok {
             bail!(

@@ -50,72 +50,21 @@ fn json_number_from_f64(val: f64) -> (serde_json::Value, usize) {
     }
 }
 
-/// Canonical `(is_negative, significant_digits, base10_exponent)` representation of an exact
-/// decimal string, used to verify whether `f64` round-trips without losing a single decimal digit.
-fn canonical_decimal_value(raw: &str) -> Option<(bool, String, i64)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (is_neg, unsigned) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, trimmed)
-    };
-    let (mantissa, explicit_exp) = match unsigned.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i64>().ok()?),
-        None => (unsigned, 0_i64),
-    };
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mantissa, ""),
-    };
-    if (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let mut exp = explicit_exp.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
-    let non_zero_start = digits.find(|c| c != '0');
-    let Some(first_nz) = non_zero_start else {
-        return Some((false, "0".to_string(), 0));
-    };
-    let sig = &digits[first_nz..];
-    let trimmed_sig = sig.trim_end_matches('0');
-    let trailing_zeros = i64::try_from(sig.len() - trimmed_sig.len()).ok()?;
-    exp = exp.checked_add(trailing_zeros)?;
-    Some((is_neg, trimmed_sig.to_string(), exp))
-}
-
-/// Decode a `DECIMAL` / `NUMERIC` string losslessly:
-/// - Exact integer strings within `i64`/`u64` become integer `serde_json::Number`s (`0` `f64` loss).
-/// - Fractional decimals become `f64` `serde_json::Number`s iff `f64::to_string()` preserves the
-///   exact base-10 value; otherwise preserved verbatim as `serde_json::Value::String`.
+/// Preserve all decimal digits and scale in the flat SQL wire representation.
 pub(crate) fn decode_exact_decimal_str(s: String) -> (serde_json::Value, usize) {
-    let trimmed = s.trim();
-    if !trimmed.contains('.') && !trimmed.contains(['e', 'E']) {
-        if let Ok(i) = trimmed.parse::<i64>() {
-            return (serde_json::Value::from(i), 8);
-        }
-        if let Ok(u) = trimmed.parse::<u64>() {
-            return (serde_json::Value::from(u), 8);
-        }
-        let len = s.len();
-        return (serde_json::Value::String(s), len);
-    }
-    if let (Some(orig_canon), Ok(f)) = (canonical_decimal_value(trimmed), trimmed.parse::<f64>()) {
-        if f.is_finite() && canonical_decimal_value(&f.to_string()).as_ref() == Some(&orig_canon) {
-            return json_number_from_f64(f);
-        }
-    }
     let len = s.len();
     (serde_json::Value::String(s), len)
+}
+
+fn flat_json_cell(mut value: serde_json::Value) -> (serde_json::Value, usize) {
+    if value.is_array() || value.is_object() {
+        value.sort_all_objects();
+        let text = value.to_string();
+        let len = text.len();
+        return (serde_json::Value::String(text),len);
+    }
+    let len = approx_json_bytes(&value);
+    (value, len)
 }
 
 fn approx_json_bytes(val: &serde_json::Value) -> usize {
@@ -214,8 +163,7 @@ pub fn decode_postgres_row_cells(row: &PgRow) -> Result<(Vec<serde_json::Value>,
             "JSON" | "JSONB" => {
                 let sqlx::types::Json(v) =
                     row.try_get_unchecked::<sqlx::types::Json<serde_json::Value>, _>(idx)?;
-                let len = approx_json_bytes(&v);
-                (v, len)
+                flat_json_cell(v)
             }
             "BYTEA" => {
                 let b = row.try_get_unchecked::<Vec<u8>, _>(idx)?;
@@ -291,8 +239,7 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
         } else if ty == "JSON" {
             let sqlx::types::Json(v) =
                 row.try_get_unchecked::<sqlx::types::Json<serde_json::Value>, _>(idx)?;
-            let len = approx_json_bytes(&v);
-            (v, len)
+            flat_json_cell(v)
         } else if ty.contains("BLOB") || ty.contains("BINARY") {
             let s = format_sql_blob_cell(&row.try_get_unchecked::<Vec<u8>, _>(idx)?);
             let len = s.len();

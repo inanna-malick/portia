@@ -24,6 +24,8 @@
 - **Close Ordering (`src/server/mod.rs:255-268`):** `close_session_slot` must call `shutdown()` *before* checking `!working_path.exists()` to report `isolated_sandbox_removed` accurately.
 - **Sync/Async Framing Parity (`src/protocol.rs`):** Any frame-limit or UTF-8 recovery edit must update both the sync (`stdio`) and async (`UnixStream`) read/write functions in `protocol.rs`.
 
+- `session.resume` translates human decisions into `SessionInterruptReply` at the RPC boundary. Result traces expose the typed row objects and summary.
+
 ## Verification
 
 ```bash

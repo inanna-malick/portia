@@ -39,7 +39,7 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
             ]);
             return out;
         }
-        Some(AskUserReply::Clarification { .. }) | None => {}
+        Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. }) | None => {}
     }
 
     let row_noun = if obs.rows_affected == 1 {
@@ -84,32 +84,9 @@ pub fn format_clean_result_blocks(raw_payload: &str) -> Vec<Vec<MixedTextContent
         return Vec::new();
     }
 
-    if cleaned.starts_with('{') && cleaned.ends_with('}') && !cleaned.contains('\n') {
-        if let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_str::<serde_json::Value>(&cleaned)
-        {
-            if !map.is_empty() {
-                return map
-                    .into_iter()
-                    .map(|(k, v)| {
-                        let v_txt = match v {
-                            serde_json::Value::String(s) => s,
-                            serde_json::Value::Null
-                            | serde_json::Value::Bool(_)
-                            | serde_json::Value::Number(_)
-                            | serde_json::Value::Array(_)
-                            | serde_json::Value::Object(_) => v.to_string(),
-                        };
-                        vec![
-                            MixedTextContent::new(format!("  {k}: "))
-                                .color(Color::Cyan)
-                                .weight(Weight::Bold),
-                            MixedTextContent::new(v_txt).color(Color::White),
-                        ]
-                    })
-                    .collect();
-            }
-        }
+    if let Ok(result) = serde_json::from_str::<portia_core::ResultPayload>(&cleaned) {
+        return portia_rpc::format_result_lines(&result).into_iter()
+            .map(|line| vec![MixedTextContent::new(line).color(Color::White)]).collect();
     }
 
     format_user_prose_blocks(&cleaned, false)

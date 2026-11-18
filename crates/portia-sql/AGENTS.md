@@ -16,7 +16,7 @@
   - `lark/` — Programmatic dialect-aware `.lark` specialization over compile-time `include_str!` templates `grammars/portable_sql_{expr_core,dml}.lark` (required `FROM` clause, 1-level bounded `subquery_stmt`, column-free `insert_num_val` / `insert_any_val` `VALUES` tuples, `LIMIT`/`OFFSET` `NUMERIC_LITERAL`, no `--` double-unary comment gadget, canonical lowercase/ALL-CAPS identifiers, `PORTABLE_SQL_RESERVED_KEYWORDS` + column-disjoint `ALIAS_DOT_PREFIX`, and `numeric_exprs.rs` homonym-safe numeric partitioning).
   - `tests/portable_lark/` — Common-dialect keyword, view and native BPE acceptance suites.
   - `clause_scan.rs`, `catalog_bridge.rs` — Top-level SQL clause/join/where shape scanner (`inspect_top_level_sql_clauses`) and schema catalog helpers.
-- `src/engine/` — SQLite `EXPLAIN`/authorizer table-read provenance (`collect_read_tables_via_sqlite_authorizer` in `authorizer.rs`), wire-visible primary-key witnesses and isolated missing-key counterfactuals (`row_provenance.rs`), shadow database diffing (`shadow_diff.rs`), and `query_ast.rs` compatibility projections delegating to `bound_sql`.
+- `src/engine/` — SQLite `EXPLAIN`/authorizer table-read provenance (`collect_read_tables_via_sqlite_authorizer` in `authorizer.rs`), wire-visible primary-key witnesses and isolated missing-key counterfactuals (`row_provenance/`), shadow database diffing (`shadow_diff.rs`), and `query_ast.rs` compatibility projections delegating to `bound_sql`.
 - `src/relational_ast/` — Typed predicate AST (`predicate/`), SQLite `CHECK` constraint importer & FK schema graph (`schema/`), and row evaluator (`eval/`).
 - `src/session/` — Stateful OODA-SQL session driver (`LiveSqlSessionDriver` implementing `portia_runtime::EpistemicDomainEnv`):
   - `sql_session/` — `probe_exec.rs` (increments `task_probes_executed` only), `read_exec.rs` (increments `db_reads_executed`), `write_exec.rs` (`Approve | Veto | Revise(note)` + `yolo`), `ask_exec.rs`, `epoch_state.rs` (`with_epistemic_cartridge`, `begin_new_task()`), and `types.rs` (`TaskEpistemicState`).
@@ -36,6 +36,8 @@
 - **Compile-Time `include_str!` `.lark` Templates:** Editing `grammars/portable_sql_*.lark` requires rebuilding `portia-sql` and running `tests/v2_lark_bpe_straddle_suite.rs` + `proptest_lark_binder_sqlite_seam.rs`.
 - **Write-Confirm Observation Byte-Equality:** `yolo = false` + `WriteConfirmReply::Approve` must emit the exact same `<tool_response>` wire bytes as `yolo = true` (`src/session/ask_protocol/mod.rs:19-22`).
 - **Dialect Widening Fan-Out:** Adding or modifying `SqlDialectKind` (`backend/connection/target.rs`) requires matching arms in `TableName::for_dialect` (`table_name.rs`), `bound_sql/scope_cols.rs`, and `grammar_trie/lark/keywords_and_idents.rs`.
+
+- `inspect_sql_for_dialect` inspects CTE-prefixed writes and conflict policies. `bind_sql_for_dialect` applies execution policy. `engine/order.rs` computes SQL tie ranks. `engine/row_provenance/` checks physical projection origins and wire-visible candidate tuples, with counterfactual queries on disposable SQLite copies.
 
 ## Verification
 

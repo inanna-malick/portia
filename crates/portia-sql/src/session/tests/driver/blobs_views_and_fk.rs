@@ -153,7 +153,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let wr = driver.execute_turn(
         Mode::Write,
         "UPDATE big_events SET log_text = 'patched' WHERE event_id = 2;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(wr.ok && wr.rows_affected == 1, "{wr:?}");
 
@@ -183,7 +183,7 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
     let w2 = concurrent_drv.execute_turn(
         Mode::Write,
         "INSERT INTO loose VALUES (1, 'after-lock-wait');",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     writer_handle.join().unwrap();
     assert!(

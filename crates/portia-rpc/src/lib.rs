@@ -22,7 +22,7 @@ pub use session::{
     AskBreakpointView, AskBreakpointWidgetKind, ManagedSqlSession, SuspendedAskResolution,
 };
 pub use terminal_format::{
-    format_human_readable_session_events, parse_repl_command, sanitize_terminal_single_line,
+    format_result_lines, format_human_readable_session_events, parse_repl_command, sanitize_terminal_single_line,
     sanitize_terminal_text, ReplCommand,
 };
 pub use transport::{

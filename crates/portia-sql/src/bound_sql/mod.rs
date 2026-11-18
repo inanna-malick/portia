@@ -23,8 +23,9 @@ use crate::TableName;
 
 pub use query_binder::bind_query_ast;
 pub use types::{
-    BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck, NormalizedProbeCommand,
-    QualifiedTableRef, SqlAstError, SqlBindError, SqlObjectNameError, SqlWriteOp, WriteScopeProbe,
+    BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck,
+    NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlBindError, SqlObjectNameError,
+    SqlWriteOp, WriteScopeProbe,
 };
 
 use dml_binder::{bind_delete_ast, bind_insert_ast, bind_update_ast};
@@ -165,6 +166,20 @@ pub fn bind_sql_for_dialect(
     dialect: SqlDialectKind,
     schemas: Option<&[TableSchema]>,
 ) -> Result<BoundSqlStatement, SqlBindError> {
+    let statement = inspect_sql_for_dialect(sql, dialect, schemas)?;
+    if matches!(&statement, BoundSqlStatement::Write(write) if write.insert_columns.as_ref().is_some_and(|check| check.has_destructive_conflict_clause))
+    {
+        return Err(SqlBindError::DestructiveUpsert);
+    }
+    Ok(statement)
+}
+
+/// Inspect a single statement, retaining destructive INSERT conflict policy for forensic callers.
+pub fn inspect_sql_for_dialect(
+    sql: &str,
+    dialect: SqlDialectKind,
+    schemas: Option<&[TableSchema]>,
+) -> Result<BoundSqlStatement, SqlBindError> {
     let parser_dialect = dialect.sqlparser_dialect();
     let non_ws = match tokenize_non_ws(parser_dialect, sql) {
         Ok(toks) => toks,
@@ -184,8 +199,8 @@ pub fn bind_sql_for_dialect(
     }
     let active_schemas = schemas.filter(|s| !s.is_empty());
 
-    if let Some(cmd) =
-        parse_probe_tokens(&non_ws, dialect).map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
+    if let Some(cmd) = parse_probe_tokens(&non_ws, dialect)
+        .map_err(|e| SqlBindError::Probe(e.detail().to_string()))?
     {
         if let (NormalizedProbeCommand::DescribeTable(tbl), Some(sc_list)) = (&cmd, active_schemas)
         {
@@ -209,23 +224,47 @@ pub fn bind_sql_for_dialect(
     if parser.parse_keyword(Keyword::PRAGMA) {
         return Err(SqlBindError::PragmaDenied);
     }
-    let stmts = parser
+    // sqlparser 0.52 parses a leading WITH as a Query, excluding DELETE. Bind the
+    // lexical CTE scope once and dispatch the body to the actual statement binder.
+    let with = if parser.parse_keyword(Keyword::WITH) {
+        Some(sqlparser::ast::With {
+            recursive: parser.parse_keyword(Keyword::RECURSIVE),
+            cte_tables: parser
+                .parse_comma_separated(SqlParser::parse_cte)
+                .map_err(|e| SqlBindError::Syntax(e.to_string()))?,
+        })
+    } else {
+        None
+    };
+    if with.is_some() && parser.peek_token().token == Token::SemiColon {
+        return Err(SqlBindError::Syntax("expected statement after CTE".into()));
+    }
+    let mut stmts = parser
         .parse_statements()
         .map_err(|e| SqlBindError::Syntax(e.to_string()))?;
     if stmts.len() != 1 {
         return Err(SqlBindError::StatementCount(stmts.len()));
     }
 
-    match &stmts[0] {
-        Statement::Query(q) => Ok(BoundSqlStatement::Read(bind_query_ast(
-            q,
-            dialect,
-            active_schemas,
-        )?)),
+    match &mut stmts[0] {
+        Statement::Query(q) => {
+            if with.is_some() && q.with.is_some() {
+                return Err(SqlBindError::Syntax("duplicate WITH clause".into()));
+            }
+            if with.is_some() {
+                q.with = with;
+            }
+            Ok(BoundSqlStatement::Read(bind_query_ast(
+                q,
+                dialect,
+                active_schemas,
+            )?))
+        }
         Statement::Insert(ins) => Ok(BoundSqlStatement::Write(bind_insert_ast(
             ins,
             dialect,
             active_schemas,
+            with.as_ref(),
         )?)),
         Statement::Update {
             table,
@@ -240,11 +279,13 @@ pub fn bind_sql_for_dialect(
             selection.as_ref(),
             dialect,
             active_schemas,
+            with.as_ref(),
         )?)),
         Statement::Delete(del) => Ok(BoundSqlStatement::Write(bind_delete_ast(
             del,
             dialect,
             active_schemas,
+            with.as_ref(),
         )?)),
         Statement::Pragma { .. } => Err(SqlBindError::PragmaDenied),
         other => Err(SqlBindError::UnsupportedStatement(format!("{other:?}"))),

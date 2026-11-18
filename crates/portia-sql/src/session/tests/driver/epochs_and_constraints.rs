@@ -34,14 +34,14 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
     let no_match = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 5 WHERE id = 99;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(no_match.ok);
     assert_eq!(no_match.rows_affected, 0);
     assert_eq!(driver.db_version(), 0);
     assert_eq!(driver.task_writes_committed(), 0);
     let insert = driver.execute_turn(Mode::Write, "INSERT INTO entries VALUES (99, 5);", |_| {
-        Ok("ALLOW".into())
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
     });
     assert!(insert.ok);
     assert_eq!(insert.rows_affected, 1);
@@ -67,7 +67,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             let unchanged = driver.execute_turn(
                 Mode::Write,
                 "UPDATE entries SET value = 10, note = note, payload = payload, ratio = ratio, optional = optional WHERE id = 1;",
-                |_| Ok("ALLOW".into()),
+                |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
             );
             assert!(unchanged.ok, "{:?}", unchanged.error);
             assert_eq!(unchanged.rows_affected, 1);
@@ -83,7 +83,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
         let changed = driver.execute_turn(
             Mode::Write,
             "UPDATE entries SET value = 11 WHERE id = 1;",
-            |_| Ok("ALLOW".into()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         assert!(changed.ok);
         assert_eq!(driver.db_version(), 1);
@@ -95,7 +95,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
         let unchanged = driver.execute_turn(
             Mode::Write,
             "UPDATE entries SET value = 11 WHERE id = 1;",
-            |_| Ok("ALLOW".into()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         assert!(unchanged.ok);
         assert_eq!(driver.db_version(), 1);
@@ -130,7 +130,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         let write = driver.execute_turn(
             Mode::Write,
             "UPDATE entries SET value = 10 WHERE id = 1;",
-            |_| Ok("ALLOW".into()),
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         assert!(write.ok, "{:?}", write.error);
         assert_eq!(write.rows_affected, 2);
@@ -142,7 +142,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
     let rollback = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 10 WHERE id = 1;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!rollback.ok);
     assert_eq!(driver.db_version(), 2);
@@ -159,7 +159,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         .execute_turn(
             Mode::Write,
             "UPDATE tokens SET payload = X'0001' WHERE key = 'a';",
-            |_| Ok("ALLOW".into())
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
     assert_eq!(blob_drv.db_version(), 0);
@@ -167,14 +167,14 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         .execute_turn(
             Mode::Write,
             "UPDATE tokens SET payload = X'0002' WHERE key = 'a';",
-            |_| Ok("ALLOW".into())
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
     assert_eq!(blob_drv.db_version(), 1);
     let ignored = blob_drv.execute_turn(
         Mode::Write,
         "INSERT OR IGNORE INTO auto_t (value) VALUES ('same');",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(ignored.ok && ignored.rows_affected == 0);
     assert_eq!(blob_drv.db_version(), 2);
@@ -200,7 +200,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
     let denied = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 11 WHERE id = 1;",
-        |_| Ok("ALLOW".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!denied.ok && denied.error.unwrap().contains("ReadOnlySessionViolation"));
     driver.set_read_only(false).unwrap();
@@ -209,7 +209,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
     let revised = driver.execute_turn(
         Mode::Write,
         "UPDATE entries SET value = 999 WHERE id = 1;",
-        |_| Ok("REVISE: set value = 11 instead".into()),
+        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "set value = 11 instead".into() }),
     );
     assert!(revised.ok && revised.rows_affected == 0 && revised.has_ask_reply());
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
@@ -219,7 +219,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
         .execute_turn(
             Mode::Write,
             "UPDATE entries SET value = 11 WHERE id = 1;",
-            |_| Ok("ALLOW".into())
+            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
     let other = driver.execute_turn(Mode::Read, "SELECT * FROM unrelated;", |_| unreachable!());
@@ -257,7 +257,7 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
         let action = TypedTurnAction::WriteMutation {
             sql: sql.to_string(),
         };
-        let obs = driver.execute_turn_action(&action, &mut |_| Ok("ALLOW".into()));
+        let obs = driver.execute_turn_action(&action, &mut |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
         assert!(!obs.ok && obs.error.is_some() && obs.rows_affected == 0);
         assert_eq!(driver.db_version(), 0);
     }

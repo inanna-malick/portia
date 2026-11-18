@@ -122,7 +122,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         true,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert!(driver
@@ -136,7 +136,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         false,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
 
@@ -148,7 +148,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         false,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert!(driver
@@ -162,7 +162,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         4,
         true,
         &mut events,
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
     assert!(driver.probed_table_names().is_empty());

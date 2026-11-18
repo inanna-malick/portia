@@ -82,7 +82,7 @@ pub fn run_live_worker_session(
     worker: &mut StdioQwenWorkerClient,
     user_prompt: &str,
     max_turns: usize,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<Vec<SessionEvent>> {
     run_live_worker_session_with_tui(driver, worker, user_prompt, max_turns, None, ask_callback)
 }
@@ -94,7 +94,7 @@ pub fn run_live_worker_session_with_tui(
     user_prompt: &str,
     max_turns: usize,
     tui_state: Option<&mut TwoPaneTuiState>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<Vec<SessionEvent>> {
     let mut transcript_events = Vec::new();
     run_live_worker_session_into(
@@ -117,7 +117,7 @@ pub fn run_live_worker_session_into(
     max_turns: usize,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()> {
     run_live_worker_turn_sequence_into(
         driver,
@@ -139,7 +139,7 @@ pub fn run_live_worker_turn_sequence(
     max_turns: usize,
     reset_model_session: bool,
     tui_state: Option<&mut TwoPaneTuiState>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<Vec<SessionEvent>> {
     let mut transcript_events = Vec::new();
     run_live_worker_turn_sequence_into(
@@ -165,7 +165,7 @@ pub fn run_live_worker_turn_sequence_into(
     reset_model_session: bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
 ) -> Result<()> {
     run_live_worker_turn_sequence_streaming_into(
         driver,
@@ -191,7 +191,7 @@ pub fn run_live_worker_turn_sequence_streaming_into(
     reset_model_session: bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()> {
     run_live_worker_turn_sequence_streaming_cancellable_into(
@@ -219,7 +219,7 @@ pub fn run_live_worker_turn_sequence_streaming_cancellable_into(
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()> {
     run_live_worker_turn_sequence_with_widget_cancellable_into(
@@ -247,7 +247,7 @@ pub fn run_live_worker_turn_sequence_with_widget_cancellable_into(
     cancel_requested: Option<&AtomicBool>,
     mut tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<String>,
+    ask_callback: impl FnMut(AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()> {
     if let Some(tui) = tui_state.as_deref_mut() {
@@ -279,7 +279,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_into<E>(
     reset_model_session: bool,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    ask_callback: impl FnMut(&str) -> Result<String>,
+    ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()>
 where
@@ -310,7 +310,7 @@ pub fn run_epistemic_env_turn_sequence_streaming_cancellable_into<E>(
     cancel_requested: Option<&AtomicBool>,
     tui_state: Option<&mut TwoPaneTuiState>,
     transcript_events: &mut Vec<SessionEvent>,
-    mut ask_callback: impl FnMut(&str) -> Result<String>,
+    mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     on_tui_frame: impl FnMut(&TwoPaneTuiState),
 ) -> Result<()>
 where

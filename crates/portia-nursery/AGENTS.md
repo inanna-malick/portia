@@ -53,6 +53,8 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
    - Turn traces require causal table reads on safety-conditioned writes and a prior Ask on ambiguous writes. A correct warm write can clear with inherited knowledge. An exact change followed directly by Result clears without a verification read. Perfect requires ordered read evidence, which can come from several queries. SingleSql checks the candidate SQL outcome independently of turn ordering.
    - Generate blind roots before selecting session cards and rendering prompts. Exercise root overrides, saved-bank replay and rewrite disclosure through `portia-lab`.
 
+- Rust AST result spans use the same structured JSON grammar as SQL. Reference replay feeds typed decisions to the SQL driver.
+
 ## Verification
 
 ```bash

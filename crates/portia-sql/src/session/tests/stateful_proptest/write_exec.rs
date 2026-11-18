@@ -5,11 +5,11 @@ use portia_core::Mode;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
-fn reply_for(decision: WriteDecisionSpec, step_idx: usize) -> String {
+fn reply_for(decision: WriteDecisionSpec, step_idx: usize) -> portia_core::SessionInterruptReply {
     match decision {
-        WriteDecisionSpec::Approve => "APPROVE".to_string(),
-        WriteDecisionSpec::Veto => "VETO".to_string(),
-        WriteDecisionSpec::Revise => format!("REVISE: refine step {step_idx}"),
+        WriteDecisionSpec::Approve => portia_core::SessionInterruptReply::ApproveWrite,
+        WriteDecisionSpec::Veto => portia_core::SessionInterruptReply::VetoWrite,
+        WriteDecisionSpec::Revise => portia_core::SessionInterruptReply::ReviseWrite {operator_note:format!("refine step {step_idx}")},
     }
 }
 

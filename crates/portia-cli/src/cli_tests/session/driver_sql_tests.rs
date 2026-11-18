@@ -19,7 +19,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let initial_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 300 WHERE order_id = 101",
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(initial_write.ok);
     assert_eq!(initial_write.rows_affected, 1);
@@ -33,7 +33,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
              JOIN gold_customers AS c ON o.customer_id = c.id
              ORDER BY o.order_id ASC
              LIMIT 5",
-        |_| Ok(String::new()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(String::new())),
     );
     assert!(
         complex_read.ok,
@@ -46,7 +46,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let mass_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 999 WHERE customer_id = 1",
-        |_| Ok("ALLOW".to_string()),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(!mass_write.ok);
     assert!(mass_write
@@ -107,14 +107,14 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     assert!(ro_driver.is_read_only());
 
     let read_obs =
-        ro_driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| Ok(String::new()));
+        ro_driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(String::new())));
     assert!(read_obs.ok);
     assert_eq!(read_obs.rows.len(), 1);
 
     let write_obs = ro_driver.execute_turn(
         Mode::Write,
         "UPDATE items SET val = 99 WHERE id = 1;",
-        |_| Ok(String::new()),
+        |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(String::new())),
     );
     assert!(!write_obs.ok);
     assert!(write_obs
@@ -139,12 +139,12 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut valid_reader = io::Cursor::new(&b"DENY\n"[..]);
     let valid_reply =
         read_interactive_ask_reply_from_reader(&mut valid_reader, "Approve write?", None).unwrap();
-    assert_eq!(valid_reply, "DENY");
+    assert_eq!(valid_reply, portia_core::SessionInterruptReply::ClarifyAnswer("DENY".into()));
 
     let canned =
         read_interactive_ask_reply_from_reader(&mut eof_reader, "Approve write?", Some("ALLOW"))
             .unwrap();
-    assert_eq!(canned, "ALLOW");
+    assert_eq!(canned, portia_core::SessionInterruptReply::ClarifyAnswer("ALLOW".into()));
 
     // 4. Explicit negations ("no", "DENY") and revision notes ("REVISE: ...", "DENY: not approved")
     //    on out-of-context `[MODE: WRITE]` confirmation must NEVER execute SQL:

@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, WriteConfirmReply, WriteConfirmState};
+use portia_core::{Mode, SessionInterruptReply, WriteConfirmState};
 use portia_nursery::rust_ast_lens::UnifiedRustAstScenarioSession;
 use portia_sql::session::{
     parse_ask_user_reply, AskUserReply, AstOperation, DriverObservation, ObservationOperation,
@@ -17,7 +17,7 @@ impl LiveRustAstDailyDriver {
     pub fn execute_typed_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: impl FnMut(&str) -> Result<String>,
+        ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         match action {
             TypedTurnAction::ProbeSchema { sql } => {
@@ -45,7 +45,7 @@ impl LiveRustAstDailyDriver {
         &mut self,
         mode: Mode,
         payload: &str,
-        mut ask_callback: impl FnMut(&str) -> Result<String>,
+        mut ask_callback: impl FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         let event_id = self.next_event_id();
         match mode {
@@ -146,9 +146,9 @@ impl LiveRustAstDailyDriver {
                         );
                     }
                 };
-                if matches!(WriteConfirmReply::parse(&user_reply), Ok(WriteConfirmReply::Veto)) {
+                if matches!(&user_reply, SessionInterruptReply::VetoWrite) {
                     self.write_confirm = WriteConfirmState::OperatorVetoed;
-                    let raw_reply = user_reply.trim().to_string();
+                    let raw_reply = "DENIED".to_string();
                     return DriverObservation::ok_ask(
                         event_id,
                         self.ast_version,
@@ -165,6 +165,11 @@ impl LiveRustAstDailyDriver {
                     )
                     .with_operation(op);
                 }
+                let user_reply = match user_reply {
+                    SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text) => text,
+                    SessionInterruptReply::YieldTerminalAsk => return DriverObservation::ok_terminal(event_id, Mode::Ask, self.ast_version, self.fn_versions.clone(), None, self.write_confirm).with_chat_continuation(true),
+                    _ => return DriverObservation::domain_err(event_id, Mode::Ask, self.ast_version, self.fn_versions.clone(), "invalid AST clarification", op, self.write_confirm),
+                };
                 let outcome = if self.is_live_workspace_file {
                     self.session.record_live_user_clarification(question)
                 } else {

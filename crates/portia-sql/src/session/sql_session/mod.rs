@@ -260,7 +260,7 @@ impl LiveSqlSessionDriver {
     pub fn execute_turn_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
     }
@@ -268,7 +268,7 @@ impl LiveSqlSessionDriver {
     pub fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         self.execute_typed_action(action, ask_callback)
     }
@@ -324,7 +324,7 @@ impl EpistemicDomainEnv for LiveSqlSessionDriver {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<String>,
+        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
     ) -> DriverObservation {
         Self::execute_action(self, action, ask_callback)
     }
