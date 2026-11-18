@@ -17,7 +17,7 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    references_sql_identifier, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
     PrimaryKeyValue, ProceduralSqlWorld, ScenarioBranchNode, WarmFollowupKind,
     ScenarioBranchTree,
 };
@@ -205,7 +205,7 @@ pub(super) fn validate_disclosure(
     if node.is_blind_schema() {
         let inv = world.identifier_inventory();
         for tbl in &inv.tables_lower {
-            if low.contains(tbl) || references_sql_identifier(trimmed, tbl) {
+            if low.contains(tbl) {
                 bail!(
                     "blind_schema utterance leaked raw SQL table identifier {tbl:?}: {trimmed:?}"
                 );
@@ -695,10 +695,10 @@ pub fn diagnose_failed_scenario_packet(
                 format!(
                     "  turn {}: mode={} ok={} err={:?} payload={:?}",
                     t.turn_index,
-                    t.mode.as_str(),
-                    t.observation_ok,
+                    t.action.mode().as_str(),
+                    t.action.succeeded(),
                     t.observation_error,
-                    t.payload
+                    t.action.text()
                 )
             })
             .collect::<Vec<_>>()
@@ -718,7 +718,7 @@ pub fn diagnose_failed_scenario_packet(
         pkt.tree_id,
         pkt.node_id,
         pkt.depth,
-        pkt.task_kind,
+        pkt.task_kind.slug(),
         pkt.schema_traits,
         pkt.canonical_intent,
         pkt.user_prompt,

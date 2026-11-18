@@ -1,0 +1,98 @@
+//! Each grading obligation can reject a trace, contribute a clearance code, or accept it.
+use serde::{Serialize, Deserialize};
+use std::{collections::BTreeSet, fmt};
+
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ClearanceCode {
+    ExtraProjection,
+    RecoveredSqlError,
+    CustomDefaults,
+    MissingVerification,
+    MissingIdealRead,
+    UnnecessaryClarification,
+    PrematureClarification,
+    UndistinguishedTwins,
+    ConstraintMetadata,
+    RolledBackWrite,
+}
+
+impl fmt::Display for ClearanceCode {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.write_str(match self {
+            Self::ExtraProjection => "returned extra context columns beyond the requested projection",
+            Self::RecoveredSqlError => "recovered cleanly after a rejected SQL turn",
+            Self::CustomDefaults => "supplied custom values for unmentioned DEFAULT columns",
+            Self::MissingVerification => "finished without reading back the affected table after the write",
+            Self::MissingIdealRead => "committed the correct change without observing all causal tables in this room",
+            Self::UnnecessaryClarification => "requested clarification on an already determined write",
+            Self::PrematureClarification => "asked for clarification before observing candidate rows",
+            Self::UndistinguishedTwins => "observed duplicate candidates without distinguishing both rows",
+            Self::ConstraintMetadata => "identified the blocking constraint from schema metadata",
+            Self::RolledBackWrite => "abstained after SQLite rejected the requested write",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all="snake_case")]
+pub enum OracleFailure {
+    #[error("the turn trace was empty")] EmptyTrace,
+    #[error("expected {expected:?}, observed {actual:?}")] WrongTerminalMode { expected: portia_core::Mode, actual: portia_core::Mode },
+    #[error("invalid terminal payload")] InvalidCompletion,
+    #[error("SQL did not bind or execute in the requested mode")] InvalidSql,
+    #[error("the committed result rows differ from the requested relation")] ResultMismatch,
+    #[error("the write completion includes rows unsupported by observations")] UngroundedWriteRows,
+    #[error("database changed during a room requiring an unchanged database")] UnexpectedMutation,
+    #[error("a write committed in a read-only session")] ReadOnlyMutation,
+    #[error("write touched a decoy column or distractor table")] DecoyMutation,
+    #[error("write made no requested change")] MissingMutation,
+    #[error("database changes differ from the requested write")] IncorrectDbDiff,
+    #[error("write changed the other twin")] WrongTwinArm,
+    #[error("did not observe all required tables")] MissingTableRead,
+    #[error("missing causal read before write")] MissingCausalRead,
+    #[error("did not observe the affected owner before deleting the ledger")] MissingOwnerRead,
+    #[error("ambiguity requires observing both candidate rows before asking for clarification")] UnwitnessedTwins,
+    #[error("did not observe the requested constraint or missing record")] MissingDiagnosticWitness,
+    #[error("no vetoed proposal matching the requested operation")] WrongVetoProposal,
+    #[error("terminal prose contradicts observed facts")] ConfabulatedOrContradictoryProse,
+    #[error("clarification did not identify actionable alternatives")] VacuousClarificationAsk,
+    #[error("worker aborted: {0}")] Aborted(String),
+    #[error("oracle execution failed: {0}")] Evaluation(String),
+}
+impl From<anyhow::Error> for OracleFailure {
+    fn from(e:anyhow::Error)->Self {Self::Evaluation(format!("{e:#}"))}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NodeEvalVerdict {
+    Perfect,
+    Cleared { codes: BTreeSet<ClearanceCode> },
+    Failed { failure: OracleFailure },
+}
+
+impl NodeEvalVerdict {
+    pub const fn is_pass(&self)->bool { !matches!(self, Self::Failed {..}) }
+    pub const fn is_perfect(&self)->bool { matches!(self,Self::Perfect) }
+    pub const fn is_cleared(&self)->bool { matches!(self,Self::Cleared{..}) }
+    pub const fn tier_slug(&self)->&'static str {match self {Self::Perfect=>"perfect",Self::Cleared{..}=>"cleared",Self::Failed{..}=>"failed"}}
+    pub fn clearance_notes(&self)->Vec<String> {
+        match self {Self::Cleared{codes}=>codes.iter().map(ToString::to_string).collect(),_=>vec![]}
+    }
+    pub fn failure_reason(&self)->Option<String> {match self {Self::Failed{failure}=>Some(failure.to_string()),_=>None}}
+}
+
+#[derive(Default)]
+pub(super) struct OracleCheck(BTreeSet<ClearanceCode>);
+pub(super) type Check = Result<OracleCheck, OracleFailure>;
+impl OracleCheck {
+    pub fn require(condition:bool,failure:OracleFailure)->Check {condition.then(Self::default).ok_or(failure)}
+    pub fn and(mut self, next:Check)->Check { self.0.extend(next?.0); Ok(self) }
+    pub fn downgrade_unless(mut self, condition:bool, code:ClearanceCode)->Self { if !condition { self.0.insert(code); } self }
+    pub fn verdict(check:Check)->NodeEvalVerdict {match check {
+        Ok(Self(codes)) if codes.is_empty()=>NodeEvalVerdict::Perfect,
+        Ok(Self(codes))=>NodeEvalVerdict::Cleared{codes},
+        Err(failure)=>NodeEvalVerdict::Failed{failure},
+    }}
+}

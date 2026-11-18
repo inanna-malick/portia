@@ -319,7 +319,7 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
 fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to_end() {
     use crate::{
         load_scenario_bank_json, parse_nursery_act_filter, NurseryActFilter,
-        ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V2,
+        ProceduralTreeSweepReport, NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
     use portia_nursery::procedural_sql::WorldPartition;
 
@@ -360,7 +360,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     crate::execute_lab_command(save_eval_cli.command).expect("save verified 220-node eval bank");
 
     let eval_bank = load_scenario_bank_json(&eval_bank_path).expect("load eval bank");
-    assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V2);
+    assert_eq!(eval_bank.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3);
     assert_eq!(eval_bank.partition, WorldPartition::HeldOutEval);
     assert_eq!(eval_bank.trees.len(), 36);
     let total_eval_nodes: usize = eval_bank.trees.iter().map(|t| t.nodes.len()).sum();
@@ -399,7 +399,7 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
         .episodes
         .iter()
         .flat_map(|ep| &ep.nodes)
-        .all(|n| !n.act.is_empty() && !n.schema_archetype.is_empty() && !n.persona.is_empty()));
+        .all(|n| !n.act.slug().is_empty() && !n.schema_archetype.slug().is_empty() && !n.persona.slug().is_empty()));
 
     let md = std::fs::read_to_string(&eval_md_path).unwrap();
     assert!(md.contains("Early Game (`early_game`)"));

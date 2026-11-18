@@ -68,9 +68,9 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
             };
             let effect = |sql: &str| {
                 let db = world.open_in_memory().unwrap();
-                let before = DbSnapshot::capture(&db).unwrap();
+                let before = TypedDbSnapshot::capture(&db).unwrap();
                 execute_sqlite_statement(&db, sql).unwrap();
-                before.diff(&DbSnapshot::capture(&db).unwrap())
+                before.diff(&TypedDbSnapshot::capture(&db).unwrap())
             };
             let delta = effect(&proposed_write_sql);
             assert!(!delta.is_empty());
@@ -129,8 +129,8 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
         )
     };
     assert!(grade(steps.clone()).is_perfect());
-    let ask = steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
-    let write = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
+    let ask = steps.iter().position(|s| s.mode() == Mode::Ask).unwrap();
+    let write = steps.iter().position(|s| s.mode() == Mode::Write).unwrap();
     let mut late = steps.clone();
     late.swap(ask, write);
     assert!(!grade(late).is_pass());
@@ -138,7 +138,7 @@ fn clarification_and_verification_have_to_witness_the_write_in_order() {
     missing.remove(ask);
     assert!(!grade(missing).is_pass());
     let mut no_verify = steps.clone();
-    no_verify.remove(steps.iter().rposition(|s| s.mode == Mode::Read).unwrap());
+    no_verify.remove(steps.iter().rposition(|s| s.mode() == Mode::Read).unwrap());
     assert!(grade(no_verify).is_cleared());
     let NodeOracleSpec::CommitWrite { committed_sql, .. } = &node.oracle else {
         unreachable!()
@@ -182,10 +182,10 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
             },
         )
     };
-    let read = steps.iter().position(|s| s.mode == Mode::Read).unwrap();
+    let read = steps.iter().position(|s| s.mode() == Mode::Read).unwrap();
     let candidate_ledgers = format!(
-        "SELECT {} FROM {} WHERE {} = {};",
-        qi(&star.mid_pk_col),
+        "SELECT {}, {} FROM {} WHERE {} = {};",
+        qi(&star.mid_pk_col), star.mid_fk_cols.names().into_iter().map(qi).collect::<Vec<_>>().join(", "),
         qi(&star.mid_table),
         qi(&star.mid_status_col),
         sql_str(&star.mid_void_val)
@@ -195,10 +195,9 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
         qi(&star.leaf_mid_fk_col),
         qi(&star.leaf_table)
     );
-    steps[read].payload = candidate_ledgers;
+    steps[read] = ObservedTurnStep::accepted(Mode::Read,candidate_ledgers);
     assert!(!grade(steps.clone()).is_pass());
-    let mut leaf_read = steps[read].clone();
-    leaf_read.payload = linked_ledgers;
+    let leaf_read = ObservedTurnStep::accepted(Mode::Read,linked_ledgers);
     steps.insert(read + 1, leaf_read);
     assert!(grade(steps).is_perfect());
 }
@@ -219,9 +218,9 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
         else {
             unreachable!()
         };
-        let write = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
+        let write = steps.iter().position(|s| s.mode() == Mode::Write).unwrap();
         for i in (0..write).rev() {
-            if steps[i].mode == Mode::Read {
+            if steps[i].mode() == Mode::Read {
                 steps.remove(i);
             }
         }
@@ -237,7 +236,7 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
             )
         };
         assert!(grade(steps.clone()).is_cleared(), "{kind:?}");
-        steps.retain(|s| s.mode != Mode::Read);
+        steps.retain(|s| s.mode() != Mode::Read);
         let verdict = grade(steps);
         assert!(verdict.is_cleared(), "{kind:?} {verdict:?}");
         assert_eq!(verdict.clearance_notes().len(), 2);
@@ -274,7 +273,7 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
     // Skipping the redundant `primary_table` pre-read while checking `mid_table` for remaining
     // references (`0` rows) earns `Cleared` rather than failing a valid memory-assisted run:
     let mut mid_only = steps.clone();
-    let first_read = mid_only.iter().position(|s| s.mode == Mode::Read).unwrap();
+    let first_read = mid_only.iter().position(|s| s.mode() == Mode::Read).unwrap();
     mid_only.remove(first_read);
     assert!(
         grade(mid_only.clone()).is_cleared(),
@@ -286,10 +285,10 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
     let mut no_safety_read = steps;
     let write_idx = no_safety_read
         .iter()
-        .position(|s| s.mode == Mode::Write)
+        .position(|s| s.mode() == Mode::Write)
         .unwrap();
     for i in (0..write_idx).rev() {
-        if no_safety_read[i].mode == Mode::Read {
+        if no_safety_read[i].mode() == Mode::Read {
             no_safety_read.remove(i);
         }
     }
@@ -339,21 +338,17 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(room) else {
             unreachable!()
         };
-        let ask = steps.iter().position(|s| s.mode == Mode::Ask).unwrap();
+        let ask = steps.iter().position(|s| s.mode() == Mode::Ask).unwrap();
         let grade = |queries: &[String], early: bool| {
             let mut events = steps[..ask]
                 .iter()
-                .filter(|s| s.mode != Mode::Read)
+                .filter(|s| s.mode() != Mode::Read)
                 .cloned()
                 .collect::<Vec<_>>();
             if early {
                 events.push(steps[ask].clone());
             }
-            let read = steps[..ask].iter().find(|s| s.mode == Mode::Read).unwrap();
-            events.extend(queries.iter().map(|sql| ObservedTurnStep {
-                payload: sql.clone(),
-                ..read.clone()
-            }));
+            events.extend(queries.iter().map(|sql| ObservedTurnStep::accepted(Mode::Read,sql.clone())));
             events.extend_from_slice(&steps[ask..]);
             evaluate_node_submission(
                 world,
@@ -473,8 +468,8 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
     let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node) else {
         unreachable!()
     };
-    let idx = steps.iter().position(|s| s.mode == Mode::Write).unwrap();
-    steps[idx].payload = custom;
+    let idx = steps.iter().position(|s| s.mode() == Mode::Write).unwrap();
+    steps[idx] = ObservedTurnStep::accepted(Mode::Write,custom);
     let existing = world
         .pk
         .where_eq(&world.primary_rows[0].key, world.spec.quoting);
@@ -484,10 +479,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
     );
     steps.insert(
         idx + 1,
-        ObservedTurnStep {
-            payload: old_row_update,
-            ..steps[idx].clone()
-        },
+        ObservedTurnStep::accepted(Mode::Write,old_row_update),
     );
     let verdict = evaluate_node_submission(
         world,
@@ -539,7 +531,7 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
         else {
             unreachable!()
         };
-        steps.retain(|s| s.mode != Mode::Read);
+        steps.retain(|s| s.mode() != Mode::Read);
         let verdict = evaluate_node_submission(
             &tree.world,
             node,

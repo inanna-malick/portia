@@ -6,7 +6,7 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, open_node_effective_pre_state_backend, DbSnapshot, NodeOracleSpec,
+    execute_sqlite_statement, open_node_effective_pre_state_backend, TypedDbSnapshot, NodeOracleSpec,
     ProceduralSqlWorld, ScenarioBranchNode, ScenarioOutcomeStatus, TableDiff, WriteApprovalPolicy,
 };
 use portia_runtime::SessionRunError;
@@ -58,14 +58,10 @@ pub struct AncestorWaveSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForensicTurnRecord {
     pub turn_index: usize,
-    pub mode: Mode,
     pub plan: String,
-    pub payload: String,
-    pub observation_ok: bool,
+    pub action: portia_nursery::procedural_sql::ObservedTurnStep,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_error: Option<String>,
-    pub operator_vetoed: bool,
-    pub operator_revised: bool,
 }
 
 /// Structured mid-turn abort diagnostic (`TokenBudgetExceeded`, `RepeatedTurn`, `BoundaryViolation`,
@@ -91,8 +87,8 @@ pub struct ForensicFailurePacket {
     pub schema_traits: String,
     pub table_count: usize,
     pub columns_per_table: usize,
-    pub language: String,
-    pub task_kind: String,
+    pub language: portia_nursery::procedural_sql::ScenarioLanguage,
+    pub task_kind: portia_nursery::procedural_sql::BranchTaskKind,
     pub read_only: bool,
     pub operator_policy: WriteApprovalPolicy,
     pub replay_command: String,
@@ -236,7 +232,7 @@ pub(super) fn compute_expected_vs_actual_diff(
     pre_sqlite_path: Option<&Path>,
     post_sqlite_path: &Path,
 ) -> Vec<TableDiff> {
-    let Ok(actual_snap) = DbSnapshot::capture_file(post_sqlite_path) else {
+    let Ok(actual_snap) = TypedDbSnapshot::capture_file(post_sqlite_path) else {
         return Vec::new();
     };
     let Ok((ref_conn, _ref_guard)) =
@@ -249,7 +245,7 @@ pub(super) fn compute_expected_vs_actual_diff(
             return Vec::new();
         }
     }
-    let Ok(expected_snap) = DbSnapshot::capture(&ref_conn) else {
+    let Ok(expected_snap) = TypedDbSnapshot::capture(&ref_conn) else {
         return Vec::new();
     };
     expected_snap.diff(&actual_snap).tables

@@ -41,7 +41,7 @@ impl StructuralScores {
     pub(super) fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
         let outcomes: BTreeMap<_, _> = receipts
             .iter()
-            .map(|r| (r.node_id, r.passed && r.unbroken_lineage))
+            .map(|r| (r.node_id, r.verdict.is_pass() && r.lineage.unbroken()))
             .collect();
         for node in &tree.nodes {
             let children = tree.children_of(Some(node.node_id()));
@@ -76,7 +76,7 @@ mod tests {
     use super::*;
     use crate::nursery_cmd::scenario_tree::{
         run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ProceduralTreeRunConfig,
-        NURSERY_SCENARIO_BANK_SCHEMA_V2,
+        NURSERY_SCENARIO_BANK_SCHEMA_V3,
     };
     use portia_nursery::procedural_sql::{build_three_act_eval_portfolio, WorldPartition};
 
@@ -92,7 +92,7 @@ mod tests {
             })
             .unwrap();
         let bank = NurseryScenarioBankJson {
-            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V2.to_string(),
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
             partition: WorldPartition::HeldOutEval,
             seed,
             rewriter_model: None,
@@ -129,7 +129,7 @@ mod tests {
                         .any(|n| opposite_twin_arms(&tree.nodes[parent], n))
             })
             .unwrap();
-        nodes[slot].unbroken_lineage = false;
+        nodes[slot].lineage = super::super::LineageContinuity::CheckpointRescued;
         let mut rescued = StructuralScores::default();
         rescued.record(&tree, &nodes);
         assert_eq!(

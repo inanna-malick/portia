@@ -82,7 +82,7 @@ fn play(
     let log = tmp.path().join("replies.jsonl");
     std::fs::write(&log, "").unwrap();
     let bank = NurseryScenarioBankJson {
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V2.into(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         seed: 7,
         rewriter_model: None,
         partition: WorldPartition::HeldOutEval,
@@ -102,10 +102,10 @@ fn play(
     let nodes = report.episodes.into_iter().next().unwrap().nodes;
     for n in &nodes {
         assert!(
-            n.unbroken_lineage && n.passed,
+            n.lineage.unbroken() && n.verdict.is_pass(),
             "{} {}: {:?} {:?}",
             n.node_id,
-            n.task_kind,
+            n.task_kind.slug(),
             n.failure_reason,
             n.turns
         );
@@ -188,9 +188,9 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         );
         if early {
             assert_ne!(branch_replies.first(), branch_replies.last());
-            assert_eq!(branch.verdict_tier, "cleared");
+            assert_eq!(branch.verdict.tier_slug(), "cleared");
             assert!(branch
-                .clearance_notes
+                .verdict.clearance_notes()
                 .iter()
                 .any(|note| note == "asked for clarification before observing candidate rows"));
         }

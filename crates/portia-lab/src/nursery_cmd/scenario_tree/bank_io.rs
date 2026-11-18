@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Canonical schema tag written into [`NurseryScenarioBankJson::schema_version`].
-pub const NURSERY_SCENARIO_BANK_SCHEMA_V2: &str = "portia-nursery-bank-v2";
+pub const NURSERY_SCENARIO_BANK_SCHEMA_V3: &str = "portia-nursery-bank-v3";
 
 /// Pre-synthesized (and optionally `Luna`-rewritten) SQLite-verified procedural scenario bank
 /// saved via `--save-bank-json` and replayed via `--load-bank-json`.
@@ -205,10 +205,10 @@ pub fn build_act_trees_for_filter(
 /// `evaluate_node_submission` (plus `validate_rewritten_utterance` on rewritten prompts).
 pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<()> {
     ensure!(
-        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V2,
+        bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3,
         "unsupported NurseryScenarioBankJson schema_version {:?} (expected {:?})",
         bank.schema_version,
-        NURSERY_SCENARIO_BANK_SCHEMA_V2
+        NURSERY_SCENARIO_BANK_SCHEMA_V3
     );
     ensure!(
         !bank.trees.is_empty(),
@@ -272,7 +272,7 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
                     "shadow-SQLite self-check failed on tree {} node {nid} ({}): {}",
                     tree.tree_id,
                     node.task_kind.slug(),
-                    verdict.failure_reason().unwrap_or("unknown failure")
+                    verdict.failure_reason().unwrap_or_default()
                 );
             }
         }
@@ -308,9 +308,9 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
     let header: BankHeader<'_> = serde_json::from_str(&raw)
         .with_context(|| format!("invalid scenario bank header in {path:?}"))?;
     ensure!(
-        header.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V2,
+        header.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3,
         "unsupported scenario bank version {:?} in {path:?}; regenerate the bank using {}",
-        header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V2,
+        header.schema_version, NURSERY_SCENARIO_BANK_SCHEMA_V3,
     );
     let bank: NurseryScenarioBankJson = serde_json::from_str(&raw)
         .with_context(|| format!("invalid NurseryScenarioBankJson at {path:?}"))?;
@@ -369,7 +369,7 @@ fn rewrite_trees_into_bank(
         trees = base_trees;
     }
     Ok(NurseryScenarioBankJson {
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V2.to_string(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition,
         seed,
         rewriter_model: rewriter.map(|rw| rw.model_label().to_string()),

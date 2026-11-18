@@ -1,0 +1,164 @@
+use std::{collections::{BTreeMap,BTreeSet},path::Path};
+use anyhow::{bail,Context,Result};
+use portia_core::{SqlScalar,TypedRelation};
+use portia_sql::{DbTarget,LiveSqlxPool,SqlxMultiDbBackend};
+use serde::{Deserialize,Serialize};
+use sqlx::{sqlite::SqlitePool,Column,Executor,Row,TypeInfo,ValueRef};
+
+/// Whole-database sorted row-multiset snapshot of a SQLite instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TypedDbSnapshot {
+    pub tables: BTreeMap<String, TypedRelation>,
+}
+
+/// Per-table row multiset delta between two [`TypedDbSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableDiff {
+    pub table_name: String,
+    pub removed_rows: Vec<Vec<SqlScalar>>,
+    pub added_rows: Vec<Vec<SqlScalar>>,
+}
+
+/// Whole-database delta between two [`TypedDbSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TypedDbDiff {
+    pub tables: Vec<TableDiff>,
+}
+
+impl TypedDbDiff {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let parts: Vec<String> = self
+            .tables
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}(+{}/-{})",
+                    t.table_name,
+                    t.added_rows.len(),
+                    t.removed_rows.len()
+                )
+            })
+            .collect();
+        if parts.is_empty() {
+            "no changes".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+fn sqlite_pool(conn: &SqlxMultiDbBackend) -> Result<&SqlitePool> {
+    match conn.pool() {
+        LiveSqlxPool::Sqlite(pool) => Ok(pool),
+        LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => {
+            bail!("procedural_sql shadow oracle requires SQLite backend")
+        }
+    }
+}
+
+/// Read SQLite storage classes without formatting values for display.
+pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
+    let pool = sqlite_pool(conn)?;
+    let rows = conn.block_on(sqlx::query(sql).fetch_all(pool))?;
+    let names = |cols: &[sqlx::sqlite::SqliteColumn]| cols.iter().map(|c| c.name().to_owned()).collect();
+    let columns = match rows.first() {
+        Some(row) => names(row.columns()),
+        None => names(conn.block_on(pool.describe(sql))?.columns()),
+    };
+    let rows = rows.iter().map(|row| (0..row.len()).map(|idx| {
+        let value = row.try_get_raw(idx)?;
+        if value.is_null() { return Ok(SqlScalar::Null); }
+        Ok(match value.type_info().name() {
+            "INTEGER" | "BOOLEAN" => SqlScalar::Int(row.try_get_unchecked(idx)?),
+            "REAL" => SqlScalar::Real(row.try_get_unchecked::<f64, _>(idx)?.into()),
+            "BLOB" => SqlScalar::Blob(row.try_get_unchecked(idx)?),
+            _ => SqlScalar::Text(row.try_get_unchecked::<String,_>(idx)?),
+        })
+    }).collect::<sqlx::Result<Vec<_>>>()).collect::<sqlx::Result<Vec<_>>>()?;
+    Ok(TypedRelation { columns, rows })
+}
+
+/// Execute a single DML statement on `conn` with `PRAGMA foreign_keys = ON;` enforced.
+pub fn execute_sqlite_statement(conn: &SqlxMultiDbBackend, sql: &str) -> Result<usize> {
+    let pool = sqlite_pool(conn)?;
+    conn.block_on(sqlx::query("PRAGMA foreign_keys = ON;").execute(pool))
+        .context("enable foreign_keys")?;
+    let res = conn
+        .block_on(sqlx::query(sql).execute(pool))
+        .with_context(|| format!("SQLite statement failed on {sql:?}"))?;
+    Ok(res.rows_affected() as usize)
+}
+
+fn multiset_diff(left: &[Vec<SqlScalar>], right: &[Vec<SqlScalar>]) -> Vec<Vec<SqlScalar>> {
+    let mut counts: BTreeMap<&Vec<SqlScalar>, usize> = BTreeMap::new();
+    for row in right {
+        *counts.entry(row).or_insert(0) += 1;
+    }
+    let mut out = Vec::new();
+    for row in left {
+        if let Some(c) = counts.get_mut(row) {
+            if *c > 0 {
+                *c -= 1;
+                continue;
+            }
+        }
+        out.push(row.clone());
+    }
+    out
+}
+
+impl TypedDbSnapshot {
+    pub fn capture(conn: &SqlxMultiDbBackend) -> Result<Self> {
+        let pool = sqlite_pool(conn)?;
+        let names: Vec<String> = conn.block_on(
+            sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+            )
+            .fetch_all(pool),
+        )?;
+        let mut tables = BTreeMap::new();
+        for name in names {
+            let sql = format!("SELECT * FROM {}", crate::procedural_sql::qi(&name));
+            let mut table = query_sqlite_relation(conn, &sql)?;
+            table.rows.sort();
+            tables.insert(name, table);
+        }
+        Ok(Self { tables })
+    }
+
+    pub fn capture_file(path: &Path) -> Result<Self> {
+        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true)
+            .with_context(|| format!("open sqlite snapshot file {path:?}"))?;
+        Self::capture(&conn)
+    }
+
+    #[must_use]
+    pub fn diff(&self, after: &Self) -> TypedDbDiff {
+        let names: BTreeSet<&String> = self.tables.keys().chain(after.tables.keys()).collect();
+        let mut tables = Vec::new();
+        for name in names {
+            let left = self.tables.get(name).map_or(&[][..], |table| table.rows.as_slice());
+            let right = after.tables.get(name).map_or(&[][..], |table| table.rows.as_slice());
+            let removed_rows = multiset_diff(left, right);
+            let added_rows = multiset_diff(right, left);
+            if self.tables.get(name).map(|t| &t.columns) != after.tables.get(name).map(|t| &t.columns)
+                || !removed_rows.is_empty()
+                || !added_rows.is_empty()
+            {
+                tables.push(TableDiff {
+                    table_name: name.clone(),
+                    removed_rows,
+                    added_rows,
+                });
+            }
+        }
+        TypedDbDiff { tables }
+    }
+}
+

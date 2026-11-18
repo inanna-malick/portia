@@ -225,7 +225,7 @@ for line in sys.stdin:
     assert!(!pkt.ddl_sql.is_empty());
     assert!(pkt.replay_command.contains("--only-episode 0 --only-node 0"));
     assert_eq!(pkt.turns.len(), 2);
-    assert_eq!(pkt.turns[0].payload, "SHOW TABLES;");
+    assert_eq!(pkt.turns[0].action.text(), "SHOW TABLES;");
     let abort = pkt
         .abort_diagnostic
         .as_ref()

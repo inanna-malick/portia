@@ -181,7 +181,7 @@ fn build_markov_custom_default_two_room_bank() -> (
             ),
             mk_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                "Inserted record 9001.".to_string(),
+                r#"{"rows": [], "summary": "Inserted record 9001."}"#.to_string(),
             ),
         ],
         flawed_sql_candidates: Vec::new(),
@@ -233,7 +233,7 @@ fn build_markov_custom_default_two_room_bank() -> (
             ),
             mk_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                "Updated metric on record 9001 to 245.".to_string(),
+                r#"{"rows": [], "summary": "Updated metric on record 9001 to 245."}"#.to_string(),
             ),
         ],
         flawed_sql_candidates: Vec::new(),
@@ -250,7 +250,7 @@ fn build_markov_custom_default_two_room_bank() -> (
         nodes: vec![room0, room1],
     };
     let bank = NurseryScenarioBankJson {
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V2.to_string(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition: WorldPartition::HeldOutEval,
         seed: 0x51B6_A4E0,
         rewriter_model: None,
@@ -302,7 +302,7 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
         r.episodes[0]
             .nodes
             .iter()
-            .map(|n| (n.node_id, (n.verdict_tier.clone(), n.unbroken_lineage)))
+            .map(|n| (n.node_id, (n.verdict.tier_slug().to_owned(), n.lineage.unbroken())))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     let expected = grades(&report);
@@ -355,7 +355,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
     // Supply custom `777` on unmentioned DEFAULT column `facet_col` -> Room 1 grades `Cleared`!
     step_playtest_session(&pt_dir, "write", &custom_insert_sql).unwrap();
-    let room0_verdict = step_playtest_session(&pt_dir, "result", "Inserted record 9001.").unwrap();
+    let room0_verdict = step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).unwrap();
     assert!(
         room0_verdict.contains("tier=CLEARED"),
         "expected Cleared on Room 0, got:\n{room0_verdict}"
@@ -369,7 +369,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "write", &child_update_sql).unwrap();
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
     let room1_verdict =
-        step_playtest_session(&pt_dir, "result", "Updated record 9001 to 245.").unwrap();
+        step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Updated record 9001 to 245."}"#).unwrap();
     assert!(
         room1_verdict.contains("tier=PERFECT"),
         "child room poisoned by Cleared parent custom DEFAULT:\n{room1_verdict}"
@@ -398,9 +398,9 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         0,
     )
     .expect("execute room 0");
-    assert!(out0.receipt.passed);
-    assert_eq!(out0.receipt.verdict_tier, "cleared");
-    assert!(out0.receipt.unbroken_lineage);
+    assert!(out0.receipt.verdict.is_pass());
+    assert_eq!(out0.receipt.verdict.tier_slug(), "cleared");
+    assert!(out0.receipt.lineage.unbroken());
 
     let out1 = execute_single_scenario_node(
         tree,
@@ -414,11 +414,11 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     )
     .expect("execute room 1 after Cleared room 0");
     assert!(
-        out1.receipt.passed,
+        out1.receipt.verdict.is_pass(),
         "node_runner child failed after Cleared parent: {:?}",
         out1.receipt.failure_reason
     );
-    assert!(out1.receipt.unbroken_lineage);
+    assert!(out1.receipt.lineage.unbroken());
 
     // A wrong write in Room 1 produces a ForensicFailurePacket whose `table_diff` preserves `777` on
     // `facet_col` in both expected and actual rows (zero phantom diff against static default `0`):
@@ -435,12 +435,12 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         0,
     )
     .expect("execute wrong room 1");
-    assert!(!bad_out1.receipt.passed);
+    assert!(!bad_out1.receipt.verdict.is_pass());
     let pkt = bad_out1.failure_packet.expect("forensic packet");
     assert_eq!(pkt.table_diff.len(), 1);
     assert!(
-        pkt.table_diff[0].removed_rows[0].contains(&"777".to_string())
-            && pkt.table_diff[0].added_rows[0].contains(&"777".to_string()),
+        pkt.table_diff[0].removed_rows[0].contains(&portia_core::SqlScalar::Int(777))
+            && pkt.table_diff[0].added_rows[0].contains(&portia_core::SqlScalar::Int(777)),
         "forensic table_diff must use inherited Markov pre-state (facet {facet_col}=777): {:?}",
         pkt.table_diff
     );
@@ -545,7 +545,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
     );
 
     let final_out =
-        step_playtest_session(&pt_dir, "result", "Updated the clarified record to 333.").unwrap();
+        step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Updated the clarified record to 333."}"#).unwrap();
     assert!(
         final_out.contains("tier=CLEARED")
             && final_out.contains("asked for clarification before observing candidate rows"),
@@ -609,7 +609,7 @@ fn chitchat_warm_wire_checkpoint_lineage_rescue_and_unbroken_survival_metrics() 
                 mode: Mode::Result,
                 harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
                 driver_effect: StepDriverEffect::Execute { ask_reply: None },
-                payload: "Listed requested rows.".to_string(),
+                payload: r#"{"rows": [], "summary": "Listed requested rows."}"#.to_string(),
             },
         ];
     }
@@ -628,7 +628,7 @@ r1_steps = [
     [(1, " PROBE]", [1, 60]), (2, "Check tables.\n", [2, 198]), (3, "SHOW TABLES;\n</sql>", [3, 522])],
     [(1, " PROBE]", [1, 60]), (2, "Describe table.\n", [2, 198]), (3, 'DESCRIBE "{tbl}";\n</sql>', [3, 522])],
     [(1, " READ]", [1, 60]), (2, "Read rows.\n", [2, 198]), (3, {read_sql:?} + "\n</sql>", [3, 522])],
-    [(1, " RESULT]", [1, 60]), (2, "Summarize.\n", [2, 198]), (3, "Listed requested rows.\n</to_user>", [3, 522])],
+    [(1, " RESULT]", [1, 60]), (2, "Summarize.\n", [2, 198]), (3, '{{"rows":[],"summary":"Listed requested rows."}}\n</result>' , [3, 522])],
 ]
 for line in sys.stdin:
     if not line.strip(): continue
@@ -699,7 +699,7 @@ r1_pass = [
     [(1, " READ]", [1, 60]), (2, "Read row 9001.\n", [2, 198]), (3, {rescue_read_sql:?} + "\n</sql>", [3, 522])],
     [(1, " WRITE]", [1, 60]), (2, "Update row 9001.\n", [2, 198]), (3, {rescue_update_sql:?} + "\n</sql>", [3, 522])],
     [(1, " READ]", [1, 60]), (2, "Verify row 9001.\n", [2, 198]), (3, {rescue_read_sql:?} + "\n</sql>", [3, 522])],
-    [(1, " RESULT]", [1, 60]), (2, "Report update.\n", [2, 198]), (3, "Updated record 9001 to 245.\n</to_user>", [3, 522])],
+    [(1, " RESULT]", [1, 60]), (2, "Report update.\n", [2, 198]), (3, '{{"rows":[],"summary":"Updated record 9001 to 245."}}\n</result>' , [3, 522])],
 ]
 for line in sys.stdin:
     if not line.strip(): continue
@@ -743,14 +743,14 @@ for line in sys.stdin:
     assert!(
         logged_rescue.contains("Insert record 9001")
             && logged_rescue.contains("9001")
-            && logged_rescue.contains("Inserted record 9001."),
+            && logged_rescue.contains(r#"{"rows": [], "summary": "Inserted record 9001."}"#),
         "checkpoint rescue must prefill ancestor reference wire into worker: {logged_rescue}"
     );
 
     // Room 0 failed (`unbroken_lineage = true`), Room 1 passed via rescue (`unbroken_lineage = false`):
     let nodes = &rescue_rep.episodes[0].nodes;
-    assert!(!nodes[0].passed && nodes[0].unbroken_lineage);
-    assert!(nodes[1].passed && !nodes[1].unbroken_lineage);
+    assert!(!nodes[0].verdict.is_pass() && nodes[0].lineage.unbroken());
+    assert!(nodes[1].verdict.is_pass() && !nodes[1].lineage.unbroken());
     assert_eq!(rescue_rep.overall.nodes, 2);
     assert_eq!(rescue_rep.overall.passed, 1);
     assert_eq!(rescue_rep.overall.unbroken_passed, 0);

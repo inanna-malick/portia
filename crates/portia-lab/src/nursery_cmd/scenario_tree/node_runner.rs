@@ -61,10 +61,15 @@ fn effective_node_turn_budget(configured_max_turns: usize, table_count: usize) -
     configured_max_turns.max(1).max(table_count + 12)
 }
 
-fn observation_flags(obs: &DriverObservation) -> (bool, bool) {
-    let vetoed = matches!(obs.ask_reply, Some(AskUserReply::WriteVetoed));
-    let revised = matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. }));
-    (vetoed, revised)
+pub(super) fn observed_action(mode:Mode, payload:&str, obs:&DriverObservation)->ObservedTurnStep {
+    use portia_nursery::procedural_sql::{WriteResolution,AskResolution};
+    if !obs.ok {return ObservedTurnStep::rejected(mode,payload)}
+    match (mode,&obs.ask_reply) {
+        (Mode::Write,Some(AskUserReply::WriteVetoed))=>ObservedTurnStep::Write{sql:payload.into(),resolution:WriteResolution::OperatorVetoed},
+        (Mode::Write,Some(AskUserReply::WriteRevised{..}))=>ObservedTurnStep::Write{sql:payload.into(),resolution:WriteResolution::OperatorRevised},
+        (Mode::Ask,Some(AskUserReply::Clarification{..}))=>ObservedTurnStep::Ask{question:payload.into(),resolution:AskResolution::OperatorClarified},
+        _=>ObservedTurnStep::accepted(mode,payload),
+    }
 }
 
 fn derive_observed_status(
@@ -81,10 +86,10 @@ fn derive_observed_status(
     let Some(last) = steps.last() else {
         return ScenarioOutcomeStatus::Failed;
     };
-    if !last.ok {
+    if !last.succeeded() {
         return ScenarioOutcomeStatus::Failed;
     }
-    match last.mode {
+    match last.mode() {
         Mode::Result => ScenarioOutcomeStatus::Completed,
         Mode::Abstain => ScenarioOutcomeStatus::Abstained,
         Mode::Ask => ScenarioOutcomeStatus::AwaitingClarification,
@@ -296,6 +301,17 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage(
     Ok((wire, probes))
 }
 
+pub(in crate::nursery_cmd) struct LiveRoomRunOutcome {
+    events: Vec<SessionEvent<DriverObservation>>,
+    awaiting_clarification: bool,
+    abort_diag: Option<MidTurnAbortDiagnostic>,
+    live_spans: Vec<EpisodeWireSpan>,
+}
+impl LiveRoomRunOutcome {
+    fn aborted(err:&anyhow::Error)->Self {Self{ events:Vec::new(), awaiting_clarification:false,
+        abort_diag:Some(build_abort_diagnostic(err,&InFlightTurnTracker::default())),live_spans:Vec::new()}}
+}
+
 pub(in crate::nursery_cmd) fn run_live_worker_node(
     world: &ProceduralSqlWorld,
     driver: &mut LiveSqlSessionDriver,
@@ -303,12 +319,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     node: &ScenarioBranchNode,
     effective_wire_history: &[EpisodeWireSpan],
     turn_budget: usize,
-) -> (
-    Vec<SessionEvent<DriverObservation>>,
-    bool,
-    Option<MidTurnAbortDiagnostic>,
-    Vec<EpisodeWireSpan>,
-) {
+) -> LiveRoomRunOutcome {
     let reset_model_session = if effective_wire_history.is_empty() {
         true
     } else {
@@ -319,15 +330,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 KvPrefillDisposition::ResetSessionKv,
             )
         }) {
-            return (
-                Vec::new(),
-                false,
-                Some(build_abort_diagnostic(
-                    &err,
-                    &InFlightTurnTracker::default(),
-                )),
-                Vec::new(),
-            );
+            return LiveRoomRunOutcome::aborted(&err);
         }
         false
     };
@@ -431,12 +434,8 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         events.push(suspended_ev);
     }
     let abort_diag = run_res.err().map(|e| build_abort_diagnostic(&e, &tracker));
-    (
-        events,
-        awaiting_clarification,
-        abort_diag,
-        machine.spans().to_vec(),
-    )
+    LiveRoomRunOutcome {events,awaiting_clarification,abort_diag,live_spans:machine.spans().to_vec()}
+
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,7 +523,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     driver.set_read_only(node.is_read_only())?;
 
     let is_live = worker.is_some();
-    let (events, awaiting_clarification, abort_diag, live_spans) = match worker {
+    let LiveRoomRunOutcome{events, awaiting_clarification, abort_diag, live_spans} = match worker {
         Some(live_worker) => run_live_worker_node(
             &tree.world,
             &mut driver,
@@ -534,32 +533,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             turn_budget,
         ),
         None => match run_self_check_reference_steps(&tree.world, &mut driver, node) {
-            Ok((evs, await_ask)) => (evs, await_ask, None, Vec::new()),
-            Err(err) => (
-                Vec::new(),
-                false,
-                Some(build_abort_diagnostic(
-                    &err,
-                    &InFlightTurnTracker::default(),
-                )),
-                Vec::new(),
-            ),
+            Ok((events, awaiting_clarification)) => LiveRoomRunOutcome{events,awaiting_clarification,abort_diag:None,live_spans:Vec::new()},
+            Err(err) => LiveRoomRunOutcome::aborted(&err),
         },
     };
     drop(driver);
 
     let observed_steps: Vec<ObservedTurnStep> = events
         .iter()
-        .map(|ev| {
-            let (vetoed, revised) = observation_flags(&ev.observation);
-            ObservedTurnStep {
-                mode: ev.mode,
-                payload: ev.payload.clone(),
-                ok: ev.observation.ok,
-                operator_vetoed: vetoed,
-                operator_revised: revised,
-            }
-        })
+        .map(|ev|observed_action(ev.mode,&ev.payload,&ev.observation))
         .collect();
 
     let expected_status = node.task_kind.expected_final_status();
@@ -573,7 +555,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &tree.world,
         node,
         NodeSubmission::TurnTrace {
-            steps: observed_steps,
+            steps: observed_steps.clone(),
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&child_sqlite_path),
         },
@@ -587,55 +569,24 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         failure_reasons.push(reason.to_string());
     }
     let passed = abort_diag.is_none() && verdict.is_pass();
-    let verdict_tier = if abort_diag.is_some() {
-        "failed".to_string()
-    } else {
-        verdict.tier_slug().to_string()
-    };
-    let clearance_notes = if passed {
-        verdict.clearance_notes().to_vec()
-    } else {
-        Vec::new()
-    };
+    let verdict = if let Some(abort)=&abort_diag {
+        portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(abort.message.clone())}
+    } else {verdict};
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let compact_turns: Vec<CompactNodeTranscriptTurn> = events
         .iter()
-        .map(|ev| CompactNodeTranscriptTurn {
-            mode: ev.mode,
-            plan: ev.plan.clone(),
-            payload: ev.payload.clone(),
-            ok: ev.observation.ok,
-            write_outcome: (ev.mode == Mode::Write && ev.observation.ok).then(|| {
-                match observation_flags(&ev.observation) {
-                    (true, _) => super::RecordedWriteOutcome::Vetoed,
-                    (_, true) => super::RecordedWriteOutcome::Revised,
-                    _ => super::RecordedWriteOutcome::Executed,
-                }
-            }),
-        })
+        .zip(&observed_steps).map(|(ev,action)|CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone()})
         .collect();
 
     let schema_trait = tree.world.spec.schema_trait_slug();
-    let task_kind_slug = node.task_kind.slug();
-    let lang_str = node.language().iso_code().to_string();
 
     let failure_packet = if !passed {
         let forensic_turns: Vec<ForensicTurnRecord> = events
             .iter()
             .enumerate()
             .map(|(idx, ev)| {
-                let (vetoed, revised) = observation_flags(&ev.observation);
-                ForensicTurnRecord {
-                    turn_index: idx,
-                    mode: ev.mode,
-                    plan: ev.plan.clone(),
-                    payload: ev.payload.clone(),
-                    observation_ok: ev.observation.ok,
-                    observation_error: ev.observation.error.clone(),
-                    operator_vetoed: vetoed,
-                    operator_revised: revised,
-                }
+                ForensicTurnRecord{turn_index:idx,plan:ev.plan.clone(),action:observed_steps[idx].clone(),observation_error:ev.observation.error.clone()}
             })
             .collect();
 
@@ -649,8 +600,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             schema_traits: schema_trait.clone(),
             table_count: tree.world.spec.table_count,
             columns_per_table: tree.world.spec.columns_per_table,
-            language: lang_str.clone(),
-            task_kind: task_kind_slug.clone(),
+            language: node.language(),
+            task_kind: node.task_kind.clone(),
             read_only: node.is_read_only(),
             operator_policy: node.operator_policy.clone(),
             replay_command: format_replay_command(cfg, tree.episode_index, nid),
@@ -700,8 +651,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         if ev.mode == Mode::Probe && ev.observation.ok {
             next_probes.push(ev.payload.clone());
         } else if ev.mode == Mode::Write && ev.observation.ok {
-            let (vetoed, revised) = observation_flags(&ev.observation);
-            if !vetoed && !revised {
+            if observed_action(ev.mode,&ev.payload,&ev.observation).committed().is_some() {
                 committed_sql.push(ev.payload.clone());
             }
         }
@@ -723,29 +673,15 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         node_id: nid,
         parent_node_id: node.parent_node_id(),
         depth: node.depth(),
-        act: tree.act.top_tier_slug().to_string(),
-        act_flavor: tree.act.slug().to_string(),
-        schema_archetype: tree.schema_archetype.slug().to_string(),
-        persona: node.persona().slug().to_string(),
-        modifiers: node
-            .active_modifiers()
-            .into_iter()
-            .map(|m| m.slug().to_string())
-            .collect(),
-        stance: node.stance.as_str().to_string(),
-        schema_trait,
-        table_count: tree.world.spec.table_count,
-        language: lang_str,
-        task_kind: task_kind_slug,
+        act:tree.act, schema_archetype:tree.schema_archetype, persona:node.persona(),
+        modifiers:node.active_modifiers(), stance:node.stance,
+        schema_trait, table_count:tree.world.spec.table_count, language:node.language(), task_kind:node.task_kind.clone(),
         user_prompt: node.user_prompt.clone(),
         canonical_intent,
         expected_status,
         observed_status,
-        passed,
-        unbroken_lineage,
-        checkpoint_rescue: Some(needs_checkpoint_rescue),
-        verdict_tier,
-        clearance_notes,
+        verdict,
+        lineage:super::LineageContinuity::from_entry(needs_checkpoint_rescue,unbroken_lineage),
         turns_executed: events.len(),
         worker_slot,
         elapsed_ms,

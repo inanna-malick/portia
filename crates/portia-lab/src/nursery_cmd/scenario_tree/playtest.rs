@@ -17,7 +17,7 @@ use portia_nursery::procedural_sql::{
 };
 use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{
-    format_observation_wire_chunk, AskUserReply, DriverObservation, LiveSqlSessionDriver,
+    format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,9 +34,7 @@ const PLAYTEST_PRE_SQLITE_FILENAME: &str = "active_room_pre.sqlite";
 struct RecordedPlaytestTurn {
     mode: Mode,
     payload: String,
-    ok: bool,
-    operator_vetoed: bool,
-    operator_revised: bool,
+    action: ObservedTurnStep,
     reply_fed: String,
 }
 
@@ -387,14 +385,10 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         }
     };
 
-    let vetoed = matches!(obs.ask_reply, Some(AskUserReply::WriteVetoed));
-    let revised = matches!(obs.ask_reply, Some(AskUserReply::WriteRevised { .. }));
     state.room_turns.push(RecordedPlaytestTurn {
         mode,
-        payload: payload.to_string(),
-        ok: obs.ok,
-        operator_vetoed: vetoed,
-        operator_revised: revised,
+        payload: payload.to_owned(),
+        action: super::node_runner::observed_action(mode,payload,&obs),
         reply_fed,
     });
 
@@ -416,13 +410,7 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
     let observed_steps: Vec<ObservedTurnStep> = state
         .room_turns
         .iter()
-        .map(|t| ObservedTurnStep {
-            mode: t.mode,
-            payload: t.payload.clone(),
-            ok: t.ok,
-            operator_vetoed: t.operator_vetoed,
-            operator_revised: t.operator_revised,
-        })
+        .map(|t|t.action.clone())
         .collect();
     let verdict = evaluate_node_submission(
         &state.tree.world,
@@ -446,7 +434,7 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
 
     if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
         for t in &state.room_turns {
-            if t.mode == Mode::Probe && t.ok {
+            if t.mode == Mode::Probe && t.action.succeeded() {
                 state.ancestor_probes.push(t.payload.trim().to_string());
             }
         }

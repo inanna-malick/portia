@@ -1,79 +1,22 @@
 //! Regrade the SQLite states and checkpoints used during the recorded run.
 use super::{
-    ForensicFailurePacket, NurseryScenarioBankJson, RecordedWriteOutcome, ScenarioNodeReceipt,
+    NurseryScenarioBankJson,
 };
 use anyhow::{bail, ensure, Context, Result};
-use portia_core::Mode;
+
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
-    NodeSubmission, ObservedTurnStep, ScenarioBranchTree, WriteApprovalPolicy,
+    NodeSubmission, ObservedTurnStep, ScenarioBranchTree,
 };
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-fn observed_steps(
-    receipt: &ScenarioNodeReceipt,
-    policy: &WriteApprovalPolicy,
-    packet: Option<&ForensicFailurePacket>,
-) -> Result<Vec<ObservedTurnStep>> {
-    if let Some(packet) = packet {
-        return Ok(packet
-            .turns
-            .iter()
-            .map(|t| ObservedTurnStep {
-                mode: t.mode,
-                payload: t.payload.clone(),
-                ok: t.observation_ok,
-                operator_vetoed: t.operator_vetoed,
-                operator_revised: t.operator_revised,
-            })
-            .collect());
-    }
-    let mut revision_seen = false;
-    let mut failed_write_seen = false;
-    receipt
-        .turns
-        .iter()
-        .map(|t| {
-            let outcome = if t.mode == Mode::Write && t.ok {
-                Some(match t.write_outcome {
-                    Some(recorded) => recorded,
-                    None => match policy {
-                        WriteApprovalPolicy::Approve => RecordedWriteOutcome::Executed,
-                        WriteApprovalPolicy::Veto => RecordedWriteOutcome::Vetoed,
-                        WriteApprovalPolicy::Revise { .. } if revision_seen => {
-                            RecordedWriteOutcome::Executed
-                        }
-                        WriteApprovalPolicy::Revise { .. } if !failed_write_seen => {
-                            RecordedWriteOutcome::Revised
-                        }
-                        WriteApprovalPolicy::Revise { .. } => bail!(
-                            "legacy receipt lacks confirmation evidence after a rejected write"
-                        ),
-                    },
-                })
-            } else {
-                None
-            };
-            failed_write_seen |= t.mode == Mode::Write && !t.ok;
-            revision_seen |= outcome == Some(RecordedWriteOutcome::Revised);
-            Ok(ObservedTurnStep {
-                mode: t.mode,
-                payload: t.payload.clone(),
-                ok: t.ok,
-                operator_vetoed: outcome == Some(RecordedWriteOutcome::Vetoed),
-                operator_revised: outcome == Some(RecordedWriteOutcome::Revised),
-            })
-        })
-        .collect()
-}
-
 fn apply_commits(pre: &Path, post: PathBuf, steps: &[ObservedTurnStep]) -> Result<PathBuf> {
-    use sqlparser::{ast::Statement, dialect::SQLiteDialect, parser::Parser};
+    use portia_sql::{bind_sql_for_dialect,BoundSqlStatement};
     let mut writes = steps
         .iter()
-        .filter(|t| t.mode == Mode::Write && t.ok && !t.operator_vetoed && !t.operator_revised)
+        .filter_map(ObservedTurnStep::committed)
         .peekable();
     if writes.peek().is_none() {
         return Ok(pre.to_owned());
@@ -81,12 +24,11 @@ fn apply_commits(pre: &Path, post: PathBuf, steps: &[ObservedTurnStep]) -> Resul
     std::fs::copy(pre, &post)?;
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(post.clone()))?;
     for turn in writes {
-        let sql = portia_sql::session::strip_markdown_code_fence(&turn.payload);
-        let parsed = Parser::parse_sql(&SQLiteDialect {}, sql)?;
+        let sql = portia_sql::session::strip_markdown_code_fence(turn);
+        let parsed = bind_sql_for_dialect(sql,db.dialect(),None)?;
         ensure!(
             matches!(
-                parsed.as_slice(),
-                [Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)]
+                parsed, BoundSqlStatement::Write(_)
             ),
             "recorded write must contain a single DML statement"
         );
@@ -133,11 +75,6 @@ pub fn regrade_report_with_bank(
         let mut passed_by_nid: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
         let scratch = tempfile::tempdir()?;
         let mut snapshots = BTreeMap::<usize, PathBuf>::new();
-        let originally_passed: BTreeMap<_, _> = ep
-            .nodes
-            .iter()
-            .map(|r| (r.node_id, (r.passed, r.unbroken_lineage)))
-            .collect();
         let mut ordered: Vec<_> = ep.nodes.iter_mut().collect();
         ordered.sort_by_key(|r| r.depth);
         for rec in ordered {
@@ -148,36 +85,9 @@ pub fn regrade_report_with_bank(
             let had_abort = existing_pkt.is_some_and(|p| p.abort_diagnostic.is_some());
 
             let coordinate = || format!("tree {} node {}", tree.tree_id, node.node_id());
-            let steps = observed_steps(rec, &node.operator_policy, existing_pkt)
-                .with_context(coordinate)?;
-            // Keep recovered confirmation evidence if a formerly failing room loses its
-            // forensic packet after this regrade.
-            if rec.turns.len() == steps.len() {
-                for (turn, observed) in rec.turns.iter_mut().zip(&steps) {
-                    if observed.mode == Mode::Write && observed.ok {
-                        turn.write_outcome = Some(if observed.operator_vetoed {
-                            RecordedWriteOutcome::Vetoed
-                        } else if observed.operator_revised {
-                            RecordedWriteOutcome::Revised
-                        } else {
-                            RecordedWriteOutcome::Executed
-                        });
-                    }
-                }
-            }
+            let steps:Vec<_> = rec.turns.iter().map(|turn|turn.action.clone()).collect();
             let parent = node.parent_node_id();
-            let rescue = match (rec.checkpoint_rescue, parent) {
-                (Some(recorded), _) => recorded,
-                (None, None) => false,
-                (None, Some(id)) => {
-                    let (passed, parent_unbroken) =
-                        originally_passed.get(&id).with_context(|| {
-                            format!("{} lacks historical parent {id}", coordinate())
-                        })?;
-                    !passed || (*parent_unbroken && !rec.unbroken_lineage)
-                }
-            };
-            rec.checkpoint_rescue = Some(rescue);
+            let rescue=rec.lineage==super::LineageContinuity::CheckpointRescued;
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => snapshots.get(&id).cloned().with_context(|| {
                     format!("{} lacks inherited SQLite snapshot from {id}", coordinate())
@@ -220,17 +130,9 @@ pub fn regrade_report_with_bank(
             }
             let passed = !had_abort && verdict.is_pass();
             let is_perfect = !had_abort && verdict.is_perfect();
-            rec.passed = passed;
-            rec.verdict_tier = if had_abort {
-                "failed".to_string()
-            } else {
-                verdict.tier_slug().to_string()
-            };
-            rec.clearance_notes = if passed {
-                verdict.clearance_notes().to_vec()
-            } else {
-                Vec::new()
-            };
+            rec.verdict=if let Some(ab)=existing_pkt.and_then(|p|p.abort_diagnostic.as_ref()) {
+                portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(ab.message.clone())}
+            } else {verdict};
             rec.failure_reason = (!reasons.is_empty()).then(|| reasons.join(" | "));
             if !passed {
                 if let Some(mut pkt) = existing_pkt.cloned() {
@@ -244,39 +146,39 @@ pub fn regrade_report_with_bank(
         let rescued: std::collections::BTreeSet<_> = ep
             .nodes
             .iter()
-            .filter(|r| r.checkpoint_rescue == Some(true))
+            .filter(|r| r.lineage==super::LineageContinuity::CheckpointRescued)
             .map(|r| r.node_id)
             .collect();
         for rec in &mut ep.nodes {
             let (passed, is_perfect) = passed_by_nid
                 .get(&rec.node_id)
                 .copied()
-                .unwrap_or((rec.passed, false));
+                .unwrap_or((rec.verdict.is_pass(), false));
             let lineage = tree.lineage_to(rec.node_id);
             let ancestors_passed = lineage[..lineage.len().saturating_sub(1)]
                 .iter()
                 .all(|anc| passed_by_nid.get(&anc.node_id()).is_some_and(|(ok, _)| *ok));
             let unbroken =
                 ancestors_passed && lineage.iter().all(|n| !rescued.contains(&n.node_id()));
-            rec.unbroken_lineage = unbroken;
+            rec.lineage=super::LineageContinuity::from_entry(rescued.contains(&rec.node_id),unbroken);
 
             ep_passed += usize::from(passed);
             overall.record_outcome(passed, is_perfect, unbroken);
-            if !rec.act.is_empty() {
+            {
                 by_act
-                    .entry(rec.act.clone())
+                    .entry(rec.act.top_tier_slug().into())
                     .or_default()
                     .record_outcome(passed, is_perfect, unbroken);
             }
-            if !rec.act_flavor.is_empty() {
+            {
                 by_act_flavor
-                    .entry(rec.act_flavor.clone())
+                    .entry(rec.act.slug().into())
                     .or_default()
                     .record_outcome(passed, is_perfect, unbroken);
             }
-            if !rec.schema_archetype.is_empty() {
+            {
                 by_archetype
-                    .entry(rec.schema_archetype.clone())
+                    .entry(rec.schema_archetype.slug().into())
                     .or_default()
                     .record_outcome(passed, is_perfect, unbroken);
             }
@@ -285,11 +187,11 @@ pub fn regrade_report_with_bank(
                 .or_default()
                 .record_outcome(passed, is_perfect, unbroken);
             by_task_kind
-                .entry(rec.task_kind.clone())
+                .entry(rec.task_kind.slug())
                 .or_default()
                 .record_outcome(passed, is_perfect, unbroken);
             by_language
-                .entry(rec.language.clone())
+                .entry(rec.language.iso_code().into())
                 .or_default()
                 .record_outcome(passed, is_perfect, unbroken);
             by_depth

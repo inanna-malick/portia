@@ -310,7 +310,7 @@ pub fn run_procedural_nursery_tree_sweep(
                 let mut depth_total = 0usize;
                 for (t_pos, outcome) in level_outcomes {
                     let nid = outcome.receipt.node_id;
-                    let ok = outcome.receipt.passed;
+                    let ok = outcome.receipt.verdict.is_pass();
                     depth_total += 1;
                     depth_pass += usize::from(ok);
                     if let Some(pkt) = outcome.failure_packet {
@@ -385,45 +385,43 @@ pub fn run_procedural_nursery_tree_sweep(
         let tree = entry.tree;
         let mut ep_passed = 0usize;
         for rec in &node_receipts {
-            let is_perfect = rec.passed
-                && (rec.verdict_tier == "perfect"
-                    || (rec.verdict_tier.is_empty() && rec.clearance_notes.is_empty()));
-            ep_passed += usize::from(rec.passed);
-            overall.record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
-            if !rec.act.is_empty() {
+            let is_perfect=rec.verdict.is_perfect();
+            ep_passed += usize::from(rec.verdict.is_pass());
+            overall.record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+            {
                 by_act
-                    .entry(rec.act.clone())
+                    .entry(rec.act.top_tier_slug().into())
                     .or_default()
-                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             }
-            if !rec.act_flavor.is_empty() {
+            {
                 by_act_flavor
-                    .entry(rec.act_flavor.clone())
+                    .entry(rec.act.slug().into())
                     .or_default()
-                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             }
-            if !rec.schema_archetype.is_empty() {
+            {
                 by_archetype
-                    .entry(rec.schema_archetype.clone())
+                    .entry(rec.schema_archetype.slug().into())
                     .or_default()
-                    .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             }
             by_schema_trait
                 .entry(rec.schema_trait.clone())
                 .or_default()
-                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             by_task_kind
-                .entry(rec.task_kind.clone())
+                .entry(rec.task_kind.slug())
                 .or_default()
-                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             by_language
-                .entry(rec.language.clone())
+                .entry(rec.language.iso_code().into())
                 .or_default()
-                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
             by_depth
                 .entry(rec.depth)
                 .or_default()
-                .record_outcome(rec.passed, is_perfect, rec.unbroken_lineage);
+                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
         }
         structural_scores.record(&tree, &node_receipts);
         let explored = node_receipts.len();

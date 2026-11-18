@@ -363,7 +363,7 @@ impl ProceduralTreeSweepReport {
             let ep_unbroken = ep
                 .nodes
                 .iter()
-                .filter(|n| n.passed && n.unbroken_lineage)
+                .filter(|n| n.verdict.is_pass() && n.lineage.unbroken())
                 .count();
             let unbroken_rate = 100.0 * (ep_unbroken as f64) / denom;
             let _ = writeln!(
@@ -385,7 +385,7 @@ impl ProceduralTreeSweepReport {
         let mut total_failed = 0usize;
         for ep in &self.episodes {
             for node in &ep.nodes {
-                if !node.passed {
+                if !node.verdict.is_pass() {
                     total_failed += 1;
                     let bucket =
                         classify_failure_bucket(node.failure_reason.as_deref().unwrap_or(""));

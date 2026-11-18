@@ -16,7 +16,7 @@ pub use scoreboard::{CompletionScore, StructuralScores};
 pub use self::bank_io::{
     build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,
     load_scenario_bank_json, regrade_report_with_bank, save_verified_scenario_bank_json,
-    verify_scenario_bank_sqlite_h0, NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V2,
+    verify_scenario_bank_sqlite_h0, NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3,
 };
 pub use self::forensics::{
     head_tail_preview, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -34,7 +34,6 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
-use portia_core::Mode;
 use portia_nursery::procedural_sql::ScenarioOutcomeStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -113,8 +112,12 @@ impl Default for ProceduralTreeRunConfig {
     }
 }
 
-const fn default_true() -> bool {
-    true
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum LineageContinuity { Unbroken, CheckpointRescued, BrokenAncestor }
+impl LineageContinuity {
+    fn from_entry(checkpoint:bool,unbroken:bool)->Self {if checkpoint {Self::CheckpointRescued} else if unbroken {Self::Unbroken} else {Self::BrokenAncestor}}
+    pub fn unbroken(self)->bool {self==Self::Unbroken}
 }
 
 /// Pass/total, three-tier (`Perfect` vs. `Cleared` vs. `Failed`), and unbroken-run survival
@@ -164,22 +167,8 @@ impl BucketStats {
 /// Concise per-turn `(mode, plan, payload, ok)` entry kept on every explored branch node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactNodeTranscriptTurn {
-    pub mode: Mode,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan: String,
-    pub payload: String,
-    pub ok: bool,
-    /// Confirmation outcome on a write. Older receipts omitted this evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_outcome: Option<RecordedWriteOutcome>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordedWriteOutcome {
-    Executed,
-    Vetoed,
-    Revised,
+    pub action: portia_nursery::procedural_sql::ObservedTurnStep,
 }
 
 /// Lean per-node execution and shadow-SQLite grading receipt (kept compact so `10^3+`-node JSON
@@ -191,36 +180,22 @@ pub struct ScenarioNodeReceipt {
     pub node_id: usize,
     pub parent_node_id: Option<usize>,
     pub depth: usize,
-    #[serde(default)]
-    pub act: String,
-    #[serde(default)]
-    pub act_flavor: String,
-    #[serde(default)]
-    pub schema_archetype: String,
-    #[serde(default)]
-    pub persona: String,
-    #[serde(default)]
-    pub modifiers: Vec<String>,
-    pub stance: String,
+    pub act: portia_nursery::procedural_sql::NurseryAct,
+    pub schema_archetype: portia_nursery::procedural_sql::SchemaArchetype,
+    pub persona: portia_nursery::procedural_sql::PersonaCard,
+    pub modifiers: Vec<portia_nursery::procedural_sql::ModifierCard>,
+    pub stance: portia_nursery::procedural_sql::BranchStance,
     pub schema_trait: String,
     pub table_count: usize,
-    pub language: String,
-    pub task_kind: String,
+    pub language: portia_nursery::procedural_sql::ScenarioLanguage,
+    pub task_kind: portia_nursery::procedural_sql::BranchTaskKind,
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_intent: Option<String>,
     pub expected_status: ScenarioOutcomeStatus,
     pub observed_status: ScenarioOutcomeStatus,
-    pub passed: bool,
-    #[serde(default = "default_true")]
-    pub unbroken_lineage: bool,
-    /// Whether this room actually entered a canonical checkpoint during execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_rescue: Option<bool>,
-    #[serde(default)]
-    pub verdict_tier: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clearance_notes: Vec<String>,
+    pub verdict: portia_nursery::procedural_sql::NodeEvalVerdict,
+    pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,
     pub elapsed_ms: u64,

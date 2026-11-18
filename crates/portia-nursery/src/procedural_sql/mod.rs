@@ -28,11 +28,11 @@ pub use lexicon::{
     DOMAIN_COUNT_PER_PARTITION, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
 };
 pub use oracle::{
-    cells_approx_equal, evaluate_node_submission, execute_sqlite_statement, is_mutating_sql,
-    open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_cells,
-    reference_submission_from_node, references_sql_identifier, replay_lineage_on_live_driver,
-    rows_approx_equal, rows_contain_expected_projection, write_node_pre_state_sqlite_file, DbDiff,
-    DbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, TwinEvidence,
+    evaluate_node_submission, execute_sqlite_statement,
+    open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation,
+    reference_submission_from_node, replay_lineage_on_live_driver,
+    ProseRubricEvaluator,ProseEvidence,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
+    TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, TwinEvidence,
 };
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 pub use prompts::{

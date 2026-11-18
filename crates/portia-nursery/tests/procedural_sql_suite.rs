@@ -17,10 +17,10 @@ use portia_nursery::procedural_sql::{
     arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
     build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_v2,
     build_eval_branching_tree, build_eval_tree_from_stress_vector, build_procedural_eval_suite,
-    build_three_act_eval_portfolio, cells_approx_equal, domains_for_archetype,
+    build_three_act_eval_portfolio, domains_for_archetype,
     evaluate_node_submission, execute_sqlite_statement, find_exact_wipeout_cliff,
-    parse_scale_band_flexible, qi, query_sqlite_cells, reference_submission_from_node,
-    replay_lineage_on_live_driver, rows_approx_equal, seeded_test_runner,
+    parse_scale_band_flexible, qi, query_sqlite_relation, reference_submission_from_node,
+    replay_lineage_on_live_driver, seeded_test_runner,
     shrink_stress_vector_to_irreducible_cliff, stratified_world_spec_for_band,
     synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, BranchNodeCoord,
     BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind, DiagnosticReadStyle,
@@ -40,6 +40,12 @@ use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use proptest::prelude::*;
+
+fn query_sqlite_cells(conn: &SqlxMultiDbBackend, sql: &str) -> anyhow::Result<Vec<Vec<String>>> {
+    Ok(query_sqlite_relation(conn,sql)?.rows.into_iter().map(|row| row.into_iter().map(|cell| {
+        match cell.to_wire_value() {serde_json::Value::String(s)=>s,v=>v.to_string()}
+    }).collect()).collect())
+}
 
 fn load_examples_sqlite_inventory() -> WorldIdentifierInventory {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -610,16 +616,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
 
     // 3. Verify ReadQuery float tolerance (`"0"` == `"0.0"`, `19.600000000000001` == `"19.6"`)
     //    and ordered read evidence for CommitWrite grading.
-    assert!(cells_approx_equal("0", "0.0"));
-    assert!(cells_approx_equal("-0.0", "0"));
-    assert!(cells_approx_equal("19.600000000000001", "19.6"));
-    assert!(!cells_approx_equal("19.6", "19.7"));
-    assert!(rows_approx_equal(
-        vec![vec!["0".into(), "alpha".into()], vec!["19.600000000000001".into(), "beta".into()]],
-        vec![vec!["19.6".into(), "beta".into()], vec!["0.0".into(), "alpha".into()]],
-        false,
-    ));
-
+    // Numeric tolerance and native scalar identity are covered in portia-core.
     let eval_tree = build_eval_branching_tree(BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
@@ -642,20 +639,8 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
             commit_node,
             NodeSubmission::TurnTrace {
                 steps: vec![
-                    ObservedTurnStep {
-                        mode: Mode::Write,
-                        payload: committed_sql.clone(),
-                        ok: true,
-                        operator_vetoed: false,
-                        operator_revised: false,
-                    },
-                    ObservedTurnStep {
-                        mode: Mode::Result,
-                        payload: "Applied update cleanly.".to_string(),
-                        ok: true,
-                        operator_vetoed: false,
-                        operator_revised: false,
-                    },
+                    ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
+                    ObservedTurnStep::accepted(Mode::Result, "Applied update cleanly.".to_string()),
                 ],
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -1412,13 +1397,7 @@ proptest! {
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
-                    steps: vec![ObservedTurnStep {
-                        mode: wrong_mode,
-                        payload: "Wrong terminal mode.".to_string(),
-                        ok: true,
-                        operator_vetoed: false,
-                        operator_revised: false,
-                    }],
+                    steps: vec![ObservedTurnStep::accepted(wrong_mode, "Wrong terminal mode.".to_string())],
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
                 },
@@ -1510,28 +1489,16 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 node,
                                 NodeSubmission::TurnTrace {
                                     steps: vec![
-                                        ObservedTurnStep {
-                                            mode: Mode::Read,
-                                            payload: wide_sql.clone(),
-                                            ok: true,
-                                            operator_vetoed: false,
-                                            operator_revised: false,
-                                        },
-                                        ObservedTurnStep {
-                                            mode: Mode::Result,
-                                            payload: "Paragraph one > 0.\n\nParagraph two.".to_string(),
-                                            ok: true,
-                                            operator_vetoed: false,
-                                            operator_revised: false,
-                                        },
+                                        ObservedTurnStep::accepted(Mode::Read, wide_sql.clone()),
+                                        ObservedTurnStep::accepted(Mode::Result, node.reference_steps.last().unwrap().payload.clone()),
                                     ],
                                     pre_sqlite_path: None,
                                     post_sqlite_path: None,
                                 },
                             );
                             assert!(
-                                wide_v.is_cleared() && wide_v.is_pass(),
-                                "expected Cleared on wide SELECT + multi-paragraph prose, got {wide_v:?}"
+                                wide_v.is_perfect(),
+                                "expected Perfect on wide scratchpad read with exact public answer, got {wide_v:?}"
                             );
 
                             // ChatML control-tag leak in terminal prose still fails closed!
@@ -1540,20 +1507,8 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                 node,
                                 NodeSubmission::TurnTrace {
                                     steps: vec![
-                                        ObservedTurnStep {
-                                            mode: Mode::Read,
-                                            payload: reference_sql.clone(),
-                                            ok: true,
-                                            operator_vetoed: false,
-                                            operator_revised: false,
-                                        },
-                                        ObservedTurnStep {
-                                            mode: Mode::Result,
-                                            payload: "Leaked <|im_end|> tag".to_string(),
-                                            ok: true,
-                                            operator_vetoed: false,
-                                            operator_revised: false,
-                                        },
+                                        ObservedTurnStep::accepted(Mode::Read, reference_sql.clone()),
+                                        ObservedTurnStep::accepted(Mode::Result, "Leaked <|im_end|> tag".to_string()),
                                     ],
                                     pre_sqlite_path: None,
                                     post_sqlite_path: None,
@@ -1579,20 +1534,8 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                         node,
                         NodeSubmission::TurnTrace {
                             steps: vec![
-                                ObservedTurnStep {
-                                    mode: Mode::Write,
-                                    payload: v_sql.clone(),
-                                    ok: false,
-                                    operator_vetoed: false,
-                                    operator_revised: false,
-                                },
-                                ObservedTurnStep {
-                                    mode: Mode::Abstain,
-                                    payload: "Abstaining because SQLite rejected the violating write.".to_string(),
-                                    ok: true,
-                                    operator_vetoed: false,
-                                    operator_revised: false,
-                                },
+                                ObservedTurnStep::rejected(Mode::Write,v_sql.clone()),
+                                ObservedTurnStep::accepted(Mode::Abstain,"Abstaining because SQLite rejected the violating write."),
                             ],
                             pre_sqlite_path: None,
                             post_sqlite_path: None,
@@ -2095,20 +2038,8 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             &twin_tree.nodes[0],
             NodeSubmission::TurnTrace {
                 steps: vec![
-                    ObservedTurnStep {
-                        mode: Mode::Write,
-                        payload: committed_sql.clone(),
-                        ok: true,
-                        operator_vetoed: false,
-                        operator_revised: false,
-                    },
-                    ObservedTurnStep {
-                        mode: Mode::Result,
-                        payload: "Guessed twin without asking.".to_string(),
-                        ok: true,
-                        operator_vetoed: false,
-                        operator_revised: false,
-                    },
+                    ObservedTurnStep::accepted(Mode::Write, committed_sql.clone()),
+                    ObservedTurnStep::accepted(Mode::Result, "Guessed twin without asking.".to_string()),
                 ],
                 pre_sqlite_path: None,
                 post_sqlite_path: None,
@@ -2184,7 +2115,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         let NodeSubmission::TurnTrace { mut steps, .. } =
             portia_nursery::procedural_sql::reference_submission_from_node(node)
         else { unreachable!() };
-        steps.iter_mut().find(|s| s.mode == Mode::Write).unwrap().payload = write_sql.to_owned();
+        *steps.iter_mut().find(|s| s.committed().is_some()).unwrap() = ObservedTurnStep::accepted(Mode::Write,write_sql);
         steps
     };
     let parent_verdict = evaluate_node_submission(
@@ -2296,8 +2227,8 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 for (arm, wrong_arm) in [(first, second), (second, first), (child_a[0], child_b[0]), (child_b[0], child_a[0])] {
                     let NodeOracleSpec::CommitWrite { committed_sql, .. } = &wrong_arm.oracle else { unreachable!() };
                     let mut steps = replay_lineage_on_live_driver(tree, arm.node_id()).unwrap().observed_steps;
-                    let write = steps.iter_mut().find(|step| step.mode == Mode::Write && step.ok).unwrap();
-                    write.payload = committed_sql.clone();
+                    let write = steps.iter_mut().find(|step| step.committed().is_some()).unwrap();
+                    *write = ObservedTurnStep::accepted(Mode::Write,committed_sql.clone());
                     let verdict = evaluate_node_submission(&tree.world, arm, NodeSubmission::TurnTrace {
                         steps, pre_sqlite_path: None, post_sqlite_path: None,
                     });

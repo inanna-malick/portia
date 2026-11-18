@@ -28,7 +28,7 @@ pub use nursery_cmd::{
     ScenarioEpisodeTreeReceipt, ScenarioNodeReceipt, SharedRewriteTransport,
     DEFAULT_CODEX_LUNA_MODEL, DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH,
     DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES,
-    NURSERY_SCENARIO_BANK_SCHEMA_V2,
+    NURSERY_SCENARIO_BANK_SCHEMA_V3,
 };
 pub use rust_driver::{
     parse_domain_skin_flexible, parse_scenario_language_flexible, LiveRustAstDailyDriver,
