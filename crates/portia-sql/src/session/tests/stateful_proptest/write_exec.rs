@@ -36,6 +36,7 @@ fn check_blocked_or_rejected(
                 return Ok(true);
             }
             WriteDecisionSpec::Revise => {
+                shadow.pending_write = crate::PendingWriteObligation::PendingOperatorRevise;
                 prop_assert!(obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
                 return Ok(true);
@@ -68,6 +69,7 @@ pub(super) fn step_write_op(
             prop_assert_ne!(before_snap, after_snap);
             shadow.db_version += 1;
             shadow.task_write_executed = true;
+            shadow.pending_write = crate::PendingWriteObligation::None;
         }
         DriverTestOp::WriteInsertAuditRow { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -84,6 +86,7 @@ pub(super) fn step_write_op(
             prop_assert_ne!(before_snap, after_snap);
             shadow.db_version += 1;
             shadow.task_write_executed = true;
+            shadow.pending_write = crate::PendingWriteObligation::None;
         }
         DriverTestOp::WriteInsertPlainNote { decision } => {
             let nid = shadow.next_note_id;
@@ -101,6 +104,7 @@ pub(super) fn step_write_op(
             shadow.next_note_id += 1;
             shadow.db_version += 1;
             shadow.task_write_executed = true;
+            shadow.pending_write = crate::PendingWriteObligation::None;
         }
         DriverTestOp::WriteUpdatePlainNote { decision } => {
             let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
@@ -118,10 +122,11 @@ pub(super) fn step_write_op(
                 prop_assert_ne!(before_snap, after_snap);
                 shadow.db_version += 1;
                 shadow.task_write_executed = true;
+                shadow.pending_write = crate::PendingWriteObligation::None;
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
-                shadow.task_write_rolled_back = true;
+                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
             }
         }
         DriverTestOp::WriteDeletePlainNote { decision } => {
@@ -138,10 +143,11 @@ pub(super) fn step_write_op(
                 prop_assert_ne!(before_snap, after_snap);
                 shadow.db_version += 1;
                 shadow.task_write_executed = true;
+                shadow.pending_write = crate::PendingWriteObligation::None;
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
-                shadow.task_write_rolled_back = true;
+                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
             }
         }
         DriverTestOp::WriteExceedRowBudget { decision } => {
@@ -157,7 +163,7 @@ pub(super) fn step_write_op(
             }
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
-            shadow.task_write_rolled_back = true;
+            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
         }
         DriverTestOp::WriteForeignKeyViolation { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -172,7 +178,7 @@ pub(super) fn step_write_op(
             }
             prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
             prop_assert_eq!(before_snap, after_snap);
-            shadow.task_write_rolled_back = true;
+            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
         }
         DriverTestOp::ProbeCatalog
         | DriverTestOp::ProbeTableAccounts

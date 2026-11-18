@@ -176,7 +176,8 @@ fn step_single_op(
                 "SELECT account_id, slug, balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;",
                 |_| unreachable!(),
             );
-            prop_assert!(obs.ok && obs.rows.len() == 2, "step {step_idx}: {obs:?}");
+            prop_assert!(obs.ok && obs.rows_affected == 2
+                && obs.rows.len() == if obs.repeated_read.is_some() { 0 } else { 2 }, "step {step_idx}: {obs:?}");
             shadow.task_reads_executed += 1;
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
@@ -219,7 +220,7 @@ fn step_single_op(
             step_write_op(step_idx, op, driver, shadow)?;
         }
         DriverTestOp::SubmitResultAfterRead => {
-            let expected_ok = !shadow.operator_vetoed;
+            let expected_ok = !shadow.operator_vetoed && shadow.pending_write == crate::PendingWriteObligation::None;
             let obs = driver.execute_turn(
                 Mode::Result,
                 r#"{"rows":[],"summary":"verified observation summary"}"#,

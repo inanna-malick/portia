@@ -24,7 +24,7 @@ pub use grammar_trie::{
     sealed_mode_empty_payload_spec, validate_completed_sql_against_schemas,
     validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery,
     EpistemicSqlGrammarCartridge, SessionMutability, SqlJoinClauseShape, SqlQuoteBalance,
-    SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape, TaskEpistemicPhase,
+    SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape, DiscoveryPhase, PendingWriteObligation, EpistemicPhaseState,
     TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{
@@ -69,7 +69,7 @@ pub use session::{
     CoroutineStepEffect, DatabaseSnapshot, DriverInterruptHandle, DriverObservation,
     EpistemicDomainEnv, EpisodeObservation, LiveSqlSessionDriver, ObservationOperation,
     ObservationWireChunk, ReadPreviewSnapshot, ReadPurpose, SqlExecutionBudget,
-    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState, TaskWriteHistory,
+    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState,
     TurnStepDisposition, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
     DEFAULT_MAX_QUERY_ELAPSED,
 };

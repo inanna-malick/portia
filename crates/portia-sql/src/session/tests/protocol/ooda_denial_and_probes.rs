@@ -88,6 +88,12 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
         .execute_raw_setup("UPDATE accounts SET balance = 333 WHERE account_id = 103;")
         .unwrap();
     assert_eq!(EpistemicDomainEnv::state_version(&driver), v_before_ext + 1);
+    assert!(driver.sync_external_mutations());
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    let stale_rows = driver.execute_turn(
+        Mode::Result, r#"{"rows":[{"balance":500}],"summary":"Updated"}"#, |_| unreachable!(),
+    );
+    assert!(!stale_rows.ok);
     let post_ext_write = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 510 WHERE account_id = 101;",

@@ -113,8 +113,11 @@ pub trait PayloadGrammarAutomaton {
 
     /// Return the declarative [`GrammarCartridgeSpec`] (`LarkGrammar`, `JsonSchema`, `LiteralSet`,
     /// or `Unconstrained`) for `mode` during `PayloadBody`.
-    fn grammar_cartridge_spec(&self, _mode: Mode) -> GrammarCartridgeSpec {
-        GrammarCartridgeSpec::Unconstrained
+    fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
+        match mode {
+            Mode::Result => crate::ResultPayload::span_grammar(),
+            Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain => GrammarCartridgeSpec::Unconstrained,
+        }
     }
 }
 
@@ -315,14 +318,14 @@ impl SpanCartridge {
     }
 }
 
-/// Unconstrained `H = 0` grammar cartridge (`grammar_cartridge_spec` always returns `Unconstrained`).
+/// Uses the canonical completion grammar and leaves other payloads unconstrained.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnconstrainedGrammarCartridge;
 
 impl PayloadGrammarAutomaton for UnconstrainedGrammarCartridge {}
 
 /// A [`PayloadGrammarAutomaton`] that contributes **only** a legality seal: exactly `modes` are
-/// admissible at `[MODE:` and every payload is unconstrained.
+/// admissible at `[MODE:` and Result retains its canonical completion grammar.
 ///
 /// This is the narrowest way to wire a caller-supplied `allowed_modes` set into
 /// [`super::RelayMachine`] without pretending to constrain the payload — a caller that drops its
@@ -377,9 +380,7 @@ impl PayloadGrammarAutomaton for LegalModeSet {
         self.0.clone()
     }
 
-    fn grammar_cartridge_spec(&self, _mode: Mode) -> GrammarCartridgeSpec {
-        GrammarCartridgeSpec::Unconstrained
-    }
+
 }
 
 /// Wire label of a [`Mode`] in its canonical `[MODE: …]` spelling (`"PROBE"`, `"RESULT"`, …).

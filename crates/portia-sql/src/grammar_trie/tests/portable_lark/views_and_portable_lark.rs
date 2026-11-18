@@ -52,6 +52,32 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     let loose = schemas.iter().find(|s| s.table_name == "loose").unwrap();
     assert_eq!(loose.columns[0].col_type, portia_core::CanonicalSqlType::Text);
 
+    let view = schemas.iter().find(|s| s.table_name == "v_order_summary").unwrap();
+    assert_eq!(view.relation_kind, portia_core::RelationKind::View);
+    assert_eq!(loose.relation_kind, portia_core::RelationKind::BaseTable);
+    let view_sql = "WITH unused AS (SELECT x FROM loose) SELECT \"key\" FROM v_order_summary;";
+    assert_eq!(crate::collect_read_tables_via_sqlite_authorizer(&conn, view_sql).unwrap(),
+        BTreeSet::from(["order".to_owned()]));
+    assert_eq!(parse_read_or_probe_tables(view_sql).unwrap(), BTreeSet::from(["v_order_summary".to_owned()]));
+
+    let view_writes = [
+        r#"INSERT INTO v_order_summary ("index") VALUES (1);"#,
+        r#"UPDATE v_order_summary SET "index" = 8 WHERE "index" = 1;"#,
+        r#"DELETE FROM v_order_summary WHERE "index" = 1;"#,
+    ];
+    for sql in view_writes {
+        for dialect in SqlDialectKind::ALL {
+            assert!(matches!(crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)),
+                Err(crate::SqlBindError::ReadOnlyView(ref name)) if name == "v_order_summary"), "{sql} on {dialect}");
+        }
+    }
+    let GrammarCartridgeSpec::LarkGrammar(write_lark) = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Write)
+        else { panic!("expected DML grammar for catalog with writable base tables"); };
+    verify_lark_suite("view_dml", write_lark, vec!["DELETE FROM loose WHERE x IS NULL;".into()],
+        view_writes.into_iter().map(String::from).collect());
+    assert_eq!(compile_portable_lark_grammar_for_schemas(std::slice::from_ref(view), Mode::Write),
+        sealed_mode_empty_payload_spec(Mode::Write));
+
     let ddl = normalize_connection_schema_ddl(&conn).unwrap();
     assert!(ddl.contains("CREATE TABLE \"order\""), "got:\n{ddl}");
     assert!(ddl.contains("\"user-id\" TEXT NOT NULL"), "got:\n{ddl}");

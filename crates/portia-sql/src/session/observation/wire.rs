@@ -57,6 +57,8 @@ enum WireToolResponsePayload<'a> {
     },
     ProbeOk {
         #[serde(skip_serializing_if = "Option::is_none")]
+        relation_kind: Option<portia_core::RelationKind>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         column_names: Option<&'a [String]>,
         columns: Vec<serde_json::Map<String, serde_json::Value>>,
         #[serde(skip_serializing_if = "slice_is_empty")]
@@ -76,6 +78,10 @@ enum WireToolResponsePayload<'a> {
         purpose: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         row_cells: Option<Vec<Vec<serde_json::Value>>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        already_observed_unchanged: Option<bool>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        repeat: Option<&'a super::RepeatedRead>,
         row_count: usize,
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
         status: &'static str,
@@ -253,6 +259,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     None => (&[][..], &[][..]),
                 };
                 WireToolResponsePayload::ProbeOk {
+                    relation_kind: obs.probe_constraints.as_ref().map(|s| s.relation_kind),
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
                     columns: row_maps,
                     foreign_keys,
@@ -292,7 +299,9 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
                     purpose,
                     row_cells,
-                    row_count: total_rows,
+                    already_observed_unchanged: obs.repeated_read.as_ref().map(|_| true),
+                    repeat: obs.repeated_read.as_ref(),
+                    row_count: obs.repeated_read.as_ref().map_or(total_rows, |r| r.prior_row_count),
                     rows: row_maps,
                     status: "OK",
                     truncation: WireTruncationMeta {

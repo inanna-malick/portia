@@ -168,8 +168,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         dialect: portia_sql::SqlDialectKind::Sqlite,
         all_table_names: &["bgp_incidents".to_string()],
         catalog: discovery,
-        task_phase: portia_sql::TaskEpistemicPhase::Probing,
-        write_confirm: portia_core::WriteConfirmState::Ready,
+        phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::Probing, ..Default::default() },
         mutability: portia_sql::SessionMutability::ReadWrite,
     };
     let completed = worker

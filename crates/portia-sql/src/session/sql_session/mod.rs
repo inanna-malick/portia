@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 pub use types::{
     DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SqlExecutionBudget,
-    SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory, DEFAULT_MAX_MATERIALIZED_BYTES,
+    SqlExecutionLimitHit, TaskEpistemicState,  DEFAULT_MAX_MATERIALIZED_BYTES,
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
 use types::MAX_PREVIEW_READ_ROWS;

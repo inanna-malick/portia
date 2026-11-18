@@ -91,8 +91,16 @@ impl LiveSqlSessionDriver {
                         None,
                     );
                 }
-                if let Err(error) = TypedTurnAction::parse_for_mode(Mode::Result, payload) {
-                    return self.fail_obs(event_id, Mode::Result, error.to_string(), None);
+                let phase = self.task.epistemic_phase();
+                if phase.pending_write != crate::PendingWriteObligation::None {
+                    return self.fail_obs(event_id, mode, "Pending write must be resolved before Result".into(), None);
+                }
+                let result = match portia_core::ResultPayload::parse_wire(payload) {
+                    Ok(result) => result,
+                    Err(error) => return self.fail_obs(event_id, mode, error.to_string(), None),
+                };
+                if phase.unverified_committed_write && !result.rows.is_empty() {
+                    return self.fail_obs(event_id, mode, "Unverified write requires empty Result rows".into(), None);
                 }
                 DriverObservation::ok_terminal(
                     event_id,
@@ -192,6 +200,7 @@ impl LiveSqlSessionDriver {
                     self.task.write_confirm,
                 )
                 .with_table_constraints(
+                    schema.relation_kind,
                     schema.foreign_keys.clone(),
                     schema.check_constraints.clone(),
                 )

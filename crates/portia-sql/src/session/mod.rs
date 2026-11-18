@@ -35,6 +35,6 @@ pub use portia_runtime::{
 };
 pub use sql_session::{
     DatabaseSnapshot, DriverInterruptHandle, LiveSqlSessionDriver, ReadPreviewSnapshot,
-    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState, TaskWriteHistory,
+    SqlExecutionBudget, SqlExecutionLimitHit, TaskEpistemicState,
     DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };

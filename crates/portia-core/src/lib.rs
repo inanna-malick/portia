@@ -30,7 +30,7 @@ pub mod relay;
 mod slot_types;
 
 pub use domain::{
-    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema,
+    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind, TableSchema,
     format_sql_blob_cell, CanonicalF64, EpistemicRuleTag, ProjectionMatch, ResultPayload, ResultRowObject, SessionInterruptReply,
     SqlScalar, TypedRelation, WriteConfirmReply, WriteConfirmState,
 };

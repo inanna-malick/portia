@@ -5,5 +5,5 @@ mod span_grammar;
 
 pub use automaton::{
     compile_epistemic_span_grammar, sealed_mode_empty_payload_spec, CatalogDiscovery,
-    EpistemicSqlGrammarCartridge, SessionMutability, TaskEpistemicPhase,
+    EpistemicSqlGrammarCartridge, SessionMutability, DiscoveryPhase, PendingWriteObligation, EpistemicPhaseState,
 };

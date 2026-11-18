@@ -1,5 +1,5 @@
 use portia_core::relay::PayloadGrammarAutomaton;
-use portia_core::{GrammarCartridgeSpec, Mode, WriteConfirmState};
+use portia_core::{GrammarCartridgeSpec, Mode};
 use sqlx::Executor as _;
 
 use crate::backend::{LiveSqlxPool, SqlDialectKind, SqlxMultiDbBackend};
@@ -166,8 +166,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             catalog: CatalogDiscovery::Discovered {
                 probed: &only_lower_probed,
             },
-            task_phase: TaskEpistemicPhase::Probing,
-            write_confirm: WriteConfirmState::Ready,
+            phase: EpistemicPhaseState { discovery: DiscoveryPhase::Probing, ..Default::default() },
             mutability: SessionMutability::ReadWrite,
         };
         assert!(cart.probe_available());

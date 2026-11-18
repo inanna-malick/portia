@@ -68,6 +68,8 @@ pub enum SqlBindError {
     PragmaDenied,
     #[error("UPSERT / REPLACE / ON CONFLICT DO UPDATE is not permitted in portable DML")]
     DestructiveUpsert,
+    #[error("view {0:?} is read-only")]
+    ReadOnlyView(String),
     #[error(transparent)]
     ObjectName(#[from] SqlObjectNameError),
     #[error("{0}")]

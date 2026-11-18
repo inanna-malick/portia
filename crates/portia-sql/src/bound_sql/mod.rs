@@ -179,6 +179,14 @@ pub fn bind_sql_for_dialect(
     {
         return Err(SqlBindError::DestructiveUpsert);
     }
+    if let (BoundSqlStatement::Write(write), Some(catalog)) = (&statement, schemas) {
+        let name = TableName::for_dialect(&write.target.table, dialect);
+        if find_table_schema(catalog, &name, dialect)
+            .is_some_and(|schema| schema.relation_kind == portia_core::RelationKind::View)
+        {
+            return Err(SqlBindError::ReadOnlyView(name.into_inner()));
+        }
+    }
     Ok(statement)
 }
 

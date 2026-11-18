@@ -70,7 +70,7 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 
 #[test]
 fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_history_resets() {
-    use crate::session::TaskWriteHistory;
+    use crate::PendingWriteObligation;
 
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
@@ -116,8 +116,8 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
     assert!(!driver.catalog_discovered());
     assert!(driver.probed_table_names().is_empty());
 
-    // 4. TaskWriteHistory transitions Clean -> RolledBackAttempt -> Committed(1) -> Clean:
-    assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
+    // A later successful commit resolves a rollback. Starting a task resets both axes.
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::None);
     let over_cap = driver.execute_turn(
         Mode::Write,
         "UPDATE pop_facilities SET pop_code = 'NRT-99';",
@@ -125,8 +125,8 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
     );
     assert!(!over_cap.ok);
     assert_eq!(
-        driver.task_write_history(),
-        TaskWriteHistory::RolledBackAttempt
+        driver.task_epistemic_phase().pending_write,
+        PendingWriteObligation::UnresolvedRollback
     );
 
     let ok_write = driver.execute_turn(
@@ -135,11 +135,11 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
         |_| unreachable!(),
     );
     assert!(ok_write.ok, "{ok_write:?}");
-    assert_eq!(driver.task_write_history().committed_count(), 1);
-    assert!(driver.task_write_history().has_committed_write());
+    assert_eq!(driver.task_writes_committed(), 1);
+    assert!(driver.task_write_executed());
 
     driver.begin_new_task();
-    assert_eq!(driver.task_write_history(), TaskWriteHistory::Clean);
+    assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::None);
     assert_eq!(driver.task_probes_executed(), 0);
     assert_eq!(driver.task_db_reads_executed(), 0);
     assert!(!driver.task_data_observed());
@@ -212,4 +212,50 @@ fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_cle
         ord_verify.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
+}
+
+#[test]
+fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_changes() {
+    use serde_json::{json, Value};
+    fn wire(obs: &DriverObservation) -> Value {
+        let chunk = format_observation_wire_chunk(obs).unwrap();
+        let (_, body) = chunk.split_once("<tool_response>\n").unwrap();
+        serde_json::from_str(body.split_once("\n</tool_response>").unwrap().0).unwrap()
+    }
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE sites(id INTEGER PRIMARY KEY, capacity INTEGER);
+         CREATE TABLE crews(id INTEGER PRIMARY KEY);
+         CREATE VIEW site_report AS SELECT id, capacity FROM sites;
+         INSERT INTO sites VALUES(1, 12);",
+        1,
+    ).unwrap().with_yolo(true);
+    let desc = driver.execute_turn(Mode::Probe, "DESCRIBE site_report;", |_| unreachable!());
+    assert_eq!(wire(&desc)["relation_kind"], "view");
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
+    let base = driver.execute_turn(Mode::Probe, "DESCRIBE sites;", |_| unreachable!());
+    assert_eq!(wire(&base)["relation_kind"], "base_table");
+    driver.mark_all_tables_probed().unwrap();
+    let select = "SELECT id, capacity FROM site_report ORDER BY id;";
+    let first = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
+    assert_eq!(first["rows"], json!([{"id": 1, "capacity": 12}]));
+    assert!(first.get("already_observed_unchanged").is_none());
+    let repeat = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
+    assert_eq!(repeat["rows"], json!([]));
+    assert_eq!(repeat["already_observed_unchanged"], true);
+    assert_eq!(repeat["row_count"], 1);
+    assert_eq!(repeat["prior_row_count"], 1);
+    assert_eq!(repeat["unread_probed_tables"], json!(["crews"]));
+
+    let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
+    assert!(write.ok, "{write:?}");
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    let premature = driver.execute_turn(Mode::Result, r#"{"rows":[{"capacity":12}],"summary":"Done"}"#, |_| unreachable!());
+    assert!(!premature.ok);
+    let verification = driver.execute_turn(Mode::Read, select, |_| unreachable!());
+    assert_eq!(verification.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert_eq!(wire(&verification)["rows"], json!([{"id": 1, "capacity": 15}]));
+    driver.begin_new_task();
+    assert_eq!(wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))["rows"], json!([{"id": 1, "capacity": 15}]));
 }

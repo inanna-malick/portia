@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use portia_core::domain::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
-use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
+use portia_core::{ColumnConstraint, ColumnSchema, RelationKind, TableSchema};
 use sqlx::{Row, SqlitePool};
 
 use crate::backend::SqlDialectKind;
@@ -158,6 +158,7 @@ pub(super) async fn discover_sqlite_schemas(
         by_name.insert(
             name.clone(),
             TableSchema::new(name.clone(), cols)
+                .with_relation_kind(if is_view {RelationKind::View} else {RelationKind::BaseTable})
                 .with_row_count(cnt.max(0) as usize)
                 .with_check_constraints(checks),
         );
@@ -204,7 +205,7 @@ pub(super) async fn discover_single_sqlite_schema(
     };
 
     if kind.eq_ignore_ascii_case("view") {
-        return Ok(TableSchema::new(table_name, cols));
+        return Ok(TableSchema::new(table_name, cols).with_relation_kind(RelationKind::View));
     }
 
     let checks = ddl_opt
