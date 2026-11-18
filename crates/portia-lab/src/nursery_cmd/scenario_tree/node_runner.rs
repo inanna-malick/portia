@@ -13,7 +13,7 @@ use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, NodeOracleSpec, NodeSubmission,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
-    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, TwinEvidence,
+    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, CandidateCluster,
     DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::{
@@ -98,10 +98,9 @@ fn derive_observed_status(
     }
 }
 
-/// Evidence belongs to the current room. Only visible read results can unlock a twin reply.
-#[derive(Default)]
+/// Evidence belongs to the current room. Only visible read results can unlock a cluster reply.
 pub(super) struct RoomClarification {
-    twins: TwinEvidence,
+    candidates: CandidateCluster,
 }
 
 pub(super) enum ClarifyDecision<'a> {
@@ -118,6 +117,9 @@ impl ClarifyDecision<'_> {
 }
 
 impl RoomClarification {
+    pub(super) fn new(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Self {
+        Self { candidates: CandidateCluster::new(world, &node.transition.entering) }
+    }
     pub(super) fn observe(
         &mut self,
         world: &ProceduralSqlWorld,
@@ -130,14 +132,14 @@ impl RoomClarification {
             && obs.ok
             && matches!(
                 node.oracle,
-                NodeOracleSpec::AmbiguousTwinAsk { .. }
+                NodeOracleSpec::AmbiguousClusterAsk { .. }
                     | NodeOracleSpec::CommitWrite {
                         requires_clarification_ask: true,
                         ..
                     }
             )
         {
-            self.twins.observe(
+            self.candidates.observe(
                 world,
                 driver.backend(),
                 payload,
@@ -149,11 +151,11 @@ impl RoomClarification {
     /// None yields the floor to the next user prompt without forwarding an observation.
     pub(super) fn reply<'a>(&self, node: &'a ScenarioBranchNode) -> ClarifyDecision<'a> {
         let ready = match node.oracle {
-            NodeOracleSpec::AmbiguousTwinAsk { .. } => self.twins.grounded(),
+            NodeOracleSpec::AmbiguousClusterAsk { .. } => self.candidates.grounded(),
             NodeOracleSpec::CommitWrite {
                 requires_clarification_ask: true,
                 ..
-            } => self.twins.candidate_rows_seen(),
+            } => self.candidates.candidate_rows_seen(),
             _ => true,
         };
         if !ready {
@@ -178,7 +180,7 @@ fn run_self_check_reference_steps(
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
 
-    let mut clarification = RoomClarification::default();
+    let mut clarification = RoomClarification::new(world, node);
     for (idx, step) in node.reference_steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
@@ -363,7 +365,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
 
-    let mut clarification = RoomClarification::default();
+    let mut clarification = RoomClarification::new(world, node);
     let mut events_observed = 0;
     let run_res: Result<()> = (|| loop {
         let yielded = machine.poll_step_with(driver, worker, None, |ev| match ev {

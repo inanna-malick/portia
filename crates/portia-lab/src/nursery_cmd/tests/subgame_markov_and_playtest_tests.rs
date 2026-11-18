@@ -38,7 +38,7 @@ fn build_markov_custom_default_two_room_bank() -> (
         PkStorageKind::SingleIntegerPk,
         QuotingStyle::CleanSnakeCase,
         false,
-        RelationalTopology::SingleTable,
+        RelationalTopology::SingleEntity,
         0x51B6_A4E0,
     );
     let world = ProceduralSqlWorld::new(spec);
@@ -527,14 +527,14 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
         PrimaryKeyColumns::Single { col } => col.clone(),
         _ => unreachable!(),
     };
-    let [first, _] = tree.world.sorted_twin_roles();
+    let first = tree.world.sorted_candidate_ids()[0];
     let target_key = match &tree.world.primary_rows[&first].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Single(k) => *k,
         _ => unreachable!(),
     };
-    let twin_read_sql = format!(
+    let cluster_read_sql = format!(
         "SELECT \"{pk_col}\", \"{}\", \"{}\" FROM \"{tbl}\" WHERE \"{}\" = '{}';",
-        tree.world.handle_col, tree.world.metric_col, tree.world.handle_col, tree.world.twin_handle
+        tree.world.handle_col, tree.world.metric_col, tree.world.handle_col, tree.world.cluster_handle
     );
     let clarified_update_sql = format!(
         "UPDATE \"{tbl}\" SET \"{}\" = 333 WHERE \"{pk_col}\" = {target_key};",
@@ -546,13 +546,13 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
     );
 
     let node = &mut tree.nodes[0];
-    node.task_kind = BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(
-        portia_nursery::procedural_sql::TwinChoice::First,
+    node.task_kind = BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(
+        portia_nursery::procedural_sql::ClusterChoiceIndex(0),
     ));
     node.ask_reply = Some(format!("Update only record {target_key} to 333."));
     node.oracle = NodeOracleSpec::CommitWrite {
         pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
-        causal_probe_sql: twin_read_sql.clone(),
+        causal_probe_sql: cluster_read_sql.clone(),
         initial_write_sql: clarified_update_sql.clone(),
         committed_sql: clarified_update_sql.clone(),
         verify_read_sql: verify_sql.clone(),
@@ -583,13 +583,13 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
     step_playtest_session(&pt_dir, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(&pt_dir, "probe", &format!("DESCRIBE \"{tbl}\";")).unwrap();
-    step_playtest_session(&pt_dir, "read", &twin_read_sql).unwrap();
+    step_playtest_session(&pt_dir, "read", &cluster_read_sql).unwrap();
 
     // Non-terminal mid-room `Mode::Ask` returns `CLARIFIED` with the user's answer and keeps room open!
     let ask_out = step_playtest_session(
         &pt_dir,
         "ask",
-        "Two twin records share that handle; which primary key should be updated?",
+        "Two cluster records share that handle; which primary key should be updated?",
     )
     .expect("mid-room ask");
     assert!(ask_out.contains("CLARIFIED"), "got: {ask_out}");

@@ -1,7 +1,7 @@
 //! Pure `SELECT` read synthesis (`14` shapes, `< 650` LOC) delegating multi-table join builders
 //! and 8-language formatters to [`super::read_joins`].
 
-use crate::procedural_sql::{PrimaryEntityRole};
+use crate::procedural_sql::{PrimaryEntityId};
 use super::read_joins::{
     build_composite_join_mismatch, build_left_join_empty_child, build_left_join_zero_count,
     build_three_table_join, pair_list, render_localized_read, sort_asc_phrase,
@@ -60,11 +60,11 @@ pub(super) fn synthesize_read_select(
 
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
         ReadSelectShape::Point => {
-            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+            post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
 
-            let where_k = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+            let where_k = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let flaw = match (&world.pk, &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key) {
+            let flaw = match (&world.pk, &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key) {
                 (
                     PrimaryKeyColumns::CompositeWithoutRowid { k1_col, .. },
                     PrimaryKeyValue::Composite { k1, .. },
@@ -73,11 +73,11 @@ pub(super) fn synthesize_read_select(
                     format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)),
                 ],
                 _ => {
-                    let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
+                    let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }
             };
-            let pred_txt = nouns.key_pred(world, &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, ctx);
+            let pred_txt = nouns.key_pred(world, &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, ctx);
             let proj = pair_list(lang, &nouns.handle, &nouns.metric);
             let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&pred_txt), None);
             (body, sql, None, false, flaw)
@@ -87,9 +87,10 @@ pub(super) fn synthesize_read_select(
         ReadSelectShape::LeftJoinZeroCount => build_left_join_zero_count(world, &nouns, ctx, chosen_en_opening),
         ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, ctx),
         ReadSelectShape::GroupByHaving => {
-            let twin_max = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond));
-            let twin_sum = state.db.metric(PrimaryEntityRole::TwinFirst) + state.db.metric(PrimaryEntityRole::TwinSecond);
-            let thr = if twin_sum > twin_max + 5 { twin_max + 5 } else { world.having_threshold };
+            let metrics: Vec<_> = world.sorted_candidate_ids().into_iter().filter(|&id| state.db.is_alive(id)).map(|id| state.db.metric(id)).collect();
+            let cluster_max = metrics.iter().copied().max().unwrap_or_default();
+            let cluster_sum: i64 = metrics.iter().sum();
+            let thr = if cluster_sum > cluster_max + 5 { cluster_max + 5 } else { world.having_threshold };
             let sql = format!(
                 "SELECT {handle_c}, SUM({metric_c}) AS total_metric FROM {pt} GROUP BY {handle_c} HAVING SUM({metric_c}) >= {thr} ORDER BY {handle_c} ASC;"
             );
@@ -320,30 +321,30 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::TwoHopLookup => {
-            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+            post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
 
-            let where_r0 = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+            let where_r0 = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
             let hop1 = format!("SELECT {pk_proj}, {group_c} FROM {pt} WHERE {where_r0};");
-            let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = &world.child_schema {
-                let c_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+            let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = world.child_schema() {
+                let c_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {c_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col), qi(&ch.counted_col), qi(&ch.table_name), qi(&ch.pk_col),
                 );
-                let bad_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
+                let bad_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col), qi(&ch.counted_col), qi(&ch.table_name), qi(&ch.pk_col),
                 );
                 (h2, nouns.child_pk.clone(), nouns.child_counted.clone(), fl)
             } else {
-                let st = world.star_schema.as_ref().expect("2-or-3 table world");
-                let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+                let st = world.star_schema().expect("2-or-3 table world");
+                let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {m_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col), qi(&st.mid_status_col), qi(&st.mid_table), qi(&st.mid_pk_col),
                 );
-                let bad_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
+                let bad_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col), qi(&st.mid_status_col), qi(&st.mid_table), qi(&st.mid_pk_col),
@@ -351,7 +352,7 @@ pub(super) fn synthesize_read_select(
                 (h2, nouns.mid_pk.clone(), nouns.mid_status.clone(), fl)
             };
             let proj = pair_list(lang, &c1_label, &c2_label);
-            let k_lbl = world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key.label();
+            let k_lbl = world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key.label();
             let filt = match lang {
                 ScenarioLanguage::English => format!("linked to parent {} in {}", k_lbl, nouns.primary_tbl),
                 ScenarioLanguage::Chinese => format!("关联到 {} 中父记录 {}", nouns.primary_tbl, k_lbl),

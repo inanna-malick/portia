@@ -1,7 +1,6 @@
 //! Mock-transport unit and end-to-end tests for `scenario_tree::luna_rewriter` (`--synth-user luna | openai`
 //! welded directly onto `ScenarioBranchTree` and `oracle_capture`).
 
-use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use super::*;
 use portia_nursery::procedural_sql::{
     ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
@@ -407,7 +406,7 @@ for line in sys.stdin:
 }
 
 #[test]
-fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks() {
+fn luna_rewriter_withholds_culprit_and_cluster_pks_on_detective_and_ambiguous_tasks() {
     use portia_nursery::procedural_sql::{
         calibration_corpus, BranchTaskKind,
         ClarifyAskKind, DmlOperationKind,
@@ -427,20 +426,20 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
             )
         })
         .expect("star calibration tree includes RetireVoidedZeroLeafLedger");
-    let twin_resolve_node = star_tree
+    let cluster_resolve_node = star_tree
         .nodes
         .iter()
         .find(|n| {
             matches!(
                 n.task_kind,
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
             )
         })
-        .expect("calibration tree includes AmbiguousTwinResolveUpdate");
+        .expect("calibration tree includes ResolveClusterUpdate");
 
     let child_tree = calibration_corpus(None, 8, 0xDE7E_C71F, None)
         .into_iter()
-        .find(|t| t.world.child_schema.is_some())
+        .find(|t| t.world.child_schema().is_some())
         .expect("v2 calibration corpus includes a two-table child_schema world");
     let detective_node = child_tree
         .nodes
@@ -478,17 +477,17 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
         &mut mock_mut,
         "gpt-5.3-codex-spark",
         &star_tree.world,
-        twin_resolve_node,
+        cluster_resolve_node,
         &[],
     )
-    .expect("twin resolve rewrite succeeds");
+    .expect("cluster resolve rewrite succeeds");
 
     let culprit_k1 = match &child_tree.world.primary_rows[&child_tree.world.drift_parent_role()].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
     };
     let void_id_str = star_tree.world.mid_void_id().to_string();
-    let twin_k1 = match &star_tree.world.primary_rows[&PrimaryEntityRole::TwinFirst].key {
+    let cluster_k1 = match &star_tree.world.primary_rows[&star_tree.world.sorted_candidate_ids()[0]].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Composite { k1, .. } => k1.clone(),
         other => other.label(),
     };
@@ -502,9 +501,9 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
     }
     assert!(!sent[0].contains(&culprit_k1) && sent[0].contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
     assert!(!sent[1].contains(&void_id_str) && sent[1].contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
-    assert!(!sent[2].contains(&twin_k1) && sent[2].contains("AMBIGUOUS HANDLE TURN"));
+    assert!(!sent[2].contains(&cluster_k1) && sent[2].contains("AMBIGUOUS HANDLE TURN"));
 
-    // H=0 validation rejects any rogue transport output that leaks the secret culprit/void/twin key:
+    // H=0 validation rejects any rogue transport output that leaks the secret culprit/void/cluster key:
     assert!(validate_rewritten_utterance(
         &child_tree.world,
         detective_node,
@@ -560,7 +559,7 @@ fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
 }
 
 #[test]
-fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_retries() {
+fn cluster_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_retries() {
     use portia_nursery::procedural_sql::{
         BranchTaskKind, ClarifyAskKind, PrimaryKeyValue,
     };
@@ -571,7 +570,7 @@ fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_re
         .filter(|n| {
             matches!(
                 n.task_kind,
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
             )
         })
         .collect();
@@ -598,7 +597,7 @@ fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_re
     );
 
     let mut secrets = Vec::new();
-    for row in [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond].map(|r| &tree.world.primary_rows[&r]) {
+    for row in tree.world.sorted_candidate_ids().into_iter().map(|r| &tree.world.primary_rows[&r]) {
         secrets.push(match &row.key {
             PrimaryKeyValue::Single(id) => id.to_string(),
             PrimaryKeyValue::TextSlug(val) => val.clone(),

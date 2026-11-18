@@ -230,7 +230,7 @@ fn grade(
                     ))?;
                 }
                 if *requires_clarification_ask {
-                    result = result.and(evidence::twins(world, &db, pre, reads, true))?
+                    result = result.and(evidence::candidates(world, node, &db, pre, reads, true))?
                 } else {
                     result = result.downgrade_unless(
                         !pre.iter().any(|s| s.mode() == Mode::Ask),
@@ -283,9 +283,9 @@ fn grade(
                 ) {
                     return Err(
                         if *requires_clarification_ask
-                            && evidence::other_twin_only(world, node, &before, &replayed)
+                            && evidence::other_candidate_only(world, node, &before, &replayed)
                         {
-                            F::WrongTwinArm
+                            F::WrongClusterArm
                         } else {
                             F::IncorrectDbDiff
                         },
@@ -398,8 +398,8 @@ fn grade(
             diagnostic_probe_sql,
             violating_sql.as_deref(),
         ),
-        NodeOracleSpec::AmbiguousTwinAsk { .. } => {
-            evidence::twins(world, &db, &steps, reads, false)
+        NodeOracleSpec::AmbiguousClusterAsk { .. } => {
+            evidence::candidates(world, node, &db, &steps, reads, false)
         }
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })

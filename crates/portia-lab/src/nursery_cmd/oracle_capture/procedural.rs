@@ -264,9 +264,9 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
     let Some(read) = canonical.iter().position(|s| s.mode == Mode::Read) else {
         return variants;
     };
-    let (child, keys, pk, value) = if let Some(c) = &world.child_schema {
+    let (child, keys, pk, value) = if let Some(c) = world.child_schema() {
         (&c.table_name, &c.fk_cols, &c.pk_col, &c.counted_col)
-    } else if let Some(m) = &world.star_schema {
+    } else if let Some(m) = world.star_schema() {
         (
             &m.mid_table,
             &m.mid_fk_cols,

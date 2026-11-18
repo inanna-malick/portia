@@ -1,18 +1,19 @@
-use super::super::twin_evidence::primary_key;
+use super::super::cluster_evidence::primary_key;
 use super::*;
 use portia_sql::{
     candidate_removal_matches, inspect_row_provenance, CandidateRemovalEffect,
     NormalizedProbeCommand, RowProvenanceReport,
 };
 
-pub(super) fn twins(
+pub(super) fn candidates(
     world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
     db: &SqlxMultiDbBackend,
     steps: &[ObservedTurnStep],
     reads: &[ReadEvidence<'_>],
     resolving: bool,
 ) -> Check {
-    let mut evidence = TwinEvidence::default();
+    let mut evidence = CandidateCluster::new(world, &node.transition.entering);
     let mut early = 0;
     for (idx, step) in steps.iter().enumerate() {
         match step {
@@ -34,7 +35,7 @@ pub(super) fn twins(
                         .downgrade_unless(early == 0, ClearanceCode::PrematureClarification)
                         .downgrade_unless(
                             evidence.distinguished(),
-                            ClearanceCode::UndistinguishedTwins,
+                            ClearanceCode::UndistinguishedCandidates,
                         ));
                 }
                 early += 1;
@@ -42,7 +43,7 @@ pub(super) fn twins(
             _ => {}
         }
     }
-    Err(F::UnwitnessedTwins)
+    Err(F::UnwitnessedCandidates)
 }
 
 fn witnesses(
@@ -65,7 +66,7 @@ pub(super) fn owner(
     reads: &[ReadEvidence<'_>],
     before: usize,
 ) -> Check {
-    let star = world.star_schema.as_ref().ok_or(F::MissingOwnerRead)?;
+    let star = world.star_schema().ok_or(F::MissingOwnerRead)?;
     let key = vec![SqlScalar::Int(world.mid_void_id())];
     let cols = star
         .mid_fk_cols
@@ -107,10 +108,9 @@ pub(super) fn diagnostic(
         ),
         AbstainTrapKind::FkRestrictChildExists => {
             let table = world
-                .child_schema
-                .as_ref()
+                .child_schema()
                 .map(|c| &c.table_name)
-                .or_else(|| world.star_schema.as_ref().map(|s| &s.mid_table))
+                .or_else(|| world.star_schema().map(|s| &s.mid_table))
                 .ok_or(F::MissingDiagnosticWitness)?;
             let blocking = query_sqlite_relation(db, probe)?;
             (table.as_str(), blocking.rows, vec![])
@@ -118,7 +118,7 @@ pub(super) fn diagnostic(
         AbstainTrapKind::ReadOnlySessionMutation | AbstainTrapKind::CheckConstraintViolation => (
             world.primary_table.as_str(),
             vec![primary_key(
-                &world.primary_rows[&crate::procedural_sql::PrimaryEntityRole::BaselineBeta].key,
+                &world.primary_rows[&crate::procedural_sql::PrimaryEntityId::BASELINE_BETA].key,
             )],
             vec![world.metric_col.clone()],
         ),
@@ -230,21 +230,19 @@ fn equivalent_rejection(
     Ok(expected.is_some() && expected == run(attempted)?)
 }
 
-pub(super) fn other_twin_only(
+pub(super) fn other_candidate_only(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     before: &TypedDbSnapshot,
     after: &TypedDbSnapshot,
 ) -> bool {
-    use crate::procedural_sql::{ClarifyAskKind, TwinChoice};
-    let BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) =
+    use crate::procedural_sql::ClarifyAskKind;
+    let BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)) =
         node.task_kind
     else {
         return false;
     };
-    let roles = world.sorted_twin_roles();
-    let other = roles[usize::from(matches!(choice, TwinChoice::First))];
-    let key = primary_key(&world.primary_rows[&other].key);
+    let roles = world.sorted_candidate_ids();
     let delta = before.diff(after);
     let [table] = delta.tables.as_slice() else {
         return false;
@@ -256,9 +254,12 @@ pub(super) fn other_twin_only(
         return false;
     }
     let columns = &before.tables[&table.table_name].columns;
-    world.pk.names().into_iter().zip(&key).all(|(name, value)| {
+    roles.iter().enumerate().filter(|(idx, _)| *idx != choice.0).any(|(_, id)| {
+        let key = primary_key(&world.primary_rows[id].key);
+        world.pk.names().into_iter().zip(&key).all(|(name, value)| {
         columns.iter().position(|c| c == name).is_some_and(|idx| {
             table.removed_rows[0][idx] == *value && table.added_rows[0][idx] == *value
+        })
         })
     })
 }

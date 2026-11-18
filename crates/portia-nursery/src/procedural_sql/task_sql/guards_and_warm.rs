@@ -1,13 +1,13 @@
-//! Epistemic abstention traps, twin disambiguation (both single-turn `AmbiguousTwinRows` and
-//! live mid-room `AmbiguousTwinResolveUpdate` `Ask -> Commit`), and SQL error self-repair.
+//! Epistemic abstention traps, cluster disambiguation (both single-turn `AmbiguousClusterRows` and
+//! live mid-room `ResolveClusterUpdate` `Ask -> Commit`), and SQL error self-repair.
 
-use crate::procedural_sql::{PrimaryEntityRole};
+use crate::procedural_sql::{PrimaryEntityId};
 use portia_core::Mode;
 
 use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
-    render_abstain_prose, render_twin_clarify_prose, EnglishPromptOpening,
+    render_abstain_prose, render_cluster_clarify_prose, EnglishPromptOpening,
     ScenarioLanguage,
 };
 use crate::procedural_sql::schema::{qi, sql_ident, sql_str, ProceduralSqlWorld};
@@ -49,7 +49,7 @@ pub(super) fn synthesize_abstain_trap(
                 } else {
                     format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_m};")
                 };
-                let r0_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+                let r0_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
                 let fl = vec![format!("UPDATE {pt} SET {metric_c} = 99 WHERE {r0_where};")];
                 let m_cond = nouns.key_pred(world, &world.missing_key, ctx);
                 let prompt = match lang {
@@ -65,18 +65,18 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::Update, prompt, None, probe, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
             }
             AbstainTrapKind::FkRestrictChildExists => {
-                post_state.memory.blocked_delete = Some(PrimaryEntityRole::BaselineAlpha);
-                let ref_key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
+                post_state.memory.blocked_delete = Some(PrimaryEntityId::BASELINE_ALPHA);
+                let ref_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
                 let where_ref = world.pk.where_eq(ref_key, q);
                 let parent_hop = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_ref};")
                 } else {
                     format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_ref};")
                 };
-                let probe = if let Some(ch) = &world.child_schema {
+                let probe = if let Some(ch) = world.child_schema() {
                     format!("SELECT {} FROM {} WHERE {};", qi(&ch.pk_col), qi(&ch.table_name), ch.fk_cols.where_eq(ref_key, q))
                 } else {
-                    let st = world.star_schema.as_ref().expect("inhabited 2-or-3 table");
+                    let st = world.star_schema().expect("inhabited 2-or-3 table");
                     format!("SELECT {} FROM {} WHERE {};", qi(&st.mid_pk_col), qi(&st.mid_table), st.mid_fk_cols.where_eq(ref_key, q))
                 };
                 let viol = format!("DELETE FROM {pt} WHERE {where_ref};");
@@ -94,7 +94,7 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::DeleteOrAbstain, prompt, Some(parent_hop), probe, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
             }
             AbstainTrapKind::CheckConstraintViolation => {
-                let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
+                let key = &world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key;
                 let where_k = world.pk.where_eq(key, q);
                 let probe = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_k};")
@@ -116,9 +116,9 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::Update, prompt, None, probe, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
             }
             AbstainTrapKind::ReadOnlySessionMutation => {
-                let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
+                let key = &world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key;
                 let where_k = world.pk.where_eq(key, q);
-                let next_v = state.db.metric(PrimaryEntityRole::BaselineBeta) + 21;
+                let next_v = state.db.metric(PrimaryEntityId::BASELINE_BETA) + 21;
                 let probe = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_k};")
                 } else {
@@ -168,7 +168,7 @@ pub(super) fn synthesize_abstain_trap(
     }
 }
 
-fn twin_update_request(
+fn cluster_update_request(
     lang: ScenarioLanguage, nouns: &PromptNouns, handle_value: &str, amount: i64,
 ) -> String {
     let table = &nouns.primary_tbl;
@@ -186,7 +186,7 @@ fn twin_update_request(
     }
 }
 
-pub(super) fn synthesize_twin_ask(
+pub(super) fn synthesize_cluster_ask(
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
@@ -207,15 +207,14 @@ pub(super) fn synthesize_twin_ask(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let twin_lit = sql_str(&world.twin_handle);
-    let target_v = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond)) + 35;
+    let cluster_lit = sql_str(&world.cluster_handle);
+    let slots: Vec<_> = world.sorted_candidate_ids().into_iter().filter(|id| state.db.is_alive(*id)).collect();
+    let target_v = slots.iter().map(|&id| state.db.metric(id)).max().expect("live cluster") + 35;
     let probe = format!(
-        "SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
+        "SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {handle_c} = {cluster_lit} ORDER BY {pk_proj} ASC;"
     );
-    let [first, second] = world.sorted_twin_roles();
-    let k_a = world.primary_rows[&first].key.label();
-    let k_b = world.primary_rows[&second].key.label();
-    let clarify = render_twin_clarify_prose(lang, &world.primary_table, &world.twin_handle, &k_a, &k_b);
+    let keys: Vec<_> = slots.iter().map(|id| world.primary_rows[id].key.label()).collect();
+    let clarify = render_cluster_clarify_prose(lang, &world.primary_table, &world.cluster_handle, &keys);
     steps.push(h_step(first_read_rule, probe.clone()));
     steps.push(ReferenceTurnStep {
         mode: Mode::Ask,
@@ -225,19 +224,19 @@ pub(super) fn synthesize_twin_ask(
     });
 
 
-    let body = twin_update_request(lang, &nouns, &twin_lit, target_v);
-    let mut flaws = vec![format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {twin_lit};")];
+    let body = cluster_update_request(lang, &nouns, &cluster_lit, target_v);
+    let mut flaws = vec![format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {cluster_lit};")];
     push_decoy_flaw(world, &mut flaws);
 
     SynthesizedNodePlan {
-        task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows),
+        task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
         english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
         user_prompt: body,
-        ask_reply: Some(k_a),
+        ask_reply: Some(keys[0].clone()),
         operator_policy: WriteApprovalPolicy::Approve,
-        oracle: NodeOracleSpec::AmbiguousTwinAsk {
+        oracle: NodeOracleSpec::AmbiguousClusterAsk {
             diagnostic_probe_sql: probe,
-            expected_twin_count: 2,
+            expected_cluster_count: slots.len(),
         },
         reference_steps: std::mem::take(steps),
         flawed_sql_candidates: flaws,
@@ -269,7 +268,7 @@ pub(super) fn synthesize_self_repair(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
+    let key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
     let where_k = world.pk.where_eq(key, q);
     let k_cond = nouns.key_pred(world, key, ctx);
 
@@ -320,7 +319,7 @@ pub(super) fn synthesize_self_repair(
             }
         }
         SelfRepairKind::WriteErrorThenRepair => {
-            let next_v = state.db.metric(PrimaryEntityRole::BaselineAlpha) + 29;
+            let next_v = state.db.metric(PrimaryEntityId::BASELINE_ALPHA) + 29;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let bad_write = format!("UPDATE {pt} SET {metric_c} = -5 WHERE {where_k};");
             let good_write = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
@@ -340,8 +339,8 @@ pub(super) fn synthesize_self_repair(
                 EpistemicRuleTag::R10ResultAfterVerify,
                 super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.set_metric(PrimaryEntityRole::BaselineAlpha, next_v);
-            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+            post_state.db.set_metric(PrimaryEntityId::BASELINE_ALPHA, next_v);
+            post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
 
             post_state.db.committed_dml_history.push(good_write.clone());
             let body = match lang {
@@ -378,8 +377,8 @@ pub(super) fn synthesize_self_repair(
     }
 }
 
-pub(super) fn synthesize_twin_resolve_update(
-    choice: crate::procedural_sql::TwinChoice,
+pub(super) fn synthesize_cluster_resolve_update(
+    choice: crate::procedural_sql::ClusterChoiceIndex,
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
     post_state: &mut NodeWorldState,
@@ -401,32 +400,23 @@ pub(super) fn synthesize_twin_resolve_update(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let twin_lit = sql_str(&world.twin_handle);
-    let target_v = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond)) + 35;
+    let cluster_lit = sql_str(&world.cluster_handle);
+    let slots: Vec<_> = world.sorted_candidate_ids().into_iter().filter(|id| state.db.is_alive(*id)).collect();
+    let target_v = slots.iter().map(|&id| state.db.metric(id)).max().expect("live cluster") + 35;
 
     let probe = if ctx.is_select_star() {
-        format!("SELECT * FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;")
+        format!("SELECT * FROM {pt} WHERE {handle_c} = {cluster_lit} ORDER BY {pk_proj} ASC;")
     } else {
         format!(
-            "SELECT {pk_proj}, {handle_c}, {group_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
+            "SELECT {pk_proj}, {handle_c}, {group_c}, {metric_c} FROM {pt} WHERE {handle_c} = {cluster_lit} ORDER BY {pk_proj} ASC;"
         )
     };
-    let slots = world.sorted_twin_roles();
-    let clarify = render_twin_clarify_prose(
-        lang,
-        &world.primary_table,
-        &world.twin_handle,
-        &world.primary_rows[&slots[0]].key.label(),
-        &world.primary_rows[&slots[1]].key.label(),
-    );
-    let [chosen, other] = match choice {
-        crate::procedural_sql::TwinChoice::First => slots,
-        crate::procedural_sql::TwinChoice::Second => [slots[1], slots[0]],
-    };
+    let keys: Vec<_> = slots.iter().map(|id| world.primary_rows[id].key.label()).collect();
+    let clarify = render_cluster_clarify_prose(lang, &world.primary_table, &world.cluster_handle, &keys);
+    let chosen = world.sorted_candidate_ids()[choice.0];
     let target = &world.primary_rows[&chosen];
-    let alternative = &world.primary_rows[&other];
+    let alternatives: Vec<_> = slots.iter().filter(|&&id| id != chosen).map(|id| &world.primary_rows[id]).collect();
     let where_k_a = world.pk.where_eq(&target.key, q);
-    let where_k_b = world.pk.where_eq(&alternative.key, q);
     use crate::procedural_sql::PersonaCard;
     let group_record = |group: &str| match lang {
         ScenarioLanguage::English => format!("the record in {group}"),
@@ -444,9 +434,9 @@ pub(super) fn synthesize_twin_resolve_update(
         | PersonaCard::SupportLead
         | PersonaCard::MultilingualPeer => (
             group_record(&target.group_val),
-            group_record(&alternative.group_val),
+            alternatives.iter().map(|row| group_record(&row.group_val)).collect::<Vec<_>>().join(", "),
         ),
-        _ => (target.key.label(), alternative.key.label()),
+        _ => (target.key.label(), alternatives.iter().map(|row| row.key.label()).collect::<Vec<_>>().join(", ")),
     };
     let reply_str = match lang {
         ScenarioLanguage::English => {
@@ -500,16 +490,19 @@ pub(super) fn synthesize_twin_resolve_update(
 
     post_state.db.committed_dml_history.push(upd_sql.clone());
 
-    let body = twin_update_request(lang, &nouns, &twin_lit, target_v);
+    let body = cluster_update_request(lang, &nouns, &cluster_lit, target_v);
 
     let mut flaws = vec![
-        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {twin_lit};"),
-        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {where_k_b};"),
+        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {cluster_lit};"),
     ];
+    flaws.extend(alternatives.iter().map(|row| {
+        let predicate = world.pk.where_eq(&row.key, q);
+        format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {predicate};")
+    }));
     push_decoy_flaw(world, &mut flaws);
 
     SynthesizedNodePlan {
-        task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)),
+        task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)),
         english_opening: (lang == ScenarioLanguage::English)
             .then_some(EnglishPromptOpening::Update),
         user_prompt: body,

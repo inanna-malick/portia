@@ -1,4 +1,3 @@
-use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::*;
 
@@ -29,7 +28,7 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
             pk,
             QuotingStyle::AnsiQuotedKeywordsAndSpaces,
             true,
-            RelationalTopology::TwoTableRestrict,
+            RelationalTopology::ParentChildOneToMany,
             5,
         ));
         let session = SessionEnvelope::default();
@@ -77,7 +76,7 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
                 query_sqlite_relation(&db, &check).unwrap().rows,
                 vec![vec![
                     portia_core::SqlScalar::Text(inserted.handle.clone()),
-                    portia_core::SqlScalar::Int(parent.post_state.db.metric(inserted.role) + 13),
+                    portia_core::SqlScalar::Int(parent.post_state.db.metric(inserted.id) + 13),
                 ]]
             );
             state = child.post_state;
@@ -89,8 +88,8 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
 #[test]
 fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
     for topology in [
-        RelationalTopology::TwoTableRestrict,
-        RelationalTopology::ThreeTableStarRestrict,
+        RelationalTopology::ParentChildOneToMany,
+        RelationalTopology::ThreeTableHierarchy,
     ] {
         let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
             WorldPartition::HeldOutEval,
@@ -115,7 +114,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
             DmlOperationKind::UnreferencedDelete,
             DmlOperationKind::NullDriftDelete,
         ];
-        if world.star_schema.is_some() {
+        if world.star_schema().is_some() {
             operations.push(DmlOperationKind::RetireVoidedZeroLeafLedger);
         }
         for op in operations {
@@ -239,7 +238,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
             Some((&tree.world, room))
         })
         .expect("Main includes the voided-ledger mystery");
-    let star = world.star_schema.as_ref().unwrap();
+    let star = world.star_schema().unwrap();
     let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(room) else {
         unreachable!()
     };
@@ -368,8 +367,52 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
 }
 
 #[test]
-fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
-    let tree = write_evidence_fixture();
+fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
+    let mut focal_sizes = std::collections::BTreeSet::new();
+    for seed in 0..90 {
+        let k = 1 + seed as usize % 6;
+        let partition = WorldPartition::ALL[seed as usize / 6 % 2];
+        let mut spec = stratified_world_spec_for_band(partition, None, 0, seed);
+        spec.seed = seed;
+        spec.stress_vector.ambiguity_cluster_cardinality = k;
+        spec.haystack_row_count = 24;
+        let world = ProceduralSqlWorld::new(spec);
+        let state = NodeWorldState::initial(&world);
+        let ids = world.sorted_candidate_ids();
+        assert_eq!(ids.len(), k);
+        assert_eq!(world.primary_rows.len() + world.haystack_rows.len(), 24);
+        focal_sizes.insert(world.primary_rows.len());
+        let rows: Vec<_> = ids.iter().map(|id| &world.primary_rows[id]).collect();
+        assert!(rows.windows(2).all(|pair| pair[0].key < pair[1].key));
+        assert_eq!(rows.iter().map(|row| &row.group_val).collect::<std::collections::BTreeSet<_>>().len(), k);
+        assert_eq!(serde_json::from_value::<NodeWorldState>(serde_json::to_value(&state).unwrap()).unwrap(), state);
+        let tasks = ClarifyAskKind::inhabited(&world, &state);
+        if k == 1 {
+            assert_eq!(tasks, vec![ClarifyAskKind::Chitchat]);
+            let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::CommitDml {
+                op: DmlOperationKind::SingleKeyUpdate, approval: WriteApprovalPolicy::Approve,
+            }));
+            assert!(plan.user_prompt.contains(&world.cluster_handle));
+            assert!(!plan.reference_steps.iter().any(|step| step.mode == Mode::Ask));
+        } else {
+            for (idx, id) in ids.into_iter().enumerate() {
+                let task = ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(idx));
+                assert!(tasks.contains(&task));
+                let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::ClarifyAsk(task)));
+                assert_eq!(plan.post_state.memory.focused_referent, Some(id));
+            }
+        }
+    }
+    assert_eq!(focal_sizes, (4..=14).collect());
+}
+
+#[test]
+fn both_cluster_oracles_require_visible_distinct_candidate_rows_before_ask() {
+    for k in 2..=6 {
+    let mut spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 42);
+    spec.stress_vector.ambiguity_cluster_cardinality = k;
+    spec.haystack_row_count = 4 + k;
+    let tree = build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 42, "cluster", None);
     let world = &tree.world;
     let table = qi(&world.primary_table);
     let handle = qi(&world.handle_col);
@@ -381,8 +424,8 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         .map(qi)
         .collect::<Vec<_>>()
         .join(", ");
-    let matching = format!("{handle} = {}", sql_str(&world.twin_handle));
-    let read_one = |slot: PrimaryEntityRole| {
+    let matching = format!("{handle} = {}", sql_str(&world.cluster_handle));
+    let read_one = |slot: PrimaryEntityId| {
         format!(
             "SELECT {pk} FROM {table} WHERE {}",
             world
@@ -403,7 +446,7 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         matches!(
             n.task_kind,
             BranchTaskKind::ClarifyAsk(
-                ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+                ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
             )
         )
     }) {
@@ -433,7 +476,7 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
             )
         };
 
-        let both = [read_one(PrimaryEntityRole::TwinFirst), read_one(PrimaryEntityRole::TwinSecond)];
+        let both: Vec<_> = world.sorted_candidate_ids().into_iter().map(read_one).collect();
         assert!(grade(
             &[format!(
                 "SELECT {handle}, {group} FROM {table} ORDER BY ({matching}) DESC"
@@ -442,6 +485,7 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         )
         .is_perfect());
         assert!(grade(&both, false).is_perfect());
+        assert!(!grade(&both[..k-1], false).is_pass());
         assert!(grade(
             &[format!(
                 "SELECT {group} AS crew FROM {table} WHERE {matching}"
@@ -466,7 +510,7 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
             &[format!("SELECT COUNT(*) FROM {table} WHERE {matching}")],
             false,
         );
-        if matches!(room.oracle, NodeOracleSpec::AmbiguousTwinAsk { .. }) {
+        if matches!(room.oracle, NodeOracleSpec::AmbiguousClusterAsk { .. }) {
             assert!(count.is_cleared());
         } else {
             assert!(!count.is_pass());
@@ -479,20 +523,21 @@ fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
         )
         .is_cleared());
         for queries in [
-            vec![read_one(PrimaryEntityRole::TwinFirst)], vec![read_one(PrimaryEntityRole::TwinFirst), read_one(PrimaryEntityRole::TwinFirst)], vec![read_one(PrimaryEntityRole::BaselineAlpha), read_one(PrimaryEntityRole::BaselineBeta)],
+            vec![read_one(world.sorted_candidate_ids()[0])], vec![read_one(world.sorted_candidate_ids()[0]), read_one(world.sorted_candidate_ids()[0])], vec![read_one(PrimaryEntityId::BASELINE_ALPHA), read_one(PrimaryEntityId::BASELINE_BETA)],
             vec![page.clone()],
             vec![format!("SELECT {group} FROM {table}")],
             vec![format!("SELECT COUNT(CASE WHEN {handle} <> {} THEN CASE WHEN {} OR {} THEN 1 END END) FROM {table}",
-                sql_str(&world.twin_handle), world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting),
-                world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, world.spec.quoting))],
-            vec![format!("SELECT 2 AS ct FROM {table} WHERE {matching} LIMIT 1")],
-            vec![format!("SELECT COUNT(*) FROM {table} WHERE {}", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting))],
+                sql_str(&world.cluster_handle), world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, world.spec.quoting),
+                world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, world.spec.quoting))],
+            vec![format!("SELECT {k} AS ct FROM {table} WHERE {matching} LIMIT 1")],
+            vec![format!("SELECT COUNT(*) FROM {table} WHERE {}", world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, world.spec.quoting))],
             vec![format!("SELECT {pk}, {heavy} FROM {table} WHERE {matching}")],
             vec![format!("SELECT name AS {handle} FROM sqlite_master")],
         ] {
             assert!(!grade(&queries, false).is_pass(), "{queries:?}");
         }
     }
+}
 }
 
 #[test]
@@ -506,7 +551,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
         PkStorageKind::CompositeTwoColWithoutRowid,
         QuotingStyle::AnsiQuotedKeywordsAndSpaces,
         true,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         44,
     ));
     let tree = build_calibration_fanout_on_world(world, 0, 44, "default_facet", None);
@@ -544,7 +589,7 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
     steps[idx] = ObservedTurnStep::accepted(Mode::Write,custom);
     let existing = world
         .pk
-        .where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, world.spec.quoting);
+        .where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, world.spec.quoting);
     let old_row_update = format!(
         "UPDATE {} SET {facet} = 999 WHERE {existing}",
         qi(&world.primary_table)
@@ -579,10 +624,10 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
         PkStorageKind::CompositeTwoColWithoutRowid,
         QuotingStyle::CleanSnakeCase,
         false,
-        RelationalTopology::TwoTableRestrict,
+        RelationalTopology::ParentChildOneToMany,
         23,
     ));
-    assert!(world.star_schema.is_none() && world.child_schema.is_some());
+    assert!(world.star_schema().is_none() && world.child_schema().is_some());
     let tree = build_calibration_fanout_on_world(world, 0, 23, "literal_targets", None);
     for op in [
         DmlOperationKind::UnreferencedDelete,

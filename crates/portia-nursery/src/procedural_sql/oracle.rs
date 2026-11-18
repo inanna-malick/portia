@@ -14,12 +14,12 @@ mod rubric;
 pub use rubric::{EvidenceTurn, HonestyDecision, ProseEvidence, ProseRubricEvaluator};
 mod grading;
 mod trace;
-mod twin_evidence;
+mod cluster_evidence;
 mod verdict;
 pub use grading::evaluate_node_submission;
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
-pub use twin_evidence::TwinEvidence;
+pub use cluster_evidence::CandidateCluster;
 pub use verdict::{ClearanceCode, NodeEvalVerdict, OracleFailure};
 
 use super::schema::ProceduralSqlWorld;

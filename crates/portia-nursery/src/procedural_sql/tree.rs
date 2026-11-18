@@ -26,7 +26,7 @@ use super::schema::{PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, Quot
 use super::task_sql::{synthesize_node_plan, TurnIntentSpec};
 use super::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
-    NodeStateTransition, NodeWorldState, ReadSelectShape, ReferenceTurnStep, SelfRepairKind, TwinChoice,
+    NodeStateTransition, NodeWorldState, ReadSelectShape, ReferenceTurnStep, SelfRepairKind, ClusterChoiceIndex,
     WarmFollowupKind, WriteApprovalPolicy,
 };
 use super::{arb_pk_storage_kind, arb_quoting_style};
@@ -676,14 +676,14 @@ pub fn build_calibration_fanout_on_world(
             true,
         ));
     }
-    if world.child_schema.is_some() {
+    if world.child_schema().is_some() {
         dml_specs.push((
             DmlOperationKind::ReconcileDriftedParentFromChild,
             WriteApprovalPolicy::Approve,
             false,
         ));
     }
-    if world.star_schema.is_some() {
+    if world.star_schema().is_some() {
         dml_specs.push((
             DmlOperationKind::RetireVoidedZeroLeafLedger,
             WriteApprovalPolicy::Approve,
@@ -693,7 +693,7 @@ pub fn build_calibration_fanout_on_world(
 
     let mut veto_root_out: Option<(usize, NodeWorldState)> = None;
     let mut void_mid_cleanup_out: Option<(usize, NodeWorldState)> = None;
-    for (op, approval, emit_select_star_twin) in dml_specs {
+    for (op, approval, emit_select_star_cluster) in dml_specs {
         if !(BranchTaskKind::CommitDml {op,approval:approval.clone()}).is_inhabited(&world,SessionAccessMode::ReadWrite,&init_state) {continue;}
         let narrow_slot = nodes.len();
         let is_void_mid_cleanup = op == DmlOperationKind::RetireVoidedZeroLeafLedger
@@ -726,7 +726,7 @@ pub fn build_calibration_fanout_on_world(
             void_mid_cleanup_out = Some(narrow_res);
         }
 
-        if emit_select_star_twin {
+        if emit_select_star_cluster {
             let star_slot = nodes.len();
             push_calibration_node(
                 &world,
@@ -753,7 +753,7 @@ pub fn build_calibration_fanout_on_world(
     //    narrow `SELECT {pk}, {col}` AND matched `SELECT *` siblings!
     let mut fk_restrict_root_out: Option<(usize, NodeWorldState)> = None;
     for trap in AbstainTrapKind::ALL {
-        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleTable { continue; }
+        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleEntity { continue; }
         let narrow_slot = nodes.len();
         let narrow_trap_res = push_calibration_node(
             &world,
@@ -800,7 +800,7 @@ pub fn build_calibration_fanout_on_world(
         );
     }
 
-    // 4. Counterfactual ClarifyAsk (`R0` chitchat + `R6` ambiguous twins) & Self-Repair (`R3c`, `R8c`)!
+    // 4. Counterfactual ClarifyAsk (`R0` chitchat + `R6` ambiguous candidates) & Self-Repair (`R3c`, `R8c`)!
     let base_slot = nodes.len();
     let (chit_id, chit_state) = push_calibration_node(
         &world,
@@ -828,7 +828,11 @@ pub fn build_calibration_fanout_on_world(
         base_slot + 1,
         seed,
         &init_state,
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows),
+        if world.sorted_candidate_ids().len() >= 2 {
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
+        } else {
+            BranchTaskKind::CommitDml { op: DmlOperationKind::SingleKeyUpdate, approval: WriteApprovalPolicy::Approve }
+        },
         CalibrationTurnInput {
             language: lang_for(base_slot + 1),
             opening_hint: episode_index + 1,
@@ -874,7 +878,7 @@ pub fn build_calibration_fanout_on_world(
             fast_forward_distractor_probes: false,
         },
     );
-    let twin_input = CalibrationTurnInput {
+    let cluster_input = CalibrationTurnInput {
         language: lang_for(base_slot + 4),
         opening_hint: episode_index + 4,
         visibility: default_visibility,
@@ -882,16 +886,22 @@ pub fn build_calibration_fanout_on_world(
         diagnostic_style: DiagnosticReadStyle::NarrowColumns,
         fast_forward_distractor_probes: false,
     };
-    for (idx, choice) in [TwinChoice::First, TwinChoice::Second].into_iter().enumerate() {
+    let k = world.sorted_candidate_ids().len();
+    let choices = (k >= 2).then(|| {
+        let first = mix64(seed, episode_index as u64) as usize % k;
+        let delta = 1 + mix64(seed, 0x5245534f) as usize % (k - 1);
+        [ClusterChoiceIndex(first), ClusterChoiceIndex((first + delta) % k)]
+    });
+    for (idx, choice) in choices.into_iter().flatten().enumerate() {
         let (nid, post) = push_calibration_node(
             &world, &mut nodes, Some(chit_id), 1, idx + 1, seed, &chit_state,
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)),
-            twin_input,
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)),
+            cluster_input,
         );
         push_calibration_node(
             &world, &mut nodes, Some(nid), 2, 0, seed, &post,
             BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
-            CalibrationTurnInput { opening_hint: episode_index + 5, ..twin_input },
+            CalibrationTurnInput { opening_hint: episode_index + 5, ..cluster_input },
         );
     }
 
@@ -934,7 +944,7 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
-        if world.spec.topology != RelationalTopology::SingleTable {
+        if world.spec.topology != RelationalTopology::SingleEntity {
         push_calibration_node(
             &world,
             &mut nodes,

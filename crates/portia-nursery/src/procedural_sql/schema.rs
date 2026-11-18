@@ -7,7 +7,7 @@
 //! `ON DELETE RESTRICT` + `CHECK` constraints across strict `CalibrationTrain` / `HeldOutEval`
 //! lexical partitions.
 
-use crate::procedural_sql::{PrimaryEntityRole, MidLedgerId, MidStatus};
+use crate::procedural_sql::{PrimaryEntityId, MidLedgerId, MidStatus};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -30,6 +30,9 @@ use super::lexicon::{
     WorldIdentifierInventory, WorldPartition,
 };
 use super::roguelite_deck::{FloorRelic, NurseryAct, SchemaArchetype, XHardFlavor};
+
+mod catalog;
+pub use catalog::{AuditTrailSchema, JunctionLink, JunctionSchema, TableBlueprint, ViewBlueprint, WorldCatalog};
 
 pub const MIN_PROCEDURAL_TABLES: usize = 1;
 pub const MAX_PROCEDURAL_TABLES: usize = 30;
@@ -104,33 +107,37 @@ impl QuotingStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationalTopology {
-    SingleTable,
-    TwoTableRestrict,
-    ThreeTableStarRestrict,
+    SingleEntity,
+    ParentChildOneToMany,
+    ThreeTableHierarchy,
+    ManyToManyJunction,
+    BaseTablesWithSummaryView,
+    SoftDeleteAndAuditTrail,
 }
 
 impl RelationalTopology {
-    pub const ALL: [Self; 3] = [
-        Self::SingleTable,
-        Self::TwoTableRestrict,
-        Self::ThreeTableStarRestrict,
+    pub const ALL: [Self; 6] = [
+        Self::SingleEntity, Self::ParentChildOneToMany, Self::ThreeTableHierarchy,
+        Self::ManyToManyJunction, Self::BaseTablesWithSummaryView, Self::SoftDeleteAndAuditTrail,
     ];
 
-    #[must_use]
+    /// Minimum number of discoverable relations, including views.
     pub const fn min_tables(self) -> usize {
         match self {
-            Self::SingleTable => 1,
-            Self::TwoTableRestrict => 2,
-            Self::ThreeTableStarRestrict => 3,
+            Self::SingleEntity => 1,
+            Self::ParentChildOneToMany | Self::SoftDeleteAndAuditTrail => 2,
+            Self::ThreeTableHierarchy | Self::ManyToManyJunction | Self::BaseTablesWithSummaryView => 3,
         }
     }
 
-    #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::SingleTable => "single_table",
-            Self::TwoTableRestrict => "two_table_fk_restrict",
-            Self::ThreeTableStarRestrict => "three_table_star_restrict",
+            Self::SingleEntity => "single_entity",
+            Self::ParentChildOneToMany => "parent_child_one_to_many",
+            Self::ThreeTableHierarchy => "three_table_hierarchy",
+            Self::ManyToManyJunction => "many_to_many_junction",
+            Self::BaseTablesWithSummaryView => "base_tables_with_summary_view",
+            Self::SoftDeleteAndAuditTrail => "soft_delete_and_audit_trail",
         }
     }
 }
@@ -343,6 +350,10 @@ fn infer_act_from_shape(
     }
 }
 
+fn minimum_focal_rows(candidate_count: usize) -> usize {
+    if candidate_count == 1 { 4 } else { 4 + candidate_count }
+}
+
 impl ProceduralWorldSpec {
     /// Construct a normalized [`ProceduralWorldSpec`] directly from a [`RogueliteStressVector`].
     #[must_use]
@@ -356,11 +367,11 @@ impl ProceduralWorldSpec {
         seed: u64,
     ) -> Self {
         let topology = if stress_vector.fk_chain_depth >= 3 {
-            RelationalTopology::ThreeTableStarRestrict
+            RelationalTopology::ThreeTableHierarchy
         } else if stress_vector.fk_chain_depth == 2 {
-            RelationalTopology::TwoTableRestrict
+            RelationalTopology::ParentChildOneToMany
         } else {
-            RelationalTopology::SingleTable
+            RelationalTopology::SingleEntity
         };
         let pk_cols = match pk_storage {
             PkStorageKind::SingleIntegerPk | PkStorageKind::SwarmUuidSlug => 1,
@@ -383,9 +394,12 @@ impl ProceduralWorldSpec {
         let clamped_tables = stress_vector
             .schema_graph_topology
             .clamp(topology.min_tables(), MAX_PROCEDURAL_TABLES);
+        let k = stress_vector.ambiguity_cluster_cardinality.clamp(1, 6);
+        stress_vector.ambiguity_cluster_cardinality = k;
+        let min_focal = minimum_focal_rows(k);
         let clamped_rows = stress_vector
             .row_haystack_size
-            .clamp(6, MAX_PROCEDURAL_HAYSTACK_ROWS);
+            .clamp(min_focal, MAX_PROCEDURAL_HAYSTACK_ROWS);
 
         stress_vector = stress_vector
             .with_dimension(RogueliteDimension::RowHaystackSize, clamped_rows)
@@ -467,6 +481,7 @@ impl ProceduralWorldSpec {
         seed: u64,
     ) -> Self {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
+        sv.ambiguity_cluster_cardinality = 2;
         sv.row_haystack_size = 6;
         sv.schema_graph_topology = table_count;
         sv.column_width_arity = columns_per_table;
@@ -480,7 +495,21 @@ impl ProceduralWorldSpec {
             quoting,
             nullable_real,
             seed,
-        )
+        ).with_topology(topology)
+    }
+
+    #[must_use]
+    pub fn with_topology(mut self, topology: RelationalTopology) -> Self {
+        self.topology = topology;
+        self.table_count = self.table_count.max(topology.min_tables());
+        self.stress_vector = self.stress_vector.with_dimension(RogueliteDimension::SchemaGraphTopology, self.table_count);
+        self.stress_vector.fk_chain_depth = match topology {
+            RelationalTopology::SingleEntity => 1,
+            RelationalTopology::ParentChildOneToMany | RelationalTopology::BaseTablesWithSummaryView
+            | RelationalTopology::SoftDeleteAndAuditTrail => 2,
+            RelationalTopology::ThreeTableHierarchy | RelationalTopology::ManyToManyJunction => 3,
+        };
+        self
     }
 
     /// Map a [`PrimaryKeyIsomorphism`] onto this spec's [`PkStorageKind`] and re-normalize.
@@ -496,7 +525,7 @@ impl ProceduralWorldSpec {
             self.nullable_real,
             self.seed,
         )
-        .with_act_and_archetype(self.act, self.schema_archetype);
+        .with_act_and_archetype(self.act, self.schema_archetype).with_topology(self.topology);
         out.floor_relics = relics;
         out
     }
@@ -527,18 +556,22 @@ impl ProceduralWorldSpec {
 struct SeededRowLayout {
     mid_ranks: std::collections::BTreeMap<MidLedgerId,usize>,
     child_ranks: [usize; 4],
-    drift_role: PrimaryEntityRole,
+    drift_role: PrimaryEntityId,
     drift_excess: i64,
 }
 
 fn shuffled_ranks<const N: usize>(seed: u64, salt: u64) -> [usize; N] {
     let mut ranks = std::array::from_fn(|idx| idx);
+    shuffle_ranks(&mut ranks, seed, salt);
+    ranks
+}
+
+fn shuffle_ranks(ranks: &mut [usize], seed: u64, salt: u64) {
     let mut draw = mix64(seed, salt);
-    for end in (1..N).rev() {
+    for end in (1..ranks.len()).rev() {
         draw = mix64(draw, end as u64);
         ranks.swap(end, (draw % (end as u64 + 1)) as usize);
     }
-    ranks
 }
 
 /// Fully materialized procedural SQL world: authentic SQLite DDL, deterministic edge-case rows,
@@ -561,19 +594,18 @@ pub struct ProceduralSqlWorld {
     pub nullable_real_cols: Option<NullableRealColumns>,
     pub primary_facet_cols: Vec<String>,
     pub primary_decoy_cols: Vec<String>,
-    pub child_schema: Option<ChildTableSchema>,
-    pub star_schema: Option<StarChainSchema>,
+    pub catalog: WorldCatalog,
     pub distractors: Vec<DistractorTableSchema>,
-    /// Six canonical primary rows: `[0]=allow, [1]=ask, [2]=unref(NULL/-3.75), [3]=empty_mid_owner(NULL/+2.25), [4]=twin_a, [5]=twin_b`.
-    pub primary_rows: std::collections::BTreeMap<PrimaryEntityRole,SeededPrimaryRow>,
-    /// Near-colliding entity handle swarm centered on `primary_rows[&PrimaryEntityRole::BaselineAlpha].handle`.
+    /// Six canonical primary rows: `[0]=allow, [1]=ask, [2]=unref(NULL/-3.75), [3]=empty_mid_owner(NULL/+2.25), [4]=cluster_a, [5]=cluster_b`.
+    pub primary_rows: std::collections::BTreeMap<PrimaryEntityId,SeededPrimaryRow>,
+    /// Near-colliding entity handle swarm centered on `primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle`.
     pub identifier_swarm: IdentifierSwarm,
     /// Additional haystack rows (`row_haystack_size - 6`) positioned around `primary_rows` by `NeedleDepth`.
     pub haystack_rows: Vec<SeededPrimaryRow>,
     pub group_alpha: String,
     pub group_beta: String,
     pub dormant_group: String,
-    pub twin_handle: String,
+    pub cluster_handle: String,
     pub having_threshold: i64,
     pub missing_key: PrimaryKeyValue,
     pub base_insert_key: PrimaryKeyValue,
@@ -616,7 +648,12 @@ pub fn format_real_sql(val: f64) -> String {
 
 impl ProceduralSqlWorld {
     #[must_use]
-    pub fn new(spec: ProceduralWorldSpec) -> Self {
+    pub fn new(mut spec: ProceduralWorldSpec) -> Self {
+        let k = spec.stress_vector.ambiguity_cluster_cardinality.clamp(1, 6);
+        spec.stress_vector.ambiguity_cluster_cardinality = k;
+        let min_focal = minimum_focal_rows(k);
+        spec.haystack_row_count = spec.haystack_row_count.clamp(min_focal, MAX_PROCEDURAL_HAYSTACK_ROWS);
+        spec.stress_vector.row_haystack_size = spec.haystack_row_count;
         let pack = domain_pack(spec.partition, spec.domain_index);
         let qpack = quoted_column_pack(spec.partition, spec.seed);
         let is_opaque = spec.quoting == QuotingStyle::OpaqueGibberish;
@@ -751,7 +788,7 @@ impl ProceduralSqlWorld {
             })
             .collect();
 
-        let child_schema = (spec.topology == RelationalTopology::TwoTableRestrict).then(|| {
+        let build_child = |next_opaque: &mut dyn FnMut(bool, usize) -> String| {
             let core = 1 + pk.count() + 2;
             let n_decoys = decoy_cols.len().min(spec.columns_per_table.saturating_sub(core));
             let decoys: Vec<String> = (0..n_decoys)
@@ -802,9 +839,9 @@ impl ProceduralSqlWorld {
                 facet_cols: facets,
                 decoy_cols: decoys,
             }
-        });
+        };
 
-        let star_schema = (spec.topology == RelationalTopology::ThreeTableStarRestrict).then(|| {
+        let build_hierarchy = |next_opaque: &mut dyn FnMut(bool, usize) -> String| {
             let mid_core = 1 + pk.count() + 2;
             let n_mid_decoys = decoy_cols
                 .len()
@@ -935,7 +972,9 @@ impl ProceduralSqlWorld {
                 leaf_facet_cols: leaf_facets,
                 leaf_decoy_cols: leaf_decoys,
             }
-        });
+        };
+        let catalog = WorldCatalog::new(&spec, &pk, &primary_table, &handle_col, &metric_col,
+            build_child, build_hierarchy, &mut next_opaque);
 
         let distractor_count = spec.table_count.saturating_sub(spec.topology.min_tables());
         let distractors: Vec<DistractorTableSchema> = (0..distractor_count)
@@ -1021,13 +1060,10 @@ impl ProceduralSqlWorld {
                     PrimaryKeyValue::TextSlug(format!("{id_pfx}-{slug_slot_char}{:02}", slot + 1))
                 }
                 PkStorageKind::CompositeTwoColWithoutRowid => {
-                    let (k1, k2) = match slot {
-                        0 => (k1_a.clone(), 1),
-                        1 => (k1_a.clone(), 2),
-                        2 => (k1_a.clone(), 3),
-                        3 => (k1_b.clone(), 1),
-                        4 => (k1_b.clone(), 2),
-                        _ => (k1_b.clone(), 3),
+                    let (k1, k2) = if slot < 3 {
+                        (k1_a.clone(), slot as i64 + 1)
+                    } else {
+                        (k1_b.clone(), slot as i64 - 2)
                     };
                     PrimaryKeyValue::Composite { k1, k2 }
                 }
@@ -1080,8 +1116,11 @@ impl ProceduralSqlWorld {
         let lanes = shuffled_ranks::<32>(spec.seed, 0x4c41_4e45);
         let stem = |i: usize| format!("{tag_num}-u{:02}", lanes[i] + 1);
         let handle = |i| format!("{}-{}", pack.slug_prefix, stem(i).to_ascii_uppercase());
-        let [allow_handle, ask_handle, unref_handle, empty_mid_handle, twin_handle, base_insert_handle] =
+        let [allow_handle, ask_handle, unref_handle, empty_mid_handle, shared_handle, base_insert_handle] =
             std::array::from_fn(handle);
+        let cluster_handle = if k == 1 { allow_handle.clone() } else { shared_handle };
+        let focal_limit = spec.haystack_row_count.min(14);
+        let focal_count = min_focal + (mix64(spec.seed, 0x464f_4341) % (focal_limit - min_focal + 1) as u64) as usize;
         let swarm_stem = stem(0);
 
         let raw_swarm = generate_identifier_swarm(
@@ -1134,12 +1173,13 @@ impl ProceduralSqlWorld {
             ),
         };
 
-        let extra_haystack_count = spec.haystack_row_count.saturating_sub(6);
-        let needle_index = spec.stress_vector.needle_depth.needle_row_index(extra_haystack_count + 6);
-        let mut primary_ranks = shuffled_ranks::<6>(spec.seed, 0x5241_4e4b);
+        let extra_haystack_count = spec.haystack_row_count.saturating_sub(focal_count);
+        let needle_index = spec.stress_vector.needle_depth.needle_row_index(extra_haystack_count + focal_count);
+        let mut primary_ranks: Vec<_> = (0..focal_count).collect();
+        shuffle_ranks(&mut primary_ranks, spec.seed, 0x5241_4e4b);
         // Each possible role-0 rank must leave enough haystack keys on either side.
         let low = needle_index.saturating_sub(extra_haystack_count);
-        let high = needle_index.min(5);
+        let high = needle_index.min(focal_count - 1);
         let needle_rank = low + (mix64(spec.seed, 0x4e45_4544) % (high - low + 1) as u64) as usize;
         let old_position = primary_ranks.iter().position(|&rank| rank == needle_rank).unwrap();
         primary_ranks.swap(0, old_position);
@@ -1149,7 +1189,7 @@ impl ProceduralSqlWorld {
             ask_handle.as_str(),
             unref_handle.as_str(),
             empty_mid_handle.as_str(),
-            twin_handle.as_str(),
+            cluster_handle.as_str(),
             base_insert_handle.as_str(),
         ];
         let near_misses: Vec<String> = identifier_swarm
@@ -1211,10 +1251,10 @@ impl ProceduralSqlWorld {
         }
 
         // Having threshold: Row 0 (`140 + 2*jitter`) >= threshold (`115 + 2*jitter`),
-        // Twin rows 4 & 5 (`60 + jitter` and `65 + jitter`) individually < threshold, sum `125 + 2*jitter` >= threshold!
+        // A shared handle qualifies on its aggregate while each individual candidate remains below the threshold.
         // Rows 1, 2, 3 (`45 + jitter`, `25 + jitter`, `35 + jitter`) individually < threshold.
         let having_threshold = 115 + 2 * jitter;
-        let primary_rows = [
+        let mut primary_rows = vec![
             SeededPrimaryRow {
                 key: make_key(primary_ranks[0]),
                 handle: allow_handle,
@@ -1263,40 +1303,41 @@ impl ProceduralSqlWorld {
                 drift_real: 2.25,
                 stamp_val: Some(s3),
             },
-            SeededPrimaryRow {
-                key: make_key(primary_ranks[4]),
-                handle: twin_handle.clone(),
-                group_val: group_alpha.clone(),
-                metric_val: 60 + jitter,
-                rate_val: 18 + (jitter % 8),
-                order_rank: 15,
-                check_val: check_ok.clone(),
-                offset_real: Some(0.0),
-                drift_real: 0.75,
-                stamp_val: Some(s4),
-            },
-            SeededPrimaryRow {
-                key: make_key(primary_ranks[5]),
-                handle: twin_handle.clone(),
-                group_val: group_beta.clone(),
-                metric_val: 65 + jitter,
-                rate_val: 22 + (jitter % 8),
-                order_rank: 25,
-                check_val: check_ok,
-                offset_real: Some(0.5),
-                drift_real: 1.5,
-                stamp_val: Some(s5),
-            },
         ];
+        for (idx, &rank) in primary_ranks.iter().enumerate().skip(4) {
+            let slot = idx - 4;
+            let candidate = k >= 2 && slot < k;
+            let group_val = match slot {
+                0 => group_alpha.clone(),
+                1 => group_beta.clone(),
+                _ => format!("{clean_owner}_{}", ["central", "coastal", "upland", "valley"][slot % 4]),
+            };
+            primary_rows.push(SeededPrimaryRow {
+                key: make_key(rank),
+                handle: if candidate { cluster_handle.clone() } else { format!("{}-F{}", pack.slug_prefix, idx) },
+                group_val,
+                metric_val: if candidate { 60 + 5 * slot as i64 + jitter } else { 12 + slot as i64 },
+                rate_val: 18 + slot as i64 + jitter % 8,
+                order_rank: 15 + 10 * slot as i64,
+                check_val: check_ok.clone(),
+                offset_real: Some(slot as f64 / 2.0),
+                drift_real: 0.75 * (slot + 1) as f64,
+                stamp_val: Some(if slot % 2 == 0 { s4.clone() } else { s5.clone() }),
+            });
+        }
+        let drift_targets: Vec<_> = (0..primary_rows.len())
+            .filter(|i| *i < 2 || *i >= 4)
+            .map(PrimaryEntityId)
+            .collect();
 
         let layout = SeededRowLayout {
             mid_ranks: MidLedgerId::ALL.into_iter().zip(shuffled_ranks::<6>(spec.seed, 0x4d49_4453)).collect(),
             child_ranks: shuffled_ranks(spec.seed, 0x4348_4944),
-            drift_role: [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond][(mix64(spec.seed, 0x4452_4946) % 4) as usize],
+            drift_role: drift_targets[(mix64(spec.seed, 0x4452_4946) as usize) % drift_targets.len()],
             drift_excess: 1 + (mix64(spec.seed, 0x4558_4353) % 9) as i64,
         };
         let domain_idx = spec.domain_index as i64;
-        Self {
+        let mut world = Self {
             spec,
             domain_slug: pack.domain_slug.to_string(),
             domain_concept: pack.domain_concept.to_string(),
@@ -1312,16 +1353,15 @@ impl ProceduralSqlWorld {
             nullable_real_cols,
             primary_facet_cols,
             primary_decoy_cols: decoy_cols,
-            child_schema,
-            star_schema,
+            catalog,
             distractors,
-            primary_rows: PrimaryEntityRole::SEEDED.into_iter().zip(primary_rows).collect(),
+            primary_rows: primary_rows.into_iter().enumerate().map(|(idx, row)| (PrimaryEntityId(idx), row)).collect(),
             identifier_swarm,
             haystack_rows,
             group_alpha,
             group_beta,
             dormant_group,
-            twin_handle,
+            cluster_handle,
             having_threshold,
             missing_key,
             base_insert_key,
@@ -1331,24 +1371,22 @@ impl ProceduralSqlWorld {
             leaf_base_id: 300 + 10 * domain_idx,
             child_base_id: 100 + 10 * domain_idx,
             backfill_stamp,
-        }
+        };
+        world.catalog.tables = world.lower_tables();
+        world
     }
+
+    pub fn child_schema(&self) -> Option<&ChildTableSchema> { self.catalog.graph.child() }
+    pub fn star_schema(&self) -> Option<&StarChainSchema> { self.catalog.graph.star() }
+    pub fn junction(&self) -> Option<&JunctionSchema> { self.catalog.graph.junction() }
+    pub fn audit(&self) -> Option<&AuditTrailSchema> { self.catalog.graph.audit() }
+    pub fn summary_view(&self) -> Option<&ViewBlueprint> { self.catalog.views.first() }
 
     /// Ordered list of all user table names in DDL creation order.
     #[must_use]
     pub fn all_table_names(&self) -> Vec<String> {
-        let mut out = vec![self.primary_table.clone()];
-        if let Some(child) = &self.child_schema {
-            out.push(child.table_name.clone());
-        }
-        if let Some(star) = &self.star_schema {
-            out.push(star.mid_table.clone());
-            out.push(star.leaf_table.clone());
-        }
-        for d in &self.distractors {
-            out.push(d.table_name.clone());
-        }
-        out
+        self.catalog.tables.iter().map(|t| &t.name)
+            .chain(self.catalog.views.iter().map(|v| &v.name)).cloned().collect()
     }
 
     /// All decoy sentinel column names present across the world's tables.
@@ -1360,6 +1398,13 @@ impl ProceduralSqlWorld {
     /// Generate `CREATE TABLE` DDL statements for the world.
     #[must_use]
     pub fn ddl_sql(&self) -> String {
+        self.catalog.tables.iter().map(|t| t.definition.as_str())
+            .chain(self.catalog.views.iter().map(|v| v.definition.as_str()))
+            .collect()
+    }
+
+    fn lower_tables(&self) -> Vec<TableBlueprint> {
+        let mut tables = Vec::new();
         let sentinel = self.spec.partition.decoy_sentinel();
         let mut ddl = String::new();
 
@@ -1404,6 +1449,9 @@ impl ProceduralSqlWorld {
                 qi(&r.stamp_col),
             ));
         }
+        if let Some(audit) = self.audit() {
+            ddl.push_str(&format!(", {} INTEGER", qi(&audit.archived_at_col)));
+        }
         append_facets_and_decoys(&mut ddl, &self.primary_facet_cols, &self.primary_decoy_cols, sentinel);
         if let PrimaryKeyColumns::CompositeWithoutRowid { k1_col, k2_col } = &self.pk {
             ddl.push_str(&format!(
@@ -1415,8 +1463,17 @@ impl ProceduralSqlWorld {
             ddl.push_str(");\n");
         }
 
+        let mut columns: Vec<_> = self.pk.names().into_iter().map(str::to_owned).collect();
+        columns.extend([self.handle_col.clone(), self.group_col.clone(), self.metric_col.clone(), self.rate_col.clone()]);
+        if let Some(q) = &self.quoted_extras { columns.extend([q.order_kw_col.clone(), q.check_kw_col.clone()]); }
+        if let Some(r) = &self.nullable_real_cols { columns.extend([r.offset_col.clone(), r.drift_col.clone(), r.stamp_col.clone()]); }
+        if let Some(a) = self.audit() { columns.push(a.archived_at_col.clone()); }
+        columns.extend_from_slice(&self.primary_facet_cols);
+        columns.extend_from_slice(&self.primary_decoy_cols);
+        tables.push(TableBlueprint::new(&self.primary_table, columns, std::mem::take(&mut ddl)));
+
         // 2. Two-table child schema
-        if let Some(child) = &self.child_schema {
+        if let Some(child) = self.child_schema() {
             ddl.push_str(&format!(
                 "CREATE TABLE {} ({} INTEGER PRIMARY KEY",
                 qi(&child.table_name),
@@ -1432,10 +1489,16 @@ impl ProceduralSqlWorld {
             append_facets_and_decoys(&mut ddl, &child.facet_cols, &child.decoy_cols, sentinel);
             append_fk_constraint(&mut ddl, &child.fk_cols, &self.primary_table);
             ddl.push_str(");\n");
+            let mut columns = vec![child.pk_col.clone()];
+            columns.extend(child.fk_cols.names().into_iter().map(str::to_owned));
+            columns.extend([child.counted_col.clone(), child.note_col.clone()]);
+            columns.extend_from_slice(&child.facet_cols);
+            columns.extend_from_slice(&child.decoy_cols);
+            tables.push(TableBlueprint::new(&child.table_name, columns, std::mem::take(&mut ddl)));
         }
 
         // 3. Three-table star/chain schema
-        if let Some(star) = &self.star_schema {
+        if let Some(star) = self.star_schema() {
             ddl.push_str(&format!(
                 "CREATE TABLE {} ({} INTEGER PRIMARY KEY",
                 qi(&star.mid_table),
@@ -1450,6 +1513,12 @@ impl ProceduralSqlWorld {
             append_facets_and_decoys(&mut ddl, &star.mid_facet_cols, &star.mid_decoy_cols, sentinel);
             append_fk_constraint(&mut ddl, &star.mid_fk_cols, &self.primary_table);
             ddl.push_str(");\n");
+            let mut columns = vec![star.mid_pk_col.clone()];
+            columns.extend(star.mid_fk_cols.names().into_iter().map(str::to_owned));
+            columns.extend([star.mid_status_col.clone(), star.mid_stamp_col.clone()]);
+            columns.extend_from_slice(&star.mid_facet_cols);
+            columns.extend_from_slice(&star.mid_decoy_cols);
+            tables.push(TableBlueprint::new(&star.mid_table, columns, std::mem::take(&mut ddl)));
 
             ddl.push_str(&format!(
                 "CREATE TABLE {} ({} INTEGER PRIMARY KEY, {} INTEGER NOT NULL, {} TEXT NOT NULL, {} INTEGER NOT NULL CHECK ({} > 0), {} INTEGER NOT NULL CHECK ({} >= 0)",
@@ -1469,7 +1538,14 @@ impl ProceduralSqlWorld {
                 qi(&star.mid_table),
                 qi(&star.mid_pk_col),
             ));
+            let mut columns = vec![star.leaf_pk_col.clone(), star.leaf_mid_fk_col.clone(),
+                star.leaf_item_col.clone(), star.leaf_qty_col.clone(), star.leaf_unit_col.clone()];
+            columns.extend_from_slice(&star.leaf_facet_cols);
+            columns.extend_from_slice(&star.leaf_decoy_cols);
+            tables.push(TableBlueprint::new(&star.leaf_table, columns, std::mem::take(&mut ddl)));
         }
+
+        self.catalog.graph.lower_extra_tables(self, &mut tables);
 
         // 4. Distractor tables
         for d in &self.distractors {
@@ -1480,9 +1556,13 @@ impl ProceduralSqlWorld {
             ));
             append_facets_and_decoys(&mut ddl, &d.facet_cols, &d.decoy_cols, sentinel);
             ddl.push_str(");\n");
+            let mut columns = vec![d.pk_col.clone()];
+            columns.extend_from_slice(&d.facet_cols);
+            columns.extend_from_slice(&d.decoy_cols);
+            tables.push(TableBlueprint::new(&d.table_name, columns, std::mem::take(&mut ddl)));
         }
 
-        ddl
+        tables
     }
 
     /// Generate deterministic edge-case `INSERT` statements for the world.
@@ -1546,7 +1626,7 @@ impl ProceduralSqlWorld {
             ));
         }
 
-        if let Some(child) = &self.child_schema {
+        if let Some(child) = self.child_schema() {
             let mut c_cols = vec![qi(&child.pk_col)];
             c_cols.extend(child.fk_cols.names().into_iter().map(qi));
             c_cols.push(qi(&child.counted_col));
@@ -1562,13 +1642,23 @@ impl ProceduralSqlWorld {
                 WorldPartition::CalibrationTrain => format!("{clean_owner}_log"),
                 WorldPartition::HeldOutEval => format!("{clean_owner}_audit"),
             };
-            let parents = [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, self.drift_parent_role()];
-            let counts = [
-                (self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val - 2).max(1),
-                self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val,
-                self.primary_rows[&PrimaryEntityRole::BaselineBeta].metric_val,
+            let parents = [PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_BETA, self.drift_parent_role()];
+            let mut counts = [
+                (self.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].metric_val - 2).max(1),
+                self.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].metric_val,
+                self.primary_rows[&PrimaryEntityId::BASELINE_BETA].metric_val,
                 self.drift_counted_value(),
             ];
+            if self.summary_view().is_some() {
+                // Exactly one sampled owner disagrees with its underlying ledger.
+                // A zero-count reading keeps both SUM and MAX repairs equivalent.
+                counts[0] = 0;
+                for index in [1, 2] {
+                    if parents[index] == self.drift_parent_role() {
+                        counts[index] = 0;
+                    }
+                }
+            }
             let mut child_roles = [0, 1, 2, 3];
             let ranks = self.layout.child_ranks;
             child_roles.sort_by_key(|&role| ranks[role]);
@@ -1590,7 +1680,7 @@ impl ProceduralSqlWorld {
             }
         }
 
-        if let Some(star) = &self.star_schema {
+        if let Some(star) = self.star_schema() {
             let mut m_cols = vec![qi(&star.mid_pk_col)];
             m_cols.extend(star.mid_fk_cols.names().into_iter().map(qi));
             m_cols.push(qi(&star.mid_status_col));
@@ -1677,13 +1767,14 @@ impl ProceduralSqlWorld {
                 qi(&d.table_name), columns.join(", "), tuples.join(", ")));
         }
 
+        self.catalog.graph.seed_extras(self, &mut sql);
         sql
     }
 
     /// Candidate order in the diagnostic SELECT ordered by the complete primary key.
     #[must_use]
-    pub fn sorted_twin_roles(&self) -> [PrimaryEntityRole; 2] {
-        let mut slots = [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond];
+    pub fn sorted_candidate_ids(&self) -> Vec<PrimaryEntityId> {
+        let mut slots: Vec<_> = self.primary_rows.iter().filter(|(_, row)| row.handle == self.cluster_handle).map(|(&id, _)| id).collect();
         slots.sort_by_key(|&slot| &self.primary_rows[&slot].key);
         slots
     }
@@ -1713,7 +1804,7 @@ impl ProceduralSqlWorld {
     }
 
     #[must_use]
-    pub fn drift_parent_role(&self) -> PrimaryEntityRole {
+    pub fn drift_parent_role(&self) -> PrimaryEntityId {
         self.layout.drift_role
     }
 
@@ -1780,39 +1871,17 @@ impl ProceduralSqlWorld {
         for t in self.all_table_names() {
             inv.tables_lower.insert(t.to_ascii_lowercase());
         }
-        for col in self.pk.names() {
-            inv.columns_lower.insert(col.to_ascii_lowercase());
+        for table in &self.catalog.tables {
+            inv.columns_lower.extend(table.columns.iter().map(|name| name.to_ascii_lowercase()));
         }
-        for col in [
-            &self.handle_col,
-            &self.group_col,
-            &self.metric_col,
-            &self.rate_col,
-        ] {
-            inv.columns_lower.insert(col.to_ascii_lowercase());
+        for view in &self.catalog.views {
+            inv.columns_lower.insert(view.aggregate_col.to_ascii_lowercase());
         }
+        self.catalog.graph.add_literals(&mut inv.slugs_lower);
         if let Some(q) = &self.quoted_extras {
-            inv.columns_lower.insert(q.order_kw_col.to_ascii_lowercase());
-            inv.columns_lower.insert(q.check_kw_col.to_ascii_lowercase());
-            inv.slugs_lower.insert(q.check_passed_val.to_ascii_lowercase());
-            inv.slugs_lower.insert(q.check_pending_val.to_ascii_lowercase());
-            inv.slugs_lower.insert(q.check_reverified_val.to_ascii_lowercase());
+            inv.slugs_lower.extend([&q.check_passed_val, &q.check_pending_val, &q.check_reverified_val].into_iter().map(|s| s.to_ascii_lowercase()));
         }
-        if let Some(r) = &self.nullable_real_cols {
-            inv.columns_lower.insert(r.offset_col.to_ascii_lowercase());
-            inv.columns_lower.insert(r.drift_col.to_ascii_lowercase());
-            inv.columns_lower.insert(r.stamp_col.to_ascii_lowercase());
-        }
-        for c in self.primary_facet_cols.iter().chain(&self.primary_decoy_cols) {
-            inv.columns_lower.insert(c.to_ascii_lowercase());
-        }
-        if let Some(ch) = &self.child_schema {
-            for c in [&ch.pk_col, &ch.counted_col, &ch.note_col] {
-                inv.columns_lower.insert(c.to_ascii_lowercase());
-            }
-            for c in ch.facet_cols.iter().chain(&ch.decoy_cols) {
-                inv.columns_lower.insert(c.to_ascii_lowercase());
-            }
+        if self.child_schema().is_some() {
             let pack = domain_pack(self.spec.partition, self.spec.domain_index);
             let clean_owner = pack
                 .owner_prefix
@@ -1827,28 +1896,7 @@ impl ProceduralSqlWorld {
                     .insert(format!("{note_prefix}_{suffix}").to_ascii_lowercase());
             }
         }
-        if let Some(st) = &self.star_schema {
-            for c in [
-                &st.mid_pk_col,
-                &st.mid_status_col,
-                &st.mid_stamp_col,
-                &st.leaf_pk_col,
-                &st.leaf_mid_fk_col,
-                &st.leaf_item_col,
-                &st.leaf_qty_col,
-                &st.leaf_unit_col,
-            ] {
-                inv.columns_lower.insert(c.to_ascii_lowercase());
-            }
-            for c in st
-                .mid_facet_cols
-                .iter()
-                .chain(&st.mid_decoy_cols)
-                .chain(&st.leaf_facet_cols)
-                .chain(&st.leaf_decoy_cols)
-            {
-                inv.columns_lower.insert(c.to_ascii_lowercase());
-            }
+        if let Some(st) = self.star_schema() {
             inv.slugs_lower.extend(self.mid_dates().into_iter().map(str::to_owned));
             for s in [&st.mid_open_val, &st.mid_settled_val, &st.mid_void_val] {
                 inv.slugs_lower.insert(s.to_ascii_lowercase());
@@ -1861,12 +1909,6 @@ impl ProceduralSqlWorld {
             for item_sfx in items {
                 inv.slugs_lower
                     .insert(format!("{}-{item_sfx}", pack.slug_prefix).to_ascii_lowercase());
-            }
-        }
-        for d in &self.distractors {
-            inv.columns_lower.insert(d.pk_col.to_ascii_lowercase());
-            for c in d.facet_cols.iter().chain(&d.decoy_cols) {
-                inv.columns_lower.insert(c.to_ascii_lowercase());
             }
         }
         for row in self.primary_rows.values().chain(&self.haystack_rows) {

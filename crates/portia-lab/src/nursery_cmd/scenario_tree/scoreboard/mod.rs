@@ -24,16 +24,16 @@ impl CompletionScore {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuralScores {
     pub root_to_leaf_completed_runs: CompletionScore,
-    pub matched_twin_pairs_cleared: CompletionScore,
+    pub matched_cluster_pairs_cleared: CompletionScore,
 }
 
-pub(super) fn opposite_twin_arms(a: &ScenarioBranchNode, b: &ScenarioBranchNode) -> bool {
+pub(super) fn opposite_cluster_arms(a: &ScenarioBranchNode, b: &ScenarioBranchNode) -> bool {
     a.parent_node_id().is_some()
         && a.parent_node_id() == b.parent_node_id()
         && matches!(
             (&a.task_kind, &b.task_kind),
-            (BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(x)),
-             BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(y))) if x != y
+            (BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(x)),
+             BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(y))) if x != y
         )
 }
 
@@ -61,7 +61,7 @@ impl StructuralScores {
             }
             for (i, &left) in children.iter().enumerate() {
                 for &right in &children[i + 1..] {
-                    if !opposite_twin_arms(left, right) {
+                    if !opposite_cluster_arms(left, right) {
                         continue;
                     }
                     let aftermath = |arm: &ScenarioBranchNode| {
@@ -73,7 +73,7 @@ impl StructuralScores {
                     if let (Some(a), Some(b)) = (aftermath(left), aftermath(right)) {
                         let mut ids = [left, right, a, b].map(|n| n.node_id()).into_iter();
                         let result = ids.try_fold(true, |ok, id| Some(*outcomes.get(&id)? && ok));
-                        self.matched_twin_pairs_cleared.record(result);
+                        self.matched_cluster_pairs_cleared.record(result);
                     }
                 }
             }
@@ -98,7 +98,7 @@ mod tests {
             .find(|tree| {
                 let mut score = StructuralScores::default();
                 score.record(tree, &[]);
-                score.matched_twin_pairs_cleared.available == 1
+                score.matched_cluster_pairs_cleared.available == 1
             })
             .unwrap();
         let bank = NurseryScenarioBankJson {
@@ -117,7 +117,7 @@ mod tests {
         .unwrap();
         let complete = report.structural_scores.unwrap();
         assert_eq!(
-            complete.matched_twin_pairs_cleared,
+            complete.matched_cluster_pairs_cleared,
             CompletionScore {
                 passed: 1,
                 fully_observed: 1,
@@ -136,14 +136,14 @@ mod tests {
                     && tree
                         .nodes
                         .iter()
-                        .any(|n| opposite_twin_arms(&tree.nodes[parent], n))
+                        .any(|n| opposite_cluster_arms(&tree.nodes[parent], n))
             })
             .unwrap();
         nodes[slot].lineage = super::super::LineageContinuity::CheckpointRescued;
         let mut rescued = StructuralScores::default();
         rescued.record(&tree, &nodes);
         assert_eq!(
-            rescued.matched_twin_pairs_cleared,
+            rescued.matched_cluster_pairs_cleared,
             CompletionScore {
                 passed: 0,
                 fully_observed: 1,
@@ -154,7 +154,7 @@ mod tests {
         let mut partial = StructuralScores::default();
         partial.record(&tree, &nodes);
         assert_eq!(
-            partial.matched_twin_pairs_cleared,
+            partial.matched_cluster_pairs_cleared,
             CompletionScore {
                 passed: 0,
                 fully_observed: 0,
