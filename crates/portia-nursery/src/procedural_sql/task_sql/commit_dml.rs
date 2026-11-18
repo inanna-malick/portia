@@ -242,7 +242,9 @@ pub(super) fn synthesize_commit_dml(
 
             let mut fl = vec![format!("UPDATE {pt} SET {metric_c} = {target_val};")];
             if let (PrimaryKeyColumns::CompositeWithoutRowid { k1_col, .. }, PrimaryKeyValue::Composite { k1, .. }) = (&world.pk, key) {
-                fl.insert(0, format!("UPDATE {pt} SET {metric_c} = {target_val} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)));
+                if state.db.other_metrics_with_key_prefix(slot, k1).any(|metric| metric != target_val) {
+                    fl.insert(0, format!("UPDATE {pt} SET {metric_c} = {target_val} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)));
+                }
             }
             if let Some(qext) = &world.quoted_extras {
                 fl.push(format!("UPDATE {} SET {} = {target_val}, {} = '{}' WHERE {where_k};", world.primary_table, world.metric_col, qext.check_kw_col, qext.check_reverified_val));
