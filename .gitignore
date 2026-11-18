@@ -16,6 +16,8 @@ __pycache__/
 *.egg-info/
 external/
 portia_runs/
+artifacts/gate1_xrays/
+artifacts/gate2_*/
 
 # Rust build artifacts
 target/
