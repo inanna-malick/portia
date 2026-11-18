@@ -9,6 +9,22 @@ from typing import Any
 _EXPECTED_VLM_AUX_PREFIXES = ("mtp.", "model.mtp.", "visual.", "model.visual.")
 
 
+def _unwrap_language_model(model: Any) -> Any:
+    """Resolve inner decoder backbone across CausalLM (`model.model`) and VLM (`model.model.language_model`) wrappers."""
+    if model is None:
+        return None
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", None)
+    if lm is not None:
+        lm_inner = getattr(lm, "model", None)
+        return lm_inner if hasattr(lm_inner, "layers") else lm
+    if not hasattr(inner, "layers") and hasattr(model, "language_model"):
+        outer_lm = model.language_model
+        outer_inner = getattr(outer_lm, "model", None)
+        return outer_inner if hasattr(outer_inner, "layers") else outer_lm
+    return inner
+
+
 def _resolve_hf_hub_cache_root() -> Path:
     for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
         if val := os.environ.get(env_key, "").strip():

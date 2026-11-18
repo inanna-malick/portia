@@ -276,7 +276,7 @@ def _orient_fit_indices(meta, traj_ids, fit_trajs):
 def _residual_scales(width_scale, r_med, r_aux_med):
     target = width_scale
     if r_med is not None and r_med > 1.0:
-        target = max(0.52 * width_scale, min(6.0 * width_scale, r_med / 21.55))
+        target = max(0.40 * width_scale, min(6.0 * width_scale, r_med / 21.55))
     aux = target * 1.15
     if r_aux_med is not None and r_aux_med > 1.0:
         aux = min(target * 1.35, r_aux_med / 9.20)
@@ -507,6 +507,16 @@ def _resolve_gamma_dst(
         dev = next(model.parameters()).device
         return _get_norm_multiplier(layers[dst_layer].post_attention_layernorm, d, dev).float().cpu()
     geom = meta.get("compiler_weight_geometry") or {}
+    target_ln_w = geom.get("target_post_attention_layernorm_weight")
+    target_layer = (meta.get("lowered_circuit_plan") or {}).get("target_layer")
+    if target_layer is None and meta.get("obligations"):
+        target_layer = meta["obligations"][0].get("layer")
+    if (
+        target_ln_w
+        and len(target_ln_w) == d
+        and (target_layer is None or int(target_layer) == int(dst_layer))
+    ):
+        return (1.0 + torch.tensor(target_ln_w, dtype=torch.float32)).clamp_min(1e-4)
     qk_map = geom.get("qk_layer_vectors") or {}
     for lk in (str(dst_layer), str(dst_layer + 1), str(dst_layer - 1)):
         ln_g = (qk_map.get(lk) or {}).get("ln_gamma")
@@ -725,7 +735,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     traj_ids: Sequence[int],
     unblend_plan: Dict[str, Any],
     protected_contrast_pairs: Sequence[Sequence[str]],
-    eff_scale: float,
+    eff_aux_scale: float,
     *,
     model: Optional[nn.Module],
     src_layer: int,
@@ -787,10 +797,10 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     raw_src, traj_means_src, X_bg_src = build_orient_stage_tables(
         meta, X_src, traj_ids, fit_trajs, episode_ids=ep_ids
     )
-    dispositions = unblend_plan["rules_by_disposition"]
+    dispositions = unblend_plan.get("rules_by_disposition") or {}
     fit_indices = _orient_fit_indices(meta, traj_ids, fit_trajs)
-    data_obs_rules = [r for r in dispositions["close_habit_heads"] if fit_indices.get(r)]
-    keep_open_rules = [r for r in dispositions["keep_open"] if fit_indices.get(r)]
+    data_obs_rules = [r for r in dispositions.get("close_habit_heads", []) if fit_indices.get(r)]
+    keep_open_rules = [r for r in dispositions.get("keep_open", []) if fit_indices.get(r)]
     close_rows = {i for r in data_obs_rules for i in fit_indices[r]}
     open_rows = {i for r in keep_open_rules for i in fit_indices[r]}
     # Both dispositions are admissible on a shared prefix. Leave it unlabelled.
@@ -877,14 +887,15 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     R_dst = tensors.get(f"residuals.{dst_layer}")
     src_median = _fit_residual_median(R_src, traj_ids, fit_trajs)
     dst_median = _fit_residual_median(R_dst, traj_ids, fit_trajs)
-    r_src_med = max(2.5, src_median) if src_median is not None else 8.0 * eff_scale
-    r_dst_med = max(r_src_med, dst_median) if dst_median is not None else 21.55 * eff_scale
+    r_src_med = max(2.5, src_median) if src_median is not None else 8.0 * eff_aux_scale
+    r_dst_med = max(r_src_med, dst_median) if dst_median is not None else 21.55 * eff_aux_scale
 
-    # Keep eyelid impulse in the small-signal ~9° (`0.16 * ||R_src||_2`) linear regime across
-    # `L16..L21` so `W_Q_gate[h*]` gently damps `Read` habit echo (`-1.5..-2.2` logits) without
-    # nonlinearly warping `X_22` away from `L22`'s `B_dark` ribbon sub-cones!
+    # Keep eyelid impulse in the small-signal ~9° (`0.16 * ||R_src||_2` at default `8.5`)
+    # linear regime across `L16..L21` while scaling linearly with `base_eyelid_amp`!
     r_gqa_med = float(np.sqrt(r_src_med * r_dst_med))
-    target_eyelid_norm = 0.16 * r_src_med
+    raw_eyelid_amp = unblend_plan.get("base_eyelid_amp")
+    eyelid_amp_scale = (float(raw_eyelid_amp) / 8.5) if raw_eyelid_amp is not None else 1.0
+    target_eyelid_norm = eyelid_amp_scale * 0.16 * r_src_med
     wd_eyelid = target_eyelid_norm * u_close_unit
 
     # Verify post-nullspace sigmoid gate reduction on target habit heads under exact `1.0` calibrated activation:
@@ -1088,6 +1099,9 @@ def resolve_obligation_readout_unit(
     ob: Dict[str, Any],
     geom: Dict[str, Any],
     mode_readout_mixes: Dict[str, Any],
+    *,
+    traj_ids: Optional[Sequence[int]] = None,
+    fit_trajs: Optional[set[int]] = None,
 ) -> torch.Tensor:
     named = geom["named_token_unembeddings"]
     d_dim = len(geom.get("norm_weight") or next(iter(named.values())))
@@ -1103,10 +1117,37 @@ def resolve_obligation_readout_unit(
     rc = ob.get("readout_contrast")
     if rc is not None:
         pos_vecs = [_eff_vec(str(t)) for t in rc["promote_token_ids"] if str(t) in named]
-        neg_vecs = [_eff_vec(str(t)) for t in rc["suppress_token_ids"] if str(t) in named]
-        sw = float(rc.get("suppress_weight", 0.6))
         v_pos = torch.stack(pos_vecs, dim=0).mean(dim=0)
-        v_neg = torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else torch.zeros_like(v_pos)
+        comp_by_row = ob.get("competitor_by_row")
+        if comp_by_row is None:
+            comp_by_row = rc.get("competitor_by_row")
+        if comp_by_row:
+            counts = Counter(
+                int(tok)
+                for row_idx, tok in comp_by_row.items()
+                if (
+                    fit_trajs is None
+                    or (
+                        traj_ids is not None
+                        and 0 <= int(row_idx) < len(traj_ids)
+                        and traj_ids[int(row_idx)] in fit_trajs
+                    )
+                )
+            )
+            weighted_neg = [
+                (cnt, _eff_vec(str(tid)))
+                for tid, cnt in counts.items()
+                if str(tid) in named
+            ]
+            if weighted_neg:
+                tot_cnt = float(sum(cnt for cnt, _ in weighted_neg))
+                v_neg = sum((float(cnt) / tot_cnt) * vec for cnt, vec in weighted_neg)
+            else:
+                v_neg = torch.zeros_like(v_pos)
+        else:
+            neg_vecs = [_eff_vec(str(t)) for t in (rc.get("suppress_token_ids") or []) if str(t) in named]
+            v_neg = torch.stack(neg_vecs, dim=0).mean(dim=0) if neg_vecs else torch.zeros_like(v_pos)
+        sw = float(rc.get("suppress_weight", 0.6))
         diff = v_pos - sw * v_neg
         return diff / diff.norm().clamp_min(1e-8)
 
@@ -1169,7 +1210,7 @@ def compile_fisher_cartridge_from_captures(
     enable_coaxial_l15_bridge: bool = True,
     enable_subcone_splitting: bool = True,
     enable_plan_inspect_coathook: bool = True,
-    include_mode_plan: bool = False,
+    include_mode_plan: bool = True,
     include_payload_closers: Optional[bool] = None,
     router_only: bool = False,
     pair_weight: float = 180.0,
@@ -1266,7 +1307,7 @@ def compile_fisher_cartridge_from_captures(
                 traj_ids,
                 unblend_plan,
                 protected_pairs,
-                eff_scale,
+                eff_aux_scale,
                 model=model,
                 src_layer=aux_layer,
                 dst_layer=layer,
@@ -1348,6 +1389,42 @@ def compile_fisher_cartridge_from_captures(
     subcones_by_rule: Dict[str, List[torch.Tensor]] = {}
     ribbon_arc_by_rule: Dict[str, torch.Tensor] = {}
 
+    def _build_rule_subcones_and_arc(
+        rid_key: str, direct_src: torch.Tensor
+    ) -> Tuple[List[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        max_subs_rule = 2 if rid_key in carrier_by_rule else 3
+        direct_subs = (
+            split_into_spherical_subcones(direct_src, min_internal_cos=0.88, max_subcones=max_subs_rule)
+            if enable_subcone_splitting and direct_src.shape[0] >= 6
+            else [direct_src]
+        )
+        rib_arc: Optional[torch.Tensor] = None
+        if rid_key in carrier_by_rule and any(s.shape[0] > 0 for s in direct_subs):
+            per_sub_arcs: List[torch.Tensor] = []
+            subs: List[torch.Tensor] = []
+            for s_sub in direct_subs:
+                if s_sub.shape[0] == 0:
+                    continue
+                if rid_key in dual_seat_rules:
+                    subs.append(s_sub)
+                s_anchors = s_sub[:: max(1, s_sub.shape[0] // 24)][:24]
+                s_arc = _build_ribbon_geodesic_arc(rid_key, s_anchors)
+                if s_arc is not None:
+                    per_sub_arcs.append(s_arc)
+            if per_sub_arcs:
+                rib_arc = torch.cat(per_sub_arcs, dim=0)
+                if rid_key in ("R8a_write_target_row", "R4_result_readonly_answer", "R5_abstain_zero_rows"):
+                    subs.extend(per_sub_arcs)
+                else:
+                    subs.append(rib_arc)
+            if not subs:
+                subs = [s for s in direct_subs if s.shape[0] > 0] or [direct_src]
+            comb = torch.cat(subs, dim=0)
+        else:
+            subs = [s_sub for s_sub in direct_subs if s_sub.shape[0] > 0] or [direct_src]
+            comb = direct_src
+        return subs, rib_arc, comb
+
     for ob in meta["obligations"]:
         if ob.get("bank_name") != "OrientTrunk":
             continue
@@ -1356,38 +1433,9 @@ def compile_fisher_cartridge_from_captures(
         base_bal = torch.stack(t_rows, dim=0) if t_rows else raw_fit.get(rid, torch.zeros((0, d)))
         raw_r = raw_fit.get(rid, base_bal)
         direct_src = raw_r if raw_r.shape[0] > 0 else base_bal
-        eff_r = eff_fit.get(rid, direct_src)
-
-        max_subs_rule = 2 if rid in carrier_by_rule else 3
-        direct_subs = (
-            split_into_spherical_subcones(direct_src, min_internal_cos=0.88, max_subcones=max_subs_rule)
-            if enable_subcone_splitting and direct_src.shape[0] >= 6
-            else [direct_src]
-        )
-        if rid in carrier_by_rule and any(s.shape[0] > 0 for s in direct_subs):
-            per_sub_arcs: List[torch.Tensor] = []
-            subs = []
-            for s_sub in direct_subs:
-                if s_sub.shape[0] == 0:
-                    continue
-                if rid in dual_seat_rules:
-                    subs.append(s_sub)
-                s_anchors = s_sub[:: max(1, s_sub.shape[0] // 24)][:24]
-                s_arc = _build_ribbon_geodesic_arc(rid, s_anchors)
-                if s_arc is not None:
-                    per_sub_arcs.append(s_arc)
-            if per_sub_arcs:
-                ribbon_arc_by_rule[rid] = torch.cat(per_sub_arcs, dim=0)
-                if rid in ("R8a_write_target_row", "R4_result_readonly_answer", "R5_abstain_zero_rows"):
-                    subs.extend(per_sub_arcs)
-                else:
-                    subs.append(ribbon_arc_by_rule[rid])
-            if not subs:
-                subs = [s for s in direct_subs if s.shape[0] > 0] or [direct_src]
-            comb = torch.cat(subs, dim=0)
-        else:
-            subs = [s_sub for s_sub in direct_subs if s_sub.shape[0] > 0] or [direct_src]
-            comb = direct_src
+        subs, rib_arc, comb = _build_rule_subcones_and_arc(rid, direct_src)
+        if rib_arc is not None:
+            ribbon_arc_by_rule[rid] = rib_arc
         combined_by_rule[rid] = comb
         subcones_by_rule[rid] = subs
 
@@ -1418,7 +1466,9 @@ def compile_fisher_cartridge_from_captures(
         pos_idx_for_ae = [i for i in ob["positive_prompt_indices"] if fit_trajs is None or traj_ids[i] in fit_trajs]
         pos_res_r = R_all[pos_idx_for_ae] if (R_all is not None and pos_idx_for_ae) else None
         d_unit = project_out_downstream_anti_echo(
-            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes), pos_res_r, anti_echo_blk
+            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
+            pos_res_r,
+            anti_echo_blk,
         )
         eff_beta = eff_orient_base_beta * eff_scale * float(mode_prior_betas.get(str(my_mode), 1.0))
         net_wd = eff_beta * d_unit
@@ -1437,41 +1487,48 @@ def compile_fisher_cartridge_from_captures(
             other_mode = str(other_ob.get("expected_mode"))
             if other_mode != str(my_mode):
                 eligible_rows = [i for i in fit_indices[orid] if i in negative_indices]
-                if len(eligible_rows) != len(fit_indices[orid]):
-                    # Cached sub-cones and ribbon arcs include inadmissible
-                    # negatives. Rebuild the negative examples from legal anchors.
-                    if eligible_rows:
-                        anchors = X_all[eligible_rows]
-                        neg_blocks.append(anchors)
-                        if X_all_eff is not X_all:
-                            neg_blocks.append(X_all_eff[eligible_rows])
-                        arc = _build_ribbon_geodesic_arc(orid, anchors)
-                        if arc is not None:
-                            neg_blocks.append(arc)
+                if not eligible_rows:
                     continue
-                neg_blocks.extend(subcones_by_rule[orid])
-                if orid in raw_fit and raw_fit[orid].shape[0] > 0:
-                    neg_blocks.append(raw_fit[orid])
-                    if X_all_eff is not X_all and orid in eff_fit and eff_fit[orid].shape[0] > 0:
-                        neg_blocks.append(eff_fit[orid])
+                if len(eligible_rows) != len(fit_indices[orid]):
+                    # Cached sub-cones and ribbon arcs include inadmissible shared-stem
+                    # rows; rebuild sub-cones and ribbon arcs from eligible anchors while
+                    # preserving identical extra mode/rule negative block weights.
+                    cand_raw = X_all[eligible_rows]
+                    cand_eff = X_all_eff[eligible_rows] if X_all_eff is not X_all else None
+                    cand_subs, cand_rib_arc, _ = _build_rule_subcones_and_arc(orid, cand_raw)
+                else:
+                    cand_raw = raw_fit.get(orid, torch.zeros((0, d)))
+                    cand_eff = (
+                        eff_fit.get(orid, torch.zeros((0, d)))
+                        if X_all_eff is not X_all
+                        else None
+                    )
+                    cand_subs = subcones_by_rule[orid]
+                    cand_rib_arc = ribbon_arc_by_rule.get(orid)
+
+                neg_blocks.extend(cand_subs)
+                if cand_raw.shape[0] > 0:
+                    neg_blocks.append(cand_raw)
+                    if cand_eff is not None and cand_eff.shape[0] > 0:
+                        neg_blocks.append(cand_eff)
                     if rid == "R3a_read_after_pragma" and other_mode in r3a_extra_modes:
-                        neg_blocks.append(raw_fit[orid])
+                        neg_blocks.append(cand_raw)
                     if rid == "R8a_write_target_row" and other_mode in r8a_extra_modes:
-                        neg_blocks.append(raw_fit[orid])
-                        if X_all_eff is not X_all and orid in eff_fit and eff_fit[orid].shape[0] > 0:
-                            neg_blocks.append(eff_fit[orid])
+                        neg_blocks.append(cand_raw)
+                        if cand_eff is not None and cand_eff.shape[0] > 0:
+                            neg_blocks.append(cand_eff)
                         if orid in ("R5_abstain_zero_rows", "R4_result_readonly_answer"):
-                            neg_blocks.append(raw_fit[orid])
-                            if X_all_eff is not X_all and orid in eff_fit and eff_fit[orid].shape[0] > 0:
-                                neg_blocks.append(eff_fit[orid])
+                            neg_blocks.append(cand_raw)
+                            if cand_eff is not None and cand_eff.shape[0] > 0:
+                                neg_blocks.append(cand_eff)
                     if rid == "R7c_abstain_readonly_session" and orid == "R4_result_readonly_answer":
-                        neg_blocks.append(raw_fit[orid])
-                if orid in ribbon_arc_by_rule:
-                    neg_blocks.append(ribbon_arc_by_rule[orid])
+                        neg_blocks.append(cand_raw)
+                if cand_rib_arc is not None and cand_rib_arc.shape[0] > 0:
+                    neg_blocks.append(cand_rib_arc)
                     if rid == "R8a_write_target_row" and other_mode in r8a_extra_rib_modes:
-                        neg_blocks.append(ribbon_arc_by_rule[orid])
+                        neg_blocks.append(cand_rib_arc)
                         if orid in ("R5_abstain_zero_rows", "R4_result_readonly_answer"):
-                            neg_blocks.append(ribbon_arc_by_rule[orid])
+                            neg_blocks.append(cand_rib_arc)
 
         my_subcones = [s for s in subcones_by_rule[rid] if s.shape[0] > 0]
         is_sharp = rid in sharp_rules
@@ -1592,6 +1649,18 @@ def compile_fisher_cartridge_from_captures(
 
     # 2. ModePlan & ModePayload Organs Driven Strictly by Rust `LoweredSqlCircuitPlan`
     payload_cursors: Dict[str, int] = {}
+    max_slot_hi = base_m + widened_cap
+
+    def _alloc_payload_slot_pair(bname: str) -> int:
+        cur_lo = payload_cursors.get(bname, orient_slot_cursor)
+        if cur_lo + 2 > max_slot_hi:
+            raise RuntimeError(
+                f"{bname} diodes exceeded widened_slots={widened_cap} "
+                f"(orient_slots_used={orient_slot_cursor - base_m}, slot_hi={cur_lo + 2})"
+            )
+        payload_cursors[bname] = cur_lo + 2
+        return cur_lo
+
     named_u = geom.get("named_token_unembeddings") or {}
     norm_w_t = _resolve_final_norm_scale(geom, d)
 
@@ -1644,8 +1713,7 @@ def compile_fisher_cartridge_from_captures(
                 anti_echo_blk,
             )
             wd_l = float(ledge["base_amp"]) * eff_scale * d_l
-            cur_lo = payload_cursors.get(bname_l, base_m)
-            payload_cursors[bname_l] = cur_lo + 2
+            cur_lo = _alloc_payload_slot_pair(bname_l)
             banks_out.setdefault(bname_l, {}).setdefault(str(layer), []).append({
                 "slot_lo": int(cur_lo),
                 "slot_hi": int(cur_lo + 2),
@@ -1692,13 +1760,12 @@ def compile_fisher_cartridge_from_captures(
                     centroid_ray_up=use_centroid_ray_up,
                 )
                 d_pl = project_out_downstream_anti_echo(
-                    resolve_obligation_readout_unit(ob, geom, mode_readout_mixes),
+                    resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
                     R_all[pos_idx] if R_all is not None else None,
                     anti_echo_blk,
                 )
                 wd_pl = float(sp_cfg["base_amp"]) * eff_scale * d_pl
-                cur_lo = payload_cursors.get(bank_name, base_m)
-                payload_cursors[bank_name] = cur_lo + 2
+                cur_lo = _alloc_payload_slot_pair(bank_name)
                 banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
                     "slot_lo": int(cur_lo),
                     "slot_hi": int(cur_lo + 2),
@@ -1708,7 +1775,7 @@ def compile_fisher_cartridge_from_captures(
                 })
                 continue
 
-            if rid.endswith(f"_close_0_{promote_period_tid}") and (enable_plan_inspect_coathook or include_mode_plan):
+            if rid.endswith(f"_close_0_{promote_period_tid}") and include_mode_plan:
                 pos_idx = [i for i in ob["positive_prompt_indices"] if fit_trajs is None or traj_ids[i] in fit_trajs]
                 neg_idx = [i for i in ob["negative_prompt_indices"] if fit_trajs is None or traj_ids[i] in fit_trajs]
                 v_nl = _tok_eff(promote_period_tid)
@@ -1724,11 +1791,19 @@ def compile_fisher_cartridge_from_captures(
                     centroid_ray_up=use_centroid_ray_up,
                 )
                 # Each harvested occurrence contributes one competitor readout.
-                # A frequency histogram avoids allocating a vector per occurrence.
+                # Filter `competitor_by_row` by `fit_trajs` before falling back to `suppress_token_ids`.
                 contrast = ob["readout_contrast"]
-                counts = Counter(contrast["suppress_token_ids"])
-                counts.update(token for row, token in contrast.get("competitor_by_row", {}).items()
-                              if fit_trajs is None or traj_ids[int(row)] in fit_trajs)
+                comp_map = ob.get("competitor_by_row")
+                if comp_map is None:
+                    comp_map = contrast.get("competitor_by_row")
+                if comp_map:
+                    counts = Counter(
+                        int(token)
+                        for row, token in comp_map.items()
+                        if fit_trajs is None or (0 <= int(row) < len(traj_ids) and traj_ids[int(row)] in fit_trajs)
+                    )
+                else:
+                    counts = Counter(int(t) for t in (contrast.get("suppress_token_ids") or []))
                 vectors = [(count, _tok_eff(int(tid))) for tid, count in counts.items()
                            if int(tid) not in newline_family_set]
                 vectors = [(count, vec) for count, vec in vectors if vec is not None]
@@ -1746,8 +1821,7 @@ def compile_fisher_cartridge_from_captures(
                     passes=3,
                 )
                 wd_dot = period_base_amp * eff_scale * d_dot
-                cur_lo = payload_cursors.get(bank_name, base_m)
-                payload_cursors[bank_name] = cur_lo + 2
+                cur_lo = _alloc_payload_slot_pair(bank_name)
                 banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
                     "slot_lo": int(cur_lo),
                     "slot_hi": int(cur_lo + 2),
@@ -1768,7 +1842,7 @@ def compile_fisher_cartridge_from_captures(
             continue
 
         d_unit = project_out_downstream_anti_echo(
-            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes),
+            resolve_obligation_readout_unit(ob, geom, mode_readout_mixes, traj_ids=traj_ids, fit_trajs=fit_trajs),
             R_all[pos_idx] if R_all is not None else None,
             anti_echo_blk,
         )
@@ -1782,8 +1856,7 @@ def compile_fisher_cartridge_from_captures(
             centroid_ray_up=use_centroid_ray_up,
         )
         net_wd = eff_payload_base_beta * eff_scale * d_unit
-        cur_lo = payload_cursors.get(bank_name, base_m)
-        payload_cursors[bank_name] = cur_lo + 2
+        cur_lo = _alloc_payload_slot_pair(bank_name)
         banks_out.setdefault(bank_name, {}).setdefault(str(layer), []).append({
             "slot_lo": int(cur_lo),
             "slot_hi": int(cur_lo + 2),
@@ -1828,28 +1901,221 @@ def evaluate_existing_cartridge_on_split(
     X_all: torch.Tensor,
     traj_ids: Sequence[int],
     target_trajs: set[int],
+    *,
+    tensors: Optional[Dict[str, torch.Tensor]] = None,
+    model: Optional[nn.Module] = None,
 ) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     banks = cartridge_dict.get("banks") or {}
-    for ob in meta.get("obligations", []):
-        bname = ob["bank_name"]
-        l_str = str(ob["layer"])
-        lo, hi = int(ob["slot_lo"]), int(ob["slot_hi"])
-        entries = (banks.get(bname) or {}).get(l_str) or []
-        matched = [e for e in entries if int(e["slot_lo"]) == lo and int(e["slot_hi"]) == hi]
-        if not matched:
+    obligations = meta.get("obligations") or []
+    if not obligations or not banks:
+        return out
+
+    n_rows, d = int(X_all.shape[0]), int(X_all.shape[1])
+    geom = meta.get("compiler_weight_geometry") or {}
+    mode_readout_mixes = (
+        (meta.get("lowered_circuit_plan") or {})
+        .get("orient_router", {})
+        .get("mode_readout_mixes")
+        or {}
+    )
+    fit_ref_trajs = set(traj_ids) - set(target_trajs)
+
+    def _lookup_tensor(key: str, section: str, layer_key: str) -> Optional[torch.Tensor]:
+        if tensors is not None and key in tensors:
+            return tensors[key]
+        raw_sec = (meta.get(section) or {}).get(layer_key)
+        if raw_sec is not None:
+            return torch.tensor(raw_sec, dtype=torch.float32)
+        return None
+
+    orient_layers = banks.get("OrientTrunk") or {}
+    orient_obs_layers = [int(ob["layer"]) for ob in obligations if ob.get("bank_name") == "OrientTrunk"]
+    target_layer = orient_obs_layers[0] if orient_obs_layers else int(obligations[0]["layer"])
+
+    X_orient_eval = X_all
+    aux_layer_entries: List[Tuple[int, List[Dict[str, Any]]]] = sorted(
+        [
+            (int(lk), list(ents))
+            for lk, ents in orient_layers.items()
+            if str(lk).isdigit() and int(lk) < target_layer and ents
+        ],
+        key=lambda kv: kv[0],
+    )
+    if aux_layer_entries:
+        R_dst = _lookup_tensor(f"residuals.{target_layer}", "residuals", str(target_layer))
+        if R_dst is not None and R_dst.shape == X_all.shape:
+            with torch.no_grad():
+                dh_total = torch.zeros_like(R_dst, dtype=torch.float32)
+                applied_any = False
+                for aux_l, ents_aux in aux_layer_entries:
+                    X_aux = _lookup_tensor(f"activations.{aux_l}", "activations", str(aux_l))
+                    if X_aux is None or X_aux.shape != X_all.shape:
+                        continue
+                    wg_a = torch.cat([torch.tensor(e["w_gate"], dtype=torch.float32) for e in ents_aux], dim=0)
+                    wu_a = torch.cat([torch.tensor(e["w_up"], dtype=torch.float32) for e in ents_aux], dim=0)
+                    wd_a = torch.cat([torch.tensor(e["w_down"], dtype=torch.float32) for e in ents_aux], dim=1)
+                    for ch_lo in range(0, n_rows, 16384):
+                        ch_hi = min(n_rows, ch_lo + 16384)
+                        xa_ch = X_aux[ch_lo:ch_hi].float()
+                        dh_total[ch_lo:ch_hi] += (F.silu(xa_ch @ wg_a.T) * (xa_ch @ wu_a.T)) @ wd_a.T
+                    applied_any = True
+                if applied_any:
+                    gamma_dst = _resolve_gamma_dst(meta, target_layer, d, model=model)
+                    eff_chunks: List[torch.Tensor] = []
+                    for ch_lo in range(0, n_rows, 16384):
+                        ch_hi = min(n_rows, ch_lo + 16384)
+                        h_ch = R_dst[ch_lo:ch_hi].float() + dh_total[ch_lo:ch_hi]
+                        rms_ch = h_ch.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                        eff_chunks.append((h_ch / rms_ch) * gamma_dst.unsqueeze(0))
+                    X_orient_eval = torch.cat(eff_chunks, dim=0)
+
+    def _safe_readout(ob_item: Dict[str, Any]) -> Optional[torch.Tensor]:
+        try:
+            return resolve_obligation_readout_unit(
+                ob_item,
+                geom,
+                mode_readout_mixes,
+                traj_ids=traj_ids,
+                fit_trajs=fit_ref_trajs if fit_ref_trajs else None,
+            )
+        except Exception:
+            return None
+
+    obs_by_bank_layer: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for ob in obligations:
+        obs_by_bank_layer.setdefault((ob["bank_name"], str(ob["layer"])), []).append(ob)
+
+    for (bname, l_str), bank_obs in obs_by_bank_layer.items():
+        raw_entries = (banks.get(bname) or {}).get(l_str) or []
+        if not raw_entries:
             continue
-        d = X_all.shape[1]
-        g_pos_idx = [i for i in ob["positive_prompt_indices"] if traj_ids[i] in target_trajs]
-        g_neg_idx = [i for i in ob["negative_prompt_indices"] if traj_ids[i] in target_trajs]
-        out[ob["obligation_id"]] = {
-            "guard_pos": evaluate_slot_entries_on_rows(
-                X_all[g_pos_idx] if g_pos_idx else torch.zeros((0, d)), matched
-            ),
-            "guard_neg": evaluate_slot_entries_on_rows(
-                X_all[g_neg_idx] if g_neg_idx else torch.zeros((0, d)), matched
-            ),
-        }
+        entries_sorted = sorted(raw_entries, key=lambda e: (int(e["slot_lo"]), int(e["slot_hi"])))
+        looked_x = _lookup_tensor(f"activations.{l_str}", "activations", l_str)
+        X_layer = (
+            X_orient_eval
+            if (bname == "OrientTrunk" and int(l_str) == target_layer)
+            else (looked_x if looked_x is not None else X_all)
+        )
+
+        matched_by_ob: Dict[str, List[Dict[str, Any]]] = {}
+        if any("obligation_id" in e for e in entries_sorted):
+            for ob in bank_obs:
+                oid = ob["obligation_id"]
+                matched_by_ob[oid] = [e for e in entries_sorted if e.get("obligation_id") == oid]
+        elif len(entries_sorted) == len(bank_obs):
+            exact_hits = [
+                [
+                    e
+                    for e in entries_sorted
+                    if int(e["slot_lo"]) == int(ob["slot_lo"]) and int(e["slot_hi"]) == int(ob["slot_hi"])
+                ]
+                for ob in bank_obs
+            ]
+            if all(len(m) == 1 for m in exact_hits):
+                for ob, m in zip(bank_obs, exact_hits):
+                    matched_by_ob[ob["obligation_id"]] = m
+            else:
+                for ob, e in zip(bank_obs, entries_sorted):
+                    matched_by_ob[ob["obligation_id"]] = [e]
+        else:
+            wd_units = [
+                F.normalize(torch.tensor(e["w_down"], dtype=torch.float32).sum(dim=1), dim=0)
+                for e in entries_sorted
+            ]
+            d_obs = [_safe_readout(ob) for ob in bank_obs]
+
+            runs: List[List[Dict[str, Any]]] = []
+            run_wds: List[torch.Tensor] = []
+            for e, w_u in zip(entries_sorted, wd_units):
+                if not runs or float(torch.dot(w_u, run_wds[-1]).item()) < 0.9999:
+                    runs.append([e])
+                    run_wds.append(w_u)
+                else:
+                    runs[-1].append(e)
+
+            if len(runs) == len(bank_obs) and all(
+                d_ob is None or float(torch.dot(r_w, d_ob).item()) > 0.20
+                for r_w, d_ob in zip(run_wds, d_obs)
+            ):
+                for ob, r_ents in zip(bank_obs, runs):
+                    matched_by_ob[ob["obligation_id"]] = r_ents
+            else:
+                E_cnt, M_cnt = len(entries_sorted), len(bank_obs)
+                score_mat = torch.full((E_cnt, M_cnt), -1e9, dtype=torch.float64)
+                wgs = [torch.tensor(e["w_gate"], dtype=torch.float32)[0] for e in entries_sorted]
+                wus = [
+                    F.normalize(torch.tensor(e["w_up"], dtype=torch.float32)[0], dim=0)
+                    for e in entries_sorted
+                ]
+                for k_idx, (ob, d_ob) in enumerate(zip(bank_obs, d_obs)):
+                    ref_rows = [
+                        r for r in ob.get("positive_prompt_indices", [])
+                        if not fit_ref_trajs or traj_ids[r] in fit_ref_trajs
+                    ] or list(ob.get("positive_prompt_indices", []))
+                    X_ref = X_layer[ref_rows].float() if ref_rows else None
+                    X_ref_n = F.normalize(X_ref, dim=-1) if (X_ref is not None and X_ref.shape[0] > 0) else None
+                    for i_idx in range(E_cnt):
+                        cos_w = float(torch.dot(wd_units[i_idx], d_ob).item()) if d_ob is not None else 1.0
+                        if d_ob is not None and cos_w <= 0.20:
+                            continue
+                        sc = 10.0 * cos_w
+                        if X_ref is not None and X_ref.shape[0] > 0:
+                            sc += float((X_ref @ wgs[i_idx]).max().item())
+                            if X_ref_n is not None:
+                                sc += 2.0 * float((X_ref_n @ wus[i_idx]).max().item())
+                        score_mat[i_idx, k_idx] = sc
+
+                if E_cnt >= M_cnt:
+                    dp = torch.full((E_cnt, M_cnt), -1e18, dtype=torch.float64)
+                    parent = torch.zeros((E_cnt, M_cnt), dtype=torch.long)
+                    if float(score_mat[0, 0].item()) > -1e8:
+                        dp[0, 0] = score_mat[0, 0]
+                    for i_idx in range(1, E_cnt):
+                        for k_idx in range(min(i_idx + 1, M_cnt)):
+                            if float(score_mat[i_idx, k_idx].item()) <= -1e8:
+                                continue
+                            stay = float(dp[i_idx - 1, k_idx].item())
+                            step = float(dp[i_idx - 1, k_idx - 1].item()) if k_idx > 0 else -1e18
+                            if stay >= step and stay > -1e17:
+                                dp[i_idx, k_idx] = stay + score_mat[i_idx, k_idx]
+                                parent[i_idx, k_idx] = k_idx
+                            elif step > -1e17:
+                                dp[i_idx, k_idx] = step + score_mat[i_idx, k_idx]
+                                parent[i_idx, k_idx] = k_idx - 1
+                    if float(dp[E_cnt - 1, M_cnt - 1].item()) > -1e17:
+                        assign = [0] * E_cnt
+                        cur_k = M_cnt - 1
+                        for i_idx in range(E_cnt - 1, -1, -1):
+                            assign[i_idx] = cur_k
+                            cur_k = int(parent[i_idx, cur_k].item())
+                        for k_idx, ob in enumerate(bank_obs):
+                            matched_by_ob[ob["obligation_id"]] = [
+                                entries_sorted[i_idx] for i_idx in range(E_cnt) if assign[i_idx] == k_idx
+                            ]
+
+                if not matched_by_ob:
+                    for i_idx, e in enumerate(entries_sorted):
+                        best_k = int(score_mat[i_idx].argmax().item())
+                        if float(score_mat[i_idx, best_k].item()) > -1e8:
+                            oid = bank_obs[best_k]["obligation_id"]
+                            matched_by_ob.setdefault(oid, []).append(e)
+
+        for ob in bank_obs:
+            oid = ob["obligation_id"]
+            matched = matched_by_ob.get(oid) or []
+            if not matched:
+                continue
+            g_pos_idx = [i for i in ob["positive_prompt_indices"] if traj_ids[i] in target_trajs]
+            g_neg_idx = [i for i in ob["negative_prompt_indices"] if traj_ids[i] in target_trajs]
+            out[oid] = {
+                "guard_pos": evaluate_slot_entries_on_rows(
+                    X_layer[g_pos_idx] if g_pos_idx else torch.zeros((0, d)), matched
+                ),
+                "guard_neg": evaluate_slot_entries_on_rows(
+                    X_layer[g_neg_idx] if g_neg_idx else torch.zeros((0, d)), matched
+                ),
+            }
     return out
 
 

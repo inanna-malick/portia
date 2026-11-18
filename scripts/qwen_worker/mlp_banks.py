@@ -10,7 +10,7 @@ from .cartridge import (
     resolve_fallback_bank_key,
     validate_bundle_tensors,
 )
-from .checkpoint import _resolve_startup_load_dtype
+from .checkpoint import _resolve_startup_load_dtype, _unwrap_language_model
 from .grammar import _is_unconstrained_grammar_spec
 
 
@@ -48,13 +48,14 @@ class _MlpBankAndDeviceMixin:
 
     def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
         torch, nn = self.torch, self.torch.nn
-        cur_m = int(self.model.model.layers[0].mlp.gate_proj.weight.shape[0])
+        layers = _unwrap_language_model(self.model).layers
+        cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
         if cur_m >= base_m + added_slots:
             self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, added_slots, cur_m
             return
         m_ext = base_m + added_slots
         with torch.no_grad():
-            for block in self.model.model.layers:
+            for block in layers:
                 blk_mlp = block.mlp
                 gw, uw, dw = blk_mlp.gate_proj.weight, blk_mlp.up_proj.weight, blk_mlp.down_proj.weight
                 d_model, dtype, dev = int(gw.shape[1]), gw.dtype, gw.device
@@ -88,7 +89,7 @@ class _MlpBankAndDeviceMixin:
             {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
-            num_layers=len(self.model.model.layers),
+            num_layers=len(_unwrap_language_model(self.model).layers),
         )
         self.permanent_static_layers = getattr(self, "permanent_static_layers", {})
         self.manifest_mode_grammars = getattr(self, "manifest_mode_grammars", {})
@@ -129,7 +130,7 @@ class _MlpBankAndDeviceMixin:
     def _infer_current_load_dtype(self) -> Any:
         if (dt := getattr(self, "load_dtype", None)) is not None:
             return dt
-        layers = getattr(getattr(getattr(self, "model", None), "model", None), "layers", None)
+        layers = getattr(_unwrap_language_model(getattr(self, "model", None)), "layers", None)
         if layers:
             gw = getattr(getattr(layers[0], "mlp", None), "gate_proj", None)
             if gw is not None and hasattr(gw, "weight") and hasattr(gw.weight, "dtype"):
@@ -194,7 +195,7 @@ class _MlpBankAndDeviceMixin:
         self._release_accelerator_cache()  # type: ignore[attr-defined]
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
-        mlp = self.model.model.layers[int(layer_idx)].mlp
+        mlp = _unwrap_language_model(self.model).layers[int(layer_idx)].mlp
         gw = mlp.gate_proj.weight
         dtype, dev = gw.dtype, gw.device
         for s in slot_entries if isinstance(slot_entries, list) else [slot_entries]:
@@ -216,7 +217,7 @@ class _MlpBankAndDeviceMixin:
         lo, hi = self.base_intermediate_size, self.extended_intermediate_size
         with self.torch.no_grad():
             if hi > lo:
-                layers = self.model.model.layers
+                layers = _unwrap_language_model(self.model).layers
                 for l_idx in self.modified_layers or range(len(layers)):
                     mlp = layers[int(l_idx)].mlp
                     if int(mlp.gate_proj.weight.shape[0]) >= hi:

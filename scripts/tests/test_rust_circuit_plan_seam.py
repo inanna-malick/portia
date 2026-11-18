@@ -116,6 +116,85 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         target, aux = _residual_scales(2.0, 191.6, 18.4)
         self.assertAlmostEqual(target, 8.89, places=2)
         self.assertAlmostEqual(aux, 2.0)
+        # 0.8B empirical r_med ~ 9.9 -> 9.9 / 21.55 = 0.459 (not over-clamped to 0.52):
+        t08, a08 = _residual_scales(1.0, 9.9, 4.6)
+        self.assertAlmostEqual(t08, 9.9 / 21.55, places=3)
+        self.assertAlmostEqual(a08, 4.6 / 9.20, places=3)
+
+    def test_target_post_attn_ln_slot_non_overlap_and_shared_stem_negatives(self):
+        from scripts.mech_interp.fisher_compiler import (
+            _resolve_gamma_dst,
+            evaluate_existing_cartridge_on_split,
+        )
+
+        meta_ln = {
+            "lowered_circuit_plan": {"target_layer": 22},
+            "compiler_weight_geometry": {
+                "norm_weight": [0.05] * 8,
+                "target_post_attention_layernorm_weight": [0.25] * 8,
+            },
+        }
+        g_dst = _resolve_gamma_dst(meta_ln, 22, 8, model=None)
+        self.assertTrue(torch.allclose(g_dst, torch.full((8,), 1.25)))
+        # Non-target layer falls back cleanly without misapplying layer 22's norm:
+        g_other = _resolve_gamma_dst(meta_ln, 15, 8, model=None)
+        self.assertTrue(torch.allclose(g_other, torch.full((8,), 1.05)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shared_stem.json"
+            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            bundle["compiler_weight_geometry"]["target_post_attention_layernorm_weight"] = [0.12] * 32
+            # Simulate shared warm stem row 2 (admissible for both Result and Write, so omitted from R8a neg_idx):
+            bundle["obligations"][2]["negative_prompt_indices"] = [0, 1, 3]
+            bundle["obligations"].append({
+                "obligation_id": "payload_read_close_0_151645",
+                "bank_name": "ModePayload:Read",
+                "expected_mode": "Read",
+                "layer": 22,
+                "slot_lo": 3584,
+                "slot_hi": 3586,
+                "positive_prompt_indices": [9],
+                "negative_prompt_indices": [8, 11],
+                "background_prompt_indices": [],
+                "v_target": [],
+                "theta_rad": 0.5,
+                "gate_target": 3.5,
+                "gate_neg_target": -8.5,
+                "readout_contrast": {
+                    "promote_token_ids": [198],
+                    "competitor_by_row": {"9": 220, "11": 8439},
+                    "suppress_token_ids": [],
+                    "suppress_weight": 0.6,
+                },
+            })
+            path.write_text(json.dumps(bundle))
+            res = compile_fisher_cartridge_from_captures(
+                path, fit_trajs={0}, guard_trajs={1}, include_mode_plan=True
+            )
+            banks = res["manifest"]["banks"]
+            orient_hi = max(e["slot_hi"] for e in banks["OrientTrunk"]["22"])
+            self.assertEqual(orient_hi, 3584 + res["orient_slots_used"])
+            for bname in ("ModePlan:Read", "ModePayload:Read"):
+                min_lo = min(e["slot_lo"] for e in banks[bname]["22"])
+                self.assertGreaterEqual(
+                    min_lo,
+                    orient_hi,
+                    f"{bname} slot_lo={min_lo} must not overlap OrientTrunk [3584..{orient_hi})",
+                )
+            x_all = torch.tensor(bundle["activations"]["22"], dtype=torch.float32)
+            tensors = {
+                "activations.15": torch.tensor(bundle["activations"]["15"], dtype=torch.float32),
+                "activations.22": x_all,
+                "residuals.15": torch.tensor(bundle["residuals"]["15"], dtype=torch.float32),
+                "residuals.22": torch.tensor(bundle["residuals"]["22"], dtype=torch.float32),
+            }
+            split_eval = evaluate_existing_cartridge_on_split(
+                res["manifest"], bundle, x_all, bundle["row_trajectory_ids"], {1}, tensors=tensors
+            )
+            self.assertIn("R8a_write_target_row", split_eval)
+            self.assertIn("payload_read_close_0_151645", split_eval)
+            self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_pos"]["gate_min"]))
+            self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_neg"]["gate_max"]))
 
     def test_result_interior_and_overlapping_world_folds_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

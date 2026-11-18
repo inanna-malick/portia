@@ -459,6 +459,20 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
             detached_out = layer0(h_in)
         self.assertEqual(float((detached_out - unwidened_base_out).abs().max().item()), 0.0)
 
+    def test_unwrap_language_model_supports_causal_lm_and_vlm_wrappers(self) -> None:
+        from qwen_worker.checkpoint import _unwrap_language_model
+        from types import SimpleNamespace
+
+        layers = ["layer0", "layer1"]
+        causal = SimpleNamespace(model=SimpleNamespace(layers=layers))
+        vlm = SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(layers=layers)))
+        vlm_nested = SimpleNamespace(
+            model=SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
+        )
+        self.assertIs(_unwrap_language_model(causal).layers, layers)
+        self.assertIs(_unwrap_language_model(vlm).layers, layers)
+        self.assertIs(_unwrap_language_model(vlm_nested).layers, layers)
+
 
 if __name__ == '__main__':
     unittest.main()
