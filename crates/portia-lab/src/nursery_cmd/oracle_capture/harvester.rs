@@ -18,6 +18,15 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<()> {
+    match mode {
+        Mode::Result => { portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?; }
+        Mode::Abstain => validate_terminal_prose(payload)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<()> {
     let lines: Vec<&str> = payload.split('\n').collect();
     if lines.is_empty()
@@ -173,6 +182,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
     pub(in crate::nursery_cmd) active_trajectory_id: u32,
+    pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
     pub(in crate::nursery_cmd) aux_pre_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) aux_res_rows: Vec<Vec<f64>>,
@@ -240,6 +250,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             max_plan_tokens: max_plan_tokens.max(1),
             active_trajectory_id: 0,
             turn_counter: 0,
+            trajectory_counts: BTreeMap::new(),
             aux_pre_rows: Vec::new(),
             aux_res_rows: Vec::new(),
             pre_rows: Vec::new(),
@@ -301,13 +312,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         prefix_wire: &str,
         rule: OracleRule,
         payload_body: &str,
+        variant: super::procedural::CalibrationTrajectoryVariant,
     ) -> Result<(String, String)> {
         let history = parse_chatml_history_entries(prefix_wire)
             .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
         let oracle_mode = rule.expected_mode();
-        if matches!(oracle_mode, Mode::Result | Mode::Abstain) {
-            validate_terminal_prose(payload_body)?;
-        }
+        validate_calibration_payload(oracle_mode, payload_body)?;
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;
         let req_layers = match self.aux_layer {
@@ -339,12 +349,14 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
         );
 
-        let row_idx = self.push_captured_state(
-            &turn_cap.router_decision_layers,
-            WireBankKey(CartridgeBank::OrientTrunk),
-            &format!("{rule}/router_decision"),
-        )?;
-        self.groups.entry(rule).or_default().push(row_idx);
+        if variant.captures_router(rule) {
+            let row_idx = self.push_captured_state(
+                &turn_cap.router_decision_layers,
+                WireBankKey(CartridgeBank::OrientTrunk),
+                &format!("{rule}/router_decision"),
+            )?;
+            self.groups.entry(rule).or_default().push(row_idx);
+        }
 
         for bg_step in &turn_cap.router_background {
             let bg_idx = self.push_captured_state(

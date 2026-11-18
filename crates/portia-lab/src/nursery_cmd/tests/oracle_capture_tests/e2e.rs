@@ -110,6 +110,12 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     assert!(!receipt
         .payload_positive_counts
         .contains_key("payload_read_explicit_proj"));
+    let result_obligations: Vec<_> = raw_cap["obligations"].as_array().unwrap().iter()
+        .filter(|ob| ob["bank_name"] == "ModePayload:Result").collect();
+    assert_eq!(result_obligations.len(), 1);
+    let result = result_obligations[0];
+    let close_target = result["readout_contrast"]["promote_token_ids"][0].as_u64().unwrap();
+    assert_eq!(result["obligation_id"], format!("payload_result_close_0_{close_target}"));
     for verb_tid in [220u32, 221, 222] {
         let w_key = format!("payload_write_opener_{verb_tid}");
         assert!(

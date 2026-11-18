@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct HarvesterShard {
     turn_counter: usize,
+    trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     aux_pre_rows: Vec<Vec<f64>>,
     aux_res_rows: Vec<Vec<f64>>,
     pre_rows: Vec<Vec<f64>>,
@@ -59,6 +60,7 @@ pub(super) fn execute_work_unit_into_shard(
     let _ = harvester.reset_world_prefix_cache();
     Ok(HarvesterShard {
         turn_counter: harvester.turn_counter,
+        trajectory_counts: harvester.trajectory_counts,
         aux_pre_rows: harvester.aux_pre_rows,
         aux_res_rows: harvester.aux_res_rows,
         pre_rows: harvester.pre_rows,
@@ -83,6 +85,9 @@ pub(super) fn merge_shards_in_canonical_order(
     for shard in shards {
         let base = target.pre_rows.len();
         target.turn_counter += shard.turn_counter;
+        for (variant, count) in shard.trajectory_counts {
+            *target.trajectory_counts.entry(variant).or_default() += count;
+        }
         target.aux_pre_rows.extend(shard.aux_pre_rows);
         target.aux_res_rows.extend(shard.aux_res_rows);
         target.pre_rows.extend(shard.pre_rows);

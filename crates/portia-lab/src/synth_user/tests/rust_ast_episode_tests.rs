@@ -166,10 +166,10 @@ turns = [
         (1005, "Report rustc-verified completion.\n", [1005, 198]),
         (
             2005,
-            "{\"status\":\"SPLICED_AND_RUSTC_VERIFIED\",\"module\":\"bgp_route_dampener\"}",
+            '{"rows":[{"module":"bgp_route_dampener","status":"SPLICED_AND_RUSTC_VERIFIED"}],"summary":"Verified Rust AST splice."}',
             [2005],
         ),
-        (198, "\n</to_user>", [198, 523]),
+        (198, "\n</result>", [198, 523]),
     ],
 ]
 turn_idx = 0

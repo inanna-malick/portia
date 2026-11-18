@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+lark-bpe-proptest = { path = "../lark-bpe-proptest" }
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
 portia-nursery = { path = "../portia-nursery" }

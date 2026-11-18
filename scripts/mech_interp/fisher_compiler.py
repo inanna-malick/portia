@@ -142,7 +142,9 @@ def load_capture_bundle(capture_json_path: str | Path) -> Tuple[Dict[str, Any], 
 
 
 def segment_capture_trajectories(meta: Dict[str, Any], n_rows: int) -> List[int]:
-    if "row_trajectory_ids" in meta and len(meta["row_trajectory_ids"]) == n_rows:
+    if "row_trajectory_ids" in meta and meta["row_trajectory_ids"]:
+        if len(meta["row_trajectory_ids"]) != n_rows:
+            raise ValueError("Capture rows do not align with their world IDs")
         return [int(x) for x in meta["row_trajectory_ids"]]
     starts: List[int] = []
     for ob in meta.get("obligations", []):
@@ -1171,6 +1173,12 @@ def compile_fisher_cartridge_from_captures(
     meta, tensors = load_capture_bundle(cpath)
     plan = resolve_lowered_circuit_plan(cpath, meta, circuit_plan_path=circuit_plan_path)
 
+    for obligation in meta["obligations"]:
+        if obligation["bank_name"] == "ModePayload:Result":
+            promote = obligation.get("readout_contrast", {}).get("promote_token_ids", [])
+            if len(promote) != 1 or obligation["obligation_id"] != f"payload_result_close_0_{promote[0]}":
+                raise ValueError("ModePayload:Result only permits the first closing-suffix prediction")
+
     layer = int(plan.get("target_layer") or meta["obligations"][0]["layer"])
     aux_layer = int(plan["aux_layer"]) if plan.get("aux_layer") is not None else -1
     width_scale = float(plan.get("width_scale", 1.0))
@@ -1192,6 +1200,11 @@ def compile_fisher_cartridge_from_captures(
     R_all = tensors.get(f"residuals.{layer}")
     n_rows, d = X_all.shape
     traj_ids = segment_capture_trajectories(meta, n_rows)
+    if guard_trajs:
+        if fit_trajs is None:
+            fit_trajs = set(traj_ids) - guard_trajs
+        if fit_trajs & guard_trajs:
+            raise ValueError("Fit and guard worlds overlap")
     ep_ids = segment_capture_episodes(meta, n_rows, world_ids=traj_ids)
 
     # Constant-angle geodesic scaling (`rot_sod`): scale residual writes by measured
@@ -1725,7 +1738,7 @@ def compile_fisher_cartridge_from_captures(
                 continue
             continue
 
-        if bank_name.startswith("ModePayload:") and rid.endswith("_close_0_198") and not eff_include_closers:
+        if bank_name.startswith("ModePayload:") and "_close_0_" in rid and not eff_include_closers:
             continue
 
         pos_idx = [i for i in ob["positive_prompt_indices"] if fit_trajs is None or traj_ids[i] in fit_trajs]

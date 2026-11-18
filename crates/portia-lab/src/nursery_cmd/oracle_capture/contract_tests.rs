@@ -184,3 +184,69 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     ))
     .unwrap();
 }
+
+#[test]
+fn alternate_calibration_paths_replay_on_the_same_world() {
+    use super::procedural::{calibration_trajectories, CalibrationTrajectoryVariant::*};
+    use portia_nursery::procedural_sql::build_calibration_corpus_v2;
+
+    let mut saw_scratchpad = false;
+    let mut saw_direct_commit = false;
+    for mut tree in build_calibration_corpus_v2(3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
+        for id in 0..tree.nodes.len() {
+            let original = tree.nodes[id].reference_steps.clone();
+            let alternatives: Vec<_> = calibration_trajectories(&tree.world, &tree.nodes[id])
+                .into_iter()
+                .skip(1)
+                .map(|(variant, steps)| (variant, steps.into_owned()))
+                .collect();
+            for (variant, steps) in alternatives {
+                assert_eq!(steps.last(), original.last());
+                match variant {
+                    TwoHopScratchpadRead => {
+                        assert_eq!(steps.len(), original.len() + 1);
+                        saw_scratchpad = true;
+                    }
+                    WarmMemoryDirectCommit => {
+                        assert_eq!(steps.len() + 1, original.len());
+                        saw_direct_commit = true;
+                    }
+                    CanonicalPrimary => unreachable!(),
+                }
+                tree.nodes[id].reference_steps = steps;
+                replay_lineage_on_live_driver(&tree, id)
+                    .expect("alternative stays legal on its inherited DB");
+            }
+            tree.nodes[id].reference_steps = original;
+        }
+    }
+    assert!(saw_scratchpad && saw_direct_commit);
+}
+
+#[test]
+fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
+    use super::obligations::resolve_starter_contrast;
+    use lark_bpe_proptest::TokenizerHarness;
+    use portia_compiler::ir::{ModelScaleTier, ScaleTierOverlay};
+
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+        &[b" Check".to_vec(), b" Ins".to_vec(), b" I".to_vec()],
+        b"<eos>",
+    )
+    .unwrap();
+    let mut starter = ScaleTierOverlay::for_tier(ModelScaleTier::Mid2B)
+        .step_zero_obligation_diodes
+        .remove(0);
+    let contrast = resolve_starter_contrast(&tokenizer, &starter).unwrap();
+    assert_eq!(contrast.promote_token_ids[0].get(), 258);
+    assert_eq!(
+        contrast
+            .suppress_token_ids
+            .iter()
+            .map(|t| t.get())
+            .collect::<Vec<_>>(),
+        [257, 259]
+    );
+    starter.promote_starter = " Inspect".into();
+    assert!(resolve_starter_contrast(&tokenizer, &starter).is_err());
+}

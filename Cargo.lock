@@ -2410,6 +2410,7 @@ dependencies = [
  "clap",
  "futures",
  "half",
+ "lark-bpe-proptest",
  "portia-compiler",
  "portia-core",
  "portia-nursery",

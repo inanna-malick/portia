@@ -103,6 +103,20 @@ def _synthetic_capture_bundle(
 
 
 class TestRustCircuitPlanSeam(unittest.TestCase):
+    def test_result_interior_and_overlapping_world_folds_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.json"
+            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            path.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(ValueError, "Fit and guard worlds overlap"):
+                compile_fisher_cartridge_from_captures(path, fit_trajs={0, 1}, guard_trajs={1})
+            bundle["obligations"][-1].update(
+                bank_name="ModePayload:Result", obligation_id="payload_result_field_198"
+            )
+            path.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(ValueError, "first closing-suffix prediction"):
+                compile_fisher_cartridge_from_captures(path)
+
     def test_guard_capture_mutation_cannot_change_fitted_banks(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
@@ -245,6 +259,11 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertEqual(plan_4b["aux_layer"], 23)
             self.assertEqual(plan_4b["target_layer"], 30)
             self.assertEqual(len(plan_4b["step_zero_obligation_diodes"]), 0)
+            for plan in (plan_08, plan_2b):
+                starter = plan["step_zero_obligation_diodes"][0]
+                self.assertEqual(starter["promote_starter"], " Ins")
+                self.assertEqual(starter["suppress_starters"], [" Check", " I"])
+                self.assertEqual(plan["ribbon_bridge"]["wires"][0]["rule_id"], "R0_chitchat_ask")
             self.assertAlmostEqual(plan_08["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
             self.assertAlmostEqual(plan_2b["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
             self.assertGreater(plan_2b["orient_router"]["mode_prior_betas"]["Write"], plan_08["orient_router"]["mode_prior_betas"]["Write"])

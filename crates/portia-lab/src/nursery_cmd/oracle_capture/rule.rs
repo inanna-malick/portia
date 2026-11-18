@@ -111,6 +111,8 @@ pub struct OracleCaptureHarvestReceipt {
     pub seed: u64,
     pub train_episodes_harvested: usize,
     pub branch_nodes_harvested: usize,
+    #[serde(default)]
+    pub trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub total_captured_states: usize,
     pub rule_positive_counts: BTreeMap<OracleRule, usize>,
     pub payload_positive_counts: BTreeMap<String, usize>,

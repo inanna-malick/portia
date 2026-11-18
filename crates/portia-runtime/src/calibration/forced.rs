@@ -17,7 +17,6 @@ pub(super) struct ForcedStepRecord {
 pub(super) struct ForcedSpanSteps {
     pub(super) tokens: Vec<(u32, String)>,
     pub(super) steps: Vec<ForcedStepRecord>,
-    pub(super) span3_close_tids: Vec<u32>,
 }
 
 pub(super) fn select_competitor_token_id(top_token_ids: &[u32], sampled_token_id: u32, target_id: u32) -> u32 {
@@ -42,7 +41,6 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
     capture: &CaptureRequest,
     prev_layers: &mut LayerMap<CapturedLayerState>,
     prev_top_ids: &mut Vec<u32>,
-    span2_tids: &mut Vec<u32>,
 ) -> Result<(ForcedSpanSteps, ForcedSpanSteps)> {
     let base_res = worker.bank_resolution_policy().resolve(CartridgeBank::Base);
     match spec {
@@ -50,26 +48,22 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
             if body_tokens.is_empty() || close_tag_tokens.is_empty() {
                 bail!("PreTokenized ForcedPayloadSpec requires non-empty body and close_tag tokens");
             }
+            let suffix: String = close_tag_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
+            anyhow::ensure!(suffix == format!("\n{}", mode.route_tag().close_tag()), "pre-tokenized close span does not match {mode} route");
             let mut body_steps = Vec::with_capacity(body_tokens.len());
             for &(tid, _) in &body_tokens {
                 body_steps.push(step_pre_tokenized(worker, payload_res, payload_res, tid, capture, prev_layers, prev_top_ids)?);
-                span2_tids.push(tid);
             }
             let mut close_steps = Vec::with_capacity(close_tag_tokens.len());
-            let mut span3_tids = Vec::new();
             let last_idx = close_tag_tokens.len() - 1;
-            for (idx, &(tid, ref piece)) in close_tag_tokens.iter().enumerate() {
+            for (idx, &(tid, _)) in close_tag_tokens.iter().enumerate() {
                 let c_bank = if idx == last_idx { base_res } else { payload_res };
                 close_steps.push(step_pre_tokenized(worker, payload_res, c_bank, tid, capture, prev_layers, prev_top_ids)?);
-                if idx == 0 && piece == "\n" {
-                    span2_tids.push(tid);
-                } else {
-                    span3_tids.push(tid);
-                }
+
             }
             Ok((
-                ForcedSpanSteps { tokens: body_tokens, steps: body_steps, span3_close_tids: Vec::new() },
-                ForcedSpanSteps { tokens: close_tag_tokens, steps: close_steps, span3_close_tids: span3_tids },
+                ForcedSpanSteps { tokens: body_tokens, steps: body_steps },
+                ForcedSpanSteps { tokens: close_tag_tokens, steps: close_steps },
             ))
         }
         ForcedPayloadSpec::WireText { payload_body } => {
@@ -84,18 +78,8 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
                 bail!("ForcedPayloadSpec::WireText requires non-empty payload_body");
             }
             let body_steps = force_literal_span(worker, payload_res, payload_res, &clean_body, capture, prev_layers, prev_top_ids)?;
-            for &(tid, _) in &body_steps.tokens {
-                span2_tids.push(tid);
-            }
             let close_lit = format!("\n{route_close}");
-            let mut close_steps = force_literal_span(worker, payload_res, base_res, &close_lit, capture, prev_layers, prev_top_ids)?;
-            for (i, &(tid, ref piece)) in close_steps.tokens.iter().enumerate() {
-                if i == 0 && piece == "\n" {
-                    span2_tids.push(tid);
-                } else {
-                    close_steps.span3_close_tids.push(tid);
-                }
-            }
+            let close_steps = force_literal_span(worker, payload_res, base_res, &close_lit, capture, prev_layers, prev_top_ids)?;
             Ok((body_steps, close_steps))
         }
     }
@@ -177,5 +161,5 @@ fn force_literal_span<W: WorkerTransport + ?Sized>(
         *prev_top_ids = out.top_token_ids;
         tokens.push((sampled.token_id, sampled.token_piece));
     }
-    Ok(ForcedSpanSteps { tokens, steps, span3_close_tids: Vec::new() })
+    Ok(ForcedSpanSteps { tokens, steps })
 }

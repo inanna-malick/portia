@@ -18,7 +18,7 @@ pub use types::{
 
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{emit_replay_spans_for_turn, partition_user_prompt_prefill_spans, EpisodeSpanKind};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
 use portia_core::bpe::TOKEN_CLOSE_BRACKET;
@@ -222,7 +222,6 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         capture,
         &mut prev_layers,
         &mut prev_top_ids,
-        &mut span2_tids,
     )?;
     let boundaries = classify_payload_capture_boundaries(&body_tokens.tokens, &close_tag_tokens.tokens);
     let mut payload_rows = Vec::with_capacity(boundaries.len());
@@ -249,11 +248,21 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         LotlNormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
     )?;
-    let mut span3_tids = close_tag_tokens.span3_close_tids;
+    let ((last_id, last_piece), preceding) = close_tag_tokens.tokens.split_last()
+        .context("empty forced route suffix")?;
+    span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
+    let mut span3_tids = vec![*last_id];
     span3_tids.extend(close_out.token_ids);
 
     let payload_body_str: String = body_tokens.tokens.iter().map(|(_, p)| p.as_str()).collect();
     let mut spans = emit_replay_spans_for_turn(turn_index, oracle_mode, &generated_plan_line, &payload_body_str, &policy);
+    // Only the token that completes the tag detaches ModePayload, even when the
+    // tokenizer merges the suffix newline with part or all of the closing tag.
+    spans[2].text.pop(); // canonical newline is included in the actual suffix pieces
+    for (_, piece) in preceding {
+        spans[2].text.push_str(piece);
+    }
+    spans[3].text = format!("{last_piece}{TURN_CLOSE_SUFFIX}");
     for (idx, span_tids) in [span0_tids, span1_tids, span2_tids, span3_tids].into_iter().enumerate() {
         spans[idx].kind = EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index: idx };
         spans[idx].token_ids = span_tids;
