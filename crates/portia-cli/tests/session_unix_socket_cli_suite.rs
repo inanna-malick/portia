@@ -33,7 +33,7 @@ SCRIPT = [
 YOLO_SCRIPT = [
     turn(5140, "PROBE", 1100, "Inspect accounts.", 2100, "DESCRIBE accounts;", "</sql>"),
     turn(37272, "WRITE", 1101, "Apply +50 credit in yolo sandbox.", 2101, "UPDATE accounts SET balance = balance + 50 WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 1102, "Return sandbox balance.", 2102, '{"rows": [{"id": 1, "balance": 175}], "summary": "Verified."}', "</result>"),
+    turn(27604, "RESULT", 1102, "Return sandbox balance.", 2102, '{"rows": [], "summary": "Applied the sandbox credit."}', "</result>"),
 ]
 
 slots = {}

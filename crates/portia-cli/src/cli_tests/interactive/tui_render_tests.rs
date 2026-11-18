@@ -33,7 +33,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         (
             Mode::Result,
             "Report updated balance.",
-            r#"{"rows": [{"status": "APPLIED", "wallet_id": 101, "credits": 550}], "summary": "Verified."}"#,
+            r#"{"rows": [], "summary": "Applied the 50-credit update."}"#,
         ),
     ]);
 

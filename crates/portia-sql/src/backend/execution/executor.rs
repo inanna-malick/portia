@@ -454,7 +454,9 @@ impl SqlxMultiDbBackend {
             let target_wire = stmt_ref.to_wire_target();
             let (rows_affected, mutated_tables) = match &self.pool {
                 LiveSqlxPool::Sqlite(p) => {
-                    let mut tx = p.begin().await?;
+                    // Reserve the writer before catalog reads. A deferred read snapshot
+                    // cannot be promoted after a competing WAL writer commits.
+                    let mut tx = p.begin_with("BEGIN IMMEDIATE").await?;
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;")
                         .execute(&mut *tx)
                         .await?;
