@@ -25,6 +25,25 @@ pub(super) struct AssembledOracleObligations {
     pub(super) payload_token_vec: Vec<u32>,
 }
 
+/// Several actions can be admissible at one router cursor. Share its row across rules.
+pub(in crate::nursery_cmd) fn admissible_router_cursors<K: Ord>(
+    captures: impl IntoIterator<Item = (EpistemicRuleTag, usize, K)>,
+) -> BTreeMap<K, (usize, BTreeSet<Mode>)> {
+    let mut cursors = BTreeMap::new();
+    for (rule, row, key) in captures {
+        let (_, modes) = cursors.entry(key).or_insert_with(|| (row, BTreeSet::new()));
+        modes.insert(rule.expected_mode());
+    }
+    cursors
+}
+
+pub(in crate::nursery_cmd) fn negative_router_indices<K>(
+    cursors: &BTreeMap<K, (usize, BTreeSet<Mode>)>,
+    mode: Mode,
+) -> Vec<usize> {
+    cursors.values().filter_map(|(row, modes)| (!modes.contains(&mode)).then_some(*row)).collect()
+}
+
 pub(super) fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     resolved_layer: usize,
@@ -52,15 +71,9 @@ pub(super) fn assemble_oracle_obligations(
     // A warm prefix can admit several next modes. Use the same capture index for
     // equal activations in every rule so all solver and bisimulation consumers
     // see one cursor with the union of its observed outcomes.
-    let mut router_cursors = BTreeMap::new();
-    for (&rule, rows) in &harvester.groups {
-        for &row in rows {
-            let (_, admissible_modes) = router_cursors
-                .entry(activation_key(&harvester.pre_rows[row]))
-                .or_insert_with(|| (row, BTreeSet::new()));
-            admissible_modes.insert(rule.expected_mode());
-        }
-    }
+    let router_cursors = admissible_router_cursors(harvester.groups.iter().flat_map(|(&rule, rows)| {
+        rows.iter().map(move |&row| (rule, row, activation_key(&harvester.pre_rows[row])))
+    }));
 
     for (rule_idx, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
         let mode = rule.expected_mode();
@@ -76,9 +89,7 @@ pub(super) fn assemble_oracle_obligations(
             bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
         distinct_router_positives += pos_idx.len();
-        let neg_idx = router_cursors.values()
-            .filter_map(|(row, admissible_modes)| (!admissible_modes.contains(&mode)).then_some(*row))
-            .collect();
+        let neg_idx = negative_router_indices(&router_cursors, mode);
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: None,

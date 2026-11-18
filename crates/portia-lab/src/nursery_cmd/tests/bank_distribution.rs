@@ -53,15 +53,58 @@ fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
     );
 }
 
+/// The CPU witness for the same router input is the exact wire up to the cursor,
+/// including all ancestor receipts. Exercise the production exclusion mask on it.
+fn verify_warm_cursor(
+    tree: &ScenarioBranchTree,
+    id: usize,
+    direct: Vec<portia_nursery::procedural_sql::ReferenceTurnStep>,
+) {
+    use crate::nursery_cmd::oracle_capture::obligations::{
+        admissible_router_cursors, negative_router_indices,
+    };
+    let canonical = replay_lineage_on_live_driver(tree, id).unwrap();
+    let mut alternate = tree.clone();
+    alternate.nodes[id].reference_steps = direct;
+    let direct = replay_lineage_on_live_driver(&alternate, id).unwrap();
+    let cursors = admissible_router_cursors(
+        canonical
+            .harvested_prefixes
+            .into_iter()
+            .chain(direct.harvested_prefixes)
+            .enumerate()
+            .map(|(row, (rule, wire))| (rule, row, wire)),
+    );
+    let (shared, _) = cursors
+        .values()
+        .find(|(_, allowed)| allowed.contains(&Mode::Write) && allowed.contains(&Mode::Read))
+        .expect("a warm room admits reading and writing from the same wire");
+    for mode in [Mode::Read, Mode::Write] {
+        assert!(!negative_router_indices(&cursors, mode).contains(shared));
+    }
+}
+
 fn verify_calibration(trees: &[ScenarioBranchTree]) {
     let mut rules = BTreeSet::new();
     let mut completions = BTreeSet::new();
+    let mut warm_cursor = false;
     for tree in trees {
         for node in &tree.nodes {
             for step in &node.reference_steps {
                 if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                     assert_eq!(rule.expected_mode(), step.mode);
                     rules.insert(rule);
+                }
+            }
+            if !warm_cursor {
+                if let Some((_, steps)) = calibration_trajectories(&tree.world, node)
+                    .into_iter()
+                    .find(|(variant, _)| {
+                        *variant == CalibrationTrajectoryVariant::WarmMemoryDirectCommit
+                    })
+                {
+                    verify_warm_cursor(tree, node.node_id(), steps.into_owned());
+                    warm_cursor = true;
                 }
             }
             let terminal = (
@@ -86,6 +129,7 @@ fn verify_calibration(trees: &[ScenarioBranchTree]) {
             }
         }
     }
+    assert!(warm_cursor);
     assert_eq!(rules, BTreeSet::from(EpistemicRuleTag::ALL));
     assert!(completions.contains(&(Mode::Abstain, false)));
     assert!(completions.contains(&(Mode::Result, false)));
