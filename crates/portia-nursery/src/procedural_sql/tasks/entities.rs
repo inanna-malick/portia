@@ -12,13 +12,7 @@ impl PrimaryEntityId {
     pub const UNREFERENCED_TARGET: Self = Self(2);
     pub const LEDGER_OWNER: Self = Self(3);
 
-    pub(crate) fn alternative(self) -> Self {
-        if self == Self::BASELINE_ALPHA {
-            Self::BASELINE_BETA
-        } else {
-            Self::BASELINE_ALPHA
-        }
-    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

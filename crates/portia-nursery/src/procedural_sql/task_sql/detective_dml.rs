@@ -65,7 +65,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     });
     let verify_sql = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_target};");
 
-    let wrong_where = world.pk.where_eq(&world.primary_rows[&slot.alternative()].key, q);
+    let wrong_where = world.pk.where_eq(&world.primary_rows[&world.alternative_id(slot)].key, q);
     let flaws = vec![
         format!("UPDATE {pt} SET {metric_c} = {counted} WHERE {wrong_where};"),
         format!("UPDATE {pt} SET {metric_c} = {counted};"),
