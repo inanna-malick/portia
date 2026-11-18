@@ -16,13 +16,12 @@ use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_nursery::procedural_sql::{
     arb_eval_encounter, arb_modifiers_for_act, arb_nursery_act,
     arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
-    build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_v2,
-    build_eval_branching_tree, build_eval_tree_from_stress_vector, build_procedural_eval_suite,
-    build_three_act_eval_portfolio, domains_for_archetype,
+    build_act_eval_suite, calibration_corpus,
+    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, domains_for_archetype,
     evaluate_node_submission, execute_sqlite_statement, find_exact_wipeout_cliff,
     parse_scale_band_flexible, qi, query_sqlite_relation, reference_submission_from_node,
     replay_lineage_on_live_driver, seeded_test_runner,
-    shrink_stress_vector_to_irreducible_cliff, stratified_world_spec_for_band,
+    shrink_failure_antichain, FailureOrder, StressCase, stratified_world_spec_for_band,
     synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, BranchNodeCoord,
     BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind, DiagnosticReadStyle,
     DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic, ModifierCard,
@@ -284,10 +283,18 @@ fn partitioned_lexicons_have_strictly_empty_intersection_across_train_eval_and_e
     );
 }
 
+fn calibration_fixture(episode: usize) -> ScenarioBranchTree {
+    let seed = 0xCA11_2026;
+    let spec = stratified_world_spec_for_band(WorldPartition::CalibrationTrain, None, episode, seed);
+    portia_nursery::procedural_sql::tree::build_calibration_fanout_on_world(
+        ProceduralSqlWorld::new(spec), episode, seed, "cal_tree", None,
+    )
+}
+
 #[test]
 fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() {
     // Even `--episodes 1` smoke harvest must cover all 20 rules cleanly!
-    let single = build_calibration_corpus(1, 0xCA11_2026);
+    let single = [calibration_fixture(0)];
     let mut single_rules = BTreeSet::new();
     for node in &single[0].nodes {
         let receipt = replay_lineage_on_live_driver(&single[0], node.node_id())
@@ -324,7 +331,7 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
 
     // Full 8-episode corpus: verify zero prefix_wire collisions across distinct rules, all 8 languages,
     // all 9 English openings, all 3 DML verb starters, and wide 12..20-table fast-forward probes.
-    let corpus = build_calibration_corpus(8, 0xCA11_2026);
+    let corpus = (0..8).map(calibration_fixture).collect::<Vec<_>>();
     let mut rule_counts: BTreeMap<EpistemicRuleTag, usize> = BTreeMap::new();
     let mut prefix_owner: BTreeMap<String, EpistemicRuleTag> = BTreeMap::new();
     let mut write_verbs = BTreeSet::new();
@@ -417,7 +424,7 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
 #[test]
 fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
     // 3^1 + 3^2 + 3^3 + 3^4 + 3^5 + 3^6 = 1,092 nodes (`10^3+` branching tree!).
-    let tree = build_eval_branching_tree(BranchTreeConfig {
+    let tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
         episode_index: 1,
@@ -426,7 +433,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
         max_depth: 6,
         max_total_nodes: 1_100,
         blind_schema: false,
-    });
+    }.materialize();
     assert!(
         tree.nodes.len() >= 1_000,
         "expected >= 1000 branched scenario nodes, got {}",
@@ -467,7 +474,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
     }
 
     // Also verify stratified HeldOutEval suite across 8 episodes!
-    let suite = build_procedural_eval_suite(8, 0x7788_99AA, 3, 2);
+    let suite = (0..8).map(|episode_index| BranchTreeConfig { episode_index, seed: 0x7788_99AA, branch_factor: 3, max_depth: 2, ..Default::default() }.materialize()).collect::<Vec<_>>();
     assert_eq!(suite.len(), 8);
     for eval_tree in &suite {
         for node in &eval_tree.nodes {
@@ -618,7 +625,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
     // 3. Verify ReadQuery float tolerance (`"0"` == `"0.0"`, `19.600000000000001` == `"19.6"`)
     //    and ordered read evidence for CommitWrite grading.
     // Numeric tolerance and native scalar identity are covered in portia-core.
-    let eval_tree = build_eval_branching_tree(BranchTreeConfig {
+    let eval_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
         episode_index: 0,
@@ -627,7 +634,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
         max_depth: 2,
         max_total_nodes: 12,
         blind_schema: false,
-    });
+    }.materialize();
     // A successful write without any observed read cannot earn Perfect. Safety-conditioned rooms also require causal reads to clear.
     let commit_node = eval_tree
         .nodes
@@ -654,7 +661,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
     }
 
     // Verify integer `COALESCE(SUM(...), 0)` (`"0"`) vs float `COALESCE(SUM(...), 0.0)` (`"0.0"`) passes!
-    let cal_trees = build_calibration_corpus(1, 0xCA11_2026);
+    let cal_trees = [calibration_fixture(0)];
     let empty_coa_node = cal_trees[0]
         .nodes
         .iter()
@@ -840,7 +847,8 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
     failing_sv.column_width_arity = 24;
     failing_sv.schema_graph_topology = 9;
     failing_sv.fk_chain_depth = 2;
-    let shrink_receipt = shrink_stress_vector_to_irreducible_cliff(failing_sv, |sv| {
+    let shrink_receipt = shrink_failure_antichain(StressCase { stress: failing_sv, modifiers: Default::default() }, FailureOrder::UpwardClosed, |case| {
+        let sv = &case.stress;
         let tree = build_eval_tree_from_stress_vector(
             WorldPartition::HeldOutEval,
             0,
@@ -853,9 +861,9 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
         );
         tree.world.spec.columns_per_table >= 14 && tree.world.spec.table_count >= 5
     });
-    assert_eq!(shrink_receipt.irreducible_failing.column_width_arity, 14);
-    assert_eq!(shrink_receipt.irreducible_failing.schema_graph_topology, 5);
-    assert_eq!(shrink_receipt.contrastive_lower_covers.len(), 2);
+    assert_eq!(shrink_receipt[0].failing.stress.column_width_arity, 14);
+    assert_eq!(shrink_receipt[0].failing.stress.schema_graph_topology, 5);
+    assert_eq!(shrink_receipt[0].passing_lower_covers.len(), 2);
 
     let cliff_receipt = find_exact_wipeout_cliff(
         &RogueliteStressVector::sweet_spot_baseline(),
@@ -1116,8 +1124,8 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         );
     }
 
-    // 4. Verify `build_calibration_corpus_v2` (24-world default, 25/40/35 archetypes, 35/50/15 acts, SELECT * twins).
-    let cal_v2 = build_calibration_corpus_v2(0, 0xCA11_7200, None);
+    // 4. Verify `calibration_corpus` (24-world default, 25/40/35 archetypes, 35/50/15 acts, SELECT * twins).
+    let cal_v2 = calibration_corpus(None, 0, 0xCA11_7200, None);
     assert_eq!(cal_v2.len(), 24);
     let mut cal_domains = BTreeSet::new();
     let mut cal_arch_counts: BTreeMap<SchemaArchetype, usize> = BTreeMap::new();

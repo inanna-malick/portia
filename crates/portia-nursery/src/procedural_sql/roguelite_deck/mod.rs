@@ -1,5 +1,5 @@
 //! 3-Act Roguelite Curriculum & 4-Scope Game-World Deck (`FloorRelic` -> `SessionEnvelope` ->
-//! `EncounterRoseNode` / `TurnIntentSpec`) built on composable `proptest` [`Strategy`] combinators.
+//! `RoseTree<TurnIntentSpec>`) built on composable `proptest` [`Strategy`] combinators.
 
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -16,7 +16,7 @@ pub use act_eval::{
     arb_act_eval_tree, arb_act_eval_tree_on_world, arb_approval_for_dml_op, arb_dml_task_for_act,
     arb_encounter_forest_for_world, arb_encounter_rose_tree, arb_encounter_session,
     arb_eval_encounter, arb_eval_language, arb_followup_for_parent, arb_guard_or_ask_for_act,
-    arb_read_task_for_act, arb_root_task_for_act, arb_session_envelope, EncounterRoseNode,
+    arb_read_task_for_act, arb_root_task_for_act, arb_session_envelope,
     EncounterSessionSpec, EvalEncounterSpec,
 };
 pub use act_worlds::{

@@ -18,7 +18,7 @@ use proptest::prelude::*;
 pub use crate::partition::{parse_scale_band_flexible, ScenarioLanguage, WorldPartition};
 pub use crate::roguelite_lattice::{
     find_exact_wipeout_cliff, generate_identifier_swarm, roguelite_stress_vector_strategy,
-    shrink_stress_vector_to_irreducible_cliff, IdentifierSwarm, PrimaryKeyIsomorphism,
+    shrink_failure_antichain, FailureOrder, StressCase, IdentifierSwarm, PrimaryKeyIsomorphism,
     RogueliteDimension, RogueliteStressVector,
 };
 pub use lexicon::{
@@ -51,7 +51,7 @@ pub use roguelite_deck::{
     eval_archetype_base_offsets, roll_actor_traits, roll_modifiers_for_act, roll_turn_hazards,
     sample_schema_archetype, seeded_test_runner, stratified_archetype_schedule,
     stratified_calibration_act_schedule, world_spec_for_act, ActorChannelCard, DiagnosticReadStyle,
-    EncounterRoseNode, EncounterSessionSpec, EvalEncounterSpec, FloorRelic, ModifierCard,
+    EncounterSessionSpec, EvalEncounterSpec, FloorRelic, ModifierCard,
     NurseryAct, PersonaCard, SchemaArchetype, SchemaVisibility, SessionAccessMode, SessionEnvelope,
     TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
 };
@@ -71,11 +71,8 @@ pub use tasks::{
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };
 pub use tree::{
-    build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_for_band,
-    build_calibration_corpus_v2, build_calibration_fanout_on_world,
-    build_calibration_world_and_fanout, build_calibration_world_and_fanout_for_band,
-    build_eval_branching_tree, build_eval_tree_from_stress_vector, build_procedural_eval_suite,
-    build_procedural_eval_suite_for_band, build_three_act_eval_portfolio, stratified_world_spec,
+    build_act_eval_suite, calibration_corpus, build_calibration_fanout_on_world,
+    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, stratified_world_spec,
     stratified_world_spec_for_band, BranchNodeCoord, BranchStance, BranchTreeConfig,
     ScenarioBranchNode, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
 };
@@ -166,7 +163,7 @@ pub fn arb_scenario_branch_tree(
     )
         .prop_map(
             move |(scale_band, episode_index, seed, branch_factor, max_depth, blind_schema)| {
-                build_eval_branching_tree(BranchTreeConfig {
+                BranchTreeConfig {
                     partition,
                     scale_band,
                     episode_index,
@@ -175,7 +172,7 @@ pub fn arb_scenario_branch_tree(
                     max_depth,
                     max_total_nodes: 9,
                     blind_schema,
-                })
+                }.materialize()
             },
         )
 }

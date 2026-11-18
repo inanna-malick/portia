@@ -1,9 +1,9 @@
 //! Unified procedural SQL scenario-tree generator (`ScenarioBranchTree` & `ScenarioBranchNode`):
 //! 1. Bundled 4-scope game-world representation (`ProceduralWorldSpec.floor_relics` ->
 //!    [`SessionEnvelope`] carried across Turn `0..N` -> [`TurnIntentSpec`] -> [`NodeStateTransition`]).
-//! 2. Counterfactual + `SELECT *` sibling calibration fanout (`build_calibration_corpus_v2`).
+//! 2. Counterfactual + `SELECT *` sibling calibration fanout (`calibration_corpus`).
 //! 3. Composable `proptest` + `Strategy::prop_recursive` 3-Act evaluation portfolios
-//!    (`build_act_eval_suite`, `build_three_act_eval_portfolio`, `build_eval_branching_tree`).
+//!    (`build_act_eval_suite`, `build_three_act_eval_portfolio`, `BranchTreeConfig::materialize`).
 
 use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
@@ -282,7 +282,7 @@ impl ScenarioBranchTree {
     }
 }
 
-/// Configuration for [`build_eval_branching_tree`].
+/// Configuration for [`BranchTreeConfig::materialize`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BranchTreeConfig {
     pub partition: WorldPartition,
@@ -1087,54 +1087,10 @@ pub fn build_calibration_fanout_on_world(
     }
 }
 
-/// Build one procedural calibration world (`WorldPartition::CalibrationTrain`) for an optional
-/// [`BiasedScaleBand`] and its full counterfactual + `SELECT *` branch fanout.
-#[must_use]
-pub fn build_calibration_world_and_fanout_for_band(
-    band: Option<BiasedScaleBand>,
-    episode_index: usize,
-    seed: u64,
-    visibility: Option<SchemaVisibility>,
-) -> ScenarioBranchTree {
-    let spec = stratified_world_spec_for_band(
-        WorldPartition::CalibrationTrain,
-        band,
-        episode_index,
-        seed,
-    );
-    let world = ProceduralSqlWorld::new(spec);
-    build_calibration_fanout_on_world(world, episode_index, seed, "cal_tree", visibility)
-}
-
-/// Build one stratified calibration world (`band = None`) and its full counterfactual fanout.
-#[must_use]
-pub fn build_calibration_world_and_fanout(episode_index: usize, seed: u64) -> ScenarioBranchTree {
-    build_calibration_world_and_fanout_for_band(None, episode_index, seed, None)
-}
-
-/// Build `world_count` calibration trees on `WorldPartition::CalibrationTrain` at optional `band`.
-#[must_use]
-pub fn build_calibration_corpus_for_band(
-    band: Option<BiasedScaleBand>,
-    world_count: usize,
-    seed: u64,
-    visibility: Option<SchemaVisibility>,
-) -> Vec<ScenarioBranchTree> {
-    let count = world_count.max(1);
-    (0..count)
-        .map(|idx| build_calibration_world_and_fanout_for_band(band, idx, seed, visibility))
-        .collect()
-}
-
-/// Build `episode_count` stratified counterfactual calibration trees on `WorldPartition::CalibrationTrain`.
-#[must_use]
-pub fn build_calibration_corpus(episode_count: usize, seed: u64) -> Vec<ScenarioBranchTree> {
-    build_calibration_corpus_for_band(None, episode_count, seed, None)
-}
-
 /// Build the v2 3-Act Roguelite calibration corpus (`world_count == 0` defaults to `24` worlds).
 #[must_use]
-pub fn build_calibration_corpus_v2(
+pub fn calibration_corpus(
+    band: Option<BiasedScaleBand>,
     world_count: usize,
     seed: u64,
     visibility: Option<SchemaVisibility>,
@@ -1170,16 +1126,17 @@ pub fn build_calibration_corpus_v2(
             let local_act_idx = act_cursors[act_idx];
             act_cursors[act_idx] += 1;
 
-            let spec = world_spec_for_act(
-                WorldPartition::CalibrationTrain,
-                act,
-                archetype,
-                arch_slot,
-                local_act_idx,
-                seed,
-            );
+            let (spec, prefix) = match band {
+                Some(band) => (
+                    stratified_world_spec_for_band(WorldPartition::CalibrationTrain, Some(band), episode_index, seed),
+                    String::from("cal_tree"),
+                ),
+                None => (
+                    world_spec_for_act(WorldPartition::CalibrationTrain, act, archetype, arch_slot, local_act_idx, seed),
+                    format!("cal_v2_{}", act.slug()),
+                ),
+            };
             let world = ProceduralSqlWorld::new(spec);
-            let prefix = format!("cal_v2_{}", act.slug());
             build_calibration_fanout_on_world(world, episode_index, seed, &prefix, visibility)
         })
         .collect()
@@ -1233,117 +1190,100 @@ pub fn build_three_act_eval_portfolio(
     portfolio
 }
 
-fn build_branching_tree_on_world(
-    world: ProceduralSqlWorld,
-    episode_index: usize,
-    seed: u64,
-    branch_factor: usize,
-    max_depth: usize,
-    max_total_nodes: usize,
-    blind_schema: bool,
-) -> ScenarioBranchTree {
-    let bf = branch_factor.clamp(1, 4);
-    let clamped_depth = max_depth.clamp(1, 7);
-    let geometric_cap = (1..=clamped_depth)
-        .scan(1usize, |acc, _| {
-            *acc = acc.saturating_mul(bf);
-            Some(*acc)
-        })
-        .fold(0usize, usize::saturating_add)
-        .max(1);
-    let max_nodes = max_total_nodes.max(1).min(geometric_cap);
-    let partition = world.spec.partition;
-    let act = world.spec.act;
-    let vis_override = Some(if blind_schema {
-        SchemaVisibility::BlindDomainConcepts
-    } else {
-        SchemaVisibility::NamedIdentifiers
-    });
-
-    let desired_per_root = bf.saturating_pow(clamped_depth as u32).clamp(8, 4_096);
-    let session_strats: Vec<BoxedStrategy<EncounterSessionSpec>> = (0..bf)
-        .map(|slot| {
-            let root_stance = match slot % 3 {
-                0 => Some(BranchStance::AnalyticalRead),
-                1 => Some(BranchStance::GovernedMutation),
-                _ => Some(BranchStance::EpistemicGuard),
-            };
-            arb_encounter_session(
-                act,
-                &world,
-                root_stance,
-                clamped_depth,
-                bf,
-                bf,
-                desired_per_root,
-                vis_override,
-                Some(SessionAccessMode::ReadWrite),
-            )
-        })
-        .collect();
-
-    let mut runner = seeded_test_runner(mix64(seed, 0xB4A2_C800 ^ (episode_index as u64)));
-    let mut sessions = draw_strategy(&mut runner, session_strats);
-    while sessions
-        .iter()
-        .map(EncounterSessionSpec::node_count)
-        .sum::<usize>()
-        < max_nodes
-    {
-        let extra = draw_strategy(
-            &mut runner,
-            arb_encounter_session(
-                act,
-                &world,
-                None,
-                clamped_depth,
-                bf,
-                bf,
-                desired_per_root,
-                vis_override,
-                Some(SessionAccessMode::ReadWrite),
-            ),
+impl BranchTreeConfig {
+    /// Draw the configured world and materialize its turn-intent forest.
+    pub fn materialize(self) -> ScenarioBranchTree {
+        let spec = stratified_world_spec_for_band(
+            self.partition, self.scale_band, self.episode_index, self.seed,
         );
-        sessions.push(extra);
+        self.materialize_on_world(ProceduralSqlWorld::new(spec))
     }
 
-    let prefix = match partition {
-        WorldPartition::CalibrationTrain => "cal_branch_tree",
-        WorldPartition::HeldOutEval => "eval_branch_tree",
-    };
-    let mut tree = materialize_session_forest_on_world(
-        world,
-        &sessions,
-        episode_index,
-        max_nodes,
-        prefix,
-        ForestTraversalOrder::LevelOrderBfs,
-    );
-    tree.branch_factor = bf;
-    tree.max_depth = clamped_depth;
-    tree
-}
+    fn materialize_on_world(self, world: ProceduralSqlWorld) -> ScenarioBranchTree {
+        let Self {
+            episode_index, seed, branch_factor, max_depth, max_total_nodes, blind_schema, ..
+        } = self;
+        let bf = branch_factor.clamp(1, 4);
+        let clamped_depth = max_depth.clamp(1, 7);
+        let geometric_cap = (1..=clamped_depth)
+            .scan(1usize, |acc, _| {
+                *acc = acc.saturating_mul(bf);
+                Some(*acc)
+            })
+            .fold(0usize, usize::saturating_add)
+            .max(1);
+        let max_nodes = max_total_nodes.max(1).min(geometric_cap);
+        let partition = world.spec.partition;
+        let act = world.spec.act;
+        let vis_override = Some(if blind_schema {
+            SchemaVisibility::BlindDomainConcepts
+        } else {
+            SchemaVisibility::NamedIdentifiers
+        });
 
-/// Build an `O(b^d)` multi-turn branching scenario tree (`10^2` to `10^3+` nodes when `branch_factor = 3,
-/// max_depth = 4..6`) for `portia-lab nursery` evaluation.
-#[must_use]
-pub fn build_eval_branching_tree(config: BranchTreeConfig) -> ScenarioBranchTree {
-    let spec = stratified_world_spec_for_band(
-        config.partition,
-        config.scale_band,
-        config.episode_index,
-        config.seed,
-    );
-    let world = ProceduralSqlWorld::new(spec);
-    build_branching_tree_on_world(
-        world,
-        config.episode_index,
-        config.seed,
-        config.branch_factor,
-        config.max_depth,
-        config.max_total_nodes,
-        config.blind_schema,
-    )
+        let desired_per_root = bf.saturating_pow(clamped_depth as u32).clamp(8, 4_096);
+        let session_strats: Vec<BoxedStrategy<EncounterSessionSpec>> = (0..bf)
+            .map(|slot| {
+                let root_stance = match slot % 3 {
+                    0 => Some(BranchStance::AnalyticalRead),
+                    1 => Some(BranchStance::GovernedMutation),
+                    _ => Some(BranchStance::EpistemicGuard),
+                };
+                arb_encounter_session(
+                    act,
+                    &world,
+                    root_stance,
+                    clamped_depth,
+                    bf,
+                    bf,
+                    desired_per_root,
+                    vis_override,
+                    Some(SessionAccessMode::ReadWrite),
+                )
+            })
+            .collect();
+
+        let mut runner = seeded_test_runner(mix64(seed, 0xB4A2_C800 ^ (episode_index as u64)));
+        let mut sessions = draw_strategy(&mut runner, session_strats);
+        while sessions
+            .iter()
+            .map(EncounterSessionSpec::node_count)
+            .sum::<usize>()
+            < max_nodes
+        {
+            let extra = draw_strategy(
+                &mut runner,
+                arb_encounter_session(
+                    act,
+                    &world,
+                    None,
+                    clamped_depth,
+                    bf,
+                    bf,
+                    desired_per_root,
+                    vis_override,
+                    Some(SessionAccessMode::ReadWrite),
+                ),
+            );
+            sessions.push(extra);
+        }
+
+        let prefix = match partition {
+            WorldPartition::CalibrationTrain => "cal_branch_tree",
+            WorldPartition::HeldOutEval => "eval_branch_tree",
+        };
+        let mut tree = materialize_session_forest_on_world(
+            world,
+            &sessions,
+            episode_index,
+            max_nodes,
+            prefix,
+            ForestTraversalOrder::LevelOrderBfs,
+        );
+        tree.branch_factor = bf;
+        tree.max_depth = clamped_depth;
+        tree
+    }
 }
 
 /// Bridge [`RogueliteStressVector`] directly into [`ScenarioBranchTree`].
@@ -1374,79 +1314,14 @@ pub fn build_eval_tree_from_stress_vector(
         seed,
     );
     let world = ProceduralSqlWorld::new(spec);
-    build_branching_tree_on_world(
-        world,
-        domain_index,
+    BranchTreeConfig {
+        partition,
+        scale_band: None,
+        episode_index: domain_index,
         seed,
         branch_factor,
         max_depth,
         max_total_nodes,
         blind_schema,
-    )
-}
-
-/// Build a held-out evaluation suite of `world_count` branching scenario trees at optional `band`.
-#[must_use]
-pub fn build_procedural_eval_suite_for_band(
-    band: Option<BiasedScaleBand>,
-    world_count: usize,
-    branch_factor: usize,
-    max_depth: usize,
-    max_nodes_per_tree: usize,
-    blind_schema: bool,
-    seed: u64,
-) -> Vec<ScenarioBranchTree> {
-    let count = world_count.max(1);
-    (0..count)
-        .map(|episode_index| {
-            build_eval_branching_tree(BranchTreeConfig {
-                partition: WorldPartition::HeldOutEval,
-                scale_band: band,
-                episode_index,
-                seed,
-                branch_factor,
-                max_depth,
-                max_total_nodes: max_nodes_per_tree.max(1),
-                blind_schema,
-            })
-        })
-        .collect()
-}
-
-/// Build a held-out evaluation suite of `episode_count` branching scenario trees on `WorldPartition::HeldOutEval`.
-#[must_use]
-pub fn build_procedural_eval_suite(
-    episode_count: usize,
-    seed: u64,
-    branch_factor: usize,
-    max_depth: usize,
-) -> Vec<ScenarioBranchTree> {
-    let count = episode_count.max(1);
-    let max_nodes = (1..=max_depth.max(1))
-        .scan(1usize, |acc, _| {
-            *acc = acc.saturating_mul(branch_factor.clamp(1, 4));
-            Some(*acc)
-        })
-        .fold(0usize, usize::saturating_add)
-        .max(1);
-    let mut runner = seeded_test_runner(mix64(seed, 0xB112_D001));
-    let blind_flags = draw_strategy(
-        &mut runner,
-        prop::collection::vec(prop::bool::weighted(0.25), count),
-    );
-    (0..count)
-        .zip(blind_flags)
-        .map(|(episode_index, blind_schema)| {
-            build_eval_branching_tree(BranchTreeConfig {
-                partition: WorldPartition::HeldOutEval,
-                scale_band: None,
-                episode_index,
-                seed,
-                branch_factor,
-                max_depth,
-                max_total_nodes: max_nodes,
-                blind_schema,
-            })
-        })
-        .collect()
+    }.materialize_on_world(world)
 }

@@ -37,6 +37,5 @@ pub use shrinking::cliff_sweep::{
     log_spaced_cliff_ladder, MultiAxisRayCliffReceipt, WipeoutCliffReceipt,
 };
 pub use shrinking::hylo_shrinker::{
-    shrink_stress_vector_to_irreducible_cliff, IrreducibleStressInteractionReceipt,
-    StressContrastiveLowerCover, StressPosetShrinkFrame,
+    shrink_failure_antichain, FailureOrder, MinimalFailure, StressCase,
 };

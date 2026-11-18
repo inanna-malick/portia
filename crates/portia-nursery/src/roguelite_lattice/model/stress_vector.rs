@@ -10,7 +10,7 @@ pub use super::bpe_counter::{
 use super::dimensions::RogueliteDimension;
 
 /// Complete coordinate in the 7-dimensional Roguelite Stress Lattice plus sub-axis modifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RogueliteStressVector {
     pub row_haystack_size: usize,
     pub needle_depth: NeedleDepthBand,
@@ -24,12 +24,15 @@ pub struct RogueliteStressVector {
     pub episode_turn_horizon: usize,
     pub chitchat_carry_distance: usize,
     pub operator_review_rounds: usize,
-    pub ast_symbol_haystack: usize,
-    pub homonym_overload_count: usize,
+    #[serde(default = "default_cluster_cardinality")]
+    pub ambiguity_cluster_cardinality: usize,
 }
 
+// Archived worlds generated before candidate cardinality was recorded had two twin rows.
+fn default_cluster_cardinality() -> usize { 2 }
+
 impl RogueliteStressVector {
-    /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, clauses=2, turns=3, ast=8`).
+    /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, clauses=2, turns=3, candidates=1`).
     pub const fn sweet_spot_baseline() -> Self {
         Self {
             row_haystack_size: 5,
@@ -44,8 +47,7 @@ impl RogueliteStressVector {
             episode_turn_horizon: 3,
             chitchat_carry_distance: 0,
             operator_review_rounds: 1,
-            ast_symbol_haystack: 8,
-            homonym_overload_count: 1,
+            ambiguity_cluster_cardinality: 1,
         }
     }
 
@@ -64,8 +66,7 @@ impl RogueliteStressVector {
             episode_turn_horizon: 1,
             chitchat_carry_distance: 0,
             operator_review_rounds: 1,
-            ast_symbol_haystack: 3,
-            homonym_overload_count: 1,
+            ambiguity_cluster_cardinality: 1,
         }
     }
 
@@ -84,8 +85,7 @@ impl RogueliteStressVector {
             episode_turn_horizon: 50,
             chitchat_carry_distance: 25,
             operator_review_rounds: 8,
-            ast_symbol_haystack: 300,
-            homonym_overload_count: 12,
+            ambiguity_cluster_cardinality: 6,
         }
     }
 
@@ -98,7 +98,7 @@ impl RogueliteStressVector {
             RogueliteDimension::SchemaGraphTopology => self.schema_graph_topology,
             RogueliteDimension::PredicateClauseArity => self.predicate_clause_arity,
             RogueliteDimension::EpisodeTurnHorizon => self.episode_turn_horizon,
-            RogueliteDimension::AstSymbolHaystack => self.ast_symbol_haystack,
+            RogueliteDimension::AmbiguityClusterCardinality => self.ambiguity_cluster_cardinality,
         }
     }
 
@@ -130,7 +130,7 @@ impl RogueliteStressVector {
                     next.chitchat_carry_distance = clamped / 2;
                 }
             }
-            RogueliteDimension::AstSymbolHaystack => next.ast_symbol_haystack = clamped,
+            RogueliteDimension::AmbiguityClusterCardinality => next.ambiguity_cluster_cardinality = clamped,
         }
         next
     }
@@ -194,7 +194,6 @@ impl RogueliteStressVector {
         out.operator_review_rounds = out
             .operator_review_rounds
             .max(other.operator_review_rounds);
-        out.homonym_overload_count = out.homonym_overload_count.max(other.homonym_overload_count);
         out
     }
 
@@ -207,8 +206,8 @@ impl RogueliteStressVector {
                 let schema_tokens = self.schema_graph_topology * self.column_width_arity * 4;
                 let clause_tokens = self.predicate_clause_arity * 18;
                 let turn_tokens = (self.episode_turn_horizon + self.chitchat_carry_distance) * 95;
-                let ast_tokens = self.ast_symbol_haystack * 42;
-                table_dump_tokens + swarm_tokens + schema_tokens + clause_tokens + turn_tokens + ast_tokens
+                let candidate_tokens = self.ambiguity_cluster_cardinality * self.column_width_arity * 5;
+                table_dump_tokens + swarm_tokens + schema_tokens + clause_tokens + turn_tokens + candidate_tokens
             }
             CombatStrategyClass::FinesseSurgical => {
                 let surgical_row_tokens = 3 * self.column_width_arity * 5;
@@ -218,13 +217,13 @@ impl RogueliteStressVector {
                 let clause_tokens = self.predicate_clause_arity * 12;
                 let turn_tokens =
                     (self.operator_review_rounds + 3) * 55 + self.chitchat_carry_distance * 15;
-                let ast_lens_tokens = (self.homonym_overload_count + 1) * 45;
+                let candidate_key_tokens = self.ambiguity_cluster_cardinality * 5;
                 surgical_row_tokens
                     + surgical_swarm_tokens
                     + surgical_schema_tokens
                     + clause_tokens
                     + turn_tokens
-                    + ast_lens_tokens
+                    + candidate_key_tokens
             }
         }
     }

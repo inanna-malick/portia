@@ -137,9 +137,9 @@ fn invalid_decisions_are_never_cached_and_do_not_block_retries() {
 #[test]
 fn deterministic_failure_skips_capture_and_offline_decisions_bind_to_evidence() {
     use portia_nursery::procedural_sql::{
-        build_calibration_corpus, write_node_pre_state_sqlite_file,
+        write_node_pre_state_sqlite_file,
     };
-    let tree = build_calibration_corpus(1, 32).pop().unwrap();
+    let tree = portia_nursery::calibration_corpus(None, 1, 32, None).pop().unwrap();
     let node = &tree.nodes[0];
     let dir = tempfile::tempdir().unwrap();
     let pre = dir.path().join("pre.sqlite");

@@ -14,7 +14,7 @@ use crate::worker_pool::{
 use anyhow::{bail, ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_nursery::procedural_sql::{
-    build_eval_branching_tree, BranchTreeConfig, ScenarioBranchTree, WorldPartition,
+    BranchTreeConfig, ScenarioBranchTree, WorldPartition,
 };
 use portia_runtime::{
     resolve_default_cartridge_label_for_model, spawn_configured_worker, StdioQwenWorkerClient,
@@ -168,7 +168,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
     };
     let mut out = Vec::with_capacity(indices.len());
     for ep_idx in indices {
-        let base_tree = build_eval_branching_tree(BranchTreeConfig {
+        let base_tree = BranchTreeConfig {
             partition: WorldPartition::HeldOutEval,
             scale_band: cfg.scale_band,
             episode_index: ep_idx,
@@ -177,7 +177,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             max_depth: cfg.max_depth.clamp(1, 7),
             max_total_nodes: cfg.max_total_nodes.max(1),
             blind_schema: cfg.blind_schema,
-        });
+        }.materialize();
         let allowed_nodes = resolve_allowed_lineage_nodes(&base_tree, cfg.only_node)?;
         let (final_tree, canonical_map) = if let Some(ref rw) = cfg.rewriter {
             rewrite_scenario_branch_tree(

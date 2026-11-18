@@ -1,10 +1,11 @@
 //! Composable 4-scope game-world `proptest` combinators:
 //! `ProceduralWorldSpec` (`FloorRelic`s) -> [`EncounterSessionSpec`] ([`SessionEnvelope`] +
-//! recursive `Strategy::prop_recursive` [`EncounterRoseNode`] of `'turn`-scoped [`TurnIntentSpec`]s) ->
+//! recursive `Strategy::prop_recursive` [`RoseTree<TurnIntentSpec>`] of `'turn`-scoped [`TurnIntentSpec`]s) ->
 //! [`ScenarioBranchTree`].
 
 use std::collections::VecDeque;
 
+use portia_core::hylo::RoseTree;
 use proptest::prelude::*;
 use proptest::strategy::Union;
 use serde::{Deserialize, Serialize};
@@ -32,28 +33,12 @@ use crate::procedural_sql::tree::{
     push_synthesized_node, BranchNodeCoord, BranchStance, ScenarioBranchNode, ScenarioBranchTree,
 };
 
-/// Multi-turn conversation rose-tree node generated and shrunk via
-/// [`proptest::strategy::Strategy::prop_recursive`] (strictly `'turn`-scoped: [`SessionEnvelope`]
-/// lives once on the enclosing [`EncounterSessionSpec`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncounterRoseNode {
-    pub turn: TurnIntentSpec,
-    pub children: Vec<EncounterRoseNode>,
-}
-
-impl EncounterRoseNode {
-    #[must_use]
-    pub fn node_count(&self) -> usize {
-        1 + self.children.iter().map(Self::node_count).sum::<usize>()
-    }
-}
-
 /// Complete multi-turn user session on a database floor (`SessionEnvelope` carried invariant across
-/// every turn of `root` + recursive [`EncounterRoseNode`] conversation tree).
+/// every turn of `root` + recursive [`RoseTree<TurnIntentSpec>`] conversation tree).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncounterSessionSpec {
     pub session: SessionEnvelope,
-    pub root: EncounterRoseNode,
+    pub root: RoseTree<TurnIntentSpec>,
 }
 
 impl EncounterSessionSpec {
@@ -1061,7 +1046,7 @@ fn arb_rose_from_blueprint(
     blueprint: RoseBlueprint,
     state: NodeWorldState,
     occupied: Vec<String>,
-) -> BoxedStrategy<EncounterRoseNode> {
+) -> BoxedStrategy<RoseTree<TurnIntentSpec>> {
     let allow_leaf_only = blueprint.children.is_empty();
     let task_strat = if let Some(task) = blueprint.required_task {
         assert!(task.is_inhabited(world, session.access_mode, &state));
@@ -1127,8 +1112,8 @@ fn arb_rose_from_blueprint(
     let session = session.clone();
     if blueprint.children.is_empty() {
         return turn_strat
-            .prop_map(|turn| EncounterRoseNode {
-                turn,
+            .prop_map(|turn| RoseTree {
+                label: turn,
                 children: Vec::new(),
             })
             .boxed();
@@ -1137,7 +1122,7 @@ fn arb_rose_from_blueprint(
         .prop_flat_map(move |turn| {
             let post = crate::procedural_sql::synthesize_node_plan(&world, &session, &state, &turn)
                 .post_state;
-            let mut siblings = Just(Vec::<EncounterRoseNode>::new()).boxed();
+            let mut siblings = Just(Vec::<RoseTree<TurnIntentSpec>>::new()).boxed();
             for child in blueprint.children.clone() {
                 let (world, session, post, parent) = (
                     world.clone(),
@@ -1148,7 +1133,7 @@ fn arb_rose_from_blueprint(
                 siblings = siblings
                     .prop_flat_map(move |previous| {
                         let occupied = std::iter::once(parent.slug())
-                            .chain(previous.iter().map(|n| n.turn.task.slug()))
+                            .chain(previous.iter().map(|n| n.label.task.slug()))
                             .collect();
                         arb_rose_from_blueprint(
                             act,
@@ -1169,8 +1154,8 @@ fn arb_rose_from_blueprint(
                     })
                     .boxed();
             }
-            siblings.prop_map(move |children| EncounterRoseNode {
-                turn: turn.clone(),
+            siblings.prop_map(move |children| RoseTree {
+                label: turn.clone(),
                 children,
             })
         })
@@ -1222,7 +1207,7 @@ pub fn arb_encounter_rose_tree(
     min_children_per_branch: usize,
     branch_factor: usize,
     desired_size: usize,
-) -> BoxedStrategy<EncounterRoseNode> {
+) -> BoxedStrategy<RoseTree<TurnIntentSpec>> {
     let bf = branch_factor.clamp(1, 4);
     let min_ch = min_children_per_branch.min(bf);
     let clamped_depth = max_depth.clamp(1, 7);
@@ -1504,19 +1489,19 @@ fn arb_paired_session(
                     second.task = BranchTaskKind::ClarifyAsk(
                         ClarifyAskKind::AmbiguousTwinResolveUpdate(TwinChoice::Second),
                     );
-                    let leaf = |turn| EncounterRoseNode {
-                        turn,
+                    let leaf = |turn| RoseTree {
+                        label: turn,
                         children: vec![],
                     };
-                    let twin = |turn| EncounterRoseNode {
-                        turn,
+                    let twin = |turn| RoseTree {
+                        label: turn,
                         children: vec![leaf(followup.clone())],
                     };
                     let branches = [twin(first), twin(second), leaf(independent)];
                     EncounterSessionSpec {
                         session: session.clone(),
-                        root: EncounterRoseNode {
-                            turn: root,
+                        root: RoseTree {
+                            label: root,
                             children: order.iter().map(|&i| branches[i].clone()).collect(),
                         },
                     }
@@ -1773,12 +1758,12 @@ struct SessionQueueEntry<'a> {
     depth: usize,
     slot: usize,
     entering_state: NodeWorldState,
-    rose: &'a EncounterRoseNode,
+    rose: &'a RoseTree<TurnIntentSpec>,
 }
 
 /// Flatten a forest of [`EncounterSessionSpec`]s onto `world`, carrying each session's
 /// [`SessionEnvelope`] (`language`, `persona`, `schema_visibility`, `actor_traits`, `access_mode`)
-/// invariant across every turn of its recursive [`EncounterRoseNode`] tree!
+/// invariant across every turn of its recursive [`RoseTree<TurnIntentSpec>`] tree!
 pub(crate) fn materialize_session_forest_on_world(
     world: ProceduralSqlWorld,
     sessions: &[EncounterSessionSpec],
@@ -1802,7 +1787,7 @@ pub(crate) fn materialize_session_forest_on_world(
                 break;
             }
             let session = entry.session.clone();
-            let normalized_task = entry.rose.turn.task.clone();
+            let normalized_task = entry.rose.label.task.clone();
             let active_floor_relics: Vec<FloorRelic> = world
                 .spec
                 .floor_relics
@@ -1824,17 +1809,17 @@ pub(crate) fn materialize_session_forest_on_world(
                 task: &normalized_task,
                 world: &world,
                 session: &session,
-                diagnostic_style: entry.rose.turn.diagnostic_style,
+                diagnostic_style: entry.rose.label.diagnostic_style,
             };
             let turn_hazards = reconcile_turn_hazards(
                 &ctx,
                 &active_floor_relics,
-                &entry.rose.turn.turn_hazards,
+                &entry.rose.label.turn_hazards,
             );
             let turn_spec = TurnIntentSpec {
                 task: normalized_task,
-                opening_hint: entry.rose.turn.opening_hint,
-                diagnostic_style: entry.rose.turn.diagnostic_style,
+                opening_hint: entry.rose.label.opening_hint,
+                diagnostic_style: entry.rose.label.diagnostic_style,
                 fast_forward_distractor_probes: world.spec.table_count >= 10 && entry.depth == 0,
                 turn_hazards,
             };

@@ -6,8 +6,8 @@ use portia_nursery::procedural_sql::{
     replay_lineage_on_live_driver, WorldPartition,
 };
 use portia_nursery::roguelite_lattice::{
-    roguelite_stress_vector_strategy, shrink_stress_vector_to_irreducible_cliff,
-    RogueliteDimension, RogueliteStressVector,
+    roguelite_stress_vector_strategy, shrink_failure_antichain, FailureOrder, StressCase,
+    RogueliteStressVector,
 };
 use proptest::prelude::*;
 
@@ -70,7 +70,8 @@ fn hylo_shrinker_isolates_irreducible_multi_axis_cliff_over_procedural_sql_world
     initial.row_haystack_size = 90;
 
     // Simulate a model scaling cliff triggered jointly when `table_count >= 5` AND `columns_per_table >= 12`:
-    let receipt = shrink_stress_vector_to_irreducible_cliff(initial, |vec| {
+    let receipt = shrink_failure_antichain(StressCase { stress: initial, modifiers: Default::default() }, FailureOrder::UpwardClosed, |case| {
+        let vec = &case.stress;
         let tree = build_eval_tree_from_stress_vector(
             WorldPartition::HeldOutEval,
             0,
@@ -84,14 +85,8 @@ fn hylo_shrinker_isolates_irreducible_multi_axis_cliff_over_procedural_sql_world
         tree.world.spec.table_count >= 5 && tree.world.spec.columns_per_table >= 12
     });
 
-    assert!(receipt
-        .implicated_dimensions
-        .contains(&RogueliteDimension::SchemaGraphTopology));
-    assert!(receipt
-        .implicated_dimensions
-        .contains(&RogueliteDimension::ColumnWidthArity));
-    assert!(
-        receipt.contrastive_lower_covers.len() >= 2,
-        "expected Hamming-1 passing lower covers on both implicated dimensions: {receipt:?}"
-    );
+    assert_eq!(receipt.len(), 1);
+    assert_eq!(receipt[0].failing.stress.schema_graph_topology, 5);
+    assert_eq!(receipt[0].failing.stress.column_width_arity, 12);
+    assert_eq!(receipt[0].passing_lower_covers.len(), 2);
 }
