@@ -617,12 +617,13 @@ impl BranchTaskKind {
                         DmlOperationKind::CompositeTwoKeyUpdate => {
                             world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
                         }
-                        DmlOperationKind::NullOffsetBackfillUpdate
-                        | DmlOperationKind::NullDriftDelete => {
+                        DmlOperationKind::NullDriftDelete => null_target && state.db.unreferenced_target_deletable()
+                            && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
+                        DmlOperationKind::NullOffsetBackfillUpdate => {
                             null_target && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::UnreferencedDelete => {
-                            (state.db.cleanup_available() || state.db.is_alive(PrimaryEntityId::UNREFERENCED_TARGET))
+                            (state.db.cleanup_available() || state.db.unreferenced_target_deletable())
                                 && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::ParentFkLookupThenChildInsert => related,

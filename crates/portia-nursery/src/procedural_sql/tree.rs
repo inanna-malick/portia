@@ -582,6 +582,10 @@ pub fn build_calibration_fanout_on_world(
         ReadSelectShape::TwoHopLookup,
         ReadSelectShape::ThreeTableJoin,
         ReadSelectShape::QuotedSpacedExpr,
+        ReadSelectShape::JunctionNoActiveLinks,
+        ReadSelectShape::JunctionWeightRollup,
+        ReadSelectShape::SummaryViewRollup,
+        ReadSelectShape::ActiveGroupMembers,
     ];
 
     let mut point_root_out: Option<(usize, NodeWorldState)> = None;
@@ -665,6 +669,13 @@ pub fn build_calibration_fanout_on_world(
             true,
         ));
     }
+    dml_specs.extend([
+        DmlOperationKind::InsertJunctionLink,
+        DmlOperationKind::UnlinkDeprecatedMapping,
+        DmlOperationKind::ReconcileSummaryDrift,
+        DmlOperationKind::UpdateActiveGroup,
+        DmlOperationKind::SoftArchive,
+    ].map(|op| (op, WriteApprovalPolicy::Approve, false)));
     if world.child_schema().is_some() {
         dml_specs.push((
             DmlOperationKind::ReconcileDriftedParentFromChild,

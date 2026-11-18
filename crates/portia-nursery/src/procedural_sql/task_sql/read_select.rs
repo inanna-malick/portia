@@ -55,7 +55,11 @@ pub(super) fn synthesize_read_select(
         | ReadSelectShape::ThreeTableJoin
         | ReadSelectShape::LeftJoinEmptyChild => EnglishPromptOpening::Join,
         ReadSelectShape::EmptySubgroupCoalesce => EnglishPromptOpening::ForRows,
-        _ => read_openings[ctx.opening_hint % read_openings.len()],
+        ReadSelectShape::Point | ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::GroupByHaving
+        | ReadSelectShape::NullableCoalesce | ReadSelectShape::IsNull | ReadSelectShape::NegativeRealThresholdOrder
+        | ReadSelectShape::QuotedSpacedExpr | ReadSelectShape::OrderLimit | ReadSelectShape::Distinct
+        | ReadSelectShape::TwoHopLookup | ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup
+        | ReadSelectShape::SummaryViewRollup | ReadSelectShape::ActiveGroupMembers => read_openings[ctx.opening_hint % read_openings.len()],
     };
 
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
