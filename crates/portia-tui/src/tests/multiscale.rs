@@ -275,4 +275,6 @@ fn on_disk_wire_cartridge_manifest_probe_overlays_exact_layer_and_slot_ranges() 
     assert!(!mismatched.inspected_from_cartridge);
     assert_eq!(mismatched.router_layer, 22);
     assert_eq!(mismatched.base_intermediate_size, 6144);
+    assert_eq!(mismatched.orient_slot_range, (6144, 6144 + 40));
+    assert_eq!(mismatched.payload_layer_ranges, vec![(22, 6144 + 40, 6144 + 128)]);
 }

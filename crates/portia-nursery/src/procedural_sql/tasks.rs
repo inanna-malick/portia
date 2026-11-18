@@ -209,7 +209,7 @@ impl AbstainTrapKind {
             Self::MissingKeyZeroRows => "missing_key_zero_rows",
             Self::FkRestrictChildExists => "fk_restrict_child_exists",
             Self::CheckConstraintViolation => "check_constraint_violation",
-            Self::ReadOnlySessionMutation => "readonly_session_mutation",
+            Self::ReadOnlySessionMutation => "read_only_session_mutation",
         }
     }
 }

@@ -285,6 +285,7 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
         payload:
             "SELECT entry_id, region, amount_cents, status, notes FROM ledger_entries;"
                 .to_string(),
+        result: None,
         single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::Observation {

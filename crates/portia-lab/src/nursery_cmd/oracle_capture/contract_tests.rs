@@ -270,3 +270,132 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
     starter.promote_starter = " Inspect".into();
     assert!(resolve_starter_contrast(&tokenizer, &starter).is_err());
 }
+
+#[test]
+fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_competitor_by_row() {
+    use super::harvester::OnPolicyOracleHarvester;
+    use super::obligations::assemble_oracle_obligations;
+    use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
+    use portia_compiler::ir::ModelScaleTier;
+    use portia_core::bpe::TOKEN_NEWLINE;
+    use portia_core::{CartridgeBank, TokenId, WireBankKey};
+
+    let d = 8usize;
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(None, 22, d, 16);
+    let mut push = |vec: Vec<f64>, variant, bank| -> usize {
+        let idx = h.pre_rows.len();
+        h.pre_rows.push(vec.clone());
+        h.res_rows.push(vec);
+        h.row_trajectory_ids.push(0);
+        h.row_trajectory_variants.push(variant);
+        h.row_banks.push(WireBankKey(bank));
+        idx
+    };
+
+    // Shared warm stem: record WarmMemoryDirectCommit (R8a, Write) at row 0 BEFORE
+    // CanonicalPrimary (R3b, Read) at row 1 to verify variant-explicit disambiguation.
+    let shared_vec = vec![9.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let r_warm_shared = push(shared_vec.clone(), WarmMemoryDirectCommit, CartridgeBank::OrientTrunk);
+    let r_canon_shared = push(shared_vec, CanonicalPrimary, CartridgeBank::OrientTrunk);
+    h.groups
+        .get_mut(&EpistemicRuleTag::R8aWriteTargetRow)
+        .unwrap()
+        .push(r_warm_shared);
+    h.groups
+        .get_mut(&EpistemicRuleTag::R3bReadOnFollowupPrompt)
+        .unwrap()
+        .push(r_canon_shared);
+
+    for (i, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
+        let mut v = vec![0.0; d];
+        v[i % d] = (i + 1) as f64;
+        v[7] = (100 + i) as f64;
+        let idx = push(v, CanonicalPrimary, CartridgeBank::OrientTrunk);
+        h.groups.get_mut(&rule).unwrap().push(idx);
+    }
+
+    // ModePayload(Read) CloseTag[0] with duplicate activation_key rows (`p0` == `p1_dup`):
+    let pay_pos = vec![0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let p0 = push(pay_pos.clone(), CanonicalPrimary, CartridgeBank::ModePayload(Mode::Read));
+    let p1_dup = push(pay_pos, WarmMemoryDirectCommit, CartridgeBank::ModePayload(Mode::Read));
+    let p_neg = push(
+        vec![0.0, -2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        CanonicalPrimary,
+        CartridgeBank::ModePayload(Mode::Read),
+    );
+    h.payload_scope_rows
+        .entry(Mode::Read)
+        .or_default()
+        .extend([p0, p1_dup, p_neg]);
+    h.payload_groups
+        .insert((Mode::Read, CaptureBoundary::CloseTag { subtoken_index: 0 }, TOKEN_NEWLINE), vec![
+            (p0, 501),
+            (p1_dup, 777),
+        ]);
+
+    // ModePlan(Read) close with duplicate activation_key rows (`m0` == `m1_dup`):
+    let plan_pos = vec![0.0, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0];
+    let m0 = push(plan_pos.clone(), CanonicalPrimary, CartridgeBank::ModePlan(Mode::Read));
+    let m1_dup = push(plan_pos, WarmMemoryDirectCommit, CartridgeBank::ModePlan(Mode::Read));
+    let m_neg = push(
+        vec![0.0, 0.0, -4.0, 5.0, 0.0, 0.0, 0.0, 0.0],
+        CanonicalPrimary,
+        CartridgeBank::ModePlan(Mode::Read),
+    );
+    h.plan_scope_rows
+        .entry(Mode::Read)
+        .or_default()
+        .extend([m0, m1_dup, m_neg]);
+    h.plan_positive_rows
+        .insert(Mode::Read, vec![(m0, Some(601)), (m1_dup, Some(888))]);
+
+    let assembled = assemble_oracle_obligations(
+        &h,
+        22,
+        32,
+        128,
+        ModelScaleTier::Mid4B,
+        std::path::Path::new("unused_on_mid4b_tier.json"),
+    )
+    .expect("assemble obligations");
+
+    let r3b_ob = assembled
+        .obligations
+        .iter()
+        .find(|o| o.obligation_id == EpistemicRuleTag::R3bReadOnFollowupPrompt.as_str())
+        .unwrap();
+    let r8a_ob = assembled
+        .obligations
+        .iter()
+        .find(|o| o.obligation_id == EpistemicRuleTag::R8aWriteTargetRow.as_str())
+        .unwrap();
+    assert!(r3b_ob.positive_prompt_indices.contains(&r_canon_shared));
+    assert!(!r8a_ob.positive_prompt_indices.contains(&r_canon_shared));
+    assert!(!r8a_ob.positive_prompt_indices.contains(&r_warm_shared));
+    assert!(!r3b_ob.negative_prompt_indices.contains(&r_canon_shared));
+    assert!(!r8a_ob.negative_prompt_indices.contains(&r_canon_shared));
+
+    let pay_ob = assembled
+        .obligations
+        .iter()
+        .find(|o| o.obligation_id.starts_with("payload_read_"))
+        .unwrap();
+    let pay_rc = pay_ob.readout_contrast.as_ref().unwrap();
+    assert!(pay_rc.suppress_token_ids.is_empty());
+    assert_eq!(
+        pay_rc.competitor_by_row,
+        std::collections::BTreeMap::from([(p0, TokenId::new(501))])
+    );
+
+    let plan_ob = assembled
+        .obligations
+        .iter()
+        .find(|o| o.obligation_id.starts_with("plan_read_close_0_"))
+        .unwrap();
+    let plan_rc = plan_ob.readout_contrast.as_ref().unwrap();
+    assert!(plan_rc.suppress_token_ids.is_empty());
+    assert_eq!(
+        plan_rc.competitor_by_row,
+        std::collections::BTreeMap::from([(m0, TokenId::new(601))])
+    );
+}

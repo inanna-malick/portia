@@ -1,19 +1,7 @@
 //! Culture Mind Nursery Runner (`portia-lab nursery`) — Unified Procedural SQL Scenario-Tree
 //! Evaluator, Counterfactual Calibration Harvester, & `RustAstHylo` Coordinate Harness.
 
-#[allow(unused_imports)]
-pub use crate::synth_user::{
-    format_codex_exec_stdin_prompt, model_supports_custom_temperature,
-    parse_coroner_diagnosis_json, run_synth_user_epistemic_episode,
-    run_synth_user_epistemic_episode_with_followups, sample_three_stance_batch_parallel,
-    validate_opening_prompt_no_leakage, AutoOpenAiTransport, ChatCompletionRequest,
-    ChatCompletionTransport, ChatMessage, CodexExecChatTransport, DeterministicStewardUserEnv,
-    DynamicSqliteScenarioPayload, HttpChatCompletionTransport, OpenAiChatSynthUserEnv,
-    OpenAiCoronerDiagnosis, SessionEvent, SynthUserAskExchange, SynthUserEnv,
-    SynthUserEpisodeReceipt, SynthUserTurnContext, ThreeStanceSynthUserEnv,
-    ThreeStanceUserCandidates, UserPragmaticStance, DEFAULT_CODEX_BIN, DEFAULT_CODEX_LUNA_MODEL,
-    DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MAX_COMPLETION_TOKENS, DEFAULT_OPENAI_SYNTH_MODEL,
-};
+pub use crate::synth_user::DEFAULT_CODEX_LUNA_MODEL;
 use anyhow::{bail, Result};
 use portia_core::domain::BiasedScaleBand;
 
@@ -55,11 +43,17 @@ pub const fn format_scale_band_cli_slug(band: BiasedScaleBand) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NurseryActFilter {
+    #[serde(alias = "early-game")]
     Early,
+    #[serde(alias = "main-game")]
     Main,
+    #[serde(alias = "x-hard")]
     XHard,
+    #[serde(alias = "xhard-enterprise")]
     XHardEnterprise,
+    #[serde(alias = "xhard-dungeon")]
     XHardDungeon,
+    #[serde(alias = "three-act", alias = "all-acts", alias = "all_acts")]
     ThreeAct,
 }
 

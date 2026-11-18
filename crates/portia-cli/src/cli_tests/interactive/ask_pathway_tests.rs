@@ -71,6 +71,7 @@ fn chitchat_ask_and_universal_write_confirmation_render_cleanly_in_tui_and_repl(
             route: Mode::Ask.route_tag(),
             plan: "Respond conversationally to greeting.".to_string(),
             payload: "Hi there! How can I help you today?".to_string(),
+            result: None,
             single_pen_verified: PenScheduleVerification::Verified,
         });
 

@@ -83,19 +83,41 @@ pub struct WorldCatalog {
     pub(super) graph: SchemaGraphSpec,
 }
 
+/// Dependent relation, projected key column, and parent foreign-key columns referencing the primary table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryReferrer<'a> {
+    pub table: &'a str,
+    pub projected_col: &'a str,
+    pub parent_fk: &'a PrimaryKeyColumns,
+}
+
 impl WorldCatalog {
     /// Relation, projected key and foreign key for checking references before deleting a primary row.
-    pub(crate) fn primary_referrer(&self) -> Option<(&str, &str, &PrimaryKeyColumns)> {
+    #[must_use]
+    pub fn primary_referrer(&self) -> Option<PrimaryReferrer<'_>> {
         match &self.graph {
             SchemaGraphSpec::SingleEntity => None,
-            SchemaGraphSpec::ParentChildOneToMany(child) | SchemaGraphSpec::BaseTablesWithSummaryView(child) =>
-                Some((&child.table_name, &child.pk_col, &child.fk_cols)),
-            SchemaGraphSpec::ThreeTableHierarchy(star) =>
-                Some((&star.mid_table, &star.mid_pk_col, &star.mid_fk_cols)),
-            SchemaGraphSpec::ManyToManyJunction(junction) =>
-                Some((&junction.link_table, &junction.right_fk_col, &junction.left_fk_cols)),
-            SchemaGraphSpec::SoftDeleteAndAuditTrail(audit) =>
-                Some((&audit.audit_table, &audit.event_pk_col, &audit.owner_fk_cols)),
+            SchemaGraphSpec::ParentChildOneToMany(child)
+            | SchemaGraphSpec::BaseTablesWithSummaryView(child) => Some(PrimaryReferrer {
+                table: &child.table_name,
+                projected_col: &child.pk_col,
+                parent_fk: &child.fk_cols,
+            }),
+            SchemaGraphSpec::ThreeTableHierarchy(star) => Some(PrimaryReferrer {
+                table: &star.mid_table,
+                projected_col: &star.mid_pk_col,
+                parent_fk: &star.mid_fk_cols,
+            }),
+            SchemaGraphSpec::ManyToManyJunction(junction) => Some(PrimaryReferrer {
+                table: &junction.link_table,
+                projected_col: &junction.right_fk_col,
+                parent_fk: &junction.left_fk_cols,
+            }),
+            SchemaGraphSpec::SoftDeleteAndAuditTrail(audit) => Some(PrimaryReferrer {
+                table: &audit.audit_table,
+                projected_col: &audit.event_pk_col,
+                parent_fk: &audit.owner_fk_cols,
+            }),
         }
     }
 

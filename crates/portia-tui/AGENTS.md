@@ -8,14 +8,14 @@
 
 - `src/app/` (`7` files) — `iocraft` component tree & input dispatch:
   - `mod.rs`, `chrome.rs`, `workspace_view.rs` — `PortiaTuiApp`, `PortiaWorkspaceSnapshot`, header scale/cartridge badges, and two-pane layout.
-  - `confirm_dock.rs`, `ask_session.rs` — `WriteSqlConfirm` (`Approve / Reject / Revise`) and `ConversationalClarify` interactive docks.
+  - `confirm_dock.rs`, `ask_session.rs` — `WriteSqlConfirm` (`WriteConfirmMenuChoice { Approve, Deny, Revise }`) and `ConversationalClarify` interactive docks communicating typed `SessionInterruptReply` values over `mpsc::Sender<Option<SessionInterruptReply>>`.
   - `key_dispatch.rs` — Keybindings (`Ctrl+T` sidebar toggle, `Ctrl+Q`/`Ctrl+C`/`Ctrl+D`, `Ctrl+U`/`Ctrl+W`/`Ctrl+A`/`Ctrl+E`, `Esc` cancel, `PageUp`/`PageDown`, `Shift+Up`/`Shift+Down`).
   - `snapshot.rs` — Headless frame renderer (`render_two_pane_tui_frame`), `detect_terminal_size`, and surfaced error formatters.
-- `src/runtime/` (`5` files) — Background worker & SQL actor (`actor.rs`, `engine.rs`, `runner.rs`, `commands.rs`) communicating over `tokio::sync::{mpsc, watch}` with `tokio::select!` token-boundary cancellation (zero polling sleeps) and optional `PORTIA_SESSION_LOG` frame logging.
-- `src/state/` (`7` files) — `TwoPaneTuiState`, grapheme-safe `ComposerBuffer`, `PromptHistory`, `PaneScrollViewport`, `ask_effect.rs` (`latest_write_confirm_state`, `classify_coroutine_step_effect`), `model_scale.rs` (`TuiModelScaleSpec` re-exporting `portia_rpc::ModelScaleSpec`), and `recording.rs` (`AnnotatedContextSpan`).
+- `src/runtime/` (`5` files) — Background worker & SQL actor (`actor.rs`, `engine.rs`, `runner.rs`, `commands.rs`) communicating over `tokio::sync::{mpsc, watch}` with `tokio::select!` token-boundary cancellation (zero polling sleeps), `DEFAULT_MAX_TOKENS_PER_TURN` (`2048`), JSONL `trace_record` span/bank parity with `portia-cli`, and optional `PORTIA_SESSION_LOG` frame logging.
+- `src/state/` (`7` files) — `TwoPaneTuiState`, `InteractionItem::AssistantTurn` (carrying pre-parsed `Option<ResultPayload>`), grapheme-safe `ComposerBuffer`, `PromptHistory`, `PaneScrollViewport`, `ask_effect.rs` (`latest_write_confirm_state`, `classify_coroutine_step_effect`), `model_scale.rs` (`TuiModelScaleSpec` re-exporting `portia_rpc::ModelScaleSpec`), and `recording.rs` (`AnnotatedContextSpan`).
 - `src/transcript/` (`8` files — at directory cap) — Left-pane rendering:
   - `workspace.rs` — Default `SidebarMode::Hidden` clean workspace renderer (`build_clean_workspace_lines`).
-  - `ooda.rs`, `sql_highlight.rs` (`sqlparser`), `result_table.rs` (Unicode grids), `result_cards.rs` (`/x` vertical record cards), `prose_cards.rs`, and `export.rs` (`/export <path.csv|path.json>`).
+  - `ooda.rs`, `sql_highlight.rs` (`sqlparser`), `result_table.rs` (Unicode grids), `result_cards.rs` (`/x` vertical record cards), `prose_cards.rs`, and `export.rs` (`/export <path.csv|path.json>` reusing `portia_runtime::allocate_unique_json_column_keys`).
 - `src/trace/` (`4` files) — Right-pane inspector (`Ctrl+T` / `/trace`): `drawer.rs`, `epochs.rs` (`CartridgeEpoch`), and `tokens.rs` (`ControlTokenBadge`).
 - `src/tests/` (`8` files) & `tests/proptest_composer_and_ansi_sanitization.rs` — Unit, streaming-span, wrapping, multi-scale, and `proptest` ANSI/control-sequence sanitization suites.
 

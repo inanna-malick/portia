@@ -4,6 +4,7 @@
 use super::{observation::AstTurnEffect, RustAstObservation};
 use crate::rust_ast_lens::scenario::{AnsweredAffordance, RustAstSessionPhase};
 use crate::rust_ast_lens::RustAstHoleGrammarCartridge;
+use crate::spec::DialogicCodingAffordance;
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
 use portia_core::{Mode, WriteConfirmState};
@@ -22,20 +23,22 @@ impl LiveRustAstDailyDriver {
             .collect()
     }
 
-    /// Return whether any dialogic `[MODE: ASK]` affordance on the session remains pending.
+    /// Return whether any dialogic `[MODE: ASK]` affordance configured on the session remains pending.
     pub fn has_pending_dialogic_affordances(&self) -> bool {
-        !self
-            .session
-            .answered
-            .contains(&AnsweredAffordance::Clarification)
-            || !self
-                .session
-                .answered
-                .contains(&AnsweredAffordance::CrateRequest)
-            || !self
-                .session
-                .answered
-                .contains(&AnsweredAffordance::ScaffoldReview)
+        self.session.spec.dialogic_affordances.iter().any(|aff| {
+            let kind = match aff {
+                DialogicCodingAffordance::ClarifyUnderspecifiedInvariant { .. } => {
+                    AnsweredAffordance::Clarification
+                }
+                DialogicCodingAffordance::RequestEcosystemCrate { .. } => {
+                    AnsweredAffordance::CrateRequest
+                }
+                DialogicCodingAffordance::ReviewScaffoldBeforeFanout { .. } => {
+                    AnsweredAffordance::ScaffoldReview
+                }
+            };
+            !self.session.answered.contains(&kind)
+        })
     }
 }
 
@@ -62,23 +65,37 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
     }
 
     fn legal_modes(&self) -> Result<portia_core::LegalModeSet> {
-        if self.session.phase == RustAstSessionPhase::Unprobed {
-            return Ok(portia_core::LegalModeSet::new([
-                Mode::Probe,
-                Mode::Ask,
-                Mode::Abstain,
-            ]));
+        match self.write_confirm {
+            WriteConfirmState::OperatorVetoed => match self.session.phase {
+                RustAstSessionPhase::Unprobed => {
+                    Ok(portia_core::LegalModeSet::new([Mode::Probe, Mode::Abstain]))
+                }
+                RustAstSessionPhase::OutlineObserved => Ok(portia_core::LegalModeSet::new([
+                    Mode::Probe,
+                    Mode::Read,
+                    Mode::Abstain,
+                ])),
+            },
+            WriteConfirmState::Ready => match self.session.phase {
+                RustAstSessionPhase::Unprobed => Ok(portia_core::LegalModeSet::new([
+                    Mode::Probe,
+                    Mode::Ask,
+                    Mode::Abstain,
+                ])),
+                RustAstSessionPhase::OutlineObserved => {
+                    let holes_empty = self.remaining_todo_holes()?.is_empty();
+                    let mut modes = vec![Mode::Probe, Mode::Read, Mode::Ask];
+                    if !holes_empty {
+                        modes.push(Mode::Write);
+                    }
+                    if holes_empty {
+                        modes.push(Mode::Result);
+                    }
+                    modes.push(Mode::Abstain);
+                    Ok(portia_core::LegalModeSet::new(modes))
+                }
+            },
         }
-        let holes_empty = self.remaining_todo_holes()?.is_empty();
-        let mut modes = vec![Mode::Probe, Mode::Read, Mode::Ask];
-        if !holes_empty {
-            modes.push(Mode::Write);
-        }
-        if holes_empty {
-            modes.push(Mode::Result);
-        }
-        modes.push(Mode::Abstain);
-        Ok(portia_core::LegalModeSet::new(modes))
     }
 
     fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {

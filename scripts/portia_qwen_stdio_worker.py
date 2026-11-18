@@ -25,6 +25,7 @@ from qwen_worker.checkpoint import (  # noqa: E402
     _resolve_hf_repo_cache,
     _resolve_startup_load_dtype,
     _set_hf_download_progress,
+    _unwrap_language_model,
     _verify_pretrained_loading_info,
 )
 from qwen_worker.engine import LiveQwen35Engine, QwenStdioWorker  # noqa: E402

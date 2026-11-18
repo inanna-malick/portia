@@ -6,8 +6,11 @@ pub use super::cartridge_probe::{
 };
 use portia_compiler::model_identity::normalize_model_identifier;
 use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
+use portia_core::EpistemicRuleTag;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+const DEFAULT_ORIENT_SLOTS: usize = 2 * EpistemicRuleTag::ALL.len();
 
 /// Canonical `Qwen` scale band (`0.8B` .. `32B`) with physical transformer architecture dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,8 +182,12 @@ impl ModelScaleSpec {
             deltanet_layers: dn_layers,
             gqa_layers,
             router_layer,
-            orient_slot_range: (base_inter, base_inter + 30),
-            payload_layer_ranges: vec![(router_layer, base_inter + 32, base_inter + 70)],
+            orient_slot_range: (base_inter, base_inter + DEFAULT_ORIENT_SLOTS),
+            payload_layer_ranges: vec![(
+                router_layer,
+                base_inter + DEFAULT_ORIENT_SLOTS,
+                base_inter + TOTAL_RESERVED_SLOTS,
+            )],
             inspected_from_cartridge: false,
         }
     }
@@ -234,11 +241,12 @@ impl ModelScaleSpec {
         if !payload_ranges.is_empty() {
             self.payload_layer_ranges = payload_ranges;
         } else if self.orient_slot_range.0 >= self.base_intermediate_size {
-            self.payload_layer_ranges = vec![(
-                self.router_layer,
-                self.base_intermediate_size + 32,
-                self.base_intermediate_size + 70,
-            )];
+            let payload_lo = self
+                .orient_slot_range
+                .1
+                .max(self.base_intermediate_size + DEFAULT_ORIENT_SLOTS);
+            let payload_hi = self.widened_intermediate_size().max(payload_lo);
+            self.payload_layer_ranges = vec![(self.router_layer, payload_lo, payload_hi)];
         }
         self.inspected_from_cartridge = true;
     }
@@ -267,12 +275,9 @@ impl ModelScaleSpec {
             return format!("L{}[unpatched W_0]", self.router_layer);
         }
         if self.payload_layer_ranges.is_empty() {
-            return format!(
-                "L{}[{}..{})",
-                self.router_layer,
-                self.base_intermediate_size + 32,
-                self.base_intermediate_size + 70
-            );
+            let payload_lo = self.base_intermediate_size + DEFAULT_ORIENT_SLOTS;
+            let payload_hi = self.widened_intermediate_size().max(payload_lo);
+            return format!("L{}[{}..{})", self.router_layer, payload_lo, payload_hi);
         }
         self.payload_layer_ranges
             .iter()

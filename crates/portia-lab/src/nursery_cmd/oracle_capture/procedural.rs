@@ -339,6 +339,7 @@ pub(super) fn harvest_single_procedural_node(
     };
 
     for (variant, steps) in calibration_trajectories(&tree.world, target) {
+        harvester.active_trajectory_variant = variant;
         harvest_trajectory(harvester, tree, target, ancestors, &steps)
             .with_context(|| format!("{} node {node_id} {variant:?}", tree.tree_id))?;
         *harvester.trajectory_counts.entry(variant).or_default() += 1;

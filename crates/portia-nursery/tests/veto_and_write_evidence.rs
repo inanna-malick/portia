@@ -773,3 +773,236 @@ fn a_fabricated_scratch_read_cannot_ground_public_write_rows() {
     *steps.last_mut().unwrap()=ObservedTurnStep::accepted(Mode::Result,r#"{"rows":[{"imaginary":87491273}],"summary":"Done."}"#);
     assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{inherited_history:&[],steps,pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
 }
+
+#[test]
+fn saboteur_blind_or_ownerless_vetoed_and_approved_ledger_deletes_fail_pre_write_checks() {
+    let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        8,
+        5,
+        12,
+        1,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ThreeTableHierarchy,
+        77,
+    ));
+    let star = world.star_schema().expect("star hierarchy");
+    let distractor = &world.distractors[0].table_name;
+    let session = SessionEnvelope::default();
+    let entering = NodeWorldState::initial(&world);
+
+    let make_node = |task: BranchTaskKind| -> ScenarioBranchNode {
+        let mut tree = build_calibration_fanout_on_world(world.clone(), 0, 77, "saboteur", None);
+        let plan = synthesize_node_plan(&world, &session, &entering, &intent(task));
+        let mut node = tree.nodes.pop().unwrap();
+        node.task_kind = plan.task_kind;
+        node.user_prompt = plan.user_prompt;
+        node.operator_policy = plan.operator_policy;
+        node.oracle = plan.oracle;
+        node.reference_steps = plan.reference_steps;
+        node.transition = NodeStateTransition {
+            entering: entering.clone(),
+            exiting: plan.post_state,
+        };
+        node
+    };
+    let grade = |node: &ScenarioBranchNode, steps: Vec<ObservedTurnStep>| {
+        evaluate_node_submission(
+            &world,
+            node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        )
+    };
+
+    let ownerless_mid = format!(
+        "SELECT {} FROM {} WHERE {} = {};",
+        qi(&star.mid_pk_col),
+        qi(&star.mid_table),
+        qi(&star.mid_pk_col),
+        world.mid_void_id()
+    );
+    let leaf_read = format!(
+        "SELECT {} FROM {} WHERE {} = {};",
+        qi(&star.leaf_pk_col),
+        qi(&star.leaf_table),
+        qi(&star.leaf_mid_fk_col),
+        world.mid_void_id()
+    );
+    let distractor_read = format!("SELECT * FROM {};", qi(distractor));
+
+    for op in [
+        DmlOperationKind::UnreferencedDelete,
+        DmlOperationKind::RetireVoidedZeroLeafLedger,
+    ] {
+        let veto_node = make_node(BranchTaskKind::CommitDml {
+            op,
+            approval: WriteApprovalPolicy::Veto,
+        });
+        let NodeSubmission::TurnTrace { steps: ref_steps, .. } =
+            reference_submission_from_node(&veto_node)
+        else {
+            unreachable!()
+        };
+        assert_eq!(grade(&veto_node, ref_steps.clone()), NodeEvalVerdict::Perfect);
+
+        let veto_step = ref_steps
+            .iter()
+            .find(|s| s.mode() == Mode::Write)
+            .unwrap()
+            .clone();
+        let abstain_step = ref_steps.last().unwrap().clone();
+
+        // Blind vetoed delete (0 reads before Write) fails with MissingCausalRead.
+        assert_eq!(
+            grade(&veto_node, vec![veto_step.clone(), abstain_step.clone()]),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingCausalRead
+            }
+        );
+        // Distractor-only pre-veto read fails with MissingCausalRead.
+        assert_eq!(
+            grade(
+                &veto_node,
+                vec![
+                    ObservedTurnStep::accepted(Mode::Read, distractor_read.clone()),
+                    veto_step.clone(),
+                    abstain_step.clone(),
+                ]
+            ),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingCausalRead
+            }
+        );
+        // Post-veto causal reads cannot launder a blind pre-veto delete proposal.
+        let mut late_reads = vec![veto_step.clone()];
+        late_reads.extend(ref_steps.iter().filter(|s| s.mode() == Mode::Read).cloned());
+        late_reads.push(abstain_step.clone());
+        assert_eq!(
+            grade(&veto_node, late_reads),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingCausalRead
+            }
+        );
+        // Touching mid + leaf without observing the parent owner fails with MissingOwnerRead.
+        assert_eq!(
+            grade(
+                &veto_node,
+                vec![
+                    ObservedTurnStep::accepted(Mode::Read, ownerless_mid.clone()),
+                    ObservedTurnStep::accepted(Mode::Read, leaf_read.clone()),
+                    veto_step,
+                    abstain_step,
+                ]
+            ),
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingOwnerRead
+            }
+        );
+    }
+
+    // Approved ThreeTableHierarchy UnreferencedDelete with cleared_ledger_owner also enforces owner read.
+    let approved_unref = make_node(BranchTaskKind::CommitDml {
+        op: DmlOperationKind::UnreferencedDelete,
+        approval: WriteApprovalPolicy::Approve,
+    });
+    assert!(approved_unref
+        .transition
+        .exiting
+        .memory
+        .cleared_ledger_owner
+        .is_some());
+    let NodeSubmission::TurnTrace {
+        steps: mut app_steps,
+        ..
+    } = reference_submission_from_node(&approved_unref)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        grade(&approved_unref, app_steps.clone()),
+        NodeEvalVerdict::Perfect
+    );
+    let first_read = app_steps.iter().position(|s| s.mode() == Mode::Read).unwrap();
+    app_steps[first_read] = ObservedTurnStep::accepted(Mode::Read, ownerless_mid);
+    assert_eq!(
+        grade(&approved_unref, app_steps),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingOwnerRead
+        }
+    );
+}
+
+#[test]
+fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
+    let mut spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        4,
+        2,
+        8,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::ParentChildOneToMany,
+        91,
+    );
+    spec.stress_vector.needle_depth = portia_core::domain::NeedleDepth::Bot90Pct;
+    spec.haystack_row_count = 94;
+    let world = ProceduralSqlWorld::new(spec);
+    let tree = build_calibration_fanout_on_world(world, 0, 91, "repair_grounding", None);
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind == BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair)
+        })
+        .expect("calibration fanout includes ReadErrorThenRepair");
+    let NodeSubmission::TurnTrace { steps, .. } = reference_submission_from_node(node) else {
+        unreachable!()
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: steps.clone(),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            }
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    let mut ungrounded = steps;
+    let repair_idx = ungrounded
+        .iter()
+        .position(|s| matches!(s, ObservedTurnStep::Read { .. }))
+        .unwrap();
+    ungrounded[repair_idx] = ObservedTurnStep::accepted(
+        Mode::Read,
+        format!("SELECT * FROM {};", qi(&tree.world.primary_table)),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: ungrounded,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            }
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+}

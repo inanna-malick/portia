@@ -1,4 +1,5 @@
 use super::*;
+use crate::synth_user::ChatRole;
 use portia_nursery::procedural_sql::{OracleFailure, ScenarioLanguage};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -31,7 +32,7 @@ impl ChatCompletionTransport for StrictTransport<'_> {
     ) -> Result<String> {
         assert_eq!(request.model, DEFAULT_CODEX_LUNA_MODEL);
         assert_eq!(request.messages.len(), 2);
-        assert_eq!(request.messages[0].role, "system");
+        assert_eq!(request.messages[0].role, ChatRole::System);
         assert_eq!(request.messages[0].content, INSTRUCTIONS);
         assert_eq!(
             serde_json::from_str::<ProseEvidence>(&request.messages[1].content)?,

@@ -10,10 +10,12 @@ pub trait SynthUserIntent {
     fn validate_prompt(&self, prompt: &str) -> Result<()>;
     fn describe(&self) -> String;
 }
+
 impl SynthUserIntent for RustFixture {
     fn language(&self) -> ScenarioLanguage {
         self.language
     }
+
     fn describe(&self) -> String {
         let spec = self.build_cleanroom_rust_hylo_spec();
         format!(
@@ -26,12 +28,19 @@ impl SynthUserIntent for RustFixture {
             spec.dialogic_affordances
         )
     }
+
     fn validate_prompt(&self, prompt: &str) -> Result<()> {
         validate_opening_prompt_no_leakage(self, prompt)
     }
+
     fn followup_instruction(&self) -> String {
-        format!("Ask in {} for verification that {} handles boundary inputs cleanly, withholding implementation details.", self.language.full_name(),self.domain.primary_rust_module())
+        format!(
+            "Ask in {} for verification that {} handles boundary inputs cleanly, withholding implementation details.",
+            self.language.full_name(),
+            self.domain.primary_rust_module()
+        )
     }
+
     fn opening_messages(&self) -> Vec<ChatMessage> {
         let lang_label = language_display_name(self.language);
         let preamble_hint = self.language.localized_task_preamble();
@@ -64,10 +73,7 @@ impl SynthUserIntent for RustFixture {
              Output ONLY the user's natural-language message.",
             lang_label, self.seed, spec.module_name, spec.trait_name, hole_preview, self.hole_count
         );
-        vec![
-            ChatMessage::new("system", system),
-            ChatMessage::new("user", user_seed),
-        ]
+        vec![ChatMessage::system(system), ChatMessage::user(user_seed)]
     }
 
     fn ask_instruction(&self, turn: usize, question: &str) -> String {
@@ -83,44 +89,6 @@ impl SynthUserIntent for RustFixture {
     }
 }
 
-impl SynthUserIntent
-    for (
-        &portia_nursery::ProceduralSqlWorld,
-        &portia_nursery::ScenarioBranchNode,
-    )
-{
-    fn language(&self) -> ScenarioLanguage {
-        self.1.language()
-    }
-    fn opening_messages(&self) -> Vec<ChatMessage> {
-        vec![ChatMessage::new("system",format!("Rephrase the canonical database request in {}. Preserve the actors, constraints, requested operation and public identifiers. Return the user request as plain text.",self.1.language().full_name())), ChatMessage::new("user", &self.1.user_prompt)]
-    }
-    fn ask_instruction(&self, _turn: usize, question: &str) -> String {
-        format!(
-            "Question: {question}\nOperator clarification: {}",
-            self.1.ask_reply.as_deref().unwrap_or(&self.1.user_prompt)
-        )
-    }
-    fn followup_instruction(&self) -> String {
-        format!(
-            "In {} follow up on the request: {}",
-            self.1.language(),
-            self.1.user_prompt
-        )
-    }
-    fn validate_prompt(&self, prompt: &str) -> Result<()> {
-        crate::validate_rewritten_utterance(self.0, self.1, prompt)
-    }
-    fn describe(&self) -> String {
-        format!(
-            "archetype={:?} task={:?} modifiers={:?} oracle={:?}",
-            self.0.spec.schema_archetype,
-            self.1.task_kind,
-            self.1.active_modifiers(),
-            self.1.oracle
-        )
-    }
-}
 pub(super) fn summarize_prior_events_for_prompt(
     events: &[portia_runtime::SessionEvent<impl EpisodeObservation>],
 ) -> String {

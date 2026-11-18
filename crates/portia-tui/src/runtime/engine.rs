@@ -5,11 +5,12 @@ use super::runner::{summarize_cli_session_outcome, SessionEvent};
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use anyhow::Result;
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
-use portia_core::Mode;
+use portia_core::{CartridgeBank, Mode};
 use portia_runtime::{
     attach_session_error, emit_session_outcome_stderr, AskChitchatPolicy, AskWidgetKind,
     CaptureRequest, EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeStreamEvent,
-    EpisodeYield, SessionOutcomeStatus, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
+    EpisodeWireSpan, EpisodeYield, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    StdioQwenWorkerClient, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use portia_sql::DriverObservation;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,16 +74,28 @@ fn make_turn_trace_json(
     state_before: u64,
     event: &SessionEvent,
     gen_turn: CompletedRelayTurn,
-    obs_wire: Option<&str>,
+    requested_banks: &[CartridgeBank],
+    observation_span: Option<&EpisodeWireSpan>,
 ) -> serde_json::Value {
+    let spans: Vec<_> = gen_turn
+        .spans
+        .iter()
+        .zip(requested_banks)
+        .map(|(span, requested)| {
+            let mut record = serde_json::json!(span);
+            record["requested_bank"] = serde_json::json!(requested);
+            record
+        })
+        .collect();
     serde_json::json!({
         "event": "turn",
         "turn_index": turn_index,
         "state_version_before": state_before,
         "session_event": event,
         "full_wire_text": gen_turn.full_wire_text,
-        "spans": gen_turn.spans,
-        "observation_wire": obs_wire,
+        "spans": spans,
+        "observation_wire": observation_span.map(|s| &s.text),
+        "observation_span": observation_span,
     })
 }
 
@@ -116,7 +129,7 @@ where
 
     let config = EpisodeConfig {
         max_turns,
-        max_tokens_per_turn: 512,
+        max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
         reset_policy: if reset_model_session {
             SessionResetPolicy::ResetModelAndEnvSession
         } else {
@@ -133,6 +146,7 @@ where
     let mut last_state_version = state_version_before;
     let mut partial_turn: Vec<RelayStreamEvent> = Vec::new();
     let mut pending_generated: Option<CompletedRelayTurn> = None;
+    let mut requested_banks: Vec<CartridgeBank> = Vec::new();
     let mut pending_turn_traces: Vec<serde_json::Value> = Vec::new();
     let mut synced_events = start_event_idx;
 
@@ -151,6 +165,10 @@ where
                     ui_turn_index,
                     spans,
                 } => {
+                    pending_turn_traces.push(serde_json::json!({
+                        "event": "user_prompt_prefilled",
+                        "spans": spans,
+                    }));
                     if let Some(tui) = tui_state.as_deref_mut() {
                         let segs = spans
                             .iter()
@@ -191,7 +209,7 @@ where
                     turn_index,
                     ui_turn_index,
                     completed,
-                    ..
+                    spans,
                 } => {
                     if headless {
                         eprintln!(
@@ -207,6 +225,7 @@ where
                         tui.finalize_streaming_assistant_turn(ui_turn_index, completed);
                         on_tui_frame(tui);
                     }
+                    requested_banks = spans.iter().map(|s| s.requested_bank).collect();
                     pending_generated = Some(completed.clone());
                 }
                 EpisodeStreamEvent::TurnExecuted {
@@ -242,7 +261,8 @@ where
                             state_before,
                             event,
                             gen_turn,
-                            observation_span.map(|s| s.text.as_str()),
+                            &requested_banks,
+                            observation_span,
                         ));
                     }
                     partial_turn.clear();
@@ -329,6 +349,11 @@ where
                                         &obs_span.text,
                                         obs_span.token_ids.clone(),
                                     );
+                                } else {
+                                    tui.interactions.push(InteractionItem::Observation {
+                                        turn_index: ui_turn_index,
+                                        observation: event.observation.clone(),
+                                    });
                                 }
                                 on_tui_frame(tui);
                             }
@@ -338,7 +363,8 @@ where
                                     state_before,
                                     event,
                                     gen_turn,
-                                    observation_span.map(|s| s.text.as_str()),
+                                    &requested_banks,
+                                    observation_span,
                                 ));
                             }
                         }

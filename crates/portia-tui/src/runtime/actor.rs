@@ -12,14 +12,17 @@ use super::runner::{
 use crate::app::snapshot::{format_surfaced_error_note, render_two_pane_tui_frame};
 use crate::state::{InteractionItem, TwoPaneTuiState};
 use anyhow::bail;
-use portia_core::WriteConfirmReply;
+use portia_core::{SessionInterruptReply, WriteConfirmReply};
 use portia_rpc::{format_human_readable_session_events, parse_repl_command};
 use portia_runtime::{SessionRunError, StdioQwenWorkerClient};
 use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDriver};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-fn validate_ask_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> anyhow::Result<portia_core::SessionInterruptReply> {
+fn validate_ask_reply_for_mode(
+    mode: &AskInteractionMode,
+    raw: &str,
+) -> anyhow::Result<SessionInterruptReply> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Empty reply to interactive prompt");
@@ -28,7 +31,9 @@ fn validate_ask_reply_for_mode(mode: &AskInteractionMode, raw: &str) -> anyhow::
         AskInteractionMode::WriteSqlConfirm { .. } => {
             Ok(WriteConfirmReply::parse(trimmed)?.into())
         }
-        AskInteractionMode::ConversationalClarify => parse_clarification_reply(trimmed).map(portia_core::SessionInterruptReply::ClarifyAnswer),
+        AskInteractionMode::ConversationalClarify => {
+            parse_clarification_reply(trimmed).map(SessionInterruptReply::ClarifyAnswer)
+        }
     }
 }
 
@@ -39,15 +44,15 @@ fn await_ui_ask_reply(
     canned_ask_reply: Option<&str>,
     event_tx: &mpsc::UnboundedSender<WorkerToUiEvent>,
     cancel: &TurnCancelSignal,
-) -> anyhow::Result<portia_core::SessionInterruptReply> {
+) -> anyhow::Result<SessionInterruptReply> {
     if let Some(ans) = canned_ask_reply {
         return validate_ask_reply_for_mode(&ask_mode, ans);
     }
-    let (reply_tx, mut reply_rx) = mpsc::channel::<Option<String>>(1);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Option<SessionInterruptReply>>(1);
     let mut cancel_rx = cancel.subscribe();
     let _ = event_tx.send(WorkerToUiEvent::AskRequested {
         question: question.to_string(),
-        ask_mode: ask_mode.clone(),
+        ask_mode,
         reply_tx,
     });
 
@@ -67,7 +72,7 @@ fn await_ui_ask_reply(
             }
             .into()),
             reply = reply_rx.recv() => match reply {
-                Some(Some(ans)) => validate_ask_reply_for_mode(&ask_mode, &ans),
+                Some(Some(reply)) => Ok(reply),
                 Some(None) | None => {
                     cancel.trigger();
                     Err(SessionRunError::Cancelled {

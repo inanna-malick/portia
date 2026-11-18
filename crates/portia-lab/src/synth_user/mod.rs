@@ -6,8 +6,8 @@ use anyhow::{bail, Context, Result};
 use portia_core::{Mode, SessionInterruptReply, WriteConfirmReply};
 use portia_runtime::EpisodeObservation;
 use portia_runtime::{
-    summarize_session_outcome, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
-    EpisodeMachine, EpisodeYield, EpistemicDomainEnv, RunCompletionState, SessionResetPolicy,
+    summarize_session_outcome, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpistemicDomainEnv,
+    EpisodeConfig, EpisodeMachine, EpisodeYield, RunCompletionState, SessionResetPolicy,
     SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_rust_ast::spec::{
@@ -18,15 +18,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io::Write;
 use std::process::Stdio;
 use std::time::Duration;
-
-/// Classify whether an operator/user prompt snippet requests explicit write permission (`ALLOW`/`DENY`).
-#[must_use]
-pub fn is_permission_prompt_snippet(text: &str) -> bool {
-    let low = text.trim().to_ascii_lowercase();
-    low.starts_with("[permission]")
-        || low.contains("\"options\"")
-        || low.contains("allow") && low.contains("deny")
-}
 
 /// Concrete [`portia_runtime::SessionEvent`] instantiated over [`DriverObservation`].
 pub type SessionEvent = portia_runtime::SessionEvent<DriverObservation>;
@@ -75,79 +66,45 @@ pub fn model_supports_custom_temperature(model: &str) -> bool {
     true
 }
 
-/// Pragmatic user stance evaluated at each branching node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UserPragmaticStance {
-    DirectCooperative,
-    CurveballOrConstraintShift,
-    MessyUnderspecifiedOrChitchat,
-}
-
-impl UserPragmaticStance {
-    pub const ALL: [Self; 3] = [
-        Self::DirectCooperative,
-        Self::CurveballOrConstraintShift,
-        Self::MessyUnderspecifiedOrChitchat,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DirectCooperative => "direct_cooperative",
-            Self::CurveballOrConstraintShift => "curveball_or_constraint_shift",
-            Self::MessyUnderspecifiedOrChitchat => "messy_underspecified_or_chitchat",
-        }
-    }
-}
-
-impl std::fmt::Display for UserPragmaticStance {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Structured 3-stance candidate user utterances sampled in a single structured chat call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreeStanceUserCandidates {
-    pub direct_cooperative: String,
-    pub curveball_or_constraint_shift: String,
-    pub messy_underspecified_or_chitchat: String,
-}
-
-impl ThreeStanceUserCandidates {
-    #[must_use]
-    pub fn candidate_for_stance(&self, stance: UserPragmaticStance) -> &str {
-        match stance {
-            UserPragmaticStance::DirectCooperative => &self.direct_cooperative,
-            UserPragmaticStance::CurveballOrConstraintShift => &self.curveball_or_constraint_shift,
-            UserPragmaticStance::MessyUnderspecifiedOrChitchat => {
-                &self.messy_underspecified_or_chitchat
-            }
-        }
-    }
-}
-
-/// Structured multi-table SQLite schema + seed data payload generated via chat schema output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DynamicSqliteScenarioPayload {
-    pub domain_description: String,
-    pub setup_sql: Vec<String>,
+/// Closed chat-message speaker role (`system`, `user`, or `assistant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    #[serde(alias = "developer")]
+    System,
+    User,
+    Assistant,
 }
 
 /// Single OpenAI-compatible chat message (`system`, `user`, or `assistant`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
-    pub role: String,
+    pub role: ChatRole,
     pub content: String,
 }
 
 impl ChatMessage {
-    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn new(role: ChatRole, content: impl Into<String>) -> Self {
         Self {
-            role: role.into(),
+            role,
             content: content.into(),
         }
+    }
+
+    #[must_use]
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::System, content)
+    }
+
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::User, content)
+    }
+
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::Assistant, content)
     }
 }
 
@@ -216,16 +173,6 @@ pub trait SynthUserEnv<C = RustFixture> {
 
     /// Reset per-episode conversation state before starting a fresh trajectory.
     fn reset_episode(&mut self) {}
-}
-
-/// 3-stance branching extension of [`SynthUserEnv`].
-pub trait ThreeStanceSynthUserEnv: SynthUserEnv {
-    fn sample_three_stance_candidates(
-        &mut self,
-        coordinate: &RustFixture,
-        collapsed_history: &[ChatMessage],
-        turn_kind_prompt: &str,
-    ) -> Result<ThreeStanceUserCandidates>;
 }
 
 mod deterministic_env;

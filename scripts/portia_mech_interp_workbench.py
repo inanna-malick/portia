@@ -50,7 +50,7 @@ from mech_interp import (
     segment_capture_trajectories,
 )
 from qwen_worker.cartridge import canonical_manifest_bank, normalize_bank_key, resolve_fallback_bank_key
-from mech_interp.model_hooks import _get_layers, _get_unembedding_and_final_norm
+from mech_interp.model_hooks import _get_layers, _get_unembedding_and_final_norm, _unwrap_language_model
 
 
 MODE_TOKEN_IDS_QWEN35: Dict[str, int] = {
@@ -332,12 +332,75 @@ def render_3way_patchscope_and_dla_card(
     return out_png
 
 
+def _resolve_base_intermediate_size(model: torch.nn.Module, fallback_cols: int) -> int:
+    """Resolve base MLP intermediate width across CausalLM and VLM-wrapped Qwen3.5 configs."""
+    lm = _unwrap_language_model(model)
+    for cfg in (
+        getattr(lm, "config", None),
+        getattr(getattr(model, "config", None), "text_config", None),
+        getattr(getattr(model, "config", None), "language_config", None),
+        getattr(model, "config", None),
+    ):
+        val = getattr(cfg, "intermediate_size", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return min(fallback_cols, val)
+    return fallback_cols
+
+
+def _select_patchscope_layers(
+    n_layers: int,
+    layers: Optional[Any] = None,
+    *,
+    aux_layer: Optional[int] = None,
+    target_layer: Optional[int] = None,
+) -> List[int]:
+    """
+    Scale multi-token Patchscopes layer probes dynamically across `n_layers` (`24L` vs `32L`),
+    always including `0`, `aux_layer`, penultimate Full-GQA (`L19`/`L27`), `target_layer`
+    (`L22`/`L30`), and `n_layers - 1`.
+    """
+    if n_layers <= 0:
+        return []
+    if n_layers <= 9:
+        return list(range(n_layers))
+
+    tgt = target_layer if (target_layer is not None and 0 <= target_layer < n_layers) else max(0, n_layers - 2)
+    if aux_layer is not None and 0 <= aux_layer < tgt:
+        aux = aux_layer
+    else:
+        cand_aux = ((tgt * 2 // 3) // 4) * 4 + 3
+        aux = cand_aux if cand_aux < tgt else tgt // 2
+
+    gqa_before_tgt = (
+        [i for i in range(tgt) if hasattr(layers[i], "self_attn")]
+        if layers is not None
+        else []
+    )
+    penult_gqa = gqa_before_tgt[-1] if gqa_before_tgt else max(0, tgt - 3)
+
+    selected = {
+        0,
+        n_layers // 4,
+        (n_layers * 5) // 12,
+        max(0, aux - 1),
+        aux,
+        max(0, penult_gqa - 1),
+        penult_gqa,
+        tgt,
+        n_layers - 1,
+    }
+    return sorted(i for i in selected if 0 <= i < n_layers)
+
+
 def run_atp_and_deltanet_xray(
     model: torch.nn.Module,
     tokenizer: Any,
     turn3_prefix: str,
     turn4_prefix: str,
     out_dir: Path,
+    *,
+    aux_layer: Optional[int] = None,
+    target_layer: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     1. Run Google DeepMind `AtP*` (`compute_atp_star` from `attribution_patching.py`, adapted directly
@@ -424,17 +487,17 @@ def run_atp_and_deltanet_xray(
         for i in range(n_layers)
     ]
 
-    # Top individual SwiGLU neurons across all 24 * 3584 columns driving Write vs Read after SELECT!
+    # Top individual SwiGLU neurons across all base_m columns driving Write vs Read after SELECT!
     w_u, final_norm_w = _get_unembedding_and_final_norm(model)
     w_eff_cpu = (w_u.cpu() * final_norm_w.cpu().unsqueeze(0))
     neuron_records: List[Dict[str, Any]] = []
     for li in range(n_layers):
         scores = (am4[li] - am3[li]) * (0.5 * (gm4[li] + gm3[li]))
         # Restrict to base_m columns in case widened
-        base_m = min(int(scores.shape[0]), 3584)
+        base_m = _resolve_base_intermediate_size(model, int(scores.shape[0]))
         scores_b = scores[:base_m]
         wd_col = layers[li].mlp.down_proj.weight.detach().float().cpu()[:, :base_m]
-        top_vals, top_cols = torch.topk(scores_b.abs(), k=6)
+        top_vals, top_cols = torch.topk(scores_b.abs(), k=min(6, base_m))
         for v_abs, c_idx in zip(top_vals.tolist(), top_cols.tolist()):
             signed_s = float(scores_b[c_idx].item())
             tok_proj = w_eff_cpu @ wd_col[:, c_idx]
@@ -472,7 +535,9 @@ def run_atp_and_deltanet_xray(
         "Next action": "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:",
         "Observed data": "<|im_start|>user\nSummarize what data has already been retrieved:<|im_end|>\n<|im_start|>assistant\n<think>\nRetrieved:",
     }
-    patchscope_layers = [6, 10, 14, 15, 18, 19, 21, 22, 23]
+    patchscope_layers = _select_patchscope_layers(
+        n_layers, layers, aux_layer=aux_layer, target_layer=target_layer
+    )
     patchscope_decoded: Dict[str, List[str]] = {k: [] for k in inspection_prompts}
 
     with torch.no_grad():
@@ -538,7 +603,11 @@ def run_atp_and_deltanet_xray(
     ax1.set_xticks(nx)
     ax1.set_xticklabels(n_labels, rotation=28, ha="right", fontsize=8)
     ax1.set_ylabel("Neuron AtP* Score")
-    ax1.set_title("2. Top 18 Individual SwiGLU Neurons (`L00..L23`) Mediating the Post-SELECT Observation Shift", fontsize=10, fontweight="bold")
+    ax1.set_title(
+        f"2. Top 18 Individual SwiGLU Neurons (`L00..L{max(0, n_layers - 1):02d}`) Mediating the Post-SELECT Observation Shift",
+        fontsize=10,
+        fontweight="bold",
+    )
     ax1.grid(axis="y", alpha=0.25)
 
     # Panel 3: Google Research Multi-Token Patchscopes (`Ghandeharioun et al. 2024`) Table
@@ -598,7 +667,9 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
 
     # 1. Cross-validated comparison: Conic vs Single-Cone Fisher vs v3 (Sub-Cone + Paired-Stems + L15->L22 Coaxial)
     conic_dict = json.loads(Path(args.conic_cartridge).read_text(encoding="utf-8"))
-    conic_guard = evaluate_existing_cartridge_on_split(conic_dict, meta, X_all, traj_ids, guard_split)
+    conic_guard = evaluate_existing_cartridge_on_split(
+        conic_dict, meta, X_all, traj_ids, guard_split, tensors=tensors, model=model
+    )
 
     fisher_k1_cv = compile_fisher_cartridge_from_captures(
         args.captures,
@@ -697,8 +768,19 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
             summary["turn4_mode_logits"] = {arm: grid["mode_logits"] for arm, grid in grids.items()}
         if len(turns) >= 4:
             summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
+            aux_l_opt = None
+            for lk in full_res["manifest"]["banks"].get("OrientTrunk", {}):
+                if int(lk) < layer:
+                    aux_l_opt = int(lk)
+                    break
             summary["atp_and_patchscopes"] = run_atp_and_deltanet_xray(
-                model, tokenizer, turns[2]["mode_fork_prefix"], turns[3]["mode_fork_prefix"], out_dir,
+                model,
+                tokenizer,
+                turns[2]["mode_fork_prefix"],
+                turns[3]["mode_fork_prefix"],
+                out_dir,
+                aux_layer=aux_l_opt,
+                target_layer=layer,
             )
     (out_dir / "xray_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -713,9 +795,9 @@ def main() -> None:
     p.add_argument("--model", default="Qwen/Qwen3.5-0.8B-Base")
     p.add_argument("--out-dir", required=True, help="Directory for .png visualizations & xray_summary.json")
     p.add_argument("--pair-weight", type=float, default=350.0)
-    p.add_argument("--orient-beta", type=float, default=2.95)
-    p.add_argument("--payload-beta", type=float, default=0.95)
-    p.add_argument("--include-mode-plan", action="store_true")
+    p.add_argument("--orient-beta", type=float, default=None)
+    p.add_argument("--payload-beta", type=float, default=None)
+    p.add_argument("--include-mode-plan", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fast-cv", action="store_true", help="Run router-only guard CV without the L15-to-L22 (auxiliary-to-target) bridge. The full-data compilation still includes the bridge.")
     args = p.parse_args()
     cmd_compile_and_xray(args)

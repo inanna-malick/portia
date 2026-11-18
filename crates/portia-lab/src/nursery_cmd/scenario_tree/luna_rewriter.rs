@@ -475,10 +475,7 @@ fn build_rewrite_messages(
         )
     };
 
-    vec![
-        ChatMessage::new("system", system),
-        ChatMessage::new("user", user),
-    ]
+    vec![ChatMessage::system(system), ChatMessage::user(user)]
 }
 
 /// Rewrite one [`ScenarioBranchNode`]'s `user_prompt`, retrying once if the transport emits a
@@ -540,8 +537,7 @@ fn rewrite_with_shared_prose(
             Ok(valid) => return Ok(valid),
             Err(err) => {
                 if attempt + 1 < 3 {
-                    messages.push(ChatMessage::new(
-                        "user",
+                    messages.push(ChatMessage::user(
                         "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request and its disclosure rules.",
                     ));
                 }
@@ -736,8 +732,8 @@ pub fn diagnose_failed_scenario_packet(
         temperature: model_supports_custom_temperature(&model).then_some(0.2),
         model,
         messages: vec![
-            ChatMessage::new("system", system_prompt),
-            ChatMessage::new("user", user_prompt),
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
         ],
         max_completion_tokens: DEFAULT_OPENAI_MAX_COMPLETION_TOKENS,
     };

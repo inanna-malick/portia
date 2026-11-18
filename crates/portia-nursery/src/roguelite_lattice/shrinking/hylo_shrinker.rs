@@ -1,8 +1,7 @@
-//! Minimal SQL failures in the product of seven stress axes and the modifier powerset.
+//! Minimal SQL failures in the product of stress coordinates and the modifier powerset.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
-use portia_core::hylo::{expand_and_collapse, PartiallyApplied, RoseFrame};
 use serde::{Deserialize, Serialize};
 
 use crate::procedural_sql::ModifierCard;
@@ -24,29 +23,57 @@ impl StressCase {
         for dim in RogueliteDimension::ALL {
             stress = stress.with_dimension(dim, dim.band_spec().absolute_min);
         }
+        stress = stress
+            .with_deprecated_decoy_columns(0)
+            .with_fk_chain_depth(1)
+            .with_chitchat_carry_distance(0);
         Self {
             stress,
             modifiers: BTreeSet::new(),
         }
     }
 
-    /// Immediate successors inside the box. Project from the upper bound so secondary
-    /// attributes (e.g. foreign-key depth) recover as the primary axis grows.
+    /// Immediate single-step successors inside `[self, upper]` in the clamped stress poset.
     fn upper_covers(&self, upper: &Self) -> Vec<Self> {
         let mut covers = Vec::new();
         for dim in RogueliteDimension::ALL {
-            let next = self.stress.get_dimension(dim);
-            if next < upper.stress.get_dimension(dim) {
-                let mut stress = upper.stress;
-                for axis in RogueliteDimension::ALL {
-                    let value = self.stress.get_dimension(axis) + usize::from(axis == dim);
-                    stress = stress.with_dimension(axis, value);
-                }
+            let cur = self.stress.get_dimension(dim);
+            if cur < upper.stress.get_dimension(dim) {
                 covers.push(Self {
-                    stress,
+                    stress: self.stress.with_dimension(dim, cur + 1),
                     modifiers: self.modifiers.clone(),
                 });
             }
+        }
+        if self.stress.deprecated_decoy_columns < upper.stress.deprecated_decoy_columns
+            && self.stress.deprecated_decoy_columns < self.stress.max_deprecated_decoy_columns()
+        {
+            covers.push(Self {
+                stress: self
+                    .stress
+                    .with_deprecated_decoy_columns(self.stress.deprecated_decoy_columns + 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        if self.stress.fk_chain_depth < upper.stress.fk_chain_depth
+            && self.stress.fk_chain_depth < self.stress.max_fk_chain_depth()
+        {
+            covers.push(Self {
+                stress: self
+                    .stress
+                    .with_fk_chain_depth(self.stress.fk_chain_depth + 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        if self.stress.chitchat_carry_distance < upper.stress.chitchat_carry_distance
+            && self.stress.chitchat_carry_distance < self.stress.max_chitchat_carry_distance()
+        {
+            covers.push(Self {
+                stress: self
+                    .stress
+                    .with_chitchat_carry_distance(self.stress.chitchat_carry_distance + 1),
+                modifiers: self.modifiers.clone(),
+            });
         }
         for card in upper.modifiers.difference(&self.modifiers) {
             let mut cover = self.clone();
@@ -56,25 +83,58 @@ impl StressCase {
         covers
     }
 
-    /// Maximal sub-boxes below self that exclude minimum and everything above it.
-    /// At the minimum itself these are exactly its one-coordinate lower covers.
+    /// Maximal sub-boxes below `self` that exclude `minimum` and everything above it.
+    /// At `minimum` itself these are its maximal passing lower covers in the clamped poset.
     fn excluding(&self, minimum: &Self) -> Vec<Self> {
-        let mut caps = Vec::new();
+        let mut raw_caps = Vec::new();
         for dimension in RogueliteDimension::ALL {
             let value = minimum.stress.get_dimension(dimension);
             if value > dimension.band_spec().absolute_min {
-                caps.push(Self {
+                raw_caps.push(Self {
                     stress: self.stress.with_dimension(dimension, value - 1),
                     modifiers: self.modifiers.clone(),
                 });
             }
         }
+        if minimum.stress.deprecated_decoy_columns > 0 {
+            raw_caps.push(Self {
+                stress: self
+                    .stress
+                    .with_deprecated_decoy_columns(minimum.stress.deprecated_decoy_columns - 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        if minimum.stress.fk_chain_depth > 1 {
+            raw_caps.push(Self {
+                stress: self
+                    .stress
+                    .with_fk_chain_depth(minimum.stress.fk_chain_depth - 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        if minimum.stress.chitchat_carry_distance > 0 {
+            raw_caps.push(Self {
+                stress: self
+                    .stress
+                    .with_chitchat_carry_distance(minimum.stress.chitchat_carry_distance - 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
         for card in &minimum.modifiers {
             let mut cap = self.clone();
             cap.modifiers.remove(card);
-            caps.push(cap);
+            raw_caps.push(cap);
         }
-        caps
+        let mut maximal = Vec::with_capacity(raw_caps.len());
+        for (i, cap) in raw_caps.iter().enumerate() {
+            let dominated_by_other = raw_caps.iter().enumerate().any(|(j, other)| {
+                i != j && other.dominates(cap) && (other != cap || j < i)
+            });
+            if !dominated_by_other {
+                maximal.push(cap.clone());
+            }
+        }
+        maximal
     }
 }
 
@@ -92,8 +152,9 @@ pub struct MinimalFailure {
     pub passing_lower_covers: Vec<StressCase>,
 }
 
-/// Return all Pareto-minimal failures below the supplied upper bound. Secondary stress
-/// attributes follow the vector's existing clamping rules. The oracle must be deterministic.
+/// Return all Pareto-minimal failures below the supplied upper bound across primary dimensions,
+/// clamped sub-axes (`deprecated_decoy_columns`, `fk_chain_depth`, `chitchat_carry_distance`),
+/// and `ModifierCard` subsets. The oracle must be deterministic.
 pub fn shrink_failure_antichain(
     upper: StressCase,
     order: FailureOrder,
@@ -101,44 +162,39 @@ pub fn shrink_failure_antichain(
 ) -> Vec<MinimalFailure> {
     let mut seen = BTreeSet::new();
     let mut minima: BTreeSet<StressCase> = BTreeSet::new();
-    let start = match order {
+    let mut queue = VecDeque::new();
+    queue.push_back(match order {
         FailureOrder::Arbitrary => upper.floor(),
         FailureOrder::UpwardClosed => upper.clone(),
-    };
-    expand_and_collapse::<RoseFrame<(), PartiallyApplied>, _, ()>(
-        start,
-        |cap| {
-            let mut children = Vec::new();
-            if seen.insert(cap.clone()) {
-                match order {
-                    FailureOrder::Arbitrary => {
-                        if !minima.iter().any(|m| cap.dominates(m)) {
-                            if fails(&cap) {
-                                minima.retain(|m| !m.dominates(&cap));
-                                minima.insert(cap);
-                            } else {
-                                children = cap.upper_covers(&upper);
-                            }
-                        }
-                    }
-                    FailureOrder::UpwardClosed => {
-                        if let Some(known) = minima.iter().find(|m| cap.dominates(m)) {
-                            children = cap.excluding(known);
-                        } else if fails(&cap) {
-                            let minimum = minimize_monotone(cap.clone(), &mut fails);
-                            children = cap.excluding(&minimum);
-                            minima.insert(minimum);
-                        }
+    });
+
+    while let Some(cap) = queue.pop_front() {
+        if !seen.insert(cap.clone()) {
+            continue;
+        }
+        match order {
+            FailureOrder::Arbitrary => {
+                if !minima.iter().any(|m| cap.dominates(m)) {
+                    if fails(&cap) {
+                        minima.retain(|m| !m.dominates(&cap));
+                        minima.insert(cap);
+                    } else {
+                        queue.extend(cap.upper_covers(&upper));
                     }
                 }
             }
-            RoseFrame {
-                label: (),
-                children,
+            FailureOrder::UpwardClosed => {
+                if let Some(known) = minima.iter().find(|m| cap.dominates(m)) {
+                    queue.extend(cap.excluding(known));
+                } else if fails(&cap) {
+                    let minimum = minimize_monotone(cap.clone(), &mut fails);
+                    queue.extend(cap.excluding(&minimum));
+                    minima.insert(minimum);
+                }
             }
-        },
-        |_| (),
-    );
+        }
+    }
+
     minima
         .into_iter()
         .map(|failing| MinimalFailure {
@@ -148,26 +204,80 @@ pub fn shrink_failure_antichain(
         .collect()
 }
 
-/// Binary-search each integer axis and try deleting each modifier. Upward closure
-/// guarantees that a passing lower cover stays passing after later reductions.
+fn binary_search_min(
+    mut lo: usize,
+    mut hi: usize,
+    mut apply: impl FnMut(usize) -> StressCase,
+    fails: &mut impl FnMut(&StressCase) -> bool,
+) -> StressCase {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = apply(mid);
+        if fails(&candidate) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    apply(lo)
+}
+
+/// Binary-search each primary dimension, each clamped sub-axis, and try deleting each modifier.
 fn minimize_monotone(
     mut point: StressCase,
     fails: &mut impl FnMut(&StressCase) -> bool,
 ) -> StressCase {
     for dimension in RogueliteDimension::ALL {
-        let mut lo = dimension.band_spec().absolute_min;
-        let mut hi = point.stress.get_dimension(dimension);
         let original = point.stress;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            point.stress = original.with_dimension(dimension, mid);
-            if fails(&point) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        point.stress = original.with_dimension(dimension, lo);
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            dimension.band_spec().absolute_min,
+            original.get_dimension(dimension),
+            |v| StressCase {
+                stress: original.with_dimension(dimension, v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
+    }
+    {
+        let original = point.stress;
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            0,
+            original.deprecated_decoy_columns,
+            |v| StressCase {
+                stress: original.with_deprecated_decoy_columns(v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
+    }
+    {
+        let original = point.stress;
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            1,
+            original.fk_chain_depth,
+            |v| StressCase {
+                stress: original.with_fk_chain_depth(v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
+    }
+    {
+        let original = point.stress;
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            0,
+            original.chitchat_carry_distance,
+            |v| StressCase {
+                stress: original.with_chitchat_carry_distance(v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
     }
     for card in point.modifiers.clone() {
         point.modifiers.remove(&card);

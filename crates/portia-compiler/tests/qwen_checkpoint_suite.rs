@@ -121,6 +121,7 @@ fn test_synthetic_untied_sharded_checkpoint_geometry_and_evaluators() {
         ("model.language_model.layers.1.linear_attn.norm.weight", vec![2], vec![1.0, 1.0]),
         ("model.language_model.layers.1.linear_attn.out_proj.weight", vec![d, 4], det(d * 4, 7, 0.04)),
         ("model.language_model.layers.2.input_layernorm.weight", vec![d], vec![0.05; d]),
+        ("model.language_model.layers.2.post_attention_layernorm.weight", vec![d], vec![0.375; d]),
         ("model.language_model.layers.2.linear_attn.in_proj_a.weight", vec![2, d], det(2 * d, 8, 0.05)),
         ("model.language_model.layers.2.linear_attn.in_proj_b.weight", vec![2, d], det(2 * d, 10, 0.05)),
         ("model.language_model.layers.2.linear_attn.in_proj_z.weight", vec![4, d], det(4 * d, 11, 0.04)),
@@ -164,7 +165,18 @@ fn test_synthetic_untied_sharded_checkpoint_geometry_and_evaluators() {
     assert_ne!(wu_row3[&3], emb_row3[&3], "untied lm_head and embed_tokens must not alias");
     assert!(load_selective_bf16_rows(&dir, "lm_head.weight", &[99]).is_err());
 
+    assert_eq!(CheckpointGeometryOptions::new(None, &[]).wu_top_k, 96);
     let default_geom = extract_compiler_weight_geometry_from_checkpoint(&dir, None, &[2, 5, 9]).unwrap();
+    assert_eq!(default_geom.target_post_attention_layernorm_weight, vec![0.375; d]);
+    let mut spec_geom =
+        portia_compiler::cartridge_compile::CompilerWeightGeometrySpec::from_extracted(&default_geom);
+    assert_eq!(spec_geom.target_post_attention_layernorm_weight, vec![0.375; d]);
+    let taken = spec_geom.take_safetensors_matrices();
+    assert!(!taken.contains_key("geometry.target_post_attention_layernorm_weight"));
+    assert_eq!(spec_geom.target_post_attention_layernorm_weight, vec![0.375; d]);
+    let spec_json = serde_json::to_string(&spec_geom).unwrap();
+    assert!(spec_json.len() < 35_000);
+    assert!(spec_json.contains("\"target_post_attention_layernorm_weight\""));
     assert!(
         default_geom.gqa_layers.is_empty() && default_geom.deltanet_layers.is_empty(),
         "default CheckpointGeometryOptions::new must use LayerExtractionScope::None"
@@ -246,8 +258,9 @@ fn test_real_cached_qwen35_08b_base_checkpoint_geometry_and_layer_evaluators() {
     assert_eq!(geom.vocab_rows, 248_320);
     assert_eq!(geom.tokenizer_len, 248_077);
     assert!(geom.mean_natural_token_norm > 0.1 && geom.mean_natural_token_norm.is_finite());
-    assert_eq!(geom.w_u_top_basis.rank(), 64);
-    assert_eq!(geom.vocab_top_k_eigvecs.len(), 64);
+    assert_eq!(geom.target_post_attention_layernorm_weight.len(), 1024);
+    assert_eq!(geom.w_u_top_basis.rank(), 96);
+    assert_eq!(geom.vocab_top_k_eigvecs.len(), 96);
     for mode in Mode::ALL {
         let tid_key = mode.qwen35_first_token_id().to_string();
         let dbg_key = format!("{mode:?}");

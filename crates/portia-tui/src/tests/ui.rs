@@ -280,7 +280,8 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_write_confirm_deny_and_
         vec![],
     );
     let (event_tx, event_rx) = mpsc::unbounded_channel::<WorkerToUiEvent>();
-    let (deny_reply_tx, mut deny_reply_rx) = mpsc::channel::<Option<String>>(1);
+    let (deny_reply_tx, mut deny_reply_rx) =
+        mpsc::channel::<Option<portia_core::SessionInterruptReply>>(1);
 
     event_tx
         .send(WorkerToUiEvent::AskRequested {
@@ -323,10 +324,14 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_write_confirm_deny_and_
     assert!(frames
         .iter()
         .any(|f| f.contains("UPDATE ledger_entries SET amount_cents = 0")));
-    assert_eq!(deny_reply_rx.try_recv().unwrap(), Some("DENY".to_string()));
+    assert_eq!(
+        deny_reply_rx.try_recv().unwrap(),
+        Some(portia_core::SessionInterruptReply::VetoWrite)
+    );
 
     let (rev_event_tx, rev_event_rx) = mpsc::unbounded_channel::<WorkerToUiEvent>();
-    let (rev_reply_tx, mut rev_reply_rx) = mpsc::channel::<Option<String>>(1);
+    let (rev_reply_tx, mut rev_reply_rx) =
+        mpsc::channel::<Option<portia_core::SessionInterruptReply>>(1);
     rev_event_tx
         .send(WorkerToUiEvent::AskRequested {
             question: "DELETE FROM ledger_entries;".to_string(),
@@ -369,6 +374,8 @@ fn interactive_confirm_dock_keyboard_navigation_resolves_write_confirm_deny_and_
         .any(|f| f.contains("SQL Write Revision Note")));
     assert_eq!(
         rev_reply_rx.try_recv().unwrap(),
-        Some("REVISE: Scope DELETE to entry_id = 7".to_string())
+        Some(portia_core::SessionInterruptReply::ReviseWrite {
+            operator_note: "Scope DELETE to entry_id = 7".to_string(),
+        })
     );
 }

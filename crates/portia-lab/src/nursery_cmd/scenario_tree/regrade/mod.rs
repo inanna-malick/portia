@@ -54,14 +54,7 @@ pub fn regrade_report_with_bank(
         .collect();
 
     let mut structural_scores = super::StructuralScores::default();
-    let mut overall = super::BucketStats::default();
-    let mut by_act: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_act_flavor: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_archetype: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_schema_trait: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_task_kind: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_language: BTreeMap<String, super::BucketStats> = BTreeMap::new();
-    let mut by_depth: BTreeMap<usize, super::BucketStats> = BTreeMap::new();
+    let mut buckets = super::StratifiedBucketAccumulator::default();
     let mut new_failures = Vec::new();
 
     for ep in &mut report.episodes {
@@ -204,41 +197,7 @@ pub fn regrade_report_with_bank(
                 super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken);
 
             ep_passed += usize::from(passed);
-            overall.record_verdict(&rec.verdict, rec.lineage);
-            {
-                by_act
-                    .entry(rec.act.top_tier_slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            {
-                by_act_flavor
-                    .entry(rec.act.slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            {
-                by_archetype
-                    .entry(rec.schema_archetype.slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            by_schema_trait
-                .entry(rec.schema_trait.clone())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_task_kind
-                .entry(rec.task_kind.slug())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_language
-                .entry(rec.language.iso_code().into())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_depth
-                .entry(rec.depth)
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
+            buckets.record(rec);
         }
         structural_scores.record(tree, &ep.nodes);
         ep.passed_nodes = ep_passed;
@@ -253,14 +212,14 @@ pub fn regrade_report_with_bank(
     }
 
     report.structural_scores = Some(structural_scores);
-    report.overall = overall;
-    report.by_act = by_act;
-    report.by_act_flavor = by_act_flavor;
-    report.by_archetype = by_archetype;
-    report.by_schema_trait = by_schema_trait;
-    report.by_task_kind = by_task_kind;
-    report.by_language = by_language;
-    report.by_depth = by_depth;
+    report.overall = buckets.overall;
+    report.by_act = buckets.by_act;
+    report.by_act_flavor = buckets.by_act_flavor;
+    report.by_archetype = buckets.by_archetype;
+    report.by_schema_trait = buckets.by_schema_trait;
+    report.by_task_kind = buckets.by_task_kind;
+    report.by_language = buckets.by_language;
+    report.by_depth = buckets.by_depth;
     report.retained_failures = new_failures;
     Ok(report)
 }

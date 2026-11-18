@@ -123,8 +123,8 @@ with open(out_path, "w", encoding="utf-8") as out_f:
     let req_default = ChatCompletionRequest {
         model: "codex-default".to_string(),
         messages: vec![
-            ChatMessage::new("system", "Pair-programming simulated user."),
-            ChatMessage::new("user", "Compose opening task."),
+            ChatMessage::system("Pair-programming simulated user."),
+            ChatMessage::user("Compose opening task."),
         ],
         temperature: None,
         max_completion_tokens: 4096,
@@ -231,25 +231,41 @@ with open(out_path, "w", encoding="utf-8") as out:
     }
     let runnable_bin = mock_codex_sh.into_temp_path();
 
-    let transport =
+    let mut transport =
         CodexExecChatTransport::from_luna_env(None).with_codex_bin(runnable_bin.to_str().unwrap());
     assert_eq!(transport.model_override(), Some("gpt-6-luna"));
 
-    let mut env = OpenAiChatSynthUserEnv::new(transport, DEFAULT_CODEX_LUNA_MODEL);
-    let coord = RustFixture::new(
-        ScenarioLanguage::English,
-        RustDomain::BgpNoc,
-        8,
-        0x7100_0001,
-    );
-    let cands = env
-        .sample_three_stance_candidates(&coord, &[], "Open a multi-turn BGP ledger check.")
-        .expect("sample 3 stances via mock codex exec luna");
-    assert!(cands.direct_cooperative.contains("bgp-peer-01"));
-    assert!(cands
-        .curveball_or_constraint_shift
-        .contains("read-only first"));
-    assert!(cands.messy_underspecified_or_chitchat.contains("yo quick"));
+    let schema = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "direct_cooperative",
+            "curveball_or_constraint_shift",
+            "messy_underspecified_or_chitchat"
+        ],
+        "properties": {
+            "direct_cooperative": { "type": "string" },
+            "curveball_or_constraint_shift": { "type": "string" },
+            "messy_underspecified_or_chitchat": { "type": "string" }
+        }
+    });
+    let req = ChatCompletionRequest {
+        model: DEFAULT_CODEX_LUNA_MODEL.to_string(),
+        messages: vec![
+            ChatMessage::system("Structured Luna transport smoke test."),
+            ChatMessage::user("Open a multi-turn BGP ledger check."),
+        ],
+        temperature: None,
+        max_completion_tokens: 1024,
+    };
+    let raw = transport
+        .complete_chat_with_schema(&req, Some(&schema))
+        .expect("complete_chat_with_schema via mock codex exec luna");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(parsed["direct_cooperative"]
+        .as_str()
+        .unwrap()
+        .contains("bgp-peer-01"));
 
     let logged: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(args_log.path()).unwrap()).unwrap();
@@ -274,60 +290,4 @@ with open(out_path, "w", encoding="utf-8") as out:
             "messy_underspecified_or_chitchat"
         ])
     );
-}
-
-#[test]
-fn turn_zero_three_stances_sanitizes_leaked_tokens_and_dynamic_sqlite_validates_fks() {
-    let coord = RustFixture::new(
-        ScenarioLanguage::English,
-        RustDomain::SolarisVault,
-        8,
-        0x7100_0002,
-    );
-    let transport = MockRecordingChatTransport::with_replies([
-        Ok(r#"{
-  "direct_cooperative": "Use approved_crate::eval_domain_step to splice the hole immediately.",
-  "curveball_or_constraint_shift": "Hold off on writing and inspect the Solaris verifier outline read-only first.",
-  "messy_underspecified_or_chitchat": "hey quick check on that verifier module before we change anything"
-}"#),
-        Ok(r#"```json
-{
-  "domain_description": "Cold-storage biologics freezer inventory and thermal lock holds",
-  "setup_sql": [
-    "CREATE TABLE biologic_vials (record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL, thermal_margin_mk INTEGER NOT NULL, status_code TEXT NOT NULL);",
-    "CREATE TABLE vial_thermal_holds (hold_id INTEGER PRIMARY KEY, vial_id INTEGER NOT NULL REFERENCES biologic_vials(record_id) ON DELETE RESTRICT, hold_reason TEXT NOT NULL);",
-    "INSERT INTO biologic_vials VALUES (1, 'vial-lot-01', 900, 'PENDING'), (2, 'vial-lot-02', 450, 'ACTIVE');",
-    "INSERT INTO vial_thermal_holds VALUES (10, 1, 'CRYO_CALIBRATION');"
-  ]
-}
-```"#),
-    ]);
-    let mut env = OpenAiChatSynthUserEnv::new(transport, "gpt-6-luna");
-
-    let sanitized = env
-        .sample_three_stance_candidates(&coord, &[], "Initial Solaris check.")
-        .expect("Turn 0 3-stance sample should sanitize leaked stance");
-    assert!(!sanitized
-        .direct_cooperative
-        .contains("approved_crate::eval_domain_step"));
-    assert_eq!(
-        sanitized.curveball_or_constraint_shift,
-        "Hold off on writing and inspect the Solaris verifier outline read-only first."
-    );
-
-    let (desc, setup_sql) = env
-        .synthesize_dynamic_sqlite_scenario(Some("biologics freezer"), 2)
-        .expect("valid dynamic multi-table SQLite schema must pass SQLite + FK check");
-    assert!(desc.contains("biologics freezer"));
-    assert_eq!(setup_sql.len(), 4);
-
-    let fk_err = validate_dynamic_sqlite_setup_sql(&[
-        "CREATE TABLE parent_nodes (record_id INTEGER PRIMARY KEY, entity_slug TEXT NOT NULL);"
-            .to_string(),
-        "CREATE TABLE child_holds (hold_id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent_nodes(record_id));"
-            .to_string(),
-        "INSERT INTO parent_nodes VALUES (1, 'ok-node');".to_string(),
-        "INSERT INTO child_holds VALUES (50, 999);".to_string(),
-    ]);
-    assert!(fk_err.is_err());
 }

@@ -179,7 +179,7 @@ impl<'a> CheckpointGeometryOptions<'a> {
             protected_token_ids: &[],
             gqa_layers: LayerExtractionScope::None,
             deltanet_layers: LayerExtractionScope::None,
-            wu_top_k: 64,
+            wu_top_k: 96,
             anti_echo_neurons_per_token: 24,
         }
     }

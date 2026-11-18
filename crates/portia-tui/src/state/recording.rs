@@ -5,9 +5,20 @@ use super::{
     PenScheduleVerification, TwoPaneTuiState,
 };
 use crate::trace::tokens::{estimate_token_count, extract_control_token_badges};
-use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayStreamEvent};
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayStreamEvent, TypedTurnAction};
+use portia_core::{CartridgeBank, Mode, PenOwner, ResultPayload, RouteTag};
 use portia_sql::DriverObservation;
+
+fn extract_result_payload(turn: &CompletedRelayTurn) -> Option<ResultPayload> {
+    match &turn.action {
+        TypedTurnAction::SubmitResult { payload } => Some(payload.clone()),
+        TypedTurnAction::ProbeSchema { .. }
+        | TypedTurnAction::ReadQuery { .. }
+        | TypedTurnAction::AskUser { .. }
+        | TypedTurnAction::WriteMutation { .. }
+        | TypedTurnAction::AbstainTask { .. } => None,
+    }
+}
 
 impl TwoPaneTuiState {
     pub(crate) fn push_context_span(
@@ -102,6 +113,7 @@ impl TwoPaneTuiState {
             route: turn.route,
             plan: turn.plan.clone(),
             payload: turn.payload.clone(),
+            result: extract_result_payload(turn),
             single_pen_verified: PenScheduleVerification::from_check(single_pen_ok),
         });
         for (idx, span) in turn.spans.iter().enumerate() {
@@ -116,6 +128,7 @@ impl TwoPaneTuiState {
             route: RouteTag::ToDatabase,
             plan: String::new(),
             payload: String::new(),
+            result: None,
             single_pen_verified: PenScheduleVerification::Pending,
         });
         self.left_viewport = PaneScrollViewport::new_follow_tail();
@@ -170,11 +183,13 @@ impl TwoPaneTuiState {
     ) {
         let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans).is_ok();
         let verification = PenScheduleVerification::from_check(single_pen_ok);
+        let parsed_result = extract_result_payload(turn);
         if let Some(InteractionItem::AssistantTurn {
             mode,
             route,
             plan,
             payload,
+            result,
             single_pen_verified,
             ..
         }) = self.interactions.iter_mut().rev().find(|item| {
@@ -190,6 +205,7 @@ impl TwoPaneTuiState {
             *route = turn.route;
             *plan = turn.plan.clone();
             *payload = turn.payload.clone();
+            *result = parsed_result;
             *single_pen_verified = verification;
         } else {
             self.interactions.push(InteractionItem::AssistantTurn {
@@ -198,6 +214,7 @@ impl TwoPaneTuiState {
                 route: turn.route,
                 plan: turn.plan.clone(),
                 payload: turn.payload.clone(),
+                result: parsed_result,
                 single_pen_verified: verification,
             });
         }

@@ -101,6 +101,7 @@ pub(super) fn build_clean_workspace_lines(
                 mode,
                 plan,
                 payload,
+                result,
                 ..
             } => {
                 let (pill, pill_color) = mode_pill(*mode);
@@ -114,8 +115,8 @@ pub(super) fn build_clean_workspace_lines(
                         .color(Color::Grey)
                         .italic(),
                 ]));
-                if !payload.trim().is_empty() {
-                    render_workspace_payload(*mode, payload, &mut out);
+                if !payload.trim().is_empty() || result.is_some() {
+                    render_workspace_payload(*mode, payload, result.as_ref(), &mut out);
                 }
                 out.push(TranscriptLine::blank());
             }
@@ -198,7 +199,12 @@ fn render_workspace_observation(
     out.push(TranscriptLine::blank());
 }
 
-fn render_workspace_payload(mode: Mode, payload: &str, out: &mut Vec<TranscriptLine>) {
+fn render_workspace_payload(
+    mode: Mode,
+    payload: &str,
+    result: Option<&portia_core::ResultPayload>,
+    out: &mut Vec<TranscriptLine>,
+) {
     match mode {
         Mode::Probe | Mode::Read | Mode::Write => {
             for sql_line in highlight_sql_mixed_lines(payload, mode == Mode::Write) {
@@ -213,7 +219,7 @@ fn render_workspace_payload(mode: Mode, payload: &str, out: &mut Vec<TranscriptL
             }
         }
         Mode::Result => {
-            for block in format_clean_result_blocks(payload) {
+            for block in format_clean_result_blocks(result, payload) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }

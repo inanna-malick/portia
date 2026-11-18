@@ -1,25 +1,12 @@
-//! `OpenAiChatSynthUserEnv`, Coroner Diagnosis, 3-Stance Sampling, & Dynamic SQLite Schema Synthesis.
+//! `OpenAiChatSynthUserEnv` and Coroner Diagnosis (`OpenAiCoronerDiagnosis`).
 
 use super::*;
 
 mod coroner;
-mod dynamic_schema;
 mod prompt_builders;
 pub use prompt_builders::SynthUserIntent;
-mod three_stance;
 
 pub use self::coroner::{parse_coroner_diagnosis_json, OpenAiCoronerDiagnosis};
-pub use self::dynamic_schema::{
-    dynamic_sqlite_scenario_json_schema, parse_dynamic_sqlite_scenario_json,
-    synthesize_deterministic_dynamic_sqlite_scenario, validate_dynamic_sqlite_setup_sql,
-};
-pub(in crate::synth_user) use self::three_stance::{
-    deterministic_three_stance_fallback, sanitize_turn_zero_three_stances,
-};
-pub use self::three_stance::{
-    parse_three_stance_candidates_json, sample_three_stance_batch_parallel,
-    three_stance_output_json_schema,
-};
 
 /// Stateful OpenAI-backed simulated-user coalgebra (`Cofree EnvResponseF`) maintaining per-episode
 /// [`ChatMessage`] conversation history across `opening_prompt` and multi-round `[MODE: ASK]` turns.
@@ -117,7 +104,7 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
         coordinate.validate_prompt(&opening)?;
 
         self.history = seed_messages;
-        self.history.push(ChatMessage::new("assistant", &opening));
+        self.history.push(ChatMessage::assistant(&opening));
         Ok(opening)
     }
 
@@ -125,31 +112,24 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
         self.ask_round_cursor += 1;
 
         if self.history.is_empty() {
-            let fallback_system = ChatMessage::new(
-                "system",
-                format!(
-                    "You are the simulated user in {} for opening request: {:?}",
-                    language_display_name(ctx.coordinate.language()),
-                    ctx.opening_prompt
-                ),
-            );
+            let fallback_system = ChatMessage::system(format!(
+                "You are the simulated user in {} for opening request: {:?}",
+                language_display_name(ctx.coordinate.language()),
+                ctx.opening_prompt
+            ));
             self.history.push(fallback_system);
         }
 
         if let Some(decision) = ctx.write_decision(self.steward_decision_override.as_ref()) {
+            self.history.push(ChatMessage::user(ctx.ask_question));
             self.history
-                .push(ChatMessage::new("user", ctx.ask_question));
-            self.history.push(ChatMessage::new(
-                "assistant",
-                serde_json::to_string(&decision)?,
-            ));
+                .push(ChatMessage::assistant(serde_json::to_string(&decision)?));
             return Ok(decision);
         }
         let turn_instruction = ctx
             .coordinate
             .ask_instruction(ctx.turn_index, ctx.ask_question);
-        self.history
-            .push(ChatMessage::new("user", turn_instruction));
+        self.history.push(ChatMessage::user(turn_instruction));
 
         let req = ChatCompletionRequest {
             model: self.model.clone(),
@@ -165,7 +145,7 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
             bail!("OpenAiChatSynthUserEnv received empty [MODE: ASK] reply from transport");
         }
         let reply = raw_reply.trim().to_owned();
-        self.history.push(ChatMessage::new("assistant", &reply));
+        self.history.push(ChatMessage::assistant(&reply));
         Ok(SessionInterruptReply::ClarifyAnswer(reply))
     }
 
@@ -186,8 +166,7 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
             transcript_summary,
             domain_hint
         );
-        self.history
-            .push(ChatMessage::new("user", followup_instruction));
+        self.history.push(ChatMessage::user(followup_instruction));
 
         let req = ChatCompletionRequest {
             model: self.model.clone(),
@@ -201,7 +180,7 @@ impl<T: ChatCompletionTransport, C: SynthUserIntent> SynthUserEnv<C> for OpenAiC
             .context("OpenAiChatSynthUserEnv failed to synthesize followup_prompt")?;
         let followup = raw_followup.trim().to_string();
         coordinate.validate_prompt(&followup)?;
-        self.history.push(ChatMessage::new("assistant", &followup));
+        self.history.push(ChatMessage::assistant(&followup));
         Ok(followup)
     }
 }

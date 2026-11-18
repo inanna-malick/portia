@@ -14,8 +14,10 @@ use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_nursery::procedural_sql::{
-    arb_eval_encounter, arb_modifiers_for_act, arb_nursery_act,
+    arb_actor_traits_for_session, arb_eval_encounter, arb_eval_language,
+    arb_floor_relics_for_topology, arb_nursery_act,
     arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
+    arb_turn_hazards,
     build_act_eval_suite, calibration_corpus,
     build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, domains_for_archetype,
     evaluate_node_submission, execute_sqlite_statement, find_exact_wipeout_cliff,
@@ -881,8 +883,13 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
     for m in ModifierCard::ALL {
         assert!(!m.luna_directive().is_empty());
         let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(json, format!("\"{}\"", m.slug()), "ModifierCard slug must match serde wire");
         let back: ModifierCard = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
+    }
+    for trap in AbstainTrapKind::ALL {
+        let json = serde_json::to_string(&trap).unwrap();
+        assert_eq!(json, format!("\"{}\"", trap.slug()), "AbstainTrapKind slug must match serde wire");
     }
 
     // Verify `FloorRelic::apply_to_world_spec` structural mutations AND real `ValueTree` shrinking:
@@ -1410,20 +1417,95 @@ proptest! {
     fn prop_roguelite_deck_strategies_respect_act_tier_bounds(
         arch in arb_schema_archetype(),
         persona in arb_persona_card(),
-        (act, mods) in arb_nursery_act().prop_flat_map(|a| (Just(a), arb_modifiers_for_act(a))),
+        (act, topology, relics, lang, traits, hazards) in (
+            arb_nursery_act(),
+            prop::sample::select(&RelationalTopology::ALL[..]),
+            arb_eval_language(),
+        ).prop_flat_map(|(act, topology, lang)| {
+            let spec = ProceduralWorldSpec::new(
+                WorldPartition::HeldOutEval,
+                0,
+                topology.min_tables().max(3),
+                12,
+                1,
+                PkStorageKind::SingleIntegerPk,
+                QuotingStyle::CleanSnakeCase,
+                true,
+                topology,
+                0x4C04_2026,
+            ).with_act_and_archetype(act, SchemaArchetype::CanonicalApp);
+            let world = ProceduralSqlWorld::new(spec);
+            (
+                Just(act),
+                Just(topology),
+                arb_floor_relics_for_topology(act, topology),
+                Just(lang),
+                arb_actor_traits_for_session(act, lang),
+            ).prop_flat_map(move |(act, topology, relics, lang, traits)| {
+                let session = SessionEnvelope {
+                    actor: UserActorProfile {
+                        language: lang,
+                        persona: PersonaCard::DirectEngineer,
+                        schema_visibility: SchemaVisibility::NamedIdentifiers,
+                        actor_traits: traits.clone(),
+                    },
+                    access_mode: SessionAccessMode::ReadWrite,
+                };
+                let task = BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SingleKeyUpdate,
+                    approval: WriteApprovalPolicy::Approve,
+                };
+                let ctx = TurnHazardContext {
+                    act,
+                    depth: 0,
+                    task: &task,
+                    world: &world,
+                    session: &session,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                };
+                (
+                    Just(act),
+                    Just(topology),
+                    Just(relics),
+                    Just(lang),
+                    Just(traits),
+                    arb_turn_hazards(ctx),
+                )
+            })
+        }),
     ) {
         prop_assert!(!arch.slug().is_empty());
         prop_assert!(!persona.luna_directive().is_empty());
+        if !topology.has_ghost_rows() {
+            prop_assert!(!relics.contains(&FloorRelic::SoftDeletedGhosts));
+        }
         match act {
-            NurseryAct::EarlyGame => prop_assert!(mods.len() <= 1),
-            NurseryAct::MainGame => prop_assert!((1..=2).contains(&mods.len())),
+            NurseryAct::EarlyGame => {
+                prop_assert!(relics.is_empty());
+                prop_assert!(traits.len() <= 1);
+                prop_assert!(hazards.len() <= 1);
+            }
+            NurseryAct::MainGame => {
+                prop_assert!(relics.len() <= 1);
+                prop_assert!(traits.len() <= 1);
+                prop_assert!(hazards.len() <= 1);
+            }
             NurseryAct::XHard(_) => {
-                prop_assert!((2..=3).contains(&mods.len()));
-                prop_assert!(mods.iter().any(|m| m.min_act().tier_rank() == 2));
+                prop_assert!((1..=2).contains(&relics.len()));
+                prop_assert!((1..=2).contains(&traits.len()));
+                prop_assert!(traits.iter().any(|t| t.min_act().tier_rank() == 2));
+                prop_assert!((1..=2).contains(&hazards.len()));
             }
         }
-        for m in &mods {
-            prop_assert!(m.is_eligible_in(act));
+        for r in &relics {
+            prop_assert!(r.is_eligible_in(act));
+        }
+        for t in &traits {
+            prop_assert!(t.is_eligible_in(act));
+            prop_assert!(t.is_compatible_with_language(lang));
+        }
+        for h in &hazards {
+            prop_assert!(h.is_eligible_in(act));
         }
     }
 

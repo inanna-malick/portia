@@ -44,11 +44,11 @@ pub use roguelite_deck::{
     arb_act_eval_tree, arb_act_eval_tree_on_world, arb_actor_traits_for_session,
     arb_encounter_forest_for_world,
     arb_encounter_rose_tree, arb_encounter_session, arb_eval_encounter, arb_eval_language,
-    arb_floor_relics_for_act,
-    arb_modifiers_for_act, arb_nursery_act, arb_persona_card,
+    arb_floor_relics_for_act, arb_floor_relics_for_topology,
+    arb_nursery_act, arb_persona_card,
     arb_schema_archetype, arb_session_envelope, arb_turn_hazards,
     arb_world_spec_for_act, arb_world_spec_for_band, arb_xhard_flavor, draw_strategy,
-    eval_archetype_base_offsets, roll_actor_traits, roll_modifiers_for_act, roll_turn_hazards,
+    eval_archetype_base_offsets, roll_actor_traits, roll_turn_hazards,
     sample_schema_archetype, seeded_test_runner, stratified_archetype_schedule,
     stratified_calibration_act_schedule, world_spec_for_act, ActorChannelCard, DiagnosticReadStyle,
     EncounterSessionSpec, EvalEncounterSpec, FloorRelic, ModifierCard,
@@ -56,7 +56,7 @@ pub use roguelite_deck::{
     TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
 };
 pub use schema::{
-    qi, sql_ident, sql_str, AuditTrailSchema, JunctionLink, JunctionSchema, WorldCatalog, TableBlueprint, ViewBlueprint, ChildTableSchema, DistractorTableSchema, NullableRealColumns,
+    qi, sql_ident, sql_str, AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, WorldCatalog, TableBlueprint, ViewBlueprint, ChildTableSchema, DistractorTableSchema, NullableRealColumns,
     PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld, ProceduralWorldSpec,
     QuotedKeywordExtraColumns, QuotingStyle, RelationalTopology, SeededPrimaryRow, StarChainSchema,
     DEFAULT_DRIVER_MAX_WRITE_ROWS, MAX_PROCEDURAL_COLUMNS, MAX_PROCEDURAL_DECOYS,

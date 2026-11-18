@@ -22,7 +22,7 @@ pub use self::bank_io::{
     verify_scenario_bank_sqlite_h0, NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3,
 };
 pub use self::forensics::{
-    head_tail_preview, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
+    head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
     MidTurnAbortDiagnostic, MAX_ABORT_PREVIEW_CHARS,
 };
 pub use self::luna_rewriter::{
@@ -37,7 +37,9 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
-use portia_nursery::procedural_sql::ScenarioOutcomeStatus;
+use portia_nursery::procedural_sql::{
+    NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype, XHardFlavor,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -115,12 +117,56 @@ impl Default for ProceduralTreeRunConfig {
     }
 }
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum LineageContinuity { Unbroken, CheckpointRescued, BrokenAncestor }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageContinuity {
+    Unbroken,
+    CheckpointRescued,
+    BrokenAncestor,
+}
 impl LineageContinuity {
-    fn from_entry(checkpoint:bool,unbroken:bool)->Self {if checkpoint {Self::CheckpointRescued} else if unbroken {Self::Unbroken} else {Self::BrokenAncestor}}
-    pub fn unbroken(self)->bool {self==Self::Unbroken}
+    fn from_entry(checkpoint: bool, unbroken: bool) -> Self {
+        if checkpoint {
+            Self::CheckpointRescued
+        } else if unbroken {
+            Self::Unbroken
+        } else {
+            Self::BrokenAncestor
+        }
+    }
+    pub fn unbroken(self) -> bool {
+        self == Self::Unbroken
+    }
+}
+
+/// Top-level 3-Act Roguelite curriculum tier (`early_game`, `main_game`, `xhard`) for report buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NurseryActTier {
+    EarlyGame,
+    MainGame,
+    XHard,
+}
+
+impl From<NurseryAct> for NurseryActTier {
+    fn from(act: NurseryAct) -> Self {
+        match act {
+            NurseryAct::EarlyGame => Self::EarlyGame,
+            NurseryAct::MainGame => Self::MainGame,
+            NurseryAct::XHard(_) => Self::XHard,
+        }
+    }
+}
+
+impl NurseryActTier {
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::EarlyGame => "Early Game (`early_game`)",
+            Self::MainGame => "Main Game (`main_game`)",
+            Self::XHard => "X-Hard (`xhard`)",
+        }
+    }
 }
 
 /// Pass/total, three-tier (`Perfect` vs. `Cleared` vs. `Failed`), and unbroken-run survival
@@ -240,6 +286,55 @@ pub enum ReportSchemaVersion {
     V3,
 }
 
+/// Shared 8-bucket accumulator used identically by live sweeps (`scheduler.rs`) and offline regrading (`regrade/`).
+#[derive(Default)]
+pub(super) struct StratifiedBucketAccumulator {
+    pub(super) overall: BucketStats,
+    pub(super) by_act: BTreeMap<NurseryActTier, BucketStats>,
+    pub(super) by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
+    pub(super) by_archetype: BTreeMap<SchemaArchetype, BucketStats>,
+    pub(super) by_schema_trait: BTreeMap<String, BucketStats>,
+    pub(super) by_task_kind: BTreeMap<String, BucketStats>,
+    pub(super) by_language: BTreeMap<ScenarioLanguage, BucketStats>,
+    pub(super) by_depth: BTreeMap<usize, BucketStats>,
+}
+
+impl StratifiedBucketAccumulator {
+    pub(super) fn record(&mut self, rec: &ScenarioNodeReceipt) {
+        self.overall.record_verdict(&rec.verdict, rec.lineage);
+        self.by_act
+            .entry(NurseryActTier::from(rec.act))
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+        if let NurseryAct::XHard(flavor) = rec.act {
+            self.by_act_flavor
+                .entry(flavor)
+                .or_default()
+                .record_verdict(&rec.verdict, rec.lineage);
+        }
+        self.by_archetype
+            .entry(rec.schema_archetype)
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+        self.by_schema_trait
+            .entry(rec.schema_trait.clone())
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+        self.by_task_kind
+            .entry(rec.task_kind.slug())
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+        self.by_language
+            .entry(rec.language)
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+        self.by_depth
+            .entry(rec.depth)
+            .or_default()
+            .record_verdict(&rec.verdict, rec.lineage);
+    }
+}
+
 /// Aggregated JSON report emitted by `portia-lab nursery` on procedural SQL scenario-trees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
@@ -255,7 +350,7 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_band: Option<BiasedScaleBand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub act_filter: Option<String>,
+    pub act_filter: Option<NurseryActFilter>,
     pub seed: u64,
     pub jobs: usize,
     pub branch_factor: usize,
@@ -269,14 +364,14 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_scores: Option<StructuralScores>,
     #[serde(default)]
-    pub by_act: BTreeMap<String, BucketStats>,
+    pub by_act: BTreeMap<NurseryActTier, BucketStats>,
     #[serde(default)]
-    pub by_act_flavor: BTreeMap<String, BucketStats>,
+    pub by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
     #[serde(default)]
-    pub by_archetype: BTreeMap<String, BucketStats>,
+    pub by_archetype: BTreeMap<SchemaArchetype, BucketStats>,
     pub by_schema_trait: BTreeMap<String, BucketStats>,
     pub by_task_kind: BTreeMap<String, BucketStats>,
-    pub by_language: BTreeMap<String, BucketStats>,
+    pub by_language: BTreeMap<ScenarioLanguage, BucketStats>,
     pub by_depth: BTreeMap<usize, BucketStats>,
     pub episodes: Vec<ScenarioEpisodeTreeReceipt<N>>,
     pub retained_failures: Vec<F>,

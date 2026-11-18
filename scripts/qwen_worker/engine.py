@@ -21,6 +21,7 @@ from .checkpoint import (
     _resolve_hf_hub_cache_root,
     _resolve_hf_repo_cache,
     _resolve_startup_load_dtype,
+    _unwrap_language_model,
 )
 from .grammar import _grammar_to_lark, _is_unconstrained_grammar_spec, llguidance
 from .kv_slot import (
@@ -78,7 +79,8 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             auto_tokenizer_cls=AutoTokenizer,
             auto_model_cls=AutoModelForCausalLM,
         )
-        first_mlp = self.model.model.layers[0].mlp
+        decoder_layers = _unwrap_language_model(self.model).layers
+        first_mlp = decoder_layers[0].mlp
         self.base_intermediate_size = int(first_mlp.gate_proj.weight.shape[0])
         self.d_model = int(first_mlp.gate_proj.weight.shape[1])
         self.reserved_slots, self.extended_intermediate_size = 128, self.base_intermediate_size
@@ -103,7 +105,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 raw_bundle,
                 d_model=self.d_model,
                 base_m=self.base_intermediate_size,
-                num_layers=len(self.model.model.layers),
+                num_layers=len(decoder_layers),
             )
             self._load_and_widen_cartridge_bundle(raw_bundle)
 
@@ -144,26 +146,41 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slots[active_id] = slot
         return slot
 
-    def _read_model_rope_deltas(self) -> tuple[Any, Any] | None:
+    def _read_model_rope_deltas(self) -> tuple[Any, ...] | None:
         mdl = getattr(self, "model", None)
         inner = getattr(mdl, "model", None)
+        lm = _unwrap_language_model(mdl)
+        if lm is mdl or lm is inner:
+            lm = None
         has_outer = mdl is not None and hasattr(mdl, "rope_deltas")
         has_inner = inner is not None and hasattr(inner, "rope_deltas")
-        if not has_outer and not has_inner:
+        has_lm = lm is not None and hasattr(lm, "rope_deltas")
+        if not has_outer and not has_inner and not has_lm:
             return None
         return (
             getattr(mdl, "rope_deltas", None) if has_outer else None,
             getattr(inner, "rope_deltas", None) if has_inner else None,
+            getattr(lm, "rope_deltas", None) if has_lm else None,
         )
 
-    def _write_model_rope_deltas(self, pair: tuple[Any, Any] | None) -> None:
+    def _write_model_rope_deltas(self, triple: tuple[Any, ...] | None) -> None:
         mdl = getattr(self, "model", None)
         inner = getattr(mdl, "model", None)
-        outer_val, inner_val = pair if pair is not None else (None, None)
+        lm = _unwrap_language_model(mdl)
+        if lm is mdl or lm is inner:
+            lm = None
+        if triple is None:
+            outer_val, inner_val, lm_val = None, None, None
+        elif len(triple) == 2:
+            outer_val, inner_val, lm_val = triple[0], triple[1], None
+        else:
+            outer_val, inner_val, lm_val = triple[0], triple[1], triple[2]
         if mdl is not None and hasattr(mdl, "rope_deltas"):
             mdl.rope_deltas = outer_val
         if inner is not None and hasattr(inner, "rope_deltas"):
             inner.rope_deltas = inner_val
+        if lm is not None and hasattr(lm, "rope_deltas"):
+            lm.rope_deltas = lm_val
 
     def select_kv_slot(self, raw_slot: Any = None) -> str:
         slots, active_id = self._ensure_kv_slot_table()
@@ -389,7 +406,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             last_cap.clear()
         if not layers:
             return fn_call(), {}
-        model_layers = getattr(getattr(self.model, "model", None), "layers", None)
+        model_layers = getattr(_unwrap_language_model(self.model), "layers", None)
         if not model_layers:
             return fn_call(), {}
         captured: dict[str, dict[str, list[float]]] = {}

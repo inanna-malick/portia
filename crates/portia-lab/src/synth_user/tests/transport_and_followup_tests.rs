@@ -110,8 +110,8 @@ httpd.handle_request()
     let req1 = ChatCompletionRequest {
         model: String::new(),
         messages: vec![
-            ChatMessage::new("system", "Act as pair-programming partner."),
-            ChatMessage::new("user", "Generate opening prompt."),
+            ChatMessage::system("Act as pair-programming partner."),
+            ChatMessage::user("Generate opening prompt."),
         ],
         temperature: Some(0.25),
         max_completion_tokens: 128,
@@ -150,43 +150,36 @@ httpd.handle_request()
 
 #[test]
 fn multi_wave_followup_preserves_worker_kv_and_coroner_parses_fenced_json_diagnosis() {
-    let world = portia_nursery::procedural_sql::ProceduralSqlWorld::new(
-        portia_nursery::procedural_sql::stratified_world_spec(
-            portia_nursery::procedural_sql::WorldPartition::HeldOutEval,
-            1,
-            0x5174_0202,
-        ),
-    );
-    let tbl = world.primary_table.clone();
-    let tree = portia_nursery::procedural_sql::tree::build_calibration_fanout_on_world(
-        world.clone(),
-        0,
+    let coord = RustFixture::new(
+        ScenarioLanguage::English,
+        RustDomain::BgpNoc,
+        1,
         0x5174_0202,
-        "synth",
-        None,
     );
-    let coord = (&world, tree.nodes.first().unwrap());
-
-    let mut sql_env = world.open_session_driver(false, true, &[]).unwrap();
+    let fn_name = "bgp_noc_step_01";
+    let mut rust_env = LiveRustAstDailyDriver::from_rust_source(
+        "bgp_route_dampener",
+        "pub fn bgp_noc_step_01() -> u64 { 42 }\n",
+        None,
+    )
+    .unwrap();
     let transport = MockRecordingChatTransport::with_replies([
-        Ok("Check the primary operational table and report its current row count."),
-        Ok("Great — now re-read the row count to confirm nothing drifted."),
+        Ok("Inspect `bgp_route_dampener` and report its outline."),
+        Ok("Great — now read the first stub signature to confirm nothing drifted."),
     ]);
     let mut synth_user = OpenAiChatSynthUserEnv::new(transport, "gpt-5-mini");
 
-    let row_count = world.spec.haystack_row_count;
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let worker_log = tempfile::NamedTempFile::new().unwrap();
     let mock_py = format!(
         r####"import json, sys
 log_path = sys.argv[1]
 turns = [
-    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe catalog.\n", [1000, 198]), (2000, "SHOW TABLES;", [2000]), (198, "\n</sql>", [198, 522])],
-    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Describe primary.\n", [1000, 198]), (2000, 'DESCRIBE "{tbl}";', [2000]), (198, "\n</sql>", [198, 522])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Count rows.\n", [1001, 198]), (2001, 'SELECT COUNT(*) FROM "{tbl}";', [2001]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 count.\n", [1002, 198]), (2002, '{{"rows":[{{"COUNT(*)":{row_count}}}],"summary":"Count verified."}}', [2002]), (198, "\n</result>", [198, 523])],
-    [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read count in Wave 1.\n", [1003, 198]), (2003, 'SELECT COUNT(*) FROM "{tbl}";', [2003]), (198, "\n</sql>", [198, 522])],
-    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 count.\n", [1004, 198]), (2004, '{{"rows":[{{"COUNT(*)":{row_count}}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
+    [(5140, " PROBE", [5140]), (60, "]", [60]), (1000, "Probe outline.\n", [1000, 198]), (2000, "inspect rust ast outline", [2000]), (198, "\n</sql>", [198, 522])],
+    [(18104, " READ", [18104]), (60, "]", [60]), (1001, "Read stub.\n", [1001, 198]), (2001, "fn {fn_name}", [2001]), (198, "\n</sql>", [198, 522])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1002, "Return Wave 0 outline.\n", [1002, 198]), (2002, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Outline verified."}}', [2002]), (198, "\n</result>", [198, 523])],
+    [(18104, " READ", [18104]), (60, "]", [60]), (1003, "Re-read stub in Wave 1.\n", [1003, 198]), (2003, "fn {fn_name}", [2003]), (198, "\n</sql>", [198, 522])],
+    [(27604, " RESULT", [27604]), (60, "]", [60]), (1004, "Confirm Wave 1 stub.\n", [1004, 198]), (2004, '{{"rows":[{{"fn":"{fn_name}"}}],"summary":"Still verified."}}', [2004]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = 0
 tok_idx = 0
@@ -220,7 +213,7 @@ with open(log_path, "w", encoding="utf-8") as lf:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
     let receipt = run_synth_user_epistemic_episode_with_followups(
-        &mut sql_env,
+        &mut rust_env,
         &mut synth_user,
         &mut worker,
         &coord,
@@ -231,10 +224,10 @@ with open(log_path, "w", encoding="utf-8") as lf:
     .expect("2-wave stateful episode should succeed");
 
     assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
-    assert_eq!(receipt.events.len(), 6);
+    assert_eq!(receipt.events.len(), 5);
     assert_eq!(receipt.events[0].mode, Mode::Probe);
     assert_eq!(receipt.followup_prompts.len(), 1);
-    assert_eq!(receipt.followup_event_start_indices, vec![4]);
+    assert_eq!(receipt.followup_event_start_indices, vec![3]);
 
     let logged_ops: Vec<serde_json::Value> = std::fs::read_to_string(worker_log.path())
         .unwrap()

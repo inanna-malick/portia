@@ -29,6 +29,32 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Backing storage and operator-reply provenance for a [`LiveRustAstDailyDriver`] session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceSource {
+    /// Cleanroom nursery specification held purely in memory.
+    InMemorySpec,
+    /// Cleanroom nursery specification mirrored to an on-disk `.rs` file on `Mode::Write` / `OctoMerge`.
+    SyncedSpecFile(PathBuf),
+    /// Existing live workspace `.rs` file opened from disk (`Mode::Ask` returns operator text verbatim).
+    LiveWorkspaceFile(PathBuf),
+}
+
+impl WorkspaceSource {
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::InMemorySpec => None,
+            Self::SyncedSpecFile(path) | Self::LiveWorkspaceFile(path) => Some(path.as_path()),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_live_workspace_file(&self) -> bool {
+        matches!(self, Self::LiveWorkspaceFile(_))
+    }
+}
+
 /// Parse a [`RustDomain`] from a flexible CLI token (`bgp`, `alpine`, `orbital`, `solaris`, etc.).
 pub fn parse_domain_flexible(raw: &str) -> Result<RustDomain> {
     let low = raw.trim().to_ascii_lowercase();
@@ -60,8 +86,7 @@ pub fn parse_scenario_language_flexible(raw: &str) -> Result<ScenarioLanguage> {
 /// hylomorphic coding episodes over real `tree-sitter-rust` CSTs and `syn` ASTs.
 pub struct LiveRustAstDailyDriver {
     pub(super) session: UnifiedRustAstScenarioSession,
-    pub(super) file_path: Option<PathBuf>,
-    pub(super) is_live_workspace_file: bool,
+    pub(super) workspace_source: WorkspaceSource,
     pub(super) verify_rustc_on_result: bool,
     pub(super) event_counter: u64,
     pub(super) ast_version: u64,
@@ -83,8 +108,7 @@ impl LiveRustAstDailyDriver {
         let session = UnifiedRustAstScenarioSession::new(spec)?;
         Ok(Self {
             session,
-            file_path: None,
-            is_live_workspace_file: false,
+            workspace_source: WorkspaceSource::InMemorySpec,
             verify_rustc_on_result: false,
             event_counter: 0,
             ast_version: 0,
@@ -157,8 +181,10 @@ impl LiveRustAstDailyDriver {
             has_contrived_decoy_functions: false,
         };
         let mut drv = Self::from_spec(spec)?;
-        drv.is_live_workspace_file = file_path.is_some();
-        drv.file_path = file_path;
+        drv.workspace_source = match file_path {
+            Some(path) => WorkspaceSource::LiveWorkspaceFile(path),
+            None => WorkspaceSource::InMemorySpec,
+        };
         Ok(drv)
     }
 
@@ -176,15 +202,26 @@ impl LiveRustAstDailyDriver {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("live_rust_module");
-        let mut drv = Self::from_rust_source(module_name, &source, Some(p.to_path_buf()))?;
-        drv.is_live_workspace_file = true;
-        Ok(drv)
+        Self::from_rust_source(module_name, &source, Some(p.to_path_buf()))
+    }
+
+    /// Attach a cleanroom spec session to an on-disk `.rs` mirror path.
+    #[must_use]
+    pub fn with_synced_spec_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.workspace_source = WorkspaceSource::SyncedSpecFile(path.into());
+        self
+    }
+
+    /// Backing [`WorkspaceSource`] for this driver.
+    #[must_use]
+    pub const fn workspace_source(&self) -> &WorkspaceSource {
+        &self.workspace_source
     }
 
     /// Whether this driver is attached to a live workspace `.rs` file (`true` on `open` /
     /// `open_rust_file`, `false` on cleanroom nursery `from_spec`).
     pub const fn is_live_workspace_file(&self) -> bool {
-        self.is_live_workspace_file
+        self.workspace_source.is_live_workspace_file()
     }
 
     /// Enable or disable running `rustc --crate-type lib --edition 2021` on `Mode::Result`.

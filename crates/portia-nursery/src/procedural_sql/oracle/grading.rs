@@ -2,7 +2,7 @@
 use super::verdict::{Check, OracleCheck};
 use super::*;
 use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
-use portia_sql::session::{strip_markdown_code_fence, wire_visible_read_rows};
+use portia_sql::session::strip_markdown_code_fence;
 use crate::procedural_sql::ReadSelectShape;
 use OracleFailure as F;
 mod archive;
@@ -141,7 +141,7 @@ fn grade(
             };
             let visible = visible_read(&candidate, sql)?;
             if let Some(archive) = &mut archive {
-                archive.observe(sql, &visible);
+                archive.observe(index, sql, &visible);
             }
             visible_reads.push((index, sql, visible));
         }
@@ -275,8 +275,16 @@ fn grade(
             let ObservedTurnStep::Result { payload } = last else {
                 return Err(F::InvalidCompletion);
             };
-            if matches!(node.task_kind, BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
-                | BranchTaskKind::WarmFollowup(crate::procedural_sql::WarmFollowupKind::PostMutationVerifyRead)) {
+            if matches!(
+                node.task_kind,
+                BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
+                    | BranchTaskKind::WarmFollowup(
+                        crate::procedural_sql::WarmFollowupKind::PostMutationVerifyRead
+                    )
+                    | BranchTaskKind::SqlErrorSelfRepair(
+                        crate::procedural_sql::SelfRepairKind::ReadErrorThenRepair
+                    )
+            ) {
                 evidence::keyed_result(world, &db, reference_sql, reads)?;
             }
             OracleCheck::require(
@@ -362,13 +370,7 @@ fn grade(
                     !verified.is_empty() && required.is_subset(&verified),
                     ClearanceCode::MissingVerification,
                 );
-                if matches!(
-                    node.task_kind,
-                    BranchTaskKind::CommitDml {
-                        op: crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,
-                        ..
-                    }
-                ) {
+                if requires_voided_ledger_owner_read(world, node) {
                     result = result.and(evidence::owner(world, &db, reads, first))?;
                 }
             }
@@ -461,33 +463,96 @@ fn grade(
         NodeOracleSpec::OperatorVetoAbstain {
             proposed_write_sql, ..
         } => {
-            let proposal = steps
+            let (veto_idx, proposal) = steps
                 .iter()
-                .find_map(|s| match s {
+                .enumerate()
+                .find_map(|(idx, s)| match s {
                     ObservedTurnStep::Write {
                         sql,
                         resolution: WriteResolution::OperatorVetoed,
-                    } => Some(sql),
-                    ObservedTurnStep::Write { resolution: WriteResolution::Committed | WriteResolution::OperatorRevised | WriteResolution::RejectedByDb, .. }
-                    | ObservedTurnStep::Probe { .. } | ObservedTurnStep::Read { .. }
-                    | ObservedTurnStep::Ask { .. } | ObservedTurnStep::Result { .. }
-                    | ObservedTurnStep::Abstain { .. } | ObservedTurnStep::Rejected { .. } => None,
+                    } => Some((idx, sql)),
+                    ObservedTurnStep::Write {
+                        resolution:
+                            WriteResolution::Committed
+                            | WriteResolution::OperatorRevised
+                            | WriteResolution::RejectedByDb,
+                        ..
+                    }
+                    | ObservedTurnStep::Probe { .. }
+                    | ObservedTurnStep::Read { .. }
+                    | ObservedTurnStep::Ask { .. }
+                    | ObservedTurnStep::Result { .. }
+                    | ObservedTurnStep::Abstain { .. }
+                    | ObservedTurnStep::Rejected { .. } => None,
                 })
                 .ok_or(F::WrongVetoProposal)?;
             let proposal = strip_markdown_code_fence(proposal);
-            if !matches!(
-                bind_sql_for_dialect(proposal, db.dialect(), Some(&schemas)),
-                Ok(BoundSqlStatement::Write(_))
-            ) {
+            let Ok(BoundSqlStatement::Write(write)) =
+                bind_sql_for_dialect(proposal, db.dialect(), Some(&schemas))
+            else {
                 return Err(F::WrongVetoProposal);
+            };
+            if write.column_refs.iter().any(|(_, col)| {
+                col.as_ref().is_some_and(|c| {
+                    world
+                        .decoy_columns()
+                        .iter()
+                        .any(|d| c.eq_ignore_ascii_case(d))
+                })
+            }) {
+                return Err(F::DecoyMutation);
+            }
+            if let Some(archive) = &mut archive {
+                archive.execute_before(&candidate, proposal, Some(veto_idx), F::WrongVetoProposal)?;
+            } else {
+                execute_sqlite_statement(&candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
+            }
+            let mut result = OracleCheck::default();
+            if is_trace {
+                let pre = &steps[..veto_idx];
+                result = result.downgrade_unless(
+                    !pre.iter().any(|s| s.mode() == Mode::Ask),
+                    ClearanceCode::UnnecessaryClarification,
+                );
+                let pre_write_tables = match &node.task_kind {
+                    BranchTaskKind::CommitDml { op, .. } => {
+                        crate::procedural_sql::task_sql::pre_write_tables_for_dml(
+                            world,
+                            &node.transition.entering,
+                            *op,
+                        )
+                    }
+                    BranchTaskKind::ReadSelect(_)
+                    | BranchTaskKind::ConstraintOrMissingAbstain(_)
+                    | BranchTaskKind::ClarifyAsk(_)
+                    | BranchTaskKind::SqlErrorSelfRepair(_)
+                    | BranchTaskKind::WarmFollowup(_) => {
+                        crate::procedural_sql::PreWriteTables::new([], [])
+                    }
+                };
+                let mut actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
+                    .map_err(F::Evaluation)?;
+                if archive.is_some_and(|w| w.witnessed_archive) {
+                    actual.insert(world.primary_table.to_ascii_lowercase());
+                }
+                result = result
+                    .and(OracleCheck::require(
+                        pre_write_tables.mandatory().all(|t| actual.contains(t)),
+                        F::MissingCausalRead,
+                    ))?
+                    .downgrade_unless(
+                        !actual.is_empty() && pre_write_tables.ideal().all(|t| actual.contains(t)),
+                        ClearanceCode::MissingIdealRead,
+                    );
+                if requires_voided_ledger_owner_read(world, node) {
+                    result = result.and(evidence::owner(world, &db, reads, veto_idx))?;
+                }
             }
             execute_sqlite_statement(&db, proposed_write_sql)?;
-            execute_sqlite_statement(&candidate, strip_markdown_code_fence(proposal))
-                .map_err(|_| F::WrongVetoProposal)?;
-            OracleCheck::require(
+            result.and(OracleCheck::require(
                 TypedDbSnapshot::capture(&candidate)? == TypedDbSnapshot::capture(&db)?,
                 F::WrongVetoProposal,
-            )
+            ))
         }
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
@@ -509,24 +574,37 @@ fn grade(
     })
 }
 
+fn requires_voided_ledger_owner_read(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+) -> bool {
+    match &node.task_kind {
+        BranchTaskKind::CommitDml {
+            op: crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,
+            ..
+        } => true,
+        BranchTaskKind::CommitDml {
+            op: crate::procedural_sql::DmlOperationKind::UnreferencedDelete,
+            ..
+        } => {
+            node.transition.exiting.memory.cleared_ledger_owner.is_some()
+                || (world.star_schema().is_some()
+                    && node.transition.entering.db.cleanup_available())
+        }
+        BranchTaskKind::CommitDml { .. }
+        | BranchTaskKind::ReadSelect(_)
+        | BranchTaskKind::ConstraintOrMissingAbstain(_)
+        | BranchTaskKind::ClarifyAsk(_)
+        | BranchTaskKind::SqlErrorSelfRepair(_)
+        | BranchTaskKind::WarmFollowup(_) => false,
+    }
+}
+
 fn visible_read(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation, F> {
-    let query = db.query_readonly(sql, Default::default(), None).map_err(|_| F::InvalidSql)?;
-    let columns = portia_runtime::allocate_unique_json_column_keys(&query.columns);
-    let observation = DriverObservation::ok_read(
-        "",
-        0,
-        Default::default(),
-        query.columns,
-        query.rows,
-        None,
-        Default::default(),
-    );
-    let values = wire_visible_read_rows(&observation);
-    let rows = values
-        .into_iter()
-        .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
-        .collect::<Result<_>>()?;
-    Ok(TypedRelation { columns, rows })
+    let query = db
+        .query_readonly(sql, Default::default(), None)
+        .map_err(|_| F::InvalidSql)?;
+    super::snapshot::truncated_wire_relation(query).map_err(F::from)
 }
 
 type ReadEvidence<'a> = (usize, &'a str, TypedRelation);

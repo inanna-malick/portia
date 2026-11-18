@@ -5,7 +5,7 @@ use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
 use super::node_runner::{execute_single_scenario_node, NodeParentFrontier};
 use super::{
-    BucketStats, ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt,
+    ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt,
     ScenarioNodeReceipt,
 };
 use crate::worker_pool::{
@@ -373,57 +373,15 @@ pub fn run_procedural_nursery_tree_sweep(
     }
 
     let mut structural_scores = super::StructuralScores::default();
-    let mut overall = BucketStats::default();
-    let mut by_act: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_act_flavor: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_archetype: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_schema_trait: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_task_kind: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_language: BTreeMap<String, BucketStats> = BTreeMap::new();
-    let mut by_depth: BTreeMap<usize, BucketStats> = BTreeMap::new();
+    let mut buckets = super::StratifiedBucketAccumulator::default();
     let mut episodes = Vec::with_capacity(scheduled_trees.len());
 
     for (entry, node_receipts) in scheduled_trees.into_iter().zip(per_tree_receipts) {
         let tree = entry.tree;
         let mut ep_passed = 0usize;
         for rec in &node_receipts {
-            
             ep_passed += usize::from(rec.verdict.is_pass());
-            overall.record_verdict(&rec.verdict, rec.lineage);
-            {
-                by_act
-                    .entry(rec.act.top_tier_slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            {
-                by_act_flavor
-                    .entry(rec.act.slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            {
-                by_archetype
-                    .entry(rec.schema_archetype.slug().into())
-                    .or_default()
-                    .record_verdict(&rec.verdict, rec.lineage);
-            }
-            by_schema_trait
-                .entry(rec.schema_trait.clone())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_task_kind
-                .entry(rec.task_kind.slug())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_language
-                .entry(rec.language.iso_code().into())
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
-            by_depth
-                .entry(rec.depth)
-                .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
+            buckets.record(rec);
         }
         structural_scores.record(&tree, &node_receipts);
         let explored = node_receipts.len();
@@ -467,7 +425,7 @@ pub fn run_procedural_nursery_tree_sweep(
         cartridge_sha256,
         rewriter_model: report_rewriter_model,
         scale_band: config.scale_band,
-        act_filter: config.act_filter.map(|a| a.as_cli_slug().to_string()),
+        act_filter: config.act_filter,
         seed: config.seed,
         jobs,
         branch_factor: config.branch_factor.clamp(1, 4),
@@ -476,15 +434,15 @@ pub fn run_procedural_nursery_tree_sweep(
         self_check: config.self_check,
         elapsed_sec: started.elapsed().as_secs(),
         total_episodes: episodes.len(),
-        overall,
+        overall: buckets.overall,
         structural_scores: Some(structural_scores),
-        by_act,
-        by_act_flavor,
-        by_archetype,
-        by_schema_trait,
-        by_task_kind,
-        by_language,
-        by_depth,
+        by_act: buckets.by_act,
+        by_act_flavor: buckets.by_act_flavor,
+        by_archetype: buckets.by_archetype,
+        by_schema_trait: buckets.by_schema_trait,
+        by_task_kind: buckets.by_task_kind,
+        by_language: buckets.by_language,
+        by_depth: buckets.by_depth,
         episodes,
         retained_failures,
         coroner_diagnoses,

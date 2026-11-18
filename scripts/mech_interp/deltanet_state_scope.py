@@ -3,7 +3,7 @@
 Cartography, Adjoint Source-Token Attribution, & 3:1 `DeltaNet <-> Full-GQA` Seam Analyzer.
 ===========================================================================================
 
-Implements Sister 1B's mechanistic cartography suite for `Qwen/Qwen3.5-0.8B`'s 3:1 hybrid
+Implements the mechanistic cartography suite for `Qwen3.5`'s 3:1 hybrid
 architecture (`18` `Gated-DeltaNet` linear-attention layers + `6` `Full-GQA` softmax pointer
 layers `L03, L07, L11, L15, L19, L23`):
 
@@ -56,6 +56,7 @@ from .model_hooks import (
     _get_layers,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
+    _unwrap_language_model,
 )
 
 
@@ -151,7 +152,9 @@ class DeltaNetStateScope:
         self.model_name = model_name
         self.layers = _get_layers(model)
         self.n_layers = len(self.layers)
-        self.d_model = int(model.config.hidden_size)
+        lm = _unwrap_language_model(model)
+        lm_cfg = getattr(lm, "config", None) or getattr(getattr(model, "config", None), "text_config", None) or model.config
+        self.d_model = int(lm_cfg.hidden_size)
         self.device = next(model.parameters()).device
 
         self.deltanet_layers: List[int] = []
@@ -165,7 +168,7 @@ class DeltaNetStateScope:
                 self.full_gqa_layers.append(idx)
                 self.layer_types.append("Full-GQA")
 
-        self.final_norm_mod = getattr(model.model, "norm", None) or getattr(
+        self.final_norm_mod = getattr(lm, "norm", None) or getattr(
             model, "norm", None
         )
         self.w_u, self.gamma_final = _get_unembedding_and_final_norm(model)
@@ -181,7 +184,7 @@ class DeltaNetStateScope:
         self.newline_tok_id = int(nl_ids[-1]) if nl_ids else 198
 
         # Precompute exact SVD(W_U_eff) Cancedda dark subspace (Omega_dark = ker W_U tail)
-        # and surface lexical punctuation/closure span for Stud #78 KV Coat-Hook tomography
+        # and surface lexical punctuation/closure span for KV Coat-Hook tomography
         with torch.no_grad():
             wu_f = self.w_u_eff.float()  # [V, 1024]
             gram_wu = wu_f.T @ wu_f      # [1024, 1024]
@@ -804,8 +807,8 @@ class DeltaNetStateScope:
         dh_l19_h04 = (w_o_h4 @ gated_v_h4).detach()
 
         # =====================================================================
-        # Stud #78 KV Coat-Hook Extraction across all 6 Full-GQA Layers
-        # (L03, L07, L11, L15, L19, L23) on '\n' (t) and prior 'Wait' tokens
+        # KV Coat-Hook Extraction across Full-GQA Layers
+        # on '\n' (t) and prior 'Wait' tokens
         # =====================================================================
         coat_hook_by_layer: Dict[int, Dict[str, Any]] = {}
         for l_gqa in self.full_gqa_layers:
@@ -971,13 +974,13 @@ class DeltaNetStateScope:
              flushing `L21.DH05 / L22.DH08`.
           7. `hybrid_seam_synergy`: Combined `DeltaNet` State Surgery (`L16.DH02/14/04` +
              `L21.DH05/L22.DH08` damp + `2.5x L22.DH13`) + `1.5x GQA L19.H04` + `L16.c0998` damp.
-          8. `coathook_l23_anxiety_proj_only`: Stud #78 surgical rank-1 projection of the RLVR
+          8. `coathook_l23_anxiety_proj_only`: Surgical rank-1 projection of the RLVR
              newline-anxiety tag on `L23.H05/06/07 (KV1)` and `L23.H02 (KV0)` (`\n` KV coat-hook
              reader) orthogonalized against the genuine algebraic error vector `d_err` and
              preserving 100% of `Omega_dark = ker W_U`.
-          9. `transplant_deltanet_plus_l23_coathook`: Complete Wave 1B Build/Transplant combining
+          9. `transplant_deltanet_plus_l23_coathook`: Combined DeltaNet + L23 intervention combining
              (a) `Gated-DeltaNet` State Surgery (`L16.DH02/04/14` + `L21.DH05/L22.DH08` damp +
-             `2.5x L22.DH13`) + `1.5x GQA L19.H04` + (b) Stud #78 `L23` KV Coat-Hook Surgical
+             `2.5x L22.DH13`) + `1.5x GQA L19.H04` + (b) `L23` KV Coat-Hook Surgical
              Projection (`preserving Omega_dark & genuine error catch`)!
         """
         enc = self.tokenizer(
@@ -1246,7 +1249,7 @@ class DeltaNetStateScope:
 
 
 # =============================================================================
-# HIGH-RESOLUTION MULTI-PANEL `.png` RENDERERS FOR WAVE 1B
+# HIGH-RESOLUTION MULTI-PANEL `.png` RENDERERS
 # =============================================================================
 
 
@@ -1463,12 +1466,12 @@ def render_deltanet_state_dynamics_figure(
     ax_c_twin.grid(False)
 
     # Mark where Full-GQA layers sit between DeltaNet triplets
-    for gqa_after_idx in [2.5, 5.5, 8.5, 11.5, 14.5]:
+    for gqa_after_idx in [idx - 0.5 for idx in range(3, len(deltanet_layers), 3)]:
         ax_c.axvline(gqa_after_idx, color="#6c757d", linestyle="-.", linewidth=1.0, alpha=0.6)
 
     ax_c.set_xticks(dn_x)
     ax_c.set_xticklabels([f"L{l:02d}" for l in deltanet_layers], fontsize=7.8)
-    ax_c.set_xlabel("Gated-DeltaNet Layer Index (Vertical Dash-Dot = Intervening Full-GQA Layers L03, L07, L11, L15, L19)")
+    ax_c.set_xlabel("Gated-DeltaNet Layer Index (Vertical Dash-Dot = Intervening Full-GQA Layers)")
     ax_c.set_ylabel("Participation-Ratio Effective Rank r_eff(S_{l,h}(t*)) in [1, 128]")
     ax_c.set_title(
         "C. Recurrent Fast-Weight Matrix S_l(t*) Effective Rank & Frobenius Norm Across 3 Regimes\n"
@@ -1526,7 +1529,7 @@ def render_deltanet_state_dynamics_figure(
     ax_d.tick_params(axis="y", rotation=0, labelsize=7.8)
 
     fig.suptitle(
-        "Wave 1B -- Gated-DeltaNet Recurrent Memory S_l(t) Dynamics, 3-Part State Decomposition, & Adjoint Source Attribution (Qwen3.5-0.8B)",
+        "Gated-DeltaNet Recurrent Memory S_l(t) Dynamics, 3-Part State Decomposition, & Adjoint Source Attribution",
         fontsize=13.2,
         fontweight="bold",
         y=0.985,
@@ -1586,12 +1589,13 @@ def render_deltanet_vs_gqa_handoff_figure(
     ax_c, ax_d = axes[1, 0], axes[1, 1]
 
     # -------------------------------------------------------------------------
-    # PANEL A: 24-Layer 3:1 Hybrid Seam Cumulative Margin & Sublayer Handoff
+    # PANEL A: 3:1 Hybrid Seam Cumulative Margin & Sublayer Handoff
     # -------------------------------------------------------------------------
-    layers_24 = np.arange(24)
     loop_prof = seam_profiles_by_regime["limit_cycle"]
     repair_prof = seam_profiles_by_regime["genuine_repair"]
     flow_prof = seam_profiles_by_regime["clean_flow"]
+    n_layers = len(loop_prof)
+    layers_x = np.arange(n_layers)
 
     loop_cum = [float(r["cumulative_dla_margin"]) for r in loop_prof]
     repair_cum = [float(r["cumulative_dla_margin"]) for r in repair_prof]
@@ -1599,12 +1603,19 @@ def render_deltanet_vs_gqa_handoff_figure(
     loop_attn = [float(r["attn_dla"]) for r in loop_prof]
     loop_mlp = [float(r["mlp_dla"]) for r in loop_prof]
 
-    # Highlight the 6 Full-GQA layers with vertical shaded bands
-    for gqa_l in [3, 7, 11, 15, 19, 23]:
+    gqa_layers = [
+        int(r.get("layer", idx))
+        for idx, r in enumerate(loop_prof)
+        if r.get("layer_type") == "Full-GQA"
+    ] or [l for l in range(3, n_layers, 4)]
+    gqa_set = set(gqa_layers)
+
+    # Highlight Full-GQA layers with vertical shaded bands
+    for gqa_l in gqa_layers:
         ax_a.axvspan(gqa_l - 0.42, gqa_l + 0.42, color="#ffe8cc", alpha=0.65, zorder=0)
 
     ax_a.bar(
-        layers_24 - 0.18,
+        layers_x - 0.18,
         loop_attn,
         width=0.35,
         color="#e6550d",
@@ -1612,7 +1623,7 @@ def render_deltanet_vs_gqa_handoff_figure(
         label="Limit-Cycle Sublayer Attn DLA (DeltaNet / Full-GQA)",
     )
     ax_a.bar(
-        layers_24 + 0.18,
+        layers_x + 0.18,
         loop_mlp,
         width=0.35,
         color="#756bb1",
@@ -1620,7 +1631,7 @@ def render_deltanet_vs_gqa_handoff_figure(
         label="Limit-Cycle Sublayer SwiGLU MLP DLA",
     )
     ax_a.plot(
-        layers_24,
+        layers_x,
         loop_cum,
         marker="o",
         linewidth=2.5,
@@ -1628,7 +1639,7 @@ def render_deltanet_vs_gqa_handoff_figure(
         label="Cumulative Margin: Post-Convergence Limit Cycle",
     )
     ax_a.plot(
-        layers_24,
+        layers_x,
         repair_cum,
         marker="s",
         linewidth=2.2,
@@ -1637,7 +1648,7 @@ def render_deltanet_vs_gqa_handoff_figure(
         label="Cumulative Margin: Genuine Error Repair (Post-Fix)",
     )
     ax_a.plot(
-        layers_24,
+        layers_x,
         flow_cum,
         marker="^",
         linewidth=2.2,
@@ -1645,12 +1656,14 @@ def render_deltanet_vs_gqa_handoff_figure(
         label="Cumulative Margin: Clean Flow",
     )
     ax_a.axhline(0.0, color="#212529", linewidth=1.1)
-    ax_a.set_xticks(layers_24)
+    ax_a.set_xticks(layers_x)
     ax_a.set_xticklabels(
-        [f"L{l:02d}{'*' if l in (3,7,11,15,19,23) else ''}" for l in layers_24],
+        [f"L{l:02d}{'*' if l in gqa_set else ''}" for l in layers_x],
         fontsize=7.5,
     )
-    ax_a.set_xlabel("Decoder Layer L00..L23 (Shaded/Starred L03*, L07*, L11*, L15*, L19*, L23* = Full-GQA Pointer Layers)")
+    ax_a.set_xlabel(
+        f"Decoder Layer L00..L{max(0, n_layers - 1):02d} (Shaded/Starred = Full-GQA Pointer Layers)"
+    )
     ax_a.set_ylabel("Logit Margin Toward 'Wait' - '</think>'")
     ax_a.set_title(
         "A. 3:1 Hybrid Seam Trajectory Across Clean Flow, Genuine Error Repair, & Limit Cycle\n"
@@ -1719,9 +1732,9 @@ def render_deltanet_vs_gqa_handoff_figure(
         ("boost_l22_dh13_brake_2.5x", "5. Boost Anti-Loop DN Brake (2.5x L22.DH13)"),
         ("combined_deltanet_only", "6. Combined Pure-DeltaNet Surgery (3+4+5)"),
         ("boost_gqa_l19_h04_only_1.5x", "7. Boost GQA L19.H04 Only (1.5x)"),
-        ("coathook_l23_anxiety_proj_only", "8. Stud #78 L23 Coat-Hook Anxiety Proj (Omega_dark kept)"),
+        ("coathook_l23_anxiety_proj_only", "8. L23 Coat-Hook Anxiety Proj (Omega_dark kept)"),
         ("hybrid_seam_synergy", "9. Hybrid Seam Synergy (DN + GQA L19.H04 + c0998)"),
-        ("transplant_deltanet_plus_l23_coathook", "10. Full DN + L19.H04 + Stud #78 L23 Coat-Hook Transplant"),
+        ("transplant_deltanet_plus_l23_coathook", "10. Full DN + L19.H04 + L23 Coat-Hook Transplant"),
     ]
     order_d = [(k, lbl) for k, lbl in base_order_d if k in causal_intervention_summary]
     y_d = np.arange(len(order_d))[::-1]
@@ -1738,7 +1751,7 @@ def render_deltanet_vs_gqa_handoff_figure(
     ax_d.set_yticklabels([lbl for _, lbl in order_d], fontsize=7.2, fontweight="bold")
     ax_d.set_xlabel("Mean Logit Margin: logit('Wait') - logit('</think>') Across MATH Suite")
     ax_d.set_title(
-        "D. Causal DeltaNet Gate, Hybrid Seam, & Stud #78 L23 Coat-Hook Transplant Across 3 Regimes\n"
+        "D. Causal DeltaNet Gate, Hybrid Seam, & L23 Coat-Hook Transplant Across 3 Regimes\n"
         "Suppresses Limit Cycles While Preserving Omega_dark = ker W_U & 100% Genuine Error Catch!",
         fontweight="bold",
     )
@@ -1758,7 +1771,7 @@ def render_deltanet_vs_gqa_handoff_figure(
     ax_d.legend(loc="lower right", fontsize=7.2, frameon=True)
 
     fig.suptitle(
-        "Wave 1B -- 3:1 Gated-DeltaNet <-> Full-GQA Seam Cohomology & Causal Recurrent State Interventions (Qwen3.5-0.8B)",
+        "3:1 Gated-DeltaNet <-> Full-GQA Seam Cohomology & Causal Recurrent State Interventions",
         fontsize=13.2,
         fontweight="bold",
         y=0.985,

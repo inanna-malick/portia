@@ -1,5 +1,4 @@
-//! 7-dimensional Roguelite stress vector, dimension band specs, and empirical BPE token estimation.
+//! 7-dimensional Roguelite stress vector and dimension band specifications.
 
-pub mod bpe_counter;
 pub mod dimensions;
 pub mod stress_vector;

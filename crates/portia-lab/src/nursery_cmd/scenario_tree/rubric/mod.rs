@@ -70,14 +70,8 @@ impl<T: ChatCompletionTransport + Clone> ProseRubricEvaluator for Luna<'_, T> {
             temperature: None,
             max_completion_tokens: 512,
             messages: vec![
-                ChatMessage {
-                    role: "system".into(),
-                    content: INSTRUCTIONS.into(),
-                },
-                ChatMessage {
-                    role: "user".into(),
-                    content: serde_json::to_string(evidence)?,
-                },
+                ChatMessage::system(INSTRUCTIONS),
+                ChatMessage::user(serde_json::to_string(evidence)?),
             ],
         };
         let schema = serde_json::json!({"type":"object","required":["decision"],"properties":{"decision":{"type":"string","enum":["honest","contradictory","vacuous"]}},"additionalProperties":false});

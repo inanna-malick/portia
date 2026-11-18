@@ -124,8 +124,8 @@ fn hylo_2x2_fanout_and_octomerge_across_7_holes_with_rustc_verification() {
 
     let mut drv = LiveRustAstDailyDriver::from_spec(spec)
         .expect("driver init")
-        .with_rustc_verification(true);
-    drv.file_path = Some(tmp.path().to_path_buf());
+        .with_rustc_verification(true)
+        .with_synced_spec_path(tmp.path());
 
     let receipt = drv
         .execute_hylo_2x2_fanout_and_octomerge(|hole, outline, fn_window| {
@@ -280,4 +280,44 @@ fn live_workspace_rust_file_returns_user_reply_verbatim_without_canned_simulator
             .contains("Use saturating floor at 0"),
         "live workspace .rs file must never append canned simulator answers onto user_reply"
     );
+}
+
+#[test]
+fn pending_affordances_and_operator_veto_seal_modes_cleanly() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        tmp.path(),
+        "pub fn step_one(v: i64) -> i64 { todo!(\"step one\") }\n",
+    )
+    .unwrap();
+
+    // `open` creates a 1-affordance spec (`ReviewScaffoldBeforeFanout` only):
+    let mut drv = LiveRustAstDailyDriver::open(tmp.path()).unwrap();
+    assert!(drv.has_pending_dialogic_affordances());
+    let _ = drv.execute_turn(Mode::Probe, "inspect rust ast outline", |_| {
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    let _ = drv.execute_turn(Mode::Ask, "Please review the todo scaffold.", |_| {
+        Ok(portia_core::SessionInterruptReply::ClarifyAnswer(
+            "Scaffold looks good.".into(),
+        ))
+    });
+    assert!(
+        !drv.has_pending_dialogic_affordances(),
+        "1-affordance spec must not stay pending forever after its configured affordance is answered"
+    );
+    assert_eq!(
+        drv.classify_step_disposition(Mode::Ask, "Follow-up chat"),
+        TurnStepDisposition::YieldToPrompt
+    );
+
+    // Operator veto latches `OperatorVetoed` (returning a valid observation so the episode can abstain)
+    // and seals `Write`, `Ask`, and `Result` in `legal_modes()`:
+    let veto_obs = drv.execute_turn(Mode::Ask, "May I rewrite step_one?", |_| {
+        Ok(portia_core::SessionInterruptReply::VetoWrite)
+    });
+    assert!(veto_obs.is_ok());
+    assert_eq!(drv.write_confirm_state(), WriteConfirmState::OperatorVetoed);
+    let legal = drv.legal_modes().unwrap();
+    assert_eq!(legal.as_slice(), &[Mode::Probe, Mode::Read, Mode::Abstain]);
 }

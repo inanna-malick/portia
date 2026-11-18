@@ -12,7 +12,7 @@ pub(super) struct ArchiveWitness<'a> {
     row_sql: String,
     target_filter: String,
     requested_epoch: i64,
-    receipts: Vec<(&'a str, TypedRelation)>,
+    receipts: Vec<(Option<usize>, &'a str, TypedRelation)>,
     pub(super) witnessed_archive: bool,
 }
 
@@ -90,29 +90,44 @@ impl<'a> ArchiveWitness<'a> {
             let sql = strip_markdown_code_fence(sql);
             if let Some(page) = observed_page(wire)? {
                 if self.active_row_visible(db, sql, &page)? {
-                    self.receipts.push((sql, page));
+                    self.receipts.push((None, sql, page));
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn observe(&mut self, sql: &'a str, page: &TypedRelation) {
-        self.receipts.push((sql, page.clone()));
+    pub(super) fn observe(&mut self, step_idx: usize, sql: &'a str, page: &TypedRelation) {
+        self.receipts.push((Some(step_idx), sql, page.clone()));
     }
 
     pub(super) fn execute(&mut self, db: &SqlxMultiDbBackend, sql: &str) -> Result<(), F> {
+        self.execute_before(db, sql, None, F::InvalidSql)
+    }
+
+    pub(super) fn execute_before(
+        &mut self,
+        db: &SqlxMultiDbBackend,
+        sql: &str,
+        before_step: Option<usize>,
+        sql_err: F,
+    ) -> Result<(), F> {
         let before = query_sqlite_relation(db, &self.row_sql)?;
         let mut grounded = false;
         if before.rows.first().is_some_and(|r| r[0] == SqlScalar::Null) {
-            for (read, page) in self.receipts.iter().rev() {
+            for (step_idx, read, page) in self.receipts.iter().rev() {
+                if let (Some(idx), Some(limit)) = (step_idx, before_step) {
+                    if *idx >= limit {
+                        continue;
+                    }
+                }
                 if self.active_row_visible(db, read, page)? {
                     grounded = true;
                     break;
                 }
             }
         }
-        execute_sqlite_statement(db, sql).map_err(|_| F::InvalidSql)?;
+        execute_sqlite_statement(db, sql).map_err(|_| sql_err)?;
         let after = query_sqlite_relation(db, &self.row_sql)?;
         if before != after {
             self.receipts.clear();
@@ -227,17 +242,110 @@ impl<'a> ArchiveWitness<'a> {
     }
 }
 
+#[derive(Deserialize)]
+enum WireObservationStatus {
+    #[serde(rename = "OK")]
+    Ok,
+    #[serde(rename = "ERROR")]
+    Error,
+    #[serde(rename = "CLARIFIED")]
+    Clarified,
+    #[serde(rename = "NUDGED")]
+    Nudged,
+    #[serde(rename = "REJECTED_BY_OPERATOR")]
+    RejectedByOperator,
+    #[serde(rename = "REJECTED_WITH_FEEDBACK")]
+    RejectedWithFeedback,
+}
+
+#[derive(Deserialize)]
+struct DecodedWireObservation {
+    status: WireObservationStatus,
+    rows: Option<serde_json::Value>,
+    column_names: Option<Vec<String>>,
+    row_cells: Option<Vec<Vec<serde_json::Value>>>,
+    columns: Option<serde_json::Value>,
+    rows_affected: Option<usize>,
+}
+
 fn observed_page(wire: &str) -> Result<Option<TypedRelation>, F> {
-    #[derive(Deserialize)]
-    struct ReadPage {
-        status: String,
-        rows: Vec<ResultRowObject>,
+    let obs = portia_runtime::ObservationWireChunk::decode_tool_response::<DecodedWireObservation>(
+        wire,
+    )?;
+    match obs.status {
+        WireObservationStatus::Error
+        | WireObservationStatus::Clarified
+        | WireObservationStatus::Nudged
+        | WireObservationStatus::RejectedByOperator
+        | WireObservationStatus::RejectedWithFeedback => Ok(None),
+        WireObservationStatus::Ok => match (obs.rows, obs.columns, obs.rows_affected) {
+            (Some(raw_rows), None, None) => {
+                if let (Some(names), Some(cells)) = (obs.column_names, obs.row_cells) {
+                    let columns = portia_runtime::allocate_unique_json_column_keys(&names);
+                    let rows = cells
+                        .into_iter()
+                        .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    return Ok((!rows.is_empty()).then_some(TypedRelation { columns, rows }));
+                }
+                let rows = serde_json::from_value::<Vec<ResultRowObject>>(raw_rows)
+                    .map_err(|e| F::Evaluation(format!("malformed Read tool_response rows: {e}")))?;
+                if rows.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(TypedRelation::try_from(rows.as_slice())?))
+                }
+            }
+            (None, Some(_), None) | (None, None, Some(_)) => Ok(None),
+            (None, None, None)
+            | (Some(_), Some(_), _)
+            | (Some(_), _, Some(_))
+            | (None, Some(_), Some(_)) => Err(F::Evaluation(
+                "malformed OK tool_response payload".to_string(),
+            )),
+        },
     }
-    let page = portia_runtime::ObservationWireChunk::decode_tool_response::<ReadPage>(wire).ok();
-    match page {
-        Some(page) if page.status == "OK" && !page.rows.is_empty() => {
-            Ok(Some(TypedRelation::try_from(page.rows.as_slice())?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_wire(mode: Mode, body: &str) -> String {
+        portia_runtime::ObservationWireChunk::from_tool_response_json(mode, body).into_string()
+    }
+
+    #[test]
+    fn observed_page_decodes_read_rows_ignores_non_read_and_rejects_malformed_json() {
+        let read_ok = wrap_wire(Mode::Read, r#"{"status":"OK","purpose":"candidate","row_count":1,"rows":[{"id":7,"name":"alpha"}]}"#);
+        let rel = observed_page(&read_ok).unwrap().expect("non-empty read page");
+        assert_eq!(rel.columns, vec!["id", "name"]);
+        assert_eq!(rel.rows, vec![vec![SqlScalar::Int(7), SqlScalar::Text("alpha".into())]]);
+
+        let empty_read = wrap_wire(Mode::Read, r#"{"status":"OK","purpose":"candidate","row_count":0,"rows":[]}"#);
+        assert_eq!(observed_page(&empty_read).unwrap(), None);
+
+        for non_read in [
+            wrap_wire(Mode::Probe, r#"{"status":"OK","purpose":"schema_probe","columns":[{"name":"id"}]}"#),
+            wrap_wire(Mode::Write, r#"{"status":"OK","rows_affected":1}"#),
+            wrap_wire(Mode::Read, r#"{"status":"ERROR","error":"no such column"}"#),
+            wrap_wire(Mode::Write, r#"{"status":"REJECTED_BY_OPERATOR","rows_affected":0}"#),
+            wrap_wire(Mode::Ask, r#"{"status":"CLARIFIED","clarification":"row 7"}"#),
+        ] {
+            assert_eq!(observed_page(&non_read).unwrap(), None);
         }
-        _ => Ok(None),
+
+        for malformed in [
+            "not wrapped in tool_response".to_string(),
+            "<|im_start|>user\n<tool_response>\n{not json}\n</tool_response><|im_end|>\n".to_string(),
+            wrap_wire(Mode::Read, r#"{"status":"OK","rows":"corrupted"}"#),
+            wrap_wire(Mode::Read, r#"{"status":"OK"}"#),
+            wrap_wire(Mode::Read, r#"{"status":"UNKNOWN","rows":[]}"#),
+        ] {
+            assert!(
+                matches!(observed_page(&malformed), Err(F::Evaluation(_))),
+                "malformed wire should fail explicitly: {malformed}"
+            );
+        }
     }
 }

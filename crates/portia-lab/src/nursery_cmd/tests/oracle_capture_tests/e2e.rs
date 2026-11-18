@@ -1,5 +1,5 @@
 //! End-to-end procedural `CalibrationTrain` counterfactual scenario-tree harvest,
-//! 20 unimodal `EpistemicRuleTag` diodes (`40` slots, `theta_rad = 0.65`), `ModePayload(Mode::Write)`
+//! 20 unimodal `EpistemicRuleTag` diodes (`40` slots, `theta_rad = 0.72`), `ModePayload(Mode::Write)`
 //! DML verb-starter contrast, and Clarabel SOCP bisimulation verification test (`<= 350` LOC).
 
 use portia_core::EpistemicRuleTag;
@@ -81,6 +81,18 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     );
     assert!(raw_cap.get("activations").is_none());
     assert!(raw_cap.get("residuals").is_none());
+    assert!(raw_cap["lowered_circuit_plan"].get("circuit").is_none());
+    assert!(
+        serde_json::to_string(&raw_cap["lowered_circuit_plan"])
+            .unwrap()
+            .len()
+            < 32_768
+    );
+    let target_ln = raw_cap["compiler_weight_geometry"]["target_post_attention_layernorm_weight"]
+        .as_array()
+        .expect("inline target_post_attention_layernorm_weight");
+    assert_eq!(target_ln.len(), 80);
+    assert!(target_ln.iter().all(|v| v.as_f64() == Some(0.125)));
 
     assert_eq!(receipt.rule_positive_counts.len(), EpistemicRuleTag::ALL.len());
     assert_eq!(EpistemicRuleTag::ALL.len(), 20);
@@ -106,8 +118,9 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         assert_eq!(ob["gate_neg_target"].as_f64(), Some(-8.3));
     }
 
-    // The warm direct commit and its optional safety read share a captured
-    // activation. Both actions must stay outside the other's suppression rows.
+    // The warm direct commit (`R8a`, `Mode::Write`) and its canonical safety read (`R3b`,
+    // `Mode::Read`) share a captured warm prefix: both stay outside `negative_prompt_indices`,
+    // while `positive_prompt_indices` assigns the shared prefix strictly to `CanonicalPrimary`.
     let rows_for = |rule: EpistemicRuleTag, field: &str| -> std::collections::BTreeSet<u64> {
         orient_obs.iter().find(|ob| ob["obligation_id"] == rule.as_str()).unwrap()[field]
             .as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
@@ -116,7 +129,34 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     let write = EpistemicRuleTag::R8aWriteTargetRow;
     let read_positive = rows_for(read, "positive_prompt_indices");
     let write_positive = rows_for(write, "positive_prompt_indices");
-    assert!(!read_positive.is_disjoint(&write_positive));
+    let write_negative = rows_for(write, "negative_prompt_indices");
+    assert!(
+        read_positive.is_disjoint(&write_positive),
+        "shared warm stem must not be dual-positive across opposing Read and Write modes"
+    );
+    assert!(
+        read_positive.iter().any(|row| !write_negative.contains(row)),
+        "shared warm stem must remain excluded from Write negative_prompt_indices"
+    );
+    for ob_a in &orient_obs {
+        for ob_b in &orient_obs {
+            if ob_a["expected_mode"] != ob_b["expected_mode"] {
+                let pa: std::collections::BTreeSet<u64> = ob_a["positive_prompt_indices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap())
+                    .collect();
+                let pb: std::collections::BTreeSet<u64> = ob_b["positive_prompt_indices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap())
+                    .collect();
+                assert!(pa.is_disjoint(&pb));
+            }
+        }
+    }
     for rule in [read, write] {
         let positive = rows_for(rule, "positive_prompt_indices");
         assert!(positive.is_disjoint(&rows_for(rule, "negative_prompt_indices")));
@@ -167,6 +207,44 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
             .collect();
         for other in others {
             assert!(sup.contains(&other), "{ob_id} must suppress {other}, got {sup:?}");
+        }
+        assert_eq!(
+            sup.len(),
+            2,
+            "{ob_id} suppress_token_ids must hold only static competing DML verb starters"
+        );
+    }
+
+    for ob in raw_cap["obligations"].as_array().unwrap() {
+        let bank = ob["bank_name"].as_str().unwrap();
+        let ob_id = ob["obligation_id"].as_str().unwrap();
+        if bank.starts_with("ModePayload:") || ob_id.starts_with("plan_") && ob_id.contains("_close_0_") {
+            let pos_set: std::collections::BTreeSet<u64> = ob["positive_prompt_indices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            let comp_obj = ob["readout_contrast"]["competitor_by_row"]
+                .as_object()
+                .expect("competitor_by_row populated on ModePayload and ModePlan close obligations");
+            assert!(!comp_obj.is_empty(), "{ob_id} must populate competitor_by_row");
+            for row_key in comp_obj.keys() {
+                let r: u64 = row_key.parse().unwrap();
+                assert!(
+                    pos_set.contains(&r),
+                    "{ob_id} competitor_by_row key {r} must belong to distinct positive_prompt_indices"
+                );
+            }
+            if bank.starts_with("ModePayload:") && ob_id.contains("_close_0_") {
+                assert!(
+                    ob["readout_contrast"]["suppress_token_ids"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
+                    "{ob_id} must keep per-row competitors strictly in competitor_by_row"
+                );
+            }
         }
     }
 

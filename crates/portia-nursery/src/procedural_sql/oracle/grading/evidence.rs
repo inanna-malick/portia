@@ -19,12 +19,7 @@ pub(super) fn candidates(
         match step {
             ObservedTurnStep::Read { .. } => {
                 if let Some((_, sql, rel)) = reads.iter().find(|(i, _, _)| *i == idx) {
-                    let rows = rel
-                        .rows
-                        .iter()
-                        .map(|r| r.iter().map(SqlScalar::to_wire_value).collect())
-                        .collect::<Vec<_>>();
-                    evidence.observe(world, db, sql, &rows)?;
+                    evidence.observe_scalars(world, db, sql, &rel.rows)?;
                 }
             }
             ObservedTurnStep::Ask { resolution, .. } => {

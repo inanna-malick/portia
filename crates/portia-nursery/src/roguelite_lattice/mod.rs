@@ -1,5 +1,5 @@
 //! Multi-dimensional Roguelite stress lattice, biased band samplers, identifier swarms,
-//! cliff sweepers, surface isomorphisms, and hylomorphic multi-axis shrinkers.
+//! cliff sweepers, primary-key isomorphisms, and product-poset antichain shrinkers.
 
 pub mod model;
 pub mod sampling;
@@ -19,14 +19,9 @@ pub use model::dimensions::{
     NUM_ROGUELITE_DIMENSIONS,
 };
 pub use model::stress_vector::{
-    count_empirical_json_bpe_tokens, CombatStrategyAssessment, DeltaNetWashoutRisk,
-    GqaCollisionRisk, RogueliteStressVector,
+    CombatStrategyAssessment, DeltaNetWashoutRisk, GqaCollisionRisk, RogueliteStressVector,
 };
-pub use sampling::isomorphisms::{
-    generate_predicate_clause_matrix, IntentTrajectoryKind, OperationalSurfaceIso, OperationalTier,
-    OperatorWriteStep, PredicateClauseMatrix, PrimaryKeyIsomorphism, SqlFilterClause,
-    WavePermutation,
-};
+pub use sampling::isomorphisms::PrimaryKeyIsomorphism;
 pub use sampling::proptest_support::{
     dimension_biased_strategy, roguelite_stress_vector_strategy, RogueliteStressStrategy,
 };

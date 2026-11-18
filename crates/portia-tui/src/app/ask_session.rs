@@ -1,22 +1,57 @@
-//! Pure state machine (`ActiveAskSession` & `ActiveAskKind`) for out-of-context `[MODE: WRITE]`
-//! SQL confirmation (`Approve` | `Veto` | `Revise(note)`) and `[MODE: ASK]` clarification.
+//! Pure state machine (`ActiveAskSession`, `ActiveAskKind`, & `WriteConfirmMenuChoice`) for
+//! out-of-context `[MODE: WRITE]` SQL confirmation (`Approve` | `Veto` | `Revise(note)`) and
+//! `[MODE: ASK]` clarification.
 
-use portia_sql::AskInteractionMode;
+use anyhow::{bail, Result};
+use portia_core::SessionInterruptReply;
+use portia_sql::{parse_clarification_reply, AskInteractionMode};
 use tokio::sync::mpsc;
 
-/// Interactive options presented inside [`super::confirm_dock::ConfirmDock`] on `Mode::Write`.
-pub const WRITE_CONFIRM_OPTIONS: [&str; 3] = [
-    "ALLOW — Execute SQL write",
-    "DENY — Veto write (seal session writes)",
-    "REVISE — Request SQL revision with operator note...",
-];
+/// Closed structured menu choices inside [`super::confirm_dock::ConfirmDock`] on `Mode::Write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteConfirmMenuChoice {
+    Approve,
+    Deny,
+    Revise,
+}
+
+impl WriteConfirmMenuChoice {
+    pub const ALL: [Self; 3] = [Self::Approve, Self::Deny, Self::Revise];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Approve => "ALLOW — Execute SQL write",
+            Self::Deny => "DENY — Veto write (seal session writes)",
+            Self::Revise => "REVISE — Request SQL revision with operator note...",
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Approve => Self::Revise,
+            Self::Deny => Self::Approve,
+            Self::Revise => Self::Deny,
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Approve => Self::Deny,
+            Self::Deny => Self::Revise,
+            Self::Revise => Self::Approve,
+        }
+    }
+}
 
 /// Active interactive breakpoint kind inside [`super::confirm_dock::ConfirmDock`].
 #[derive(Debug, Clone)]
 pub enum ActiveAskKind {
     WriteConfirm {
         sql: String,
-        cursor: usize,
+        choice: WriteConfirmMenuChoice,
         revise_mode: bool,
     },
     Clarify,
@@ -27,7 +62,7 @@ pub enum ActiveAskKind {
 pub struct ActiveAskSession {
     pub question: String,
     pub kind: ActiveAskKind,
-    pub reply_tx: mpsc::Sender<Option<String>>,
+    pub reply_tx: mpsc::Sender<Option<SessionInterruptReply>>,
 }
 
 impl ActiveAskSession {
@@ -35,14 +70,14 @@ impl ActiveAskSession {
     pub fn from_request(
         question: String,
         ask_mode: AskInteractionMode,
-        reply_tx: mpsc::Sender<Option<String>>,
+        reply_tx: mpsc::Sender<Option<SessionInterruptReply>>,
     ) -> Self {
         match ask_mode {
             AskInteractionMode::WriteSqlConfirm { sql } => Self {
                 question: "Confirm SQL mutation before execution:".to_string(),
                 kind: ActiveAskKind::WriteConfirm {
                     sql,
-                    cursor: 0,
+                    choice: WriteConfirmMenuChoice::Approve,
                     revise_mode: false,
                 },
                 reply_tx,
@@ -64,57 +99,60 @@ impl ActiveAskSession {
         }
     }
 
-    /// Format a non-empty trimmed composer submission according to the active breakpoint kind.
-    #[must_use]
-    pub fn format_composer_submission(&self, trimmed: &str) -> String {
+    /// Parse a non-empty trimmed composer submission directly into a typed [`SessionInterruptReply`].
+    pub fn parse_composer_submission(&self, trimmed: &str) -> Result<SessionInterruptReply> {
         match &self.kind {
-            ActiveAskKind::Clarify => trimmed.to_string(),
+            ActiveAskKind::Clarify => {
+                parse_clarification_reply(trimmed).map(SessionInterruptReply::ClarifyAnswer)
+            }
             ActiveAskKind::WriteConfirm { .. } => {
-                if let Some((prefix, rest)) = trimmed.split_once(':') {
-                    if prefix.trim().eq_ignore_ascii_case("REVISE") && !rest.trim().is_empty() {
-                        return format!("REVISE: {}", rest.trim());
+                let note = if let Some((prefix, rest)) = trimmed.split_once(':') {
+                    if prefix.trim().eq_ignore_ascii_case("REVISE") {
+                        let inner = rest.trim();
+                        if inner.is_empty() {
+                            bail!("Revision note after 'REVISE:' cannot be empty");
+                        }
+                        inner
+                    } else {
+                        trimmed
                     }
-                }
-                format!("REVISE: {trimmed}")
+                } else {
+                    trimmed
+                };
+                Ok(SessionInterruptReply::ReviseWrite {
+                    operator_note: note.to_string(),
+                })
             }
         }
     }
 
     pub fn move_up(&mut self) {
         match &mut self.kind {
-            ActiveAskKind::WriteConfirm { cursor, .. } => {
-                *cursor = if *cursor == 0 {
-                    WRITE_CONFIRM_OPTIONS.len() - 1
-                } else {
-                    *cursor - 1
-                };
-            }
+            ActiveAskKind::WriteConfirm { choice, .. } => *choice = choice.prev(),
             ActiveAskKind::Clarify => {}
         }
     }
 
     pub fn move_down(&mut self) {
         match &mut self.kind {
-            ActiveAskKind::WriteConfirm { cursor, .. } => {
-                *cursor = (*cursor + 1) % WRITE_CONFIRM_OPTIONS.len();
-            }
+            ActiveAskKind::WriteConfirm { choice, .. } => *choice = choice.next(),
             ActiveAskKind::Clarify => {}
         }
     }
 
     /// Resolve `Enter` (or button click) on the structured write-confirmation menu:
-    /// returns `Some(wire_reply)` when complete, or `None` when switching into `revise_mode`
+    /// returns `Some(reply)` when complete, or `None` when switching into `revise_mode`
     /// so the operator can type a revision note in the composer.
-    pub fn resolve_enter_choice(&mut self) -> Option<String> {
+    pub fn resolve_enter_choice(&mut self) -> Option<SessionInterruptReply> {
         match &mut self.kind {
             ActiveAskKind::WriteConfirm {
-                cursor,
+                choice,
                 revise_mode,
                 ..
-            } => match *cursor {
-                0 => Some("ALLOW".to_string()),
-                1 => Some("DENY".to_string()),
-                _ => {
+            } => match *choice {
+                WriteConfirmMenuChoice::Approve => Some(SessionInterruptReply::ApproveWrite),
+                WriteConfirmMenuChoice::Deny => Some(SessionInterruptReply::VetoWrite),
+                WriteConfirmMenuChoice::Revise => {
                     *revise_mode = true;
                     None
                 }

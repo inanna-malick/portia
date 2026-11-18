@@ -47,6 +47,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
             route: mode.route_tag(),
             plan: plan.to_string(),
             payload: payload.to_string(),
+            result: None,
             single_pen_verified: PenScheduleVerification::Verified,
         });
     }
@@ -65,13 +66,14 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
             WriteConfirmState::Ready,
         ),
     });
+    let settled_json = r#"{"rows":[],"summary":"Entry 7 settled cleanly after write confirmation."}"#;
     state.interactions.push(InteractionItem::AssistantTurn {
         turn_index: 1,
         mode: Mode::Result,
         route: Mode::Result.route_tag(),
         plan: "Summarize completed settlement.".to_string(),
-        payload: r#"<result>{"rows":[],"summary":"Entry 7 settled cleanly after write confirmation."}</result>"#
-            .to_string(),
+        payload: format!("<result>{settled_json}</result>"),
+        result: Some(portia_core::ResultPayload::parse_wire(settled_json).unwrap()),
         single_pen_verified: PenScheduleVerification::Verified,
     });
 
@@ -98,12 +100,14 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
 #[test]
 fn structured_result_displays_literal_route_tags_inside_cells() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", vec![]);
+    let raw_json = r#"{"rows":[{"markup":"<sql>SELECT 1</sql></result>"}],"summary":"Stored markup."}"#;
     state.interactions.push(InteractionItem::AssistantTurn {
         turn_index: 0,
         mode: Mode::Result,
         route: Mode::Result.route_tag(),
         plan: "Report markup.".to_string(),
-        payload: r#"<result>{"rows":[{"markup":"<sql>SELECT 1</sql></result>"}],"summary":"Stored markup."}</result>"#.to_owned(),
+        payload: format!("<result>{raw_json}</result>"),
+        result: Some(portia_core::ResultPayload::parse_wire(raw_json).unwrap()),
         single_pen_verified: PenScheduleVerification::Verified,
     });
     let frame = render_two_pane_tui_frame(&state, 132, 44, false);

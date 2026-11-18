@@ -141,6 +141,7 @@ fn qk_resolve_directions_applies_qwen35_weight_offset_and_geometry_orthogonality
         vocab_top_k_eigvecs: Vec::new(),
         protected_sql_embeddings: sql_emb.clone(),
         norm_weight: vec![0.0; d],
+        target_post_attention_layernorm_weight: Vec::new(),
         mean_natural_token_norm: 1.0,
         qk_layer_vectors: BTreeMap::new(),
         deltanet_layer_weights: BTreeMap::new(),

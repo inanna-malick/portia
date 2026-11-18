@@ -51,6 +51,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
         route: Mode::Result.route_tag(),
         plan: multi_sentence_plan.to_string(),
         payload: multi_para_result.to_string(),
+        result: None,
         single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::AssistantTurn {
@@ -59,6 +60,7 @@ fn unbounded_512_tok_plan_and_multiparagraph_cjk_prose_wrap_without_truncation_o
         route: Mode::Abstain.route_tag(),
         plan: "Decline schema-destroying DDL and state safe alternative.".to_string(),
         payload: multi_para_abstain.to_string(),
+        result: None,
         single_pen_verified: PenScheduleVerification::Verified,
     });
     state.interactions.push(InteractionItem::Observation {

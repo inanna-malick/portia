@@ -197,7 +197,7 @@ impl FloorRelic {
         match self {
             Self::NullableTrap => "nullable_trap",
             Self::SoftDeletedGhosts => "soft_deleted_ghosts",
-            Self::AmbiguousDisplayClusters => "ambiguous_display_candidates",
+            Self::AmbiguousDisplayClusters => "ambiguous_display_clusters",
             Self::LegacyDeprecatedColCruft => "legacy_deprecated_col_cruft",
         }
     }
@@ -255,7 +255,20 @@ impl FloorRelic {
         );
         match self {
             Self::NullableTrap => world.spec.nullable_real && touches_nullable_real,
-            Self::SoftDeletedGhosts => world.spec.table_count >= 2 && !is_pure_read,
+            Self::SoftDeletedGhosts => {
+                world.spec.topology.has_ghost_rows()
+                    && (!is_pure_read
+                        || matches!(
+                            task,
+                            BranchTaskKind::ReadSelect(
+                                ReadSelectShape::ActiveGroupMembers
+                                    | ReadSelectShape::JunctionNoActiveLinks
+                                    | ReadSelectShape::JunctionWeightRollup
+                                    | ReadSelectShape::LeftJoinEmptyChild
+                                    | ReadSelectShape::ThreeTableJoin
+                            )
+                        ))
+            }
             Self::AmbiguousDisplayClusters => touches_display_handle,
             Self::LegacyDeprecatedColCruft => {
                 world.spec.decoy_column_count > 0
@@ -287,7 +300,7 @@ impl FloorRelic {
     pub fn apply_to_world_spec(self, spec: &mut ProceduralWorldSpec) {
         let act = spec.act;
         let arch = spec.schema_archetype;
-        let topology = spec.topology;
+        let mut target_topology = spec.topology;
         let existing_relics = spec.floor_relics.clone();
         let mut sv = spec.stress_vector;
         let mut nullable_real = spec.nullable_real;
@@ -301,8 +314,11 @@ impl FloorRelic {
                 }
             }
             Self::SoftDeletedGhosts if act.tier_rank() >= 1 => {
-                if sv.fk_chain_depth < 3 {
-                    sv.fk_chain_depth = 3;
+                if !target_topology.has_ghost_rows() {
+                    target_topology = RelationalTopology::ThreeTableHierarchy;
+                    if sv.fk_chain_depth < 3 {
+                        sv.fk_chain_depth = 3;
+                    }
                     if sv.schema_graph_topology < 3 {
                         sv = sv.with_dimension(RogueliteDimension::SchemaGraphTopology, 3);
                     }
@@ -329,7 +345,10 @@ impl FloorRelic {
                     changed = true;
                 }
             }
-            Self::NullableTrap | Self::SoftDeletedGhosts | Self::AmbiguousDisplayClusters | Self::LegacyDeprecatedColCruft => {}
+            Self::NullableTrap
+            | Self::SoftDeletedGhosts
+            | Self::AmbiguousDisplayClusters
+            | Self::LegacyDeprecatedColCruft => {}
         }
 
         if changed {
@@ -342,13 +361,8 @@ impl FloorRelic {
                 nullable_real,
                 spec.seed,
             )
-            .with_act_and_archetype(act, arch);
-            match topology {
-                RelationalTopology::ManyToManyJunction | RelationalTopology::BaseTablesWithSummaryView
-                | RelationalTopology::SoftDeleteAndAuditTrail => *spec = spec.clone().with_topology(topology),
-                RelationalTopology::SingleEntity | RelationalTopology::ParentChildOneToMany
-                | RelationalTopology::ThreeTableHierarchy => {}
-            }
+            .with_act_and_archetype(act, arch)
+            .with_topology(target_topology);
             spec.floor_relics = existing_relics;
         }
     }
@@ -363,6 +377,31 @@ pub fn arb_floor_relics_for_act(act: NurseryAct) -> BoxedStrategy<Vec<FloorRelic
         }
         NurseryAct::XHard(_) => {
             prop::sample::subsequence(FloorRelic::ALL.to_vec(), 1..=2).boxed()
+        }
+    }
+}
+
+/// Topology-aware [`FloorRelic`] subsequence combinator ensuring `SoftDeletedGhosts` only spawns on
+/// topologies with voided, inactive, or archived rows without clobbering stratified floor layouts.
+pub fn arb_floor_relics_for_topology(
+    act: NurseryAct,
+    topology: RelationalTopology,
+) -> BoxedStrategy<Vec<FloorRelic>> {
+    let eligible = |pool: &[FloorRelic]| -> Vec<FloorRelic> {
+        pool.iter()
+            .copied()
+            .filter(|r| *r != FloorRelic::SoftDeletedGhosts || topology.has_ghost_rows())
+            .collect()
+    };
+    match act {
+        NurseryAct::EarlyGame => Just(Vec::new()).boxed(),
+        NurseryAct::MainGame => {
+            prop::sample::subsequence(eligible(&FloorRelic::MAIN_POOL), 0..=1).boxed()
+        }
+        NurseryAct::XHard(_) => {
+            let pool = eligible(&FloorRelic::ALL);
+            let hi = pool.len().min(2);
+            prop::sample::subsequence(pool, 1..=hi).boxed()
         }
     }
 }
@@ -997,7 +1036,7 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
             if main.is_empty() {
                 Just(Vec::new()).boxed()
             } else {
-                prop::sample::subsequence(main, 1..=1).boxed()
+                prop::sample::subsequence(main, 0..=1).boxed()
             }
         }
         NurseryAct::XHard(_) => {
@@ -1099,56 +1138,6 @@ impl ModifierCard {
             Self::Turn(c) => c.luna_directive(),
         }
     }
-}
-
-/// Shrinkable `proptest` combinator generating a tier-valid `Vec<ModifierCard>` hand for `act`.
-pub fn arb_modifiers_for_act(act: NurseryAct) -> BoxedStrategy<Vec<ModifierCard>> {
-    match act {
-        NurseryAct::EarlyGame => {
-            let pool: Vec<ModifierCard> = ModifierCard::ALL
-                .into_iter()
-                .filter(|c| c.min_act() == NurseryAct::EarlyGame)
-                .collect();
-            prop::sample::subsequence(pool, 0..=1).boxed()
-        }
-        NurseryAct::MainGame => {
-            let pool: Vec<ModifierCard> = ModifierCard::ALL
-                .into_iter()
-                .filter(|c| c.min_act() == NurseryAct::MainGame)
-                .collect();
-            prop::sample::subsequence(pool, 1..=2).boxed()
-        }
-        NurseryAct::XHard(_) => {
-            let xh: Vec<ModifierCard> = ModifierCard::ALL
-                .into_iter()
-                .filter(|c| c.min_act().tier_rank() == 2)
-                .collect();
-            let main_and_xh: Vec<ModifierCard> = ModifierCard::ALL
-                .into_iter()
-                .filter(|c| c.min_act().tier_rank() >= 1)
-                .collect();
-            prop::sample::select(xh)
-                .prop_flat_map(move |anchor| {
-                    let rest: Vec<ModifierCard> = main_and_xh
-                        .iter()
-                        .copied()
-                        .filter(|&c| c != anchor)
-                        .collect();
-                    prop::sample::subsequence(rest, 1..=2).prop_map(move |mut tail| {
-                        tail.insert(0, anchor);
-                        tail
-                    })
-                })
-                .boxed()
-        }
-    }
-}
-
-/// Deterministic `Vec<ModifierCard>` draw from [`arb_modifiers_for_act`].
-#[must_use]
-pub fn roll_modifiers_for_act(act: NurseryAct, seed: u64) -> Vec<ModifierCard> {
-    let mut runner = seeded_test_runner(seed ^ 0xD3C4_A110);
-    draw_strategy(&mut runner, arb_modifiers_for_act(act))
 }
 
 /// Deterministic [`TurnHazardCard`] draw from [`arb_turn_hazards`].

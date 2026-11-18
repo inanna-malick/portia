@@ -4,7 +4,7 @@
 use super::chrome::{
     build_prompt_bar_title, sidebar_split_percentages, HeaderStatusBar, COMPOSER_PLACEHOLDER,
 };
-use super::confirm_dock::{ActiveAskSession, ConfirmDock};
+use super::confirm_dock::{ActiveAskSession, ConfirmDock, WriteConfirmMenuChoice};
 use crate::state::history::{clamp_grapheme_boundary, next_grapheme_boundary, ComposerBuffer};
 use crate::state::{SidebarMode, TwoPaneTuiState};
 use crate::trace::RightDrawerPane;
@@ -84,7 +84,7 @@ pub struct PortiaWorkspaceSnapshotProps {
     pub left_scroll_handle: Option<Ref<ScrollViewHandle>>,
     pub right_scroll_handle: Option<Ref<ScrollViewHandle>>,
     pub active_ask: Option<ActiveAskSession>,
-    pub on_select_write_option: Handler<usize>,
+    pub on_select_write_option: Handler<WriteConfirmMenuChoice>,
     pub status_hint: Option<String>,
 }
 

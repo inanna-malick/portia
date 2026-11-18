@@ -272,6 +272,7 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
         vocab_top_k_eigvecs,
         protected_sql_embeddings,
         norm_weight,
+        target_post_attention_layernorm_weight: vec![0.0; d],
         mean_natural_token_norm: 0.72,
         qk_layer_vectors,
         deltanet_layer_weights,
