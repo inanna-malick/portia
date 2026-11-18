@@ -2,11 +2,9 @@
 //! and combined `--app all` sweeps (`sql_scenario_tree` + `rust_ast_hylo`).
 
 use crate::nursery_cmd::{
-    build_nursery_sweep_coordinates, build_oracle_nursery_policy_for_coordinate,
-    run_nursery_batch_sweep, NurseryAppFilter, NurseryCoordPartition, NurserySynthMode,
-    ProceduralTreeSweepReport, DEFAULT_CODEX_LUNA_MODEL,
+    build_rust_sweep_fixtures, NurserySynthMode, ProceduralTreeSweepReport,
+    DEFAULT_CODEX_LUNA_MODEL,
 };
-use crate::rust_driver::LiveRustAstDailyDriver;
 use crate::synth_user::{
     run_synth_user_epistemic_episode_with_followups, AutoOpenAiTransport, ChatCompletionTransport,
     CodexExecChatTransport, DeterministicStewardUserEnv, OpenAiChatSynthUserEnv,
@@ -14,11 +12,16 @@ use crate::synth_user::{
 };
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
-use portia_nursery::nursery_scenario::ScenarioCoordinate;
+use portia_nursery::WorldPartition;
 use portia_runtime::{
     resolve_default_cartridge_label_for_model, spawn_configured_worker, SessionOutcomeStatus,
     StdioQwenWorkerClient,
 };
+use portia_rust_ast::offline_sweep::{
+    build_oracle_nursery_policy_for_coordinate, run_nursery_batch_sweep,
+};
+use portia_rust_ast::rust_driver::LiveRustAstDailyDriver;
+use portia_rust_ast::spec::RustFixture;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -35,7 +38,7 @@ pub struct RustAstSweepRunConfig {
     pub run_coroner: bool,
 }
 
-/// Live worker sweep summary for `AppType::RustAstHylo` episodes.
+/// Live worker sweep summary for Rust AST episodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RustAstLiveSweepSummary {
     pub total_episodes: usize,
@@ -54,32 +57,24 @@ pub struct CombinedNurseryAllReport {
     pub rust_ast_hylo: serde_json::Value,
 }
 
-fn build_rust_ast_coords(episodes: usize, only_episode: Option<usize>) -> Vec<ScenarioCoordinate> {
-    let mut coords = build_nursery_sweep_coordinates(
-        NurseryCoordPartition::HeldOutEval,
-        episodes.max(1),
-        NurseryAppFilter::RustAstHylo,
-    );
+fn build_rust_ast_coords(episodes: usize, only_episode: Option<usize>) -> Vec<RustFixture> {
+    let mut coords = build_rust_sweep_fixtures(WorldPartition::HeldOutEval, episodes.max(1));
     if let Some(ep_idx) = only_episode {
         coords = if let Some(c) = coords.get(ep_idx).copied() {
             vec![c]
         } else {
-            build_nursery_sweep_coordinates(
-                NurseryCoordPartition::HeldOutEval,
-                ep_idx + 1,
-                NurseryAppFilter::RustAstHylo,
-            )
-            .into_iter()
-            .nth(ep_idx)
-            .into_iter()
-            .collect()
+            build_rust_sweep_fixtures(WorldPartition::HeldOutEval, ep_idx + 1)
+                .into_iter()
+                .nth(ep_idx)
+                .into_iter()
+                .collect()
         };
     }
     coords
 }
 
 fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
-    coords: &[ScenarioCoordinate],
+    coords: &[RustFixture],
     synth_user: &mut U,
     worker: &mut StdioQwenWorkerClient,
     max_turns: usize,
@@ -145,7 +140,7 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
 }
 
 fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
-    coords: &[ScenarioCoordinate],
+    coords: &[RustFixture],
     synth_user: &mut OpenAiChatSynthUserEnv<T>,
     worker: &mut StdioQwenWorkerClient,
     max_turns: usize,

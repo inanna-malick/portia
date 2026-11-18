@@ -1,10 +1,10 @@
 use super::*;
 
-fn build_single_hole_cleanroom_rust_spec(coord: ScenarioCoordinate) -> CleanroomRustHyloSpec {
-    let module_name = coord.domain_skin.primary_rust_module().to_string();
-    let trait_name = coord.domain_skin.primary_rust_trait().to_string();
+fn build_single_hole_cleanroom_rust_spec(coord: RustFixture) -> CleanroomRustHyloSpec {
+    let module_name = coord.domain.primary_rust_module().to_string();
+    let trait_name = coord.domain.primary_rust_trait().to_string();
     let state_struct_name = format!("{trait_name}State");
-    let fn_name = format!("{}_step_01", coord.domain_skin.slug());
+    let fn_name = format!("{}_step_01", coord.domain.slug());
     let signature = format!(
         "fn {fn_name}(&self, input_metric: u64, guard_clause: u32) -> Result<VerifiedDomainOutput, &'static str>"
     );
@@ -38,7 +38,7 @@ fn build_single_hole_cleanroom_rust_spec(coord: ScenarioCoordinate) -> Cleanroom
         coord.seed,
     );
 
-    let (crate_name, crate_purpose) = coord.domain_skin.approved_ecosystem_crate();
+    let (crate_name, crate_purpose) = coord.domain.approved_ecosystem_crate();
     CleanroomRustHyloSpec {
         coordinate: coord,
         module_name,
@@ -94,11 +94,10 @@ fn build_single_hole_cleanroom_rust_spec(coord: ScenarioCoordinate) -> Cleanroom
 
 #[test]
 fn openai_synth_user_drives_5_turn_rust_ast_episode_with_real_rustc_verification() {
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
+    let coord = RustFixture::new(
         ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
+        RustDomain::BgpNoc,
+        8,
         0x5174_0001,
     );
     let spec = build_single_hole_cleanroom_rust_spec(coord);
@@ -249,7 +248,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let ep_summary = rust_env
         .last_turn_outcome()
         .and_then(|o| o.episode_summary.as_ref())
-        .expect("Mode::Result turn must populate ScenarioEpisodeSummary");
+        .expect("Mode::Result turn must populate RustEpisodeSummary");
     assert!(
         ep_summary.cleared,
         "episode must clear cleanly: {ep_summary:?}"

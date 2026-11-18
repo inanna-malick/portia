@@ -24,6 +24,7 @@ use thiserror::Error;
 pub mod bpe;
 pub mod domain;
 pub mod hylo;
+pub mod language;
 mod mount_policy;
 pub mod provenance;
 pub mod relay;

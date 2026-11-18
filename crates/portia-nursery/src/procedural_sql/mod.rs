@@ -15,7 +15,7 @@ pub mod tree;
 
 use proptest::prelude::*;
 
-pub use crate::nursery_scenario::{parse_scale_band_flexible, ScenarioLanguage, WorldPartition};
+pub use crate::partition::{parse_scale_band_flexible, ScenarioLanguage, WorldPartition};
 pub use crate::roguelite_lattice::{
     find_exact_wipeout_cliff, generate_identifier_swarm, roguelite_stress_vector_strategy,
     shrink_stress_vector_to_irreducible_cliff, IdentifierSwarm, PrimaryKeyIsomorphism,

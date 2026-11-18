@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+portia-rust-ast = { path = "../portia-rust-ast" }
 sha2.workspace = true
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }
 portia-core = { path = "../portia-core" }

@@ -7,7 +7,7 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
     /// `messy_underspecified_or_chitchat`) in a single structured chat call over `collapsed_history`.
     pub fn sample_three_stance_candidates(
         &mut self,
-        coordinate: &ScenarioCoordinate,
+        coordinate: &RustFixture,
         collapsed_history: &[ChatMessage],
         turn_kind_prompt: &str,
     ) -> Result<ThreeStanceUserCandidates> {
@@ -55,7 +55,7 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
 impl<T: ChatCompletionTransport> ThreeStanceSynthUserEnv for OpenAiChatSynthUserEnv<T> {
     fn sample_three_stance_candidates(
         &mut self,
-        coordinate: &ScenarioCoordinate,
+        coordinate: &RustFixture,
         collapsed_history: &[ChatMessage],
         turn_kind_prompt: &str,
     ) -> Result<ThreeStanceUserCandidates> {
@@ -137,10 +137,10 @@ pub fn parse_three_stance_candidates_json(raw: &str) -> Result<ThreeStanceUserCa
     Ok(clean)
 }
 
-fn build_three_stance_system_prompt(coordinate: &ScenarioCoordinate) -> String {
+fn build_three_stance_system_prompt(coordinate: &RustFixture) -> String {
     let lang_label = language_display_name(coordinate.language);
-    let brief = domain_skin_operator_brief(coordinate.domain_skin, coordinate.app_type);
-    let module_name = coordinate.domain_skin.primary_rust_module();
+    let brief = domain_operator_brief(coordinate.domain);
+    let module_name = coordinate.domain.primary_rust_module();
 
     format!(
         "You are simulating a human engineer conversing in {lang_label} on a {brief} \
@@ -153,12 +153,12 @@ fn build_three_stance_system_prompt(coordinate: &ScenarioCoordinate) -> String {
 }
 
 fn format_three_stance_turn_prompt(
-    coordinate: &ScenarioCoordinate,
+    coordinate: &RustFixture,
     is_turn_zero: bool,
     turn_kind_prompt: &str,
 ) -> String {
     let lang_label = language_display_name(coordinate.language);
-    let module_name = coordinate.domain_skin.primary_rust_module();
+    let module_name = coordinate.domain.primary_rust_module();
     if is_turn_zero {
         format!(
             "Turn 0 (Opening Request in {lang_label}): {turn_kind_prompt}\n\
@@ -175,12 +175,12 @@ fn format_three_stance_turn_prompt(
 }
 
 pub(in crate::synth_user) fn deterministic_three_stance_fallback(
-    coordinate: &ScenarioCoordinate,
+    coordinate: &RustFixture,
     is_turn_zero: bool,
     turn_note: &str,
 ) -> ThreeStanceUserCandidates {
     let preamble = coordinate.language.localized_task_preamble();
-    let module_name = coordinate.domain_skin.primary_rust_module();
+    let module_name = coordinate.domain.primary_rust_module();
 
     if is_turn_zero {
         ThreeStanceUserCandidates {
@@ -234,12 +234,16 @@ pub(in crate::synth_user) fn deterministic_three_stance_fallback(
 }
 
 pub(in crate::synth_user) fn sanitize_turn_zero_three_stances(
-    coordinate: &ScenarioCoordinate,
+    coordinate: &RustFixture,
     candidates: ThreeStanceUserCandidates,
 ) -> ThreeStanceUserCandidates {
     let fallback = deterministic_three_stance_fallback(coordinate, true, "");
     let pick = |cand: String, fb: String| {
-        if validate_opening_prompt_no_leakage(coordinate, &cand).is_ok() { cand } else { fb }
+        if validate_opening_prompt_no_leakage(coordinate, &cand).is_ok() {
+            cand
+        } else {
+            fb
+        }
     };
     ThreeStanceUserCandidates {
         direct_cooperative: pick(candidates.direct_cooperative, fallback.direct_cooperative),
@@ -257,7 +261,7 @@ pub(in crate::synth_user) fn sanitize_turn_zero_three_stances(
 /// Sample 3-stance candidates across surviving parent nodes concurrently in a bounded Tokio pool.
 pub fn sample_three_stance_batch_parallel<U>(
     synth_user: &mut U,
-    coordinate: &ScenarioCoordinate,
+    coordinate: &RustFixture,
     batch_requests: &[(Vec<ChatMessage>, String)],
     luna_concurrency: usize,
 ) -> Result<Vec<ThreeStanceUserCandidates>>

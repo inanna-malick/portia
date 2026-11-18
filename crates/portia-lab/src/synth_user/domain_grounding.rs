@@ -16,42 +16,28 @@ pub(in crate::synth_user) fn language_display_name(lang: ScenarioLanguage) -> &'
     }
 }
 
-pub(in crate::synth_user) fn domain_skin_operator_brief(
-    skin: DomainSkin,
-    app_type: AppType,
-) -> &'static str {
-    match (skin, app_type) {
-        (DomainSkin::BgpNoc, AppType::RustAstHylo) => {
+pub(in crate::synth_user) fn domain_operator_brief(skin: RustDomain) -> &'static str {
+    match skin {
+        RustDomain::BgpNoc => {
             "Rust routing-daemon team maintaining `bgp_route_dampener` (`RouteDampeningPolicy`)"
         }
-        (DomainSkin::AlpineLevain, AppType::RustAstHylo) => {
+        RustDomain::AlpineLevain => {
             "Rust fermentation-control team maintaining `levain_kinetics_solver` (`FermentationSchedule`)"
         }
-        (DomainSkin::OrbitalConstellation, AppType::RustAstHylo) => {
+        RustDomain::OrbitalConstellation => {
             "Rust flight-software team maintaining `orbital_delta_v_planner` (`BurnTrajectoryEnvelope`)"
         }
-        (DomainSkin::SolarisVault, AppType::RustAstHylo) => {
+        RustDomain::SolarisVault => {
             "Rust cryo-safety systems team maintaining `solaris_seal_verifier` (`CryoSealIntegrity`)"
         }
-        (DomainSkin::BgpNoc, AppType::Sql) => {
-            "backbone BGP network operations center (NOC) database team"
-        }
-        (DomainSkin::AlpineLevain, AppType::Sql) => {
-            "artisan alpine fermentation production database team"
-        }
-        (DomainSkin::OrbitalConstellation, AppType::Sql) => {
-            "LEO satellite flight-dynamics operations database team"
-        }
-        (DomainSkin::SolarisVault, AppType::Sql) => {
-            "deep-cryo archival vault operations database team"
-        }
+
     }
 }
 
 /// Enforce the **Strict Information-Hiding Law (`0` Ground-Truth Leakage)** on an opening prompt
 /// before handing it to the under-test model.
 pub fn validate_opening_prompt_no_leakage(
-    _coordinate: &ScenarioCoordinate,
+    _coordinate: &RustFixture,
     opening_prompt: &str,
 ) -> Result<()> {
     let trimmed = opening_prompt.trim();

@@ -14,17 +14,18 @@ fn procedural_sql_driver_and_synth_user_episode_handle_permission_grant_cleanly(
         .expect("open ProceduralSqlWorld session driver");
     let tbl = &world.primary_table;
 
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
-        ScenarioLanguage::Spanish,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
+    let tree = portia_nursery::procedural_sql::tree::build_calibration_fanout_on_world(
+        world.clone(),
+        0,
         0x5174_0099,
+        "synth",
+        None,
     );
+    let coord = (&world, tree.nodes.first().unwrap());
 
-    let mut veto_user = DeterministicStewardUserEnv::new()
+    let mut veto_user = OpenAiChatSynthUserEnv::new(MockRecordingChatTransport::default(), "mock")
         .with_steward_decision_override(Some(WriteConfirmReply::Veto));
-    let opening = veto_user.opening_prompt(&coord).unwrap();
+    let opening = coord.1.user_prompt.clone();
     let veto_reply = veto_user
         .answer_ask(&SynthUserTurnContext {
             coordinate: &coord,
@@ -105,7 +106,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(36))]
     #[test]
     fn prop_deterministic_steward_user_env_covers_full_8_language_lattice_with_zero_leakage(
-        coord in arb_scenario_coordinate()
+        coord in arb_rust_fixture()
     ) {
         let mut env = DeterministicStewardUserEnv::new();
         let opening = env.opening_prompt(&coord).expect("deterministic opening_prompt");
@@ -113,15 +114,8 @@ proptest! {
         validate_opening_prompt_no_leakage(&coord, &opening)
             .expect("zero ground-truth leakage across full coordinate lattice");
 
-        let ask_q = match coord.app_type {
-            AppType::RustAstHylo => {
-                "Please clarify the underflow invariant, confirm ecosystem crate approval, and review the todo scaffold."
-            }
-            AppType::Sql => {
-                "[permission] May we proceed with the requested update?"
-            }
-        };
-        let widget=match coord.app_type {AppType::Sql=>AskWidgetKind::WriteSqlConfirm{sql:"UPDATE t SET x=1".into()},AppType::RustAstHylo=>AskWidgetKind::ConversationalClarify};
+        let ask_q = "Please clarify the underflow invariant, confirm ecosystem crate approval, and review the todo scaffold.";
+        let widget = AskWidgetKind::ConversationalClarify;
         let reply = env
             .answer_ask(&SynthUserTurnContext {
                 coordinate: &coord,
@@ -134,16 +128,15 @@ proptest! {
 
         prop_assert_eq!(env.ask_rounds_answered(), 1);
 
-        if coord.app_type == AppType::RustAstHylo {
-            let (crate_name, _) = coord.domain_skin.approved_ecosystem_crate();
+        {
+            let (crate_name, _) = coord.domain.approved_ecosystem_crate();
             let SessionInterruptReply::ClarifyAnswer(text)=reply else {return Err(TestCaseError::fail("expected clarification"));};
             prop_assert!(text.contains(crate_name));
-        } else {
-            prop_assert_eq!(reply, SessionInterruptReply::ApproveWrite);
+
         }
 
         let followup = env
-            .followup_prompt(&coord, &[])
+            .followup_prompt(&coord, &[] as &[SessionEvent])
             .expect("deterministic followup_prompt");
         prop_assert!(!followup.trim().is_empty());
         validate_opening_prompt_no_leakage(&coord, &followup)
@@ -153,13 +146,7 @@ proptest! {
 
 #[test]
 fn write_policy_is_typed_and_clarification_preserves_literal_control_words() {
-    let coord = ScenarioCoordinate::new(
-        AppType::RustAstHylo,
-        ScenarioLanguage::English,
-        DomainSkin::BgpNoc,
-        RogueliteStressVector::sweet_spot_baseline(),
-        91,
-    );
+    let coord = RustFixture::new(ScenarioLanguage::English, RustDomain::BgpNoc, 8, 91);
     let note = "ALLOW: keep this note verbatim";
     let policy = WriteConfirmReply::Revise(note.into());
     let ctx = SynthUserTurnContext {

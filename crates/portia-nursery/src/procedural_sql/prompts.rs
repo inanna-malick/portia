@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-pub use crate::nursery_scenario::ScenarioLanguage;
+pub use crate::partition::ScenarioLanguage;
 
 /// Varied natural English prompt openings preventing verb-template overfitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
