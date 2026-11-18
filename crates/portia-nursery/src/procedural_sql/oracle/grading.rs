@@ -720,3 +720,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod topology_properties;
