@@ -74,10 +74,15 @@ pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
     w_down[70 * m] = 0.25;
     w_down[70 * m + 1] = -0.25;
 
-    let tensors: [(&str, Vec<usize>, Vec<f64>); 7] = [
+    let tensors: [(&str, Vec<usize>, Vec<f64>); 8] = [
         ("model.language_model.norm.weight", vec![d], vec![0.0; d]),
         ("model.language_model.embed_tokens.weight", vec![vocab, d], emb),
         ("lm_head.weight", vec![vocab, d], lm_head),
+        (
+            "model.language_model.layers.22.post_attention_layernorm.weight",
+            vec![d],
+            vec![0.125; d],
+        ),
         (
             "model.language_model.layers.23.post_attention_layernorm.weight",
             vec![d],

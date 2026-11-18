@@ -34,6 +34,8 @@ pub struct ExtractedCompilerWeightGeometry {
     pub resolved_router_layer: usize,
     /// Raw `model.language_model.norm.weight` (`w`, before `1.0 + w`).
     pub norm_weight: Vec<f64>,
+    /// Raw `model.language_model.layers.{resolved_router_layer}.post_attention_layernorm.weight` (`w`, before `1.0 + w`).
+    pub target_post_attention_layernorm_weight: Vec<f64>,
     /// Effective final RMSNorm scale `1.0 + norm_weight`.
     pub final_norm_scale: Vec<f64>,
     pub mean_natural_token_norm: f64,
@@ -102,6 +104,18 @@ pub fn extract_compiler_weight_geometry_with_options(
             context: "extract_compiler_weight_geometry(norm.weight)",
             expected: d,
             actual: norm_shape.first().copied().unwrap_or(0),
+        });
+    }
+    let target_post_attn_key = format!(
+        "model.language_model.layers.{resolved_router_layer}.post_attention_layernorm.weight"
+    );
+    let (target_post_attn_shape, target_post_attention_layernorm_weight) =
+        load_safetensor_f64(checkpoint_dir, &target_post_attn_key)?;
+    if target_post_attn_shape != [d] {
+        return Err(V2CompilerError::DimensionMismatch {
+            context: "extract_compiler_weight_geometry(target.post_attention_layernorm.weight)",
+            expected: d,
+            actual: target_post_attn_shape.first().copied().unwrap_or(0),
         });
     }
     let final_norm_scale = qwen35_rmsnorm_1p_scale(&norm_weight);
@@ -294,6 +308,7 @@ pub fn extract_compiler_weight_geometry_with_options(
         tokenizer_len,
         resolved_router_layer,
         norm_weight,
+        target_post_attention_layernorm_weight,
         final_norm_scale,
         mean_natural_token_norm,
         w_u_top_basis,

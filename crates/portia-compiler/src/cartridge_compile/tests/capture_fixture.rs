@@ -198,6 +198,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
             vocab_top_k_eigvecs: Vec::new(),
             protected_sql_embeddings: Vec::new(),
             norm_weight: vec![0.0; d],
+            target_post_attention_layernorm_weight: Vec::new(),
             mean_natural_token_norm: 1.0,
             qk_layer_vectors: BTreeMap::new(),
             deltanet_layer_weights: BTreeMap::new(),

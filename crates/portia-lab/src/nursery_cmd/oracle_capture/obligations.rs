@@ -68,12 +68,36 @@ pub(super) fn assemble_oracle_obligations(
         harvester.router_background_rows.iter().copied(),
     );
 
-    // A warm prefix can admit several next modes. Use the same capture index for
-    // equal activations in every rule so all solver and bisimulation consumers
-    // see one cursor with the union of its observed outcomes.
-    let router_cursors = admissible_router_cursors(harvester.groups.iter().flat_map(|(&rule, rows)| {
-        rows.iter().map(move |&row| (rule, row, activation_key(&harvester.pre_rows[row])))
-    }));
+    // A warm prefix can admit several next modes (e.g. `CanonicalPrimary` `R3b` `Mode::Read` vs
+    // `WarmMemoryDirectCommit` `R8a` `Mode::Write`). Order captures with `CanonicalPrimary` rows
+    // first so `router_cursors` picks the canonical row index while `admissible_modes` retains
+    // all observed modes (keeping shared prefixes out of `neg_idx`), and assign multi-mode shared
+    // prefixes (`admissible_modes.len() > 1`) in `positive_prompt_indices` strictly to the
+    // canonical primary trajectory's mode so no vector `X[i*]` forces opposing gates open at once.
+    let mut ordered_router_captures: Vec<(bool, usize, EpistemicRuleTag, Vec<u64>)> = harvester
+        .groups
+        .iter()
+        .flat_map(|(&rule, rows)| {
+            rows.iter().map(move |&row| {
+                let is_alt = harvester.row_trajectory_variants.get(row).copied()
+                    != Some(super::CalibrationTrajectoryVariant::CanonicalPrimary);
+                (is_alt, row, rule, activation_key(&harvester.pre_rows[row]))
+            })
+        })
+        .collect();
+    ordered_router_captures.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+    let mut canonical_mode_by_key: BTreeMap<Vec<u64>, Mode> = BTreeMap::new();
+    for (_, _, rule, key) in &ordered_router_captures {
+        canonical_mode_by_key
+            .entry(key.clone())
+            .or_insert_with(|| rule.expected_mode());
+    }
+    let router_cursors = admissible_router_cursors(
+        ordered_router_captures
+            .into_iter()
+            .map(|(_, row, rule, key)| (rule, row, key)),
+    );
 
     for (rule_idx, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
         let mode = rule.expected_mode();
@@ -82,9 +106,18 @@ pub(super) fn assemble_oracle_obligations(
             bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
         }
         rule_positive_counts.insert(rule, pos_raw.len());
-        let pos_idx: Vec<_> = pos_raw.into_iter()
-            .map(|row| router_cursors[&activation_key(&harvester.pre_rows[row])].0)
-            .collect::<BTreeSet<_>>().into_iter().collect();
+        let pos_idx: Vec<_> = pos_raw
+            .into_iter()
+            .filter_map(|row| {
+                let key = activation_key(&harvester.pre_rows[row]);
+                let &(cursor_row, ref admissible_modes) = &router_cursors[&key];
+                let keep = admissible_modes.len() <= 1
+                    || canonical_mode_by_key.get(&key) == Some(&mode);
+                keep.then_some(cursor_row)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         if pos_idx.is_empty() {
             bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
@@ -117,13 +150,20 @@ pub(super) fn assemble_oracle_obligations(
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
         distinct_payload_positives += distinct.len();
+        let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
         let pos_keys: BTreeSet<Vec<u64>> = distinct
             .iter()
             .map(|i| activation_key(&harvester.pre_rows[*i]))
             .collect();
-        let suppress = build_payload_suppress_tokens(harvester, *mode, boundary, *target, rows);
+        let competitor_by_row: BTreeMap<usize, TokenId> = rows
+            .iter()
+            .filter(|(row, tid)| distinct_set.contains(row) && *tid != *target)
+            .map(|(row, tid)| (*row, TokenId::new(*tid)))
+            .collect();
+        let suppress = build_payload_suppress_tokens(harvester, *mode, boundary, *target);
         payload_tokens.insert(*target);
         payload_tokens.extend(&suppress);
+        payload_tokens.extend(competitor_by_row.values().map(|id| id.get()));
         let slot_offset = next_slot_by_mode.entry(*mode).or_insert(payload_slot_base);
         if *slot_offset + 2 > widened_slots {
             bail!("payload obligations for {mode:?} exceed widened slot capacity");
@@ -133,7 +173,7 @@ pub(super) fn assemble_oracle_obligations(
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
                 promote_token_ids: vec![TokenId::new(*target)],
-                competitor_by_row: BTreeMap::new(),
+                competitor_by_row,
                 suppress_token_ids: suppress.into_iter().map(TokenId::new).collect(),
                 suppress_weight: 0.6,
             }),
@@ -186,15 +226,11 @@ fn build_payload_suppress_tokens(
     mode: Mode,
     boundary: &CaptureBoundary,
     target: u32,
-    rows: &[(usize, u32)],
 ) -> Vec<u32> {
-    let mut suppress_set: BTreeSet<u32> = rows
-        .iter()
-        .map(|(_, tid)| *tid)
-        .filter(|&tid| tid != target)
-        .collect();
-    // At `ModePayload(Mode::Write)` `CaptureBoundary::Opener`, suppress competing DML verb starters
-    // (`UPDATE` vs `INSERT` vs `DELETE`) plus each row's top competitor token.
+    let mut suppress_set = BTreeSet::new();
+    // At `ModePayload(Mode::Write)` `CaptureBoundary::Opener`, keep static competing DML verb
+    // starters (`UPDATE` vs `INSERT` vs `DELETE`) in `suppress_token_ids`, while per-row empirical
+    // competitors live in `competitor_by_row` so leave-worlds-out CV never leaks `guard_trajs`.
     if mode == Mode::Write && *boundary == CaptureBoundary::Opener {
         for (m, b, other_starter_tid) in harvester.payload_groups.keys() {
             if *m == Mode::Write && *b == CaptureBoundary::Opener && *other_starter_tid != target {
@@ -323,12 +359,19 @@ fn append_mode_plan_obligations(
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = distinct_rows(&harvester.pre_rows, captured.iter().copied());
         *distinct_payload_positives += distinct.len();
+        let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
         let pos_keys: BTreeSet<Vec<u64>> = distinct
             .iter()
             .map(|i| activation_key(&harvester.pre_rows[*i]))
             .collect();
-        let competitor_by_row: BTreeMap<_, _> = rows.iter()
-            .filter_map(|(row, token)| token.map(|id| (*row, TokenId::new(id))))
+        let competitor_by_row: BTreeMap<usize, TokenId> = rows
+            .iter()
+            .filter(|(row, _)| distinct_set.contains(row))
+            .filter_map(|(row, token)| {
+                token
+                    .filter(|&id| id != TOKEN_NEWLINE)
+                    .map(|id| (*row, TokenId::new(id)))
+            })
             .collect();
         payload_tokens.insert(TOKEN_NEWLINE);
         payload_tokens.extend(competitor_by_row.values().map(|id| id.get()));

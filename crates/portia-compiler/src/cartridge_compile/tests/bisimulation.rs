@@ -42,6 +42,7 @@ fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
         vocab_top_k_eigvecs: vec![unit_vec(d, 0)],
         protected_sql_embeddings: vec![unit_vec(d, 1)],
         norm_weight: vec![0.0; d],
+        target_post_attention_layernorm_weight: Vec::new(),
         mean_natural_token_norm: 1.0,
         qk_layer_vectors: BTreeMap::new(),
         deltanet_layer_weights: BTreeMap::new(),

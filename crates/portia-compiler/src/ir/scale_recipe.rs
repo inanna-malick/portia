@@ -6,7 +6,7 @@
 //! [`LoweredSqlCircuitPlan`] JSON consumed by PyTorch/CUDA tensor backends (`scripts/mech_interp/`).
 //!
 //! - **Shared Epistemic Core (`95%` invariant across `0.8B..9B+`):**
-//!   1. `aux_layer -> target_layer` Stiefel dark-ribbon witness bridge (`8` wires in `ker(W_U_top)`),
+//!   1. `aux_layer -> target_layer` Stiefel dark-ribbon witness bridge (`9` wires in `ker(W_U_top)`),
 //!   2. `OrientTrunk` `20`-obligation Mode-Wide Partition-of-Unity + Centroid-Ray `w_up` + Layer-`(L-1)`
 //!      contextual-secant anti-echo nullspace router,
 //!   3. `ModePlan:*` single-line sentence-period (`.` / `。` $\to$ `\n`) unblending diodes, and
@@ -176,6 +176,7 @@ pub struct StepZeroObligationDiodeSpec {
 /// Bank-transition `ModePlan` step-`0` working-memory induction ledge (e.g. `' From'` `5369` on `Read`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepZeroInductionLedgeSpec {
+    #[serde(default)]
     pub name: String,
     pub bank_name: String,
     pub preceding_bank_name: String,
@@ -282,8 +283,10 @@ impl ScaleTierOverlay {
 }
 
 /// Complete Rust-lowered circuit program & solver contract (`SharedEpistemicCore + ScaleTierOverlay`),
-/// validated through `circuit.capture_plan()` and serialized for PyTorch/CUDA solving.
+/// validated through `circuit.capture_plan()` and serialized compactly (`< 32 KB` JSON, omitting the
+/// dense `unit_axis` `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LoweredSqlCircuitPlanWire")]
 pub struct LoweredSqlCircuitPlan {
     pub schema_version: String,
     pub scale_tier: ModelScaleTier,
@@ -294,6 +297,7 @@ pub struct LoweredSqlCircuitPlan {
     pub aux_layer: Option<usize>,
     pub target_layer: usize,
     pub causal_stage_count: usize,
+    #[serde(skip_serializing)]
     pub circuit: Circuit,
     pub ribbon_bridge: DarkRibbonBridgePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,6 +307,83 @@ pub struct LoweredSqlCircuitPlan {
     pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
     pub sentence_period_diode: SentencePeriodDiodePlan,
     pub payload_diodes: PayloadSpanDiodePlan,
+}
+
+#[derive(Deserialize)]
+struct LoweredSqlCircuitPlanWire {
+    schema_version: String,
+    scale_tier: ModelScaleTier,
+    harvest_targets: HarvestTargets,
+    d_model: usize,
+    width_scale: f64,
+    #[serde(default)]
+    aux_layer: Option<usize>,
+    target_layer: usize,
+    causal_stage_count: usize,
+    ribbon_bridge: DarkRibbonBridgePlan,
+    #[serde(default)]
+    gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
+    orient_router: ModeWideRouterPlan,
+    step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    sentence_period_diode: SentencePeriodDiodePlan,
+    payload_diodes: PayloadSpanDiodePlan,
+}
+
+impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
+    type Error = V2CompilerError;
+
+    fn try_from(mut wire: LoweredSqlCircuitPlanWire) -> Result<Self, Self::Error> {
+        if let Some(ref mut unblend) = wire.gqa_habit_unblend {
+            unblend
+                .rules_by_disposition
+                .entry(EyelidDisposition::CloseHabitHeads)
+                .or_default();
+            unblend
+                .rules_by_disposition
+                .entry(EyelidDisposition::KeepOpen)
+                .or_default();
+        }
+        let (circuit, stage_count) = build_sql_scale_circuit(
+            wire.scale_tier,
+            wire.d_model,
+            wire.aux_layer,
+            wire.target_layer,
+            &wire.ribbon_bridge,
+            wire.gqa_habit_unblend.as_ref(),
+            &wire.step_zero_obligation_diodes,
+            &wire.step_zero_induction_ledges,
+            &wire.sentence_period_diode,
+            &wire.payload_diodes,
+        )?;
+        if wire.causal_stage_count != stage_count {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "LoweredSqlCircuitPlan::try_from",
+                reason: format!(
+                    "causal_stage_count {} disagrees with verified circuit stages ({stage_count})",
+                    wire.causal_stage_count
+                ),
+            });
+        }
+        Ok(Self {
+            schema_version: wire.schema_version,
+            scale_tier: wire.scale_tier,
+            harvest_targets: wire.harvest_targets,
+            d_model: wire.d_model,
+            width_scale: wire.width_scale,
+            aux_layer: wire.aux_layer,
+            target_layer: wire.target_layer,
+            causal_stage_count: stage_count,
+            circuit,
+            ribbon_bridge: wire.ribbon_bridge,
+            gqa_habit_unblend: wire.gqa_habit_unblend,
+            orient_router: wire.orient_router,
+            step_zero_obligation_diodes: wire.step_zero_obligation_diodes,
+            step_zero_induction_ledges: wire.step_zero_induction_ledges,
+            sentence_period_diode: wire.sentence_period_diode,
+            payload_diodes: wire.payload_diodes,
+        })
+    }
 }
 
 fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
@@ -383,7 +464,6 @@ fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
 pub enum EyelidDisposition {
     CloseHabitHeads,
     KeepOpen,
-    Neutral,
 }
 
 pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
@@ -400,9 +480,15 @@ pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
 }
 
 fn shared_gqa_habit_unblend_plan() -> GqaHabitGateUnblendPlan {
-    let mut rules_by_disposition: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut rules_by_disposition = BTreeMap::from([
+        (EyelidDisposition::CloseHabitHeads, Vec::new()),
+        (EyelidDisposition::KeepOpen, Vec::new()),
+    ]);
     for rule in EpistemicRuleTag::ALL {
-        rules_by_disposition.entry(eyelid_disposition(rule)).or_default().push(rule);
+        rules_by_disposition
+            .get_mut(&eyelid_disposition(rule))
+            .expect("all EyelidDisposition variants pre-seeded")
+            .push(rule);
     }
     GqaHabitGateUnblendPlan {
         enabled: true,
@@ -564,6 +650,58 @@ pub fn elaborate_sql_scale_circuit_plan(
         base_payload_beta: 1.38,
     };
 
+    let (circuit, causal_stage_count) = build_sql_scale_circuit(
+        scale_tier,
+        d_model,
+        eff_aux,
+        target_layer,
+        &ribbon_bridge,
+        gqa_habit_unblend.as_ref(),
+        &overlay.step_zero_obligation_diodes,
+        &overlay.step_zero_induction_ledges,
+        &sentence_period_diode,
+        &payload_diodes,
+    )?;
+
+    Ok(LoweredSqlCircuitPlan {
+        schema_version: SQL_CIRCUIT_PLAN_SCHEMA_VERSION.to_string(),
+        scale_tier,
+        harvest_targets: scale_tier.harvest_targets(),
+        d_model,
+        width_scale,
+        aux_layer: eff_aux,
+        target_layer,
+        causal_stage_count,
+        circuit,
+        ribbon_bridge,
+        gqa_habit_unblend,
+        orient_router,
+        step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
+        step_zero_induction_ledges: overlay.step_zero_induction_ledges,
+        sentence_period_diode,
+        payload_diodes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sql_scale_circuit(
+    scale_tier: ModelScaleTier,
+    d_model: usize,
+    eff_aux: Option<usize>,
+    target_layer: usize,
+    ribbon_bridge: &DarkRibbonBridgePlan,
+    gqa_habit_unblend: Option<&GqaHabitGateUnblendPlan>,
+    step_zero_obligation_diodes: &[StepZeroObligationDiodeSpec],
+    step_zero_induction_ledges: &[StepZeroInductionLedgeSpec],
+    sentence_period_diode: &SentencePeriodDiodePlan,
+    payload_diodes: &PayloadSpanDiodePlan,
+) -> Result<(Circuit, usize), V2CompilerError> {
+    if d_model == 0 {
+        return Err(V2CompilerError::InvalidConfig {
+            context: "build_sql_scale_circuit",
+            reason: "d_model must be > 0".to_string(),
+        });
+    }
     let theta_orient = ChordalAngleRad::try_new(0.52)?;
     let theta_ribbon = ChordalAngleRad::try_new(0.36)?;
     let theta_diode = ChordalAngleRad::try_new(0.42)?;
@@ -609,7 +747,7 @@ pub fn elaborate_sql_scale_circuit_plan(
                 mk_leaf(org, format!("ribbon_{}", wire.rule))
             })
             .collect();
-        if gqa_habit_unblend.as_ref().is_some_and(|u| u.enabled) {
+        if gqa_habit_unblend.is_some_and(|u| u.enabled) {
             let eyelid_org = Organ::ResidualRotation {
                 layer: src_l,
                 target_dir: unit_axis(d_model, 48),
@@ -628,7 +766,7 @@ pub fn elaborate_sql_scale_circuit_plan(
     for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
         let bank_str = portia_core::CartridgeBank::ModePlan(mode).wire_key();
         let mut plan_leaves = Vec::new();
-        for ob_diode in &overlay.step_zero_obligation_diodes {
+        for ob_diode in step_zero_obligation_diodes {
             if ob_diode.bank_name == bank_str {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
@@ -640,7 +778,7 @@ pub fn elaborate_sql_scale_circuit_plan(
                 );
             }
         }
-        for ledge in &overlay.step_zero_induction_ledges {
+        for ledge in step_zero_induction_ledges {
             if ledge.bank_name == bank_str {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
@@ -704,25 +842,7 @@ pub fn elaborate_sql_scale_circuit_plan(
     let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));
     // Statically prove causal `aux_layer < target_layer` staging and neural register allocation!
     let cap_plan = circuit.capture_plan()?;
-
-    Ok(LoweredSqlCircuitPlan {
-        schema_version: SQL_CIRCUIT_PLAN_SCHEMA_VERSION.to_string(),
-        scale_tier,
-        harvest_targets: scale_tier.harvest_targets(),
-        d_model,
-        width_scale,
-        aux_layer: eff_aux,
-        target_layer,
-        causal_stage_count: cap_plan.stages.len(),
-        circuit,
-        ribbon_bridge,
-        gqa_habit_unblend,
-        orient_router,
-        step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
-        step_zero_induction_ledges: overlay.step_zero_induction_ledges,
-        sentence_period_diode,
-        payload_diodes,
-    })
+    Ok((circuit, cap_plan.stages.len()))
 }
 
 #[cfg(test)]
@@ -768,10 +888,21 @@ mod tests {
             Some("Qwen/Qwen3.5-9B-Base"),
             4096,
             Some(23),
-            34,
+            30,
             None,
         )
         .expect("9B circuit plan");
+        let p_9b_auto_aux = elaborate_sql_scale_circuit_plan(
+            Some("Qwen/Qwen3.5-9B-Base"),
+            4096,
+            None,
+            30,
+            None,
+        )
+        .expect("9B auto-aux circuit plan");
+        assert_eq!(p_9b_auto_aux, p_9b);
+        assert_eq!(p_9b.aux_layer, Some(23));
+        assert_eq!(p_9b.target_layer, 30);
 
         assert_eq!(p_08b.scale_tier, ModelScaleTier::Sub1B);
         assert_eq!(p_2b.scale_tier, ModelScaleTier::Mid2B);
@@ -787,6 +918,10 @@ mod tests {
             assert_eq!(p.sentence_period_diode.promote_token_id, 198);
             let eyelid = p.gqa_habit_unblend.as_ref().unwrap();
             assert!(eyelid.enabled);
+            assert_eq!(
+                eyelid.rules_by_disposition.keys().copied().collect::<Vec<_>>(),
+                vec![EyelidDisposition::CloseHabitHeads, EyelidDisposition::KeepOpen]
+            );
             let dispositions: Vec<_> = eyelid.rules_by_disposition.iter().flat_map(|(kind, rules)| {
                 rules.iter().map(move |rule| {
                     assert_eq!(eyelid_disposition(*rule), *kind);
@@ -825,9 +960,46 @@ mod tests {
         .expect("repeat 2B circuit plan");
         assert_eq!(json, serde_json::to_string(&p_2b_repeat).unwrap());
         let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
-        assert_eq!(decoded.scale_tier, ModelScaleTier::Mid2B);
-        assert_eq!(decoded.ribbon_bridge, p_2b.ribbon_bridge);
-        assert_eq!(decoded.orient_router, p_2b.orient_router);
+        assert_eq!(decoded, p_2b);
         assert_eq!(decoded.circuit.capture_plan().unwrap().stages.len(), 2);
+    }
+
+    #[test]
+    fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
+        let plan = elaborate_sql_scale_circuit_plan(
+            Some("Qwen/Qwen3.5-9B-Base"),
+            4096,
+            Some(23),
+            30,
+            None,
+        )
+        .expect("elaborate 9B plan");
+        let json = serde_json::to_string(&plan).expect("serialize compact JSON");
+        assert!(
+            json.len() < 32_768,
+            "expected LoweredSqlCircuitPlan JSON < 32 KB at d_model=4096, got {} bytes",
+            json.len()
+        );
+        let pretty = serde_json::to_string_pretty(&plan).expect("serialize pretty JSON");
+        assert!(
+            pretty.len() < 32_768,
+            "expected pretty LoweredSqlCircuitPlan JSON < 32 KB at d_model=4096, got {} bytes",
+            pretty.len()
+        );
+        let raw: serde_json::Value = serde_json::from_str(&json).expect("parse raw JSON");
+        assert!(
+            raw.get("circuit").is_none(),
+            "dense `unit_axis` Circuit tree must be omitted from JSON wire"
+        );
+        let disp_obj = raw["gqa_habit_unblend"]["rules_by_disposition"]
+            .as_object()
+            .expect("rules_by_disposition object");
+        assert!(disp_obj.contains_key("close_habit_heads"));
+        assert!(disp_obj.contains_key("keep_open"));
+
+        let roundtrip: LoweredSqlCircuitPlan =
+            serde_json::from_str(&json).expect("reconstruct LoweredSqlCircuitPlan");
+        assert_eq!(roundtrip, plan);
+        assert_eq!(roundtrip.circuit.capture_plan().unwrap().stages.len(), 2);
     }
 }

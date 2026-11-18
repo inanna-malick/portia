@@ -27,6 +27,7 @@ pub(super) struct HarvesterShard {
     pre_rows: Vec<Vec<f64>>,
     res_rows: Vec<Vec<f64>>,
     row_trajectory_ids: Vec<u32>,
+    row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
@@ -66,6 +67,7 @@ pub(super) fn execute_work_unit_into_shard(
         pre_rows: harvester.pre_rows,
         res_rows: harvester.res_rows,
         row_trajectory_ids: harvester.row_trajectory_ids,
+        row_trajectory_variants: harvester.row_trajectory_variants,
         groups: harvester.groups,
         plan_positive_rows: harvester.plan_positive_rows,
         plan_scope_rows: harvester.plan_scope_rows,
@@ -93,6 +95,9 @@ pub(super) fn merge_shards_in_canonical_order(
         target.pre_rows.extend(shard.pre_rows);
         target.res_rows.extend(shard.res_rows);
         target.row_trajectory_ids.extend(shard.row_trajectory_ids);
+        target
+            .row_trajectory_variants
+            .extend(shard.row_trajectory_variants);
         target.row_banks.extend(shard.row_banks);
         for (rule, idxs) in shard.groups {
             target

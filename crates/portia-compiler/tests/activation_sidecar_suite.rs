@@ -126,6 +126,9 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             vocab_top_k_eigvecs,
             protected_sql_embeddings: vec![unit_vec(d, 2), unit_vec(d, 3)],
             norm_weight: (0..d).map(|idx| 0.04 * ((idx % 5) as f64)).collect(),
+            target_post_attention_layernorm_weight: (0..d)
+                .map(|idx| 0.03 * ((idx % 7) as f64))
+                .collect(),
             mean_natural_token_norm: 0.75,
             qk_layer_vectors,
             deltanet_layer_weights: BTreeMap::new(),

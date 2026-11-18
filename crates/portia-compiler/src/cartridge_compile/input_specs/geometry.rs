@@ -38,6 +38,8 @@ pub struct CompilerWeightGeometrySpec {
     pub protected_sql_embeddings: Vec<Vec<f64>>,
     #[serde(alias = "final_norm_weight", alias = "model_norm_weight")]
     pub norm_weight: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_post_attention_layernorm_weight: Vec<f64>,
     #[serde(default = "default_mean_natural_token_norm")]
     pub mean_natural_token_norm: f64,
     #[serde(
@@ -117,6 +119,9 @@ impl CompilerWeightGeometrySpec {
             vocab_top_k_eigvecs: ext.vocab_top_k_eigvecs.clone(),
             protected_sql_embeddings: ext.protected_sql_embeddings.clone(),
             norm_weight: ext.norm_weight.clone(),
+            target_post_attention_layernorm_weight: ext
+                .target_post_attention_layernorm_weight
+                .clone(),
             mean_natural_token_norm: ext.mean_natural_token_norm,
             qk_layer_vectors,
             deltanet_layer_weights,
