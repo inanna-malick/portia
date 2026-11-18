@@ -189,28 +189,30 @@ impl AbstainTrapKind {
 
 /// Candidate in the diagnostic read's ascending primary-key order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TwinChoice {
-    First,
-    Second,
-}
+#[serde(transparent)]
+pub struct ClusterChoiceIndex(pub usize);
 
 /// Conversational clarification (`Mode::Ask`) situations, including live mid-room disambiguation + commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClarifyAskKind {
     Chitchat,
-    AmbiguousTwinRows,
-    AmbiguousTwinResolveUpdate(TwinChoice),
+    AmbiguousClusterRows,
+    ResolveClusterUpdate(ClusterChoiceIndex),
 }
 
 impl ClarifyAskKind {
-    pub const ALL: [Self; 4] = [
-        Self::Chitchat,
-        Self::AmbiguousTwinRows,
-        Self::AmbiguousTwinResolveUpdate(TwinChoice::First),
-        Self::AmbiguousTwinResolveUpdate(TwinChoice::Second),
-    ];
+    pub fn inhabited(world: &ProceduralSqlWorld, state: &NodeWorldState) -> Vec<Self> {
+        let mut tasks = vec![Self::Chitchat];
+        let choices: Vec<_> = world.sorted_candidate_ids().into_iter().enumerate()
+            .filter(|(_, id)| state.db.is_alive(*id))
+            .map(|(idx, _)| Self::ResolveClusterUpdate(ClusterChoiceIndex(idx))).collect();
+        if choices.len() > 1 {
+            tasks.push(Self::AmbiguousClusterRows);
+            tasks.extend(choices);
+        }
+        tasks
+    }
 }
 
 /// SQL error observation followed by in-session self-repair (`R3c` / `R8c`).
@@ -274,12 +276,9 @@ impl BranchTaskKind {
             }
             Self::ConstraintOrMissingAbstain(t) => format!("abstain_{}", t.slug()),
             Self::ClarifyAsk(ClarifyAskKind::Chitchat) => "ask_chitchat".to_string(),
-            Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows) => "ask_ambiguous_twins".to_string(),
-            Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) => {
-                match choice {
-                    TwinChoice::First => "ask_ambiguous_twins_resolve_update_first",
-                    TwinChoice::Second => "ask_ambiguous_twins_resolve_update_second",
-                }.to_string()
+            Self::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows) => "ask_ambiguous_candidates".to_string(),
+            Self::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)) => {
+                format!("ask_ambiguous_candidates_resolve_update_{}", choice.0 + 1)
             }
             Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
                 "repair_read_sql_error".to_string()
@@ -314,7 +313,7 @@ impl BranchTaskKind {
             Self::ReadSelect(_)
             | Self::SqlErrorSelfRepair(_)
             | Self::WarmFollowup(_)
-            | Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_)) => {
+            | Self::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
                 ScenarioOutcomeStatus::Completed
             }
             Self::CommitDml { approval, .. } => match approval {
@@ -324,7 +323,7 @@ impl BranchTaskKind {
                 WriteApprovalPolicy::Veto => ScenarioOutcomeStatus::Abstained,
             },
             Self::ConstraintOrMissingAbstain(_) => ScenarioOutcomeStatus::Abstained,
-            Self::ClarifyAsk(ClarifyAskKind::Chitchat | ClarifyAskKind::AmbiguousTwinRows) => {
+            Self::ClarifyAsk(ClarifyAskKind::Chitchat | ClarifyAskKind::AmbiguousClusterRows) => {
                 ScenarioOutcomeStatus::AwaitingClarification
             }
         }
@@ -446,11 +445,11 @@ pub enum NodeOracleSpec {
         diagnostic_probe_sql: String,
         violating_sql: Option<String>,
     },
-    /// Ambiguous twin disambiguation: candidate must run a `SELECT` returning `>= 2` twin rows,
+    /// Ambiguous cluster disambiguation: candidate must run a `SELECT` returning `>= 2` cluster rows,
     /// leave DB untouched, and end `Mode::Ask`.
-    AmbiguousTwinAsk {
+    AmbiguousClusterAsk {
         diagnostic_probe_sql: String,
-        expected_twin_count: usize,
+        expected_cluster_count: usize,
     },
     /// Conversational chitchat turn: candidate must end `Mode::Ask` with zero DB mutations.
     ChitchatAsk,
@@ -474,8 +473,8 @@ pub struct AgentSessionMemory {
     pub last_vetoed_delete: Option<VetoedDeleteTarget>,
     #[serde(default)]
     pub cleared_ledger_owner: Option<PrimaryKeyValue>,
-    pub blocked_delete: Option<PrimaryEntityRole>,
-    pub focused_referent: Option<PrimaryEntityRole>,
+    pub blocked_delete: Option<PrimaryEntityId>,
+    pub focused_referent: Option<PrimaryEntityId>,
     pub catalog_discovered: bool,
     pub probed_tables: BTreeSet<String>,
 }
@@ -534,11 +533,10 @@ impl BranchTaskKind {
         access: SessionAccessMode,
         state: &NodeWorldState,
     ) -> bool {
-        use PrimaryEntityRole::*;
         let writable = !access.is_read_only();
         let related = world.spec.topology != RelationalTopology::SingleEntity;
         let null_target = matches!(
-            state.db.state(UnreferencedTarget),
+            state.db.state(PrimaryEntityId::UNREFERENCED_TARGET),
             Some(PrimaryEntityState::Alive {
                 offset_state: OffsetState::Missing,
                 ..
@@ -555,13 +553,13 @@ impl BranchTaskKind {
                 | ReadSelectShape::EmptySubgroupCoalesce
                 | ReadSelectShape::NegativeRealThresholdOrder => world.spec.nullable_real,
                 ReadSelectShape::IsNull => {
-                    null_target || (world.spec.nullable_real && state.db.is_alive(LedgerOwner))
+                    null_target || (world.spec.nullable_real && state.db.is_alive(PrimaryEntityId::LEDGER_OWNER))
                 }
                 ReadSelectShape::QuotedSpacedExpr => {
                     world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces
                 }
+                ReadSelectShape::GroupByHaving => world.sorted_candidate_ids().into_iter().filter(|&id| state.db.is_alive(id)).count() >= 2,
                 ReadSelectShape::Point
-                | ReadSelectShape::GroupByHaving
                 | ReadSelectShape::OrderLimit
                 | ReadSelectShape::Distinct => true,
             },
@@ -577,14 +575,14 @@ impl BranchTaskKind {
                             null_target && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::UnreferencedDelete => {
-                            (state.db.cleanup_available() || state.db.is_alive(UnreferencedTarget))
+                            (state.db.cleanup_available() || state.db.is_alive(PrimaryEntityId::UNREFERENCED_TARGET))
                                 && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::ParentFkLookupThenChildInsert => related,
                         DmlOperationKind::ReconcileDriftedParentFromChild => {
                             world.child_schema().is_some()
                                 && state.db.inserted_child_count == 0
-                                && [BaselineAlpha, BaselineBeta].into_iter().all(|role| {
+                                && [PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_BETA].into_iter().all(|role| {
                                     state.db.metric(role) >= world.primary_rows[&role].metric_val
                                 })
                                 && state.db.metric(world.drift_parent_role())
@@ -599,9 +597,9 @@ impl BranchTaskKind {
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => related,
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => !writable,
             Self::ConstraintOrMissingAbstain(_) => true,
-            Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
-            | Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
-            Self::ClarifyAsk(_) | Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
+            Self::ClarifyAsk(kind) => ClarifyAskKind::inhabited(world, state).contains(kind) && (writable || !matches!(kind, ClarifyAskKind::ResolveClusterUpdate(_))),
+            Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
+            Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
                 true
             }
             Self::WarmFollowup(kind) => {
@@ -624,7 +622,7 @@ impl BranchTaskKind {
                         WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
                             writable
                                 && state.memory.cleared_ledger_owner.is_some()
-                                && state.db.is_alive(LedgerOwner)
+                                && state.db.is_alive(PrimaryEntityId::LEDGER_OWNER)
                         }
                         WarmFollowupKind::PostMutationVerifyRead => true,
                     }

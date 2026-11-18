@@ -172,7 +172,7 @@ pub fn arb_persona_card() -> impl Strategy<Value = PersonaCard> {
 pub enum FloorRelic {
     NullableTrap,
     SoftDeletedGhosts,
-    AmbiguousDisplayTwins,
+    AmbiguousDisplayClusters,
     LegacyDeprecatedColCruft,
 }
 
@@ -180,7 +180,7 @@ impl FloorRelic {
     pub const MAIN_POOL: [Self; 3] = [
         Self::NullableTrap,
         Self::SoftDeletedGhosts,
-        Self::AmbiguousDisplayTwins,
+        Self::AmbiguousDisplayClusters,
     ];
 
     pub const XHARD_POOL: [Self; 1] = [Self::LegacyDeprecatedColCruft];
@@ -188,7 +188,7 @@ impl FloorRelic {
     pub const ALL: [Self; 4] = [
         Self::NullableTrap,
         Self::SoftDeletedGhosts,
-        Self::AmbiguousDisplayTwins,
+        Self::AmbiguousDisplayClusters,
         Self::LegacyDeprecatedColCruft,
     ];
 
@@ -197,7 +197,7 @@ impl FloorRelic {
         match self {
             Self::NullableTrap => "nullable_trap",
             Self::SoftDeletedGhosts => "soft_deleted_ghosts",
-            Self::AmbiguousDisplayTwins => "ambiguous_display_twins",
+            Self::AmbiguousDisplayClusters => "ambiguous_display_candidates",
             Self::LegacyDeprecatedColCruft => "legacy_deprecated_col_cruft",
         }
     }
@@ -205,7 +205,7 @@ impl FloorRelic {
     #[must_use]
     pub const fn min_act(self) -> NurseryAct {
         match self {
-            Self::NullableTrap | Self::SoftDeletedGhosts | Self::AmbiguousDisplayTwins => {
+            Self::NullableTrap | Self::SoftDeletedGhosts | Self::AmbiguousDisplayClusters => {
                 NurseryAct::MainGame
             }
             Self::LegacyDeprecatedColCruft => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
@@ -246,7 +246,7 @@ impl FloorRelic {
         let touches_display_handle = matches!(
             task,
             BranchTaskKind::ClarifyAsk(
-                ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+                ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
             ) | BranchTaskKind::ReadSelect(ReadSelectShape::GroupByHaving)
                 | BranchTaskKind::CommitDml {
                     op: DmlOperationKind::Insert,
@@ -256,7 +256,7 @@ impl FloorRelic {
         match self {
             Self::NullableTrap => world.spec.nullable_real && touches_nullable_real,
             Self::SoftDeletedGhosts => world.spec.table_count >= 2 && !is_pure_read,
-            Self::AmbiguousDisplayTwins => touches_display_handle,
+            Self::AmbiguousDisplayClusters => touches_display_handle,
             Self::LegacyDeprecatedColCruft => {
                 world.spec.decoy_column_count > 0
                     && !visibility.is_blind()
@@ -274,7 +274,7 @@ impl FloorRelic {
             Self::SoftDeletedGhosts => {
                 "Warn that voided or inactive historical rows may lurk in related tables and must be respected carefully."
             }
-            Self::AmbiguousDisplayTwins => {
+            Self::AmbiguousDisplayClusters => {
                 "Note that multiple rows sometimes share similar display handles, so verify uniqueness before mutating."
             }
             Self::LegacyDeprecatedColCruft => {
@@ -309,7 +309,11 @@ impl FloorRelic {
                     changed = true;
                 }
             }
-            Self::AmbiguousDisplayTwins if act.tier_rank() >= 1 => {
+            Self::AmbiguousDisplayClusters if act.tier_rank() >= 1 => {
+                if sv.ambiguity_cluster_cardinality < 2 {
+                    sv = sv.with_dimension(RogueliteDimension::AmbiguityClusterCardinality, 2);
+                    changed = true;
+                }
                 if sv.identifier_swarm_collision < 12 {
                     sv = sv.with_dimension(RogueliteDimension::IdentifierSwarmCollision, 12);
                     changed = true;
@@ -880,7 +884,7 @@ impl TurnHazardCard {
                             ..
                         } | BranchTaskKind::ConstraintOrMissingAbstain(_)
                             | BranchTaskKind::ClarifyAsk(
-                                ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+                                ClarifyAskKind::ResolveClusterUpdate(_)
                             )
                             | BranchTaskKind::WarmFollowup(
                                 WarmFollowupKind::PostVetoApprovedDelete
@@ -1012,7 +1016,7 @@ impl ModifierCard {
         // Floor (4)
         Self::Floor(FloorRelic::NullableTrap),
         Self::Floor(FloorRelic::SoftDeletedGhosts),
-        Self::Floor(FloorRelic::AmbiguousDisplayTwins),
+        Self::Floor(FloorRelic::AmbiguousDisplayClusters),
         Self::Floor(FloorRelic::LegacyDeprecatedColCruft),
         // Actor (13)
         Self::Actor(ActorChannelCard::PoliteCasual),

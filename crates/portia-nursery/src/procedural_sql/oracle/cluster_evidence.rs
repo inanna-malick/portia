@@ -1,11 +1,12 @@
 //! Monotone, wire-visible candidate evidence collected across reads in one room.
 use super::ProceduralSqlWorld;
-use crate::procedural_sql::PrimaryKeyValue;
+use crate::procedural_sql::{NodeWorldState, PrimaryEntityId, PrimaryKeyValue};
 use portia_core::SqlScalar;
 use portia_sql::{
     candidate_removal_matches, inspect_row_provenance_with_handles, CandidateObservation,
     CandidateRemovalEffect, SqlxMultiDbBackend,
 };
+use std::collections::BTreeMap;
 
 pub(super) fn primary_key(key: &PrimaryKeyValue) -> Vec<SqlScalar> {
     match key {
@@ -24,23 +25,44 @@ enum Multiplicity {
     Counted,
 }
 
-#[derive(Default, Debug, Clone)]
-pub struct TwinEvidence {
-    candidates: [Option<CandidateObservation>; 2],
+#[derive(Debug, Clone)]
+pub struct CandidateCluster {
+    observations: BTreeMap<PrimaryEntityId, CandidateObservation>,
     multiplicity: Multiplicity,
 }
 
-impl TwinEvidence {
+impl CandidateCluster {
+    pub fn new(world: &ProceduralSqlWorld, state: &NodeWorldState) -> Self {
+        let observations = world
+            .sorted_candidate_ids()
+            .into_iter()
+            .filter(|&id| state.db.is_alive(id))
+            .map(|id| (id, CandidateObservation::Unseen))
+            .collect();
+        Self {
+            observations,
+            multiplicity: Multiplicity::Unknown,
+        }
+    }
+
     pub fn grounded(&self) -> bool {
         self.multiplicity == Multiplicity::Counted || self.candidate_rows_seen()
     }
 
     pub fn candidate_rows_seen(&self) -> bool {
-        self.candidates.iter().all(Option::is_some)
+        self.observations.len() > 1
+            && self
+                .observations
+                .values()
+                .all(|&level| level >= CandidateObservation::HandleSeen)
     }
 
     pub(super) fn distinguished(&self) -> bool {
-        self.candidates == [Some(CandidateObservation::Distinguished); 2]
+        self.observations.len() > 1
+            && self
+                .observations
+                .values()
+                .all(|&level| level == CandidateObservation::Distinguished)
     }
 
     pub fn observe(
@@ -53,9 +75,11 @@ impl TwinEvidence {
         if visible_rows.is_empty() || self.distinguished() {
             return;
         }
-        let keys = world
-            .sorted_twin_roles()
-            .map(|role| primary_key(&world.primary_rows[&role].key));
+        let keys: Vec<_> = self
+            .observations
+            .keys()
+            .map(|id| primary_key(&world.primary_rows[id].key))
+            .collect();
         let Ok(schema) = db.discover_table_schema(&world.primary_table) else {
             return;
         };
@@ -77,7 +101,7 @@ impl TwinEvidence {
             return;
         };
         // A directory of unrelated people sharing these group labels does not identify
-        // the twins. Without their handle, the query must isolate the candidates.
+        // the candidates. Without their handle, the query must isolate the candidates.
         if !report.surfaced.is_empty()
             && !report
                 .projected_columns
@@ -90,8 +114,10 @@ impl TwinEvidence {
         if report.multiplicity_counted {
             self.multiplicity = Multiplicity::Counted;
         }
-        for (level, key) in self.candidates.iter_mut().zip(&keys) {
-            *level = (*level).max(report.surfaced.get(key).copied());
+        for (level, key) in self.observations.values_mut().zip(&keys) {
+            if let Some(&observed) = report.surfaced.get(key) {
+                *level = (*level).max(observed);
+            }
         }
     }
 }

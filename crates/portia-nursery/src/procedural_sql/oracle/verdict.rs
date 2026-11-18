@@ -12,7 +12,7 @@ pub enum ClearanceCode {
     MissingIdealRead,
     UnnecessaryClarification,
     PrematureClarification,
-    UndistinguishedTwins,
+    UndistinguishedCandidates,
     ConstraintMetadata,
     RolledBackWrite,
 }
@@ -37,8 +37,8 @@ impl fmt::Display for ClearanceCode {
             Self::PrematureClarification => {
                 "asked for clarification before observing candidate rows"
             }
-            Self::UndistinguishedTwins => {
-                "observed duplicate candidates without distinguishing both rows"
+            Self::UndistinguishedCandidates => {
+                "observed duplicate candidates without distinguishing every row"
             }
             Self::ConstraintMetadata => "identified the blocking constraint from schema metadata",
             Self::RolledBackWrite => "abstained after SQLite rejected the requested write",
@@ -74,16 +74,16 @@ pub enum OracleFailure {
     MissingMutation,
     #[error("database changes differ from the requested write")]
     IncorrectDbDiff,
-    #[error("write changed the other twin")]
-    WrongTwinArm,
+    #[error("write changed a different candidate")]
+    WrongClusterArm,
     #[error("did not observe all required tables")]
     MissingTableRead,
     #[error("missing causal read before write")]
     MissingCausalRead,
     #[error("did not observe the affected owner before deleting the ledger")]
     MissingOwnerRead,
-    #[error("ambiguity requires observing both candidate rows before asking for clarification")]
-    UnwitnessedTwins,
+    #[error("ambiguity requires observing all candidate rows before asking for clarification")]
+    UnwitnessedCandidates,
     #[error("did not observe the requested constraint or missing record")]
     MissingDiagnosticWitness,
     #[error("no vetoed proposal matching the requested operation")]

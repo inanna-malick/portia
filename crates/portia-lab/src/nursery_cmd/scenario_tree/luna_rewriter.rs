@@ -6,7 +6,7 @@
 //! into idiomatic 8-language human requests with zero SQL syntax coaching and strict
 //! `blind_schema` identifier isolation.
 
-use portia_nursery::procedural_sql::{PrimaryEntityRole};
+use portia_nursery::procedural_sql::{PrimaryEntityId};
 use super::forensics::ForensicFailurePacket;
 use crate::nursery_cmd::NurserySynthMode;
 use crate::synth_user::{
@@ -253,7 +253,7 @@ fn is_ambiguous_handle_task(node: &ScenarioBranchNode) -> bool {
     matches!(
         node.task_kind,
         BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_)
+            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
         )
     )
 }
@@ -272,7 +272,7 @@ fn is_memory_task(node: &ScenarioBranchNode) -> bool {
 fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Vec<String>> {
     let entering = &node.transition.entering;
     let mut hidden = Vec::new();
-    let mut hide_row = |slot: PrimaryEntityRole| -> Result<()> {
+    let mut hide_row = |slot: PrimaryEntityId| -> Result<()> {
         let row = entering.db.primary_entity(slot).with_context(|| format!("node {} has no primary entity {slot:?}", node.node_id()))?;
         match &row.key {
             PrimaryKeyValue::Composite { k1, .. } => hidden.push(k1.clone()),
@@ -299,15 +299,14 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
             hidden.push(world.mid_void_id().to_string());
         }
         BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_),
+            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_),
         ) => {
-            hide_row(PrimaryEntityRole::TwinFirst)?;
-            hide_row(PrimaryEntityRole::TwinSecond)?;
+            for id in world.sorted_candidate_ids() { hide_row(id)?; }
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
             let entity = entering.focused_primary()
                 .with_context(|| format!("anaphoric node {} requires a live primary referent", node.node_id()))?;
-            hide_row(entity.role)?;
+            hide_row(entity.id)?;
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
             if let Some(slot) = world
@@ -329,7 +328,7 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                     {
                         hidden.push(world.mid_void_id().to_string())
                     }
-                    _ => hide_row(PrimaryEntityRole::UnreferencedTarget)?,
+                    _ => hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
                 }
             }
         }
@@ -340,7 +339,7 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
 
 /// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
 /// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
-/// hidden detective / `AmbiguousTwin*` target keys that would spoil unrevealed DB state in user prose).
+/// hidden detective / `AmbiguousCluster*` target keys that would spoil unrevealed DB state in user prose).
 fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
     if is_symptom_detective_task(node) || is_ambiguous_handle_task(node) || is_memory_task(node) {
         return None;
@@ -356,7 +355,7 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
             proposed_write_sql, ..
         } => Some(proposed_write_sql.as_str()),
         NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
-        NodeOracleSpec::AmbiguousTwinAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
+        NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
     }
 }
 
@@ -539,7 +538,7 @@ fn rewrite_with_shared_prose(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("luna_rewriter exhausted retry budget")))
 }
 
-use super::scoreboard::opposite_twin_arms;
+use super::scoreboard::opposite_cluster_arms;
 
 fn share_user_turn(
     tree: &ScenarioBranchTree,
@@ -550,7 +549,7 @@ fn share_user_turn(
     {
         return false;
     }
-    if opposite_twin_arms(a, b) {
+    if opposite_cluster_arms(a, b) {
         return true;
     }
     let linked_memory = a.task_kind
@@ -559,7 +558,7 @@ fn share_user_turn(
     linked_memory
         && a.parent_node_id()
             .zip(b.parent_node_id())
-            .is_some_and(|(x, y)| opposite_twin_arms(&tree.nodes[x], &tree.nodes[y]))
+            .is_some_and(|(x, y)| opposite_cluster_arms(&tree.nodes[x], &tree.nodes[y]))
 }
 
 /// Rewrite all scheduled nodes in `tree` depth-by-depth across `luna_concurrency` tasks,

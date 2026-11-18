@@ -28,7 +28,7 @@ pub struct ViewBlueprint {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JunctionLink {
-    pub owner: PrimaryEntityRole,
+    pub owner: PrimaryEntityId,
     pub right_id: i64,
     pub right_label: String,
     pub weight: i64,
@@ -58,8 +58,8 @@ pub struct AuditTrailSchema {
     pub owner_fk_cols: PrimaryKeyColumns,
     pub event_kind_col: String,
     pub event_epoch_col: String,
-    pub archive_target: PrimaryEntityRole,
-    pub archived_owner: PrimaryEntityRole,
+    pub archive_target: PrimaryEntityId,
+    pub archived_owner: PrimaryEntityId,
     pub archived_epoch: i64,
     pub archive_epoch: i64,
     pub archive_kind: String,
@@ -137,10 +137,10 @@ impl WorldCatalog {
             RelationalTopology::ManyToManyJunction => {
                 let ord = shuffled_ranks::<4>(spec.seed, 0x5249_4748);
                 let roles = [
-                    PrimaryEntityRole::BaselineAlpha,
-                    PrimaryEntityRole::BaselineBeta,
-                    PrimaryEntityRole::UnreferencedTarget,
-                    PrimaryEntityRole::LedgerOwner,
+                    PrimaryEntityId::BASELINE_ALPHA,
+                    PrimaryEntityId::BASELINE_BETA,
+                    PrimaryEntityId::UNREFERENCED_TARGET,
+                    PrimaryEntityId::LEDGER_OWNER,
                 ];
                 let owners = shuffled_ranks::<4>(spec.seed, 0x4f57_4e52);
                 let id_base = 101 + (mix64(spec.seed, 0x4a55_4e43) % 1800) as i64;
@@ -181,12 +181,12 @@ impl WorldCatalog {
             RelationalTopology::SoftDeleteAndAuditTrail => {
                 let pairs = [
                     [
-                        PrimaryEntityRole::BaselineAlpha,
-                        PrimaryEntityRole::UnreferencedTarget,
+                        PrimaryEntityId::BASELINE_ALPHA,
+                        PrimaryEntityId::UNREFERENCED_TARGET,
                     ],
                     [
-                        PrimaryEntityRole::BaselineBeta,
-                        PrimaryEntityRole::LedgerOwner,
+                        PrimaryEntityId::BASELINE_BETA,
+                        PrimaryEntityId::LEDGER_OWNER,
                     ],
                 ];
                 let pair = pairs[(mix64(spec.seed, 0x4752_4f55) % 2) as usize];

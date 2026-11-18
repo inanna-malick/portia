@@ -3,7 +3,7 @@ use crate::nursery_cmd::scenario_tree::*;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     build_three_act_eval_portfolio, BranchTaskKind, ClarifyAskKind, ScenarioBranchNode,
-    ScenarioBranchTree, ScenarioOutcomeStatus, TwinChoice, WarmFollowupKind, WorldPartition,
+    ScenarioBranchTree, ScenarioOutcomeStatus, WarmFollowupKind, WorldPartition,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -132,7 +132,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
             })
             .unwrap()
     };
-    for kind in [ClarifyAskKind::Chitchat, ClarifyAskKind::AmbiguousTwinRows] {
+    for kind in [ClarifyAskKind::Chitchat, ClarifyAskKind::AmbiguousClusterRows] {
         let (tree, node) = find(kind);
         let (receipts, replies) = play(tree, node.node_id(), None);
         assert_eq!(
@@ -142,19 +142,15 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         assert!(!replies.iter().any(|(depth, _)| *depth == node.depth()));
     }
 
-    let target =
-        |choice| BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice));
     let (tree, first, second) = trees
         .iter()
         .find_map(|tree| {
             tree.nodes.iter().find_map(|first| {
-                if first.task_kind != target(TwinChoice::First) {
-                    return None;
-                }
+                let BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(left)) = first.task_kind else { return None; };
                 let second = tree
                     .children_of(first.parent_node_id())
                     .into_iter()
-                    .find(|n| n.task_kind == target(TwinChoice::Second))?;
+                    .find(|n| matches!(n.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(right)) if right != left))?;
                 let has_aftermath = |n: &ScenarioBranchNode| {
                     tree.children_of(Some(n.node_id())).iter().any(|c| {
                         c.task_kind

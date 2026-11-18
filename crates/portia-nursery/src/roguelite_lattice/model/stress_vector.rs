@@ -28,7 +28,7 @@ pub struct RogueliteStressVector {
     pub ambiguity_cluster_cardinality: usize,
 }
 
-// Archived worlds generated before candidate cardinality was recorded had two twin rows.
+// Archived worlds generated before candidate cardinality was recorded had two cluster rows.
 fn default_cluster_cardinality() -> usize { 2 }
 
 impl RogueliteStressVector {

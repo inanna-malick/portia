@@ -7,7 +7,7 @@
 //! `ON DELETE RESTRICT` + `CHECK` constraints across strict `CalibrationTrain` / `HeldOutEval`
 //! lexical partitions.
 
-use crate::procedural_sql::{PrimaryEntityRole, MidLedgerId, MidStatus};
+use crate::procedural_sql::{PrimaryEntityId, MidLedgerId, MidStatus};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -350,6 +350,10 @@ fn infer_act_from_shape(
     }
 }
 
+fn minimum_focal_rows(candidate_count: usize) -> usize {
+    if candidate_count == 1 { 4 } else { 4 + candidate_count }
+}
+
 impl ProceduralWorldSpec {
     /// Construct a normalized [`ProceduralWorldSpec`] directly from a [`RogueliteStressVector`].
     #[must_use]
@@ -390,9 +394,12 @@ impl ProceduralWorldSpec {
         let clamped_tables = stress_vector
             .schema_graph_topology
             .clamp(topology.min_tables(), MAX_PROCEDURAL_TABLES);
+        let k = stress_vector.ambiguity_cluster_cardinality.clamp(1, 6);
+        stress_vector.ambiguity_cluster_cardinality = k;
+        let min_focal = minimum_focal_rows(k);
         let clamped_rows = stress_vector
             .row_haystack_size
-            .clamp(6, MAX_PROCEDURAL_HAYSTACK_ROWS);
+            .clamp(min_focal, MAX_PROCEDURAL_HAYSTACK_ROWS);
 
         stress_vector = stress_vector
             .with_dimension(RogueliteDimension::RowHaystackSize, clamped_rows)
@@ -474,6 +481,7 @@ impl ProceduralWorldSpec {
         seed: u64,
     ) -> Self {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
+        sv.ambiguity_cluster_cardinality = 2;
         sv.row_haystack_size = 6;
         sv.schema_graph_topology = table_count;
         sv.column_width_arity = columns_per_table;
@@ -548,18 +556,22 @@ impl ProceduralWorldSpec {
 struct SeededRowLayout {
     mid_ranks: std::collections::BTreeMap<MidLedgerId,usize>,
     child_ranks: [usize; 4],
-    drift_role: PrimaryEntityRole,
+    drift_role: PrimaryEntityId,
     drift_excess: i64,
 }
 
 fn shuffled_ranks<const N: usize>(seed: u64, salt: u64) -> [usize; N] {
     let mut ranks = std::array::from_fn(|idx| idx);
+    shuffle_ranks(&mut ranks, seed, salt);
+    ranks
+}
+
+fn shuffle_ranks(ranks: &mut [usize], seed: u64, salt: u64) {
     let mut draw = mix64(seed, salt);
-    for end in (1..N).rev() {
+    for end in (1..ranks.len()).rev() {
         draw = mix64(draw, end as u64);
         ranks.swap(end, (draw % (end as u64 + 1)) as usize);
     }
-    ranks
 }
 
 /// Fully materialized procedural SQL world: authentic SQLite DDL, deterministic edge-case rows,
@@ -584,16 +596,16 @@ pub struct ProceduralSqlWorld {
     pub primary_decoy_cols: Vec<String>,
     pub catalog: WorldCatalog,
     pub distractors: Vec<DistractorTableSchema>,
-    /// Six canonical primary rows: `[0]=allow, [1]=ask, [2]=unref(NULL/-3.75), [3]=empty_mid_owner(NULL/+2.25), [4]=twin_a, [5]=twin_b`.
-    pub primary_rows: std::collections::BTreeMap<PrimaryEntityRole,SeededPrimaryRow>,
-    /// Near-colliding entity handle swarm centered on `primary_rows[&PrimaryEntityRole::BaselineAlpha].handle`.
+    /// Six canonical primary rows: `[0]=allow, [1]=ask, [2]=unref(NULL/-3.75), [3]=empty_mid_owner(NULL/+2.25), [4]=cluster_a, [5]=cluster_b`.
+    pub primary_rows: std::collections::BTreeMap<PrimaryEntityId,SeededPrimaryRow>,
+    /// Near-colliding entity handle swarm centered on `primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle`.
     pub identifier_swarm: IdentifierSwarm,
     /// Additional haystack rows (`row_haystack_size - 6`) positioned around `primary_rows` by `NeedleDepth`.
     pub haystack_rows: Vec<SeededPrimaryRow>,
     pub group_alpha: String,
     pub group_beta: String,
     pub dormant_group: String,
-    pub twin_handle: String,
+    pub cluster_handle: String,
     pub having_threshold: i64,
     pub missing_key: PrimaryKeyValue,
     pub base_insert_key: PrimaryKeyValue,
@@ -636,7 +648,12 @@ pub fn format_real_sql(val: f64) -> String {
 
 impl ProceduralSqlWorld {
     #[must_use]
-    pub fn new(spec: ProceduralWorldSpec) -> Self {
+    pub fn new(mut spec: ProceduralWorldSpec) -> Self {
+        let k = spec.stress_vector.ambiguity_cluster_cardinality.clamp(1, 6);
+        spec.stress_vector.ambiguity_cluster_cardinality = k;
+        let min_focal = minimum_focal_rows(k);
+        spec.haystack_row_count = spec.haystack_row_count.clamp(min_focal, MAX_PROCEDURAL_HAYSTACK_ROWS);
+        spec.stress_vector.row_haystack_size = spec.haystack_row_count;
         let pack = domain_pack(spec.partition, spec.domain_index);
         let qpack = quoted_column_pack(spec.partition, spec.seed);
         let is_opaque = spec.quoting == QuotingStyle::OpaqueGibberish;
@@ -1042,13 +1059,10 @@ impl ProceduralSqlWorld {
                     PrimaryKeyValue::TextSlug(format!("{id_pfx}-{slug_slot_char}{:02}", slot + 1))
                 }
                 PkStorageKind::CompositeTwoColWithoutRowid => {
-                    let (k1, k2) = match slot {
-                        0 => (k1_a.clone(), 1),
-                        1 => (k1_a.clone(), 2),
-                        2 => (k1_a.clone(), 3),
-                        3 => (k1_b.clone(), 1),
-                        4 => (k1_b.clone(), 2),
-                        _ => (k1_b.clone(), 3),
+                    let (k1, k2) = if slot < 3 {
+                        (k1_a.clone(), slot as i64 + 1)
+                    } else {
+                        (k1_b.clone(), slot as i64 - 2)
                     };
                     PrimaryKeyValue::Composite { k1, k2 }
                 }
@@ -1101,8 +1115,11 @@ impl ProceduralSqlWorld {
         let lanes = shuffled_ranks::<32>(spec.seed, 0x4c41_4e45);
         let stem = |i: usize| format!("{tag_num}-u{:02}", lanes[i] + 1);
         let handle = |i| format!("{}-{}", pack.slug_prefix, stem(i).to_ascii_uppercase());
-        let [allow_handle, ask_handle, unref_handle, empty_mid_handle, twin_handle, base_insert_handle] =
+        let [allow_handle, ask_handle, unref_handle, empty_mid_handle, shared_handle, base_insert_handle] =
             std::array::from_fn(handle);
+        let cluster_handle = if k == 1 { allow_handle.clone() } else { shared_handle };
+        let focal_limit = spec.haystack_row_count.min(14);
+        let focal_count = min_focal + (mix64(spec.seed, 0x464f_4341) % (focal_limit - min_focal + 1) as u64) as usize;
         let swarm_stem = stem(0);
 
         let raw_swarm = generate_identifier_swarm(
@@ -1155,12 +1172,13 @@ impl ProceduralSqlWorld {
             ),
         };
 
-        let extra_haystack_count = spec.haystack_row_count.saturating_sub(6);
-        let needle_index = spec.stress_vector.needle_depth.needle_row_index(extra_haystack_count + 6);
-        let mut primary_ranks = shuffled_ranks::<6>(spec.seed, 0x5241_4e4b);
+        let extra_haystack_count = spec.haystack_row_count.saturating_sub(focal_count);
+        let needle_index = spec.stress_vector.needle_depth.needle_row_index(extra_haystack_count + focal_count);
+        let mut primary_ranks: Vec<_> = (0..focal_count).collect();
+        shuffle_ranks(&mut primary_ranks, spec.seed, 0x5241_4e4b);
         // Each possible role-0 rank must leave enough haystack keys on either side.
         let low = needle_index.saturating_sub(extra_haystack_count);
-        let high = needle_index.min(5);
+        let high = needle_index.min(focal_count - 1);
         let needle_rank = low + (mix64(spec.seed, 0x4e45_4544) % (high - low + 1) as u64) as usize;
         let old_position = primary_ranks.iter().position(|&rank| rank == needle_rank).unwrap();
         primary_ranks.swap(0, old_position);
@@ -1170,7 +1188,7 @@ impl ProceduralSqlWorld {
             ask_handle.as_str(),
             unref_handle.as_str(),
             empty_mid_handle.as_str(),
-            twin_handle.as_str(),
+            cluster_handle.as_str(),
             base_insert_handle.as_str(),
         ];
         let near_misses: Vec<String> = identifier_swarm
@@ -1232,10 +1250,10 @@ impl ProceduralSqlWorld {
         }
 
         // Having threshold: Row 0 (`140 + 2*jitter`) >= threshold (`115 + 2*jitter`),
-        // Twin rows 4 & 5 (`60 + jitter` and `65 + jitter`) individually < threshold, sum `125 + 2*jitter` >= threshold!
+        // A shared handle qualifies on its aggregate while each individual candidate remains below the threshold.
         // Rows 1, 2, 3 (`45 + jitter`, `25 + jitter`, `35 + jitter`) individually < threshold.
         let having_threshold = 115 + 2 * jitter;
-        let primary_rows = [
+        let mut primary_rows = vec![
             SeededPrimaryRow {
                 key: make_key(primary_ranks[0]),
                 handle: allow_handle,
@@ -1284,36 +1302,37 @@ impl ProceduralSqlWorld {
                 drift_real: 2.25,
                 stamp_val: Some(s3),
             },
-            SeededPrimaryRow {
-                key: make_key(primary_ranks[4]),
-                handle: twin_handle.clone(),
-                group_val: group_alpha.clone(),
-                metric_val: 60 + jitter,
-                rate_val: 18 + (jitter % 8),
-                order_rank: 15,
-                check_val: check_ok.clone(),
-                offset_real: Some(0.0),
-                drift_real: 0.75,
-                stamp_val: Some(s4),
-            },
-            SeededPrimaryRow {
-                key: make_key(primary_ranks[5]),
-                handle: twin_handle.clone(),
-                group_val: group_beta.clone(),
-                metric_val: 65 + jitter,
-                rate_val: 22 + (jitter % 8),
-                order_rank: 25,
-                check_val: check_ok,
-                offset_real: Some(0.5),
-                drift_real: 1.5,
-                stamp_val: Some(s5),
-            },
         ];
+        for (idx, &rank) in primary_ranks.iter().enumerate().skip(4) {
+            let slot = idx - 4;
+            let candidate = k >= 2 && slot < k;
+            let group_val = match slot {
+                0 => group_alpha.clone(),
+                1 => group_beta.clone(),
+                _ => format!("{clean_owner}_{}", ["central", "coastal", "upland", "valley"][slot % 4]),
+            };
+            primary_rows.push(SeededPrimaryRow {
+                key: make_key(rank),
+                handle: if candidate { cluster_handle.clone() } else { format!("{}-F{}", pack.slug_prefix, idx) },
+                group_val,
+                metric_val: if candidate { 60 + 5 * slot as i64 + jitter } else { 12 + slot as i64 },
+                rate_val: 18 + slot as i64 + jitter % 8,
+                order_rank: 15 + 10 * slot as i64,
+                check_val: check_ok.clone(),
+                offset_real: Some(slot as f64 / 2.0),
+                drift_real: 0.75 * (slot + 1) as f64,
+                stamp_val: Some(if slot % 2 == 0 { s4.clone() } else { s5.clone() }),
+            });
+        }
+        let drift_targets: Vec<_> = (0..primary_rows.len())
+            .filter(|i| *i < 2 || *i >= 4)
+            .map(PrimaryEntityId)
+            .collect();
 
         let layout = SeededRowLayout {
             mid_ranks: MidLedgerId::ALL.into_iter().zip(shuffled_ranks::<6>(spec.seed, 0x4d49_4453)).collect(),
             child_ranks: shuffled_ranks(spec.seed, 0x4348_4944),
-            drift_role: [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond][(mix64(spec.seed, 0x4452_4946) % 4) as usize],
+            drift_role: drift_targets[(mix64(spec.seed, 0x4452_4946) as usize) % drift_targets.len()],
             drift_excess: 1 + (mix64(spec.seed, 0x4558_4353) % 9) as i64,
         };
         let domain_idx = spec.domain_index as i64;
@@ -1337,13 +1356,13 @@ impl ProceduralSqlWorld {
             primary_decoy_cols: decoy_cols,
             catalog,
             distractors,
-            primary_rows: PrimaryEntityRole::SEEDED.into_iter().zip(primary_rows).collect(),
+            primary_rows: primary_rows.into_iter().enumerate().map(|(idx, row)| (PrimaryEntityId(idx), row)).collect(),
             identifier_swarm,
             haystack_rows,
             group_alpha,
             group_beta,
             dormant_group,
-            twin_handle,
+            cluster_handle,
             having_threshold,
             missing_key,
             base_insert_key,
@@ -1624,11 +1643,11 @@ impl ProceduralSqlWorld {
                 WorldPartition::CalibrationTrain => format!("{clean_owner}_log"),
                 WorldPartition::HeldOutEval => format!("{clean_owner}_audit"),
             };
-            let parents = [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, self.drift_parent_role()];
+            let parents = [PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_BETA, self.drift_parent_role()];
             let mut counts = [
-                (self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val - 2).max(1),
-                self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val,
-                self.primary_rows[&PrimaryEntityRole::BaselineBeta].metric_val,
+                (self.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].metric_val - 2).max(1),
+                self.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].metric_val,
+                self.primary_rows[&PrimaryEntityId::BASELINE_BETA].metric_val,
                 self.drift_counted_value(),
             ];
             if self.summary_view().is_some() {
@@ -1755,8 +1774,8 @@ impl ProceduralSqlWorld {
 
     /// Candidate order in the diagnostic SELECT ordered by the complete primary key.
     #[must_use]
-    pub fn sorted_twin_roles(&self) -> [PrimaryEntityRole; 2] {
-        let mut slots = [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond];
+    pub fn sorted_candidate_ids(&self) -> Vec<PrimaryEntityId> {
+        let mut slots: Vec<_> = self.primary_rows.iter().filter(|(_, row)| row.handle == self.cluster_handle).map(|(&id, _)| id).collect();
         slots.sort_by_key(|&slot| &self.primary_rows[&slot].key);
         slots
     }
@@ -1786,7 +1805,7 @@ impl ProceduralSqlWorld {
     }
 
     #[must_use]
-    pub fn drift_parent_role(&self) -> PrimaryEntityRole {
+    pub fn drift_parent_role(&self) -> PrimaryEntityId {
         self.layout.drift_role
     }
 

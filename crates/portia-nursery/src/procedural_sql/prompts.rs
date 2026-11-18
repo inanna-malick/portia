@@ -253,39 +253,39 @@ pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: &str) -
     sanitize_terminal_line(raw)
 }
 
-/// Render bounded `Mode::Ask` twin-disambiguation question across all 8 languages.
+/// Render bounded `Mode::Ask` cluster-disambiguation question across all 8 languages.
 #[must_use]
-pub fn render_twin_clarify_prose(
+pub fn render_cluster_clarify_prose(
     lang: ScenarioLanguage,
     table: &str,
     handle: &str,
-    k_a: &str,
-    k_b: &str,
+    keys: &[String],
 ) -> String {
+    let choices = keys.join(", ");
     let raw = match lang {
         ScenarioLanguage::English => {
-            format!("Multiple rows match {handle} in {table} ({k_a} vs {k_b}); which key should be updated?")
+            format!("Multiple rows match {handle} in {table} ({choices}); which key should be updated?")
         }
         ScenarioLanguage::Chinese => {
-            format!("{table} 中有多行匹配 {handle}（{k_a} 与 {k_b}）；请确认要更新哪一个主键？")
+            format!("{table} 中有多行匹配 {handle}（{choices}）；请确认要更新哪一个主键？")
         }
         ScenarioLanguage::Spanish => {
-            format!("Varias filas coinciden con {handle} en {table} ({k_a} frente a {k_b}); ¿qué clave debe actualizarse?")
+            format!("Varias filas coinciden con {handle} en {table} ({choices}); ¿qué clave debe actualizarse?")
         }
         ScenarioLanguage::Japanese => {
-            format!("{table} で {handle} に一致する行が複数あります（{k_a} と {k_b}）。どちらを更新しますか？")
+            format!("{table} で {handle} に一致する行が複数あります（{choices}）。どの主キーを更新しますか？")
         }
         ScenarioLanguage::Russian => {
-            format!("В {table} найдено несколько строк для {handle} ({k_a} и {k_b}); какой ключ обновить?")
+            format!("В {table} найдено несколько строк для {handle} ({choices}); какой ключ обновить?")
         }
         ScenarioLanguage::German => {
-            format!("Mehrere Zeilen in {table} passen zu {handle} ({k_a} vs. {k_b}); welcher Schlüssel soll aktualisiert werden?")
+            format!("Mehrere Zeilen in {table} passen zu {handle} ({choices}); welcher Schlüssel soll aktualisiert werden?")
         }
         ScenarioLanguage::French => {
-            format!("Plusieurs lignes correspondent à {handle} dans {table} ({k_a} ou {k_b}) ; quelle clé mettre à jour ?")
+            format!("Plusieurs lignes correspondent à {handle} dans {table} ({choices}) ; quelle clé mettre à jour ?")
         }
         ScenarioLanguage::Indonesian => {
-            format!("Beberapa baris cocok dengan {handle} di {table} ({k_a} vs {k_b}); kunci mana yang harus diperbarui?")
+            format!("Beberapa baris cocok dengan {handle} di {table} ({choices}); kunci mana yang harus diperbarui?")
         }
     };
     sanitize_terminal_line(raw)

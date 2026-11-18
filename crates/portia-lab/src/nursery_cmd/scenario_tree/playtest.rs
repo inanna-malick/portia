@@ -121,7 +121,7 @@ fn open_rehydrated_driver_and_cycles(
     driver.set_read_only(node.is_read_only())?;
 
     let mut cycles = TurnCycleDetector::default();
-    let mut clarification = RoomClarification::default();
+    let mut clarification = RoomClarification::new(world, node);
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
