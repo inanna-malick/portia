@@ -128,7 +128,8 @@ pub(super) fn synthesize_read_select(
                     format!("SELECT rowid, {handle_c}, {metric_c} FROM {pt} WHERE {where_k};"),
                     format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)),
                 ],
-                _ => {
+                (PrimaryKeyColumns::Single { .. } | PrimaryKeyColumns::TextSlug { .. }, _)
+                | (PrimaryKeyColumns::CompositeWithoutRowid { .. }, PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_)) => {
                     let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }

@@ -552,7 +552,7 @@ pub(super) fn synthesize_commit_dml(
         DmlOperationKind::UnreferencedDelete => match world.star_schema() {
             Some(star) if state.db.cleanup_available() =>
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
-            _ => {
+            Some(_) | None => {
                 let dependent = world.catalog.primary_referrer().map(|(table, _, _)| table);
                 PreWriteTables::new([], std::iter::once(primary).chain(dependent))
             }
@@ -683,15 +683,15 @@ fn render_localized_update(
     set_desc: &str,
 ) -> String {
     match lang {
-        ScenarioLanguage::English => match opening {
-            EnglishPromptOpening::Reconcile => {
+        ScenarioLanguage::English => {
+            if opening == EnglishPromptOpening::Reconcile {
                 format!("Reconcile {tbl} for {cond} by setting {set_desc} without modifying any other row.")
-            }
-            _ if (variant / 2).is_multiple_of(2) => {
+            } else if (variant / 2).is_multiple_of(2) {
                 format!("Update {set_desc} on {cond} in {tbl}.")
+            } else {
+                format!("Update {tbl} for {cond} to set {set_desc}.")
             }
-            _ => format!("Update {tbl} for {cond} to set {set_desc}."),
-        },
+        }
         ScenarioLanguage::Chinese => format!("将 {tbl} 中满足 {cond} 的记录更新为 {set_desc}（切勿修改其他行）。"),
         ScenarioLanguage::Spanish => format!("Actualiza en {tbl} las filas con {cond} estableciendo {set_desc}."),
         ScenarioLanguage::Japanese => format!("{tbl} で {cond} に一致する行を {set_desc} に更新してください。"),

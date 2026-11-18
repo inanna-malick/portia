@@ -395,14 +395,20 @@ pub(super) fn change_active_members(world: &ProceduralSqlWorld, state: &NodeWorl
     } else {
         let text = ["Set the metric for all active members of this group. Leave archived members unchanged.","将该组所有活跃成员的指标设为指定值，保留已归档成员原值。",
             "Fija la métrica de todos los miembros activos de este grupo. Conserva los valores archivados.","このグループの有効なメンバーだけの指標を設定し、アーカイブ済みの値は保持してください。",
-            "Установите показатель активных участников группы. Сохраните значения архивных записей.","Setze den Wert aller aktiven Gruppenmitglieder. Archiviere Datensätze behalten ihren Wert.",
+            "Установите показатель активных участников группы. Сохраните значения архивных записей.","Setze den Wert aller aktiven Gruppenmitglieder. Archivierte Datensätze behalten ihren Wert.",
             "Règle la mesure des membres actifs de ce groupe et préserve les valeurs archivées.","Atur metrik semua anggota aktif grup ini. Pertahankan nilai anggota yang diarsipkan."][ctx.language().index()];
         (text,format!("{} = {group} · {} = {value}",nouns.group,nouns.metric),format!("{} = {}",qi(&world.group_col),sql_str(&group)),format!("{metric} = {value}"))
     };
     let predicate = format!("{filter} AND {archived} IS NULL");
+    let filtered = format!("SELECT {keys}, {metric} FROM {table} WHERE {predicate} ORDER BY {keys} LIMIT 10;");
+    let (hop1_sql, hop2_sql) = if archive && world.spec.haystack_row_count > portia_sql::session::MAX_WIRE_OBSERVATION_ROWS {
+        (format!("SELECT * FROM {table};"), Some(filtered))
+    } else {
+        (filtered, None)
+    };
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Update, prompt_body: format!("{subject}. {instruction}"),
-        hop1_sql: format!("SELECT {keys}, {metric} FROM {table} WHERE {predicate} ORDER BY {keys} LIMIT 10;"), hop2_sql: None,
+        hop1_sql, hop2_sql,
         initial_write_sql: format!("UPDATE {table} SET {assignment} WHERE {predicate};"), revised_write_sql: None,
         verify_sql: format!("SELECT {keys}, {metric}, {archived} FROM {table} WHERE {key};"),
         flaws: if archive {vec![format!("DELETE FROM {table} WHERE {key};")]} else {vec![format!("UPDATE {table} SET {assignment} WHERE {filter};")]},

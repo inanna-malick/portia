@@ -329,7 +329,7 @@ impl FloorRelic {
                     changed = true;
                 }
             }
-            _ => {}
+            Self::NullableTrap | Self::SoftDeletedGhosts | Self::AmbiguousDisplayClusters | Self::LegacyDeprecatedColCruft => {}
         }
 
         if changed {
