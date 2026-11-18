@@ -9,8 +9,8 @@ use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_act_eval_suite, build_calibration_corpus_for_band, build_calibration_corpus_v2,
-    build_eval_branching_tree, build_three_act_eval_portfolio, evaluate_node_submission, mix64,
+    build_act_eval_suite, calibration_corpus,
+    build_three_act_eval_portfolio, evaluate_node_submission, mix64,
     replay_lineage_on_live_driver, BranchTreeConfig, NodeSubmission, NurseryAct,
     ScenarioBranchTree, SchemaVisibility, WorldPartition, XHardFlavor,
 };
@@ -387,7 +387,7 @@ fn rewrite_trees_into_bank(
 }
 
 /// Build (and optionally `Luna`-rewrite) a `WorldPartition::CalibrationTrain` scenario bank
-/// (`1..=MAX_ORACLE_TRAIN_EPISODES`, using `build_calibration_corpus_v2` when `scale_band.is_none()`).
+/// (`1..=MAX_ORACLE_TRAIN_EPISODES`, using `calibration_corpus` when `scale_band.is_none()`).
 pub fn build_calibration_scenario_bank(
     scale_band: Option<BiasedScaleBand>,
     episodes: usize,
@@ -404,10 +404,7 @@ pub fn build_calibration_scenario_bank(
         );
     }
     let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
-    let base_trees = match scale_band {
-        None => build_calibration_corpus_v2(episodes, seed, visibility),
-        Some(band) => build_calibration_corpus_for_band(Some(band), episodes, seed, visibility),
-    };
+    let base_trees = calibration_corpus(scale_band, episodes, seed, visibility);
     rewrite_trees_into_bank(
         WorldPartition::CalibrationTrain,
         seed,
@@ -456,7 +453,7 @@ pub fn build_eval_scenario_bank(
         indices
             .into_iter()
             .map(|ep_idx| {
-                build_eval_branching_tree(BranchTreeConfig {
+                BranchTreeConfig {
                     partition: WorldPartition::HeldOutEval,
                     scale_band,
                     episode_index: ep_idx,
@@ -465,7 +462,7 @@ pub fn build_eval_scenario_bank(
                     max_depth: max_depth.clamp(1, 7),
                     max_total_nodes: max_total_nodes.max(1),
                     blind_schema,
-                })
+                }.materialize()
             })
             .collect()
     };

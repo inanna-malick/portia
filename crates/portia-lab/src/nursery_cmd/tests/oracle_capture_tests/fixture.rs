@@ -5,7 +5,7 @@ use portia_core::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus_v2, replay_lineage_on_live_driver, StepHarvestRole,
+    calibration_corpus, replay_lineage_on_live_driver, StepHarvestRole,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -161,7 +161,7 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
     seed: u64,
 ) -> String {
     std::fs::create_dir_all(dir).expect("create mock worker dir");
-    let trees = build_calibration_corpus_v2(max_episodes, seed, None);
+    let trees = calibration_corpus(None, max_episodes, seed, None);
     let mut route_map: BTreeMap<String, [usize; 2]> = BTreeMap::new();
 
     for tree in &trees {

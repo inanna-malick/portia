@@ -4,7 +4,7 @@
 use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use super::*;
 use portia_nursery::procedural_sql::{
-    build_eval_branching_tree, ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
+    ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -70,6 +70,12 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
     }
 }
 
+fn calibration_fixture(seed: u64) -> portia_nursery::ScenarioBranchTree {
+    use portia_nursery::procedural_sql::{stratified_world_spec, tree, ProceduralSqlWorld, WorldPartition};
+    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, seed);
+    tree::build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, seed, "cal_tree", None)
+}
+
 #[test]
 fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_false_positives() {
     let (mock, seen_prompts) = MultilingualRewriteMock::new();
@@ -79,7 +85,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     let mut seen_personas = BTreeSet::new();
     let mut saw_modifier_header = false;
     for ep_idx in 0..12 {
-        let base_tree = build_eval_branching_tree(BranchTreeConfig {
+        let base_tree = BranchTreeConfig {
             partition: WorldPartition::HeldOutEval,
             scale_band: None,
             episode_index: ep_idx,
@@ -88,7 +94,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
             max_depth: 2,
             max_total_nodes: 16,
             blind_schema: false,
-        });
+        }.materialize();
         for n in &base_tree.nodes {
             seen_langs.insert(n.language());
         }
@@ -130,7 +136,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     );
 
     // Verify `CellPhone2Of3Misspelled` and `PastedSlackThread` style utterances pass `validate_rewritten_utterance`:
-    let mod_tree = build_eval_branching_tree(BranchTreeConfig {
+    let mod_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
         episode_index: 2,
@@ -139,7 +145,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
-    });
+    }.materialize();
     let mut mod_node = mod_tree.nodes[0].clone();
     mod_node.session.actor.actor_traits = vec![
         ActorChannelCard::CellPhone2Of3Misspelled,
@@ -178,7 +184,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
         }
     }
 
-    let base_tree = build_eval_branching_tree(BranchTreeConfig {
+    let base_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
         episode_index: 0,
@@ -187,7 +193,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
         max_depth: 1,
         max_total_nodes: 1,
         blind_schema: false,
-    });
+    }.materialize();
     let root = &base_tree.nodes[0];
 
     // Bare SQL queries and probe commands are rejected by H=0 AST checks, while natural
@@ -223,7 +229,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
 
 #[test]
 fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
-    let blind_tree = build_eval_branching_tree(BranchTreeConfig {
+    let blind_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
         scale_band: None,
         episode_index: 1,
@@ -232,7 +238,7 @@ fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
         max_depth: 2,
         max_total_nodes: 4,
         blind_schema: true,
-    });
+    }.materialize();
     let primary_tbl = blind_tree.world.primary_table.clone();
     let inv = blind_tree.world.identifier_inventory();
 
@@ -403,11 +409,11 @@ for line in sys.stdin:
 #[test]
 fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks() {
     use portia_nursery::procedural_sql::{
-        build_calibration_corpus_v2, build_calibration_world_and_fanout, BranchTaskKind,
+        calibration_corpus, BranchTaskKind,
         ClarifyAskKind, DmlOperationKind,
     };
 
-    let star_tree = build_calibration_world_and_fanout(0, 0xDE7E_C71E);
+    let star_tree = calibration_fixture(0xDE7E_C71E);
     let void_ledger_node = star_tree
         .nodes
         .iter()
@@ -432,7 +438,7 @@ fn luna_rewriter_withholds_culprit_and_twin_pks_on_detective_and_ambiguous_tasks
         })
         .expect("calibration tree includes AmbiguousTwinResolveUpdate");
 
-    let child_tree = build_calibration_corpus_v2(8, 0xDE7E_C71F, None)
+    let child_tree = calibration_corpus(None, 8, 0xDE7E_C71F, None)
         .into_iter()
         .find(|t| t.world.child_schema.is_some())
         .expect("v2 calibration corpus includes a two-table child_schema world");
@@ -556,9 +562,9 @@ fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
 #[test]
 fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_retries() {
     use portia_nursery::procedural_sql::{
-        build_calibration_world_and_fanout, BranchTaskKind, ClarifyAskKind, PrimaryKeyValue,
+        BranchTaskKind, ClarifyAskKind, PrimaryKeyValue,
     };
-    let tree = build_calibration_world_and_fanout(0, 0xBA71);
+    let tree = calibration_fixture(0xBA71);
     let pair: Vec<_> = tree
         .nodes
         .iter()
@@ -659,10 +665,11 @@ fn twin_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and_re
 #[test]
 fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
     use crate::nursery_cmd::{build_act_trees_for_filter, NurseryActFilter};
-    use portia_nursery::procedural_sql::{build_calibration_corpus_v2, SchemaVisibility};
+    use portia_nursery::procedural_sql::{calibration_corpus, SchemaVisibility};
     let mut trees = build_act_trees_for_filter(NurseryActFilter::ThreeAct, 41, true);
     assert_eq!(trees.iter().map(|t| t.nodes.len()).sum::<usize>(), 220);
-    trees.extend(build_calibration_corpus_v2(
+    trees.extend(calibration_corpus(
+        None,
         4,
         42,
         Some(SchemaVisibility::BlindDomainConcepts),
@@ -694,12 +701,12 @@ fn blind_act_and_calibration_roots_withhold_identifiers_before_luna() {
 #[test]
 fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
     use portia_nursery::procedural_sql::{
-        build_calibration_corpus_v2, BranchTaskKind, PrimaryKeyValue, SchemaVisibility,
+        calibration_corpus, BranchTaskKind, PrimaryKeyValue, SchemaVisibility,
         WarmFollowupKind,
     };
     let mut checked_composite = false;
     for visibility in [Some(SchemaVisibility::BlindDomainConcepts), None] {
-        let trees = build_calibration_corpus_v2(8, 78, visibility);
+        let trees = calibration_corpus(None, 8, 78, visibility);
         let (mut mock, requests) = MultilingualRewriteMock::new();
         for tree in trees {
             for node in tree.nodes.iter().filter(|n| {

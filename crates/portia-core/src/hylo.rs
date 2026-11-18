@@ -118,10 +118,25 @@ pub fn try_expand_and_collapse<F: MappableFrame, Seed, Out, E>(
 
 /// Concrete rose tree unfolded via [`recursion::Expandable`] and collapsed via
 /// [`recursion::Collapsible`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct RoseTree<Label> {
+    #[serde(alias = "turn")]
     pub label: Label,
     pub children: Vec<RoseTree<Label>>,
+}
+
+impl<Label> RoseTree<Label> {
+    /// Count the root and its descendants without consuming the call stack.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        let mut count = 0;
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            count += 1;
+            pending.extend(&node.children);
+        }
+        count
+    }
 }
 
 /// Generic rose-tree frame `RoseFrame<Label, Child>` implementing [`recursion::MappableFrame`].
@@ -178,6 +193,17 @@ impl<Label: Clone> Collapsible for &RoseTree<Label> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_encounter_children_deserialize_into_the_shared_tree() {
+        let stored = r#"{"turn":"inspect","children":[{"turn":"ask","children":[]}]}"#;
+        let tree: RoseTree<String> = serde_json::from_str(stored).unwrap();
+        assert_eq!(tree.node_count(), 2);
+        assert_eq!(tree.children[0].label, "ask");
+        let json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(json["label"], "inspect");
+        assert_eq!(serde_json::from_value::<RoseTree<String>>(json).unwrap(), tree);
+    }
 
     #[test]
     fn stack_safe_hylo_evaluates_deep_chain_without_overflow() {

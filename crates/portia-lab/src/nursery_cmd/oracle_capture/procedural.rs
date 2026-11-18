@@ -11,7 +11,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus_for_band, build_calibration_corpus_v2, qi, BranchTaskKind,
+    calibration_corpus, qi, BranchTaskKind,
     DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
     ReferenceTurnStep, WarmFollowupKind,
     ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole, WorldPartition,
@@ -56,10 +56,7 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
         bank_trees.to_vec()
     } else {
         let visibility = blind_schema.then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
-        let base_trees = match scale_band {
-            None => build_calibration_corpus_v2(episodes.max(1), seed, visibility),
-            Some(band) => build_calibration_corpus_for_band(Some(band), episodes.max(1), seed, visibility),
-        };
+        let base_trees = calibration_corpus(scale_band, episodes.max(1), seed, visibility);
         let mut out = Vec::with_capacity(base_trees.len());
         for base_tree in base_trees {
             let tree = if let Some(rw) = rewriter {

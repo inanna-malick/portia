@@ -10,9 +10,15 @@ use super::{
 };
 use portia_core::{Mode, SessionInterruptReply};
 use portia_nursery::procedural_sql::{
-    build_calibration_world_and_fanout, replay_lineage_on_live_driver, BranchTaskKind,
+    replay_lineage_on_live_driver, BranchTaskKind,
 };
 use portia_runtime::CaptureBoundary;
+
+fn calibration_fixture(seed: u64) -> portia_nursery::ScenarioBranchTree {
+    use portia_nursery::procedural_sql::{stratified_world_spec, tree, ProceduralSqlWorld, WorldPartition};
+    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, seed);
+    tree::build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, seed, "cal_tree", None)
+}
 
 #[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
@@ -97,7 +103,7 @@ fn terminal_calibration_prose_matches_the_bounded_wire_contract() {
 
 #[test]
 fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candidate_symmetry() {
-    let tree = build_calibration_world_and_fanout(0, DEFAULT_ORACLE_CAPTURE_SEED);
+    let tree = calibration_fixture(DEFAULT_ORACLE_CAPTURE_SEED);
     let mut rules_seen = std::collections::BTreeSet::new();
     let mut candidate_before_r4 = 0usize;
     let mut candidate_before_r8a = 0usize;
@@ -137,7 +143,7 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
     use portia_runtime::format_lotl_user_prompt_envelope;
 
-    let tree = build_calibration_world_and_fanout(0, DEFAULT_ORACLE_CAPTURE_SEED);
+    let tree = calibration_fixture(DEFAULT_ORACLE_CAPTURE_SEED);
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let before = driver.database_snapshot().unwrap();
@@ -199,11 +205,11 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
 #[test]
 fn alternate_calibration_paths_replay_on_the_same_world() {
     use super::procedural::{calibration_trajectories, CalibrationTrajectoryVariant::*};
-    use portia_nursery::procedural_sql::build_calibration_corpus_v2;
+    use portia_nursery::procedural_sql::calibration_corpus;
 
     let mut saw_scratchpad = false;
     let mut saw_direct_commit = false;
-    for mut tree in build_calibration_corpus_v2(3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
+    for mut tree in calibration_corpus(None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
         for id in 0..tree.nodes.len() {
             let original = tree.nodes[id].reference_steps.clone();
             let alternatives: Vec<_> = calibration_trajectories(&tree.world, &tree.nodes[id])

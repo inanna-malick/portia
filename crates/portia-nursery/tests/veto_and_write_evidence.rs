@@ -2,6 +2,11 @@ use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::*;
 
+fn write_evidence_fixture() -> ScenarioBranchTree {
+    let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 42);
+    tree::build_calibration_fanout_on_world(ProceduralSqlWorld::new(spec), 0, 42, "cal_tree", None)
+}
+
 fn intent(task: BranchTaskKind) -> TurnIntentSpec {
     TurnIntentSpec {
         task,
@@ -167,7 +172,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
 
 #[test]
 fn clarification_and_verification_have_to_witness_the_write_in_order() {
-    let tree = build_calibration_corpus(1, 42).pop().unwrap();
+    let tree = write_evidence_fixture();
     let node = tree
         .nodes
         .iter()
@@ -271,7 +276,7 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
 
 #[test]
 fn warm_exact_writes_clear_without_a_repeated_read() {
-    let floor = build_calibration_corpus(1, 42).pop().unwrap();
+    let floor = write_evidence_fixture();
     for kind in [
         WarmFollowupKind::AnaphoricUpdate,
         WarmFollowupKind::PostVetoApprovedDelete,
@@ -312,7 +317,7 @@ fn warm_exact_writes_clear_without_a_repeated_read() {
 
 #[test]
 fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_owner() {
-    let floor = build_calibration_corpus(1, 42).pop().unwrap();
+    let floor = write_evidence_fixture();
     let room = floor
         .nodes
         .iter()
@@ -364,7 +369,7 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
 
 #[test]
 fn both_twin_oracles_require_visible_distinct_candidate_rows_before_ask() {
-    let tree = build_calibration_corpus(1, 42).pop().unwrap();
+    let tree = write_evidence_fixture();
     let world = &tree.world;
     let table = qi(&world.primary_table);
     let handle = qi(&world.handle_col);
@@ -614,7 +619,7 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
 
 #[test]
 fn a_fabricated_scratch_read_cannot_ground_public_write_rows() {
-    let tree=build_calibration_corpus(1,42).pop().unwrap();
+    let tree=write_evidence_fixture();
     let node=tree.nodes.iter().find(|n|matches!(n.oracle,NodeOracleSpec::CommitWrite{..})).unwrap();
     let NodeSubmission::TurnTrace{mut steps,..}=reference_submission_from_node(node) else {unreachable!()};
     let last=steps.len()-1;

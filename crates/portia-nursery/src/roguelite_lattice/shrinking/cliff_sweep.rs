@@ -27,8 +27,8 @@ pub fn log_spaced_cliff_ladder(dim: RogueliteDimension) -> Vec<usize> {
         RogueliteDimension::EpisodeTurnHorizon => {
             vec![1, 3, 5, 10, 18, 25, 38, 50]
         }
-        RogueliteDimension::AstSymbolHaystack => {
-            vec![3, 8, 15, 35, 70, 120, 200, 300]
+        RogueliteDimension::AmbiguityClusterCardinality => {
+            vec![1, 2, 3, 4, 5, 6]
         }
     }
 }

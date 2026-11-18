@@ -154,7 +154,7 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     assert_eq!(shrunk.column_width_arity, base.column_width_arity);
     assert_eq!(shrunk.schema_graph_topology, base.schema_graph_topology);
     assert_eq!(shrunk.episode_turn_horizon, base.episode_turn_horizon);
-    assert_eq!(shrunk.ast_symbol_haystack, base.ast_symbol_haystack);
+    assert_eq!(shrunk.ambiguity_cluster_cardinality, base.ambiguity_cluster_cardinality);
 }
 
 #[test]
@@ -186,10 +186,9 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
         RogueliteDimension::from_cli_name("turns"),
         Some(RogueliteDimension::EpisodeTurnHorizon)
     );
-    assert_eq!(
-        RogueliteDimension::from_cli_name("ast"),
-        Some(RogueliteDimension::AstSymbolHaystack)
-    );
+    for alias in ["6", "ambiguity", "cluster", "ambiguity_cluster_cardinality"] {
+        assert_eq!(RogueliteDimension::from_cli_name(alias), Some(RogueliteDimension::AmbiguityClusterCardinality));
+    }
 
     let mut vec = RogueliteStressVector::sweet_spot_baseline();
     vec.row_haystack_size = 200;
@@ -265,4 +264,12 @@ fn nursery_isomorphisms_trajectory_types_and_hylomorphic_shrinker_verify_all_var
         OperatorWriteStep::OperatorVeto { reason: "VETOED".to_string() },
     ];
     assert_eq!(agenda.len(), 3);
+}
+
+#[test]
+fn archived_worlds_without_cluster_size_recover_the_two_seeded_candidates() {
+    let mut stored = serde_json::to_value(RogueliteStressVector::sweet_spot_baseline()).unwrap();
+    stored.as_object_mut().unwrap().remove("ambiguity_cluster_cardinality");
+    let decoded: RogueliteStressVector = serde_json::from_value(stored).unwrap();
+    assert_eq!(decoded.ambiguity_cluster_cardinality, 2);
 }

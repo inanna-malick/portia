@@ -2,93 +2,78 @@ use crate::roguelite_lattice::*;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 
-#[test]
-fn shrinker_isolates_non_rectangular_interaction_frontier() {
-    let start = RogueliteStressVector::boss_floor_apex();
-    let receipt = shrink_stress_vector_to_irreducible_cliff(start, |v| {
-        v.row_haystack_size >= 142 && v.column_width_arity >= 33 && v.episode_turn_horizon >= 19
-    });
-    assert_eq!(receipt.irreducible_failing.row_haystack_size, 142);
-    assert_eq!(receipt.irreducible_failing.column_width_arity, 33);
-    assert_eq!(receipt.irreducible_failing.episode_turn_horizon, 19);
-    assert_eq!(
-        receipt.implicated_dimensions,
-        vec![
-            RogueliteDimension::RowHaystackSize,
-            RogueliteDimension::ColumnWidthArity,
-            RogueliteDimension::EpisodeTurnHorizon,
-        ]
-    );
-    assert_eq!(receipt.contrastive_lower_covers.len(), 3);
-    for cover in &receipt.contrastive_lower_covers {
-        assert_eq!(cover.passing_value + 1, cover.failing_value);
-        assert_eq!(cover.failing_upper_cover, receipt.irreducible_failing);
-    }
-
-    let mut non_rect_start = RogueliteStressVector::sweet_spot_baseline();
-    non_rect_start.row_haystack_size = 20;
-    non_rect_start.column_width_arity = 20;
-    non_rect_start.schema_graph_topology = 10;
-    let non_rect_receipt = shrink_stress_vector_to_irreducible_cliff(non_rect_start, |v| {
-        v.row_haystack_size >= 7
-            && v.column_width_arity >= 8
-            && if v.schema_graph_topology >= 5 {
-                v.row_haystack_size + v.column_width_arity >= 32
-            } else {
-                v.row_haystack_size + v.column_width_arity >= 15
-            }
-    });
-    assert_eq!(non_rect_receipt.irreducible_failing.row_haystack_size, 7);
-    assert_eq!(non_rect_receipt.irreducible_failing.column_width_arity, 8);
-    assert_eq!(
-        non_rect_receipt.irreducible_failing.schema_graph_topology,
-        2
-    );
-    assert_eq!(non_rect_receipt.contrastive_lower_covers.len(), 2);
-    for dim in RogueliteDimension::ALL {
-        let val = non_rect_receipt.irreducible_failing.get_dimension(dim);
-        let floor_val = RogueliteStressVector::sweet_spot_baseline().get_dimension(dim);
-        if val > floor_val {
-            assert!(non_rect_receipt
-                .contrastive_lower_covers
-                .iter()
-                .any(|c| c.dimension == dim && c.passing_value == val - 1));
-        }
-    }
-}
+use crate::procedural_sql::ModifierCard;
+use std::collections::BTreeSet;
 
 proptest! {
     #[test]
-    fn prop_shrink_stress_vector_to_irreducible_cliff_isolates_exact_planted_3way_interaction(
-        raw_vec in roguelite_stress_vector_strategy(),
-        t_rows in 12usize..=500,
-        t_cols in 10usize..=70,
-        t_clauses in 4usize..=14,
+    fn product_antichain_finds_all_stress_and_modifier_conjunctions(
+        a in 1usize..=5, d in 1usize..=3,
+        extra in prop::collection::btree_set(0usize..4, 0..=4),
     ) {
-        let mut planted = RogueliteStressVector::sweet_spot_baseline();
-        planted.row_haystack_size = t_rows;
-        planted.column_width_arity = t_cols;
-        planted.predicate_clause_arity = t_clauses;
-
-        let start = raw_vec.join(&planted);
-        let is_failing = |v: &RogueliteStressVector| -> bool {
-            v.row_haystack_size >= t_rows
-                && v.column_width_arity >= t_cols
-                && v.predicate_clause_arity >= t_clauses
+        let b = a + d;
+        let left = ModifierCard::ALL[4];
+        let right = ModifierCard::ALL[5];
+        let case = |rows, cards: BTreeSet<ModifierCard>| StressCase {
+            stress: RogueliteStressVector::absolute_minimum().with_dimension(RogueliteDimension::RowHaystackSize, rows),
+            modifiers: cards,
         };
-        prop_assert!(is_failing(&start));
-
-        let receipt = shrink_stress_vector_to_irreducible_cliff(start, is_failing);
-        prop_assert!(is_failing(&receipt.irreducible_failing));
-        prop_assert_eq!(receipt.irreducible_failing.row_haystack_size, t_rows);
-        prop_assert_eq!(receipt.irreducible_failing.column_width_arity, t_cols);
-        prop_assert_eq!(receipt.irreducible_failing.predicate_clause_arity, t_clauses);
-        prop_assert_eq!(receipt.contrastive_lower_covers.len(), 3);
-        for cover in &receipt.contrastive_lower_covers {
-            prop_assert!(!is_failing(&cover.passing_lower_cover));
-            prop_assert!(is_failing(&cover.failing_upper_cover));
-            prop_assert_eq!(cover.passing_value + 1, cover.failing_value);
+        let mut cards: BTreeSet<_> = extra.into_iter().map(|i| ModifierCard::ALL[i]).collect();
+        cards.extend([left, right]);
+        let upper = case(b + 1, cards);
+        let fails = |p: &StressCase| {
+            (p.stress.row_haystack_size >= a && p.modifiers.contains(&left) && p.modifiers.contains(&right))
+                || (p.stress.row_haystack_size >= b && p.modifiers.contains(&right))
+        };
+        let expected = BTreeSet::from([case(a, BTreeSet::from([left, right])), case(b, BTreeSet::from([right]))]);
+        for order in [FailureOrder::Arbitrary, FailureOrder::UpwardClosed] {
+            let results = shrink_failure_antichain(upper.clone(), order, fails);
+            prop_assert_eq!(results.iter().map(|r| r.failing.clone()).collect::<BTreeSet<_>>(), expected.clone());
+            for result in results {
+                let row_cover = usize::from(result.failing.stress.row_haystack_size > 1);
+                prop_assert_eq!(result.passing_lower_covers.len(), result.failing.modifiers.len() + row_cover);
+                for cover in result.passing_lower_covers {
+                    prop_assert!(!fails(&cover));
+                    let steps = result.failing.stress.row_haystack_size - cover.stress.row_haystack_size
+                        + result.failing.modifiers.difference(&cover.modifiers).count();
+                    prop_assert_eq!(steps, 1);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn arbitrary_order_finds_disconnected_failures_below_passing_upper(rows in 2usize..=5) {
+        let point = |r, k| StressCase {
+            stress: RogueliteStressVector::absolute_minimum()
+                .with_dimension(RogueliteDimension::RowHaystackSize, r)
+                .with_dimension(RogueliteDimension::AmbiguityClusterCardinality, k),
+            modifiers: BTreeSet::new(),
+        };
+        let expected = BTreeSet::from([point(rows, 1), point(1, 3)]);
+        let results = shrink_failure_antichain(point(rows+1, 4), FailureOrder::Arbitrary, |p| expected.contains(p));
+        prop_assert_eq!(results.into_iter().map(|r| r.failing).collect::<BTreeSet<_>>(), expected);
+    }
+
+    #[test]
+    fn three_way_stress_cliff_matches_planted_thresholds(
+        raw in roguelite_stress_vector_strategy(),
+        rows in 12usize..=500, columns in 10usize..=70, clauses in 4usize..=14,
+    ) {
+        let stress = raw
+            .with_dimension(RogueliteDimension::RowHaystackSize, raw.row_haystack_size.max(rows))
+            .with_dimension(RogueliteDimension::ColumnWidthArity, raw.column_width_arity.max(columns))
+            .with_dimension(RogueliteDimension::PredicateClauseArity, raw.predicate_clause_arity.max(clauses));
+        let results = shrink_failure_antichain(StressCase { stress, modifiers: BTreeSet::new() },
+            FailureOrder::UpwardClosed, |point| {
+                point.stress.row_haystack_size >= rows && point.stress.column_width_arity >= columns
+                    && point.stress.predicate_clause_arity >= clauses
+            });
+        prop_assert_eq!(results.len(), 1);
+        let minimum = &results[0].failing.stress;
+        prop_assert_eq!((minimum.row_haystack_size, minimum.column_width_arity, minimum.predicate_clause_arity),
+            (rows, columns, clauses));
+        prop_assert_eq!(results[0].passing_lower_covers.len(), 3);
     }
 
     #[test]
@@ -173,7 +158,7 @@ proptest! {
         tables in dimension_biased_strategy(RogueliteDimension::SchemaGraphTopology),
         clauses in dimension_biased_strategy(RogueliteDimension::PredicateClauseArity),
         turns in dimension_biased_strategy(RogueliteDimension::EpisodeTurnHorizon),
-        ast_syms in dimension_biased_strategy(RogueliteDimension::AstSymbolHaystack),
+        candidates in dimension_biased_strategy(RogueliteDimension::AmbiguityClusterCardinality),
     ) {
         let vec = RogueliteStressVector::sweet_spot_baseline()
             .with_dimension(RogueliteDimension::RowHaystackSize, rows)
@@ -182,7 +167,7 @@ proptest! {
             .with_dimension(RogueliteDimension::SchemaGraphTopology, tables)
             .with_dimension(RogueliteDimension::PredicateClauseArity, clauses)
             .with_dimension(RogueliteDimension::EpisodeTurnHorizon, turns)
-            .with_dimension(RogueliteDimension::AstSymbolHaystack, ast_syms);
+            .with_dimension(RogueliteDimension::AmbiguityClusterCardinality, candidates);
 
         prop_assert!((5..=1000).contains(&vec.row_haystack_size));
         prop_assert!((3..=250).contains(&vec.identifier_swarm_collision));
@@ -190,7 +175,7 @@ proptest! {
         prop_assert!((2..=30).contains(&vec.schema_graph_topology));
         prop_assert!((2..=16).contains(&vec.predicate_clause_arity));
         prop_assert!((3..=50).contains(&vec.episode_turn_horizon));
-        prop_assert!((8..=300).contains(&vec.ast_symbol_haystack));
+        prop_assert!((1..=6).contains(&vec.ambiguity_cluster_cardinality));
 
         let boss = RogueliteStressVector::boss_floor_apex();
         let assessment = boss.assess_combat_strategy(4_096);

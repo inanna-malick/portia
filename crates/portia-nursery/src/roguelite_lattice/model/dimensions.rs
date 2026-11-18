@@ -102,8 +102,8 @@ pub enum RogueliteDimension {
     PredicateClauseArity = 4,
     /// Dimension 5: Total episode turns / waves (`1..=50`; sweet `3..=10`, deep `11..=25`, boss `26..=50`).
     EpisodeTurnHorizon = 5,
-    /// Dimension 6: Total AST functions/methods in module (`3..=300`; sweet `8..=35`, deep `36..=120`, boss `121..=300`).
-    AstSymbolHaystack = 6,
+    /// Dimension 6: Number of plausible SQL targets (sweet 1–2, deep 3–4, boss 5–6).
+    AmbiguityClusterCardinality = 6,
 }
 
 impl RogueliteDimension {
@@ -114,7 +114,7 @@ impl RogueliteDimension {
         Self::SchemaGraphTopology,
         Self::PredicateClauseArity,
         Self::EpisodeTurnHorizon,
-        Self::AstSymbolHaystack,
+        Self::AmbiguityClusterCardinality,
     ];
 
     pub const fn index(self) -> usize {
@@ -129,12 +129,12 @@ impl RogueliteDimension {
             Self::SchemaGraphTopology => "schema_graph_topology",
             Self::PredicateClauseArity => "predicate_clause_arity",
             Self::EpisodeTurnHorizon => "episode_turn_horizon",
-            Self::AstSymbolHaystack => "ast_symbol_haystack",
+            Self::AmbiguityClusterCardinality => "ambiguity_cluster_cardinality",
         }
     }
 
     /// Parse a CLI or shorthand dimension identifier (`"rows"`, `"swarm"`, `"cols"`, `"tables"`,
-    /// `"clauses"`, `"turns"`, `"ast"`, etc.).
+    /// `"clauses"`, `"turns"`, `"ambiguity"`, etc.).
     pub fn from_cli_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "rows" | "row" | "row_haystack" | "row_haystack_size" | "haystack" => {
@@ -155,8 +155,8 @@ impl RogueliteDimension {
             "5" | "turns" | "horizon" | "episode_turn_horizon" | "waves" => {
                 Some(Self::EpisodeTurnHorizon)
             }
-            "6" | "ast" | "ast_symbols" | "ast_symbol_haystack" | "symbols" => {
-                Some(Self::AstSymbolHaystack)
+            "6" | "ambiguity" | "cluster" | "ambiguity_cluster_cardinality" => {
+                Some(Self::AmbiguityClusterCardinality)
             }
             _ => None,
         }
@@ -207,12 +207,12 @@ impl RogueliteDimension {
                 deep_dungeon: (11, 25),
                 boss_floor: (26, 50),
             },
-            Self::AstSymbolHaystack => DimensionBandSpec {
+            Self::AmbiguityClusterCardinality => DimensionBandSpec {
                 dimension: self,
-                absolute_min: 3,
-                sweet_spot: (8, 35),
-                deep_dungeon: (36, 120),
-                boss_floor: (121, 300),
+                absolute_min: 1,
+                sweet_spot: (1, 2),
+                deep_dungeon: (3, 4),
+                boss_floor: (5, 6),
             },
         }
     }

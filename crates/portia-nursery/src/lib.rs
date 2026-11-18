@@ -10,11 +10,7 @@ pub use procedural_sql::{
     arb_modifiers_for_act, arb_nursery_act, arb_persona_card, arb_pk_storage_kind,
     arb_procedural_sql_world, arb_procedural_world_spec, arb_quoting_style,
     arb_scenario_branch_tree, arb_schema_archetype, arb_world_partition, arb_xhard_flavor,
-    build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_for_band,
-    build_calibration_corpus_v2, build_calibration_world_and_fanout,
-    build_calibration_world_and_fanout_for_band, build_eval_branching_tree,
-    build_eval_tree_from_stress_vector, build_procedural_eval_suite,
-    build_procedural_eval_suite_for_band, build_three_act_eval_portfolio, evaluate_node_submission,
+    build_act_eval_suite, calibration_corpus, build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, evaluate_node_submission,
     open_node_pre_state_backend, reference_submission_from_node, replay_lineage_on_live_driver,
     roll_modifiers_for_act, stratified_world_spec, stratified_world_spec_for_band,
     write_node_pre_state_sqlite_file, AbstainTrapKind, BranchStance, BranchTaskKind,
@@ -29,6 +25,6 @@ pub use procedural_sql::{
 pub use roguelite_lattice::{
     arb_biased_three_band_range, arb_needle_depth, find_exact_wipeout_cliff,
     generate_identifier_swarm, roguelite_stress_vector_strategy,
-    shrink_stress_vector_to_irreducible_cliff, IdentifierSwarm, PrimaryKeyIsomorphism,
+    shrink_failure_antichain, FailureOrder, StressCase, IdentifierSwarm, PrimaryKeyIsomorphism,
     RogueliteDimension, RogueliteStressVector,
 };
