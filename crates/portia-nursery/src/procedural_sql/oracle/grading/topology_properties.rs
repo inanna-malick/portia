@@ -164,6 +164,15 @@ proptest! {
         let found = driver.execute_turn(Mode::Read, reference_sql, |_| unreachable!());
         prop_assert!(found.ok && found.rows.len() == 1);
         let found = answer(&w.open_in_memory().unwrap(), reference_sql);
+        prop_assert_eq!(grade(&w, &room, vec![read(&broad), found.clone()]),
+            NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedReadRows });
+        let predicate = w.pk.where_eq(&target.key, w.spec.quoting);
+        let table = qi(&w.primary_table);
+        let handle = qi(&w.handle_col);
+        let metric = qi(&w.metric_col);
+        let identity = format!("WITH choice AS (SELECT {handle} AS label FROM {table} WHERE {predicate}) SELECT label FROM choice");
+        let measurement = format!("SELECT {metric} AS observed, 1 AS scratch FROM {table} WHERE {predicate}");
+        prop_assert_eq!(grade(&w, &room, vec![read(&identity), read(&measurement), found.clone()]), NodeEvalVerdict::Perfect);
         prop_assert_eq!(
             grade(&w, &room, vec![read(&broad), read(reference_sql), found]),
             NodeEvalVerdict::Perfect

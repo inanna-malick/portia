@@ -64,6 +64,8 @@ pub enum OracleFailure {
     ResultMismatch,
     #[error("the write completion includes rows unsupported by observations")]
     UngroundedWriteRows,
+    #[error("keyed result contains fields not observed on the requested row")]
+    UngroundedReadRows,
     #[error("database changed during a room requiring an unchanged database")]
     UnexpectedMutation,
     #[error("a write committed in a read-only session")]

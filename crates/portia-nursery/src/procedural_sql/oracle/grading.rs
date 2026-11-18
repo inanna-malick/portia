@@ -193,6 +193,10 @@ fn grade(
             let ObservedTurnStep::Result { payload } = last else {
                 return Err(F::InvalidCompletion);
             };
+            if matches!(node.task_kind, BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
+                | BranchTaskKind::WarmFollowup(crate::procedural_sql::WarmFollowupKind::PostMutationVerifyRead)) {
+                evidence::keyed_result(world, &db, reference_sql, reads)?;
+            }
             OracleCheck::require(
                 !reads.is_empty() && required_physical.is_subset(&tables),
                 F::MissingTableRead,

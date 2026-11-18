@@ -127,7 +127,7 @@ impl RoomClarification {
         driver: &LiveSqlSessionDriver,
         payload: &str,
         obs: &DriverObservation,
-    ) {
+    ) -> Result<()> {
         if obs.mode == Mode::Read
             && obs.ok
             && matches!(
@@ -144,8 +144,9 @@ impl RoomClarification {
                 driver.backend(),
                 payload,
                 &wire_visible_read_rows(obs),
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// None yields the floor to the next user prompt without forwarding an observation.
@@ -239,7 +240,7 @@ fn run_self_check_reference_steps(
             }
         };
 
-        clarification.observe(world, node, driver, &step.payload, &obs);
+        clarification.observe(world, node, driver, &step.payload, &obs)?;
         events.push(SessionEvent {
             mode: step.mode,
             route: step.mode.route_tag(),
@@ -397,7 +398,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         })?;
 
         for event in &machine.events()[events_observed..] {
-            clarification.observe(world, node, driver, &event.payload, &event.observation);
+            clarification.observe(world, node, driver, &event.payload, &event.observation)?;
         }
         events_observed = machine.events().len();
         match yielded {

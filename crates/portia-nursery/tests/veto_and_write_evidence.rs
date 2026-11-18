@@ -375,12 +375,13 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
         let mut spec = stratified_world_spec_for_band(partition, None, 0, seed);
         spec.seed = seed;
         spec.stress_vector.ambiguity_cluster_cardinality = k;
-        spec.haystack_row_count = 24;
+        let total_rows = if seed == 0 { 4 } else { 24 };
+        spec.haystack_row_count = total_rows;
         let world = ProceduralSqlWorld::new(spec);
         let state = NodeWorldState::initial(&world);
         let ids = world.sorted_candidate_ids();
         assert_eq!(ids.len(), k);
-        assert_eq!(world.primary_rows.len() + world.haystack_rows.len(), 24);
+        assert_eq!(world.primary_rows.len() + world.haystack_rows.len(), total_rows);
         focal_sizes.insert(world.primary_rows.len());
         let rows: Vec<_> = ids.iter().map(|id| &world.primary_rows[id]).collect();
         assert!(rows.windows(2).all(|pair| pair[0].key < pair[1].key));
@@ -404,6 +405,19 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
         }
     }
     assert_eq!(focal_sizes, (4..=14).collect());
+}
+
+#[test]
+fn cluster_evidence_distinguishes_uninformative_reads_from_database_errors() {
+    let tree = write_evidence_fixture();
+    let world = &tree.world;
+    let mut evidence = CandidateCluster::new(world, &NodeWorldState::initial(world));
+    let visible = vec![vec![serde_json::json!(1)]];
+    evidence.observe(world, &world.open_in_memory().unwrap(), "SELECT 1", &visible).unwrap();
+    assert!(!evidence.grounded());
+    let empty_db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
+    assert!(evidence.observe(world, &empty_db, "SELECT 1", &visible).is_err());
+    assert!(!evidence.grounded());
 }
 
 #[test]
