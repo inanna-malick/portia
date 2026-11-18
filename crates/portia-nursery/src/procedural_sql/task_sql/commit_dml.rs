@@ -34,6 +34,60 @@ pub(super) struct DmlPlanParts {
     pub apply_state_fn: Box<dyn FnOnce(&mut NodeWorldState)>,
 }
 
+pub(crate) fn pre_write_tables_for_dml(
+    world: &ProceduralSqlWorld,
+    state: &NodeWorldState,
+    op: DmlOperationKind,
+) -> PreWriteTables {
+    let primary = world.primary_table.as_str();
+    match op {
+        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+            let j = world.junction().expect("inhabited junction");
+            PreWriteTables::new([primary, j.right_table.as_str()], [])
+        }
+        DmlOperationKind::ReconcileSummaryDrift => PreWriteTables::new(
+            [
+                primary,
+                world
+                    .child_schema()
+                    .expect("summary backing entries")
+                    .table_name
+                    .as_str(),
+            ],
+            [],
+        ),
+        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => {
+            PreWriteTables::new([primary], [])
+        }
+        DmlOperationKind::ReconcileDriftedParentFromChild => {
+            let child = &world.child_schema().expect("drift room has children").table_name;
+            PreWriteTables::new([primary, child.as_str()], [])
+        }
+        DmlOperationKind::RetireVoidedZeroLeafLedger => {
+            let star = world.star_schema().expect("ledger room has a star");
+            PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
+        }
+        DmlOperationKind::UnreferencedDelete => match world.star_schema() {
+            Some(star) if state.db.cleanup_available() => {
+                PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()])
+            }
+            Some(_) | None => {
+                let dependent = world.catalog.primary_referrer().map(|r| r.table);
+                PreWriteTables::new([], std::iter::once(primary).chain(dependent))
+            }
+        },
+        DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new(
+            [],
+            [world.star_schema().map_or(primary, |s| s.mid_table.as_str())],
+        ),
+        DmlOperationKind::Insert
+        | DmlOperationKind::SingleKeyUpdate
+        | DmlOperationKind::CompositeTwoKeyUpdate
+        | DmlOperationKind::NullOffsetBackfillUpdate
+        | DmlOperationKind::NullDriftDelete => PreWriteTables::new([], [primary]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn synthesize_commit_dml(
     world: &ProceduralSqlWorld,
@@ -377,9 +431,9 @@ pub(super) fn synthesize_commit_dml(
                     narrow_sel_u.clone()
                 };
                 let dependent = world.catalog.primary_referrer();
-                let hop2 = dependent.map(|(table, pk, fk)| {
-                    let where_fk = fk.where_eq(unref_key, q);
-                    format!("SELECT {} FROM {} WHERE {where_fk};", qi(pk), qi(table))
+                let hop2 = dependent.map(|r| {
+                    let where_fk = r.parent_fk.where_eq(unref_key, q);
+                    format!("SELECT {} FROM {} WHERE {where_fk};", qi(r.projected_col), qi(r.table))
                 });
                 let del = format!("DELETE FROM {pt} WHERE {where_u};");
                 let fl = vec![format!("DELETE FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q))];
@@ -537,37 +591,7 @@ pub(super) fn synthesize_commit_dml(
         steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, h2));
     }
 
-    let primary = world.primary_table.as_str();
-    let pre_write_tables = match op {
-        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
-            let j = world.junction().expect("inhabited junction");
-            PreWriteTables::new([primary, j.right_table.as_str()], [])
-        }
-        DmlOperationKind::ReconcileSummaryDrift =>
-            PreWriteTables::new([primary,world.child_schema().expect("summary backing entries").table_name.as_str()],[]),
-        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => PreWriteTables::new([primary],[]),
-        DmlOperationKind::ReconcileDriftedParentFromChild => {
-            let child = &world.child_schema().expect("drift room has children").table_name;
-            PreWriteTables::new([primary, child.as_str()], [])
-        }
-        DmlOperationKind::RetireVoidedZeroLeafLedger => {
-            let star = world.star_schema().expect("ledger room has a star");
-            PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
-        }
-        DmlOperationKind::UnreferencedDelete => match world.star_schema() {
-            Some(star) if state.db.cleanup_available() =>
-                PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
-            Some(_) | None => {
-                let dependent = world.catalog.primary_referrer().map(|(table, _, _)| table);
-                PreWriteTables::new([], std::iter::once(primary).chain(dependent))
-            }
-        },
-        DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new([],
-            [world.star_schema().map_or(primary, |s| s.mid_table.as_str())]),
-        DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
-        | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
-        | DmlOperationKind::NullDriftDelete => PreWriteTables::new([], [primary]),
-    };
+    let pre_write_tables = pre_write_tables_for_dml(world, state, op);
     // The parent room already established the safety of this exact vetoed proposal.
     let pre_write_tables = if reconsidered_sql.is_some() {
         PreWriteTables::new([], pre_write_tables.ideal().map(String::as_str))

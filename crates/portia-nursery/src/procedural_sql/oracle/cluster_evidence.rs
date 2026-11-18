@@ -75,22 +75,35 @@ impl CandidateCluster {
         if visible_rows.is_empty() || self.distinguished() {
             return Ok(());
         }
+        let rows = visible_rows
+            .iter()
+            .map(|r| r.iter().cloned().map(SqlScalar::try_from).collect())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.observe_scalars(world, db, sql, &rows)
+    }
+
+    pub fn observe_scalars(
+        &mut self,
+        world: &ProceduralSqlWorld,
+        db: &SqlxMultiDbBackend,
+        sql: &str,
+        visible_rows: &[Vec<SqlScalar>],
+    ) -> anyhow::Result<()> {
+        if visible_rows.is_empty() || self.distinguished() {
+            return Ok(());
+        }
         let keys: Vec<_> = self
             .observations
             .keys()
             .map(|id| primary_key(&world.primary_rows[id].key))
             .collect();
         let schema = db.discover_table_schema(&world.primary_table)?;
-        let rows = visible_rows
-            .iter()
-            .map(|r| r.iter().cloned().map(SqlScalar::try_from).collect())
-            .collect::<anyhow::Result<Vec<_>>>()?;
         let sql = portia_sql::session::strip_markdown_code_fence(sql);
         let report = inspect_row_provenance_with_handles(
             db,
             &schema,
             sql,
-            &rows,
+            visible_rows,
             &keys,
             std::slice::from_ref(&world.group_col),
             std::slice::from_ref(&world.handle_col),

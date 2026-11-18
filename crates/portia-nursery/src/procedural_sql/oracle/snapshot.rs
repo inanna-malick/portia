@@ -70,6 +70,16 @@ pub fn query_wire_relation(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRe
     wire_relation(db.query_readonly(sql, SqlQueryBudget::default(), None)?)
 }
 
+fn wire_row_cells(row: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    row.iter()
+        .map(portia_runtime::truncate_wire_cell_value)
+        .collect()
+}
+
+fn wire_row_scalars(cells: Vec<serde_json::Value>) -> Result<Vec<SqlScalar>> {
+    cells.into_iter().map(SqlScalar::try_from).collect()
+}
+
 pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<TypedRelation> {
     if let Some(limit) = result.limit_hit {
         bail!(
@@ -81,13 +91,45 @@ pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<
     let rows = result
         .rows
         .iter()
-        .map(|row| {
-            row.iter()
-                .map(portia_runtime::truncate_wire_cell_value)
-                .map(SqlScalar::try_from)
-                .collect()
-        })
+        .map(|row| wire_row_scalars(wire_row_cells(row)))
         .collect::<Result<_>>()?;
+    Ok(TypedRelation { columns, rows })
+}
+
+/// Project a `Mode::Read` query result through the exact `<tool_response>` row, cell, and byte caps.
+pub(super) fn truncated_wire_relation(
+    result: portia_sql::ReadonlyQueryOutcome,
+) -> Result<TypedRelation> {
+    const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
+    let mut seen_cols = BTreeSet::new();
+    let has_duplicate_columns = result.columns.iter().any(|c| !seen_cols.insert(c.as_str()));
+    let columns = portia_runtime::allocate_unique_json_column_keys(&result.columns);
+    let budget = portia_sql::session::MAX_WIRE_OBSERVATION_BYTES
+        .saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES);
+    let candidate_rows =
+        &result.rows[..result.rows.len().min(portia_runtime::MAX_WIRE_OBSERVATION_ROWS)];
+    let mut used_bytes = if has_duplicate_columns {
+        serde_json::to_string(&result.columns).map_or(0, |s| s.len() + 20)
+    } else {
+        2
+    };
+    let mut rows = Vec::with_capacity(candidate_rows.len());
+    for raw_row in candidate_rows {
+        let cells = wire_row_cells(raw_row);
+        let map: serde_json::Map<String, serde_json::Value> =
+            columns.iter().cloned().zip(cells.iter().cloned()).collect();
+        let row_bytes = serde_json::to_string(&map).map_or(0, |s| s.len() + 1)
+            + if has_duplicate_columns {
+                serde_json::to_string(&cells).map_or(0, |s| s.len() + 1)
+            } else {
+                0
+            };
+        if !rows.is_empty() && used_bytes + row_bytes > budget {
+            break;
+        }
+        used_bytes += row_bytes;
+        rows.push(wire_row_scalars(cells)?);
+    }
     Ok(TypedRelation { columns, rows })
 }
 
@@ -111,15 +153,21 @@ pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<Typ
                         return Ok(SqlScalar::Null);
                     }
                     Ok(match value.type_info().name() {
+                        "NULL" => SqlScalar::Null,
                         "INTEGER" | "BOOLEAN" => SqlScalar::Int(row.try_get_unchecked(idx)?),
                         "REAL" => SqlScalar::Real(row.try_get_unchecked::<f64, _>(idx)?.into()),
                         "BLOB" => SqlScalar::Blob(row.try_get_unchecked(idx)?),
-                        _ => SqlScalar::Text(row.try_get_unchecked::<String, _>(idx)?),
+                        "TEXT" | "NUMERIC" | "DATE" | "TIME" | "DATETIME" => {
+                            SqlScalar::Text(row.try_get_unchecked::<String, _>(idx)?)
+                        }
+                        other => bail!(
+                            "unsupported SQLite storage class `{other}` at column index {idx}"
+                        ),
                     })
                 })
-                .collect::<sqlx::Result<Vec<_>>>()
+                .collect::<Result<Vec<_>>>()
         })
-        .collect::<sqlx::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
     Ok(TypedRelation { columns, rows })
 }
 

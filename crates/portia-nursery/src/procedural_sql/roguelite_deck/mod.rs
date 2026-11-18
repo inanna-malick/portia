@@ -30,11 +30,10 @@ pub use archetypes::{
     arb_schema_archetype, sample_schema_archetype, stratified_archetype_schedule, SchemaArchetype,
 };
 pub use modifiers::{
-    arb_actor_traits_for_session, arb_floor_relics_for_act, arb_modifiers_for_act,
-    arb_persona_card, arb_turn_hazards, roll_actor_traits, roll_modifiers_for_act,
-    roll_turn_hazards, ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard,
-    PersonaCard, SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard,
-    TurnHazardContext, UserActorProfile,
+    arb_actor_traits_for_session, arb_floor_relics_for_act, arb_floor_relics_for_topology,
+    arb_persona_card, arb_turn_hazards, roll_actor_traits, roll_turn_hazards, ActorChannelCard,
+    DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard, SchemaVisibility,
+    SessionAccessMode, SessionEnvelope, TurnHazardCard, TurnHazardContext, UserActorProfile,
 };
 
 /// Build a deterministic `ChaCha` [`TestRunner`] from a 64-bit seed so CLI benchmark sweeps and

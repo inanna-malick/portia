@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 use super::acts::{arb_nursery_act, NurseryAct, XHardFlavor};
 use super::archetypes::{arb_schema_archetype, SchemaArchetype};
-use super::modifiers::arb_floor_relics_for_act;
+use super::modifiers::arb_floor_relics_for_topology;
 use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
     domain_count, domain_index_for_archetype, mix64, WorldPartition,
@@ -87,8 +87,8 @@ fn world_spec_with_layout(
         NurseryAct::MainGame => (
             3usize..=8, 9usize..=16, Just(0usize), 5usize..=15, arb_collision_locus(),
             prop_oneof![3 => Just(SingleIntegerPk), 1 => Just(SwarmUuidSlug), 1 => Just(CompositeTwoColWithoutRowid)],
-            prop::bool::weighted(0.18).prop_map(move |quoted| {
-                if quoted && partition == WorldPartition::CalibrationTrain { AnsiQuotedKeywordsAndSpaces } else { CleanSnakeCase }
+            prop::bool::weighted(0.18).prop_map(|quoted| {
+                if quoted { AnsiQuotedKeywordsAndSpaces } else { CleanSnakeCase }
             }), prop::bool::weighted(0.70),
         ).boxed(),
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => (
@@ -103,9 +103,9 @@ fn world_spec_with_layout(
             prop_oneof![3 => Just(OpaqueGibberish), 2 => Just(AnsiQuotedKeywordsAndSpaces)], any::<bool>(),
         ).boxed(),
     };
-    (width, layout, arb_floor_relics_for_act(act), any::<u64>())
-        .prop_map(
-            move |(width, (shape, candidates, depth, rows), relics, seed)| {
+    (width, layout, any::<u64>())
+        .prop_flat_map(move |(width, (shape, candidates, depth, rows), seed)| {
+            arb_floor_relics_for_topology(act, shape).prop_map(move |relics| {
                 let (tables, columns, decoys, swarm, locus, pk, quoting, nullable) = width;
                 let stress = RogueliteStressVector {
                     row_haystack_size: rows,
@@ -113,7 +113,9 @@ fn world_spec_with_layout(
                     needle_depth: depth,
                     identifier_swarm_collision: swarm,
                     collision_locus: locus,
-                    schema_graph_topology: if act == NurseryAct::EarlyGame && shape == RelationalTopology::SingleEntity {
+                    schema_graph_topology: if act == NurseryAct::EarlyGame
+                        && shape == RelationalTopology::SingleEntity
+                    {
                         1
                     } else {
                         tables
@@ -133,10 +135,10 @@ fn world_spec_with_layout(
                     seed,
                 )
                 .with_act_and_archetype(act, archetype)
-                .with_floor_relics(&relics)
                 .with_topology(shape)
-            },
-        )
+                .with_floor_relics(&relics)
+            })
+        })
         .boxed()
 }
 

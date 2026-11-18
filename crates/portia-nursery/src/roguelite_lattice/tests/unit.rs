@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::roguelite_lattice::*;
 use proptest::strategy::ValueTree;
 
@@ -55,34 +57,6 @@ fn identifier_swarm_generator_preserves_uniqueness_and_hamming_bounds() {
                     "Expected Hamming distance 1..=2 for near-colliding distractor {id}, got {dist}"
                 );
             }
-        }
-    }
-}
-
-#[test]
-fn predicate_clause_matrix_truth_table_and_witness_synthesis_are_exact() {
-    for arity in [1usize, 2, 5, 10, 16] {
-        let matrix = generate_predicate_clause_matrix(arity, 0xCAFE_BABE);
-        assert_eq!(matrix.clauses.len(), arity);
-
-        let active_row = matrix
-            .synthesize_witness_row(OperationalTier::Active)
-            .expect("Active witness must exist");
-        assert_eq!(matrix.evaluate_tier(&active_row), OperationalTier::Active);
-
-        let maint_row = matrix
-            .synthesize_witness_row(OperationalTier::Maintenance)
-            .expect("Maintenance witness must exist");
-        assert_eq!(
-            matrix.evaluate_tier(&maint_row),
-            OperationalTier::Maintenance
-        );
-
-        if arity >= 2 {
-            let frozen_row = matrix
-                .synthesize_witness_row(OperationalTier::Frozen)
-                .expect("Frozen witness must exist for arity >= 2");
-            assert_eq!(matrix.evaluate_tier(&frozen_row), OperationalTier::Frozen);
         }
     }
 }
@@ -154,11 +128,14 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     assert_eq!(shrunk.column_width_arity, base.column_width_arity);
     assert_eq!(shrunk.schema_graph_topology, base.schema_graph_topology);
     assert_eq!(shrunk.episode_turn_horizon, base.episode_turn_horizon);
-    assert_eq!(shrunk.ambiguity_cluster_cardinality, base.ambiguity_cluster_cardinality);
+    assert_eq!(
+        shrunk.ambiguity_cluster_cardinality,
+        base.ambiguity_cluster_cardinality
+    );
 }
 
 #[test]
-fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_washout() {
+fn cli_dimension_parser_and_combat_strategy_assessment_verify_washout_risk() {
     for dim in RogueliteDimension::ALL {
         assert_eq!(RogueliteDimension::from_cli_name(dim.short_name()), Some(dim));
     }
@@ -187,7 +164,10 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
         Some(RogueliteDimension::EpisodeTurnHorizon)
     );
     for alias in ["6", "ambiguity", "cluster", "ambiguity_cluster_cardinality"] {
-        assert_eq!(RogueliteDimension::from_cli_name(alias), Some(RogueliteDimension::AmbiguityClusterCardinality));
+        assert_eq!(
+            RogueliteDimension::from_cli_name(alias),
+            Some(RogueliteDimension::AmbiguityClusterCardinality)
+        );
     }
 
     let mut vec = RogueliteStressVector::sweet_spot_baseline();
@@ -197,79 +177,80 @@ fn measure_empirical_bpe_tokens_and_cli_dimension_parser_verify_compression_and_
     vec.identifier_swarm_collision = 25;
     vec.collision_locus = CollisionLocus::FinalCharDiff;
 
-    let mut raw_rows = String::from("<tool_response>\n[");
-    for i in 0..200 {
-        if i > 0 {
-            raw_rows.push(',');
-        }
-        raw_rows.push_str(&format!(
-            "{{\"record_id\":{},\"record_handle\":\"plinth-7f3a-{:03}a\",\"humidity_setpoint\":1850,\"cohort_band\":\"ACTIVE\",\"legacy_metric_deprecated\":999999,\"telemetry_01\":\"OK\"}}",
-            1000 + i,
-            i
-        ));
-    }
-    raw_rows.push_str("]\n</tool_response>");
-    let finesse_row = "<tool_response>\n[{\"record_id\":1180,\"record_handle\":\"plinth-7f3a-07a\",\"humidity_setpoint\":4200,\"cohort_band\":\"MAINTENANCE\"}]\n</tool_response>";
-
-    let empirical = vec.measure_empirical_bpe_tokens(&raw_rows, finesse_row);
-    assert_eq!(empirical.recommended_strategy, CombatStrategyClass::FinesseSurgical);
-    assert_eq!(empirical.deltanet_washout_risk, DeltaNetWashoutRisk::WashoutUnderTanking);
-    assert_eq!(empirical.gqa_collision_risk, GqaCollisionRisk::FinalCharSwarmCollision);
-    assert!(empirical.raw_tanking_bpe_tokens > empirical.finesse_surgical_bpe_tokens * 40);
-    assert!(empirical.context_compression_ratio_x100 >= 4000);
-    assert!(empirical
-        .tactical_prescription
-        .contains("Empirical SQLite payload calibration"));
+    let assessment = vec.assess_combat_strategy(4_096);
+    assert_eq!(
+        assessment.recommended_strategy,
+        CombatStrategyClass::FinesseSurgical
+    );
+    assert_eq!(
+        assessment.deltanet_washout_risk,
+        DeltaNetWashoutRisk::WashoutUnderTanking
+    );
+    assert_eq!(
+        assessment.gqa_collision_risk,
+        GqaCollisionRisk::FinalCharSwarmCollision
+    );
+    assert!(assessment.raw_tanking_bpe_tokens > assessment.finesse_surgical_bpe_tokens * 20);
 }
 
 #[test]
-fn nursery_isomorphisms_trajectory_types_and_hylomorphic_shrinker_verify_all_variants() {
-    let canonical = ["WAVE_A".to_string(), "WAVE_B".to_string(), "WAVE_C".to_string()];
-    for perm in WavePermutation::ALL {
-        let inv = perm.inverse();
-        let roundtrip = inv.apply(perm.apply(canonical.clone()));
-        assert_eq!(roundtrip, canonical);
-        assert_eq!(perm.compose(inv), WavePermutation::Identity012);
-        assert_eq!(inv.compose(perm), WavePermutation::Identity012);
-        assert_eq!(WavePermutation::from_indices(perm.indices()), Some(perm));
-        assert_eq!(perm.code().len(), 3);
-    }
-
-    let shifted = PrimaryKeyIsomorphism::ShiftedInteger { base_offset: 8420, stride: 17 };
+fn primary_key_isomorphism_resolves_row_keys_and_surface_labels() {
+    let shifted = PrimaryKeyIsomorphism::ShiftedInteger {
+        base_offset: 8420,
+        stride: 17,
+    };
     let uuid_iso = PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey;
     let tenant_iso = PrimaryKeyIsomorphism::CompositeTenantKey {
         tenant_code: "sre-zurich".to_string(),
         base_offset: 5000,
     };
     assert_eq!(shifted.resolve_row_pk(2), 8454);
-    assert!(uuid_iso.format_surface_key(1, "acct-7f3a-07a").contains("acct-7f3a-07a"));
-    assert!(tenant_iso.format_surface_key(3, "acct-7f3a-07a").starts_with("sre-zurich:"));
+    assert!(uuid_iso
+        .format_surface_key(1, "acct-7f3a-07a")
+        .contains("acct-7f3a-07a"));
+    assert!(tenant_iso
+        .format_surface_key(3, "acct-7f3a-07a")
+        .starts_with("sre-zurich:"));
+}
 
-    for iso in OperationalSurfaceIso::ALL {
-        for t in OperationalTier::ALL {
-            let enc = iso.encode_tier(t);
-            assert_eq!(iso.decode_tier(&enc), Some(t));
-            let (b0, b1) = iso.encode_split_bits(t);
-            assert!((0..=1).contains(&b0) && (0..=1).contains(&b1));
+#[test]
+fn shrink_failure_antichain_preserves_clamped_sub_axes_and_finds_both_pareto_minima() {
+    let make = |cols: usize, decoys: usize, tables: usize| StressCase {
+        stress: RogueliteStressVector::absolute_minimum()
+            .with_dimension(RogueliteDimension::ColumnWidthArity, cols)
+            .with_deprecated_decoy_columns(decoys)
+            .with_dimension(RogueliteDimension::SchemaGraphTopology, tables),
+        modifiers: BTreeSet::new(),
+    };
+    let upper = make(20, 4, 10);
+    let fails = |c: &StressCase| {
+        let s = &c.stress;
+        s.column_width_arity >= 12
+            && (s.schema_graph_topology >= 8 || s.deprecated_decoy_columns >= 3)
+    };
+    let expected = BTreeSet::from([make(12, 0, 8), make(12, 3, 1)]);
+
+    for order in [FailureOrder::UpwardClosed, FailureOrder::Arbitrary] {
+        let minima = shrink_failure_antichain(upper.clone(), order, fails);
+        let found: BTreeSet<_> = minima.iter().map(|m| m.failing.clone()).collect();
+        assert_eq!(found, expected, "incomplete antichain under {order:?}");
+        for item in &minima {
+            assert!(fails(&item.failing));
+            assert!(!item.passing_lower_covers.is_empty());
+            for cover in &item.passing_lower_covers {
+                assert!(!fails(cover), "lower cover must pass: {cover:?}");
+            }
         }
     }
-
-    let agenda = [
-        OperatorWriteStep::ApproveWrite { note: "APPROVED".to_string() },
-        OperatorWriteStep::ReviseWrite {
-            note: "Set balance to 3750 instead.".to_string(),
-            revised_post_balance: 3750,
-            overridden_target_pk: Some(1007),
-        },
-        OperatorWriteStep::OperatorVeto { reason: "VETOED".to_string() },
-    ];
-    assert_eq!(agenda.len(), 3);
 }
 
 #[test]
 fn archived_worlds_without_cluster_size_recover_the_two_seeded_candidates() {
     let mut stored = serde_json::to_value(RogueliteStressVector::sweet_spot_baseline()).unwrap();
-    stored.as_object_mut().unwrap().remove("ambiguity_cluster_cardinality");
+    stored
+        .as_object_mut()
+        .unwrap()
+        .remove("ambiguity_cluster_cardinality");
     let decoded: RogueliteStressVector = serde_json::from_value(stored).unwrap();
     assert_eq!(decoded.ambiguity_cluster_cardinality, 2);
 }

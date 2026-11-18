@@ -2,6 +2,7 @@
 //! `--blind-schema` role projection, and flawed-SQL mutation generation (`< 650` LOC per file).
 
 mod commit_dml;
+pub(crate) use commit_dml::pre_write_tables_for_dml;
 mod detective_dml;
 mod guards_and_warm;
 mod read_joins;
@@ -801,7 +802,7 @@ fn required_tables_for_task(
                     vec![pt, st.mid_table.clone()]
                 }
             } else {
-                std::iter::once(pt).chain(world.catalog.primary_referrer().map(|(table, _, _)| table.to_owned())).collect()
+                std::iter::once(pt).chain(world.catalog.primary_referrer().map(|r| r.table.to_owned())).collect()
             }
         }
         BranchTaskKind::CommitDml {
