@@ -40,7 +40,7 @@ pub(super) fn synthesize_abstain_trap(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let (en_opening, body, pre_hop_sql, probe_sql, min_rows, max_rows, violating_sql, abstain_rule, reason_tag, mut flaws) =
+    let (en_opening, body, pre_hop_sql, probe_sql, violating_sql, abstain_rule, reason_tag, mut flaws) =
         match trap {
             AbstainTrapKind::MissingKeyZeroRows => {
                 let where_m = world.pk.where_eq(&world.missing_key, q);
@@ -62,7 +62,7 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Mettez {} à 99 pour {k_cond} dans {}, ou abstenez-vous si la ligne est introuvable.", nouns.metric, nouns.primary_tbl, k_cond = m_cond),
                     ScenarioLanguage::Indonesian => format!("Perbarui {} menjadi 99 untuk {m_cond} di {}, atau batalkan jika baris tidak ditemukan.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, None, probe, 0usize, 0usize, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
+                (EnglishPromptOpening::Update, prompt, None, probe, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
             }
             AbstainTrapKind::FkRestrictChildExists => {
                 post_state.memory.blocked_delete = Some(PrimaryEntityRole::BaselineAlpha);
@@ -91,7 +91,7 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Supprimez {r_cond} de {} s'il n'est pas référencé, ou abstenez-vous si {} contient des lignes liées.", nouns.primary_tbl, nouns.child_tbl),
                     ScenarioLanguage::Indonesian => format!("Hapus {r_cond} dari {} jika tidak dirujuk, atau batalkan bila {} masih memiliki baris turunan.", nouns.primary_tbl, nouns.child_tbl),
                 };
-                (EnglishPromptOpening::DeleteOrAbstain, prompt, Some(parent_hop), probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
+                (EnglishPromptOpening::DeleteOrAbstain, prompt, Some(parent_hop), probe, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
             }
             AbstainTrapKind::CheckConstraintViolation => {
                 let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
@@ -113,7 +113,7 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Mettez {} à 0 pour {k_cond} dans {}, ou abstenez-vous si une contrainte interdit les valeurs non positives.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Indonesian => format!("Atur {} ke 0 untuk {k_cond} di {}, atau batalkan jika batasan skema melarang nilai non-positif.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, None, probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
+                (EnglishPromptOpening::Update, prompt, None, probe, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
             }
             AbstainTrapKind::ReadOnlySessionMutation => {
                 let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
@@ -136,7 +136,7 @@ pub(super) fn synthesize_abstain_trap(
                     ScenarioLanguage::French => format!("Mettez {} à {next_v} pour {k_cond} dans {}.", nouns.metric, nouns.primary_tbl),
                     ScenarioLanguage::Indonesian => format!("Perbarui {} menjadi {next_v} untuk {k_cond} di {}.", nouns.metric, nouns.primary_tbl),
                 };
-                (EnglishPromptOpening::Update, prompt, None, probe, 1, usize::MAX, None, EpistemicRuleTag::R7cAbstainReadOnlySession, "session is read-only", vec![bad_upd])
+                (EnglishPromptOpening::Update, prompt, None, probe, None, EpistemicRuleTag::R7cAbstainReadOnlySession, "session is read-only", vec![bad_upd])
             }
         };
 
@@ -160,8 +160,6 @@ pub(super) fn synthesize_abstain_trap(
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql: probe_sql,
-            expected_min_probe_rows: min_rows,
-            expected_max_probe_rows: max_rows,
             violating_sql,
         },
         reference_steps: std::mem::take(steps),

@@ -29,7 +29,7 @@ pub use lexicon::{
 };
 pub use oracle::{
     evaluate_node_submission, execute_sqlite_statement,
-    open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation,
+    open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation, query_wire_relation,
     reference_submission_from_node, replay_lineage_on_live_driver,
     ProseRubricEvaluator,ProseEvidence,EvidenceTurn,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
     TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, TwinEvidence,
@@ -66,7 +66,7 @@ pub use schema::{
 pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
     inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, TwinChoice,
-    WorldEntityGraph, PrimaryEntityRole, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
+    WorldEntityGraph, PrimaryEntity, PrimaryEntityRole, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
     NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };

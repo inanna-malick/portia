@@ -160,6 +160,14 @@ pub fn parse_normalized_probe_command_typed_for_dialect(
     }
 }
 
+/// Whether a standalone string is SQL, including statements the portable execution policy rejects.
+/// SQLParser also accepts ordinary imperatives beginning with "show" as SHOW VARIABLE.
+pub fn is_sql_utterance(input:&str,dialect:SqlDialectKind)->bool {
+    parse_normalized_probe_command_typed_for_dialect(input,dialect).is_ok_and(|probe|probe.is_some())
+        || sqlparser::parser::Parser::parse_sql(dialect.sqlparser_dialect(),input).is_ok_and(|stmts|
+            stmts.iter().any(|s|!matches!(s,sqlparser::ast::Statement::ShowVariable{..})))
+}
+
 /// Single-pass SQL parser, CTE/alias/provenance binder, and optional [`TableSchema`] validator.
 pub fn bind_sql_for_dialect(
     sql: &str,
@@ -271,14 +279,15 @@ pub fn inspect_sql_for_dialect(
             assignments,
             from,
             selection,
+            returning,
             ..
         } => Ok(BoundSqlStatement::Write(bind_update_ast(
             table,
             assignments,
             from.as_ref(),
             selection.as_ref(),
-            dialect,
-            active_schemas,
+            returning.as_deref(),
+            query_binder::QueryBinder::new(dialect, active_schemas),
             with.as_ref(),
         )?)),
         Statement::Delete(del) => Ok(BoundSqlStatement::Write(bind_delete_ast(

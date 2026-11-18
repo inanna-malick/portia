@@ -117,7 +117,7 @@ impl TaskEpistemicPhase {
 /// - During [`TaskEpistemicPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
 ///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
 ///   sealed until a `Mode::Read` (`SELECT`) or committed `Mode::Write` observes table data (or
-///   the discovered catalog is genuinely empty).
+///   the discovered catalog is genuinely empty). A probed CHECK constraint also permits abstention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
@@ -202,13 +202,17 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
-    /// catalog is empty, after a rolled-back `Mode::Write` constraint/cap error, or once
+    /// catalog is empty, after DESCRIBE exposes a CHECK constraint, after a rolled-back `Mode::Write` constraint/cap error, or once
     /// `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
         self.write_confirm.is_vetoed()
             || self.mutability.is_read_only()
             || self.is_empty_discovered_catalog()
+            || self
+                .probed_schemas()
+                .iter()
+                .any(|schema| !schema.check_constraints.is_empty())
             || self.task_phase.has_observed_data()
             || self.task_phase.has_rolled_back_write()
     }

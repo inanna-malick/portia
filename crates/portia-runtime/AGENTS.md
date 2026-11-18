@@ -26,7 +26,7 @@
 
 - **CRITICAL `prefill` vs. `prefill_untraced` Gotcha (`src/stdio_client/mod.rs:237-239`, `pipes.rs:257`):** Passing `CaptureRequest::none()` to `worker.prefill(...)` falls back to the client's `default_capture`! Any history/replay/close-suffix prefill that must NOT record activations MUST call `worker.prefill_untraced(...)` (`calibration/mod.rs`, `wire/replay.rs`).
 - **KV Disposition Drill Order:** On any multi-span prefill or branch replay, only the **first** span carries `initial_disposition` (`ResetSessionKv` or `PreserveStatefulSessionKv`); every subsequent span in that turn/replay must pass `KvPrefillDisposition::AppendIntraTurnKv` (`replay.rs:186-191`, `calibration/mod.rs:49-62`).
-- **Single Replay Formatter (`src/wire/replay.rs:55-88`):** Replay bytes must match live `RelayMachine` output byte-for-byte (including conditional plan newline separators). Any new `EpisodeSpanKind` must update both `spans.rs` (`to_lotl_chunk`) and `replay.rs`.
+- **Single Replay Formatter (`src/wire/replay.rs:55-88`):** Replay bytes must match live `RelayMachine` output byte-for-byte, including conditional plan separators and payload whitespace preceding the close-tag delimiter. Any new `EpisodeSpanKind` must update both `spans.rs` (`to_lotl_chunk`) and `replay.rs`.
 - **Once-Per-Phase Grammar Mounting (`src/episode/relay_driver.rs:103-108`):** `grammar_mounted_for_phase` ensures a grammar spec is mounted once at the start of each relay phase; re-sending grammar specs mid-span resets `llguidance` matcher state in Python.
 
 - `resume_ask_reply`, environment callbacks and fast-forward replay take `SessionInterruptReply`. A terminal ask records a completed exchange and closes the task without an observation prefill.

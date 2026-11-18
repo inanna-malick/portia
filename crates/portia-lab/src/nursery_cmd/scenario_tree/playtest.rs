@@ -12,13 +12,11 @@ use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, NodeSubmission, ObservedTurnStep,
-    ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree, WriteApprovalPolicy,
+    ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
     DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::TurnCycleDetector;
-use portia_sql::session::{
-    format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver,
-};
+use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use serde::{Deserialize, Serialize};
 
 use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
@@ -37,7 +35,7 @@ struct RecordedPlaytestTurn {
     action: ObservedTurnStep,
     reply_fed: Option<portia_core::SessionInterruptReply>,
     #[serde(default)]
-    observation:String,
+    observation: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,11 +45,10 @@ struct PlaytestSessionState {
     room_cursor: usize,
     ancestor_probes: Vec<String>,
     #[serde(default)]
-    inherited_observations:Vec<String>,
+    inherited_observations: Vec<String>,
     #[serde(default)]
-    rubric_judgments:std::collections::BTreeMap<usize,super::RubricRecord>,
+    rubric_judgments: std::collections::BTreeMap<usize, super::RubricRecord>,
     room_turns: Vec<RecordedPlaytestTurn>,
-    revise_sent: bool,
     completed: bool,
 }
 
@@ -96,7 +93,9 @@ fn open_rehydrated_driver_and_cycles(
     let mut driver = LiveSqlSessionDriver::open(sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
     if !ancestor_probes.is_empty() {
         for p_sql in ancestor_probes {
-            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+            let obs = driver.execute_turn(Mode::Probe, p_sql, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
             if !obs.ok {
                 bail!(
                     "playtest ancestor probe replay failed on {p_sql:?}: {:?}",
@@ -107,11 +106,15 @@ fn open_rehydrated_driver_and_cycles(
         driver.begin_new_task();
     } else if node.depth() > 0 {
         if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
         }
         for tbl in &node.transition.entering.memory.probed_tables {
             let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+            let _ = driver.execute_turn(Mode::Probe, &desc, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
         }
         driver.begin_new_task();
     }
@@ -133,7 +136,11 @@ fn open_rehydrated_driver_and_cycles(
         let obs = if t.mode == Mode::Ask && t.reply_fed.is_none() {
             driver.chitchat_ask_observation(idx)
         } else {
-            driver.execute_turn(t.mode, &t.payload, |_| t.reply_fed.clone().ok_or_else(|| anyhow::anyhow!("missing recorded interrupt")))
+            driver.execute_turn(t.mode, &t.payload, |_| {
+                t.reply_fed
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing recorded interrupt"))
+            })
         };
         clarification.observe(world, node, &driver, &t.payload, &obs);
         if t.mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
@@ -285,10 +292,9 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         path_node_ids,
         room_cursor: 0,
         ancestor_probes: Vec::new(),
-        inherited_observations:Vec::new(),
-        rubric_judgments:Default::default(),
+        inherited_observations: Vec::new(),
+        rubric_judgments: Default::default(),
         room_turns: Vec::new(),
-        revise_sent: false,
         completed: false,
     };
     let root_node = find_tree_node(&state.tree, state.path_node_ids[0]).expect("checked");
@@ -370,24 +376,29 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         driver.chitchat_ask_observation(turn_idx)
     } else {
         match mode {
-            Mode::Write => {
-                reply_fed = Some(match &node.operator_policy {
-                    WriteApprovalPolicy::Approve => portia_core::SessionInterruptReply::ApproveWrite,
-                    WriteApprovalPolicy::Veto => portia_core::SessionInterruptReply::VetoWrite,
-                    WriteApprovalPolicy::Revise { operator_note, .. } if !state.revise_sent => {
-                        state.revise_sent = true;
-                        portia_core::SessionInterruptReply::ReviseWrite {operator_note: operator_note.clone()}
-                    }
-                    WriteApprovalPolicy::Revise { .. } => portia_core::SessionInterruptReply::ApproveWrite,
-                });
-                driver.execute_turn(Mode::Write, payload, |_| Ok(reply_fed.clone().expect("recorded interrupt")))
-            }
+            Mode::Write => driver.execute_turn(Mode::Write, payload, |_| {
+                let already_revised = state.room_turns.iter().any(|turn| matches!(
+                    turn.reply_fed,
+                    Some(portia_core::SessionInterruptReply::ReviseWrite { .. })
+                ));
+                let reply = if already_revised {
+                    portia_core::SessionInterruptReply::ApproveWrite
+                } else {
+                    (&node.operator_policy).into()
+                };
+                reply_fed = Some(reply.clone());
+                Ok(reply)
+            }),
             Mode::Ask => {
                 reply_fed = ask_reply;
-                driver.execute_turn(Mode::Ask, payload, |_| Ok(reply_fed.clone().expect("recorded interrupt")))
+                driver.execute_turn(Mode::Ask, payload, |_| {
+                    Ok(reply_fed.clone().expect("recorded interrupt"))
+                })
             }
             Mode::Probe | Mode::Read | Mode::Result | Mode::Abstain => {
-                driver.execute_turn(mode, payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
+                driver.execute_turn(mode, payload, |_| {
+                    Ok(portia_core::SessionInterruptReply::ApproveWrite)
+                })
             }
         }
     };
@@ -395,9 +406,9 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
     state.room_turns.push(RecordedPlaytestTurn {
         mode,
         payload: payload.to_owned(),
-        action: super::node_runner::observed_action(mode,payload,&obs),
+        action: super::node_runner::observed_action(mode, payload, &obs),
         reply_fed,
-        observation:format_observation_wire_chunk(&obs)?.into_string(),
+        observation: format_observation_wire_chunk(&obs)?.into_string(),
     });
 
     let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
@@ -415,11 +426,8 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
     }
 
     drop(driver);
-    let observed_steps: Vec<ObservedTurnStep> = state
-        .room_turns
-        .iter()
-        .map(|t|t.action.clone())
-        .collect();
+    let observed_steps: Vec<ObservedTurnStep> =
+        state.room_turns.iter().map(|t| t.action.clone()).collect();
     let verdict = evaluate_node_submission(
         &state.tree.world,
         &node,
@@ -430,29 +438,56 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         },
     );
 
-    let (verdict,record)=super::rubric::grade(verdict,super::rubric::GradingMode::sweep(false),&state.tree.world,&node,state.room_turns.iter().map(|t|portia_nursery::procedural_sql::EvidenceTurn{action:t.action.clone(),observation:t.observation.clone()}).collect(),(&pre_sqlite_path,&sqlite_path),&state.inherited_observations);
-    if let Some(record)=record {state.rubric_judgments.insert(nid,record);}
+    let (verdict, record) = super::rubric::grade(
+        verdict,
+        super::rubric::GradingMode::sweep(false),
+        &state.tree.world,
+        &node,
+        state
+            .room_turns
+            .iter()
+            .map(|t| portia_nursery::procedural_sql::EvidenceTurn {
+                action: t.action.clone(),
+                observation: t.observation.clone(),
+            })
+            .collect(),
+        (&pre_sqlite_path, &sqlite_path),
+        &state.inherited_observations,
+    );
+    if let Some(record) = record {
+        state.rubric_judgments.insert(nid, record);
+    }
     let mut out = format!(
         "[ROOM {}/{} VERDICT] tier={}",
         state.room_cursor + 1,
         state.path_node_ids.len(),
         verdict.tier_slug().to_ascii_uppercase(),
     );
-    if let portia_nursery::procedural_sql::NodeEvalVerdict::Ungraded{reason}=&verdict {out.push_str(&format!("\nRubric unavailable: {reason}"));}
+    if verdict.is_ungraded() {
+        // Preserve the pre-terminal transcript. Retrying this submit cannot replay any write twice.
+        state.room_turns.pop();
+        std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
+        out.push_str("\nRubric unavailable. Repeat the terminal turn to retry grading.");
+        return Ok(out);
+    }
     if !verdict.clearance_notes().is_empty() {
-        out.push_str(&format!("\nClearance notes: {:?}", verdict.clearance_notes()));
+        out.push_str(&format!(
+            "\nClearance notes: {:?}",
+            verdict.clearance_notes()
+        ));
     }
 
     if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
         for t in &state.room_turns {
-            if matches!(t.mode,Mode::Read|Mode::Probe|Mode::Ask) {state.inherited_observations.push(t.observation.clone());}
+            if matches!(t.mode, Mode::Read | Mode::Probe | Mode::Ask) {
+                state.inherited_observations.push(t.observation.clone());
+            }
             if t.mode == Mode::Probe && t.action.succeeded() {
                 state.ancestor_probes.push(t.payload.trim().to_string());
             }
         }
         state.room_cursor += 1;
         state.room_turns.clear();
-        state.revise_sent = false;
         std::fs::copy(&sqlite_path, &pre_sqlite_path).with_context(|| {
             format!(
                 "failed snapshotting playtest pre-state {:?} from {:?} for room {}",

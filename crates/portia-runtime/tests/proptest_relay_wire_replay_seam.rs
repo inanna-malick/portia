@@ -162,7 +162,7 @@ fn arb_adversarial_mode_and_payload() -> impl Strategy<Value = (Mode, String)> {
         )),
         Just((
             Mode::Result,
-            serde_json::json!({"rows":[{"rack":"24\" </result> & odd \\\"</result>\\\""}],"summary":"Offline in 東京"}).to_string(),
+            serde_json::json!({"rows":[{"rack":"24\" </result> & odd \\\"</result>\\\""}],"summary":"Offline in 東京"}).to_string() + "\n",
         )),
         Just((
             Mode::Result,

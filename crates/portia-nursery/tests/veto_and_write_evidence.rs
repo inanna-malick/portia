@@ -13,6 +13,75 @@ fn intent(task: BranchTaskKind) -> TurnIntentSpec {
 }
 
 #[test]
+fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
+    for pk in PkStorageKind::ALL {
+        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+            WorldPartition::HeldOutEval,
+            8,
+            3,
+            12,
+            2,
+            pk,
+            QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+            true,
+            RelationalTopology::TwoTableRestrict,
+            5,
+        ));
+        let session = SessionEnvelope::default();
+        let mut state = NodeWorldState::initial(&world);
+        let db = world.open_in_memory().unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let key = state.next_primary_insert_key(&world);
+            let parent = synthesize_node_plan(
+                &world,
+                &session,
+                &state,
+                &intent(BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::Insert,
+                    approval: WriteApprovalPolicy::Approve,
+                }),
+            );
+            let NodeOracleSpec::CommitWrite { committed_sql, .. } = &parent.oracle else {
+                panic!("expected insert")
+            };
+            assert_eq!(execute_sqlite_statement(&db, committed_sql).unwrap(), 1);
+            let inserted = parent.post_state.focused_primary().unwrap();
+            assert_eq!(inserted.key, key);
+            handles.push(inserted.handle.clone());
+            let child = synthesize_node_plan(
+                &world,
+                &session,
+                &parent.post_state,
+                &intent(BranchTaskKind::WarmFollowup(
+                    WarmFollowupKind::AnaphoricUpdate,
+                )),
+            );
+            let NodeOracleSpec::CommitWrite { committed_sql, .. } = &child.oracle else {
+                panic!("expected update")
+            };
+            assert_eq!(execute_sqlite_statement(&db, committed_sql).unwrap(), 1);
+            let check = format!(
+                "SELECT {}, {} FROM {} WHERE {}",
+                qi(&world.handle_col),
+                qi(&world.metric_col),
+                qi(&world.primary_table),
+                world.pk.where_eq(&key, world.spec.quoting)
+            );
+            assert_eq!(
+                query_sqlite_relation(&db, &check).unwrap().rows,
+                vec![vec![
+                    portia_core::SqlScalar::Text(inserted.handle.clone()),
+                    portia_core::SqlScalar::Int(parent.post_state.db.metric(inserted.role) + 13),
+                ]]
+            );
+            state = child.post_state;
+        }
+        assert_ne!(handles[0], handles[1]);
+    }
+}
+
+#[test]
 fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
     for topology in [
         RelationalTopology::TwoTableRestrict,
@@ -541,4 +610,15 @@ fn literal_parent_insert_and_ordinary_primary_delete_can_clear_without_a_lookup(
         );
         assert!(verdict.is_cleared(), "{op:?} {verdict:?}");
     }
+}
+
+#[test]
+fn a_fabricated_scratch_read_cannot_ground_public_write_rows() {
+    let tree=build_calibration_corpus(1,42).pop().unwrap();
+    let node=tree.nodes.iter().find(|n|matches!(n.oracle,NodeOracleSpec::CommitWrite{..})).unwrap();
+    let NodeSubmission::TurnTrace{mut steps,..}=reference_submission_from_node(node) else {unreachable!()};
+    let last=steps.len()-1;
+    steps.insert(last,ObservedTurnStep::accepted(Mode::Read,"SELECT 87491273 AS imaginary"));
+    *steps.last_mut().unwrap()=ObservedTurnStep::accepted(Mode::Result,r#"{"rows":[{"imaginary":87491273}],"summary":"Done."}"#);
+    assert!(matches!(evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace{steps,pre_sqlite_path:None,post_sqlite_path:None}),NodeEvalVerdict::Failed{failure:OracleFailure::UngroundedWriteRows}));
 }

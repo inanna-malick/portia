@@ -170,7 +170,7 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
              CREATE VIEW active_flaps_view AS SELECT flap_id, router_id, drop_pct FROM bgp_flap_events WHERE active = TRUE;
              INSERT INTO bgp_routers (router_id, hostname, asn) VALUES (1, 'edge-nrt-01', 65101), (2, 'edge-fra-02', 65102);
              INSERT INTO bgp_flap_events (flap_id, router_id, drop_pct, active, bgp_attrs, observed_at, raw_pdu, mitigation_note) VALUES
-                (10, 1, 42.75, TRUE, '{\"peer\":\"198.51.100.1\",\"med\":120}'::jsonb, '2026-11-14T12:00:00Z', decode('deadbeef', 'hex'), 'untouched-ask'),
+                (10, 1, 42.75, TRUE, '{\"peer\":\"198.51.100.1\",\"med\":120,\"nested\":[12345678901234567890.12345678901234567890,null],\"$serde_json::private::Number\":\"literal key\"}'::jsonb, '2026-11-14T12:00:00Z', decode('deadbeef', 'hex'), 'untouched-ask'),
                 (20, 2, 99.50, TRUE, '{\"peer\":\"203.0.113.9\",\"med\":900}'::jsonb, '2026-11-14T12:05:00Z', decode('cafebabe', 'hex'), 'untouched-veto');",
         )
         .execute(&pool)
@@ -256,11 +256,16 @@ fn live_postgres_17_rpc_discovery_ooda_write_and_rollback_end_to_end() {
     assert_eq!(join_row[3], json!("42.75"));
     assert_eq!(join_row[4], json!(true));
     assert_eq!(serde_json::from_str::<serde_json::Value>(join_row[5].as_str().unwrap()).unwrap()["peer"], json!("198.51.100.1"));
+    let document = join_row[5].as_str().unwrap();
+    assert!(document.contains("12345678901234567890.12345678901234567890"));
+    assert!(document.contains("$serde_json::private::Number"));
     assert!(join_row[6].as_str().unwrap().contains("2026-11-14"));
     assert!(join_row[7].as_str().unwrap().starts_with("<blob: 4 bytes, hex=deadbeef"));
 
     let resumed = client.call_ok("session.resume", json!({ "session_id": sid, "decision": "ALLOW" }));
     assert_eq!(resumed["status"], json!("completed"));
+    let terminal = resumed["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(terminal["result"], json!({"rows":[{"drained_flap_id":10}],"summary":"Verified."}));
     let ext_row: (bool, String) = rt.block_on(async {
         let r = sqlx::query("SELECT active, mitigation_note FROM bgp_flap_events WHERE flap_id = 10")
             .fetch_one(&ext_pool)

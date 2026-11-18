@@ -210,8 +210,6 @@ pub struct ScenarioNodeReceipt {
     pub worker_slot: usize,
     pub elapsed_ms: u64,
     pub turns: Vec<CompactNodeTranscriptTurn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_reason: Option<String>,
 }
 
 /// Per-episode summary inside [`ProceduralTreeSweepReport`].

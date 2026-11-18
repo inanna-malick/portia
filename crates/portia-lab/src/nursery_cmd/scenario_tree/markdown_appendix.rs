@@ -16,7 +16,7 @@ fn canonicalize_display_model_id(raw: &str) -> String {
     raw.to_string()
 }
 
-fn classify_failure_bucket(reason: &str) -> &'static str {
+fn archived_failure_bucket(reason: &str) -> &'static str {
     if reason.contains("token_budget_exceeded:PlanBody") {
         "Token budget exceeded in PlanBody (2,048 tokens)"
     } else if reason.contains("token_budget_exceeded:PayloadBody") {
@@ -25,8 +25,7 @@ fn classify_failure_bucket(reason: &str) -> &'static str {
         "Repeated identical SQL turn without DB state change"
     } else if reason.contains("no diagnostic SELECT witnessed") {
         "Abstained before querying dependent child/target rows"
-    } else if reason.contains("zero changed rows")
-        || reason.contains("committed zero Mode::Write")
+    } else if reason.contains("zero changed rows") || reason.contains("committed zero Mode::Write")
     {
         "Completed without committing a row-changing DML write"
     } else if reason.contains("post-DML snapshot mismatch") {
@@ -104,7 +103,12 @@ fn format_archetype_display_label(slug: &str) -> &str {
     }
 }
 
-fn write_display_bucket_row(out: &mut String, display_label: &str, stats: &BucketStats, lineage_recorded: bool) {
+fn write_display_bucket_row(
+    out: &mut String,
+    display_label: &str,
+    stats: &BucketStats,
+    lineage_recorded: bool,
+) {
     let _ = writeln!(
         out,
         "| {display_label} | `{} / {}` | {} | {} | {} | `{}` |",
@@ -128,9 +132,18 @@ pub(crate) fn render_archived_appendix(raw: &str) -> anyhow::Result<String> {
     let report: ProceduralTreeSweepReport<ArchivedNode, serde::de::IgnoredAny> =
         serde_json::from_str(raw)?;
     Ok(report.render_appendix(
-        report.episodes.iter().flat_map(|ep| &ep.nodes).all(|node| node.unbroken_lineage.is_some()),
+        report
+            .episodes
+            .iter()
+            .flat_map(|ep| &ep.nodes)
+            .all(|node| node.unbroken_lineage.is_some()),
         |node| node.passed && node.unbroken_lineage == Some(true),
-        |node| (!node.passed).then(|| node.failure_reason.as_deref().unwrap_or("")),
+        |node| {
+            (!node.passed).then(|| {
+                archived_failure_bucket(node.failure_reason.as_deref().unwrap_or_default())
+                    .to_owned()
+            })
+        },
     ))
 }
 
@@ -141,7 +154,22 @@ impl ProceduralTreeSweepReport {
         self.render_appendix(
             true,
             |node| node.verdict.is_pass() && node.lineage.unbroken(),
-            |node| matches!(node.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::Failed { .. }).then(|| node.failure_reason.as_deref().unwrap_or("")),
+            |node| {
+                use portia_nursery::procedural_sql::{NodeEvalVerdict, OracleFailure};
+                match &node.verdict {
+                    NodeEvalVerdict::Failed {
+                        failure: OracleFailure::Aborted(_),
+                    } => Some("Worker aborted during a turn".into()),
+                    NodeEvalVerdict::Failed {
+                        failure: OracleFailure::Evaluation(_),
+                    } => Some("Oracle execution failed".into()),
+                    NodeEvalVerdict::Failed {
+                        failure: OracleFailure::WrongTerminalMode { .. },
+                    } => Some("Unexpected terminal mode".into()),
+                    NodeEvalVerdict::Failed { failure } => Some(failure.to_string()),
+                    _ => None,
+                }
+            },
         )
     }
 }
@@ -151,7 +179,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         &self,
         lineage_recorded: bool,
         passed_unbroken: impl Fn(&N) -> bool,
-        failure_reason: impl Fn(&N) -> Option<&str>,
+        failure_bucket: impl Fn(&N) -> Option<String>,
     ) -> String {
         let model_display = canonicalize_display_model_id(&self.model_id);
         let mut out = String::with_capacity(8192);
@@ -194,7 +222,11 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             "| **Episodes (Unseen Worlds)** | `{}` |",
             self.total_episodes
         );
-        let _ = writeln!(out, "| **Branch Factor (`b`)** | `{}` |", self.branch_factor);
+        let _ = writeln!(
+            out,
+            "| **Branch Factor (`b`)** | `{}` |",
+            self.branch_factor
+        );
         let _ = writeln!(out, "| **Max Tree Depth (`d`)** | `{}` |", self.max_depth);
         let _ = writeln!(
             out,
@@ -244,18 +276,31 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
 
         if let Some(scores) = &self.structural_scores {
-            let _ = writeln!(out, "| Unbroken paths | Passed / fully observed | Fully observed / available |");
+            let _ = writeln!(
+                out,
+                "| Unbroken paths | Passed / fully observed | Fully observed / available |"
+            );
             let _ = writeln!(out, "| :--- | :---: | :---: |");
             for (label, score) in [
-                ("Root-to-Leaf Completed Runs", &scores.root_to_leaf_completed_runs),
-                ("Matched Twin Counterfactual Pairs Cleared", &scores.matched_twin_pairs_cleared),
+                (
+                    "Root-to-Leaf Completed Runs",
+                    &scores.root_to_leaf_completed_runs,
+                ),
+                (
+                    "Matched Twin Counterfactual Pairs Cleared",
+                    &scores.matched_twin_pairs_cleared,
+                ),
             ] {
                 let passed = if score.fully_observed == 0 {
                     "unmeasured".to_owned()
                 } else {
                     format!("{} / {}", score.passed, score.fully_observed)
                 };
-                let _ = writeln!(out, "| {label} | {passed} | {} / {} |", score.fully_observed, score.available);
+                let _ = writeln!(
+                    out,
+                    "| {label} | {passed} | {} / {} |",
+                    score.fully_observed, score.available
+                );
             }
             let _ = writeln!(out);
         }
@@ -299,12 +344,22 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let canonical_acts = ["early_game", "main_game", "xhard"];
             for key in canonical_acts {
                 if let Some(stats) = self.by_act.get(key) {
-                    write_display_bucket_row(&mut out, format_act_display_label(key), stats, lineage_recorded);
+                    write_display_bucket_row(
+                        &mut out,
+                        format_act_display_label(key),
+                        stats,
+                        lineage_recorded,
+                    );
                 }
             }
             for flavor_key in ["xhard_cursed_enterprise", "xhard_mechanical_dungeon"] {
                 if let Some(stats) = self.by_act_flavor.get(flavor_key) {
-                    write_display_bucket_row(&mut out, format_act_display_label(flavor_key), stats, lineage_recorded);
+                    write_display_bucket_row(
+                        &mut out,
+                        format_act_display_label(flavor_key),
+                        stats,
+                        lineage_recorded,
+                    );
                 }
             }
             for (extra_key, stats) in &self.by_act {
@@ -335,7 +390,12 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             ];
             for key in canonical_archs {
                 if let Some(stats) = self.by_archetype.get(key) {
-                    write_display_bucket_row(&mut out, format_archetype_display_label(key), stats, lineage_recorded);
+                    write_display_bucket_row(
+                        &mut out,
+                        format_archetype_display_label(key),
+                        stats,
+                        lineage_recorded,
+                    );
                 }
             }
             for (extra_key, stats) in &self.by_archetype {
@@ -400,16 +460,15 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             out,
             "| Episode | Domain | Tables × Cols | Passed / Graded | Pass Rate | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :---: | :--- | :---: | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(
+            out,
+            "| :---: | :--- | :---: | :---: | :---: | :---: | :---: |"
+        );
         for ep in &self.episodes {
             let graded = ep.explored_nodes.saturating_sub(ep.ungraded_nodes);
             let denom = graded.max(1) as f64;
             let rate = format_rate(graded, ep.passed_nodes as f64 / denom);
-            let ep_unbroken = ep
-                .nodes
-                .iter()
-                .filter(|node| passed_unbroken(node))
-                .count();
+            let ep_unbroken = ep.nodes.iter().filter(|node| passed_unbroken(node)).count();
             let unbroken_rate = format_rate(graded, ep_unbroken as f64 / denom);
             let survival = if lineage_recorded {
                 format!("`{ep_unbroken} / {graded}` ({unbroken_rate})")
@@ -431,13 +490,12 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
 
         // Failure mode summary across failed nodes
-        let mut fail_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut fail_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut total_failed = 0usize;
         for ep in &self.episodes {
             for node in &ep.nodes {
-                if let Some(reason) = failure_reason(node) {
+                if let Some(bucket) = failure_bucket(node) {
                     total_failed += 1;
-                    let bucket = classify_failure_bucket(reason);
                     *fail_counts.entry(bucket).or_insert(0) += 1;
                 }
             }
@@ -452,8 +510,8 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         } else {
             let _ = writeln!(out, "| Failure Category | Count | Share of Failures |");
             let _ = writeln!(out, "| :--- | :---: | :---: |");
-            let mut sorted_fails: Vec<(&'static str, usize)> = fail_counts.into_iter().collect();
-            sorted_fails.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let mut sorted_fails: Vec<(String, usize)> = fail_counts.into_iter().collect();
+            sorted_fails.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             for (cat, cnt) in sorted_fails {
                 let pct = 100.0 * (cnt as f64) / (total_failed as f64);
                 let _ = writeln!(out, "| {cat} | `{cnt}` | `{pct:.1}%` |");

@@ -10,7 +10,7 @@
 //!   [`LotlNormalizedWireChunk`].
 //! - **Why Two Stages ([`SpanGrammarSource`]):** Weight circuits (`ir::Circuit`) are compiled **once
 //!   per base checkpoint** (`CompileTime`) and remain **schema-agnostic** across any database —
-//!   composing $K$ unimodal `Locus` sub-cone diodes (`2K` slots, e.g. `20` `OracleRule`s = `40` slots)
+//!   composing $K$ unimodal `Locus` sub-cone diodes (`2K` slots, e.g. `20` `EpistemicRuleTag`s = `40` slots)
 //!   into piecewise-linear non-convex [`Mode`] regions on [`CartridgeBank::OrientTrunk`] — whereas
 //!   relational grammars (`EpistemicSqlGrammarCartridge`) evolve **per turn** (`TurnTime`, `< 2 ms`)
 //!   as `SHOW TABLES;` and `DESCRIBE <table>;` progressively unlock live [`TableSchema`]s.

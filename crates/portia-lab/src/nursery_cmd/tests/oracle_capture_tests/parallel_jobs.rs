@@ -1,12 +1,13 @@
 //! Parallel `--jobs = 3` vs `--jobs = 1` byte-exact procedural harvest parity and
 //! `AfterSelect` aggregate starter token guard tests (`<= 350` LOC).
 
+use portia_core::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
 };
 use crate::nursery_cmd::oracle_capture::run_oracle_capture_harvest_with_factory;
 use crate::nursery_cmd::{
-    OracleCaptureHarvestConfig, OracleRule, DEFAULT_ORACLE_CAPTURE_SEED,
+    OracleCaptureHarvestConfig, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use portia_compiler::cartridge_compile::{
     compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
@@ -81,7 +82,7 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
         receipt_j1.payload_distinct_positive_rows,
         receipt_j3.payload_distinct_positive_rows
     );
-    for rule in OracleRule::ALL {
+    for rule in EpistemicRuleTag::ALL {
         assert!(receipt_j3.rule_positive_counts[&rule] > 0, "missing rule {rule}");
     }
 

@@ -708,8 +708,7 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
                     BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
                 )
             }) {
-                let row =
-                    &tree.world.primary_rows[&node.transition.entering.memory.focused_referent.unwrap()];
+                let row = node.transition.entering.focused_primary().unwrap();
                 let secret = match &row.key {
                     PrimaryKeyValue::Single(id) => id.to_string(),
                     PrimaryKeyValue::TextSlug(text) => text.clone(),

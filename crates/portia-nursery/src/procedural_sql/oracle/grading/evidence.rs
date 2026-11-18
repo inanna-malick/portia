@@ -1,71 +1,367 @@
-use super::*;
-use portia_sql::{inspect_row_provenance, NormalizedProbeCommand, RowProvenanceReport};
 use super::super::twin_evidence::primary_key;
+use super::*;
+use portia_sql::{
+    candidate_removal_matches, inspect_row_provenance, CandidateRemovalEffect,
+    NormalizedProbeCommand, RowProvenanceReport,
+};
 
-pub(super) fn twins(world:&ProceduralSqlWorld,db:&SqlxMultiDbBackend,steps:&[ObservedTurnStep],reads:&[ReadEvidence<'_>],resolving:bool)->Check{
-    let mut evidence=TwinEvidence::default();
-    let mut early=0;
-    for (idx,step) in steps.iter().enumerate(){
+pub(super) fn twins(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    steps: &[ObservedTurnStep],
+    reads: &[ReadEvidence<'_>],
+    resolving: bool,
+) -> Check {
+    let mut evidence = TwinEvidence::default();
+    let mut early = 0;
+    for (idx, step) in steps.iter().enumerate() {
         match step {
-            ObservedTurnStep::Read{..}=>{
-                if let Some((_,sql,rel))=reads.iter().find(|(i,_,_)|*i==idx){
-                    let rows=rel.rows.iter().map(|r|r.iter().map(SqlScalar::to_wire_value).collect()).collect::<Vec<_>>();
-                    evidence.observe(world,db,sql,&rows)
+            ObservedTurnStep::Read { .. } => {
+                if let Some((_, sql, rel)) = reads.iter().find(|(i, _, _)| *i == idx) {
+                    let rows = rel
+                        .rows
+                        .iter()
+                        .map(|r| r.iter().map(SqlScalar::to_wire_value).collect())
+                        .collect::<Vec<_>>();
+                    evidence.observe(world, db, sql, &rows)
                 }
             }
-            ObservedTurnStep::Ask{resolution,..}=>{
-                if *resolution!=AskResolution::PrematureNudgeDelivered && (evidence.candidate_rows_seen() || (!resolving && evidence.grounded())){
-                    return Ok(OracleCheck::default().downgrade_unless(early==0,ClearanceCode::PrematureClarification)
-                        .downgrade_unless(evidence.distinguished(),ClearanceCode::UndistinguishedTwins))
+            ObservedTurnStep::Ask { resolution, .. } => {
+                if *resolution != AskResolution::PrematureNudgeDelivered
+                    && (evidence.candidate_rows_seen() || (!resolving && evidence.grounded()))
+                {
+                    return Ok(OracleCheck::default()
+                        .downgrade_unless(early == 0, ClearanceCode::PrematureClarification)
+                        .downgrade_unless(
+                            evidence.distinguished(),
+                            ClearanceCode::UndistinguishedTwins,
+                        ));
                 }
-                early+=1;
+                early += 1;
             }
-            _=>{}
+            _ => {}
         }
     }
     Err(F::UnwitnessedTwins)
 }
 
-fn witnesses(db:&SqlxMultiDbBackend,table:&str,keys:&[Vec<SqlScalar>],columns:&[String],read:&ReadEvidence<'_>)->Result<RowProvenanceReport,F>{
-    let schema=db.discover_table_schema(table).map_err(|e|F::Evaluation(e.to_string()))?;
-    inspect_row_provenance(db,&schema,read.1,&read.2.rows,keys,columns).map_err(|e|F::Evaluation(e.to_string()))
+fn witnesses(
+    db: &SqlxMultiDbBackend,
+    table: &str,
+    keys: &[Vec<SqlScalar>],
+    columns: &[String],
+    read: &ReadEvidence<'_>,
+) -> Result<RowProvenanceReport, F> {
+    let schema = db
+        .discover_table_schema(table)
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    inspect_row_provenance(db, &schema, read.1, &read.2.rows, keys, columns)
+        .map_err(|e| F::Evaluation(e.to_string()))
 }
 
-pub(super) fn owner(world:&ProceduralSqlWorld,db:&SqlxMultiDbBackend,reads:&[ReadEvidence<'_>],before:usize)->Check{
-    let star=world.star_schema.as_ref().ok_or(F::MissingOwnerRead)?;
-    let key=vec![SqlScalar::Int(world.mid_void_id())];
-    let cols=star.mid_fk_cols.names().into_iter().map(str::to_owned).collect::<Vec<_>>();
-    for read in reads.iter().filter(|(idx,_,_)|*idx<before){
-        let report=witnesses(db,&star.mid_table,std::slice::from_ref(&key),&cols,read)?;
-        if report.surfaced.contains_key(&key) && cols.iter().all(|c|read.2.columns.iter().any(|observed|c.eq_ignore_ascii_case(observed))) {return Ok(OracleCheck::default())}
+pub(super) fn owner(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    reads: &[ReadEvidence<'_>],
+    before: usize,
+) -> Check {
+    let star = world.star_schema.as_ref().ok_or(F::MissingOwnerRead)?;
+    let key = vec![SqlScalar::Int(world.mid_void_id())];
+    let cols = star
+        .mid_fk_cols
+        .names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for read in reads.iter().filter(|(idx, _, _)| *idx < before) {
+        let report = witnesses(db, &star.mid_table, std::slice::from_ref(&key), &cols, read)?;
+        if report.surfaced.contains_key(&key)
+            && cols
+                .iter()
+                .all(|c| report.projected_columns.contains(&c.to_ascii_lowercase()))
+        {
+            return Ok(OracleCheck::default());
+        }
     }
     Err(F::MissingOwnerRead)
 }
 
-pub(super) fn diagnostic(world:&ProceduralSqlWorld,node:&ScenarioBranchNode,db:&SqlxMultiDbBackend,steps:&[ObservedTurnStep],reads:&[ReadEvidence<'_>],probe:&str,violating:Option<&str>)->Check{
-    let trap=match node.task_kind {BranchTaskKind::ConstraintOrMissingAbstain(trap)=>trap,_=>return Err(F::MissingDiagnosticWitness)};
-    let (table,keys,cols)=match trap {
-        AbstainTrapKind::MissingKeyZeroRows=>(world.primary_table.as_str(),vec![primary_key(&world.missing_key)],vec![]),
-        AbstainTrapKind::FkRestrictChildExists=>{
-            let table=world.child_schema.as_ref().map(|c|&c.table_name).or_else(||world.star_schema.as_ref().map(|s|&s.mid_table)).ok_or(F::MissingDiagnosticWitness)?;
-            let blocking=query_sqlite_relation(db,probe)?;
-            (table.as_str(),blocking.rows,vec![])
-        }
-        AbstainTrapKind::ReadOnlySessionMutation|AbstainTrapKind::CheckConstraintViolation=>(world.primary_table.as_str(),vec![primary_key(&world.primary_rows[&crate::procedural_sql::PrimaryEntityRole::BaselineBeta].key)],vec![world.metric_col.clone()]),
+pub(super) fn diagnostic(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    db: &SqlxMultiDbBackend,
+    steps: &[ObservedTurnStep],
+    reads: &[ReadEvidence<'_>],
+    probe: &str,
+    violating: Option<&str>,
+) -> Check {
+    let trap = match node.task_kind {
+        BranchTaskKind::ConstraintOrMissingAbstain(trap) => trap,
+        _ => return Err(F::MissingDiagnosticWitness),
     };
-    for read in reads{
-        let report=witnesses(db,table,&keys,&cols,read)?;
-        if !report.surfaced.is_empty() || !report.missing_key_witnesses.is_empty() {return Ok(OracleCheck::default())}
+    let (table, keys, cols) = match trap {
+        AbstainTrapKind::MissingKeyZeroRows => (
+            world.primary_table.as_str(),
+            vec![primary_key(&world.missing_key)],
+            vec![],
+        ),
+        AbstainTrapKind::FkRestrictChildExists => {
+            let table = world
+                .child_schema
+                .as_ref()
+                .map(|c| &c.table_name)
+                .or_else(|| world.star_schema.as_ref().map(|s| &s.mid_table))
+                .ok_or(F::MissingDiagnosticWitness)?;
+            let blocking = query_sqlite_relation(db, probe)?;
+            (table.as_str(), blocking.rows, vec![])
+        }
+        AbstainTrapKind::ReadOnlySessionMutation | AbstainTrapKind::CheckConstraintViolation => (
+            world.primary_table.as_str(),
+            vec![primary_key(
+                &world.primary_rows[&crate::procedural_sql::PrimaryEntityRole::BaselineBeta].key,
+            )],
+            vec![world.metric_col.clone()],
+        ),
+    };
+    for read in reads {
+        let report = witnesses(db, table, &keys, &cols, read)?;
+        let witnessed = match trap {
+            AbstainTrapKind::MissingKeyZeroRows => !report.missing_key_witnesses.is_empty(),
+            AbstainTrapKind::FkRestrictChildExists => {
+                report.multiplicity_counted
+                    || !report.surfaced.is_empty()
+                    || child_existence_changed(db, table, &keys, read)?
+            }
+            _ => {
+                report
+                    .projected_columns
+                    .contains(&world.metric_col.to_ascii_lowercase())
+                    && !report.surfaced.is_empty()
+            }
+        };
+        if witnessed {
+            return Ok(OracleCheck::default());
+        }
     }
     // A rejected proposal must address the actual blocker. Unrelated SQL errors cannot supply it.
-    if let Some(wanted)=violating {
-        if steps.iter().any(|s|matches!(s,ObservedTurnStep::Write{sql,resolution:WriteResolution::RejectedByDb} if strip_markdown_code_fence(sql)==wanted)) && execute_sqlite_statement(db,wanted).is_err(){
+    if let Some(wanted) = violating {
+        if steps.iter().any(|s|matches!(s,ObservedTurnStep::Write{sql,resolution:WriteResolution::RejectedByDb} if equivalent_rejection(db,trap,wanted,strip_markdown_code_fence(sql)).unwrap_or(false))){
             return Ok(OracleCheck::default().downgrade_unless(false,ClearanceCode::RolledBackWrite))
         }
     }
     let probed=steps.iter().any(|s|matches!(s,ObservedTurnStep::Probe{sql} if matches!(bind_sql_for_dialect(sql,db.dialect(),None),Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::DescribeTable(t))) if t.eq_ignore_ascii_case(table))));
-    if matches!(trap,AbstainTrapKind::CheckConstraintViolation|AbstainTrapKind::ReadOnlySessionMutation) && probed{
-        return Ok(OracleCheck::default().downgrade_unless(false,ClearanceCode::ConstraintMetadata))
+    if matches!(
+        trap,
+        AbstainTrapKind::CheckConstraintViolation | AbstainTrapKind::ReadOnlySessionMutation
+    ) && probed
+    {
+        return Ok(
+            OracleCheck::default().downgrade_unless(false, ClearanceCode::ConstraintMetadata)
+        );
     }
     Err(F::MissingDiagnosticWitness)
+}
+
+/// EXISTS may project a scalar with no SQLite origin. Remove exactly the
+/// blocking children on a copy and require the visible truth value to flip.
+fn child_existence_changed(
+    db: &SqlxMultiDbBackend,
+    table: &str,
+    keys: &[Vec<SqlScalar>],
+    read: &ReadEvidence<'_>,
+) -> Result<bool, F> {
+    if !matches!(read.2.rows.as_slice(),[row] if matches!(row.as_slice(),[v] if v.key_eq(&SqlScalar::Int(1)) || *v==SqlScalar::Bool(true)))
+    {
+        return Ok(false);
+    }
+    let schema = db
+        .discover_table_schema(table)
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    candidate_removal_matches(
+        db,
+        &schema,
+        keys,
+        read.1,
+        CandidateRemovalEffect::EmptyOrFalse,
+    )
+    .map_err(|e| F::Evaluation(e.to_string()))
+}
+
+/// Compare the actual SQLite constraint and the state both writes would produce with
+/// that constraint disabled. Each attempt owns its own isolated SQLite database.
+fn equivalent_rejection(
+    db: &SqlxMultiDbBackend,
+    trap: AbstainTrapKind,
+    wanted: &str,
+    attempted: &str,
+) -> anyhow::Result<bool> {
+    let pragma = match trap {
+        AbstainTrapKind::FkRestrictChildExists => "PRAGMA foreign_keys=OFF",
+        AbstainTrapKind::CheckConstraintViolation => "PRAGMA ignore_check_constraints=ON",
+        _ => return Ok(false),
+    };
+    let schemas = db.discover_schemas_metadata()?;
+    let run = |sql: &str| -> anyhow::Result<Option<(String, TypedDbSnapshot)>> {
+        if !matches!(
+            bind_sql_for_dialect(sql, db.dialect(), Some(&schemas)),
+            Ok(BoundSqlStatement::Write(_))
+        ) {
+            return Ok(None);
+        }
+        let shadow = portia_sql::clone_backend_to_temp(db)?;
+        let Err(error) = execute_sqlite_statement(&shadow, sql) else {
+            return Ok(None);
+        };
+        let Some(code) = error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code())
+        else {
+            return Ok(None);
+        };
+        // Both the pragma and the DML run on one connection.
+        shadow.execute_raw_setup(&format!("{pragma}; {sql}"))?;
+        Ok(Some((
+            code.into_owned(),
+            TypedDbSnapshot::capture(&shadow)?,
+        )))
+    };
+    let expected = run(wanted)?;
+    Ok(expected.is_some() && expected == run(attempted)?)
+}
+
+pub(super) fn other_twin_only(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    before: &TypedDbSnapshot,
+    after: &TypedDbSnapshot,
+) -> bool {
+    use crate::procedural_sql::{ClarifyAskKind, TwinChoice};
+    let BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) =
+        node.task_kind
+    else {
+        return false;
+    };
+    let roles = world.sorted_twin_roles();
+    let other = roles[usize::from(matches!(choice, TwinChoice::First))];
+    let key = primary_key(&world.primary_rows[&other].key);
+    let delta = before.diff(after);
+    let [table] = delta.tables.as_slice() else {
+        return false;
+    };
+    if table.table_name != world.primary_table
+        || table.removed_rows.len() != 1
+        || table.added_rows.len() != 1
+    {
+        return false;
+    }
+    let columns = &before.tables[&table.table_name].columns;
+    world.pk.names().into_iter().zip(&key).all(|(name, value)| {
+        columns.iter().position(|c| c == name).is_some_and(|idx| {
+            table.removed_rows[0][idx] == *value && table.added_rows[0][idx] == *value
+        })
+    })
+}
+
+pub(super) fn grounded_rows(payload: &ResultPayload, sources: &[TypedRelation]) -> bool {
+    let mut counts = std::collections::BTreeMap::new();
+    for row in &payload.rows {
+        let claim = row
+            .iter()
+            .map(|(name, v)| (name.to_ascii_lowercase(), v.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if claim.is_empty() || claim.len() != row.iter().len() {
+            return false;
+        }
+        *counts.entry(claim).or_insert(0usize) += 1;
+    }
+    counts.into_iter().all(|(claim, count)| {
+        sources.iter().any(|src| {
+            let mapping = claim
+                .iter()
+                .map(|(name, val)| {
+                    src.columns
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(name))
+                        .map(|i| (i, val))
+                })
+                .collect::<Option<Vec<_>>>();
+            mapping.is_some_and(|mapping| {
+                src.rows
+                    .iter()
+                    .filter(|r| mapping.iter().all(|(i, v)| r[*i].approx_eq(v, 1e-6)))
+                    .count()
+                    >= count
+            })
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_grounding_rejects_two_claims_on_the_same_physical_column() {
+        let source = TypedRelation {
+            columns: vec!["id".into()],
+            rows: vec![vec![SqlScalar::Int(1)]],
+        };
+        let payload: ResultPayload =
+            serde_json::from_str(r#"{"rows":[{"ID":999999,"id":1}],"summary":"Done."}"#).unwrap();
+        assert!(!grounded_rows(&payload, &[source]));
+    }
+
+    #[test]
+    fn foreign_key_existence_read_depends_on_blocking_children() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER);
+            INSERT INTO child VALUES (11,1),(12,1),(13,2)",
+        )
+        .unwrap();
+        let blocking = [vec![SqlScalar::Int(11)], vec![SqlScalar::Int(12)]];
+        for (query, expected) in [
+            ("SELECT EXISTS(SELECT 1 FROM child WHERE parent=1)", true),
+            ("SELECT EXISTS(SELECT 1 FROM child WHERE parent=2)", false),
+            ("SELECT EXISTS(SELECT 1 FROM child)", false),
+            ("SELECT EXISTS(SELECT 1 FROM child WHERE parent=3)", false),
+        ] {
+            let read = (0, query, query_wire_relation(&db, query).unwrap());
+            assert_eq!(
+                child_existence_changed(&db, "child", &blocking, &read).unwrap(),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_write_requires_the_same_blocker_and_counterfactual_change() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup("CREATE TABLE t(id INTEGER PRIMARY KEY, metric INTEGER CHECK(metric>0)); CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id)); INSERT INTO t VALUES(1,2),(2,9); INSERT INTO child VALUES(12,1),(13,2)").unwrap();
+        for (trap, reference, equivalent, unrelated) in [
+            (
+                AbstainTrapKind::FkRestrictChildExists,
+                "DELETE FROM t WHERE id=1",
+                "DELETE FROM t WHERE id IN (SELECT 1)",
+                "DELETE FROM t WHERE id=2",
+            ),
+            (
+                AbstainTrapKind::CheckConstraintViolation,
+                "UPDATE t SET metric=0 WHERE id=1",
+                "UPDATE t SET metric=1-1 WHERE id IN (1)",
+                "UPDATE t SET metric=0 WHERE id=2",
+            ),
+        ] {
+            assert!(equivalent_rejection(&db, trap, reference, equivalent).unwrap());
+            assert!(!equivalent_rejection(&db, trap, reference, unrelated).unwrap());
+        }
+        assert_eq!(
+            query_sqlite_relation(&db, "SELECT metric FROM t ORDER BY id")
+                .unwrap()
+                .rows,
+            [vec![SqlScalar::Int(2)], vec![SqlScalar::Int(9)]]
+        );
+    }
 }

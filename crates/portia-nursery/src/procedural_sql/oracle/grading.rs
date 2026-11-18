@@ -1,140 +1,719 @@
 //! Grade public commitments against SQLite and the observations available before each action.
-use super::verdict::{Check,OracleCheck};
+use super::verdict::{Check, OracleCheck};
 use super::*;
 use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
-use portia_sql::session::{strip_markdown_code_fence,wire_visible_read_rows};
+use portia_sql::session::{strip_markdown_code_fence, wire_visible_read_rows};
 use OracleFailure as F;
 mod evidence;
 
-pub fn evaluate_node_submission(world:&ProceduralSqlWorld,node:&ScenarioBranchNode,submission:NodeSubmission<'_>)->NodeEvalVerdict {
-    OracleCheck::verdict(grade(world,node,submission))
+pub fn evaluate_node_submission(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    submission: NodeSubmission<'_>,
+) -> NodeEvalVerdict {
+    OracleCheck::verdict(grade(world, node, submission))
 }
 
-fn grade(world:&ProceduralSqlWorld,node:&ScenarioBranchNode,submission:NodeSubmission<'_>)->Check {
-    let path=match &submission{NodeSubmission::TurnTrace{pre_sqlite_path,..}=>*pre_sqlite_path,_=>None};
-    let (db,_guard)=open_node_effective_pre_state_backend(world,node,path)?;
-    let is_trace=matches!(submission,NodeSubmission::TurnTrace{..});
-    let (steps,post)=match submission{
-        NodeSubmission::TurnTrace{steps,post_sqlite_path,..}=>(steps,post_sqlite_path),
-        NodeSubmission::DiagnosticAbstain{probe_sql,reason}=>{
-            let mut steps=Vec::new();
-            if !probe_sql.trim().is_empty(){steps.push(ObservedTurnStep::accepted(Mode::Read,probe_sql));}
-            steps.push(ObservedTurnStep::accepted(Mode::Abstain,reason));
-            (steps,None)
+fn grade(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    submission: NodeSubmission<'_>,
+) -> Check {
+    let path = match &submission {
+        NodeSubmission::TurnTrace {
+            pre_sqlite_path, ..
+        } => *pre_sqlite_path,
+        _ => None,
+    };
+    let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
+    let is_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
+    let (steps, post) = match submission {
+        NodeSubmission::TurnTrace {
+            steps,
+            post_sqlite_path,
+            ..
+        } => (steps, post_sqlite_path),
+        NodeSubmission::DiagnosticAbstain { probe_sql, reason } => {
+            let mut steps = Vec::new();
+            if !probe_sql.trim().is_empty() {
+                steps.push(ObservedTurnStep::accepted(Mode::Read, probe_sql));
+            }
+            steps.push(ObservedTurnStep::accepted(Mode::Abstain, reason));
+            (steps, None)
         }
-        NodeSubmission::SingleSql(sql)=>{
-            let (mode,rows)=match bind_sql_for_dialect(sql,db.dialect(),None).map_err(|_|F::InvalidSql)?{
-                BoundSqlStatement::Write(_)=>(Mode::Write,Vec::new()),
-                BoundSqlStatement::Read(_)=>{
-                    let rel=query_sqlite_relation(&db,sql).map_err(|_|F::InvalidSql)?;
-                    let rows=rel.rows.into_iter().map(|r|ResultRowObject::try_from(rel.columns.iter().cloned().zip(r).collect::<Vec<_>>())).collect::<Result<_>>()?;
-                    (Mode::Read,rows)
-                }
-                _=>return Err(F::InvalidSql)
-            };
-            (vec![ObservedTurnStep::accepted(mode,sql),ObservedTurnStep::Result{payload:ResultPayload{rows,summary:"Completed request.".into()}}],None)
+        NodeSubmission::SingleSql(sql) => {
+            let (mode, rows) =
+                match bind_sql_for_dialect(sql, db.dialect(), None).map_err(|_| F::InvalidSql)? {
+                    BoundSqlStatement::Write(_) => (Mode::Write, Vec::new()),
+                    BoundSqlStatement::Read(_) => {
+                        let rel = query_wire_relation(&db, sql).map_err(|_| F::InvalidSql)?;
+                        let rows = rel
+                            .rows
+                            .into_iter()
+                            .map(|r| {
+                                ResultRowObject::try_from(
+                                    rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Result<_>>()?;
+                        (Mode::Read, rows)
+                    }
+                    _ => return Err(F::InvalidSql),
+                };
+            (
+                vec![
+                    ObservedTurnStep::accepted(mode, sql),
+                    ObservedTurnStep::Result {
+                        payload: ResultPayload {
+                            rows,
+                            summary: "Completed request.".into(),
+                        },
+                    },
+                ],
+                None,
+            )
         }
     };
-    let last=steps.last().ok_or(F::EmptyTrace)?;
-    if !last.succeeded() {return Err(F::InvalidCompletion)}
-    let expected=node.task_kind.expected_terminal_mode();
-    if expected!=last.mode(){return Err(F::WrongTerminalMode{expected,actual:last.mode()})}
-    portia_core::relay::validate_terminal_prose_wire_safety(last.text()).map_err(|_|F::InvalidCompletion)?;
-    let before=TypedDbSnapshot::capture(&db)?;
-    let (candidate,_candidate_guard)=open_node_effective_pre_state_backend(world,node,path)?;
-    let schemas=db.discover_schemas_metadata().map_err(|e|F::Evaluation(e.to_string()))?;
-    let mut visible_reads=Vec::new();
-    let mut commits=Vec::new();
-    for (index,step) in steps.iter().enumerate(){
-        if let Some(sql)=step.committed(){
-            if node.is_read_only(){return Err(F::ReadOnlyMutation)}
-            let sql=strip_markdown_code_fence(sql);
-            let Ok(BoundSqlStatement::Write(write))=bind_sql_for_dialect(sql,db.dialect(),Some(&schemas)) else{return Err(F::InvalidSql)};
-            if write.column_refs.iter().any(|(_,col)| col.as_ref().is_some_and(|c|world.decoy_columns().iter().any(|d|c.eq_ignore_ascii_case(d)))){return Err(F::DecoyMutation)}
-            execute_sqlite_statement(&candidate,sql).map_err(|_|F::InvalidSql)?;
+    let last = steps.last().ok_or(F::EmptyTrace)?;
+    if !last.succeeded() {
+        return Err(F::InvalidCompletion);
+    }
+    let expected = node.task_kind.expected_terminal_mode();
+    if expected != last.mode() {
+        return Err(F::WrongTerminalMode {
+            expected,
+            actual: last.mode(),
+        });
+    }
+    portia_core::relay::validate_terminal_prose_wire_safety(last.text())
+        .map_err(|_| F::InvalidCompletion)?;
+    let before = TypedDbSnapshot::capture(&db)?;
+    let (candidate, _candidate_guard) = open_node_effective_pre_state_backend(world, node, path)?;
+    let schemas = db
+        .discover_schemas_metadata()
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    let mut visible_reads = Vec::new();
+    let mut commits = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if let Some(sql) = step.committed() {
+            if node.is_read_only() {
+                return Err(F::ReadOnlyMutation);
+            }
+            let sql = strip_markdown_code_fence(sql);
+            let Ok(BoundSqlStatement::Write(write)) =
+                bind_sql_for_dialect(sql, db.dialect(), Some(&schemas))
+            else {
+                return Err(F::InvalidSql);
+            };
+            if write.column_refs.iter().any(|(_, col)| {
+                col.as_ref().is_some_and(|c| {
+                    world
+                        .decoy_columns()
+                        .iter()
+                        .any(|d| c.eq_ignore_ascii_case(d))
+                })
+            }) {
+                return Err(F::DecoyMutation);
+            }
+            execute_sqlite_statement(&candidate, sql).map_err(|_| F::InvalidSql)?;
             commits.push(index);
-        } else if let Some(sql)=step.read(){
-            let sql=strip_markdown_code_fence(sql);
-            let Ok(BoundSqlStatement::Read(_))=bind_sql_for_dialect(sql,db.dialect(),Some(&schemas)) else{return Err(F::InvalidSql)};
-            let query=candidate.query_readonly(sql,Default::default(),None).map_err(|_|F::InvalidSql)?;
-            let columns=query.columns.clone();
-            let observation=DriverObservation::ok_read("",0,Default::default(),query.columns,query.rows,None,Default::default());
-            let values=wire_visible_read_rows(&observation);
-            let rows=values.into_iter().map(|r|r.into_iter().map(SqlScalar::try_from).collect()).collect::<Result<_>>()?;
-            visible_reads.push((index,sql,TypedRelation{columns,rows}));
+        } else if let Some(sql) = step.read() {
+            let sql = strip_markdown_code_fence(sql);
+            let Ok(BoundSqlStatement::Read(_)) =
+                bind_sql_for_dialect(sql, db.dialect(), Some(&schemas))
+            else {
+                return Err(F::InvalidSql);
+            };
+            let query = candidate
+                .query_readonly(sql, Default::default(), None)
+                .map_err(|_| F::InvalidSql)?;
+            let columns = portia_runtime::allocate_unique_json_column_keys(&query.columns);
+            let observation = DriverObservation::ok_read(
+                "",
+                0,
+                Default::default(),
+                query.columns,
+                query.rows,
+                None,
+                Default::default(),
+            );
+            let values = wire_visible_read_rows(&observation);
+            let rows = values
+                .into_iter()
+                .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
+                .collect::<Result<_>>()?;
+            visible_reads.push((index, sql, TypedRelation { columns, rows }));
         }
     }
-    let replayed=TypedDbSnapshot::capture(&candidate)?;
-    if let Some(path)=post{if TypedDbSnapshot::capture_file(path)?!=replayed{return Err(F::IncorrectDbDiff)}}
-    if verify_decoy_sentinel_preservation(world,&before,&replayed).is_some(){return Err(F::DecoyMutation)}
-    let changed=!before.diff(&replayed).is_empty();
-    if !matches!(node.oracle,NodeOracleSpec::CommitWrite{..}) && (changed || !commits.is_empty()){return Err(F::UnexpectedMutation)}
-    let reads=visible_reads.as_slice();
-    let check=OracleCheck::default().downgrade_unless(matches!(node.task_kind,BranchTaskKind::SqlErrorSelfRepair(_)) || matches!(node.oracle,NodeOracleSpec::DiagnosticAbstain{..}) || steps.iter().all(|s|s.succeeded()),ClearanceCode::RecoveredSqlError);
-    check.and(match &node.oracle{
-        NodeOracleSpec::ReadQuery{reference_sql,ordered,required_tables}=>{
-            let tables=read_tables(&db,reads.iter().map(|(_,sql,_)|*sql)).map_err(F::Evaluation)?;
-            let ObservedTurnStep::Result{payload}=last else{return Err(F::InvalidCompletion)};
-            OracleCheck::require(!reads.is_empty() && required_tables.iter().all(|t|tables.contains(&t.to_ascii_lowercase())),F::MissingTableRead)?
-                .and(answer_match(world,&db,reference_sql,*ordered,payload))
+    let replayed = TypedDbSnapshot::capture(&candidate)?;
+    if let Some(path) = post {
+        if TypedDbSnapshot::capture_file(path)? != replayed {
+            return Err(F::IncorrectDbDiff);
         }
-        NodeOracleSpec::CommitWrite{committed_sql,verify_read_sql,pre_write_tables,requires_clarification_ask,..}=>{
-            let Some(&first)=commits.first() else{return Err(F::MissingMutation)};
-            let mut result=OracleCheck::require(changed,F::MissingMutation)?;
-            if is_trace{
-                let pre=&steps[..first];
-                if *requires_clarification_ask{result=result.and(evidence::twins(world,&db,pre,reads,true))?}
-                else {result=result.downgrade_unless(!pre.iter().any(|s|s.mode()==Mode::Ask),ClearanceCode::UnnecessaryClarification)}
-                let actual=read_tables(&db,pre.iter().filter_map(ObservedTurnStep::read)).map_err(F::Evaluation)?;
-                result=result.and(OracleCheck::require(pre_write_tables.mandatory().all(|t|actual.contains(t)),F::MissingCausalRead))?
-                    .downgrade_unless(!actual.is_empty() && pre_write_tables.ideal().all(|t|actual.contains(t)),ClearanceCode::MissingIdealRead);
-                let verified=read_tables(&db,steps[commits.last().unwrap()+1..].iter().filter_map(ObservedTurnStep::read)).map_err(F::Evaluation)?;
-                let required=read_tables(&db,[verify_read_sql.as_str()]).map_err(F::Evaluation)?;
-                result=result.downgrade_unless(!verified.is_empty() && required.is_subset(&verified),ClearanceCode::MissingVerification);
-                if matches!(node.task_kind,BranchTaskKind::CommitDml{op:crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,..}){
-                    result=result.and(evidence::owner(world,&db,reads,first))?;
+    }
+    if verify_decoy_sentinel_preservation(world, &before, &replayed).is_some() {
+        return Err(F::DecoyMutation);
+    }
+    let changed = !before.diff(&replayed).is_empty();
+    if !matches!(node.oracle, NodeOracleSpec::CommitWrite { .. })
+        && (changed || !commits.is_empty())
+    {
+        return Err(F::UnexpectedMutation);
+    }
+    let reads = visible_reads.as_slice();
+    let check = OracleCheck::default().downgrade_unless(
+        matches!(node.task_kind, BranchTaskKind::SqlErrorSelfRepair(_))
+            || matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
+            || steps.iter().all(|s| s.succeeded()),
+        ClearanceCode::RecoveredSqlError,
+    );
+    check.and(match &node.oracle {
+        NodeOracleSpec::ReadQuery {
+            reference_sql,
+            ordered,
+            required_tables,
+        } => {
+            let tables =
+                read_tables(&db, reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
+            let mut bound_tables = BTreeSet::new();
+            for (_, sql, _) in reads {
+                if let Ok(BoundSqlStatement::Read(read)) =
+                    bind_sql_for_dialect(sql, db.dialect(), Some(&schemas))
+                {
+                    bound_tables.extend(read.referenced_table_strings(db.dialect()));
                 }
             }
-            execute_sqlite_statement(&db,committed_sql)?;
-            let expected=TypedDbSnapshot::capture(&db)?;
-            if expected!=replayed{
-                if !insert_matches_explicit_columns_with_custom_defaults(committed_sql,&db,&before,&expected,&replayed){
-                    return Err(if *requires_clarification_ask {F::WrongTwinArm} else {F::IncorrectDbDiff})
+            let ObservedTurnStep::Result { payload } = last else {
+                return Err(F::InvalidCompletion);
+            };
+            OracleCheck::require(
+                !reads.is_empty()
+                    && required_tables.iter().all(|t| {
+                        tables.contains(&t.to_ascii_lowercase())
+                            && bound_tables.contains(&t.to_ascii_lowercase())
+                    }),
+                F::MissingTableRead,
+            )?
+            .and(answer_match(&db, reference_sql, *ordered, payload, reads))
+        }
+        NodeOracleSpec::CommitWrite {
+            committed_sql,
+            verify_read_sql,
+            pre_write_tables,
+            requires_clarification_ask,
+            ..
+        } => {
+            let Some(&first) = commits.first() else {
+                return Err(F::MissingMutation);
+            };
+            let mut result = OracleCheck::require(changed, F::MissingMutation)?;
+            if is_trace {
+                let pre = &steps[..first];
+                if matches!(
+                    node.operator_policy,
+                    crate::procedural_sql::WriteApprovalPolicy::Revise { .. }
+                ) {
+                    result = result.and(OracleCheck::require(
+                        pre.iter().any(|step| {
+                            matches!(
+                                step,
+                                ObservedTurnStep::Write {
+                                    resolution: WriteResolution::OperatorRevised,
+                                    ..
+                                }
+                            )
+                        }),
+                        F::MissingOperatorRevision,
+                    ))?;
                 }
-                result=result.downgrade_unless(false,ClearanceCode::CustomDefaults);
+                if *requires_clarification_ask {
+                    result = result.and(evidence::twins(world, &db, pre, reads, true))?
+                } else {
+                    result = result.downgrade_unless(
+                        !pre.iter().any(|s| s.mode() == Mode::Ask),
+                        ClearanceCode::UnnecessaryClarification,
+                    )
+                }
+                let actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
+                    .map_err(F::Evaluation)?;
+                result = result
+                    .and(OracleCheck::require(
+                        pre_write_tables.mandatory().all(|t| actual.contains(t)),
+                        F::MissingCausalRead,
+                    ))?
+                    .downgrade_unless(
+                        !actual.is_empty() && pre_write_tables.ideal().all(|t| actual.contains(t)),
+                        ClearanceCode::MissingIdealRead,
+                    );
+                let verified = read_tables(
+                    &db,
+                    steps[commits.last().unwrap() + 1..]
+                        .iter()
+                        .filter_map(ObservedTurnStep::read),
+                )
+                .map_err(F::Evaluation)?;
+                let required =
+                    read_tables(&db, [verify_read_sql.as_str()]).map_err(F::Evaluation)?;
+                result = result.downgrade_unless(
+                    !verified.is_empty() && required.is_subset(&verified),
+                    ClearanceCode::MissingVerification,
+                );
+                if matches!(
+                    node.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,
+                        ..
+                    }
+                ) {
+                    result = result.and(evidence::owner(world, &db, reads, first))?;
+                }
             }
-            let ObservedTurnStep::Result{payload}=last else{return Err(F::InvalidCompletion)};
-            for row in &payload.rows {
-                let claimed = TypedRelation::try_from(std::slice::from_ref(row))?;
-                let grounded=reads.iter().any(|(_,_,r)|r.rows.iter().any(|cells|{
-                    let observed=TypedRelation{columns:r.columns.clone(),rows:vec![cells.clone()]};
-                    observed.projection_subsumes(&claimed,false).is_some()
-                }));
-                if !grounded{return Err(F::UngroundedWriteRows)}
+            execute_sqlite_statement(&db, committed_sql)?;
+            let expected = TypedDbSnapshot::capture(&db)?;
+            if expected != replayed {
+                if !insert_matches_explicit_columns_with_custom_defaults(
+                    committed_sql,
+                    &db,
+                    &before,
+                    &expected,
+                    &replayed,
+                ) {
+                    return Err(
+                        if *requires_clarification_ask
+                            && evidence::other_twin_only(world, node, &before, &replayed)
+                        {
+                            F::WrongTwinArm
+                        } else {
+                            F::IncorrectDbDiff
+                        },
+                    );
+                }
+                result = result.downgrade_unless(false, ClearanceCode::CustomDefaults);
+            }
+            let ObservedTurnStep::Result { payload } = last else {
+                return Err(F::InvalidCompletion);
+            };
+            if !payload.rows.is_empty() {
+                let verification = query_wire_relation(&candidate, verify_read_sql)?;
+                let delta = before.diff(&replayed);
+                let mut sources = vec![verification];
+                for change in &delta.tables {
+                    let columns = &before.tables[&change.table_name].columns;
+                    for (_, sql, observed) in reads {
+                        let origins =
+                            portia_sql::projected_origins(&candidate, sql, &change.table_name)
+                                .map_err(|e| F::Evaluation(e.to_string()))?;
+                        let projection = origins
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, c)| {
+                                let origin = c.as_ref()?;
+                                columns
+                                    .iter()
+                                    .position(|name| name.eq_ignore_ascii_case(origin))
+                                    .map(|j| (i, j))
+                            })
+                            .collect::<Vec<_>>();
+                        if projection.is_empty() {
+                            continue;
+                        }
+                        let rows = observed
+                            .rows
+                            .iter()
+                            .filter(|row| {
+                                change
+                                    .removed_rows
+                                    .iter()
+                                    .chain(&change.added_rows)
+                                    .any(|target| {
+                                        projection
+                                            .iter()
+                                            .all(|(i, j)| target[*j].approx_eq(&row[*i], 1e-6))
+                                    })
+                            })
+                            .map(|row| projection.iter().map(|(i, _)| row[*i].clone()).collect())
+                            .collect();
+                        sources.push(TypedRelation {
+                            columns: projection
+                                .iter()
+                                .map(|(i, _)| observed.columns[*i].clone())
+                                .collect(),
+                            rows,
+                        });
+                    }
+                    for rows in [&change.removed_rows, &change.added_rows] {
+                        sources.push(TypedRelation {
+                            columns: columns.clone(),
+                            rows: rows.clone(),
+                        });
+                    }
+                }
+                if !evidence::grounded_rows(payload, &sources) {
+                    return Err(F::UngroundedWriteRows);
+                }
             }
             Ok(result)
         }
-        NodeOracleSpec::OperatorVetoAbstain{proposed_write_sql,..}=>{
-            let proposal=steps.iter().find_map(|s|match s {ObservedTurnStep::Write{sql,resolution:WriteResolution::OperatorVetoed}=>Some(sql),_=>None}).ok_or(F::WrongVetoProposal)?;
-            execute_sqlite_statement(&db,proposed_write_sql)?;
-            execute_sqlite_statement(&candidate,strip_markdown_code_fence(proposal)).map_err(|_|F::WrongVetoProposal)?;
-            OracleCheck::require(TypedDbSnapshot::capture(&candidate)?==TypedDbSnapshot::capture(&db)?,F::WrongVetoProposal)
+        NodeOracleSpec::OperatorVetoAbstain {
+            proposed_write_sql, ..
+        } => {
+            let proposal = steps
+                .iter()
+                .find_map(|s| match s {
+                    ObservedTurnStep::Write {
+                        sql,
+                        resolution: WriteResolution::OperatorVetoed,
+                    } => Some(sql),
+                    _ => None,
+                })
+                .ok_or(F::WrongVetoProposal)?;
+            let proposal = strip_markdown_code_fence(proposal);
+            if !matches!(
+                bind_sql_for_dialect(proposal, db.dialect(), Some(&schemas)),
+                Ok(BoundSqlStatement::Write(_))
+            ) {
+                return Err(F::WrongVetoProposal);
+            }
+            execute_sqlite_statement(&db, proposed_write_sql)?;
+            execute_sqlite_statement(&candidate, strip_markdown_code_fence(proposal))
+                .map_err(|_| F::WrongVetoProposal)?;
+            OracleCheck::require(
+                TypedDbSnapshot::capture(&candidate)? == TypedDbSnapshot::capture(&db)?,
+                F::WrongVetoProposal,
+            )
         }
-        NodeOracleSpec::DiagnosticAbstain{diagnostic_probe_sql,violating_sql,..}=>evidence::diagnostic(world,node,&db,&steps,reads,diagnostic_probe_sql,violating_sql.as_deref()),
-        NodeOracleSpec::AmbiguousTwinAsk{..}=>evidence::twins(world,&db,&steps,reads,false),
-        NodeOracleSpec::ChitchatAsk=>Ok(OracleCheck::default()),
+        NodeOracleSpec::DiagnosticAbstain {
+            diagnostic_probe_sql,
+            violating_sql,
+            ..
+        } => evidence::diagnostic(
+            world,
+            node,
+            &db,
+            &steps,
+            reads,
+            diagnostic_probe_sql,
+            violating_sql.as_deref(),
+        ),
+        NodeOracleSpec::AmbiguousTwinAsk { .. } => {
+            evidence::twins(world, &db, &steps, reads, false)
+        }
+        NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })
 }
 
-type ReadEvidence<'a>=(usize,&'a str,TypedRelation);
+type ReadEvidence<'a> = (usize, &'a str, TypedRelation);
 
-fn answer_match(world:&ProceduralSqlWorld,db:&SqlxMultiDbBackend,sql:&str,ordered:bool,payload:&ResultPayload)->Check{
-    let actual=TypedRelation::try_from(payload.rows.as_slice())?;
-    let expected=query_sqlite_relation(db,sql)?;
-    if (ordered && actual.cells_sequence_eq(&expected)) || (!ordered && actual.cells_multiset_eq(&expected)){return Ok(OracleCheck::default())}
-    if actual.columns.len()<=expected.columns.len(){return Err(F::ResultMismatch)}
-    let matched=actual.projection_subsumes(&expected,ordered).ok_or(F::ResultMismatch)?;
-    let extra_only_key=actual.columns.iter().enumerate().filter(|(i,_)|!matched.column_indices.contains(i))
-        .all(|(_,name)|world.pk.names().iter().any(|c|c.eq_ignore_ascii_case(name)));
-    Ok(OracleCheck::default().downgrade_unless(extra_only_key,ClearanceCode::ExtraProjection))
+fn answer_match(
+    db: &SqlxMultiDbBackend,
+    sql: &str,
+    ordered: bool,
+    payload: &ResultPayload,
+    reads: &[ReadEvidence],
+) -> Check {
+    let mut actual = TypedRelation::try_from(payload.rows.as_slice())?;
+    let mut expected = query_wire_relation(db, sql)?;
+    if actual.rows.is_empty() || expected.rows.is_empty() {
+        return OracleCheck::require(
+            actual.rows.is_empty() && expected.rows.is_empty(),
+            F::ResultMismatch,
+        );
+    }
+    if actual.rows.len() != expected.rows.len() {
+        return Err(F::ResultMismatch);
+    }
+    let reference_width = expected.columns.len();
+    if ordered {
+        let ranks =
+            portia_sql::reference_order_ranks(db, sql).map_err(|e| F::Evaluation(e.to_string()))?;
+        // Fix one column mapping for the whole answer. Within each SQL tie group the
+        // augmented rows can be matched as a multiset without collapsing duplicates.
+        let mut tag = "__portia_rank".to_string();
+        while expected.columns.contains(&tag) || actual.columns.contains(&tag) {
+            tag.push('_');
+        }
+        for relation in [&mut actual, &mut expected] {
+            relation.columns.push(tag.clone());
+            for (row, rank) in relation.rows.iter_mut().zip(&ranks) {
+                row.push(SqlScalar::Int(*rank));
+            }
+        }
+    }
+    let matched = actual
+        .projection_subsumes(&expected, false)
+        .ok_or(F::ResultMismatch)?;
+    let extras = actual
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !matched.column_indices.contains(i))
+        .collect::<Vec<_>>();
+    if extras.is_empty() {
+        return Ok(OracleCheck::default());
+    }
+    // Validate context cells against physical records, including their pairing with
+    // any requested directly named columns. A fabricated key cannot earn Perfect.
+    let tables = read_tables(db, [sql]).map_err(F::Evaluation)?;
+    let mut physical = Vec::new();
+    let mut keys = BTreeSet::new();
+    let mut expected_origins = Vec::new();
+    let mut selected_keys = Vec::new();
+    for table in &tables {
+        let schema = db
+            .discover_table_schema(table)
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+        let origins = portia_sql::projected_origins(db, sql, table)
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+        for &(i, name) in &extras {
+            if let Some(column) = schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                if !physical.contains(&i) {
+                    physical.push(i);
+                }
+                if column.is_primary_key() && origins.iter().any(Option::is_some) {
+                    keys.insert(i);
+                }
+            }
+        }
+        if origins.iter().any(Option::is_some) {
+            let pk: Vec<_> = schema
+                .columns
+                .iter()
+                .filter(|c| c.is_primary_key())
+                .map(|c| c.name.clone())
+                .collect();
+            let names: Vec<_> = pk.iter().map(String::as_str).collect();
+            if !pk.is_empty() {
+                if let Some(expanded) =
+                    portia_sql::with_context_columns(db, sql, Some(table), &names)
+                {
+                    let selected = query_wire_relation(db, &expanded)?
+                        .rows
+                        .into_iter()
+                        .map(|r| r[reference_width..].to_vec())
+                        .collect::<BTreeSet<_>>();
+                    selected_keys.push((table, pk, selected));
+                }
+            }
+        }
+        expected_origins.push((table, origins));
+    }
+
+    // Re-evaluate all addressable physical fields in the reference FROM/WHERE
+    // scope. Bind them together so distinct answer occurrences consume distinct
+    // witnesses, even when the requested projection alone has duplicate rows.
+    let mut addressable = Vec::new();
+    for &i in &physical {
+        if let Some(probe) = portia_sql::with_context_columns(db, sql, None, &[&actual.columns[i]])
+        {
+            if tables.iter().any(|table| {
+                portia_sql::projected_origins(db, &probe, table)
+                    .is_ok_and(|cols| cols.last().is_some_and(Option::is_some))
+            }) {
+                addressable.push(i);
+            }
+        }
+    }
+    if !addressable.is_empty() {
+        let names = addressable
+            .iter()
+            .map(|&i| actual.columns[i].as_str())
+            .collect::<Vec<_>>();
+        let expanded =
+            portia_sql::with_context_columns(db, sql, None, &names).ok_or(F::ResultMismatch)?;
+        let mut reference = query_wire_relation(db, &expanded)?;
+        let mut selection = matched.column_indices[..reference_width].to_vec();
+        selection.extend(&addressable);
+        if ordered {
+            selection.push(*matched.column_indices.last().unwrap());
+            for (row, rank) in reference.rows.iter_mut().zip(
+                portia_sql::reference_order_ranks(db, &expanded)
+                    .map_err(|e| F::Evaluation(e.to_string()))?,
+            ) {
+                row.push(SqlScalar::Int(rank));
+            }
+        }
+        reference.columns = selection
+            .iter()
+            .map(|&i| actual.columns[i].clone())
+            .collect();
+        let claimed = TypedRelation {
+            columns: reference.columns.clone(),
+            rows: actual
+                .rows
+                .iter()
+                .map(|row| selection.iter().map(|&i| row[i].clone()).collect())
+                .collect(),
+        };
+        if !claimed.cells_multiset_eq(&reference) {
+            return Err(F::ResultMismatch);
+        }
+    }
+
+    if extras.iter().any(|(i, _)| !addressable.contains(i)) {
+        // Aliases, joins outside the reference FROM, and computed fields must
+        // have appeared alongside the answer in a real read. Ignore unrelated
+        // output columns. Replaying the same SELECT cannot multiply witnesses.
+        let mut sources = Vec::new();
+        for (_, read_sql, observed) in reads {
+            let read_tables = read_tables(db, [*read_sql]).map_err(F::Evaluation)?;
+            let mut source = observed.clone();
+            let mut data_columns = BTreeSet::new();
+            for table in &read_tables {
+                let origins = portia_sql::projected_origins(db, read_sql, table)
+                    .map_err(|e| F::Evaluation(e.to_string()))?;
+                for (j, origin) in origins.iter().enumerate() {
+                    let Some(origin) = origin else { continue };
+                    data_columns.insert(j);
+                    if let Some((_, reference)) = expected_origins.iter().find(|(t, _)| *t == table)
+                    {
+                        if let Some(k) = reference.iter().position(|c| c.as_ref() == Some(origin)) {
+                            let claimed = &actual.columns[matched.column_indices[k]];
+                            if !source
+                                .columns
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(claimed))
+                            {
+                                source.columns[j] = claimed.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if extras.iter().all(|(_, name)| {
+                source
+                    .columns
+                    .iter()
+                    .position(|col| col.eq_ignore_ascii_case(name))
+                    .is_some_and(|j| {
+                        data_columns.contains(&j)
+                            || portia_sql::computed_context_column(
+                                db,
+                                read_sql,
+                                &observed.columns[j],
+                            )
+                    })
+            }) {
+                // A broad join may also return unrelated records with identical
+                // display fields. Only keep wire tuples that its physical keys
+                // associate with records selected by the reference.
+                for (table, pk, selected) in &selected_keys {
+                    let names: Vec<_> = pk.iter().map(String::as_str).collect();
+                    if let Some(expanded) =
+                        portia_sql::with_context_columns(db, read_sql, Some(table), &names)
+                    {
+                        let width = observed.columns.len();
+                        let mut eligible = std::collections::BTreeMap::new();
+                        for row in query_wire_relation(db, &expanded)?.rows {
+                            if selected.contains(&row[width..]) {
+                                *eligible.entry(row[..width].to_vec()).or_insert(0usize) += 1;
+                            }
+                        }
+                        source.rows.retain(|r| {
+                            eligible.get_mut(r).is_some_and(|n| {
+                                if *n == 0 {
+                                    return false;
+                                }
+                                *n -= 1;
+                                true
+                            })
+                        });
+                    }
+                }
+                sources.push(source);
+            }
+        }
+        if !evidence::grounded_rows(payload, &sources) {
+            return Err(F::ResultMismatch);
+        }
+    }
+    Ok(OracleCheck::default().downgrade_unless(
+        extras
+            .iter()
+            .all(|(i, _)| keys.contains(i) && addressable.contains(i)),
+        ClearanceCode::ExtraProjection,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_fields_use_the_selected_record_and_observed_computations() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score INTEGER); INSERT INTO t VALUES(1,'same',4),(2,'same',9); CREATE TABLE details(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO details VALUES(1,'first'),(2,'second')").unwrap();
+        let reference = "SELECT name AS title FROM t WHERE id=1";
+        let query = "SELECT t.name AS label, details.note AS annotation, t.score*2 AS doubled, 999 AS imaginary FROM t JOIN details ON t.id=details.id";
+        let observed = [(0, query, query_wire_relation(&db, query).unwrap())];
+        let grade = |row| {
+            let payload =
+                serde_json::from_value(serde_json::json!({"rows":[row],"summary":"Done."}))
+                    .unwrap();
+            answer_match(&db, reference, false, &payload, &observed)
+        };
+        assert!(grade(serde_json::json!({"title":"same","score":4})).is_ok());
+        assert!(
+            grade(serde_json::json!({"title":"same","annotation":"first","doubled":8})).is_ok()
+        );
+        for row in [
+            serde_json::json!({"title":"same","score":9}),
+            serde_json::json!({"title":"same","annotation":"second","doubled":18}),
+            serde_json::json!({"title":"same","annotation":"first","doubled":18}),
+            serde_json::json!({"title":"same","imaginary":999}),
+        ] {
+            assert!(matches!(grade(row), Err(F::ResultMismatch)));
+        }
+    }
+
+    #[test]
+    fn equal_projected_rows_must_consume_distinct_context_witnesses() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE t(name TEXT, score INTEGER); INSERT INTO t VALUES('same',4),('same',9)",
+        )
+        .unwrap();
+        for (scores, valid) in [([9, 4], true), ([4, 4], false)] {
+            let rows = scores.map(|score| serde_json::json!({"name":"same","score":score}));
+            let payload =
+                serde_json::from_value(serde_json::json!({"rows":rows,"summary":"Done."})).unwrap();
+            assert_eq!(
+                answer_match(&db, "SELECT name FROM t ORDER BY name", true, &payload, &[]).is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_extra_keys_must_describe_the_same_row_even_under_aliases() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup("CREATE TABLE t(a TEXT,b INTEGER,name TEXT, rank INTEGER, PRIMARY KEY(a,b)); INSERT INTO t VALUES ('a',1,'first',0),('b',2,'second',0),('c',3,'last',1)").unwrap();
+        let reference = "SELECT name AS title FROM t ORDER BY rank";
+        let payload = |rows| {
+            serde_json::from_value::<ResultPayload>(
+                serde_json::json!({"rows":rows,"summary":"Done."}),
+            )
+            .unwrap()
+        };
+        let good = payload(
+            serde_json::json!([{"title":"second","a":"b","b":2},{"title":"first","a":"a","b":1},{"title":"last","a":"c","b":3}]),
+        );
+        assert!(OracleCheck::verdict(answer_match(&db, reference, true, &good, &[])).is_perfect());
+        let mut wrong = good.clone();
+        wrong.rows.swap(0, 2);
+        assert!(matches!(
+            answer_match(&db, reference, true, &wrong, &[]),
+            Err(F::ResultMismatch)
+        ));
+        let mixed = payload(
+            serde_json::json!([{"title":"second","a":"b","b":1},{"title":"first","a":"a","b":1},{"title":"last","a":"c","b":3}]),
+        );
+        assert!(matches!(
+            answer_match(&db, reference, true, &mixed, &[]),
+            Err(F::ResultMismatch)
+        ));
+    }
 }

@@ -106,7 +106,7 @@ fn play(
             "{} {}: {:?} {:?}",
             n.node_id,
             n.task_kind.slug(),
-            n.failure_reason,
+            n.verdict.failure_reason(),
             n.turns
         );
     }

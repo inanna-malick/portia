@@ -4,7 +4,7 @@ use crate::Mode;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Sealed 20-rule epistemic decision algebra (`R0..R10`), 1-to-1 with `portia-lab`'s `OracleRule`.
+/// Sealed 20-rule epistemic decision algebra (`R0..R10`), shared by the compiler, generator and capture harvester.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EpistemicRuleTag {
     #[serde(rename = "R0_chitchat_ask")]

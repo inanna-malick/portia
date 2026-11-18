@@ -30,7 +30,6 @@ pub fn emit_replay_spans_for_turn(
     let route = mode.route_tag();
     let clean_plan = plan.trim_end_matches(['\r', '\n']);
     let plan_sep = if clean_plan.is_empty() { "" } else { " " };
-    let clean_payload = payload.strip_suffix('\n').unwrap_or(payload);
 
     let mk = |collapsed_index: usize,
               pen: PenOwner,
@@ -75,7 +74,7 @@ pub fn emit_replay_spans_for_turn(
             CartridgeBank::ModePayload(mode),
             Some(CartridgeBank::ModePayload(mode)),
             Some(mode),
-            format!("</think>\n{}\n{clean_payload}\n", route.open_tag()),
+            format!("</think>\n{}\n{payload}\n", route.open_tag()),
         ),
         mk(
             3,
@@ -260,7 +259,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
         mode,
         route: mode.route_tag(),
         plan: plan.trim_end_matches(['\r', '\n']).to_string(),
-        payload: payload.strip_suffix('\n').unwrap_or(payload).to_string(),
+        payload: payload.to_string(),
         action,
         observation: obs,
         ask_widget: None,

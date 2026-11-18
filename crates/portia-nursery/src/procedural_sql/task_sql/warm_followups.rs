@@ -38,12 +38,11 @@ pub(super) fn synthesize_warm_followup(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let slot = state.memory.focused_referent.filter(|r| state.db.is_alive(*r)).unwrap_or(PrimaryEntityRole::BaselineAlpha);
-    let key = &world.primary_rows[&slot].key;
-    let where_k = world.pk.where_eq(key, q);
-
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
+            let entity = state.focused_primary().expect("inhabited anaphoric follow-up");
+            let slot = entity.role;
+            let where_k = world.pk.where_eq(&entity.key, q);
             let next_v = state.db.metric(slot) + 13;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let upd = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
@@ -215,6 +214,11 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
+            let entity = state.focused_primary().or_else(|| state.db.primary_entity(PrimaryEntityRole::BaselineAlpha))
+                .expect("known verification target");
+            let slot = entity.role;
+            let key = &entity.key;
+            let where_k = world.pk.where_eq(key, q);
             post_state.memory.focused_referent = Some(slot);
 
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");

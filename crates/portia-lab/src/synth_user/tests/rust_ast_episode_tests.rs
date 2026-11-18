@@ -232,7 +232,10 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(receipt.ask_exchanges.len(), 1);
     assert_eq!(receipt.ask_exchanges[0].turn_index, 1);
     assert!(receipt.ask_exchanges[0].ask_question.contains("ipnet"));
-    assert!(receipt.ask_exchanges[0].user_reply.contains("ipnet"));
+    let SessionInterruptReply::ClarifyAnswer(text) = &receipt.ask_exchanges[0].user_reply else {
+        panic!("expected AST clarification")
+    };
+    assert!(text.contains("ipnet"));
 
     validate_opening_prompt_no_leakage(&coord, &receipt.opening_prompt).unwrap();
     assert_eq!(synth_user.transport().requests.len(), 2);
@@ -241,10 +244,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(synth_user.history()[2].role, "assistant");
     assert_eq!(synth_user.history()[2].content, receipt.opening_prompt);
     assert_eq!(synth_user.history()[4].role, "assistant");
-    assert_eq!(
-        synth_user.history()[4].content,
-        receipt.ask_exchanges[0].user_reply
-    );
+    assert_eq!(synth_user.history()[4].content, *text);
 
     let ep_summary = rust_env
         .last_turn_outcome()

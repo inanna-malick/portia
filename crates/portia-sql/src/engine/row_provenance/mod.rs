@@ -1,6 +1,8 @@
 //! Match read results shown on the model wire to physical primary-key tuples.
 mod counterfactual;
+pub use counterfactual::{candidate_removal_matches, CandidateRemovalEffect};
 mod origins;
+pub use origins::{computed_context_column, projected_origins, with_context_columns};
 use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::{SqlScalar, TableSchema};
@@ -333,6 +335,7 @@ pub fn inspect_row_provenance_with_handles(
         return Ok(report);
     };
     if names.next().is_some() {
+        counterfactual(&mut report, sole_count)?;
         return Ok(report);
     }
 

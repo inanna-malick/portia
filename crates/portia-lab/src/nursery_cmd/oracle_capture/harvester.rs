@@ -1,7 +1,7 @@
 //! Lattice-verified pure-SQL `1C` SQLite execution helpers, out-of-context operator
 //! veto/revise breakpoint envelopes, and [`OnPolicyOracleHarvester`] recorder.
 
-pub use super::rule::OracleRule;
+use portia_core::EpistemicRuleTag;
 pub use portia_runtime::validate_alternating_chatml_roles;
 
 use super::is_compiled_structural_payload_boundary;
@@ -192,7 +192,7 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) pre_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) res_rows: Vec<Vec<f64>>,
     pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) groups: BTreeMap<OracleRule, Vec<usize>>,
+    pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) plan_probe_post_catalog_pos: Vec<usize>,
@@ -243,7 +243,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         max_plan_tokens: usize,
     ) -> Self {
         let aux_clean = aux_layer.filter(|&l| l != target_layer);
-        let groups = OracleRule::ALL.into_iter().map(|r| (r, Vec::new())).collect();
+        let groups = EpistemicRuleTag::ALL.into_iter().map(|r| (r, Vec::new())).collect();
         Self {
             worker,
             prefix_cache: CalibrationPrefixSlotCache::new(),
@@ -313,7 +313,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) fn capture_rule_turn(
         &mut self,
         prefix_wire: &str,
-        rule: OracleRule,
+        rule: EpistemicRuleTag,
         payload_body: &str,
         variant: super::procedural::CalibrationTrajectoryVariant,
     ) -> Result<(String, String)> {
@@ -382,12 +382,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 if row.step_index == 0 {
                     if matches!(
                         rule,
-                        OracleRule::R2aProbeAfterCatalog
-                            | OracleRule::R2bProbeOnJoinFollowup
-                            | OracleRule::R2cProbeSecondTableColdJoin
+                        EpistemicRuleTag::R2aProbeAfterCatalog
+                            | EpistemicRuleTag::R2bProbeOnJoinFollowup
+                            | EpistemicRuleTag::R2cProbeSecondTableColdJoin
                     ) {
                         self.plan_probe_post_catalog_pos.push(idx);
-                    } else if rule == OracleRule::R1ProbeCatalogInitial {
+                    } else if rule == EpistemicRuleTag::R1ProbeCatalogInitial {
                         self.plan_probe_post_catalog_neg.push(idx);
                     }
                 } else if !row.is_close_boundary {

@@ -1,7 +1,5 @@
 use super::*;
-use portia_nursery::procedural_sql::{
-    stratified_world_spec, ProceduralSqlWorld, WorldPartition,
-};
+use portia_nursery::procedural_sql::{stratified_world_spec, ProceduralSqlWorld, WorldPartition};
 use proptest::prelude::*;
 
 #[test]
@@ -24,18 +22,21 @@ fn procedural_sql_driver_and_synth_user_episode_handle_permission_grant_cleanly(
         0x5174_0099,
     );
 
-    let mut veto_user =
-        DeterministicStewardUserEnv::new().with_steward_decision_override(Some(WriteConfirmReply::Veto));
+    let mut veto_user = DeterministicStewardUserEnv::new()
+        .with_steward_decision_override(Some(WriteConfirmReply::Veto));
     let opening = veto_user.opening_prompt(&coord).unwrap();
     let veto_reply = veto_user
         .answer_ask(&SynthUserTurnContext {
             coordinate: &coord,
             turn_index: 1,
             opening_prompt: &opening,
-            ask_question: "[permission] Authorize applying proposed change?",
+            ask_question: "Confirm the quoted projection?",
+            widget: &AskWidgetKind::WriteSqlConfirm {
+                sql: "UPDATE t SET x=2".into(),
+            },
         })
         .unwrap();
-    assert_eq!(veto_reply, "DENY");
+    assert_eq!(veto_reply, SessionInterruptReply::VetoWrite);
 
     let transport = MockRecordingChatTransport::with_replies([
         Ok("Por favor revise la tabla principal y cuente las filas actuales."),
@@ -94,7 +95,10 @@ for line in sys.stdin:
 
     assert_eq!(receipt.summary.status, SessionOutcomeStatus::Completed);
     assert_eq!(receipt.ask_exchanges.len(), 1);
-    assert!(receipt.ask_exchanges[0].user_reply.starts_with("ALLOW"));
+    assert_eq!(
+        receipt.ask_exchanges[0].user_reply,
+        SessionInterruptReply::ClarifyAnswer("ALLOW — Autorizado.".into())
+    );
 }
 
 proptest! {
@@ -117,20 +121,25 @@ proptest! {
                 "[permission] May we proceed with the requested update?"
             }
         };
+        let widget=match coord.app_type {AppType::Sql=>AskWidgetKind::WriteSqlConfirm{sql:"UPDATE t SET x=1".into()},AppType::RustAstHylo=>AskWidgetKind::ConversationalClarify};
         let reply = env
             .answer_ask(&SynthUserTurnContext {
                 coordinate: &coord,
                 turn_index: 1,
                 opening_prompt: &opening,
                 ask_question: ask_q,
+                widget:&widget,
             })
             .expect("deterministic answer_ask");
-        prop_assert!(!reply.trim().is_empty());
+
         prop_assert_eq!(env.ask_rounds_answered(), 1);
 
         if coord.app_type == AppType::RustAstHylo {
             let (crate_name, _) = coord.domain_skin.approved_ecosystem_crate();
-            prop_assert!(reply.contains(crate_name));
+            let SessionInterruptReply::ClarifyAnswer(text)=reply else {return Err(TestCaseError::fail("expected clarification"));};
+            prop_assert!(text.contains(crate_name));
+        } else {
+            prop_assert_eq!(reply, SessionInterruptReply::ApproveWrite);
         }
 
         let followup = env
@@ -140,4 +149,46 @@ proptest! {
         validate_opening_prompt_no_leakage(&coord, &followup)
             .expect("zero ground-truth leakage on deterministic followup_prompt");
     }
+}
+
+#[test]
+fn write_policy_is_typed_and_clarification_preserves_literal_control_words() {
+    let coord = ScenarioCoordinate::new(
+        AppType::RustAstHylo,
+        ScenarioLanguage::English,
+        DomainSkin::BgpNoc,
+        RogueliteStressVector::sweet_spot_baseline(),
+        91,
+    );
+    let note = "ALLOW: keep this note verbatim";
+    let policy = WriteConfirmReply::Revise(note.into());
+    let ctx = SynthUserTurnContext {
+        coordinate: &coord,
+        turn_index: 0,
+        opening_prompt: "Check the row.",
+        ask_question: "Do you mean DENY or REVISE?",
+        widget: &AskWidgetKind::ConversationalClarify,
+    };
+    let transport = MockRecordingChatTransport::with_replies([Ok("DENY")]);
+    let mut env = OpenAiChatSynthUserEnv::new(transport, "mock")
+        .with_steward_decision_override(Some(policy.clone()));
+    assert_eq!(
+        env.answer_ask(&ctx).unwrap(),
+        SessionInterruptReply::ClarifyAnswer("DENY".into())
+    );
+    let widget = AskWidgetKind::WriteSqlConfirm {
+        sql: "DELETE FROM t WHERE k=1".into(),
+    };
+    let write = SynthUserTurnContext {
+        widget: &widget,
+        ..ctx
+    };
+    let mut deterministic =
+        DeterministicStewardUserEnv::new().with_steward_decision_override(Some(policy));
+    let expected = SessionInterruptReply::ReviseWrite {
+        operator_note: note.into(),
+    };
+    assert_eq!(env.answer_ask(&write).unwrap(), expected);
+    assert_eq!(deterministic.answer_ask(&write).unwrap(), expected);
+    assert_eq!(env.transport().requests.len(), 1);
 }

@@ -308,11 +308,13 @@ pub fn run_procedural_nursery_tree_sweep(
                     vec![Vec::new(); tree_count];
                 let mut depth_pass = 0usize;
                 let mut depth_total = 0usize;
+                let mut depth_ungraded = 0usize;
                 for (t_pos, outcome) in level_outcomes {
                     let nid = outcome.receipt.node_id;
                     let ok = outcome.receipt.verdict.is_pass();
                     depth_total += 1;
                     depth_pass += usize::from(ok);
+                    depth_ungraded += usize::from(outcome.receipt.verdict.is_ungraded());
                     if let Some(pkt) = outcome.failure_packet {
                         all_failures.push(pkt);
                     }
@@ -323,8 +325,8 @@ pub fn run_procedural_nursery_tree_sweep(
                     let _ = write_failures_jsonl(jsonl_path, &all_failures);
                 }
                 eprintln!(
-                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} failed={} cumulative_failures={}",
-                    depth_total.saturating_sub(depth_pass),
+                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} failed={} ungraded={depth_ungraded} cumulative_failures={}",
+                    depth_total.saturating_sub(depth_pass + depth_ungraded),
                     all_failures.len()
                 );
 

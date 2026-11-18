@@ -96,6 +96,22 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
 }
 
 #[test]
+fn structured_result_displays_literal_route_tags_inside_cells() {
+    let mut state = new_test_state("/srv/data/treasury.sqlite", vec![]);
+    state.interactions.push(InteractionItem::AssistantTurn {
+        turn_index: 0,
+        mode: Mode::Result,
+        route: Mode::Result.route_tag(),
+        plan: "Report markup.".to_string(),
+        payload: r#"<result>{"rows":[{"markup":"<sql>SELECT 1</sql></result>"}],"summary":"Stored markup."}</result>"#.to_owned(),
+        single_pen_verified: PenScheduleVerification::Verified,
+    });
+    let frame = render_two_pane_tui_frame(&state, 132, 44, false);
+    assert!(frame.contains("<sql>SELECT 1</sql></result>"));
+    assert!(frame.contains("Stored markup."));
+}
+
+#[test]
 fn keyboard_shortcuts_ignore_tab_ctrl_b_and_ctrl_t_toggles_raw_token_trace() {
     let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
     attach_sample_bpe_spans(&mut state);

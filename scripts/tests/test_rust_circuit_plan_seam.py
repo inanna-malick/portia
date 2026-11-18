@@ -15,6 +15,7 @@ import torch
 from scripts.mech_interp.fisher_compiler import (
     compile_fisher_cartridge_from_captures,
     resolve_lowered_circuit_plan,
+    segment_capture_episodes,
 )
 
 
@@ -103,6 +104,13 @@ def _synthetic_capture_bundle(
 
 
 class TestRustCircuitPlanSeam(unittest.TestCase):
+    def test_router_decision_starts_episode_without_splitting_preceding_world(self):
+        meta = {"obligations": [{"obligation_id": "R1_probe_catalog_initial",
+                                 "positive_prompt_indices": [14, 27]}]}
+        worlds = [0] * 12 + [1] * 20
+        episodes = segment_capture_episodes(meta, len(worlds), world_ids=worlds)
+        self.assertEqual(episodes, [0] * 12 + [1] * 2 + [2] * 13 + [3] * 5)
+
     def test_result_interior_and_overlapping_world_folds_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
@@ -121,6 +129,17 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
             bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            path.write_text(json.dumps(bundle))
+            plan = resolve_lowered_circuit_plan(path, bundle)
+            plan["step_zero_induction_ledges"] = [{
+                "bank_name": "ModePlan:Read",
+                "preceding_bank_name": "OrientTrunk",
+                "promote_token_id": 5369,
+                "suppress_token_ids": [353],
+                "base_amp": 1.0,
+            }]
+            bundle["lowered_circuit_plan"] = plan
+
             def fit():
                 path.write_text(json.dumps(bundle))
                 return compile_fisher_cartridge_from_captures(path, fit_trajs={0}, guard_trajs={1})
@@ -134,6 +153,8 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     for i, world in enumerate(bundle["row_trajectory_ids"]):
                         if world == 1:
                             rows[i] = [value * 100 for value in rows[i]]
+            # Fit row 8 follows guard row 7 in the flat array, across a world reset.
+            bundle["capture_row_banks"][7] = "ModePlan:Read"
             changed = fit()
             self.assertTrue(original["manifest"]["banks"]["OrientTrunk"])
             self.assertEqual(original["manifest"]["banks"], changed["manifest"]["banks"])

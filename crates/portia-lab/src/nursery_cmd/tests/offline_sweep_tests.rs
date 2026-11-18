@@ -75,7 +75,7 @@ fn fault_injected_rust_ast_trajectory_harvests_crate_and_scaffold_counterexample
             _ => (
                 Mode::Result,
                 "Prematurely claim completion.".to_string(),
-                "{\"status\": \"DONE\"}".to_string(),
+                r#"{"rows":[],"summary":"Completed the episode."}"#.to_string(),
             ),
         }
     })

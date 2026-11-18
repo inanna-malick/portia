@@ -162,7 +162,7 @@ impl LiveRustAstDailyDriver {
 
         let result_obs = self.execute_turn(
             Mode::Result,
-            "{\"status\": \"HYLO_2X2_OCTO_MERGED_AND_RUSTC_VERIFIED\"}",
+            r#"{"rows":[],"summary":"Merged all hole implementations."}"#,
             |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         if !result_obs.ok {

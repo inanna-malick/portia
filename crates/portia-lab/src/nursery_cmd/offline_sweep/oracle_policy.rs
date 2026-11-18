@@ -47,7 +47,7 @@ pub fn build_oracle_nursery_policy_for_coordinate(
     steps.push((
         Mode::Result,
         "All todo!() holes filled and verified; emit final result.".to_string(),
-        "{\"status\": \"HYLO_OCTO_MERGED_OK\"}".to_string(),
+        serde_json::json!({"rows":[],"summary":"Completed and verified all requested edits."}).to_string(),
     ));
 
     Box::new(move |turn_idx, _prompt_prefix, _allowed_modes| {
@@ -55,7 +55,7 @@ pub fn build_oracle_nursery_policy_for_coordinate(
             (
                 Mode::Result,
                 "Complete episode.".to_string(),
-                "{\"status\": \"DONE\"}".to_string(),
+                serde_json::json!({"rows":[],"summary":"Completed the episode."}).to_string(),
             )
         })
     })

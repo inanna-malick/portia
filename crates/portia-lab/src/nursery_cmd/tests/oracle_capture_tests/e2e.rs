@@ -1,7 +1,8 @@
 //! End-to-end procedural `CalibrationTrain` counterfactual scenario-tree harvest,
-//! 20 unimodal `OracleRule` diodes (`40` slots, `theta_rad = 0.65`), `ModePayload(Mode::Write)`
+//! 20 unimodal `EpistemicRuleTag` diodes (`40` slots, `theta_rad = 0.65`), `ModePayload(Mode::Write)`
 //! DML verb-starter contrast, and Clarabel SOCP bisimulation verification test (`<= 350` LOC).
 
+use portia_core::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
 };
@@ -81,9 +82,9 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     assert!(raw_cap.get("activations").is_none());
     assert!(raw_cap.get("residuals").is_none());
 
-    assert_eq!(receipt.rule_positive_counts.len(), OracleRule::ALL.len());
-    assert_eq!(OracleRule::ALL.len(), 20);
-    for rule in OracleRule::ALL {
+    assert_eq!(receipt.rule_positive_counts.len(), EpistemicRuleTag::ALL.len());
+    assert_eq!(EpistemicRuleTag::ALL.len(), 20);
+    for rule in EpistemicRuleTag::ALL {
         let count = receipt.rule_positive_counts.get(&rule).copied().unwrap_or(0);
         assert!(count > 0, "rule {rule} must have non-empty positive examples");
     }
@@ -97,7 +98,7 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     assert_eq!(
         orient_obs.len(),
         20,
-        "OrientTrunk must restore all 20 unimodal OracleRule obligations"
+        "OrientTrunk must restore all 20 unimodal EpistemicRuleTag obligations"
     );
     for ob in &orient_obs {
         assert_eq!(ob["theta_rad"].as_f64(), Some(0.72));
@@ -175,7 +176,7 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
         .get(&portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk))
         .and_then(|layers| layers.get(&LayerIndex::new(22)))
         .expect("OrientTrunk layer 22 entries");
-    assert_eq!(orient_layer_entries.len(), OracleRule::ALL.len());
+    assert_eq!(orient_layer_entries.len(), EpistemicRuleTag::ALL.len());
     let total_orient_slots: usize = orient_layer_entries
         .iter()
         .map(|e| e.slot_hi.saturating_sub(e.slot_lo))

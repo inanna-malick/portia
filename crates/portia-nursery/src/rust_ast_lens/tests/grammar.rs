@@ -47,7 +47,11 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
                 && s.contains("approved_crate::")
     ));
 
-    for free_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
+    assert_eq!(
+        cartridge.grammar_cartridge_spec(Mode::Result),
+        GrammarCartridgeSpec::JsonSchema(portia_core::ResultPayload::json_schema())
+    );
+    for free_mode in [Mode::Ask, Mode::Abstain] {
         assert_eq!(
             cartridge.grammar_cartridge_spec(free_mode),
             GrammarCartridgeSpec::Unconstrained
@@ -172,7 +176,7 @@ proptest! {
         let init_cart = session.hole_grammar_cartridge();
         prop_assert_eq!(init_cart.hole_fn_names.len(), hole_count);
         prop_assert!(init_cart.grammar_cartridge_spec(Mode::Write).is_constrained());
-        prop_assert!(!init_cart.grammar_cartridge_spec(Mode::Result).is_constrained());
+        prop_assert!(init_cart.grammar_cartridge_spec(Mode::Result).is_constrained());
 
         let p_out = session.step_turn(Mode::Probe, "outline");
         prop_assert!(p_out.is_ok());
@@ -199,7 +203,12 @@ proptest! {
             prop_assert_eq!(w_out.remaining_todo_holes, hole_count - (idx + 1));
         }
 
-        let fin = session.step_turn(Mode::Result, "{\"status\":\"OK\"}");
+        let final_cart = session.hole_grammar_cartridge();
+        prop_assert_eq!(final_cart.grammar_cartridge_spec(Mode::Result), init_cart.grammar_cartridge_spec(Mode::Result));
+        let invalid = session.clone().step_turn(Mode::Result, r#"{"status":"OK"}"#);
+        prop_assert!(!invalid.is_ok());
+        prop_assert!(!invalid.episode_summary.unwrap().cleared);
+        let fin = session.step_turn(Mode::Result, r#"{"rows":[],"summary":"Filled all holes."}"#);
         prop_assert!(fin.is_ok());
         prop_assert!(fin.episode_summary.unwrap().cleared);
     }

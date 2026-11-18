@@ -1,11 +1,11 @@
-//! Sealed pure-SQL `1C` `OracleRule` algebra (`|OracleRule| == 20`), procedural harvest config,
+//! Sealed pure-SQL `1C` `EpistemicRuleTag` algebra (`|EpistemicRuleTag| == 20`), procedural harvest config,
 //! and receipt types for [`super::oracle_capture`].
 
 use crate::nursery_cmd::scenario_tree::SharedRewriteTransport;
 use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::Mode;
-pub use portia_core::EpistemicRuleTag as OracleRule;
+use portia_core::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
 use portia_runtime::CaptureBoundary;
 use serde::{Deserialize, Serialize};
@@ -114,7 +114,7 @@ pub struct OracleCaptureHarvestReceipt {
     #[serde(default)]
     pub trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub total_captured_states: usize,
-    pub rule_positive_counts: BTreeMap<OracleRule, usize>,
+    pub rule_positive_counts: BTreeMap<EpistemicRuleTag, usize>,
     pub payload_positive_counts: BTreeMap<String, usize>,
     pub rule_distinct_positive_rows: usize,
     pub payload_distinct_positive_rows: usize,

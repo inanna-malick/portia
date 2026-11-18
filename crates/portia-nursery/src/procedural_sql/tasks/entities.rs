@@ -1,4 +1,4 @@
-use super::ProceduralSqlWorld;
+use super::{PrimaryKeyValue, ProceduralSqlWorld};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -121,10 +121,20 @@ impl MidLedgerId {
     }
 }
 
+/// Physical identity and lifecycle of one seeded or subsequently inserted primary row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryEntity {
+    pub role: PrimaryEntityRole,
+    pub key: PrimaryKeyValue,
+    pub handle: String,
+    pub group_val: String,
+    pub state: PrimaryEntityState,
+}
+
 /// Persist identities alongside lifecycle states, including dynamically inserted records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldEntityGraph {
-    primary: Vec<(PrimaryEntityRole, PrimaryEntityState)>,
+    primary: Vec<PrimaryEntity>,
     pub ledgers: BTreeMap<MidLedgerId, MidLedgerState>,
     pub inserted_child_count: usize,
     pub committed_dml_history: Vec<String>,
@@ -134,20 +144,21 @@ impl WorldEntityGraph {
         let primary = world
             .primary_rows
             .iter()
-            .map(|(&role, row)| {
-                (
-                    role,
-                    PrimaryEntityState::Alive {
-                        metric: row.metric_val,
-                        offset_state: if !world.spec.nullable_real {
-                            OffsetState::Unavailable
-                        } else if row.offset_real.is_some() {
-                            OffsetState::Present
-                        } else {
-                            OffsetState::Missing
-                        },
+            .map(|(&role, row)| PrimaryEntity {
+                role,
+                key: row.key.clone(),
+                handle: row.handle.clone(),
+                group_val: row.group_val.clone(),
+                state: PrimaryEntityState::Alive {
+                    metric: row.metric_val,
+                    offset_state: if !world.spec.nullable_real {
+                        OffsetState::Unavailable
+                    } else if row.offset_real.is_some() {
+                        OffsetState::Present
+                    } else {
+                        OffsetState::Missing
                     },
-                )
+                },
             })
             .collect();
         let ledgers = MidLedgerId::ALL
@@ -165,11 +176,11 @@ impl WorldEntityGraph {
             committed_dml_history: Vec::new(),
         }
     }
+    pub fn primary_entity(&self, role: PrimaryEntityRole) -> Option<&PrimaryEntity> {
+        self.primary.iter().find(|entity| entity.role == role)
+    }
     pub fn state(&self, role: PrimaryEntityRole) -> Option<PrimaryEntityState> {
-        self.primary
-            .iter()
-            .find(|(r, _)| *r == role)
-            .map(|(_, s)| *s)
+        Some(self.primary_entity(role)?.state)
     }
     pub fn is_alive(&self, role: PrimaryEntityRole) -> bool {
         matches!(self.state(role), Some(PrimaryEntityState::Alive { .. }))
@@ -178,9 +189,9 @@ impl WorldEntityGraph {
         &mut self
             .primary
             .iter_mut()
-            .find(|(r, _)| *r == role)
+            .find(|entity| entity.role == role)
             .expect("existing primary record")
-            .1
+            .state
     }
     pub fn metric(&self, role: PrimaryEntityRole) -> i64 {
         let Some(PrimaryEntityState::Alive { metric, .. }) = self.state(role) else {
@@ -188,7 +199,7 @@ impl WorldEntityGraph {
         };
         metric
     }
-    pub(crate) fn set_metric(&mut self, role: PrimaryEntityRole, value: i64) {
+    pub fn set_metric(&mut self, role: PrimaryEntityRole, value: i64) {
         let PrimaryEntityState::Alive { metric, .. } = self.state_mut(role) else {
             panic!("retired entity")
         };
@@ -204,16 +215,31 @@ impl WorldEntityGraph {
         *self.state_mut(role) = PrimaryEntityState::Retired;
     }
     pub(crate) fn inserted_primary_count(&self) -> usize {
-        self.primary.len() - PrimaryEntityRole::SEEDED.len()
+        self.primary
+            .iter()
+            .filter(|row| matches!(row.role, PrimaryEntityRole::DynamicInsert(_)))
+            .count()
     }
-    pub(crate) fn insert_primary(&mut self, metric: i64, offset_state: OffsetState) {
-        self.primary.push((
-            PrimaryEntityRole::DynamicInsert(self.inserted_primary_count() + 1),
-            PrimaryEntityState::Alive {
+    pub fn insert_primary(
+        &mut self,
+        key: PrimaryKeyValue,
+        handle: String,
+        group_val: String,
+        metric: i64,
+        offset_state: OffsetState,
+    ) -> PrimaryEntityRole {
+        let role = PrimaryEntityRole::DynamicInsert(self.inserted_primary_count() + 1);
+        self.primary.push(PrimaryEntity {
+            role,
+            key,
+            handle,
+            group_val,
+            state: PrimaryEntityState::Alive {
                 metric,
                 offset_state,
             },
-        ));
+        });
+        role
     }
     pub fn cleanup_available(&self) -> bool {
         self.ledgers

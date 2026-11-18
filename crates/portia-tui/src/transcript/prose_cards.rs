@@ -79,16 +79,20 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
 /// native `iocraft` `MixedText(wrap: TextWrap::Wrap)` rendering.
 #[must_use]
 pub fn format_clean_result_blocks(raw_payload: &str) -> Vec<Vec<MixedTextContent>> {
+    let payload = raw_payload.trim();
+    let route = portia_core::Mode::Result.route_tag();
+    let body = payload
+        .strip_prefix(route.open_tag())
+        .and_then(|inner| inner.strip_suffix(route.close_tag()))
+        .unwrap_or(payload);
+    if let Ok(result) = serde_json::from_str::<portia_core::ResultPayload>(body) {
+        return portia_rpc::format_result_lines(&result)
+            .into_iter()
+            .map(|line| vec![MixedTextContent::new(line).color(Color::White)])
+            .collect();
+    }
+
     let cleaned = sanitize_terminal_text(&strip_wire_route_tags(raw_payload));
-    if cleaned.is_empty() {
-        return Vec::new();
-    }
-
-    if let Ok(result) = serde_json::from_str::<portia_core::ResultPayload>(&cleaned) {
-        return portia_rpc::format_result_lines(&result).into_iter()
-            .map(|line| vec![MixedTextContent::new(line).color(Color::White)]).collect();
-    }
-
     format_user_prose_blocks(&cleaned, false)
 }
 

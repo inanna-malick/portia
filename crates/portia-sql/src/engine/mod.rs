@@ -29,7 +29,7 @@ pub use query_ast::{
     parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
     NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlWriteOp,
 };
-pub use row_provenance::{inspect_row_provenance, inspect_row_provenance_with_handles, CandidateObservation, RowProvenanceReport};
+pub use row_provenance::{candidate_removal_matches, CandidateRemovalEffect, inspect_row_provenance, inspect_row_provenance_with_handles, computed_context_column, projected_origins, with_context_columns, CandidateObservation, RowProvenanceReport};
 pub use shadow_diff::{
     clone_backend_to_temp, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,
 };

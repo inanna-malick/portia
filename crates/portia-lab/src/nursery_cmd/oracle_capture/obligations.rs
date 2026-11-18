@@ -4,7 +4,7 @@
 use super::harvester::{
     activation_key, distinct_rows, distinct_suppression_rows, OnPolicyOracleHarvester,
 };
-use super::rule::OracleRule;
+use portia_core::EpistemicRuleTag;
 use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct AssembledOracleObligations {
     pub(super) obligations: Vec<PipeSlotObligationSpec>,
-    pub(super) rule_positive_counts: BTreeMap<OracleRule, usize>,
+    pub(super) rule_positive_counts: BTreeMap<EpistemicRuleTag, usize>,
     pub(super) payload_positive_counts: BTreeMap<String, usize>,
     pub(super) distinct_router_positives: usize,
     pub(super) distinct_payload_positives: usize,
@@ -34,13 +34,13 @@ pub(super) fn assemble_oracle_obligations(
     tokenizer_path: &std::path::Path,
 ) -> Result<AssembledOracleObligations> {
     let targets = tier.harvest_targets();
-    let payload_slot_base = 2 * OracleRule::ALL.len();
+    let payload_slot_base = 2 * EpistemicRuleTag::ALL.len();
     if payload_slot_base > widened_slots {
         bail!(
             "20 unimodal OrientTrunk obligations require {payload_slot_base} slots, exceeding widened_slots={widened_slots}"
         );
     }
-    let mut obligations = Vec::with_capacity(OracleRule::ALL.len() + 24);
+    let mut obligations = Vec::with_capacity(EpistemicRuleTag::ALL.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
@@ -50,7 +50,7 @@ pub(super) fn assemble_oracle_obligations(
     );
 
     let mut mode_pos_keys: BTreeMap<Mode, BTreeSet<Vec<u64>>> = BTreeMap::new();
-    for rule in OracleRule::ALL {
+    for rule in EpistemicRuleTag::ALL {
         let mode = rule.expected_mode();
         if let Some(rows) = harvester.groups.get(&rule) {
             let set = mode_pos_keys.entry(mode).or_default();
@@ -62,7 +62,7 @@ pub(super) fn assemble_oracle_obligations(
         }
     }
 
-    for (rule_idx, rule) in OracleRule::ALL.into_iter().enumerate() {
+    for (rule_idx, rule) in EpistemicRuleTag::ALL.into_iter().enumerate() {
         let mode = rule.expected_mode();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
@@ -74,7 +74,7 @@ pub(super) fn assemble_oracle_obligations(
             bail!("unimodal oracle rule {rule} collected 0 distinct positive calibration rows");
         }
         distinct_router_positives += pos_idx.len();
-        let cross_mode_rows = OracleRule::ALL
+        let cross_mode_rows = EpistemicRuleTag::ALL
             .into_iter()
             .filter(|other| other.expected_mode() != mode)
             .flat_map(|other| harvester.groups.get(&other).into_iter().flatten().copied());

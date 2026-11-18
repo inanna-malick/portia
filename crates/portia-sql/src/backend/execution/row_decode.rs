@@ -56,27 +56,11 @@ pub(crate) fn decode_exact_decimal_str(s: String) -> (serde_json::Value, usize) 
     (serde_json::Value::String(s), len)
 }
 
-fn flat_json_cell(mut value: serde_json::Value) -> (serde_json::Value, usize) {
-    if value.is_array() || value.is_object() {
-        value.sort_all_objects();
-        let text = value.to_string();
-        let len = text.len();
-        return (serde_json::Value::String(text),len);
-    }
-    let len = approx_json_bytes(&value);
-    (value, len)
-}
-
-fn approx_json_bytes(val: &serde_json::Value) -> usize {
-    match val {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(_) => 5,
-        serde_json::Value::Number(_) => 8,
-        serde_json::Value::String(s) => s.len(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            serde_json::to_string(val).map_or(16, |s| s.len())
-        }
-    }
+/// SQL JSON is a document. Keep the server's representation in a flat wire
+/// string so nested numeric literals never pass through binary floating point.
+fn flat_json_cell(document: &sqlx::types::JsonRawValue) -> (serde_json::Value, usize) {
+    let text = document.get();
+    (serde_json::Value::String(text.to_owned()), text.len())
 }
 
 /// Decode a live [`SqliteRow`] into `(values, row_approx_bytes)`.
@@ -99,24 +83,13 @@ pub fn decode_sqlite_row_cells(row: &SqliteRow) -> Result<(Vec<serde_json::Value
             let s = format_sql_blob_cell(&b);
             let len = s.len();
             (serde_json::Value::String(s), len)
-        } else if decl_ty == "BOOLEAN" || runtime_ty == "BOOLEAN" {
-            if let Ok(n) = row.try_get_unchecked::<i64, _>(idx) {
-                match n {
-                    0 => (serde_json::Value::Bool(false), 5),
-                    1 => (serde_json::Value::Bool(true), 5),
-                    other => (serde_json::Value::from(other), 8),
-                }
-            } else if let Ok(b) = row.try_get::<bool, _>(idx) {
-                (serde_json::Value::Bool(b), 5)
-            } else {
-                let b: Vec<u8> = row.try_get_unchecked(idx)?;
-                let s = String::from_utf8_lossy(&b).into_owned();
-                let len = s.len();
-                (serde_json::Value::String(s), len)
-            }
         } else if runtime_ty == "INTEGER" {
             let n: i64 = row.try_get_unchecked(idx)?;
-            (serde_json::Value::from(n), 8)
+            match (decl_ty.as_str(), n) {
+                ("BOOLEAN", 0) => (serde_json::Value::Bool(false), 5),
+                ("BOOLEAN", 1) => (serde_json::Value::Bool(true), 5),
+                _ => (serde_json::Value::from(n), 8),
+            }
         } else if runtime_ty == "REAL" {
             let f: f64 = row.try_get_unchecked(idx)?;
             json_number_from_f64(f)
@@ -160,11 +133,7 @@ pub fn decode_postgres_row_cells(row: &PgRow) -> Result<(Vec<serde_json::Value>,
             "INT8" => (serde_json::Value::from(row.try_get_unchecked::<i64, _>(idx)?), 8),
             "FLOAT4" => json_number_from_f64(f64::from(row.try_get_unchecked::<f32, _>(idx)?)),
             "FLOAT8" => json_number_from_f64(row.try_get_unchecked::<f64, _>(idx)?),
-            "JSON" | "JSONB" => {
-                let sqlx::types::Json(v) =
-                    row.try_get_unchecked::<sqlx::types::Json<serde_json::Value>, _>(idx)?;
-                flat_json_cell(v)
-            }
+            "JSON" | "JSONB" => flat_json_cell(row.try_get(idx)?),
             "BYTEA" => {
                 let b = row.try_get_unchecked::<Vec<u8>, _>(idx)?;
                 let s = format_sql_blob_cell(&b);
@@ -216,19 +185,17 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
         }
         let ty = raw.type_info().name().to_ascii_uppercase();
         let (cell, bytes) = if ty == "BOOLEAN" || ty == "BOOL" || ty == "TINYINT(1)" {
-            // MySQL `TINYINT(1)` holds `-128..=127`: only `0`/`1` map to `Bool`; others stay numeric.
-            if ty.contains("UNSIGNED") {
-                match row.try_get_unchecked::<u8, _>(idx)? {
-                    0 => (serde_json::Value::Bool(false), 5),
-                    1 => (serde_json::Value::Bool(true), 5),
-                    other => (serde_json::Value::from(u64::from(other)), 8),
-                }
+            // SQLx names signed and unsigned TINYINT(1) alike; its type
+            // compatibility check also reads the column's unsigned flag.
+            let n = if <u8 as sqlx::Type<sqlx::MySql>>::compatible(&raw.type_info()) {
+                i64::from(row.try_get::<u8, _>(idx)?)
             } else {
-                match row.try_get_unchecked::<i8, _>(idx)? {
-                    0 => (serde_json::Value::Bool(false), 5),
-                    1 => (serde_json::Value::Bool(true), 5),
-                    other => (serde_json::Value::from(i64::from(other)), 8),
-                }
+                i64::from(row.try_get::<i8, _>(idx)?)
+            };
+            match n {
+                0 => (serde_json::Value::Bool(false), 5),
+                1 => (serde_json::Value::Bool(true), 5),
+                other => (serde_json::Value::from(other), 8),
             }
         } else if ty.contains("INT") && ty.contains("UNSIGNED") {
             (serde_json::Value::from(row.try_get_unchecked::<u64, _>(idx)?), 8)
@@ -237,9 +204,7 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>,
         } else if ty == "FLOAT" || ty == "DOUBLE" {
             json_number_from_f64(row.try_get_unchecked::<f64, _>(idx)?)
         } else if ty == "JSON" {
-            let sqlx::types::Json(v) =
-                row.try_get_unchecked::<sqlx::types::Json<serde_json::Value>, _>(idx)?;
-            flat_json_cell(v)
+            flat_json_cell(row.try_get(idx)?)
         } else if ty.contains("BLOB") || ty.contains("BINARY") {
             let s = format_sql_blob_cell(&row.try_get_unchecked::<Vec<u8>, _>(idx)?);
             let len = s.len();

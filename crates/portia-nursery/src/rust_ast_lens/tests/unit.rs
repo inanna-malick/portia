@@ -140,7 +140,7 @@ fn unified_rust_ast_scenario_session_clears_dialogic_trajectory_and_diagnoses_al
             assert!(w_out.is_ok());
         }
 
-        let mut res_out = session.step_turn(Mode::Result, "{\"status\": \"OCTO_MERGED\"}");
+        let mut res_out = session.step_turn(Mode::Result, r#"{"rows":[],"summary":"Merged all holes."}"#);
         assert!(res_out.is_ok());
         let summary = res_out.episode_summary.clone().expect("summary");
         assert!(summary.cleared);

@@ -15,7 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 recursion.workspace = true
 proptest.workspace = true
-sqlparser.workspace = true
 tempfile.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true

@@ -13,7 +13,7 @@ use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, write_node_pre_state_sqlite_file, NodeOracleSpec, NodeSubmission,
     ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
-    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, TwinEvidence, WriteApprovalPolicy,
+    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, TwinEvidence,
     DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::{
@@ -359,7 +359,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
 
     let mut machine = EpisodeMachine::new(&node.user_prompt, ep_cfg);
     let mut tracker = InFlightTurnTracker::default();
-    let mut revise_sent = false;
+    let mut operator = node.operator_policy.clone();
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
 
@@ -398,15 +398,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 ..
             } => match widget {
                 AskWidgetKind::WriteSqlConfirm { .. } => {
-                    let reply = match &node.operator_policy {
-                        WriteApprovalPolicy::Approve => portia_core::SessionInterruptReply::ApproveWrite,
-                        WriteApprovalPolicy::Veto => portia_core::SessionInterruptReply::VetoWrite,
-                        WriteApprovalPolicy::Revise { operator_note, .. } if !revise_sent => {
-                            revise_sent = true;
-                            portia_core::SessionInterruptReply::ReviseWrite {operator_note: operator_note.clone()}
-                        }
-                        WriteApprovalPolicy::Revise { .. } => portia_core::SessionInterruptReply::ApproveWrite,
-                    };
+                    let reply = operator.confirm();
                     machine.resume_ask_reply(driver, worker, &reply)?;
                 }
                 AskWidgetKind::ConversationalClarify => {
@@ -580,13 +572,12 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         Ok(CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone(), observation:portia_sql::session::format_observation_wire_chunk(&ev.observation)?.into_string()})
     }).collect::<Result<_>>()?;
     let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_observations);
-    let failure_reasons:Vec<_> = verdict.failure_reason().into_iter().collect();
     let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let schema_trait = tree.world.spec.schema_trait_slug();
 
-    let failure_packet = if !passed && !verdict.is_ungraded() {
+    let failure_packet = if let portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure} = &verdict {
         let forensic_turns: Vec<ForensicTurnRecord> = events
             .iter()
             .enumerate()
@@ -626,7 +617,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
                 Some(&pre_sqlite_path),
                 &child_sqlite_path,
             ),
-            failure_reasons: failure_reasons.clone(),
+            failure: failure.clone(),
         })
     } else {
         None
@@ -652,13 +643,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
 
     let mut next_probes = effective_parent_probes;
     let mut committed_sql = Vec::new();
-    for ev in &events {
-        if ev.mode == Mode::Probe && ev.observation.ok {
-            next_probes.push(ev.payload.clone());
-        } else if ev.mode == Mode::Write && ev.observation.ok {
-            if observed_action(ev.mode,&ev.payload,&ev.observation).committed().is_some() {
-                committed_sql.push(ev.payload.clone());
-            }
+    for action in &observed_steps {
+        if let ObservedTurnStep::Probe { sql } = action {
+            next_probes.push(sql.clone());
+        } else if let Some(sql) = action.committed() {
+            committed_sql.push(sql.to_owned());
         }
     }
 
@@ -693,7 +682,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         worker_slot,
         elapsed_ms,
         turns: compact_turns,
-        failure_reason: (!failure_reasons.is_empty()).then(|| failure_reasons.join(" | ")),
     };
 
     Ok(ExecutedNodeOutcome {

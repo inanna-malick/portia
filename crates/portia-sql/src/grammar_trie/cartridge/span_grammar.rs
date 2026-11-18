@@ -114,7 +114,7 @@ pub fn compile_epistemic_span_grammar(
             }
             if !cart.abstain_legal() {
                 bail!(
-                    "Mode::Abstain is sealed: schema probing is in progress on a writable session without a diagnostic SELECT read"
+                    "Mode::Abstain is sealed: no CHECK constraint, data, or rolled-back write has been observed on this writable session"
                 );
             }
             Ok(GrammarCartridgeSpec::LarkGrammar(

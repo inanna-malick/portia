@@ -1,9 +1,12 @@
-use std::{collections::{BTreeMap,BTreeSet},path::Path};
-use anyhow::{bail,Context,Result};
-use portia_core::{SqlScalar,TypedRelation};
-use portia_sql::{DbTarget,LiveSqlxPool,SqlxMultiDbBackend};
-use serde::{Deserialize,Serialize};
-use sqlx::{sqlite::SqlitePool,Column,Executor,Row,TypeInfo,ValueRef};
+use anyhow::{bail, Context, Result};
+use portia_core::{SqlScalar, TypedRelation};
+use portia_sql::{DbTarget, LiveSqlxPool, SqlQueryBudget, SqlxMultiDbBackend};
+use serde::{Deserialize, Serialize};
+use sqlx::{sqlite::SqlitePool, Column, Executor, Row, TypeInfo, ValueRef};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Whole-database sorted row-multiset snapshot of a SQLite instance.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -62,25 +65,58 @@ fn sqlite_pool(conn: &SqlxMultiDbBackend) -> Result<&SqlitePool> {
     }
 }
 
+/// Query all expected answer rows using the same cell and column rendering as ReadOk.
+pub fn query_wire_relation(db: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
+    let result = db.query_readonly(sql, SqlQueryBudget::default(), None)?;
+    if let Some(limit) = result.limit_hit {
+        bail!(
+            "incomplete answer relation: {}",
+            limit.describe(result.rows.len())
+        );
+    }
+    let columns = portia_runtime::allocate_unique_json_column_keys(&result.columns);
+    let rows = result
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(portia_runtime::truncate_wire_cell_value)
+                .map(SqlScalar::try_from)
+                .collect()
+        })
+        .collect::<Result<_>>()?;
+    Ok(TypedRelation { columns, rows })
+}
+
 /// Read SQLite storage classes without formatting values for display.
 pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<TypedRelation> {
     let pool = sqlite_pool(conn)?;
     let rows = conn.block_on(sqlx::query(sql).fetch_all(pool))?;
-    let names = |cols: &[sqlx::sqlite::SqliteColumn]| cols.iter().map(|c| c.name().to_owned()).collect();
+    let names =
+        |cols: &[sqlx::sqlite::SqliteColumn]| cols.iter().map(|c| c.name().to_owned()).collect();
     let columns = match rows.first() {
         Some(row) => names(row.columns()),
         None => names(conn.block_on(pool.describe(sql))?.columns()),
     };
-    let rows = rows.iter().map(|row| (0..row.len()).map(|idx| {
-        let value = row.try_get_raw(idx)?;
-        if value.is_null() { return Ok(SqlScalar::Null); }
-        Ok(match value.type_info().name() {
-            "INTEGER" | "BOOLEAN" => SqlScalar::Int(row.try_get_unchecked(idx)?),
-            "REAL" => SqlScalar::Real(row.try_get_unchecked::<f64, _>(idx)?.into()),
-            "BLOB" => SqlScalar::Blob(row.try_get_unchecked(idx)?),
-            _ => SqlScalar::Text(row.try_get_unchecked::<String,_>(idx)?),
+    let rows = rows
+        .iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|idx| {
+                    let value = row.try_get_raw(idx)?;
+                    if value.is_null() {
+                        return Ok(SqlScalar::Null);
+                    }
+                    Ok(match value.type_info().name() {
+                        "INTEGER" | "BOOLEAN" => SqlScalar::Int(row.try_get_unchecked(idx)?),
+                        "REAL" => SqlScalar::Real(row.try_get_unchecked::<f64, _>(idx)?.into()),
+                        "BLOB" => SqlScalar::Blob(row.try_get_unchecked(idx)?),
+                        _ => SqlScalar::Text(row.try_get_unchecked::<String, _>(idx)?),
+                    })
+                })
+                .collect::<sqlx::Result<Vec<_>>>()
         })
-    }).collect::<sqlx::Result<Vec<_>>>()).collect::<sqlx::Result<Vec<_>>>()?;
+        .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(TypedRelation { columns, rows })
 }
 
@@ -133,8 +169,9 @@ impl TypedDbSnapshot {
     }
 
     pub fn capture_file(path: &Path) -> Result<Self> {
-        let conn = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true)
-            .with_context(|| format!("open sqlite snapshot file {path:?}"))?;
+        let conn =
+            SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(path.to_path_buf()), true)
+                .with_context(|| format!("open sqlite snapshot file {path:?}"))?;
         Self::capture(&conn)
     }
 
@@ -143,11 +180,18 @@ impl TypedDbSnapshot {
         let names: BTreeSet<&String> = self.tables.keys().chain(after.tables.keys()).collect();
         let mut tables = Vec::new();
         for name in names {
-            let left = self.tables.get(name).map_or(&[][..], |table| table.rows.as_slice());
-            let right = after.tables.get(name).map_or(&[][..], |table| table.rows.as_slice());
+            let left = self
+                .tables
+                .get(name)
+                .map_or(&[][..], |table| table.rows.as_slice());
+            let right = after
+                .tables
+                .get(name)
+                .map_or(&[][..], |table| table.rows.as_slice());
             let removed_rows = multiset_diff(left, right);
             let added_rows = multiset_diff(right, left);
-            if self.tables.get(name).map(|t| &t.columns) != after.tables.get(name).map(|t| &t.columns)
+            if self.tables.get(name).map(|t| &t.columns)
+                != after.tables.get(name).map(|t| &t.columns)
                 || !removed_rows.is_empty()
                 || !added_rows.is_empty()
             {
@@ -162,3 +206,35 @@ impl TypedDbSnapshot {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_relation_uses_wire_cells_for_every_row_and_preserves_native_snapshots() {
+        let db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteMemory, false).unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE cells(flag BOOLEAN, bin BLOB);
+            WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 61)
+            INSERT INTO cells SELECT 1, X'0001' FROM seq;",
+        )
+        .unwrap();
+        let sql = "SELECT flag, bin FROM cells";
+        let wire = query_wire_relation(&db, sql).unwrap();
+        assert_eq!(
+            wire.rows,
+            vec![
+                vec![
+                    SqlScalar::Bool(true),
+                    SqlScalar::Text(portia_core::format_sql_blob_cell(&[0, 1]))
+                ];
+                61
+            ]
+        );
+        let native = query_sqlite_relation(&db, sql).unwrap();
+        assert_eq!(
+            native.rows,
+            vec![vec![SqlScalar::Int(1), SqlScalar::Blob(vec![0, 1])]; 61]
+        );
+    }
+}

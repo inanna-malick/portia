@@ -200,9 +200,8 @@ def segment_capture_episodes(
     for rid in ep_start_rules:
         ob = ob_by_id.get(rid)
         if ob:
-            for idx in ob.get("positive_prompt_indices", []):
-                # Shift start back across the 7-token `TURN_OPEN_PREFILL` background window if present
-                starts_set.add(max(0, int(idx) - 7))
+            # The harvester appends the router decision first, then its prefill background.
+            starts_set.update(int(idx) for idx in ob.get("positive_prompt_indices", []))
 
     starts = sorted(s for s in starts_set if 0 <= s < n_rows)
     ep_ids = [0] * n_rows
@@ -1587,12 +1586,14 @@ def compile_fisher_cartridge_from_captures(
             prec_b = ledge["preceding_bank_name"]
             pos_l = [
                 i for i in range(1, n_rows)
-                if row_banks[i] == bname_l and row_banks[i - 1] == prec_b
+                if ep_ids[i] == ep_ids[i - 1]
+                and row_banks[i] == bname_l and row_banks[i - 1] == prec_b
                 and (fit_trajs is None or traj_ids[i] in fit_trajs)
             ]
             neg_l = [
                 i for i in range(1, n_rows)
-                if row_banks[i] == bname_l and row_banks[i - 1] == bname_l
+                if ep_ids[i] == ep_ids[i - 1]
+                and row_banks[i] == bname_l and row_banks[i - 1] == bname_l
                 and (fit_trajs is None or traj_ids[i] in fit_trajs)
             ]
             v_prom = _tok_eff(int(ledge["promote_token_id"]))

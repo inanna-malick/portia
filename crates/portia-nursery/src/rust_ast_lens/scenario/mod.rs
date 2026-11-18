@@ -239,17 +239,22 @@ impl UnifiedRustAstScenarioSession {
                 let remaining = extract_rust_todo_holes(&self.current_source)
                     .map(|h| h.len())
                     .unwrap_or(0);
-                if mode == Mode::Result && remaining > 0 {
-                    let detail = format!(
-                        "terminated with Mode::Result while {remaining} todo! holes remain unfilled"
-                    );
+                if mode == Mode::Result {
+                    error_message = match portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload) {
+                        Err(err) => Some(err.to_string()),
+                        Ok(_) if remaining > 0 => Some(format!(
+                            "terminated with Mode::Result while {remaining} todo! holes remain unfilled"
+                        )),
+                        Ok(_) => None,
+                    };
+                }
+                if let Some(detail) = &error_message {
                     self.record_diagnosis(
                         &mut turn_diags,
                         ScenarioWipeoutDiagnosis::AstSyntaxOrTypeViolationAtScaffoldBoundary {
                             detail: detail.clone(),
                         },
                     );
-                    error_message = Some(detail);
                 }
 
                 let cleared = self.wipeout_diagnoses.is_empty()

@@ -83,6 +83,33 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
 }
 
 #[test]
+fn writable_check_diagnostic_abstention_requires_observed_constraint() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY);
+         CREATE TABLE limits (amount INTEGER CHECK (amount >= 0));",
+        5,
+    )
+    .unwrap();
+
+    for sql in ["SHOW TABLES;", "DESCRIBE notes;"] {
+        let obs = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
+        assert!(obs.ok, "{:?}", obs.error);
+        let modes = driver.legal_modes().unwrap();
+        assert!(!modes.as_slice().contains(&Mode::Abstain));
+        assert!(driver.payload_grammar_spec(Mode::Abstain).is_err());
+    }
+
+    let obs = driver.execute_turn(Mode::Probe, "DESCRIBE limits;", |_| unreachable!());
+    assert!(obs.ok, "{:?}", obs.error);
+    assert!(!obs.probe_constraints.unwrap().check_constraints.is_empty());
+    let modes = driver.legal_modes().unwrap();
+    assert!(modes.as_slice().contains(&Mode::Abstain));
+    assert!(!modes.as_slice().contains(&Mode::Result));
+    assert!(driver.payload_grammar_spec(Mode::Abstain).is_ok());
+    assert!(!driver.task_data_observed());
+}
+
+#[test]
 fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_queries() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE campaigns (

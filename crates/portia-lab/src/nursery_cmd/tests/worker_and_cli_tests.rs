@@ -1,6 +1,7 @@
 //! Batch sweep aggregation, stdio worker policy bridge, wipeout diagnosis proptest, and CLI
 //! enum / `--scale-band` parser tests (`<= 350` LOC).
 
+use portia_core::EpistemicRuleTag;
 use super::*;
 use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
@@ -55,7 +56,7 @@ fn run_nursery_batch_sweep_aggregates_rust_ast_receipts_and_serializes_json_summ
                     _ => (
                         Mode::Abstain,
                         "Terminate faulted episode.".to_string(),
-                        "{\"status\": \"FAULT_DONE\"}".to_string(),
+                        r#"{"rows":[],"summary":"Completed the episode."}"#.to_string(),
                     ),
                 });
             fault_policy
@@ -221,7 +222,7 @@ fn nursery_mode_scale_band_and_app_filter_parse_all_aliases_cleanly() {
         Some(BiasedScaleBand::ExtremeBossFloor)
     );
 
-    for rule in OracleRule::ALL {
+    for rule in EpistemicRuleTag::ALL {
         let plan = rule.natural_plan_line();
         assert!(!plan.is_empty());
         assert!(!plan.contains("Execute r"), "plan leaked enum slug: {plan:?}");

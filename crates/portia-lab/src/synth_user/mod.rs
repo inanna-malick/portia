@@ -3,15 +3,15 @@
 //! Trajectory Coroner (`OpenAiCoronerDiagnosis`).
 
 use anyhow::{bail, Context, Result};
-use portia_core::{Mode, WriteConfirmReply};
+use portia_core::{Mode, SessionInterruptReply, WriteConfirmReply};
 use portia_nursery::nursery_scenario::{
     AppType, CleanroomRustHyloSpec, DialogicCodingAffordance, DomainSkin, ScenarioCoordinate,
     ScenarioLanguage,
 };
 use portia_runtime::{
-    summarize_session_outcome, AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine,
-    EpisodeYield, EpistemicDomainEnv, RunCompletionState, SessionResetPolicy, SessionRunError,
-    SessionSummaryReceipt, StdioQwenWorkerClient,
+    summarize_session_outcome, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
+    EpisodeMachine, EpisodeYield, EpistemicDomainEnv, RunCompletionState, SessionResetPolicy,
+    SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
 };
 use portia_sql::session::{strip_markdown_code_fence, DriverObservation};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -184,6 +184,18 @@ pub struct SynthUserTurnContext<'a> {
     pub turn_index: usize,
     pub opening_prompt: &'a str,
     pub ask_question: &'a str,
+    pub widget: &'a AskWidgetKind,
+}
+
+impl SynthUserTurnContext<'_> {
+    fn write_decision(&self, policy: Option<&WriteConfirmReply>) -> Option<SessionInterruptReply> {
+        match self.widget {
+            AskWidgetKind::ConversationalClarify => None,
+            AskWidgetKind::WriteSqlConfirm { .. } => {
+                Some(policy.cloned().unwrap_or(WriteConfirmReply::Approve).into())
+            }
+        }
+    }
 }
 
 /// Simulated-user coalgebra (`Cofree EnvResponseF`) pairing opening task generation, stateful
@@ -193,7 +205,7 @@ pub trait SynthUserEnv {
     fn opening_prompt(&mut self, coordinate: &ScenarioCoordinate) -> Result<String>;
 
     /// Reply to an agent `[MODE: ASK]` question at `ctx.turn_index`.
-    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<String>;
+    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<SessionInterruptReply>;
 
     /// Synthesize a stateful REPL Turn-2+ follow-up prompt on top of `prior_events`.
     fn followup_prompt(
@@ -229,7 +241,6 @@ pub use self::deterministic_env::*;
 pub use self::domain_grounding::validate_opening_prompt_no_leakage;
 pub(in crate::synth_user) use self::domain_grounding::{
     domain_skin_operator_brief, format_rust_affordance_agenda, language_display_name,
-    normalize_reply_for_enforced_decision,
 };
 pub use self::episode_runner::*;
 pub use self::openai_env::*;

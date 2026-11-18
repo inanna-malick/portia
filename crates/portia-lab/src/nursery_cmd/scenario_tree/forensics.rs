@@ -108,7 +108,7 @@ pub struct ForensicFailurePacket {
     pub observed_status: ScenarioOutcomeStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_diff: Vec<TableDiff>,
-    pub failure_reasons: Vec<String>,
+    pub failure: portia_nursery::procedural_sql::OracleFailure,
 }
 
 /// Live streaming tracker capturing the in-flight `(mode, plan, payload)` before a mid-turn abort.

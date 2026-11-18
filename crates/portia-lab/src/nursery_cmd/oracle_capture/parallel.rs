@@ -5,13 +5,13 @@ use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
     build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
 };
-use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt, OracleRule};
+use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
 use anyhow::{anyhow, Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
-use portia_core::{Mode, WireBankKey};
+use portia_core::{EpistemicRuleTag, Mode, WireBankKey};
 use portia_runtime::{
     resolve_default_cartridge_label_for_model, spawn_configured_worker, CaptureBoundary,
     StdioQwenWorkerClient,
@@ -27,7 +27,7 @@ pub(super) struct HarvesterShard {
     pre_rows: Vec<Vec<f64>>,
     res_rows: Vec<Vec<f64>>,
     row_trajectory_ids: Vec<u32>,
-    groups: BTreeMap<OracleRule, Vec<usize>>,
+    groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     plan_positive_rows: BTreeMap<Mode, Vec<(usize, u32)>>,
     plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     plan_probe_post_catalog_pos: Vec<usize>,

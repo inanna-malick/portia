@@ -352,3 +352,71 @@ fn with_dml_classification_and_derived_wildcards_keep_physical_lineage() {
             .has_destructive_conflict_clause
     );
 }
+
+#[test]
+fn returning_resolves_target_columns_ctes_and_wildcards() {
+    let dialect = SqlDialectKind::Postgres;
+    let schemas = sample_schemas();
+    let orders = TableName::for_dialect("orders", dialect);
+    let items = TableName::for_dialect("items", dialect);
+    for dml in [
+        "INSERT INTO orders AS o (id) VALUES (1)",
+        "UPDATE orders AS o SET id = 1",
+        "DELETE FROM orders AS o WHERE id = 1",
+    ] {
+        let sql = format!(
+            "WITH lookup AS (SELECT legacy_code FROM items) {dml} RETURNING o.amount + (SELECT legacy_code FROM lookup) AS total, o.*"
+        );
+        let BoundSqlStatement::Write(write) =
+            bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap()
+        else {
+            panic!("expected write")
+        };
+        assert_eq!(
+            write.column_refs,
+            BTreeSet::from([
+                (orders.clone(), Some("id".into())),
+                (orders.clone(), Some("amount".into())),
+                (orders.clone(), None),
+                (items.clone(), Some("legacy_code".into())),
+            ])
+        );
+        assert!(write.referenced_tables.contains(&items));
+    }
+}
+
+#[test]
+fn positional_insert_records_writable_targets_without_claiming_explicit_columns() {
+    let db =
+        crate::SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteMemory, false).unwrap();
+    db.execute_raw_setup("CREATE TABLE amounts(id INTEGER, doubled INTEGER AS (amount * 2), amount INTEGER DEFAULT 5)").unwrap();
+    let schemas = db.discover_schemas_metadata().unwrap();
+    let dialect = db.dialect();
+    let table = TableName::for_dialect("amounts", dialect);
+    for (clause, expected) in [
+        (
+            "VALUES (1, 4)",
+            BTreeSet::from([
+                (table.clone(), Some("id".into())),
+                (table.clone(), Some("amount".into())),
+            ]),
+        ),
+        (
+            "SELECT 1, 4",
+            BTreeSet::from([
+                (table.clone(), Some("id".into())),
+                (table.clone(), Some("amount".into())),
+            ]),
+        ),
+        ("DEFAULT VALUES", BTreeSet::new()),
+    ] {
+        let sql = format!("INSERT INTO amounts {clause}");
+        let BoundSqlStatement::Write(write) =
+            bind_sql_for_dialect(&sql, dialect, Some(&schemas)).unwrap()
+        else {
+            panic!("expected write")
+        };
+        assert_eq!(write.column_refs, expected);
+        assert!(write.insert_columns.unwrap().explicit_columns.is_empty());
+    }
+}

@@ -1,10 +1,11 @@
 //! Synthetic pure-Rust Qwen3.5 `.safetensors` checkpoint writer and exact normalized-prefix
 //! dumb-tensor Python stdio worker fixture for procedural `oracle_capture` tests (`<= 350` LOC).
 
+use portia_core::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_calibration_corpus_v2, replay_lineage_on_live_driver, EpistemicRuleTag, StepHarvestRole,
+    build_calibration_corpus_v2, replay_lineage_on_live_driver, StepHarvestRole,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -199,7 +200,7 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
                     if let Some(&existing) = route_map.get(&key) {
                         assert_eq!(
                             existing[0], rule_idx,
-                            "distinct OracleRules collided on normalized prefix wire"
+                            "distinct EpistemicRuleTags collided on normalized prefix wire"
                         );
                     }
                     route_map.insert(key, [rule_idx, verb_dim]);

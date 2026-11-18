@@ -22,12 +22,9 @@ use portia_nursery::procedural_sql::{
     PrimaryKeyValue, ProceduralSqlWorld, ScenarioBranchNode, WarmFollowupKind,
     ScenarioBranchTree,
 };
-use portia_sql::parse_normalized_probe_command;
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -176,19 +173,7 @@ pub fn validate_rewritten_utterance(
     }
 
     let unfenced = strip_markdown_code_fence(trimmed).trim();
-    // Note: `GenericDialect` parses any punctuation-free English sentence starting with `"Show ..."`
-    // (e.g., `"show each cache control band once in ascending order"`) as `Statement::ShowVariable`
-    // with an arbitrary identifier list, whereas real `SHOW TABLES` / `DESCRIBE` probes are caught
-    // by `Statement::ShowTables` / `Statement::ShowColumns` and `parse_normalized_probe_command`.
-    let parsed_non_prose_sql = Parser::parse_sql(&GenericDialect {}, unfenced).is_ok_and(|stmts| {
-        !stmts.is_empty()
-            && stmts
-                .iter()
-                .any(|s| !matches!(s, sqlparser::ast::Statement::ShowVariable { .. }))
-    });
-    if parsed_non_prose_sql
-        || parse_normalized_probe_command(unfenced).is_ok_and(|cmd| cmd.is_some())
-    {
+    if portia_sql::is_sql_utterance(unfenced,portia_sql::SqlDialectKind::Sqlite) {
         bail!(
             "rewritten utterance is a raw SQL statement rather than a natural user message: {trimmed:?}"
         );
@@ -227,7 +212,7 @@ pub(super) fn validate_disclosure(
         }
     }
 
-    if let Some(secret) = protected_literals(world, node)
+    if let Some(secret) = protected_literals(world, node)?
         .into_iter()
         .find(|secret| contains_protected_literal(&low, secret))
     {
@@ -284,11 +269,11 @@ fn is_memory_task(node: &ScenarioBranchNode) -> bool {
     )
 }
 
-fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
+fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Vec<String>> {
     let entering = &node.transition.entering;
     let mut hidden = Vec::new();
-    let mut hide_row = |slot: PrimaryEntityRole| {
-        let row = &world.primary_rows[&slot];
+    let mut hide_row = |slot: PrimaryEntityRole| -> Result<()> {
+        let row = entering.db.primary_entity(slot).with_context(|| format!("node {} has no primary entity {slot:?}", node.node_id()))?;
         match &row.key {
             PrimaryKeyValue::Composite { k1, .. } => hidden.push(k1.clone()),
             PrimaryKeyValue::TextSlug(slug) => hidden.push(slug.clone()),
@@ -298,13 +283,14 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
         if is_memory_task(node) {
             hidden.push(row.handle.clone());
         }
+        Ok(())
     };
     match &node.task_kind {
         BranchTaskKind::CommitDml {
             op: DmlOperationKind::ReconcileDriftedParentFromChild,
             ..
         } => {
-            hide_row(world.drift_parent_role());
+            hide_row(world.drift_parent_role())?;
         }
         BranchTaskKind::CommitDml {
             op: DmlOperationKind::RetireVoidedZeroLeafLedger,
@@ -315,11 +301,13 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
         BranchTaskKind::ClarifyAsk(
             ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_),
         ) => {
-            hide_row(PrimaryEntityRole::TwinFirst);
-            hide_row(PrimaryEntityRole::TwinSecond);
+            hide_row(PrimaryEntityRole::TwinFirst)?;
+            hide_row(PrimaryEntityRole::TwinSecond)?;
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
-            hide_row(entering.memory.focused_referent.unwrap());
+            let entity = entering.focused_primary()
+                .with_context(|| format!("anaphoric node {} requires a live primary referent", node.node_id()))?;
+            hide_row(entity.role)?;
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
             if let Some(slot) = world
@@ -327,7 +315,7 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                 .iter()
                 .find_map(|(&role,row)| (Some(&row.key) == entering.memory.cleared_ledger_owner.as_ref()).then_some(role))
             {
-                hide_row(slot);
+                hide_row(slot)?;
             }
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
@@ -341,13 +329,13 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                     {
                         hidden.push(world.mid_void_id().to_string())
                     }
-                    _ => hide_row(PrimaryEntityRole::UnreferencedTarget),
+                    _ => hide_row(PrimaryEntityRole::UnreferencedTarget)?,
                 }
             }
         }
         _ => {}
     }
-    hidden
+    Ok(hidden)
 }
 
 /// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
@@ -725,7 +713,7 @@ pub fn diagnose_failed_scenario_packet(
         pkt.observed_status,
         pkt.reference_sql,
         pkt.abort_diagnostic,
-        pkt.failure_reasons,
+        pkt.failure,
         turns_txt
     );
 

@@ -12,12 +12,12 @@ pub use self::dynamic_schema::{
     dynamic_sqlite_scenario_json_schema, parse_dynamic_sqlite_scenario_json,
     synthesize_deterministic_dynamic_sqlite_scenario, validate_dynamic_sqlite_setup_sql,
 };
+pub(in crate::synth_user) use self::three_stance::{
+    deterministic_three_stance_fallback, sanitize_turn_zero_three_stances,
+};
 pub use self::three_stance::{
     parse_three_stance_candidates_json, sample_three_stance_batch_parallel,
     three_stance_output_json_schema,
-};
-pub(in crate::synth_user) use self::three_stance::{
-    deterministic_three_stance_fallback, sanitize_turn_zero_three_stances,
 };
 
 /// Stateful OpenAI-backed simulated-user coalgebra (`Cofree EnvResponseF`) maintaining per-episode
@@ -120,7 +120,7 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
         Ok(opening)
     }
 
-    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<String> {
+    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<SessionInterruptReply> {
         self.ask_round_cursor += 1;
 
         if self.history.is_empty() {
@@ -135,7 +135,16 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
             self.history.push(fallback_system);
         }
 
-        let (turn_instruction, enforced_decision) = self.build_ask_turn_instruction(ctx);
+        if let Some(decision) = ctx.write_decision(self.steward_decision_override.as_ref()) {
+            self.history
+                .push(ChatMessage::new("user", ctx.ask_question));
+            self.history.push(ChatMessage::new(
+                "assistant",
+                serde_json::to_string(&decision)?,
+            ));
+            return Ok(decision);
+        }
+        let turn_instruction = self.build_ask_turn_instruction(ctx);
         self.history
             .push(ChatMessage::new("user", turn_instruction));
 
@@ -152,9 +161,9 @@ impl<T: ChatCompletionTransport> SynthUserEnv for OpenAiChatSynthUserEnv<T> {
         if raw_reply.trim().is_empty() {
             bail!("OpenAiChatSynthUserEnv received empty [MODE: ASK] reply from transport");
         }
-        let reply = normalize_reply_for_enforced_decision(&raw_reply, enforced_decision);
+        let reply = raw_reply.trim().to_owned();
         self.history.push(ChatMessage::new("assistant", &reply));
-        Ok(reply)
+        Ok(SessionInterruptReply::ClarifyAnswer(reply))
     }
 
     fn followup_prompt(

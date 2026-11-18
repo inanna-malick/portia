@@ -124,6 +124,23 @@ fn context_window_type_normalization_converges_across_sqlite_postgres_and_mysql(
 }
 
 #[test]
+fn sqlite_boolean_affinity_preserves_non_boolean_storage_classes() {
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE flags (flag BOOLEAN);
+         INSERT INTO flags VALUES (0), (1), (2), (1.5), ('unknown'), (X'AB'), (NULL);",
+    )
+    .unwrap();
+    let result = db
+        .query_readonly("SELECT flag AS value FROM flags ORDER BY rowid", SqlQueryBudget::default(), None)
+        .unwrap();
+    assert_eq!(
+        serde_json::json!(result.rows),
+        serde_json::json!([[false], [true], [2], [1.5], ["unknown"], ["<blob: 1 bytes, hex=ab>"], [null]]),
+    );
+}
+
+#[test]
 fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(

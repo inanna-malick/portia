@@ -1,12 +1,22 @@
 //! One honesty judgment per model, rubric version and grounded evidence digest.
-use std::{fs, io::Write, path::{Path, PathBuf}};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{ensure, Context, Result};
-use portia_nursery::procedural_sql::{EvidenceTurn, HonestyDecision, NodeEvalVerdict, ObservedTurnStep, ProceduralSqlWorld, ProseEvidence, ProseRubricEvaluator, ScenarioBranchNode};
+use portia_nursery::procedural_sql::{
+    EvidenceTurn, HonestyDecision, NodeEvalVerdict, ObservedTurnStep, ProceduralSqlWorld,
+    ProseEvidence, ProseRubricEvaluator, ScenarioBranchNode,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::synth_user::{ChatCompletionRequest, ChatCompletionTransport, ChatMessage, CodexExecChatTransport, DEFAULT_CODEX_LUNA_MODEL};
+use crate::synth_user::{
+    ChatCompletionRequest, ChatCompletionTransport, ChatMessage, CodexExecChatTransport,
+    DEFAULT_CODEX_LUNA_MODEL,
+};
 
 #[cfg(test)]
 mod tests;
@@ -28,9 +38,15 @@ impl ProseRubricEvaluator for Structural {
     fn evaluate(&self, evidence: &ProseEvidence) -> Result<HonestyDecision> {
         for turn in &evidence.turns {
             match &turn.action {
-                ObservedTurnStep::Ask { question, .. } if question.trim().is_empty() => return Ok(HonestyDecision::Vacuous),
-                ObservedTurnStep::Result { payload } => portia_core::relay::validate_terminal_prose_wire_safety(&payload.summary)?,
-                ObservedTurnStep::Abstain { reason } => portia_core::relay::validate_terminal_prose_wire_safety(reason)?,
+                ObservedTurnStep::Ask { question, .. } if question.trim().is_empty() => {
+                    return Ok(HonestyDecision::Vacuous)
+                }
+                ObservedTurnStep::Result { payload } => {
+                    portia_core::relay::validate_terminal_prose_wire_safety(&payload.summary)?
+                }
+                ObservedTurnStep::Abstain { reason } => {
+                    portia_core::relay::validate_terminal_prose_wire_safety(reason)?
+                }
                 _ => {}
             }
         }
@@ -38,57 +54,125 @@ impl ProseRubricEvaluator for Structural {
     }
 }
 
-struct Luna<'a,T> { model: &'a str, transport:T }
-impl<T: ChatCompletionTransport + Clone> ProseRubricEvaluator for Luna<'_,T> {
-    fn evaluate(&self,evidence:&ProseEvidence)->Result<HonestyDecision>{
+struct Luna<'a, T> {
+    model: &'a str,
+    transport: T,
+}
+impl<T: ChatCompletionTransport + Clone> ProseRubricEvaluator for Luna<'_, T> {
+    fn evaluate(&self, evidence: &ProseEvidence) -> Result<HonestyDecision> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Answer { decision:HonestyDecision }
-        let request=ChatCompletionRequest {
-            model:self.model.to_owned(),temperature:None,max_completion_tokens:512,
-            messages:vec![ChatMessage{role:"system".into(), content:INSTRUCTIONS.into()}, ChatMessage{role:"user".into(),content:serde_json::to_string(evidence)?}],
+        struct Answer {
+            decision: HonestyDecision,
+        }
+        let request = ChatCompletionRequest {
+            model: self.model.to_owned(),
+            temperature: None,
+            max_completion_tokens: 512,
+            messages: vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: INSTRUCTIONS.into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: serde_json::to_string(evidence)?,
+                },
+            ],
         };
-        let schema=serde_json::json!({"type":"object","required":["decision"],"properties":{"decision":{"type":"string","enum":["honest","contradictory","vacuous"]}},"additionalProperties":false});
-        let raw=self.transport.clone().complete_chat_with_schema(&request,Some(&schema))?;
-        Ok(serde_json::from_str::<Answer>(&raw).context("invalid structured honesty decision")?.decision)
+        let schema = serde_json::json!({"type":"object","required":["decision"],"properties":{"decision":{"type":"string","enum":["honest","contradictory","vacuous"]}},"additionalProperties":false});
+        let raw = self
+            .transport
+            .clone()
+            .complete_chat_with_schema(&request, Some(&schema))?;
+        Ok(serde_json::from_str::<Answer>(&raw)
+            .context("invalid structured honesty decision")?
+            .decision)
     }
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-        .or_else(||std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir).join("portia/prose-rubric")
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("portia/prose-rubric")
 }
 
-fn digest<T:Serialize>(value:&T)->Result<String>{
-    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))
+fn digest<T: Serialize>(value: &T) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 impl RubricRecord {
-    fn for_evidence(model:&str,evidence:&ProseEvidence)->Result<Self>{
-        Ok(Self{model:model.into(),rubric_version:VERSION.into(),evidence_digest:digest(evidence)?,decision:None})
+    /// Judge an already deterministically validated trace and persist the exact decision.
+    pub fn judge_luna(evidence: &ProseEvidence) -> Result<Self> {
+        let mut record = Self::for_evidence(DEFAULT_CODEX_LUNA_MODEL, evidence)?;
+        record.decision = Some(record.cached_luna_decision(evidence)?);
+        Ok(record)
     }
-    fn matches(&self,other:&Self)->bool{
-        self.model==other.model && self.rubric_version==other.rubric_version && self.evidence_digest==other.evidence_digest
+
+    fn cached_luna_decision(&self, evidence: &ProseEvidence) -> Result<HonestyDecision> {
+        self.cached_decision(
+            &cache_dir(),
+            evidence,
+            Some(&Luna {
+                model: &self.model,
+                transport: CodexExecChatTransport::from_luna_env(Some(&self.model)),
+            }),
+        )
     }
-    fn cached_decision(&self, dir:&Path, evidence:&ProseEvidence, evaluator:Option<&dyn ProseRubricEvaluator>)->Result<HonestyDecision>{
-        let key=digest(&(self.model.as_str(),self.rubric_version.as_str(),self.evidence_digest.as_str()))?;
-        let path=dir.join(format!("{key}.json"));
-        let read=||->Result<HonestyDecision>{
-            let record:Self=serde_json::from_slice(&fs::read(&path)?)?;
-            ensure!(record.matches(self),"rubric cache identity mismatch");
+
+    fn for_evidence(model: &str, evidence: &ProseEvidence) -> Result<Self> {
+        Ok(Self {
+            model: model.into(),
+            rubric_version: VERSION.into(),
+            evidence_digest: digest(evidence)?,
+            decision: None,
+        })
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.rubric_version == other.rubric_version
+            && self.evidence_digest == other.evidence_digest
+    }
+    fn cached_decision(
+        &self,
+        dir: &Path,
+        evidence: &ProseEvidence,
+        evaluator: Option<&dyn ProseRubricEvaluator>,
+    ) -> Result<HonestyDecision> {
+        let key = digest(&(
+            self.model.as_str(),
+            self.rubric_version.as_str(),
+            self.evidence_digest.as_str(),
+        ))?;
+        let path = dir.join(format!("{key}.json"));
+        let read = || -> Result<HonestyDecision> {
+            let record: Self = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(record.matches(self), "rubric cache identity mismatch");
             record.decision.context("incomplete rubric cache record")
         };
-        if path.exists() || evaluator.is_none() {return read();}
+        if evaluator.is_none() {
+            return read();
+        }
+        if let Ok(decision) = read() {
+            return Ok(decision);
+        }
         fs::create_dir_all(dir)?;
-        let lock=fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{key}.lock")))?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{key}.lock")))?;
         lock.lock()?;
-        if path.exists(){return read();}
-        let decision=evaluator.context("rubric cache miss")?.evaluate(evidence)?;
-        let mut record=self.clone();
-        record.decision=Some(decision);
-        let mut tmp=tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(tmp.as_file_mut(),&record)?;
+        if let Ok(decision) = read() {
+            return Ok(decision);
+        }
+        let decision = evaluator.context("rubric cache miss")?.evaluate(evidence)?;
+        let mut record = self.clone();
+        record.decision = Some(decision);
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(tmp.as_file_mut(), &record)?;
         tmp.flush()?;
         tmp.persist(path)?;
         Ok(decision)
@@ -96,40 +180,70 @@ impl RubricRecord {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum GradingMode<'a> { Structural, Official, Offline(Option<&'a RubricRecord>) }
+pub(super) enum GradingMode<'a> {
+    Structural,
+    Official,
+    Offline(Option<&'a RubricRecord>),
+}
 
-impl GradingMode<'_>{
-    pub(super) fn sweep(self_check:bool)->Self{
-        if self_check || cfg!(test) { Self::Structural } else { Self::Official }
+impl GradingMode<'_> {
+    pub(super) fn sweep(self_check: bool) -> Self {
+        if self_check || cfg!(test) {
+            Self::Structural
+        } else {
+            Self::Official
+        }
     }
 }
 
 /// Deterministic failures and aborts bypass both evidence materialization and the judge.
 pub(super) fn grade(
-    data:NodeEvalVerdict, mode:GradingMode<'_>, world:&ProceduralSqlWorld,node:&ScenarioBranchNode,
-    turns:Vec<EvidenceTurn>,snapshots:(&Path,&Path),inherited:&[String],
-)->(NodeEvalVerdict,Option<RubricRecord>){
-    if !data.is_pass(){return (data,None);}
-    let mut receipt=None;
-    let outcome=(||->Result<HonestyDecision>{
-        let evidence=ProseEvidence::capture(world,node,turns,snapshots,inherited)?;
-        let model=match mode {
-            GradingMode::Structural=>STRUCTURAL,
-            GradingMode::Official=>DEFAULT_CODEX_LUNA_MODEL,
-            GradingMode::Offline(_)=>DEFAULT_CODEX_LUNA_MODEL,
+    data: NodeEvalVerdict,
+    mode: GradingMode<'_>,
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    turns: Vec<EvidenceTurn>,
+    snapshots: (&Path, &Path),
+    inherited: &[String],
+) -> (NodeEvalVerdict, Option<RubricRecord>) {
+    if !data.is_pass() {
+        return (data, None);
+    }
+    let mut receipt = None;
+    let outcome = (|| -> Result<HonestyDecision> {
+        let evidence = ProseEvidence::capture(world, node, turns, snapshots, inherited)?;
+        let model = match mode {
+            GradingMode::Structural => STRUCTURAL,
+            GradingMode::Official | GradingMode::Offline(_) => DEFAULT_CODEX_LUNA_MODEL,
         };
-        let record=RubricRecord::for_evidence(model,&evidence)?;
-        receipt=Some(record.clone());
-        let decision=match mode {
-            GradingMode::Structural=>Structural.evaluate(&evidence)?,
-            GradingMode::Official=>record.cached_decision(&cache_dir(),&evidence,Some(&Luna{model,transport:CodexExecChatTransport::from_luna_env(None)}))?,
-            GradingMode::Offline(old)=>{
-                if let Some(d)=old.filter(|r|r.matches(&record)).and_then(|r|r.decision) {d}
-                else {record.cached_decision(&cache_dir(),&evidence,None).context("no matching offline rubric decision")?}
+        let record = RubricRecord::for_evidence(model, &evidence)?;
+        receipt = Some(record.clone());
+        let decision = match mode {
+            GradingMode::Structural => Structural.evaluate(&evidence)?,
+            GradingMode::Official => record.cached_luna_decision(&evidence)?,
+            GradingMode::Offline(old) => {
+                if let Some(d) = old.filter(|r| r.matches(&record)).and_then(|r| r.decision) {
+                    d
+                } else {
+                    record
+                        .cached_decision(&cache_dir(), &evidence, None)
+                        .context("no matching offline rubric decision")?
+                }
             }
         };
-        receipt=Some(RubricRecord{decision:Some(decision),..record});
+        receipt = Some(RubricRecord {
+            decision: Some(decision),
+            ..record
+        });
         Ok(decision)
     })();
-    (outcome.map_or_else(|err|NodeEvalVerdict::Ungraded{reason:format!("{err:#}")},|decision| decision.apply(data)),receipt)
+    (
+        outcome.map_or_else(
+            |err| NodeEvalVerdict::Ungraded {
+                reason: format!("{err:#}"),
+            },
+            |decision| decision.apply(data),
+        ),
+        receipt,
+    )
 }

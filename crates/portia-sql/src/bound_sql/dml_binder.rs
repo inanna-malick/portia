@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use portia_core::TableSchema;
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, Insert, TableFactor,
+    Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, Insert, SelectItem, TableFactor,
     TableWithJoins,
 };
 
@@ -15,7 +15,7 @@ use crate::TableName;
 use super::expr_binder::{
     ast_object_name_leaf_ident, ensure_ident_not_unquoted_reserved,
     ensure_object_name_not_unquoted_reserved, find_table_schema, normalize_column_ident,
-    normalize_schema_column_name, schema_has_column_ident, ScopeEnv,
+    normalize_schema_column_name, schema_has_column_ident, BoundRelationCols, ScopeEnv,
 };
 use super::query_binder::{QueryBinder, QueryScopeAcc};
 use super::{
@@ -106,6 +106,53 @@ fn validate_set_target_qualifier(
     Ok(())
 }
 
+/// RETURNING expressions see the DML target, including its alias. Unqualified
+/// wildcards expand the target only, even for UPDATE FROM / DELETE USING.
+fn bind_returning<'a>(
+    binder: &mut QueryBinder<'a>,
+    returning: Option<&[SelectItem]>,
+    target: &TableName,
+    env: ScopeEnv<'a, '_>,
+    acc: &mut QueryScopeAcc,
+) -> Result<(), SqlBindError> {
+    for item in returning.unwrap_or_default() {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                let columns = binder.schemas.is_some().then_some((env.outer_scope, None));
+                binder.bind_expr(expr, "RETURNING", columns, env, acc)?;
+            }
+            SelectItem::Wildcard(_) => {
+                acc.column_refs.insert((target.clone(), None));
+            }
+            SelectItem::QualifiedWildcard(name, _) => {
+                let qualifier = TableName::from_object_name_leaf(name, binder.dialect);
+                if binder.schemas.is_some() {
+                    let (_, rel) = env
+                        .outer_scope
+                        .iter()
+                        .find(|(key, _)| key == &qualifier)
+                        .ok_or_else(|| {
+                            SqlBindError::Schema(format!(
+                                "Unknown RETURNING qualifier `{qualifier}`"
+                            ))
+                        })?;
+                    if let Some(schema) = rel.physical_schema() {
+                        acc.column_refs.insert((
+                            TableName::for_dialect(&schema.table_name, binder.dialect),
+                            None,
+                        ));
+                    } else {
+                        for (_, origins) in rel.output_origins(binder.dialect) {
+                            acc.column_refs.extend(origins);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_insert_ast(
     ins: &Insert,
     dialect: SqlDialectKind,
@@ -116,12 +163,15 @@ pub(super) fn bind_insert_ast(
     let target_tbl = TableName::from_object_name_leaf(&ins.table_name, dialect);
 
     let mut expected_arity = (!ins.columns.is_empty()).then_some(ins.columns.len());
+    let mut acc = QueryScopeAcc::default();
+    let mut target_schema = None;
     if let Some(sc_list) = schemas {
         let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) else {
             return Err(SqlBindError::Schema(format!(
                 "Unknown table `{target_tbl}` in INSERT INTO"
             )));
         };
+        target_schema = Some(target_sc);
         let mut seen_insert_cols = BTreeSet::new();
         for col_ident in &ins.columns {
             ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
@@ -135,6 +185,14 @@ pub(super) fn bind_insert_ast(
         }
         if ins.columns.is_empty() && !target_sc.columns.is_empty() {
             expected_arity = Some(target_sc.columns.len());
+            if ins.source.is_some() {
+                acc.column_refs.extend(target_sc.columns.iter().map(|col| {
+                    (
+                        target_tbl.clone(),
+                        Some(normalize_schema_column_name(&col.name, dialect)),
+                    )
+                }));
+            }
         }
     }
 
@@ -143,24 +201,25 @@ pub(super) fn bind_insert_ast(
         .iter()
         .map(|col| normalize_column_ident(col, dialect))
         .collect();
-    let mut column_refs: BTreeSet<_> = explicit_columns
-        .iter()
-        .map(|col| (target_tbl.clone(), Some(col.clone())))
-        .collect();
-    let mut referenced_tables = BTreeSet::from([target_tbl.clone()]);
+    acc.column_refs.extend(
+        explicit_columns
+            .iter()
+            .map(|col| (target_tbl.clone(), Some(col.clone()))),
+    );
+    acc.direct_tables.insert(target_tbl.clone());
+    let mut binder = QueryBinder::new(dialect, schemas);
+    let ctes = binder.bind_ctes(
+        with,
+        ScopeEnv {
+            ctes: &BTreeMap::new(),
+            outer_scope: &[],
+        },
+    )?;
     if let Some(source) = &ins.source {
-        let mut binder = QueryBinder::new(dialect, schemas);
-        let empty_ctes = binder.bind_ctes(
-            with,
-            ScopeEnv {
-                ctes: &BTreeMap::new(),
-                outer_scope: &[],
-            },
-        )?;
         let (src_acc, (_, src_arity)) = binder.bind_query_scoped_with_proj(
             source,
             ScopeEnv {
-                ctes: &empty_ctes,
+                ctes: &ctes,
                 outer_scope: &[],
             },
         )?;
@@ -171,10 +230,30 @@ pub(super) fn bind_insert_ast(
                 )));
             }
         }
-        let source = binder.finish_transitive(src_acc);
-        column_refs.extend(source.column_refs);
-        referenced_tables.extend(source.referenced_tables);
+        acc.merge(src_acc);
     }
+    let target_alias = ins.table_alias.as_ref().map_or_else(
+        || target_tbl.clone(),
+        |id| TableName::from_ast_ident(id, dialect),
+    );
+    let scope = [(
+        target_alias,
+        target_schema.map_or(
+            BoundRelationCols::OpaqueDerived,
+            BoundRelationCols::Physical,
+        ),
+    )];
+    bind_returning(
+        &mut binder,
+        ins.returning.as_deref(),
+        &target_tbl,
+        ScopeEnv {
+            ctes: &ctes,
+            outer_scope: &scope,
+        },
+        &mut acc,
+    )?;
+    let bound = binder.finish_transitive(acc);
 
     Ok(BoundWriteStatement {
         target,
@@ -184,9 +263,9 @@ pub(super) fn bind_insert_ast(
             explicit_columns,
             has_destructive_conflict_clause: insert_has_destructive_conflict_clause(ins),
         }),
-        column_refs,
+        column_refs: bound.column_refs,
         scope_probe: WriteScopeProbe::InsertNoPrecheck,
-        referenced_tables,
+        referenced_tables: bound.referenced_tables,
     })
 }
 
@@ -195,10 +274,11 @@ pub(super) fn bind_update_ast(
     assignments: &[Assignment],
     from: Option<&TableWithJoins>,
     selection: Option<&Expr>,
-    dialect: SqlDialectKind,
-    schemas: Option<&[TableSchema]>,
+    returning: Option<&[SelectItem]>,
+    mut binder: QueryBinder<'_>,
     with: Option<&sqlparser::ast::With>,
 ) -> Result<BoundWriteStatement, SqlBindError> {
+    let dialect = binder.dialect;
     let target = extract_dml_target_from_table_factor(&table.relation, dialect)?
         .ok_or_else(|| SqlBindError::InvalidDmlTarget("missing UPDATE target table".to_string()))?;
 
@@ -215,7 +295,6 @@ pub(super) fn bind_update_ast(
         }
     };
 
-    let mut binder = QueryBinder::new(dialect, schemas);
     let empty_ctes = binder.bind_ctes(
         with,
         ScopeEnv {
@@ -319,6 +398,7 @@ pub(super) fn bind_update_ast(
         }
     }
 
+    bind_returning(&mut binder, returning, &target_tbl, upd_env, &mut acc)?;
     let bound = binder.finish_transitive(acc);
     Ok(BoundWriteStatement {
         target,
@@ -404,6 +484,16 @@ pub(super) fn bind_delete_ast(
         binder.bind_expr(sel, "WHERE", check_cols, del_env, &mut acc)?;
     }
 
+    bind_returning(
+        &mut binder,
+        del.returning.as_deref(),
+        &TableName::for_dialect(&target.table, dialect),
+        ScopeEnv {
+            ctes: &empty_ctes,
+            outer_scope: &in_scope,
+        },
+        &mut acc,
+    )?;
     let bound = binder.finish_transitive(acc);
     Ok(BoundWriteStatement {
         target,

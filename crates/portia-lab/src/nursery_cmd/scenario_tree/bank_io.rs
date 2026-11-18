@@ -326,6 +326,14 @@ pub fn load_scenario_bank_json(path: &Path) -> Result<NurseryScenarioBankJson> {
             tree.world.spec.partition,
             bank.partition
         );
+        for node in &tree.nodes {
+            use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
+            if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) {
+                ensure!(node.transition.entering.focused_primary().is_some(),
+                    "tree {} anaphoric node {} in {path:?} requires a live primary referent",
+                    tree.tree_id, node.node_id());
+            }
+        }
     }
     Ok(bank)
 }

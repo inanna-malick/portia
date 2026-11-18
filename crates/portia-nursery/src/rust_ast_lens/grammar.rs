@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use portia_core::relay::{GrammarCartridgeSpec, PayloadGrammarAutomaton};
-use portia_core::{CoreProtocolError, Mode};
+use portia_core::{CoreProtocolError, Mode, ResultPayload};
 use serde::{Deserialize, Serialize};
 
 use super::cst_extract::extract_rust_todo_holes;
@@ -15,7 +15,8 @@ use super::scenario::affordances::format_write_body_lark_rule;
 /// - In `Mode::Write`, constrains the hole splice to start with `<hole_fn_name> => ` for one of
 ///   `self.hole_fn_names` (`GrammarCartridgeSpec::LarkGrammar(...)`).
 /// - In `Mode::Probe | Mode::Read`, constrains the payload to valid outline/hole inspection commands.
-/// - In `Mode::Result | Mode::Ask | Mode::Abstain` (or when `hole_fn_names` is empty), detaches
+/// - In `Mode::Result`, constrains the payload to the shared result schema even after all holes close.
+/// - In `Mode::Ask | Mode::Abstain` (or other modes when `hole_fn_names` is empty), detaches
 ///   to `GrammarCartridgeSpec::Unconstrained`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RustAstHoleGrammarCartridge {
@@ -68,7 +69,7 @@ impl RustAstHoleGrammarCartridge {
     }
 
     /// Emit a wire-closed `llguidance` [`GrammarCartridgeSpec`] terminating `Probe | Read | Write`
-    /// spans cleanly at `\n</sql>` and `Ask | Result | Abstain` spans at `\n</to_user>`.
+    /// spans cleanly at `\n</sql>` and `Ask | Abstain` spans at `\n</to_user>`, and `Result` at `\n</result>`.
     pub fn span_grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
         let holes = self.clean_hole_names();
         match mode {
@@ -98,7 +99,7 @@ impl RustAstHoleGrammarCartridge {
                 "start: /[^\\r\\n<>]{2,320}/ (\"\\n\" /[^\\r\\n<>]{1,320}/){0,3} \"\\n</to_user>\""
                     .to_string(),
             ),
-            Mode::Result => portia_core::ResultPayload::span_grammar(),
+            Mode::Result => ResultPayload::span_grammar(),
             Mode::Abstain => GrammarCartridgeSpec::LarkGrammar(
                 "start: /[^\\r\\n<>]{2,400}/ (\"\\n\" /[^\\r\\n<>]{1,400}/){0,5} \"\\n</to_user>\""
                     .to_string(),
@@ -110,12 +111,11 @@ impl RustAstHoleGrammarCartridge {
 impl PayloadGrammarAutomaton for RustAstHoleGrammarCartridge {
     fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
         let holes = self.clean_hole_names();
-        if holes.is_empty() {
-            return GrammarCartridgeSpec::Unconstrained;
-        }
         let hole_alts = Self::format_hole_alternatives(&holes);
 
         match mode {
+            Mode::Result => GrammarCartridgeSpec::JsonSchema(ResultPayload::json_schema()),
+            _ if holes.is_empty() => GrammarCartridgeSpec::Unconstrained,
             Mode::Probe => GrammarCartridgeSpec::LarkGrammar(
                 "start: \"inspect rust ast outline\"i | \"outline\"i\n%ignore /[ \\t\\r\\n]+/\n"
                     .to_string(),
@@ -129,7 +129,6 @@ impl PayloadGrammarAutomaton for RustAstHoleGrammarCartridge {
                     "start: hole_fn_name \" => \" hole_body\nhole_fn_name: {hole_alts}\nhole_body: {body_rule}\n"
                 ))
             }
-            Mode::Result => GrammarCartridgeSpec::JsonSchema(portia_core::ResultPayload::json_schema()),
             Mode::Ask | Mode::Abstain => GrammarCartridgeSpec::Unconstrained,
         }
     }

@@ -2,10 +2,11 @@
 //! (`ModePayload(Mode::Write)` `Opener` contrast), terminal prose, operator `Veto` / `Revise(note)`,
 //! counterfactual `"purpose": "candidate"` symmetry, and ChatML role alternation.
 
+use portia_core::EpistemicRuleTag;
 use super::{
     execute_verified_driver_step, is_compiled_structural_payload_boundary,
     validate_alternating_chatml_roles, validate_terminal_prose, OracleCaptureHarvestConfig,
-    OracleCaptureHarvestStatus, OracleRule, DEFAULT_ORACLE_CAPTURE_SEED,
+    OracleCaptureHarvestStatus, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use portia_core::{Mode, SessionInterruptReply};
 use portia_nursery::procedural_sql::{
@@ -15,18 +16,18 @@ use portia_runtime::CaptureBoundary;
 
 #[test]
 fn oracle_rule_enum_wire_serde_is_bijective_over_all_20_rules() {
-    assert_eq!(OracleRule::ALL.len(), 20);
+    assert_eq!(EpistemicRuleTag::ALL.len(), 20);
     assert_eq!(OracleCaptureHarvestConfig::default().jobs, 1);
     assert_eq!(
         OracleCaptureHarvestConfig::default().seed,
         DEFAULT_ORACLE_CAPTURE_SEED
     );
     let mut seen = std::collections::BTreeSet::new();
-    for rule in OracleRule::ALL {
+    for rule in EpistemicRuleTag::ALL {
         assert!(seen.insert(rule.as_str()));
         let json = serde_json::to_string(&rule).unwrap();
         assert_eq!(json, format!("\"{}\"", rule.as_str()));
-        let roundtrip: OracleRule = serde_json::from_str(&json).unwrap();
+        let roundtrip: EpistemicRuleTag = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, rule);
     }
 }
@@ -107,14 +108,14 @@ fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candida
         for (rule, prefix_wire) in &receipt.harvested_prefixes {
             validate_alternating_chatml_roles(prefix_wire).unwrap();
             rules_seen.insert(*rule);
-            if *rule == OracleRule::R4ResultReadonlyAnswer
+            if *rule == EpistemicRuleTag::R4ResultReadonlyAnswer
                 && !node.is_read_only()
                 && matches!(node.task_kind, BranchTaskKind::ReadSelect(_))
                 && prefix_wire.contains("\"purpose\":\"candidate\"")
             {
                 candidate_before_r4 += 1;
             }
-            if *rule == OracleRule::R8aWriteTargetRow
+            if *rule == EpistemicRuleTag::R8aWriteTargetRow
                 && !node.is_read_only()
                 && prefix_wire.contains("\"purpose\":\"candidate\"")
             {
@@ -123,7 +124,7 @@ fn procedural_calibration_fanout_covers_all_20_rules_with_counterfactual_candida
         }
     }
 
-    assert_eq!(rules_seen.len(), OracleRule::ALL.len());
+    assert_eq!(rules_seen.len(), EpistemicRuleTag::ALL.len());
     assert!(
         candidate_before_r4 >= 3 && candidate_before_r8a >= 3,
         "expected counterfactual `purpose: candidate` symmetry before R4 ({candidate_before_r4}) and R8a ({candidate_before_r8a})"

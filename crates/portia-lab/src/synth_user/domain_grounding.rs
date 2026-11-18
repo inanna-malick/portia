@@ -122,23 +122,3 @@ pub(in crate::synth_user) fn format_rust_affordance_agenda(
     }
     lines.join("\n")
 }
-
-pub(in crate::synth_user) fn normalize_reply_for_enforced_decision(
-    raw_reply: &str,
-    enforced: Option<WriteConfirmReply>,
-) -> String {
-    let trimmed = raw_reply.trim();
-    let Some(expected_decision) = enforced else {
-        return trimmed.to_string();
-    };
-    if let Ok(parsed) = WriteConfirmReply::parse(trimmed) {
-        if std::mem::discriminant(&parsed) == std::mem::discriminant(&expected_decision) {
-            return trimmed.to_string();
-        }
-    }
-    match expected_decision {
-        WriteConfirmReply::Approve => format!("ALLOW — {trimmed}"),
-        WriteConfirmReply::Veto => format!("DENY — {trimmed}"),
-        WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
-    }
-}

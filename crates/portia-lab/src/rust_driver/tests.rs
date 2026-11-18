@@ -89,7 +89,7 @@ fn treesitter_rust_syn_and_live_rust_ast_daily_driver_with_rustc_verification() 
 
     let result_obs = drv.execute_turn(
         Mode::Result,
-        "{\"status\": \"ALL_HOLES_SPLICED_AND_RUSTC_VERIFIED\"}",
+        r#"{"rows":[],"summary":"Spliced all holes."}"#,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(

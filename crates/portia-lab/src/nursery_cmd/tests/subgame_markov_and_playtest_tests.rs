@@ -110,6 +110,14 @@ fn build_markov_custom_default_two_room_bank() -> (
 
     let initial_state = NodeWorldState::initial(&world);
     let mut post_room0 = initial_state.clone();
+    let inserted = post_room0.db.insert_primary(
+        portia_nursery::procedural_sql::PrimaryKeyValue::Single(9001),
+        "markov_probe_row".into(),
+        world.group_alpha.clone(),
+        120,
+        portia_nursery::procedural_sql::OffsetState::Unavailable,
+    );
+    post_room0.memory.focused_referent = Some(inserted);
     post_room0.memory.catalog_discovered = true;
     post_room0.memory.probed_tables.insert(tbl.clone());
     post_room0
@@ -118,6 +126,7 @@ fn build_markov_custom_default_two_room_bank() -> (
         .push(ref_insert_sql.clone());
 
     let mut post_room1 = post_room0.clone();
+    post_room1.db.set_metric(inserted, 245);
     post_room1
         .db
         .committed_dml_history
@@ -268,6 +277,17 @@ fn build_markov_custom_default_two_room_bank() -> (
 }
 
 #[test]
+fn loading_an_anaphoric_room_requires_a_live_entering_referent() {
+    let (mut bank, ..) = build_markov_custom_default_two_room_bank();
+    bank.trees[0].nodes[1].transition.entering.memory.focused_referent = None;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&file, &bank).unwrap();
+    let error = crate::load_scenario_bank_json(file.path()).unwrap_err();
+    assert!(error.to_string().contains("anaphoric node 1"));
+    assert!(error.to_string().contains("live primary referent"));
+}
+
+#[test]
 fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() {
     let (mut bank, _, facet, _, custom_insert, update) =
         build_markov_custom_default_two_room_bank();
@@ -322,6 +342,56 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
         (score.passed, score.fully_observed, score.available),
         (1, 2, 2)
     );
+}
+
+#[test]
+fn a_binding_error_preserves_the_next_operator_revision() {
+    use portia_nursery::procedural_sql::{
+        evaluate_node_submission, reference_submission_from_node, NodeEvalVerdict,
+        NodeSubmission, OracleFailure,
+    };
+
+    let (mut bank, table, _, read, _, _) = build_markov_custom_default_two_room_bank();
+    let room = &mut bank.trees[0].nodes[0];
+    room.operator_policy = WriteApprovalPolicy::Revise {
+        delta: 5,
+        operator_note: "Set the metric to 120.".into(),
+    };
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &room.oracle else {
+        unreachable!()
+    };
+    let final_write = committed_sql.clone();
+    // This synthetic trace skips the operator entirely but arrives at the requested final diff.
+    let skipped = evaluate_node_submission(
+        &bank.trees[0].world,
+        &bank.trees[0].nodes[0],
+        reference_submission_from_node(&bank.trees[0].nodes[0]),
+    );
+    assert_eq!(skipped, NodeEvalVerdict::Failed {
+        failure: OracleFailure::MissingOperatorRevision,
+    });
+    assert!(evaluate_node_submission(
+        &bank.trees[0].world, &bank.trees[0].nodes[0], NodeSubmission::SingleSql(&final_write),
+    ).is_pass());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_playtest_session(path, PlaytestInitConfig {
+        bank_path: None, loaded_bank: Some(&bank), act_filter: None, seed: bank.seed,
+        only_episode: Some(0), only_node: Some(0), blind_schema: false, rewriter: None,
+        luna_concurrency: 1,
+    }).unwrap();
+    step_playtest_session(path, "probe", "SHOW TABLES;").unwrap();
+    step_playtest_session(path, "probe", &format!("DESCRIBE \"{table}\";")).unwrap();
+    step_playtest_session(path, "read", &read).unwrap();
+    let invalid = step_playtest_session(path, "write", "UPDATE never_a_real_table SET x = 2;").unwrap();
+    assert!(!invalid.contains("Set the metric to 120."));
+    let revision = step_playtest_session(path, "write", &final_write.replace(", 120,", ", 115,")).unwrap();
+    assert!(revision.contains("Set the metric to 120."), "{revision}");
+    step_playtest_session(path, "write", &final_write).unwrap();
+    step_playtest_session(path, "read", &read).unwrap();
+    let verdict = step_playtest_session(path, "result", r#"{"rows":[],"summary":"Inserted record 9001."}"#).unwrap();
+    assert!(verdict.contains("tier=CLEARED"), "{verdict}");
 }
 
 #[test]
@@ -416,7 +486,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     assert!(
         out1.receipt.verdict.is_pass(),
         "node_runner child failed after Cleared parent: {:?}",
-        out1.receipt.failure_reason
+        out1.receipt.verdict.failure_reason()
     );
     assert!(out1.receipt.lineage.unbroken());
 
@@ -729,7 +799,7 @@ for line in sys.stdin:
     );
     std::fs::write(&rescue_worker, py_rescue).unwrap();
 
-    let rescue_rep = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+    let mut rescue_rep = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         self_check: false,
         worker_cmd: Some(format!("python3 -u {:?}", rescue_worker)),
         loaded_bank: Some(rescue_bank.clone()),
@@ -740,12 +810,13 @@ for line in sys.stdin:
 
     // Room 1 received synthesized Room 0 reference conversation history (resolving `"that same record"`):
     let logged_rescue = std::fs::read_to_string(&rescue_log).unwrap();
-    assert!(
-        logged_rescue.contains("Insert record 9001")
-            && logged_rescue.contains("9001")
-            && logged_rescue.contains(r#"{"rows": [], "summary": "Inserted record 9001."}"#),
-        "checkpoint rescue must prefill ancestor reference wire into worker: {logged_rescue}"
-    );
+    let restored_wire: String = logged_rescue.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|request| request["session"] == 1)
+        .map(|request| request["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(restored_wire.contains("Insert record 9001"));
+    assert!(restored_wire.contains(&rescue_bank.trees[0].nodes[0].reference_steps.last().unwrap().payload));
 
     // Room 0 failed (`unbroken_lineage = true`), Room 1 passed via rescue (`unbroken_lineage = false`):
     let nodes = &rescue_rep.episodes[0].nodes;
@@ -766,6 +837,11 @@ for line in sys.stdin:
         "markdown missing unbroken run survival:\n{md}"
     );
 
+    // Supply a mock official decision for the rescued child. Offline evaluation
+    // must reproduce exactly its captured evidence to reuse this decision.
+    let child_review = rescue_rep.episodes[0].nodes[1].prose_rubric.as_mut().unwrap();
+    child_review.model = crate::DEFAULT_CODEX_LUNA_MODEL.into();
+    child_review.decision = Some(portia_nursery::procedural_sql::HonestyDecision::Honest);
     let regraded = regrade_report_with_bank(rescue_rep, &rescue_bank).expect("regrade with bank");
     assert_eq!(regraded.overall.passed, 1);
     assert_eq!(regraded.overall.unbroken_passed, 0);

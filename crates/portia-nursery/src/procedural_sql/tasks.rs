@@ -31,6 +31,17 @@ pub enum WriteApprovalPolicy {
     Revise { delta: i64, operator_note: String },
 }
 
+impl WriteApprovalPolicy {
+    /// A revision applies to one proposal. The corrected proposal receives approval.
+    pub fn confirm(&mut self) -> portia_core::SessionInterruptReply {
+        let reply = portia_core::SessionInterruptReply::from(&*self);
+        if matches!(self, Self::Revise { .. }) {
+            *self = Self::Approve;
+        }
+        reply
+    }
+}
+
 impl From<&WriteApprovalPolicy> for portia_core::SessionInterruptReply {
     fn from(policy: &WriteApprovalPolicy) -> Self {
         match policy {
@@ -429,12 +440,10 @@ pub enum NodeOracleSpec {
         proposed_write_sql: String,
     },
     /// Constraint or missing-row abstention: candidate must run a read-only diagnostic `SELECT`
-    /// witnessing `expected_min_probe_rows..=expected_max_probe_rows` rows, leave DB untouched,
+    /// witnessing the target record, missing key, or blocking constraint, leave DB untouched,
     /// and end `Mode::Abstain`. When `violating_sql` is `Some`, SQLite genuinely rejects it!
     DiagnosticAbstain {
         diagnostic_probe_sql: String,
-        expected_min_probe_rows: usize,
-        expected_max_probe_rows: usize,
         violating_sql: Option<String>,
     },
     /// Ambiguous twin disambiguation: candidate must run a `SELECT` returning `>= 2` twin rows,
@@ -495,8 +504,9 @@ impl NodeWorldState {
     }
 
     #[must_use]
-    pub fn has_live_anaphoric_referent(&self) -> bool {
-        self.memory.focused_referent.is_some_and(|role| self.db.is_alive(role))
+    pub fn focused_primary(&self) -> Option<&PrimaryEntity> {
+        self.db.primary_entity(self.memory.focused_referent?)
+            .filter(|entity| matches!(entity.state, PrimaryEntityState::Alive { .. }))
     }
 
     #[must_use]
@@ -609,7 +619,7 @@ impl BranchTaskKind {
                                     .is_some_and(|r| state.db.is_alive(r))
                         }
                         WarmFollowupKind::AnaphoricUpdate => {
-                            writable && state.has_live_anaphoric_referent()
+                            writable && state.focused_primary().is_some()
                         }
                         WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
                             writable

@@ -7,7 +7,7 @@ use super::*;
 pub struct SynthUserAskExchange {
     pub turn_index: usize,
     pub ask_question: String,
-    pub user_reply: String,
+    pub user_reply: SessionInterruptReply,
 }
 
 /// Complete trajectory & verification receipt emitted by [`run_synth_user_epistemic_episode`].
@@ -86,13 +86,18 @@ where
     let res = (|| -> Result<()> {
         loop {
             match machine.poll_step(env, worker)? {
-                EpisodeYield::AwaitingAsk { widget, ask_payload, .. } => {
-                    let ask_idx = ask_exchanges.len();
+                EpisodeYield::AwaitingAsk {
+                    widget,
+                    ask_payload,
+                    ui_turn_index,
+                    ..
+                } => {
                     let ctx = SynthUserTurnContext {
                         coordinate: params.coordinate,
-                        turn_index: ask_idx,
+                        turn_index: ui_turn_index,
                         opening_prompt: params.wave_prompt,
                         ask_question: &ask_payload,
+                        widget: &widget,
                     };
                     let reply = match synth_user.answer_ask(&ctx) {
                         Ok(r) => r,
@@ -101,15 +106,11 @@ where
                         }
                     };
                     ask_exchanges.push(SynthUserAskExchange {
-                        turn_index: ask_idx,
+                        turn_index: ui_turn_index,
                         ask_question: ask_payload,
                         user_reply: reply.clone(),
                     });
-                    let decision = match widget {
-                        portia_runtime::AskWidgetKind::WriteSqlConfirm { .. } => portia_core::WriteConfirmReply::parse(&reply)?.into(),
-                        portia_runtime::AskWidgetKind::ConversationalClarify => portia_core::SessionInterruptReply::ClarifyAnswer(reply),
-                    };
-                    machine.resume_ask_reply(env, worker, &decision)?;
+                    machine.resume_ask_reply(env, worker, &reply)?;
                 }
                 EpisodeYield::Finished { .. } => return Ok(()),
             }
@@ -211,18 +212,6 @@ where
                 return Err(err);
             }
         }
-    }
-
-    let answered_event_indices: Vec<usize> = events
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, ev)| {
-            (ev.mode == Mode::Ask && !ev.observation.event_id.starts_with("chitchat-"))
-                .then_some(idx)
-        })
-        .collect();
-    for (exchange, exact_idx) in ask_exchanges.iter_mut().zip(answered_event_indices) {
-        exchange.turn_index = exact_idx;
     }
 
     let state_version_after = env.state_version();

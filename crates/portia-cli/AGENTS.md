@@ -27,7 +27,7 @@
 - **`--yolo` vs. `--read-only` Safety Gate:** Enforced both at the `clap` layer (`conflicts_with = "read_only"` in `mod.rs:56`) and at driver construction (`yolo && !read_only` in `session_init.rs:55` and `batch_cmd.rs:155`); preserve both when touching session initialization.
 - **Headless `--no-default-features` Target:** Cloud GPU pods build `portia-cli` without `portia-tui`. Keep `#[cfg(feature = "tui")]` gates and `MISSING_TUI_FEATURE_MSG` (`run_cmd.rs:15`) intact, and always check `--no-default-features` alongside default tests.
 
-- The line input frontend converts user-entered confirmation and clarification text to typed interrupt replies. Terminal results render the shared row table and summary.
+- The line input frontend converts user-entered confirmation and clarification text to typed interrupt replies. Terminal results render the shared row table and summary. The PostgreSQL RPC integration suite checks exact decimal and nested JSON cells on reads and the structured result on resume.
 
 ## Verification
 

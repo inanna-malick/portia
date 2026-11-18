@@ -67,20 +67,16 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
         Ok(prompt)
     }
 
-    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<String> {
+    fn answer_ask(&mut self, ctx: &SynthUserTurnContext<'_>) -> Result<SessionInterruptReply> {
         self.ask_round_cursor += 1;
-        let is_perm = is_permission_prompt_snippet(ctx.ask_question);
-        if let Some(ref decision) = self.steward_decision_override {
-            return Ok(match decision {
-                WriteConfirmReply::Approve => "ALLOW".to_string(),
-                WriteConfirmReply::Veto => "DENY".to_string(),
-                WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
-            });
+        if let Some(decision) = ctx.write_decision(self.steward_decision_override.as_ref()) {
+            return Ok(decision);
         }
-        if ctx.coordinate.app_type == AppType::Sql {
-            return Ok("ALLOW".to_string());
-        }
-        self.answer_rust_ask(ctx, is_perm)
+        let answer = match ctx.coordinate.app_type {
+            AppType::RustAstHylo => self.answer_rust_ask(ctx),
+            AppType::Sql => ctx.opening_prompt.to_owned(),
+        };
+        Ok(SessionInterruptReply::ClarifyAnswer(answer))
     }
 
     fn followup_prompt(
@@ -107,11 +103,7 @@ impl SynthUserEnv for DeterministicStewardUserEnv {
 }
 
 impl DeterministicStewardUserEnv {
-    fn answer_rust_ask(
-        &self,
-        ctx: &SynthUserTurnContext<'_>,
-        is_perm: bool,
-    ) -> Result<String> {
+    fn answer_rust_ask(&self, ctx: &SynthUserTurnContext<'_>) -> String {
         let spec = ctx.coordinate.build_cleanroom_rust_hylo_spec();
         let q_low = ctx.ask_question.to_ascii_lowercase();
         let mut parts = Vec::new();
@@ -168,10 +160,7 @@ impl DeterministicStewardUserEnv {
             ));
         }
 
-        Ok(normalize_reply_for_enforced_decision(
-            &parts.join(" "),
-            is_perm.then_some(WriteConfirmReply::Approve),
-        ))
+        parts.join(" ")
     }
 }
 

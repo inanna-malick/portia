@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 sqlx.workspace = true
-sqlparser.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 futures.workspace = true

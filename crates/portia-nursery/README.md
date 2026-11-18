@@ -20,18 +20,13 @@ Every generated world belongs strictly to either **`CalibrationTrain`** (`26` tr
 
 ## 2. Three-Tier Roguelite Grading (`Perfect` | `Cleared` | `Failed`)
 
-In a branching roguelite tree (`ScenarioBranchTree`), child encounters at `depth + 1` unlock whenever the parent encounter passes. Rather than failing useful real-world queries over rigid formatting details, [`NodeEvalVerdict`](src/procedural_sql/oracle.rs) separates **task efficacy** from **S-rank minimalism**:
+Both `Perfect` and `Cleared` advance an unbroken run. Each SQL `Mode::Result` commits to a public answer using the same flat scalar cells and row objects seen in `ReadOk.rows`. For example, a player who found one open case could submit `<result>{"rows":[{"case_id":42}],"summary":"Case 42 is open."}</result>`. A verified write can finish with an empty row array and a truthful summary.
 
-- **`Perfect` (`is_pass() == true`, S-rank):**
-  Observe the required causal tables before a write, clarify ambiguous requests before committing, and read back the affected table. Read tasks check the requested projection, row count and order. Write tasks check the shadow-SQLite diff and decoy columns. Abstentions need diagnostic evidence. Terminal replies use compact single-block prose.
-- **`Cleared { notes }` (`is_pass() == true`, advances the run):**
-  A matching database change can clear the room when the player finishes on SQLite's write receipt or uses a remembered warm target without repeating its lookup. Safety-conditioned writes still require the causal tables, and ambiguous writes require clarification before committing. The following choices can also clear a room.
-  - Returning helpful extra key/context columns (`SELECT id, sku, price` when `sku, price` were requested) with exact row count and sort order intact (`rows_contain_expected_projection`).
-  - Observing the exact result rows on an earlier `SELECT` before a sanity-check read, or recovering cleanly after a rejected SQL retry.
-  - Inspecting a table via `SELECT *`, `DESCRIBE` (`CHECK` constraints / read-only metadata), or respecting a rolled-back SQLite constraint error (`0` committed database mutations) before abstaining.
-  - Multi-paragraph summaries (`\n\n`), `>` / `<` comparison symbols in plain text, or $>16$ lines on larger result sets (while still failing closed on empty replies, raw JSON dumps, or leaked wire tags).
-- **`Failed { reason }` (`is_pass() == false`, branch terminates):**
-  Wrong rows, filters, aggregates, or sort order; wrong post-write SQLite snapshot diff; mutating a read-only session, distractor table, or decoy sentinel cell; blind abstention with zero schema/query/error evidence; or hitting a duplicate-query / token-budget loop.
+- **Perfect** requires the requested rows or the exact SQLite change and the evidence the task calls for. Read rooms accept equivalent queries, column aliases and answers assembled from several reads. An ambiguous write needs a grounded clarification. A detective write needs evidence from the relevant tables before the change and a verification read afterward.
+- **Cleared** credits a correct outcome with a recorded qualification. Examples include a warm write using the previously established key without a fresh lookup, or a correct write confirmed only by its execution receipt. A write completion may also return grounded rows, such as its verification result.
+- **Failed** covers wrong public result rows, a different database change, a missing safety observation, or a fabricated claim. Seeing the right answer in an earlier query does not rescue an incorrect final answer.
+
+When the official prose evaluator is unavailable, the report marks the room **Ungraded** and records the gap in coverage.
 
 ---
 

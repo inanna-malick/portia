@@ -6,7 +6,7 @@
 pub use procedural::CalibrationTrajectoryVariant;
 pub use self::rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,
-    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus, OracleRule,
+    OracleCaptureHarvestReceipt, OracleCaptureHarvestStatus,
     DEFAULT_ORACLE_CAPTURE_SEED, MAX_ORACLE_TRAIN_EPISODES,
 };
 #[cfg(test)]
@@ -26,6 +26,7 @@ pub use parallel::{
     run_oracle_capture_harvest_configured, run_oracle_capture_harvest_with_factory,
 };
 
+use portia_core::EpistemicRuleTag;
 use self::harvester::{activation_key, OnPolicyOracleHarvester};
 use self::procedural::build_procedural_work_units;
 use anyhow::{bail, Context, Result};
@@ -329,8 +330,8 @@ pub(super) fn finalize_oracle_capture_harvest(
 }
 
 fn verify_disjoint_router_rule_rows(harvester: &OnPolicyOracleHarvester<'_>) -> Result<()> {
-    let mut row_owner: BTreeMap<Vec<u64>, OracleRule> = BTreeMap::new();
-    for rule in OracleRule::ALL {
+    let mut row_owner: BTreeMap<Vec<u64>, EpistemicRuleTag> = BTreeMap::new();
+    for rule in EpistemicRuleTag::ALL {
         for &idx in harvester.groups.get(&rule).map(Vec::as_slice).unwrap_or(&[]) {
             let key = activation_key(&harvester.pre_rows[idx]);
             match row_owner.get(&key).copied() {

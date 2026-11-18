@@ -171,6 +171,7 @@ pub(super) fn synthesize_commit_dml(
                 field_assigns.push(format!("{} = NULL", nouns.stamp));
             }
             let fields_str = field_assigns.join(", ");
+            let group = world.group_alpha.clone();
             let k_lbl = new_key.label();
             let body = render_localized_insert(lang, &nouns.primary_tbl, &k_lbl, &fields_str);
             DmlPlanParts {
@@ -182,7 +183,11 @@ pub(super) fn synthesize_commit_dml(
                 revised_write_sql: rev_pair,
                 verify_sql: narrow_probe,
                 flaws: fl,
-                apply_state_fn: Box::new(move |st| st.db.insert_primary((new_metric+rev_delta).max(1), offset_state)),
+                apply_state_fn: Box::new(move |st| {
+                    st.memory.focused_referent = Some(st.db.insert_primary(
+                        new_key, new_handle, group, (new_metric + rev_delta).max(1), offset_state,
+                    ));
+                }),
             }
         }
         DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate => {

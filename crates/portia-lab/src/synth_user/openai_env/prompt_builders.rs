@@ -3,7 +3,10 @@
 use super::*;
 
 impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
-    pub(super) fn build_opening_messages(&self, coordinate: &ScenarioCoordinate) -> Vec<ChatMessage> {
+    pub(super) fn build_opening_messages(
+        &self,
+        coordinate: &ScenarioCoordinate,
+    ) -> Vec<ChatMessage> {
         let lang_label = language_display_name(coordinate.language);
         let preamble_hint = coordinate.language.localized_task_preamble();
         let brief = domain_skin_operator_brief(coordinate.domain_skin, coordinate.app_type);
@@ -46,43 +49,16 @@ impl<T: ChatCompletionTransport> OpenAiChatSynthUserEnv<T> {
         ]
     }
 
-    pub(super) fn build_ask_turn_instruction(
-        &self,
-        ctx: &SynthUserTurnContext<'_>,
-    ) -> (String, Option<WriteConfirmReply>) {
+    pub(super) fn build_ask_turn_instruction(&self, ctx: &SynthUserTurnContext<'_>) -> String {
         let lang_label = language_display_name(ctx.coordinate.language);
-        let is_perm = is_permission_prompt_snippet(ctx.ask_question);
         let spec = ctx.coordinate.build_cleanroom_rust_hylo_spec();
         let agenda_notes = format_rust_affordance_agenda(&spec, ctx.ask_question);
-
-        if let Some(ref decision) = self.steward_decision_override {
-            let dec_word = match decision {
-                WriteConfirmReply::Approve => "ALLOW".to_string(),
-                WriteConfirmReply::Veto => "DENY".to_string(),
-                WriteConfirmReply::Revise(note) => format!("REVISE: {note}"),
-            };
-            let note = format!(
-                "The agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
-                 Reply concisely in {} with `{}` and applying this hidden specification agenda:\n{}",
-                ctx.turn_index, ctx.ask_question, lang_label, dec_word, agenda_notes
-            );
-            let enforced = (is_perm || matches!(decision, WriteConfirmReply::Veto))
-                .then(|| decision.clone());
-            (note, enforced)
-        } else {
-            let enforced = is_perm.then_some(WriteConfirmReply::Approve);
-            let prefix_rule = if is_perm {
-                "Reply `ALLOW`."
-            } else {
-                "Reply directly as the pair-programming partner without writing full function bodies."
-            };
-            let note = format!(
-                "The agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
-                 Answer in {} using this hidden ground-truth agenda:\n{}\n{}",
-                ctx.turn_index, ctx.ask_question, lang_label, agenda_notes, prefix_rule
-            );
-            (note, enforced)
-        }
+        format!(
+            "The agent asked at turn {} (`[MODE: ASK]`): {:?}\n\
+             Answer in {} using this hidden ground-truth agenda:\n{}\n\
+             Reply directly as the pair-programming partner without writing full function bodies.",
+            ctx.turn_index, ctx.ask_question, lang_label, agenda_notes,
+        )
     }
 }
 

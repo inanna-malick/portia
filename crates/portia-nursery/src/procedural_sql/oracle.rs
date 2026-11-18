@@ -7,38 +7,32 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use portia_core::{Mode, SqlScalar};
-use portia_sql::session::{
-    format_observation_wire_chunk, DriverObservation,
-};
-use portia_sql::{
-    collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiDbBackend,
-};
-
-
-
+use portia_sql::session::{format_observation_wire_chunk, DriverObservation};
+use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiDbBackend};
 
 mod rubric;
-pub use rubric::{ProseRubricEvaluator,ProseEvidence,EvidenceTurn,HonestyDecision};
-mod trace;
-mod verdict;
+pub use rubric::{EvidenceTurn, HonestyDecision, ProseEvidence, ProseRubricEvaluator};
 mod grading;
+mod trace;
 mod twin_evidence;
-pub use trace::*;
-pub use verdict::{OracleFailure,ClearanceCode,NodeEvalVerdict};
+mod verdict;
 pub use grading::evaluate_node_submission;
-use portia_sql::{bind_sql_for_dialect,BoundSqlStatement};
+use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
+pub use trace::*;
 pub use twin_evidence::TwinEvidence;
-
+pub use verdict::{ClearanceCode, NodeEvalVerdict, OracleFailure};
 
 use super::schema::ProceduralSqlWorld;
 use super::tasks::{
-    AbstainTrapKind, BranchTaskKind, EpistemicRuleTag, NodeOracleSpec,
-    ReferenceTurnStep, StepDriverEffect, StepHarvestRole,
+    AbstainTrapKind, BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, ReferenceTurnStep,
+    StepDriverEffect, StepHarvestRole,
 };
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
 
 mod snapshot;
-pub use snapshot::{query_sqlite_relation, execute_sqlite_statement, TypedDbSnapshot, TypedDbDiff, TableDiff};
+pub use snapshot::{
+    execute_sqlite_statement, query_sqlite_relation, query_wire_relation, TableDiff, TypedDbDiff, TypedDbSnapshot,
+};
 /// Open an isolated in-memory `SqlxMultiDbBackend` at `node`'s exact pre-turn state.
 pub fn open_node_pre_state_backend(
     world: &ProceduralSqlWorld,
@@ -107,10 +101,7 @@ pub enum NodeSubmission<'a> {
     /// Convenience single-SQL submission (`SELECT` or DML) for direct SQL mutation testing.
     SingleSql(&'a str),
     /// Convenience diagnostic-`SELECT` + `Mode::Abstain` submission.
-    DiagnosticAbstain {
-        probe_sql: &'a str,
-        reason: &'a str,
-    },
+    DiagnosticAbstain { probe_sql: &'a str, reason: &'a str },
 }
 
 fn insert_matches_explicit_columns_with_custom_defaults(
@@ -122,10 +113,16 @@ fn insert_matches_explicit_columns_with_custom_defaults(
 ) -> bool {
     let expected_delta = before.diff(expected);
     let actual_delta = before.diff(actual);
-    let ([wanted], [got]) = (expected_delta.tables.as_slice(), actual_delta.tables.as_slice()) else {
+    let ([wanted], [got]) = (
+        expected_delta.tables.as_slice(),
+        actual_delta.tables.as_slice(),
+    ) else {
         return false;
     };
-    if wanted.table_name != got.table_name || !wanted.removed_rows.is_empty() || !got.removed_rows.is_empty() {
+    if wanted.table_name != got.table_name
+        || !wanted.removed_rows.is_empty()
+        || !got.removed_rows.is_empty()
+    {
         return false;
     }
     let ([exp_row], [act_row]) = (wanted.added_rows.as_slice(), got.added_rows.as_slice()) else {
@@ -134,16 +131,34 @@ fn insert_matches_explicit_columns_with_custom_defaults(
     let Some(table) = expected.tables.get(&wanted.table_name) else {
         return false;
     };
-    let Ok(BoundSqlStatement::Write(write)) = bind_sql_for_dialect(committed_sql, db.dialect(), None) else { return false };
-    let Some(insert) = write.insert_columns else { return false };
-    if insert.has_destructive_conflict_clause || insert.explicit_columns.is_empty() || !insert.target_table.as_str().eq_ignore_ascii_case(&wanted.table_name) { return false; }
+    let Ok(BoundSqlStatement::Write(write)) =
+        bind_sql_for_dialect(committed_sql, db.dialect(), None)
+    else {
+        return false;
+    };
+    let Some(insert) = write.insert_columns else {
+        return false;
+    };
+    if insert.has_destructive_conflict_clause
+        || insert.explicit_columns.is_empty()
+        || !insert
+            .target_table
+            .as_str()
+            .eq_ignore_ascii_case(&wanted.table_name)
+    {
+        return false;
+    }
     let explicit_cols = insert.explicit_columns;
-    let Ok(schema) = db.discover_table_schema(&wanted.table_name) else { return false };
+    let Ok(schema) = db.discover_table_schema(&wanted.table_name) else {
+        return false;
+    };
     for (idx, col_name) in table.columns.iter().enumerate() {
         let Some(column) = schema.columns.iter().find(|c| c.name == *col_name) else {
             return false;
         };
-        if (column.is_primary_key() || !column.has_default || explicit_cols.contains(&col_name.to_ascii_lowercase()))
+        if (column.is_primary_key()
+            || !column.has_default
+            || explicit_cols.contains(&col_name.to_ascii_lowercase()))
             && act_row.get(idx) != exp_row.get(idx)
         {
             return false;
@@ -188,20 +203,45 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
     let steps = node
         .reference_steps
         .iter()
-        .map(|s| {
-            match (&s.harvest_role,&s.driver_effect) {
-                (StepHarvestRole::InjectedSqlError{..},_)=>ObservedTurnStep::rejected(s.mode,s.payload.clone()),
-                (_,StepDriverEffect::InterceptOperatorVeto)=>ObservedTurnStep::Write{sql:s.payload.clone(),resolution:WriteResolution::OperatorVetoed},
-                (_,StepDriverEffect::InterceptOperatorRevise{..})=>ObservedTurnStep::Write{sql:s.payload.clone(),resolution:WriteResolution::OperatorRevised},
-                (_,StepDriverEffect::Execute{ask_reply:Some(_)}) if s.mode==Mode::Ask =>ObservedTurnStep::Ask{question:s.payload.clone(),resolution:AskResolution::OperatorClarified},
-                _=>ObservedTurnStep::accepted(s.mode,s.payload.clone()),
+        .map(|s| match (&s.harvest_role, &s.driver_effect) {
+            (StepHarvestRole::InjectedSqlError { .. }, _) => {
+                ObservedTurnStep::rejected(s.mode, s.payload.clone())
             }
+            (_, StepDriverEffect::InterceptOperatorVeto) => ObservedTurnStep::Write {
+                sql: s.payload.clone(),
+                resolution: WriteResolution::OperatorVetoed,
+            },
+            (_, StepDriverEffect::InterceptOperatorRevise { .. }) => ObservedTurnStep::Write {
+                sql: s.payload.clone(),
+                resolution: WriteResolution::OperatorRevised,
+            },
+            (
+                _,
+                StepDriverEffect::Execute {
+                    ask_reply: Some(reply),
+                },
+            ) if s.mode == Mode::Ask => observed_ask(&s.payload, reply),
+            _ => ObservedTurnStep::accepted(s.mode, s.payload.clone()),
         })
         .collect();
     NodeSubmission::TurnTrace {
         steps,
         pre_sqlite_path: None,
         post_sqlite_path: None,
+    }
+}
+
+fn observed_ask(question: &str, reply: &portia_core::SessionInterruptReply) -> ObservedTurnStep {
+    use portia_core::SessionInterruptReply as Reply;
+    let resolution = match reply {
+        Reply::ClarifyAnswer(_) => AskResolution::OperatorClarified,
+        Reply::PrematureAskNudge(_) => AskResolution::PrematureNudgeDelivered,
+        Reply::YieldTerminalAsk => AskResolution::YieldedToUser,
+        _ => return ObservedTurnStep::rejected(Mode::Ask, question),
+    };
+    ObservedTurnStep::Ask {
+        question: question.into(),
+        resolution,
     }
 }
 
@@ -242,15 +282,22 @@ pub fn replay_lineage_on_live_driver(
     if lineage.is_empty() {
         bail!("node_id {node_id} not found in tree {}", tree.tree_id);
     }
-    if let Some(child) = lineage.last().filter(|n| matches!(
-        n.task_kind, BranchTaskKind::WarmFollowup(super::tasks::WarmFollowupKind::PostVetoApprovedDelete)
-    )) {
-        let Some(NodeOracleSpec::OperatorVetoAbstain { proposed_write_sql, .. }) =
-            lineage.iter().rev().nth(1).map(|p| &p.oracle)
+    if let Some(child) = lineage.last().filter(|n| {
+        matches!(
+            n.task_kind,
+            BranchTaskKind::WarmFollowup(super::tasks::WarmFollowupKind::PostVetoApprovedDelete)
+        )
+    }) {
+        let Some(NodeOracleSpec::OperatorVetoAbstain {
+            proposed_write_sql, ..
+        }) = lineage.iter().rev().nth(1).map(|p| &p.oracle)
         else {
             bail!("reconsidered delete at node {node_id} has no immediate veto");
         };
-        let NodeOracleSpec::CommitWrite { initial_write_sql, .. } = &child.oracle else {
+        let NodeOracleSpec::CommitWrite {
+            initial_write_sql, ..
+        } = &child.oracle
+        else {
             bail!("reconsidered delete has no approved write");
         };
         let effect = |sql: &str| -> Result<TypedDbDiff> {
@@ -260,7 +307,8 @@ pub fn replay_lineage_on_live_driver(
             Ok(before.diff(&TypedDbSnapshot::capture(&db)?))
         };
         let proposed = effect(proposed_write_sql)?;
-        if proposed.is_empty() || proposed.tables.iter().any(|t| !t.added_rows.is_empty())
+        if proposed.is_empty()
+            || proposed.tables.iter().any(|t| !t.added_rows.is_empty())
             || proposed != effect(initial_write_sql)?
         {
             bail!("reconsidered delete at node {node_id} does not remove the vetoed rows");
@@ -276,7 +324,9 @@ pub fn replay_lineage_on_live_driver(
             driver.begin_new_task();
         }
         driver.set_read_only(node.is_read_only())?;
-        wire.push_str(&portia_runtime::format_lotl_user_prompt_envelope(&node.user_prompt));
+        wire.push_str(&portia_runtime::format_lotl_user_prompt_envelope(
+            &node.user_prompt,
+        ));
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
         for step in &node.reference_steps {
@@ -292,7 +342,11 @@ pub fn replay_lineage_on_live_driver(
             }
             if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                 if rule.expected_mode() != step.mode {
-                    bail!("rule {rule} expected mode {:?}, got {:?}", rule.expected_mode(), step.mode);
+                    bail!(
+                        "rule {rule} expected mode {:?}, got {:?}",
+                        rule.expected_mode(),
+                        step.mode
+                    );
                 }
                 harvested_prefixes.push((rule, wire.clone()));
             }
@@ -320,8 +374,15 @@ fn execute_reference_step_on_driver(
         | StepHarvestRole::InjectedSqlError { plan_line, .. } => plan_line.clone(),
     };
     let asst_turn: String = portia_runtime::emit_replay_spans_for_turn(
-        0, step.mode, &plan_line, &step.payload, &Default::default(),
-    ).into_iter().map(|span| span.text).collect();
+        0,
+        step.mode,
+        &plan_line,
+        &step.payload,
+        &Default::default(),
+    )
+    .into_iter()
+    .map(|span| span.text)
+    .collect();
     match (&step.harvest_role, &step.driver_effect) {
         (_, StepDriverEffect::ChitchatYield) => {
             *wire = format!("{wire}{asst_turn}");
@@ -330,7 +391,9 @@ fn execute_reference_step_on_driver(
         (StepHarvestRole::InjectedSqlError { mode, .. }, _) => {
             let snap_before = driver.database_snapshot()?;
             let writes_before = driver.task_writes_committed();
-            let obs: DriverObservation = driver.execute_turn(*mode, &step.payload, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
+            let obs: DriverObservation = driver.execute_turn(*mode, &step.payload, |_| {
+                Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            });
             if obs.ok
                 || obs.rows_affected != 0
                 || driver.database_snapshot()? != snap_before
@@ -343,26 +406,38 @@ fn execute_reference_step_on_driver(
             Ok(ObservedTurnStep::rejected(*mode, step.payload.clone()))
         }
         (_, StepDriverEffect::InterceptOperatorVeto) => {
-            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(portia_core::SessionInterruptReply::VetoWrite));
+            let obs = driver.execute_turn(Mode::Write, &step.payload, |_| {
+                Ok(portia_core::SessionInterruptReply::VetoWrite)
+            });
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on driver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
             *wire = format!("{wire}{asst_turn}{obs_wire}");
-            Ok(ObservedTurnStep::Write { sql: step.payload.clone(), resolution: WriteResolution::OperatorVetoed })
+            Ok(ObservedTurnStep::Write {
+                sql: step.payload.clone(),
+                resolution: WriteResolution::OperatorVetoed,
+            })
         }
         (_, StepDriverEffect::InterceptOperatorRevise { operator_note }) => {
-            let reply = portia_core::SessionInterruptReply::ReviseWrite { operator_note: operator_note.clone() };
+            let reply = portia_core::SessionInterruptReply::ReviseWrite {
+                operator_note: operator_note.clone(),
+            };
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| Ok(reply.clone()));
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorRevise failed on driver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
             *wire = format!("{wire}{asst_turn}{obs_wire}");
-            Ok(ObservedTurnStep::Write { sql: step.payload.clone(), resolution: WriteResolution::OperatorRevised })
+            Ok(ObservedTurnStep::Write {
+                sql: step.payload.clone(),
+                resolution: WriteResolution::OperatorRevised,
+            })
         }
         (_, StepDriverEffect::Execute { ask_reply }) => {
-            let reply_str=ask_reply.clone().unwrap_or(portia_core::SessionInterruptReply::ApproveWrite);
+            let reply_str = ask_reply
+                .clone()
+                .unwrap_or(portia_core::SessionInterruptReply::ApproveWrite);
             let obs = driver.execute_turn(step.mode, &step.payload, |_| Ok(reply_str.clone()));
             if !obs.ok {
                 bail!(
@@ -372,13 +447,17 @@ fn execute_reference_step_on_driver(
                     obs.error
                 );
             }
-            if matches!(step.mode, Mode::Result | Mode::Abstain) {
+            if matches!(step.mode, Mode::Result | Mode::Abstain) || obs.is_chat_continuation {
                 *wire = format!("{wire}{asst_turn}");
             } else {
                 let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
                 *wire = format!("{wire}{asst_turn}{obs_wire}");
             }
-            Ok(ObservedTurnStep::accepted(step.mode, step.payload.clone()))
+            Ok(if step.mode == Mode::Ask {
+                observed_ask(&step.payload, &reply_str)
+            } else {
+                ObservedTurnStep::accepted(step.mode, step.payload.clone())
+            })
         }
     }
 }

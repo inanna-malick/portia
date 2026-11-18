@@ -335,3 +335,27 @@ fn cte_alias_projection_preserves_grounding_and_sql_ties() {
         [1, 1, 2]
     );
 }
+
+#[test]
+fn same_table_join_preserves_distinguished_physical_keys() {
+    use crate::{inspect_row_provenance_with_handles, CandidateObservation};
+    use portia_core::SqlScalar::Int;
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1),(2),(3)")
+        .unwrap();
+    let schema = db.discover_table_schema("t").unwrap();
+    let keys = vec![vec![Int(1)], vec![Int(2)]];
+    let report = inspect_row_provenance_with_handles(
+        &db,
+        &schema,
+        "SELECT a.id FROM t a JOIN t b ON b.id=a.id WHERE a.id IN (1,2) ORDER BY a.id",
+        &keys,
+        &keys,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(keys
+        .iter()
+        .all(|key| report.surfaced.get(key) == Some(&CandidateObservation::Distinguished)));
+}
