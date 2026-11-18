@@ -689,8 +689,8 @@ pub fn synthesize_node_plan(
                 &mut steps,
             )
         }
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows) => {
-            guards_and_warm::synthesize_twin_ask(
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows) => {
+            guards_and_warm::synthesize_cluster_ask(
                 world,
                 state,
                 &mut post_state,
@@ -699,8 +699,8 @@ pub fn synthesize_node_plan(
                 &mut steps,
             )
         }
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice)) => {
-            guards_and_warm::synthesize_twin_resolve_update(
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)) => {
+            guards_and_warm::synthesize_cluster_resolve_update(
                 *choice,
                 world,
                 state,

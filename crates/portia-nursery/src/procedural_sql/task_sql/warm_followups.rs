@@ -2,7 +2,7 @@
 //! (`PivotUpdateAfterBlockedDelete`, `RetireParentAfterVoidedMidCleanup`, `PostVetoApprovedDelete`,
 //! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`).
 
-use crate::procedural_sql::{PrimaryEntityRole};
+use crate::procedural_sql::{PrimaryEntityId};
 use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
@@ -41,7 +41,7 @@ pub(super) fn synthesize_warm_followup(
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
             let entity = state.focused_primary().expect("inhabited anaphoric follow-up");
-            let slot = entity.role;
+            let slot = entity.id;
             let where_k = world.pk.where_eq(&entity.key, q);
             let next_v = state.db.metric(slot) + 13;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
@@ -214,9 +214,9 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
-            let entity = state.focused_primary().or_else(|| state.db.primary_entity(PrimaryEntityRole::BaselineAlpha))
+            let entity = state.focused_primary().or_else(|| state.db.primary_entity(PrimaryEntityId::BASELINE_ALPHA))
                 .expect("known verification target");
-            let slot = entity.role;
+            let slot = entity.id;
             let key = &entity.key;
             let where_k = world.pk.where_eq(key, q);
             post_state.memory.focused_referent = Some(slot);
@@ -327,7 +327,7 @@ pub(super) fn synthesize_warm_followup(
 
             post_state.db.committed_dml_history.push(upd.clone());
 
-            let wrong_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
+            let wrong_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {where_k0};"),
                 format!("UPDATE {pt} SET {metric_c} = {throttled_val} WHERE {wrong_where};"),
@@ -415,11 +415,11 @@ pub(super) fn synthesize_warm_followup(
                 EpistemicRuleTag::R10ResultAfterVerify,
                 super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.retire(PrimaryEntityRole::LedgerOwner);
+            post_state.db.retire(PrimaryEntityId::LEDGER_OWNER);
             post_state.db.committed_dml_history.push(del.clone());
 
-            let ref_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
-            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::TwinSecond].key, q);
+            let ref_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
+            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {ref_where};"),
                 format!("DELETE FROM {pt} WHERE {unrelated};"),

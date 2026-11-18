@@ -287,8 +287,8 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                     &scores.root_to_leaf_completed_runs,
                 ),
                 (
-                    "Matched Twin Counterfactual Pairs Cleared",
-                    &scores.matched_twin_pairs_cleared,
+                    "Matched Cluster Counterfactual Pairs Cleared",
+                    &scores.matched_cluster_pairs_cleared,
                 ),
             ] {
                 let passed = if score.fully_observed == 0 {

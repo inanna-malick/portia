@@ -32,12 +32,12 @@ pub use oracle::{
     open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation, query_wire_relation,
     reference_submission_from_node, replay_lineage_on_live_driver,
     ProseRubricEvaluator,ProseEvidence,EvidenceTurn,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
-    TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, TwinEvidence,
+    TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, CandidateCluster,
 };
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 pub use prompts::{
     render_abstain_prose, render_chitchat_exchange, render_operator_revise_note,
-     render_twin_clarify_prose, sanitize_terminal_line,
+     render_cluster_clarify_prose, sanitize_terminal_line,
     validate_terminal_prose_contract, validate_terminal_prose_wire_safety, EnglishPromptOpening,
 };
 pub use roguelite_deck::{
@@ -65,8 +65,8 @@ pub use schema::{
 };
 pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
-    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, TwinChoice,
-    WorldEntityGraph, PrimaryEntity, PrimaryEntityRole, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
+    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, ClusterChoiceIndex,
+    WorldEntityGraph, PrimaryEntity, PrimaryEntityId, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
     NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };

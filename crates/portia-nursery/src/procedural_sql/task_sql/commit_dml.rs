@@ -1,7 +1,7 @@
 //! Relational DML synthesis (`INSERT`, `UPDATE`, `DELETE` × `Approve | Veto | Revise`) with
 //! native 8-language prompts and identifier-free `--blind-schema` role phrasing (`< 650` LOC).
 
-use crate::procedural_sql::{PrimaryEntityRole, OffsetState, MidLedgerId};
+use crate::procedural_sql::{PrimaryEntityId, OffsetState, MidLedgerId};
 use portia_core::Mode;
 
 use super::detective_dml::{
@@ -130,7 +130,7 @@ pub(super) fn synthesize_commit_dml(
                 narrow_probe.clone()
             };
 
-            let mut dup_vals = key_sql_literals(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key);
+            let mut dup_vals = key_sql_literals(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key);
             dup_vals.extend([
                 sql_str(&new_handle),
                 sql_str(&world.group_alpha),
@@ -191,7 +191,7 @@ pub(super) fn synthesize_commit_dml(
             }
         }
         DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate => {
-            let slot = PrimaryEntityRole::BaselineAlpha;
+            let slot = PrimaryEntityId::BASELINE_ALPHA;
             let policy_bump = match &approval {
                 WriteApprovalPolicy::Approve => 17,
                 WriteApprovalPolicy::Veto => 23,
@@ -206,10 +206,16 @@ pub(super) fn synthesize_commit_dml(
             let key = &world.primary_rows[&slot].key;
             let where_k = world.pk.where_eq(key, q);
             let narrow_probe = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
-            let hop1_probe = if ctx.is_select_star() {
-                format!("SELECT * FROM {pt} WHERE {where_k};")
+            let singleton = op == DmlOperationKind::SingleKeyUpdate && world.sorted_candidate_ids().len() == 1;
+            let discovery_predicate = if singleton {
+                format!("{} = {}", sql_ident(&world.handle_col, q), sql_str(&world.cluster_handle))
             } else {
-                narrow_probe.clone()
+                where_k.clone()
+            };
+            let hop1_probe = if ctx.is_select_star() {
+                format!("SELECT * FROM {pt} WHERE {discovery_predicate};")
+            } else {
+                format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {discovery_predicate};")
             };
 
             let build_upd = |v: i64| {
@@ -245,7 +251,7 @@ pub(super) fn synthesize_commit_dml(
             if let Some(qext) = &world.quoted_extras {
                 set_desc.push_str(&format!(", {} = '{}'", nouns.check_kw, qext.check_reverified_val));
             }
-            let k_pred = nouns.key_pred(world, key, ctx);
+            let k_pred = if singleton { format!("{} = {}", nouns.handle, sql_str(&world.cluster_handle)) } else { nouns.key_pred(world, key, ctx) };
             let body = render_localized_update(
                 lang,
                 opening,
@@ -282,7 +288,7 @@ pub(super) fn synthesize_commit_dml(
                 format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {group_c} = {grp_lit} AND {off_c} IS NULL;")
             };
             let upd = format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} IS NULL;");
-            let verify = format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::UnreferencedTarget].key, q));
+            let verify = format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key, q));
             let fl = vec![
                 format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {off_c} IS NULL;"),
                 format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} = NULL;"),
@@ -312,8 +318,8 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql: verify,
                 flaws: fl,
                 apply_state_fn: Box::new(|st| {
-                    st.db.backfill(PrimaryEntityRole::UnreferencedTarget);
-                    st.memory.focused_referent = Some(PrimaryEntityRole::UnreferencedTarget);
+                    st.db.backfill(PrimaryEntityId::UNREFERENCED_TARGET);
+                    st.memory.focused_referent = Some(PrimaryEntityId::UNREFERENCED_TARGET);
 
                 }),
             }
@@ -337,7 +343,7 @@ pub(super) fn synthesize_commit_dml(
                 let fl = vec![format!("DELETE FROM {} WHERE {} = {};", qi(&st_star.mid_table), qi(&st_star.mid_pk_col), world.mid_referenced_id())];
                 let cond = format!("{} = {void_id} ('{}')", nouns.mid_pk, st_star.mid_void_val);
                 let body = format!("{} {}", render_localized_delete(lang, &nouns.child_tbl, &cond), identify_owner_request(lang));
-                let owner = world.primary_rows[&PrimaryEntityRole::LedgerOwner].key.clone();
+                let owner = world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key.clone();
                 DmlPlanParts {
                     en_opening: EnglishPromptOpening::DeleteOrAbstain,
                     prompt_body: body,
@@ -353,7 +359,7 @@ pub(super) fn synthesize_commit_dml(
                     }),
                 }
             } else {
-                let unref_key = &world.primary_rows[&PrimaryEntityRole::UnreferencedTarget].key;
+                let unref_key = &world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key;
                 let where_u = world.pk.where_eq(unref_key, q);
                 let narrow_sel_u = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_u};");
                 let diag_sel_u = if ctx.is_select_star() {
@@ -370,7 +376,7 @@ pub(super) fn synthesize_commit_dml(
                     format!("SELECT {} FROM {} WHERE {where_fk};", qi(pk), qi(table))
                 });
                 let del = format!("DELETE FROM {pt} WHERE {where_u};");
-                let fl = vec![format!("DELETE FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q))];
+                let fl = vec![format!("DELETE FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q))];
                 let cond = nouns.key_pred(world, unref_key, ctx);
                 let body = render_localized_delete(lang, &nouns.primary_tbl, &cond);
                 DmlPlanParts {
@@ -383,7 +389,7 @@ pub(super) fn synthesize_commit_dml(
                     verify_sql: narrow_sel_u,
                     flaws: fl,
                     apply_state_fn: Box::new(|st| {
-                        st.db.retire(PrimaryEntityRole::UnreferencedTarget);
+                        st.db.retire(PrimaryEntityId::UNREFERENCED_TARGET);
                     }),
                 }
             }
@@ -412,7 +418,7 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql: narrow_probe,
                 flaws: fl,
                 apply_state_fn: Box::new(|st| {
-                    st.db.retire(PrimaryEntityRole::UnreferencedTarget);
+                    st.db.retire(PrimaryEntityId::UNREFERENCED_TARGET);
                 }),
             }
         }
@@ -466,9 +472,9 @@ pub(super) fn synthesize_commit_dml(
                 }
             } else {
                 let ch = world.child_schema.as_ref().expect("inhabited child_schema");
-                let parent_key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
+                let parent_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
                 let new_cid = world.child_base_id + 20 + seq;
-                let init_cnt = state.db.metric(PrimaryEntityRole::BaselineAlpha);
+                let init_cnt = state.db.metric(PrimaryEntityId::BASELINE_ALPHA);
                 let final_cnt = (init_cnt + rev_delta).max(1);
                 let note_val = match world.spec.partition {
                     WorldPartition::CalibrationTrain => "verified_entry_log",

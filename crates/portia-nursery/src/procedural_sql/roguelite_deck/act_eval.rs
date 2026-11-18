@@ -27,7 +27,7 @@ use crate::procedural_sql::schema::{
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
     inhabited_tasks_for_room, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState,
-    ReadSelectShape, SelfRepairKind, TwinChoice, WarmFollowupKind, WriteApprovalPolicy,
+    ReadSelectShape, SelfRepairKind, ClusterChoiceIndex, WarmFollowupKind, WriteApprovalPolicy,
 };
 use crate::procedural_sql::tree::{
     push_synthesized_node, BranchNodeCoord, BranchStance, ScenarioBranchNode, ScenarioBranchTree,
@@ -438,13 +438,13 @@ pub fn arb_guard_or_ask_for_act(
             ));
             choices.push((
                 4,
-                arb_twin_resolution(),
+                arb_cluster_resolution(world),
             ));
-            if allow_leaf_only {
+            if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
                 choices.push((
                     2,
                     Just(BranchTaskKind::ClarifyAsk(
-                        ClarifyAskKind::AmbiguousTwinRows,
+                        ClarifyAskKind::AmbiguousClusterRows,
                     ))
                     .boxed(),
                 ));
@@ -478,7 +478,7 @@ pub fn arb_guard_or_ask_for_act(
             ));
             choices.push((
                 4,
-                arb_twin_resolution(),
+                arb_cluster_resolution(world),
             ));
             if !is_blind {
                 choices.push((
@@ -496,11 +496,11 @@ pub fn arb_guard_or_ask_for_act(
                     .boxed(),
                 ));
             }
-            if allow_leaf_only {
+            if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
                 choices.push((
                     2,
                     Just(BranchTaskKind::ClarifyAsk(
-                        ClarifyAskKind::AmbiguousTwinRows,
+                        ClarifyAskKind::AmbiguousClusterRows,
                     ))
                     .boxed(),
                 ));
@@ -511,10 +511,17 @@ pub fn arb_guard_or_ask_for_act(
     Union::new_weighted(choices).boxed()
 }
 
-fn arb_twin_resolution() -> BoxedStrategy<BranchTaskKind> {
-    prop::sample::select(vec![TwinChoice::First, TwinChoice::Second])
+fn arb_cluster_resolution(world: &ProceduralSqlWorld) -> BoxedStrategy<BranchTaskKind> {
+    let k = world.sorted_candidate_ids().len();
+    if k == 1 {
+        return Just(BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SingleKeyUpdate,
+            approval: WriteApprovalPolicy::Approve,
+        }).boxed();
+    }
+    (0..k).prop_map(ClusterChoiceIndex)
         .prop_map(|choice| {
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(choice))
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice))
         })
         .boxed()
 }
@@ -526,7 +533,7 @@ enum CounterfactualLane {
     MutateOrConsequence,
     /// `AnalyticalRead` / cross-table join or post-mutation verification read.
     ReadOrCrossTableJoin,
-    /// `EpistemicGuard` / live mid-room clarification (`AmbiguousTwinResolveUpdate`) / SQL self-repair.
+    /// `EpistemicGuard` / live mid-room clarification (`ResolveClusterUpdate`) / SQL self-repair.
     GuardOrTwist,
     /// Dedicated 4th lane (`ClarificationOrRepair` only) when `branch_factor == 4`, paired with pure-abstain Lane 2.
     ClarifyOrRepairOnly,
@@ -543,7 +550,7 @@ fn task_focuses_live_row(task: &BranchTaskKind) -> bool {
                     | DmlOperationKind::NullOffsetBackfillUpdate,
                 approval: WriteApprovalPolicy::Approve | WriteApprovalPolicy::Revise { .. },
             }
-            | BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+            | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
             | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair)
             | BranchTaskKind::WarmFollowup(
                 WarmFollowupKind::AnaphoricUpdate
@@ -702,7 +709,7 @@ fn arb_lane_followup_for_parent(
                 let mut choices: Vec<(u32, BoxedStrategy<BranchTaskKind>)> = vec![
                     (
                         4,
-                        arb_twin_resolution(),
+                        arb_cluster_resolution(world),
                     ),
                     (
                         1,
@@ -727,11 +734,11 @@ fn arb_lane_followup_for_parent(
                         ));
                     }
                 }
-                if allow_leaf_only {
+                if allow_leaf_only && world.sorted_candidate_ids().len() >= 2 {
                     choices.push((
                         2,
                         Just(BranchTaskKind::ClarifyAsk(
-                            ClarifyAskKind::AmbiguousTwinRows,
+                            ClarifyAskKind::AmbiguousClusterRows,
                         ))
                         .boxed(),
                     ));
@@ -917,7 +924,7 @@ fn arb_turn_intent_from_task_strat(
                         | DmlOperationKind::NullOffsetBackfillUpdate,
                     ..
                 } | BranchTaskKind::ConstraintOrMissingAbstain(_)
-                    | BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+                    | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
                     | BranchTaskKind::WarmFollowup(
                         WarmFollowupKind::PostVetoApprovedDelete
                             | WarmFollowupKind::PivotUpdateAfterBlockedDelete
@@ -1430,7 +1437,7 @@ fn xhard_boss_blueprint() -> RoseBlueprint {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FloorDeal {
     Weighted,
-    PairedTwins,
+    PairedClusters,
     Detective,
 }
 
@@ -1463,8 +1470,10 @@ fn arb_paired_session(
     visibility: Option<SchemaVisibility>,
 ) -> BoxedStrategy<EncounterSessionSpec> {
     let world = world.clone();
-    arb_session_envelope(act, visibility, Some(SessionAccessMode::ReadWrite))
-        .prop_flat_map(move |session| {
+    let k = world.sorted_candidate_ids().len();
+    (arb_session_envelope(act, visibility, Some(SessionAccessMode::ReadWrite)), 0..k, 1..k)
+        .prop_flat_map(move |(session, first, delta)| {
+            let second_choice = ClusterChoiceIndex((first + delta) % k);
             let (detective, aftermath) = detective_arc(&world);
             let turn = |depth, task| {
                 arb_turn_intent_from_task_strat(act, &world, &session, depth, Just(task).boxed())
@@ -1473,8 +1482,8 @@ fn arb_paired_session(
                 turn(0, detective),
                 turn(
                     1,
-                    BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(
-                        TwinChoice::First,
+                    BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(
+                        ClusterChoiceIndex(first),
                     )),
                 ),
                 turn(
@@ -1487,17 +1496,17 @@ fn arb_paired_session(
                 .prop_map(move |(root, first, followup, independent, order)| {
                     let mut second = first.clone();
                     second.task = BranchTaskKind::ClarifyAsk(
-                        ClarifyAskKind::AmbiguousTwinResolveUpdate(TwinChoice::Second),
+                        ClarifyAskKind::ResolveClusterUpdate(second_choice),
                     );
                     let leaf = |turn| RoseTree {
                         label: turn,
                         children: vec![],
                     };
-                    let twin = |turn| RoseTree {
+                    let cluster = |turn| RoseTree {
                         label: turn,
                         children: vec![leaf(followup.clone())],
                     };
-                    let branches = [twin(first), twin(second), leaf(independent)];
+                    let branches = [cluster(first), cluster(second), leaf(independent)];
                     EncounterSessionSpec {
                         session: session.clone(),
                         root: RoseTree {
@@ -1539,13 +1548,13 @@ fn arb_floor_deal(
     ];
     let world_clone = world.clone();
 
-    let can_pair = act != NurseryAct::EarlyGame
+    let can_pair = world.sorted_candidate_ids().len() >= 2 && act != NurseryAct::EarlyGame
         && budget >= act.default_nodes_per_world()
         && (world.child_schema.is_some() || world.star_schema.is_some());
     let paired = if can_pair && deal == FloorDeal::Weighted {
         prop::bool::weighted(0.18).boxed()
     } else {
-        Just(can_pair && deal == FloorDeal::PairedTwins).boxed()
+        Just(can_pair && deal == FloorDeal::PairedClusters).boxed()
     };
     (Just(core_stances).prop_shuffle(), any::<bool>(), paired)
         .prop_flat_map(move |(stances, alt_guard, paired)| {
@@ -1562,7 +1571,7 @@ fn arb_floor_deal(
             };
 
             // The paired floor spends six rooms on its main session. Main retains a second
-            // independent session by moving its second branch into the twin aftermath.
+            // independent session by moving its second branch into the cluster aftermath.
             if paired && act == NurseryAct::MainGame {
                 blueprints[1].1.children.pop();
             }
@@ -1843,7 +1852,7 @@ pub(crate) fn materialize_session_forest_on_world(
             let actual_task = nodes[nid].task_kind.clone();
             let expandable = !matches!(
                 actual_task,
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinRows)
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
             );
             if expandable && !entry.rose.children.is_empty() {
                 *max_fanout = (*max_fanout).max(entry.rose.children.len().min(4));
@@ -1933,7 +1942,7 @@ pub(crate) fn build_act_eval_suite_impl(
             Just((0..full_worlds).collect::<Vec<_>>()).prop_shuffle(),
         );
         let paired_depth = draw_strategy(&mut runner, 2usize..=3);
-        deals[slots[0]] = FloorDeal::PairedTwins;
+        deals[slots[0]] = FloorDeal::PairedClusters;
         depths[slots[0]] = Some(paired_depth);
         if let Some(&other) = slots.get(1) {
             deals[other] = FloorDeal::Detective;
