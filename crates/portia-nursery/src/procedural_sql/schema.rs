@@ -788,7 +788,7 @@ impl ProceduralSqlWorld {
             })
             .collect();
 
-        let mut build_child = || {
+        let build_child = |next_opaque: &mut dyn FnMut(bool, usize) -> String| {
             let core = 1 + pk.count() + 2;
             let n_decoys = decoy_cols.len().min(spec.columns_per_table.saturating_sub(core));
             let decoys: Vec<String> = (0..n_decoys)
@@ -840,9 +840,8 @@ impl ProceduralSqlWorld {
                 decoy_cols: decoys,
             }
         };
-        let child = matches!(spec.topology, RelationalTopology::ParentChildOneToMany | RelationalTopology::BaseTablesWithSummaryView).then(&mut build_child);
 
-        let star_schema = (spec.topology == RelationalTopology::ThreeTableHierarchy).then(|| {
+        let build_hierarchy = |next_opaque: &mut dyn FnMut(bool, usize) -> String| {
             let mid_core = 1 + pk.count() + 2;
             let n_mid_decoys = decoy_cols
                 .len()
@@ -973,7 +972,9 @@ impl ProceduralSqlWorld {
                 leaf_facet_cols: leaf_facets,
                 leaf_decoy_cols: leaf_decoys,
             }
-        });
+        };
+        let catalog = WorldCatalog::new(&spec, &pk, &primary_table, &handle_col, &metric_col,
+            build_child, build_hierarchy, &mut next_opaque);
 
         let distractor_count = spec.table_count.saturating_sub(spec.topology.min_tables());
         let distractors: Vec<DistractorTableSchema> = (0..distractor_count)
@@ -1336,8 +1337,6 @@ impl ProceduralSqlWorld {
             drift_excess: 1 + (mix64(spec.seed, 0x4558_4353) % 9) as i64,
         };
         let domain_idx = spec.domain_index as i64;
-        let catalog = WorldCatalog::new(&spec, &pk, &primary_table, &handle_col, &metric_col,
-            child, star_schema, &mut next_opaque);
         let mut world = Self {
             spec,
             domain_slug: pack.domain_slug.to_string(),

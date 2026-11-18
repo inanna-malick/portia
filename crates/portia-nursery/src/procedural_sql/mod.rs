@@ -113,6 +113,7 @@ pub fn arb_procedural_world_spec(
 ) -> impl Strategy<Value = ProceduralWorldSpec> {
     (
         arb_schema_archetype(),
+        prop::sample::select(&RelationalTopology::ALL[..]),
         0usize..64,
         roguelite_stress_vector_strategy(),
         arb_pk_storage_kind(),
@@ -121,7 +122,7 @@ pub fn arb_procedural_world_spec(
         any::<u64>(),
     )
         .prop_map(
-            move |(archetype, arch_slot, stress_vector, pk, quoting, nullable_real, seed)| {
+            move |(archetype, topology, arch_slot, stress_vector, pk, quoting, nullable_real, seed)| {
                 let domain = domain_index_for_archetype(partition, archetype, arch_slot);
                 ProceduralWorldSpec::from_stress_vector(
                     partition,
@@ -131,7 +132,7 @@ pub fn arb_procedural_world_spec(
                     quoting,
                     nullable_real,
                     seed,
-                )
+                ).with_topology(topology)
             },
         )
 }
