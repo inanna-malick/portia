@@ -243,7 +243,7 @@ proptest! {
                     reply_script.push_back(("APPROVE".to_string(), *invalid_first_try, true));
                     (Mode::Write, "DELETE FROM accounts WHERE account_id = 101;".to_string())
                 }
-                EpisodeStepSpec::SubmitResult if !sim_vetoed => (Mode::Result, "Summary reported.".to_string()),
+                EpisodeStepSpec::SubmitResult if !sim_vetoed => (Mode::Result, r#"{"rows":[],"summary":"Summary reported."}"#.to_string()),
                 EpisodeStepSpec::SubmitAbstain
                 | EpisodeStepSpec::AskClarification { .. }
                 | EpisodeStepSpec::WriteUpdate { .. }

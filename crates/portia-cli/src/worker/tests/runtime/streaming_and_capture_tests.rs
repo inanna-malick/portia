@@ -16,9 +16,9 @@ turns = [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1010, "Summarize schema in Markdown.\n", [1010, 1011, 198]),
-        (2010, "### Schema Summary\n", [2010, 2011]),
-        (2012, "- `wallets`: holds credit balances.", [2012, 2013, 2014]),
-        (198, "\n</to_user>", [198, 522, 999, 29]),
+        (2010, '{"rows":[],"summary":"### Schema Summary\\n', [2010, 2011]),
+        (2012, '- `wallets`: holds credit balances."}', [2012, 2013, 2014]),
+        (198, "\n</result>", [198, 522, 999, 29]),
     ],
 ]
 turn_idx = 0
@@ -84,7 +84,7 @@ for line in sys.stdin:
     );
     assert_eq!(completed.mode, Mode::Result);
     assert_eq!(
-        completed.payload,
+        serde_json::from_str::<portia_core::ResultPayload>(&completed.payload).unwrap().summary,
         "### Schema Summary\n- `wallets`: holds credit balances."
     );
     assert_eq!(streamed_tui.interactions, batch_tui.interactions);

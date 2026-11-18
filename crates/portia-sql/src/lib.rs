@@ -13,7 +13,7 @@ pub mod v2_pointer_bridge;
 
 pub use bound_sql::{
     bind_query_ast, bind_sql_for_dialect, BoundReadQuery, BoundSqlStatement, BoundWriteStatement,
-    SqlBindError, WriteScopeProbe,
+    InsertColumnCheck, SqlBindError, WriteScopeProbe,
 };
 
 pub use grammar_trie::{
@@ -40,7 +40,7 @@ pub use backend::{
     SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 pub use engine::{
-    clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
+    inspect_row_provenance, CandidateObservation, RowProvenanceReport, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
     collect_tables_from_sql_query_ast, collect_tables_from_sql_query_ast_for_dialect,
     diff_shadow_databases, dump_all_tables, list_sqlite_user_tables,
     parse_normalized_probe_command, parse_normalized_probe_command_for_dialect,

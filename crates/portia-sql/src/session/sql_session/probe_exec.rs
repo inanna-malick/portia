@@ -60,8 +60,8 @@ impl LiveSqlSessionDriver {
             TypedTurnAction::AskUser { question } => {
                 self.execute_turn(Mode::Ask, question, ask_callback)
             }
-            TypedTurnAction::SubmitResult { report_json } => {
-                self.execute_turn(Mode::Result, &report_json.to_string(), ask_callback)
+            TypedTurnAction::SubmitResult { payload } => {
+                self.execute_turn(Mode::Result, &serde_json::json!(payload).to_string(), ask_callback)
             }
             TypedTurnAction::AbstainTask { abstain_json } => {
                 self.execute_turn(Mode::Abstain, &abstain_json.to_string(), ask_callback)

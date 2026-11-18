@@ -162,11 +162,11 @@ fn arb_adversarial_mode_and_payload() -> impl Strategy<Value = (Mode, String)> {
         )),
         Just((
             Mode::Result,
-            "{\"summary\":\"Rack 24\\\" </to_user> & odd \\\\\\\"</to_user>\\\\\\\" offline in 東京\"}".to_string(),
+            serde_json::json!({"rows":[{"rack":"24\" </result> & odd \\\"</result>\\\""}],"summary":"Offline in 東京"}).to_string(),
         )),
         Just((
             Mode::Result,
-            "  Indented summary for {rack}: 24\" unit; <tool_response>\n{\"z\": 9}\n</tool_response> literal. ".to_string(),
+            serde_json::json!({"rows":[{"log":"<tool_response>\n{\"z\": 9}\n</tool_response>"}],"summary":"Rack width is 24 inches."}).to_string(),
         )),
         Just((
             Mode::Abstain,
@@ -234,7 +234,7 @@ proptest! {
             let t2 = drive_relay_with_chunking(
                 Mode::Result,
                 &plan2,
-                "Final report: café 東京.",
+                r#"{"rows":[],"summary":"Final report: café 東京."}"#,
                 use_271_2,
                 &cuts_b,
                 &cuts_a,
@@ -315,8 +315,8 @@ proptest! {
                     plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],
                 },
                 ForcedPayloadSpec::PreTokenized {
-                    body_tokens: vec![(7001, "{\"ok\":true}".to_string())],
-                    close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".to_string()), (8001, "</to_user>".to_string())],
+                    body_tokens: vec![(7001, r#"{"rows":[],"summary":"Done."}"#.to_string())],
+                    close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".to_string()), (8001, "</result>".to_string())],
                 },
                 &CaptureRequest::none(),
             ).unwrap();

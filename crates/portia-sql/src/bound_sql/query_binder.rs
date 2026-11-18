@@ -19,6 +19,7 @@ use super::{BoundReadQuery, QualifiedTableRef, SqlBindError, SqlObjectNameError}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct QueryScopeAcc {
+    pub(super) column_refs: BTreeSet<(TableName, Option<String>)>,
     pub(super) direct_tables: BTreeSet<TableName>,
     pub(super) direct_qualified: BTreeSet<QualifiedTableRef>,
     pub(super) referenced_cte_ids: BTreeSet<usize>,
@@ -26,6 +27,7 @@ pub(super) struct QueryScopeAcc {
 
 impl QueryScopeAcc {
     pub(super) fn merge(&mut self, other: Self) {
+        self.column_refs.extend(other.column_refs);
         self.direct_tables.extend(other.direct_tables);
         self.direct_qualified.extend(other.direct_qualified);
         self.referenced_cte_ids.extend(other.referenced_cte_ids);
@@ -53,6 +55,7 @@ impl<'a> QueryBinder<'a> {
     }
 
     pub(super) fn finish_transitive(self, root_acc: QueryScopeAcc) -> BoundReadQuery {
+        let mut column_refs = root_acc.column_refs;
         let mut referenced_tables = root_acc.direct_tables;
         let mut referenced_qualified_tables = root_acc.direct_qualified;
         let mut visited = BTreeSet::new();
@@ -60,12 +63,14 @@ impl<'a> QueryBinder<'a> {
         while let Some(cte_id) = stack.pop() {
             if visited.insert(cte_id) {
                 let def = &self.cte_defs[cte_id];
+                column_refs.extend(def.column_refs.iter().cloned());
                 referenced_tables.extend(def.direct_tables.iter().cloned());
                 referenced_qualified_tables.extend(def.direct_qualified.iter().cloned());
                 stack.extend(def.referenced_cte_ids.iter().copied());
             }
         }
         BoundReadQuery {
+            column_refs,
             referenced_tables,
             referenced_qualified_tables,
         }

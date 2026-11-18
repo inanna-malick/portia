@@ -29,7 +29,7 @@ CONFIRM_ALLOW_TASK = [
          "UPDATE bgp_flap_events SET active = FALSE, mitigation_note = 'drained-via-rpc' WHERE flap_id = 10", "</sql>"),
     turn(18104, "READ", 1007, "Verify committed PostgreSQL update.", 2007,
          "SELECT flap_id, active, mitigation_note FROM bgp_flap_events WHERE flap_id = 10", "</sql>"),
-    turn(27604, "RESULT", 1008, "Report drained flap.", 2008, '{"drained_flap_id": 10}', "</to_user>"),
+    turn(27604, "RESULT", 1008, "Report drained flap.", 2008, '{"rows": [{"drained_flap_id": 10}], "summary": "Verified."}', "</result>"),
 ]
 
 OPERATOR_VETO_TASK = [

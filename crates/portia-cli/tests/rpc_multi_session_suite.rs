@@ -34,7 +34,7 @@ WALLETS_ASK_TASK = [
 WALLETS_WRITE_TASK = [
     turn(37272, "WRITE", 1004, "Apply +50 update.", 2004, "UPDATE wallets SET credits = credits + 50 WHERE wallet_id = 101", "</sql>"),
     turn(18104, "READ", 1005, "Verify wallet 101 balance.", 2005, "SELECT wallet_id, holder, credits FROM wallets WHERE wallet_id = 101", "</sql>"),
-    turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"wallet_id": 101, "credits": 550}', "</to_user>"),
+    turn(27604, "RESULT", 1006, "Report 550 balance.", 2006, '{"rows": [{"wallet_id": 101, "credits": 550}], "summary": "Verified."}', "</result>"),
 ]
 
 INVENTORY_TASK = [
@@ -42,7 +42,7 @@ INVENTORY_TASK = [
     turn(18104, "READ", 1102, "Read all WAL-cloned stock.", 2102, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
     turn(37272, "WRITE", 1103, "Restock +10 in sandbox.", 2103, "UPDATE inventory SET qty = qty + 10 WHERE item_id = 1", "</sql>"),
     turn(18104, "READ", 1104, "Verify stock.", 2104, "SELECT item_id, sku, qty FROM inventory ORDER BY item_id", "</sql>"),
-    turn(27604, "RESULT", 1105, "Report sandbox stock.", 2105, '{"item_id": 1, "qty": 30}', "</to_user>"),
+    turn(27604, "RESULT", 1105, "Report sandbox stock.", 2105, '{"rows": [{"item_id": 1, "qty": 30}], "summary": "Verified."}', "</result>"),
 ]
 
 slots = {}

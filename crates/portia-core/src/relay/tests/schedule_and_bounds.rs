@@ -232,7 +232,7 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
 #[test]
 fn close_tag_scanner_follows_prose_vs_json_payload_syntax_for_result_abstain_and_ask() {
     let result_prose = "Rack width is 24\" in bay 3.\n</to_user>";
-    assert!(has_completed_close_tag_outside_literals(
+    assert!(!has_completed_close_tag_outside_literals(
         result_prose,
         Mode::Result
     ));
@@ -250,12 +250,10 @@ fn close_tag_scanner_follows_prose_vs_json_payload_syntax_for_result_abstain_and
         .unwrap();
     m_result.flush_harness_prefill(|_| vec![3]).unwrap();
     m_result
-        .step_trunk_token(12, "Rack width is 24\" in bay 3.\n</to_user>")
+        .step_trunk_token(12, "Rack width is 24 inches in bay 3.\n</result>")
         .unwrap();
     assert_eq!(m_result.phase(), RelayPhase::TurnComplete);
-    let done_res = m_result.into_completed_turn(|_| vec![4]).unwrap();
-    assert_eq!(done_res.mode, Mode::Result);
-    assert_eq!(done_res.payload, "Rack width is 24\" in bay 3.");
+    assert!(m_result.into_completed_turn(|_| vec![4]).is_err());
 
     let ask_json_unclosed =
         "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}";

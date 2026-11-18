@@ -81,7 +81,7 @@ proptest! {
             w.push_turn(Mode::Write, &plan_text, "UPDATE accounts SET v = 2 WHERE id = 7;", double_nl_flags[2]);
             if yolo_mode || operator_approves {
                 w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[3]);
-                w.push_turn(Mode::Result, &plan_text, r#"{"summary":"updated"}"#, double_nl_flags[4]);
+                w.push_turn(Mode::Result, &plan_text, r#"{"rows":[],"summary":"updated"}"#, double_nl_flags[4]);
             } else {
                 w.push_turn(Mode::Abstain, &plan_text, r#"{"reason":"vetoed"}"#, double_nl_flags[3]);
             }

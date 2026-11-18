@@ -275,6 +275,9 @@ impl<'a> QueryBinder<'a> {
                                 "Unknown table or alias `{qual}` in SELECT `{qual}.*`"
                             )));
                         };
+                        if let Some(schema) = rel_cols.physical_schema() {
+                            acc.column_refs.insert((TableName::for_dialect(&schema.table_name, self.dialect), None));
+                        }
                         rel_cols.append_known_cols_and_arity(
                             self.dialect,
                             &mut derived_out_cols,
@@ -293,6 +296,12 @@ impl<'a> QueryBinder<'a> {
                             ));
                         }
                         for (_, rel_cols) in &combined_scope[..local_from_len] {
+                            if let Some(schema) = rel_cols.physical_schema() {
+                                acc.column_refs.insert((
+                                    TableName::for_dialect(&schema.table_name, self.dialect),
+                                    None,
+                                ));
+                            }
                             rel_cols.append_known_cols_and_arity(
                                 self.dialect,
                                 &mut derived_out_cols,

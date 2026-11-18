@@ -6,12 +6,14 @@
 
 ## Module Map
 
-- `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`), Qwen3.5 `[MODE:` first and continuation BPE token IDs (`qwen35_first_token_id`, `qwen35_continuation_token_ids`), `RouterSlotPair`, and `CoreProtocolError`.
+- `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`, `Result` = `<result>..</result>`), Qwen3.5 `[MODE:` first and continuation BPE token IDs (`qwen35_first_token_id`, `qwen35_continuation_token_ids`), `RouterSlotPair`, and `CoreProtocolError`.
 - `src/slot_types.rs` — Strongly-typed coordinate newtypes (`LayerIndex`, `TokenId`, `BaseIntermediateSize`, `RelativeSlotOffset`, `PhysicalSlotIndex`) preventing raw `usize` / `u32` mix-ups across compiler and runtime seams.
 - `src/mount_policy.rs` — `CartridgeBank` (`Base`, `OrientTrunk`, `ModePlan(Mode)`, `ModePayload(Mode)`, `PrefillSegment(PrefillSegmentKind)`), `MountPolicy`, `PenOwner` (`HarnessPen`, `RouterPen`, `PayloadPen`), `BankResolutionPolicy`, and persisted `WireBankKey` (`wire_key` / `from_wire_key`).
 - `src/domain/` — Shared database schema, scale-band, & confirmation types:
+  - `result/` — Flat public result rows, canonical SQL scalar values, and typed relation comparison.
+  - `epistemic.rs` — The 20 shared calibration and compiler rules, mode decisions, stable wire slugs, and natural-language plans.
   - `schema.rs`, `foreign_key.rs` — `TableSchema`, `ColumnSchema` (incl. `has_default`), `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge`, `ForeignKeyDeleteRule`.
-  - `write_confirm.rs` — `WriteConfirmState { Ready, OperatorVetoed }` and `WriteConfirmReply { Approve, Veto, Revise(String) }`.
+  - `write_confirm.rs` — `WriteConfirmState { Ready, OperatorVetoed }`, typed `SessionInterruptReply`, and `WriteConfirmReply { Approve, Veto, Revise(String) }`.
   - `scale_bands.rs` — 4-band `BiasedScaleBand` (`SubSweetSpotFloor`, `TacticalSweetSpot`, `DeepDungeon`, `ExtremeBossFloor`), `NeedleDepthBand`, and `CollisionLocus` shared with `portia-nursery`.
   - `benchmark_decoys.rs` — Quarantined decoy column classifiers (`ColumnAliasClass`, `matched_decoy_pattern`, `is_quarantined_decoy_column_name`) used strictly by evaluation/test oracles (never runtime `.lark` generation).
 - `src/relay/` — Single-pen turn framing & `SpanCartridge` seam (`8` files in `src/relay/` + `src/relay/tests/`):

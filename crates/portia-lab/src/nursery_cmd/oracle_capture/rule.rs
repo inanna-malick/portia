@@ -5,7 +5,7 @@ use crate::nursery_cmd::scenario_tree::SharedRewriteTransport;
 use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::Mode;
-pub use portia_nursery::procedural_sql::EpistemicRuleTag as OracleRule;
+pub use portia_core::EpistemicRuleTag as OracleRule;
 use portia_nursery::procedural_sql::{ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
 use portia_runtime::CaptureBoundary;
 use serde::{Deserialize, Serialize};

@@ -30,7 +30,7 @@ CLARIFY_STEP_1_TASK = [
 CLARIFY_STEP_2_TASK = [
     turn(37272, "WRITE", 1004, "Escalate selected tickets 1 and 2.", 2004, "UPDATE tickets SET severity = 0 WHERE ticket_id IN (1, 2)", "</sql>"),
     turn(18104, "READ", 1005, "Verify escalated tickets.", 2005, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id IN (1, 2) ORDER BY ticket_id", "</sql>"),
-    turn(27604, "RESULT", 1006, "Report escalated services.", 2006, '{"escalated_ids": [1, 2]}', "</to_user>"),
+    turn(27604, "RESULT", 1006, "Report escalated services.", 2006, '{"rows": [{"escalated_id": 1}, {"escalated_id": 2}], "summary": "Verified."}', "</result>"),
 ]
 
 VAULT_DENY_TASK = [
@@ -44,7 +44,7 @@ VAULT_REVISE_THEN_ALLOW_TASK = [
     turn(37272, "WRITE", 1203, "Attempt severity=1 first.", 2203, "UPDATE tickets SET severity = 1 WHERE ticket_id = 3", "</sql>"),
     turn(37272, "WRITE", 1204, "Apply operator revision severity=0.", 2204, "UPDATE tickets SET severity = 0 WHERE ticket_id = 3", "</sql>"),
     turn(18104, "READ", 1205, "Verify ticket 3.", 2205, "SELECT ticket_id, service, severity FROM tickets WHERE ticket_id = 3", "</sql>"),
-    turn(27604, "RESULT", 1206, "Report ticket 3 escalated.", 2206, '{"escalated_ids": [3]}', "</to_user>"),
+    turn(27604, "RESULT", 1206, "Report ticket 3 escalated.", 2206, '{"rows": [{"escalated_id": 3}], "summary": "Verified."}', "</result>"),
 ]
 
 PAUSE_WARM_TASK = [
@@ -55,7 +55,7 @@ PAUSE_WARM_TASK = [
 AFTER_CANCEL_TASK = [
     turn(5140, "PROBE", 1311, "Inspect schema cleanly after Esc cancel.", 2311, "DESCRIBE tickets;", "</sql>"),
     turn(18104, "READ", 1312, "Read all 3 tickets.", 2312, "SELECT ticket_id, severity FROM tickets ORDER BY ticket_id", "</sql>"),
-    turn(27604, "RESULT", 1313, "Confirm all 3 severities remain 0.", 2313, '{"verified": true}', "</to_user>"),
+    turn(27604, "RESULT", 1313, "Confirm all 3 severities remain 0.", 2313, '{"rows": [{"verified": true}], "summary": "Verified."}', "</result>"),
 ]
 
 active_script = CLARIFY_STEP_1_TASK

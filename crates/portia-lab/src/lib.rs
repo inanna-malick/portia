@@ -8,6 +8,7 @@ pub mod rust_driver;
 pub mod synth_user;
 pub(crate) mod worker_pool;
 
+pub use portia_core::EpistemicRuleTag;
 pub use lab_cli::{
     execute_lab_command, CombinedNurseryAllReport, LabCli, LabCommands, RustAstLiveSweepSummary,
     RustAstSweepRunConfig,

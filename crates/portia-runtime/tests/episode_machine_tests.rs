@@ -46,7 +46,7 @@ fn out_of_context_write_confirm_supports_revise_fk_error_on_approve_and_veto_sea
     worker.push_turn(
         Mode::Result,
         "Report verified balance.",
-        r#"{"summary":"Updated account 7 balance to 900."}"#,
+        r#"{"rows":[],"summary":"Updated account 7 balance to 900."}"#,
         false,
     );
 
@@ -202,7 +202,7 @@ fn double_newline_tid_271_heals_to_198_on_both_mock_and_live_stdio_worker() {
     let mut env = MockDomainEnv { yolo: true, ..MockDomainEnv::default() };
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
     worker.push_turn(Mode::Probe, "Check catalog.", "SHOW TABLES;", true);
-    worker.push_turn(Mode::Result, "Finish cleanly.", r#"{"summary":"ok"}"#, true);
+    worker.push_turn(Mode::Result, "Finish cleanly.", r#"{"rows":[],"summary":"ok"}"#, true);
 
     let (events, receipt, _) = drive_episode_with_worker(
         &mut env,
@@ -238,7 +238,7 @@ samples = [
     (4001, "SHOW TABLES;"), (198, "\n"), (5001, "</sql>"),
     (27604, " RESULT"), (60, "]"),
     (3002, " Done."), (271, "\n\n"),
-    (4002, "{\"summary\":\"ok\"}"), (198, "\n"), (5002, "</to_user>"),
+    (4002, "{\"rows\":[],\"summary\":\"ok\"}"), (198, "\n"), (5002, "</result>"),
 ]
 for raw in sys.stdin:
     req = json.loads(raw)

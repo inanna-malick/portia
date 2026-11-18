@@ -45,7 +45,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
         (
             Mode::Result,
             "Return wallets.",
-            "{\"wallet_id\":101,\"holder\":\"Inanna\",\"credits\":500}",
+            r#"{"rows": [{"wallet_id": 101, "holder": "Inanna", "credits": 500}], "summary": "Verified."}"#,
         ),
     ]);
     let mut needs_reset = true;
@@ -162,7 +162,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         (
             Mode::Result,
             "Summarize wallet balance on 4B-Base.",
-            "Wallet 101 (Inanna) holds 500 credits on 4B-Base.",
+            r#"{"rows": [], "summary": "Wallet 101 (Inanna) holds 500 credits on 4B-Base."}"#,
         ),
     ]);
     let mut needs_reset = true;

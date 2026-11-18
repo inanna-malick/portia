@@ -67,7 +67,7 @@ pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
     adapt_task_to_world, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, TwinChoice,
     DbTableState, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
-    NodeWorldState, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
+    NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };
 pub use tree::{

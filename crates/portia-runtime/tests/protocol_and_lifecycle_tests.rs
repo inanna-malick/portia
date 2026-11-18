@@ -208,7 +208,7 @@ fn token_budget_exhaustion_cancellation_and_warm_session_reset_policy() {
     warm_worker.push_turn(
         Mode::Result,
         "Done.",
-        r#"{"summary":"warm task ok"}"#,
+        r#"{"rows":[],"summary":"warm task ok"}"#,
         false,
     );
     let warm_cfg = EpisodeConfig {

@@ -31,7 +31,8 @@ mod slot_types;
 
 pub use domain::{
     normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema,
-    WriteConfirmReply, WriteConfirmState,
+    format_sql_blob_cell, CanonicalF64, EpistemicRuleTag, ProjectionMatch, ResultPayload, ResultRowObject, SessionInterruptReply,
+    SqlScalar, TypedRelation, WriteConfirmReply, WriteConfirmState,
 };
 pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
 pub use provenance::{
@@ -135,7 +136,8 @@ impl Mode {
     pub const fn route_tag(self) -> RouteTag {
         match self {
             Mode::Probe | Mode::Read | Mode::Write => RouteTag::ToDatabase,
-            Mode::Ask | Mode::Result | Mode::Abstain => RouteTag::ToInquirer,
+            Mode::Ask | Mode::Abstain => RouteTag::ToInquirer,
+            Mode::Result => RouteTag::Result,
         }
     }
 
@@ -167,6 +169,7 @@ impl fmt::Display for Mode {
 pub enum RouteTag {
     ToDatabase,
     ToInquirer,
+    Result,
 }
 
 impl RouteTag {
@@ -174,6 +177,7 @@ impl RouteTag {
         match self {
             RouteTag::ToDatabase => "<sql>",
             RouteTag::ToInquirer => "<to_user>",
+            RouteTag::Result => "<result>",
         }
     }
 
@@ -181,16 +185,18 @@ impl RouteTag {
         match self {
             RouteTag::ToDatabase => "</sql>",
             RouteTag::ToInquirer => "</to_user>",
+            RouteTag::Result => "</result>",
         }
     }
 
-    /// Accepted closing tags for this route (`</sql>` and `</to_user>` canonical; `ToDatabase`
+    /// Accepted closing tags for this route. `ToDatabase`
     /// retains unconstrained Qwen `<tool_call>` compatibility while `ToInquirer` accepts only
-    /// canonical `</to_user>` so prose mentioning `</report>` or `</tool_call>` never truncates).
+    /// canonical `</to_user>` and `Result` accepts only `</result>`.
     pub const fn accepted_close_tags(self) -> &'static [&'static str] {
         match self {
             RouteTag::ToDatabase => &["</sql>", "</tool_call>", "</to_database>", "</to_sql>"],
             RouteTag::ToInquirer => &["</to_user>"],
+            RouteTag::Result => &["</result>"],
         }
     }
 }

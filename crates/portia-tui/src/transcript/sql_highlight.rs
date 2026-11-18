@@ -10,11 +10,13 @@ use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
-const WIRE_TAGS: [&str; 6] = [
+const WIRE_TAGS: [&str; 8] = [
     "<sql>",
     "</sql>",
     "<to_user>",
     "</to_user>",
+    "<result>",
+    "</result>",
     "<to_code>",
     "</to_code>",
 ];

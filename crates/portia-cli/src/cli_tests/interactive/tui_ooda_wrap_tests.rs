@@ -81,7 +81,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
         (
             Mode::Result,
             "Summarize applied update.",
-            "# Batch Updated\nUpdated `poster_altitude_m` to 2500 for `chamonix-2026`.",
+            r##"{"rows": [], "summary": "# Batch Updated\nUpdated `poster_altitude_m` to 2500 for `chamonix-2026`."}"##,
         ),
     ]);
 
@@ -116,7 +116,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
     assert!(formatted_repl.contains("├─ [OODA: ORIENT] Mode: WRITE · Confirmed (route: <sql>)"));
     assert!(formatted_repl.contains("├─ [OODA: ACT -> sql] SQL WRITE:"));
     assert!(formatted_repl.contains("├─ [OODA: OBSERVE <- DB] Applied (1 row(s) updated)"));
-    assert!(formatted_repl.contains("╰─ [OODA: RESULT -> to_user] Assistant:"));
+    assert!(formatted_repl.contains("╰─ [OODA: RESULT -> result] Assistant:"));
 
     for width in [120usize, 140usize, 180usize] {
         let plain = render_two_pane_tui_frame(&tui_state, width, 90, false);
@@ -151,8 +151,8 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "missing Out-of-Context Write Confirmation banner at width {width}"
         );
         assert!(
-            plain.contains("[OODA: RESULT -> to_user] Assistant:"),
-            "missing [OODA: RESULT -> to_user] at width {width}"
+            plain.contains("[OODA: RESULT -> result] Assistant:"),
+            "missing [OODA: RESULT -> result] at width {width}"
         );
         assert!(
             !ansi.contains("\x1b[38;5;244m"),

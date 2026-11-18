@@ -79,7 +79,7 @@ turns = [
         [34549, " RESULT"],
         [60, "]"],
         [1001, "Confirm step one.\n"],
-        [2001, "Inserted step_one.\n</to_user>"],
+        [2001, '{"rows": [], "summary": "Inserted step_one."}\n</result>'],
     ],
     [
         [45829, " WRITE"],
@@ -91,7 +91,7 @@ turns = [
         [34549, " RESULT"],
         [60, "]"],
         [1001, "Confirm step two.\n"],
-        [2001, "Inserted step_two.\n</to_user>"],
+        [2001, '{"rows": [], "summary": "Inserted step_two."}\n</result>'],
     ],
 ]
 turn_idx = 0

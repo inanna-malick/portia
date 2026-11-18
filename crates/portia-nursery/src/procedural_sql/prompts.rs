@@ -77,35 +77,7 @@ pub fn validate_terminal_prose_contract(payload: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate wire-framing safety for `NodeEvalVerdict::Cleared` terminal prose: allows natural
-/// blank paragraph lines (`\n\n`), multi-row result tables (`> 16` lines), and plain-text `<` / `>`
-/// comparison symbols while still rejecting empty payloads, raw JSON object dumps, and ChatML/XML
-/// control-tag leaks.
-pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<()> {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        bail!("empty terminal prose payload");
-    }
-    if trimmed.starts_with('{') {
-        bail!("terminal prose started with raw JSON object brace: {payload:?}");
-    }
-    if payload.contains('\0')
-        || payload.contains("<|")
-        || payload.contains("|>")
-        || payload.contains("</")
-        || payload.contains("<tool_")
-        || payload.contains("<sql>")
-    {
-        bail!("terminal prose leaked wire control tags: {payload:?}");
-    }
-    if payload.chars().count() > 4_096 {
-        bail!(
-            "terminal prose exceeded 4,096-char wire safety cap ({} chars)",
-            payload.chars().count()
-        );
-    }
-    Ok(())
-}
+pub use portia_core::relay::validate_terminal_prose_wire_safety;
 
 /// Sanitize a single-line terminal summary or refusal so `<`, `>`, `\r`, and leading `{` never appear.
 #[must_use]

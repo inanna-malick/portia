@@ -3,6 +3,7 @@
 
 mod authorizer;
 mod query_ast;
+mod row_provenance;
 mod shadow_diff;
 mod types;
 
@@ -26,6 +27,7 @@ pub use query_ast::{
     parse_single_write_statement_target_and_op_for_dialect, parse_single_write_target_table,
     NormalizedProbeCommand, QualifiedTableRef, SqlAstError, SqlObjectNameError, SqlWriteOp,
 };
+pub use row_provenance::{inspect_row_provenance, CandidateObservation, RowProvenanceReport};
 pub use shadow_diff::{
     clone_backend_to_temp, diff_shadow_databases, dump_all_tables, verify_shadow_equivalence,
 };

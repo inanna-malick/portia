@@ -218,7 +218,7 @@ pub fn format_human_readable_session_events(
                 );
             }
             Mode::Result => {
-                lines.push("╰─ [OODA: RESULT -> to_user] Assistant:".to_string());
+                lines.push("╰─ [OODA: RESULT -> result] Assistant:".to_string());
                 for pl_line in clean_payload.lines() {
                     lines.push(format!("     {pl_line}"));
                 }

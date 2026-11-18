@@ -81,20 +81,20 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         .unwrap()
         .payload_body(
             2000,
-            r#"{"status":"ok","evidence_ids":["obs-0001"]}"#,
+            r#"{"rows":[{"credit":550}],"summary":"Verified."}"#,
             |_| vec![248046, 198],
         )
         .unwrap();
 
     assert_eq!(completed.mode, Mode::Result);
-    assert_eq!(completed.route, RouteTag::ToInquirer);
+    assert_eq!(completed.route, RouteTag::Result);
     assert_eq!(completed.plan, "Report the verified balance.");
     assert!(completed
         .full_wire_text
-        .contains("\nPlan: Report the verified balance.\n</think>\n<to_user>\n"));
+        .contains("\nPlan: Report the verified balance.\n</think>\n<result>\n"));
     assert!(completed
         .full_wire_text
-        .ends_with("\n</to_user><|im_end|>\n"));
+        .ends_with("\n</result><|im_end|>\n"));
     assert!(matches!(
         completed.action,
         TypedTurnAction::SubmitResult { .. }
@@ -113,6 +113,17 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         .unwrap()
         .payload_body(2000, "{not-valid-json", |_| vec![248046, 198]);
     assert!(bad_result.is_err());
+    for invalid in [
+        "Plain prose",
+        r#"{"summary":"No rows field"}"#,
+        r#"{"rows":[],"summary":"Done","extra":true}"#,
+        r#"{"rows":[{"value":{"nested":true}}],"summary":"Done"}"#,
+        r#"{"rows":[],"summary":"</result>"}"#,
+        r#"{"rows":[],"summary":"  "}"#,
+    ] {
+        assert!(TypedTurnAction::parse_for_mode(Mode::Result, invalid).is_err(), "{invalid}");
+    }
+
 
     assert_eq!(TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n[MODE:");
     let mut lotl_relay = RelayMachine::new();

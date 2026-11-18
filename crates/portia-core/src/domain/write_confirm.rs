@@ -33,6 +33,28 @@ impl WriteConfirmState {
     }
 }
 
+/// A typed response from the operator or the conversational session scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionInterruptReply {
+    ApproveWrite,
+    VetoWrite,
+    ReviseWrite { operator_note: String },
+    ClarifyAnswer(String),
+    PrematureAskNudge(String),
+    YieldTerminalAsk,
+}
+
+impl From<WriteConfirmReply> for SessionInterruptReply {
+    fn from(reply: WriteConfirmReply) -> Self {
+        match reply {
+            WriteConfirmReply::Approve => Self::ApproveWrite,
+            WriteConfirmReply::Veto => Self::VetoWrite,
+            WriteConfirmReply::Revise(operator_note) => Self::ReviseWrite { operator_note },
+        }
+    }
+}
+
 /// Parsed operator decision on an out-of-context `[MODE: WRITE]` confirmation prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WriteConfirmReply {

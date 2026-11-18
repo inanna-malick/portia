@@ -13,11 +13,11 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
         Mode::Read
     ));
     assert!(has_completed_close_tag_outside_literals(
-        "{\"note\": \"</to_user>\"}\n</to_user>",
+        "{\"note\": \"</result>\"}\n</result>",
         Mode::Result
     ));
     assert!(!has_completed_close_tag_outside_literals(
-        "{\"note\": \"</to_user>",
+        "{\"note\": \"</result>",
         Mode::Result
     ));
 
@@ -62,8 +62,8 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
         "SELECT 1;\n</sql>"
     );
     assert_eq!(
-        normalize_lotl_wire_chunk("{\"ok\":true}\n</to_user>", Some(Mode::Result)),
-        "{\"ok\":true}\n</to_user>"
+        normalize_lotl_wire_chunk("{\"ok\":true}\n</result>", Some(Mode::Result)),
+        "{\"ok\":true}\n</result>"
     );
     assert_eq!(
         normalize_lotl_wire_chunk("Cannot modify.\n</to_user>", Some(Mode::Abstain)),
@@ -103,7 +103,7 @@ fn sql_and_json_scanners_and_lotl_wire_normalizer_handle_quoted_literals_and_tag
         Mode::Result
     ));
     assert!(has_completed_close_tag_outside_literals(
-        "Legacy logs used </report> and </tool_call> tags.\n</to_user>",
+        "Legacy logs used </report> and </tool_call> tags.\n</result>",
         Mode::Result
     ));
 }

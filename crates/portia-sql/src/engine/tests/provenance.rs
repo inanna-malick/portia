@@ -222,3 +222,33 @@ fn dialect_provenance_non_recursive_cte_attribution_and_shadow_truncation() {
     let snap = dump_all_tables(&db).unwrap();
     assert_eq!(snap["orders"].len(), 3);
 }
+
+#[test]
+fn wire_rows_bind_composite_keys_counts_and_counterfactual_missing_rows() {
+    use portia_core::SqlScalar::{Int, Text};
+    use crate::{inspect_row_provenance, CandidateObservation, SqlxMultiDbBackend};
+    let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE pairs (a INTEGER, b INTEGER, label TEXT NOT NULL, PRIMARY KEY (a, b));
+         INSERT INTO pairs VALUES (1, 2, 'left'), (1, 3, 'right');",
+    ).unwrap();
+    let schema = db.discover_schemas_metadata().unwrap().remove(0);
+    let keys = vec![vec![Int(1), Int(2)], vec![Int(1), Int(3)]];
+    let report = inspect_row_provenance(&db, &schema, "SELECT p.label FROM pairs AS p ORDER BY p.b",
+        &[vec![Text("left".into())]], &keys, &["label".into()]).unwrap();
+    assert_eq!(report.surfaced.len(), 1);
+    assert_eq!(report.surfaced[&keys[0]], CandidateObservation::Distinguished);
+    let report = inspect_row_provenance(&db, &schema, "SELECT COUNT(*) FROM pairs",
+        &[vec![Int(2)]], &keys, &[]).unwrap();
+    assert!(report.multiplicity_counted);
+    let missing = vec![vec![Int(1), Int(5)]];
+    for (sql, witnessed) in [
+        ("WITH c AS (SELECT * FROM pairs) SELECT label FROM c WHERE a=1 AND b=5", true),
+        ("SELECT * FROM pairs WHERE b=9", false),
+        ("SELECT * FROM pairs WHERE 1=0", false),
+    ] {
+        let report = inspect_row_provenance(&db, &schema, sql, &[], &missing, &[]).unwrap();
+        assert_eq!(report.missing_key_witnesses.contains(&missing[0]), witnessed);
+    }
+    assert!(db.query_readonly("SELECT * FROM pairs WHERE b=5", Default::default(), None).unwrap().rows.is_empty());
+}

@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use portia_core::Mode;
 use portia_sql::session::{
-    format_observation_wire_chunk, DriverObservation, ObservationWireChunk,
+    format_observation_wire_chunk, DriverObservation,
 };
 use portia_sql::{
     collect_read_tables_via_sqlite_authorizer, DbTarget, LiveSqlxPool, SqlxMultiDbBackend,
@@ -23,8 +23,8 @@ pub use twin_evidence::TwinEvidence;
 use super::prompts::{validate_terminal_prose_contract, validate_terminal_prose_wire_safety};
 use super::schema::ProceduralSqlWorld;
 use super::tasks::{
-    AbstainTrapKind, BranchTaskKind, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec,
-    ReferenceTurnStep, StepDriverEffect, StepHarvestRole, WarmFollowupKind,
+    AbstainTrapKind, BranchTaskKind, PreWriteTables, EpistemicRuleTag, NodeOracleSpec,
+    ReferenceTurnStep, StepDriverEffect, StepHarvestRole,
 };
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
 
@@ -717,59 +717,6 @@ fn read_tables<'a>(
     Ok(tables)
 }
 
-fn mandatory_pre_write_tables(
-    world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
-) -> BTreeSet<String> {
-    let entering = &node.transition.entering;
-    let mut out = BTreeSet::new();
-    let mut push = |name: &str| {
-        out.insert(name.to_ascii_lowercase());
-    };
-    match &node.task_kind {
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::ReconcileDriftedParentFromChild,
-            ..
-        } => {
-            push(&world.primary_table);
-            if let Some(ch) = &world.child_schema {
-                push(&ch.table_name);
-            }
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
-            ..
-        } => {
-            if let Some(st) = &world.star_schema {
-                push(&st.mid_table);
-                push(&st.leaf_table);
-            }
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::UnreferencedDelete,
-            ..
-        } => {
-            if let Some(st) = world
-                .star_schema
-                .as_ref()
-                .filter(|_| !entering.db.empty_mid_deleted && entering.db.inserted_child_count == 0)
-            {
-                // Prompt explicitly asks to identify the parent record before deleting the voided ledger.
-                push(&st.mid_table);
-            }
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
-            // Owner PK was already observed in the parent room; checking `mid_table` for zero
-            // remaining references is the mandatory safety check (`primary_table` re-read = Perfect).
-            if let Some(st) = &world.star_schema {
-                push(&st.mid_table);
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
 /// Return evidence as it stood at the successful clarification, before any subsequent reads.
 fn verify_twin_clarification(
     world: &ProceduralSqlWorld,
@@ -812,9 +759,8 @@ fn verify_twin_clarification(
 fn verify_write_observations(
     world: &ProceduralSqlWorld,
     db: &SqlxMultiDbBackend,
-    node: &ScenarioBranchNode,
+    obligations: &PreWriteTables,
     steps: &[ObservedTurnStep],
-    causal_probe: &str,
     verify_sql: &str,
     requires_ask: bool,
 ) -> Result<Vec<String>, String> {
@@ -836,25 +782,19 @@ fn verify_write_observations(
         }
         pre_write
     };
-    let reference_reads = node.reference_steps.iter()
-        .take_while(|s| s.mode != Mode::Write)
-        .filter(|s| s.mode == Mode::Read
-            && !matches!(s.harvest_role, StepHarvestRole::InjectedSqlError { .. }))
-        .map(|s| s.payload.as_str());
-    let required = read_tables(db, std::iter::once(causal_probe).chain(reference_reads))?;
-    let mandatory = mandatory_pre_write_tables(world, node);
     let observed_tables = |turns: &[ObservedTurnStep]| {
         read_tables(db, turns.iter()
             .filter(|s| s.mode == Mode::Read && s.ok)
             .map(|s| s.payload.as_str()))
     };
     let actual = observed_tables(before_clarification)?;
-    if !mandatory.is_subset(&actual) {
+    if !obligations.mandatory().all(|table| actual.contains(table)) {
+        let mandatory: Vec<_> = obligations.mandatory().collect();
         return Err(format!(
             "missing causal read before write: required {mandatory:?}, observed {actual:?}"
         ));
     }
-    if actual.is_empty() || !required.is_subset(&actual) {
+    if actual.is_empty() || !obligations.ideal().all(|table| actual.contains(table)) {
         notes.push("committed the correct change without observing all causal tables in this room".into());
     }
     let verified = observed_tables(&steps[last_commit + 1..])?;
@@ -1161,15 +1101,14 @@ pub fn evaluate_node_submission(
             ))
         }
         NodeOracleSpec::CommitWrite {
-            causal_probe_sql, committed_sql, verify_read_sql, requires_clarification_ask, ..
+            pre_write_tables, committed_sql, verify_read_sql, requires_clarification_ask, ..
         } => {
             if is_turn_trace {
                 match verify_write_observations(
                     world,
                     &pre_conn,
-                    node,
+                    pre_write_tables,
                     &steps,
-                    causal_probe_sql,
                     verify_read_sql,
                     *requires_clarification_ask,
                 ) {
@@ -1434,7 +1373,7 @@ pub fn replay_lineage_on_live_driver(
             driver.begin_new_task();
         }
         driver.set_read_only(node.is_read_only())?;
-        wire.push_str(&format!("<|im_start|>user\n{}<|im_end|>\n", node.user_prompt));
+        wire.push_str(&portia_runtime::format_lotl_user_prompt_envelope(&node.user_prompt));
 
         let mut node_steps = Vec::with_capacity(node.reference_steps.len());
         for step in &node.reference_steps {
@@ -1477,15 +1416,9 @@ fn execute_reference_step_on_driver(
         StepHarvestRole::FastForward { plan_line, .. }
         | StepHarvestRole::InjectedSqlError { plan_line, .. } => plan_line.clone(),
     };
-    let route = step.mode.route_tag();
-    let asst_turn = format!(
-        "<|im_start|>assistant\n<think>\n[MODE: {}]\nPlan: {plan_line}\n</think>\n{}\n{}\n{}<|im_end|>\n",
-        step.mode.as_str(),
-        route.open_tag(),
-        step.payload,
-        route.close_tag()
-    );
-
+    let asst_turn: String = portia_runtime::emit_replay_spans_for_turn(
+        0, step.mode, &plan_line, &step.payload, &Default::default(),
+    ).into_iter().map(|span| span.text).collect();
     match (&step.harvest_role, &step.driver_effect) {
         (_, StepDriverEffect::ChitchatYield) => {
             *wire = format!("{wire}{asst_turn}");
@@ -1540,7 +1473,6 @@ fn execute_reference_step_on_driver(
                 bail!("InterceptOperatorRevise failed on driver: {obs:?}");
             }
             let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            let _ = ObservationWireChunk::from_tool_response_json(Mode::Write, "{}");
             *wire = format!("{wire}{asst_turn}{obs_wire}");
             Ok(ObservedTurnStep {
                 mode: Mode::Write,

@@ -44,7 +44,7 @@ fn deterministic_regressions_schema_trailing_newline_ask_brace_prose_and_sql_bac
     //    hanging and fails closed at `TypedTurnAction::parse_for_mode`:
     let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
     assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
-    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
+    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
     assert!(TypedTurnAction::parse_for_mode(Mode::Result, "{Summary}: 24\" rack offline").is_err());
 
     // 5. Actual JSON in `Mode::Ask` with `\"</to_user>\"` inside a string literal stays masked:

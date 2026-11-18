@@ -157,6 +157,7 @@ fn build_markov_custom_default_two_room_bank() -> (
             exiting: post_room0.clone(),
         },
         oracle: NodeOracleSpec::CommitWrite {
+            pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
             causal_probe_sql: probe_sql.clone(),
             initial_write_sql: ref_insert_sql.clone(),
             committed_sql: ref_insert_sql.clone(),
@@ -210,6 +211,7 @@ fn build_markov_custom_default_two_room_bank() -> (
             exiting: post_room1,
         },
         oracle: NodeOracleSpec::CommitWrite {
+            pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
             causal_probe_sql: verify_insert_sql.clone(),
             initial_write_sql: child_update_sql.clone(),
             committed_sql: child_update_sql.clone(),
@@ -479,6 +481,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
     ));
     node.ask_reply = Some(format!("Update only record {target_key} to 333."));
     node.oracle = NodeOracleSpec::CommitWrite {
+        pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
         causal_probe_sql: twin_read_sql.clone(),
         initial_write_sql: clarified_update_sql.clone(),
         committed_sql: clarified_update_sql.clone(),

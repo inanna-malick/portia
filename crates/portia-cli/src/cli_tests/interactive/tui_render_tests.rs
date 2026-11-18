@@ -33,7 +33,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         (
             Mode::Result,
             "Report updated balance.",
-            "{\"status\":\"APPLIED\",\"wallet_id\":101,\"credits\":550}",
+            r#"{"rows": [{"status": "APPLIED", "wallet_id": 101, "credits": 550}], "summary": "Verified."}"#,
         ),
     ]);
 
@@ -137,7 +137,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
         (
             Mode::Result,
             "検索結果を報告する。",
-            "{\"incident_id\":\"inc-01\",\"pop_code\":\"NRT-TOKYO-04\",\"lifecycle_state\":\"ACTIVE\",\"drop_rate_bps\":450}",
+            r#"{"rows": [{"incident_id": "inc-01", "pop_code": "NRT-TOKYO-04", "lifecycle_state": "ACTIVE", "drop_rate_bps": 450}], "summary": "Verified."}"#,
         ),
     ]);
 

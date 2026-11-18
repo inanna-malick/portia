@@ -8,7 +8,8 @@ license-file.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 recursion.workspace = true
 sqlparser.workspace = true
 

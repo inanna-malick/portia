@@ -23,7 +23,7 @@ use crate::TableName;
 
 pub use query_binder::bind_query_ast;
 pub use types::{
-    BoundReadQuery, BoundSqlStatement, BoundWriteStatement, NormalizedProbeCommand,
+    BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck, NormalizedProbeCommand,
     QualifiedTableRef, SqlAstError, SqlBindError, SqlObjectNameError, SqlWriteOp, WriteScopeProbe,
 };
 

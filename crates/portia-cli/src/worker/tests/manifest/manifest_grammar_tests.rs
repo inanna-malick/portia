@@ -19,7 +19,7 @@ fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolv
         "mode_grammars": {
             "Result": portia_core::GrammarCartridgeSpec::JsonSchema(serde_json::json!({
                 "type": "object",
-                "required": ["ok"]
+                "required": ["rows", "summary"]
             }))
         }
     });
@@ -52,15 +52,15 @@ turns = [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1003, "Answer verbatim prompt question.\n", [1003, 198]),
-        (2003, "{\"ok\":true}", [2003]),
-        (198, "\n</to_user>", [198, 523]),
+        (2003, '{"rows":[{"ok":true}],"summary":"Verified."}', [2003]),
+        (198, "\n</result>", [198, 523]),
     ],
     [
         (27604, " RESULT", [27604]),
         (60, "]", [60]),
         (1004, "Emit manifest-constrained JSON.\n", [1004, 198]),
-        (2004, "{\"ok\":true}", [2004]),
-        (198, "\n</to_user>", [198, 523]),
+        (2004, '{"rows":[{"ok":true}],"summary":"Verified."}', [2004]),
+        (198, "\n</result>", [198, 523]),
     ],
 ]
 turn_idx = 0

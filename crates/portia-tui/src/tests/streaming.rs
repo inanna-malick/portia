@@ -70,7 +70,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
         mode: Mode::Result,
         route: Mode::Result.route_tag(),
         plan: "Summarize completed settlement.".to_string(),
-        payload: "<to_user>Entry 7 settled cleanly after write confirmation.</to_user>"
+        payload: r#"<result>{"rows":[],"summary":"Entry 7 settled cleanly after write confirmation."}</result>"#
             .to_string(),
         single_pen_verified: PenScheduleVerification::Verified,
     });
@@ -90,7 +90,7 @@ fn assistant_turns_render_clean_pills_sql_confirm_cards_and_strip_xml_tags() {
     ] {
         assert!(frame.contains(expected), "missing {expected}");
     }
-    for raw_tag in ["<sql>", "</sql>", "<to_user>", "</to_user>"] {
+    for raw_tag in ["<sql>", "</sql>", "<to_user>", "</to_user>", "<result>", "</result>"] {
         assert!(!frame.contains(raw_tag), "leaked raw wire tag {raw_tag}");
     }
 }

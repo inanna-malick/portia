@@ -18,7 +18,7 @@ use crate::procedural_sql::schema::{
 };
 use crate::procedural_sql::tasks::{
     BranchTaskKind, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeWorldState,
-    ReferenceTurnStep, StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, WriteApprovalPolicy,
+    PreWriteTables, ReferenceTurnStep, StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, WriteApprovalPolicy,
 };
 
 pub(super) struct DmlPlanParts {
@@ -545,6 +545,35 @@ pub(super) fn synthesize_commit_dml(
         steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, h2));
     }
 
+    let primary = world.primary_table.as_str();
+    let pre_write_tables = match effective_op {
+        DmlOperationKind::ReconcileDriftedParentFromChild => {
+            let child = &world.child_schema.as_ref().expect("drift room has children").table_name;
+            PreWriteTables::new([primary, child.as_str()], [])
+        }
+        DmlOperationKind::RetireVoidedZeroLeafLedger => {
+            let star = world.star_schema.as_ref().expect("ledger room has a star");
+            PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
+        }
+        DmlOperationKind::UnreferencedDelete => match &world.star_schema {
+            Some(star) if !state.db.empty_mid_deleted && state.db.inserted_child_count == 0 =>
+                PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
+            _ => {
+                let dependent = world.child_schema.as_ref().map(|c| c.table_name.as_str())
+                    .or_else(|| world.star_schema.as_ref().map(|s| s.mid_table.as_str()));
+                PreWriteTables::new([], std::iter::once(primary).chain(dependent))
+            }
+        },
+        DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new([],
+            [world.star_schema.as_ref().map_or(primary, |s| s.mid_table.as_str())]),
+        _ => PreWriteTables::new([], [primary]),
+    };
+    // The parent room already established the safety of this exact vetoed proposal.
+    let pre_write_tables = if reconsidered_sql.is_some() {
+        PreWriteTables::new([], pre_write_tables.ideal().map(String::as_str))
+    } else {
+        pre_write_tables
+    };
     let oracle = match &approval {
         WriteApprovalPolicy::Approve => {
             steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, initial_write_sql.clone()));
@@ -556,6 +585,7 @@ pub(super) fn synthesize_commit_dml(
             apply_state_fn(post_state);
             post_state.db.committed_dml_history.push(initial_write_sql.clone());
             NodeOracleSpec::CommitWrite {
+                pre_write_tables,
                 causal_probe_sql: hop1_sql,
                 initial_write_sql: initial_write_sql.clone(),
                 committed_sql: initial_write_sql,
@@ -610,6 +640,7 @@ pub(super) fn synthesize_commit_dml(
             apply_state_fn(post_state);
             post_state.db.committed_dml_history.push(rev_sql.clone());
             NodeOracleSpec::CommitWrite {
+                pre_write_tables,
                 causal_probe_sql: hop1_sql,
                 initial_write_sql,
                 committed_sql: rev_sql,

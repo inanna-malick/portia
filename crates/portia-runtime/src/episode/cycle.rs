@@ -215,7 +215,7 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
 
     let final_answer = if reached_terminal {
         last_event.map(|ev| match &ev.action {
-            TypedTurnAction::SubmitResult { report_json } => report_json.clone(),
+            TypedTurnAction::SubmitResult { payload } => serde_json::json!(payload),
             TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
             TypedTurnAction::ProbeSchema { .. }
             | TypedTurnAction::ReadQuery { .. }

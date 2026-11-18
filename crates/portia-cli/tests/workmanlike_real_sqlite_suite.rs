@@ -37,7 +37,7 @@ SCRIPTS = {
     "RUN_BIG_SCAN": [
         turn(5140, "PROBE", 1001, "Probe big_events.", 2001, "DESCRIBE big_events;", "</sql>"),
         turn(18104, "READ", 1002, "Scan all 2500 rows.", 2002, "SELECT event_id, note_utf8, uuid_blob, raw_blob FROM big_events ORDER BY event_id", "</sql>"),
-        turn(27604, "RESULT", 1003, "Report truncated scan.", 2003, "Observed 2500 events cleanly.", "</to_user>"),
+        turn(27604, "RESULT", 1003, '{"rows": [], "summary": "Report truncated scan.\\", 2003, \\"Observed 2500 events cleanly."}', "</result>"),
     ],
     "RUN_GNARLY_SCHEMA": [
         turn(5140, "PROBE", 1101, "Probe reserved order table.", 2101, 'DESCRIBE "order";', "</sql>"),
@@ -47,16 +47,16 @@ SCRIPTS = {
         turn(18104, "READ", 1104, "Read view cols.", 2104, 'SELECT "index", "user-id", "first name", key FROM v_order_digest', "</sql>"),
         turn(18104, "READ", 1105, "Read 0-row untyped result.", 2105, "SELECT x, y FROM loose WHERE x = 'nonexistent'", "</sql>"),
         turn(37272, "WRITE", 1106, "Update reserved order table.", 2106, 'UPDATE "order" SET "transaction" = \'settled\' WHERE "user-id" = \'usr-7\'', "</sql>"),
-        turn(27604, "RESULT", 1107, "Report gnarly schema result.", 2107, "Updated order usr-7.", "</to_user>"),
+        turn(27604, "RESULT", 1107, '{"rows": [], "summary": "Report gnarly schema result.\\", 2107, \\"Updated order usr-7."}', "</result>"),
     ],
     "RUN_EMPTY_DB": [
         turn(5140, "PROBE", 1201, "Discover empty catalog.", 2201, "SHOW TABLES;", "</sql>"),
-        turn(27604, "RESULT", 1202, "Report 0 tables.", 2202, "Database has zero tables.", "</to_user>"),
+        turn(27604, "RESULT", 1202, '{"rows": [], "summary": "Report 0 tables.\\", 2202, \\"Database has zero tables."}', "</result>"),
     ],
     "RUN_WAL_LOCK": [
         turn(5140, "PROBE", 1301, "Probe wal_ledger.", 2301, "DESCRIBE wal_ledger;", "</sql>"),
         turn(37272, "WRITE", 1302, "Insert after concurrent WAL lock.", 2302, "INSERT INTO wal_ledger VALUES (2, 'session-write')", "</sql>"),
-        turn(27604, "RESULT", 1303, "Report WAL write.", 2303, "Committed row 2.", "</to_user>"),
+        turn(27604, "RESULT", 1303, '{"rows": [], "summary": "Report WAL write.\\", 2303, \\"Committed row 2."}', "</result>"),
     ],
 }
 

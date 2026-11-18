@@ -40,7 +40,7 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
         (
             Mode::Result,
             "Report verified post-write balance.",
-            "{\"wallet_id\": 101, \"credits\": 550, \"evidence_ids\": [\"obs-0005\"]}",
+            r#"{"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."}"#,
         ),
     ]);
     let lotl_prompt =
@@ -89,8 +89,8 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
     assert_eq!(events[4].observation.rows[0][2], 550);
     assert_eq!(events[5].mode, Mode::Result);
     match &events[5].action {
-        portia_core::relay::TypedTurnAction::SubmitResult { report_json } => {
-            assert_eq!(report_json["credits"], 550);
+        portia_core::relay::TypedTurnAction::SubmitResult { payload } => {
+            assert_eq!(serde_json::json!(payload.rows[0])["credits"], 550);
         }
         other => panic!("expected SubmitResult, got {other:?}"),
     }
@@ -238,9 +238,9 @@ fn summarize_session_outcome_classifies_all_five_outcome_states_and_extracts_fin
         ),
         make_test_session_event(
             Mode::Result,
-            "{\"wallet_id\":101,\"credits\":550}",
+            r#"{"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."}"#,
             TypedTurnAction::SubmitResult {
-                report_json: serde_json::json!({ "wallet_id": 101, "credits": 550 }),
+                payload: serde_json::from_value(serde_json::json!({"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."})).unwrap(),
             },
             true,
             0,
@@ -254,7 +254,7 @@ fn summarize_session_outcome_classifies_all_five_outcome_states_and_extracts_fin
     assert_eq!(r_completed.writes_committed, 1);
     assert_eq!(
         r_completed.final_answer,
-        Some(serde_json::json!({"wallet_id": 101, "credits": 550}))
+        Some(serde_json::json!({"rows":[{"wallet_id":101,"credits":550}],"summary":"Balance verified."}))
     );
 
     // 2. Abstained: terminal Abstain with 1 blocked write attempt (0 committed):

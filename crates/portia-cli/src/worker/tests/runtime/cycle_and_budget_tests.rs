@@ -10,8 +10,9 @@ fn token_budget_counts_all_sampled_phases_and_closing_token_without_continuation
         serde_json::json!([1001, " Inspect state."]),
         serde_json::json!([198, "\n"]),
     ];
-    tokens.extend((0..508).map(|_| serde_json::json!([2001, "x"])));
-    tokens.push(serde_json::json!([198, "\n</to_user>"]));
+    tokens.push(serde_json::json!([2000, r#"{"rows":[],"summary":""#]));
+    tokens.extend((0..507).map(|_| serde_json::json!([2001, "x"])));
+    tokens.push(serde_json::json!([198, "\"}\n</result>"]));
     for (budget, expected_phase) in [
         (1, Some("ModeLabel")),
         (3, Some("PlanBody")),
@@ -86,10 +87,10 @@ with open(sys.argv[1], 'w') as log:
             assert_eq!((*tokens_generated, *token_budget), (budget, budget));
             assert_eq!(phase_at_exhaustion, phase);
             assert!(partial_text.starts_with("<|im_start|>assistant\n<think>\n[MODE:"));
-            assert!(!partial_text.ends_with("\n</to_user>"));
+            assert!(!partial_text.ends_with("\"}\n</result>"));
             if budget == 512 {
                 assert!(partial_text.contains("Plan: Inspect state.\n"));
-                assert!(partial_text.ends_with(&"x".repeat(508)));
+                assert!(partial_text.ends_with(&"x".repeat(507)));
                 let serialized = serde_json::to_value(diagnostic).unwrap();
                 assert_eq!(serialized["kind"], "token_budget_exceeded");
                 assert_eq!(serialized["tokens_generated"], 512);
@@ -99,7 +100,7 @@ with open(sys.argv[1], 'w') as log:
             }
         } else {
             let completed = outcome.unwrap();
-            assert_eq!(completed.payload, "x".repeat(508));
+            assert_eq!(serde_json::from_str::<portia_core::ResultPayload>(&completed.payload).unwrap().summary, "x".repeat(507));
             assert_eq!(completed.mode, Mode::Result);
         }
     }

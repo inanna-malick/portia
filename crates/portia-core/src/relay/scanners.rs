@@ -65,7 +65,7 @@ pub fn json_has_unclosed_string(s: &str) -> bool {
     in_str
 }
 
-/// True if `buf` has a completed closing route tag (`</sql>` or `</to_user>`) outside SQL/JSON
+/// True if `buf` has a completed closing route tag (`</sql>`, `</to_user>`, or `</result>`) outside SQL/JSON
 /// literals and comments, with a non-empty body before the tag and only whitespace after the tag.
 pub fn has_completed_close_tag_outside_literals(buf: &str, mode: Mode) -> bool {
     if let Some((pos, matched_tag)) =
@@ -85,11 +85,14 @@ fn is_verbatim_structured_span(text: &str) -> bool {
         || text.starts_with("<|im_start|>assistant\n")
         || text.starts_with("</think>\n<sql>\n")
         || text.starts_with("</think>\n<to_user>\n")
+        || text.starts_with("</think>\n<result>\n")
         || (text.starts_with("\nPlan:") && text.ends_with('\n'))
         || text.ends_with("</sql>")
         || text.ends_with("</to_user>")
+        || text.ends_with("</result>")
         || text.ends_with("</sql><|im_end|>\n")
         || text.ends_with("</to_user><|im_end|>\n")
+        || text.ends_with("</result><|im_end|>\n")
 }
 
 fn looks_like_json_object_open(s: &str) -> bool {
@@ -142,7 +145,8 @@ fn find_close_tag_outside_literals(buf: &str, mode: Mode, close_tag: &str) -> Op
         let prefix = &buf[..pos];
         let inside_literal = match mode {
             Mode::Probe | Mode::Read | Mode::Write => sql_has_unclosed_quote(prefix),
-            Mode::Result | Mode::Abstain | Mode::Ask => {
+            Mode::Result => json_has_unclosed_string(prefix),
+            Mode::Abstain | Mode::Ask => {
                 looks_like_json_object_open(prefix) && json_has_unclosed_string(prefix)
             }
         };
@@ -165,4 +169,24 @@ pub(super) fn find_any_close_tag_outside_literals(
         }
     }
     None
+}
+
+/// Check terminal prose for wire control tags, raw JSON dumps and excessive length.
+pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<(), crate::CoreProtocolError> {
+    let trimmed = payload.trim();
+    let violation = if trimmed.is_empty() {
+        "empty terminal prose payload"
+    } else if trimmed.starts_with('{') {
+        "terminal prose started with raw JSON object brace"
+    } else if ["\0", "<|", "|>", "</", "<tool_", "<sql>", "<result>", "<to_user>"]
+        .iter()
+        .any(|tag| payload.contains(tag))
+    {
+        "terminal prose leaked wire control tags"
+    } else if payload.chars().count() > 4_096 {
+        "terminal prose exceeded 4,096-char wire safety cap"
+    } else {
+        return Ok(());
+    };
+    Err(crate::CoreProtocolError::BoundaryViolation(violation.into()))
 }

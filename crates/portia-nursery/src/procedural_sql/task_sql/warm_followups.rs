@@ -2,6 +2,7 @@
 //! (`PivotUpdateAfterBlockedDelete`, `RetireParentAfterVoidedMidCleanup`, `PostVetoApprovedDelete`,
 //! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`).
 
+use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
     render_result_prose, EnglishPromptOpening, ScenarioLanguage,
@@ -116,6 +117,7 @@ pub(super) fn synthesize_warm_followup(
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables: PreWriteTables::new([], [world.primary_table.as_str()]),
                     causal_probe_sql: sel.clone(),
                     initial_write_sql: upd.clone(),
                     committed_sql: upd,
@@ -380,6 +382,7 @@ pub(super) fn synthesize_warm_followup(
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables: PreWriteTables::new([], [world.primary_table.as_str()]),
                     causal_probe_sql: hop1_sel,
                     initial_write_sql: upd.clone(),
                     committed_sql: upd,
@@ -473,6 +476,7 @@ pub(super) fn synthesize_warm_followup(
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables: PreWriteTables::new([st_star.mid_table.as_str()], [world.primary_table.as_str()]),
                     causal_probe_sql: hop1_sel,
                     initial_write_sql: del.clone(),
                     committed_sql: del,

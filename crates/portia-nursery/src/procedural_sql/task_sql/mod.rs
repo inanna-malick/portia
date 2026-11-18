@@ -628,7 +628,7 @@ pub fn synthesize_node_plan(
             &required_tables,
             &mut steps,
         ),
-        BranchTaskKind::WarmFollowup(wf) => guards_and_warm::synthesize_warm_followup(
+        BranchTaskKind::WarmFollowup(wf) => warm_followups::synthesize_warm_followup(
             world,
             state,
             &mut post_state,

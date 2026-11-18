@@ -3,7 +3,7 @@
 
 use portia_core::Mode;
 
-pub(super) use super::warm_followups::synthesize_warm_followup;
+use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
     render_abstain_prose, render_result_prose, render_twin_clarify_prose, EnglishPromptOpening,
@@ -363,6 +363,7 @@ pub(super) fn synthesize_self_repair(
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables: PreWriteTables::new([], [world.primary_table.as_str()]),
                     causal_probe_sql: sel.clone(),
                     initial_write_sql: good_write.clone(),
                     committed_sql: good_write,
@@ -519,6 +520,7 @@ pub(super) fn synthesize_twin_resolve_update(
         ask_reply: Some(reply_str),
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables: PreWriteTables::new([], [world.primary_table.as_str()]),
             causal_probe_sql: probe,
             initial_write_sql: upd_sql.clone(),
             committed_sql: upd_sql,

@@ -231,7 +231,7 @@ fn render_trace_payload(
         }
         Mode::Result => {
             out.push(TranscriptLine::wrapped(vec![
-                MixedTextContent::new("╰─ [OODA: RESULT -> to_user] Assistant:")
+                MixedTextContent::new("╰─ [OODA: RESULT -> result] Assistant:")
                     .color(Color::Green)
                     .weight(Weight::Bold),
             ]));

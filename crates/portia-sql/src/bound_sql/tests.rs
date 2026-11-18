@@ -232,3 +232,19 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn physical_columns_keep_wildcards_distinct_and_discard_unused_ctes() {
+    let dialect = SqlDialectKind::Postgres;
+    let schemas = sample_schemas();
+    let table = TableName::for_dialect("orders", dialect);
+    let BoundSqlStatement::Read(read) = bind_sql_for_dialect(
+        "WITH unused AS (SELECT legacy_code FROM items) SELECT o.* FROM orders o WHERE o.amount > 4",
+        dialect, Some(&schemas)).unwrap() else { panic!("expected read") };
+    assert_eq!(read.column_refs, BTreeSet::from([(table.clone(), None), (table.clone(), Some("amount".into()))]));
+    let BoundSqlStatement::Write(write) = bind_sql_for_dialect(
+        "INSERT INTO orders (id, amount) VALUES (1, 4)", dialect, Some(&schemas)).unwrap() else { panic!("expected write") };
+    let insert = write.insert_columns.unwrap();
+    assert_eq!(insert.target_table, table);
+    assert_eq!(insert.explicit_columns, BTreeSet::from(["id".into(), "amount".into()]));
+}

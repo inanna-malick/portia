@@ -169,6 +169,23 @@ pub(super) fn is_ignored_sqlite_system_table(name: &str, dialect: SqlDialectKind
     dialect == SqlDialectKind::Sqlite && name.to_ascii_lowercase().starts_with("sqlite_")
 }
 
+/// Record a physical reference only when its scope identifies a single source.
+pub(super) fn resolved_column(
+    qualifier: Option<&TableName>,
+    column: &Ident,
+    dialect: SqlDialectKind,
+    scope: &[(TableName, BoundRelationCols<'_>)],
+) -> Option<(TableName, Option<String>)> {
+    let mut candidates = scope.iter().filter(|(name, rel)| {
+        qualifier.is_none_or(|q| name == q) && rel.matches_column(column, dialect)
+    });
+    let schema = candidates.next()?.1.physical_schema()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    Some((TableName::for_dialect(&schema.table_name, dialect), Some(normalize_column_ident(column, dialect))))
+}
+
 pub(super) fn validate_column_ref_in_scope(
     qual: Option<&TableName>,
     col_ident: &Ident,

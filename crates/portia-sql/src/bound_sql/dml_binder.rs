@@ -140,6 +140,8 @@ pub(super) fn bind_insert_ast(
         }
     }
 
+    let explicit_columns: BTreeSet<_> = ins.columns.iter().map(|col| normalize_column_ident(col, dialect)).collect();
+    let mut column_refs: BTreeSet<_> = explicit_columns.iter().map(|col| (target_tbl.clone(), Some(col.clone()))).collect();
     let mut referenced_tables = BTreeSet::from([target_tbl.clone()]);
     if let Some(source) = &ins.source {
         let mut binder = QueryBinder::new(dialect, schemas);
@@ -158,12 +160,16 @@ pub(super) fn bind_insert_ast(
                 )));
             }
         }
-        referenced_tables.extend(binder.finish_transitive(src_acc).referenced_tables);
+        let source = binder.finish_transitive(src_acc);
+        column_refs.extend(source.column_refs);
+        referenced_tables.extend(source.referenced_tables);
     }
 
     Ok(BoundWriteStatement {
         target,
         op: SqlWriteOp::Insert,
+        insert_columns: Some(super::InsertColumnCheck { target_table: target_tbl, explicit_columns, has_destructive_conflict_clause: insert_has_destructive_conflict_clause(ins) }),
+        column_refs,
         scope_probe: WriteScopeProbe::InsertNoPrecheck,
         referenced_tables,
     })
@@ -247,6 +253,7 @@ pub(super) fn bind_update_ast(
             }
             binder.bind_expr(&assign.value, "SET", col_chk, upd_env, &mut acc)?;
         }
+        acc.column_refs.extend(seen_set_cols.into_iter().map(|col| (target_tbl.clone(), Some(col))));
         if let Some(sel) = selection {
             binder.bind_expr(sel, "WHERE", col_chk, upd_env, &mut acc)?;
         }
@@ -262,11 +269,14 @@ pub(super) fn bind_update_ast(
         }
     }
 
+    let bound = binder.finish_transitive(acc);
     Ok(BoundWriteStatement {
         target,
+        column_refs: bound.column_refs,
+        insert_columns: None,
         op: SqlWriteOp::Update,
         scope_probe,
-        referenced_tables: binder.finish_transitive(acc).referenced_tables,
+        referenced_tables: bound.referenced_tables,
     })
 }
 
@@ -337,10 +347,13 @@ pub(super) fn bind_delete_ast(
         binder.bind_expr(sel, "WHERE", check_cols, del_env, &mut acc)?;
     }
 
+    let bound = binder.finish_transitive(acc);
     Ok(BoundWriteStatement {
         target,
+        column_refs: bound.column_refs,
+        insert_columns: None,
         op: SqlWriteOp::Delete,
         scope_probe,
-        referenced_tables: binder.finish_transitive(acc).referenced_tables,
+        referenced_tables: bound.referenced_tables,
     })
 }

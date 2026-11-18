@@ -36,13 +36,13 @@ fn calibration_harvester_runs_closing_bracket_60_under_orient_and_detaches_close
     let history = [CalibrationHistoryEntry::UserPrompt(prompt.to_string())];
     let capture_spec = CaptureRequest::pre_mlp_and_residual([10, 22]);
     let body_tokens = vec![
-        (7001, "{\"summary\":\"".to_string()),
+        (7001, "{\"rows\":[],\"summary\":\"".to_string()),
         (7002, "row_7_ok".to_string()),
         (7003, "\"}".to_string()),
     ];
     let close_tokens = vec![
         (TOKEN_NEWLINE, "\n".to_string()),
-        (8001, "</to_user>".to_string()),
+        (8001, "</result>".to_string()),
     ];
 
     let captured = drive_teacher_forced_or_on_policy_capture_turn(
@@ -150,7 +150,7 @@ fn four_span_replay_and_unmounted_prefill_segment_base_collapse_match_live_turns
     worker.samples.pop_back().unwrap();
     worker.samples.push_back((5002, "</sql".into(), vec![5002]));
     worker.samples.push_back((5003, ">".into(), vec![5003]));
-    worker.push_turn(Mode::Result, "Summarize.", r#"{"summary":"done"}"#, false);
+    worker.push_turn(Mode::Result, "Summarize.", r#"{"rows":[],"summary":"done"}"#, false);
 
     let (events, receipt, live_spans) = drive_episode_with_worker(
         &mut env,

@@ -256,6 +256,8 @@ pub enum WriteScopeProbe {
 /// Single-pass bound `SELECT` / `WITH` / `UNION` / `VALUES` / `TABLE` query (`Mode::Read`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundReadQuery {
+    /// Physical references resolved with catalog metadata. None denotes a projection wildcard.
+    pub column_refs: BTreeSet<(TableName, Option<String>)>,
     pub referenced_tables: BTreeSet<TableName>,
     pub referenced_qualified_tables: BTreeSet<QualifiedTableRef>,
 }
@@ -273,9 +275,19 @@ impl BoundReadQuery {
     }
 }
 
+/// Explicit INSERT target list after dialect-aware identifier binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertColumnCheck {
+    pub target_table: TableName,
+    pub explicit_columns: BTreeSet<String>,
+    pub has_destructive_conflict_clause: bool,
+}
+
 /// Single-pass bound `INSERT` / `UPDATE` / `DELETE` statement (`Mode::Write`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundWriteStatement {
+    pub column_refs: BTreeSet<(TableName, Option<String>)>,
+    pub insert_columns: Option<InsertColumnCheck>,
     pub target: QualifiedTableRef,
     pub op: SqlWriteOp,
     pub scope_probe: WriteScopeProbe,

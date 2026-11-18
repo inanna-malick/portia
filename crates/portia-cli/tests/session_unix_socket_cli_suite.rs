@@ -27,13 +27,13 @@ SCRIPT = [
     turn(37272, "WRITE", 1003, "Draft +10 credit.", 2003, "UPDATE accounts SET balance = balance + 10 WHERE id = 1", "</sql>"),
     turn(37272, "WRITE", 1004, "Apply revised +25 credit.", 2004, "UPDATE accounts SET balance = balance + 25 WHERE id = 1", "</sql>"),
     turn(18104, "READ", 1005, "Verify balance.", 2005, "SELECT id, balance FROM accounts WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 1006, "Return updated balance.", 2006, '{"id": 1, "balance": 125}', "</to_user>"),
+    turn(27604, "RESULT", 1006, "Return updated balance.", 2006, '{"rows": [{"id": 1, "balance": 125}], "summary": "Verified."}', "</result>"),
 ]
 
 YOLO_SCRIPT = [
     turn(5140, "PROBE", 1100, "Inspect accounts.", 2100, "DESCRIBE accounts;", "</sql>"),
     turn(37272, "WRITE", 1101, "Apply +50 credit in yolo sandbox.", 2101, "UPDATE accounts SET balance = balance + 50 WHERE id = 1", "</sql>"),
-    turn(27604, "RESULT", 1102, "Return sandbox balance.", 2102, '{"id": 1, "balance": 175}', "</to_user>"),
+    turn(27604, "RESULT", 1102, "Return sandbox balance.", 2102, '{"rows": [{"id": 1, "balance": 175}], "summary": "Verified."}', "</result>"),
 ]
 
 slots = {}

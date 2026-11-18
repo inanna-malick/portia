@@ -2377,6 +2377,7 @@ dependencies = [
  "recursion",
  "serde",
  "serde_json",
+ "sha2",
  "sqlparser",
  "thiserror 2.0.21",
 ]
@@ -2433,6 +2434,7 @@ dependencies = [
  "lark-bpe-proptest",
  "portia-compiler",
  "portia-core",
+ "portia-runtime",
  "portia-sql",
  "proptest",
  "recursion",

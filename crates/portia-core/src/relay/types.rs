@@ -77,11 +77,11 @@ pub enum RelayPhase {
     PostModePrefill,
     /// `PayloadPen` is generating the single-line `Plan:` text up to `\n` under `CartridgeBank::ModePlan(mode)` (falling back to `Base` when absent).
     PlanBody,
-    /// `Plan:` newline reached; `HarnessPen` fast-forwards `</think>\n<sql>\n` or `</think>\n<to_user>\n` under `ModePayload(mode)`.
+    /// `Plan:` newline reached; `HarnessPen` fast-forwards the selected route opener after `</think>\n` under `ModePayload(mode)`.
     PostPlanPrefill,
-    /// `PayloadPen` is generating the SQL/ASK/JSON payload up to `</sql>` or `</to_user>` under `ModePayload(mode)`.
+    /// `PayloadPen` is generating the SQL/ASK/JSON payload up to `</sql>`, `</to_user>`, or `</result>` under `ModePayload(mode)`.
     PayloadBody,
-    /// Closing `</sql>` or `</to_user>` reached; `HarnessPen` appends `<|im_end|>\n` under `CartridgeBank::Base`.
+    /// Closing `</sql>`, `</to_user>`, or `</result>` reached; `HarnessPen` appends `<|im_end|>\n` under `CartridgeBank::Base`.
     TurnComplete,
 }
 
@@ -190,7 +190,7 @@ pub enum TypedTurnAction {
     ReadQuery { sql: String },
     AskUser { question: String },
     WriteMutation { sql: String },
-    SubmitResult { report_json: serde_json::Value },
+    SubmitResult { payload: crate::ResultPayload },
     AbstainTask { abstain_json: serde_json::Value },
 }
 
@@ -217,25 +217,11 @@ impl TypedTurnAction {
                 sql: trimmed.to_string(),
             }),
             Mode::Result => {
-                if trimmed.starts_with('{') {
-                    let report_json: serde_json::Value =
-                        serde_json::from_str(trimmed).map_err(|e| {
-                            CoreProtocolError::BoundaryViolation(format!(
-                                "invalid JSON in RESULT payload: {}",
-                                e
-                            ))
-                        })?;
-                    if !report_json.is_object() {
-                        return Err(CoreProtocolError::BoundaryViolation(
-                            "RESULT payload must be a JSON object".to_string(),
-                        ));
-                    }
-                    Ok(TypedTurnAction::SubmitResult { report_json })
-                } else {
-                    Ok(TypedTurnAction::SubmitResult {
-                        report_json: serde_json::json!({ "summary": trimmed }),
-                    })
-                }
+                let payload: crate::ResultPayload = serde_json::from_str(trimmed).map_err(|err| {
+                    CoreProtocolError::BoundaryViolation(format!("invalid RESULT payload: {err}"))
+                })?;
+                super::validate_terminal_prose_wire_safety(&payload.summary)?;
+                Ok(TypedTurnAction::SubmitResult { payload })
             }
             Mode::Abstain => {
                 if trimmed.starts_with('{') {

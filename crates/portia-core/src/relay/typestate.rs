@@ -92,7 +92,7 @@ impl TurnAtPlanBody {
 }
 
 impl TurnAtPostPlanPrefill {
-    /// `HarnessPen` (`H = 0`) fast-forwards `</think>\n<sql>\n` or `</think>\n<to_user>\n` under `ModePayload(self.mode)`.
+    /// `HarnessPen` (`H = 0`) fast-forwards the selected route opener after `</think>\n` under `ModePayload(self.mode)`.
     pub fn harness_route_open(
         mut self,
         encode_fn: impl FnOnce(&str) -> Vec<u32>,
@@ -103,7 +103,7 @@ impl TurnAtPostPlanPrefill {
 }
 
 impl TurnAtPayloadBody {
-    /// `PayloadPen` emits the payload body and closing route tag (`</sql>` or `</to_user>`),
+    /// `PayloadPen` emits the payload body and closing route tag (`</sql>`, `</to_user>`, or `</result>`),
     /// and `HarnessPen` seals `<|im_end|>\n` under `CartridgeBank::Base`, returning a verified [`CompletedRelayTurn`].
     pub fn payload_body(
         mut self,

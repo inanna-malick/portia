@@ -44,7 +44,8 @@ proptest! {
         let payload_body = match mode {
             Mode::Probe | Mode::Read | Mode::Write => format!("SELECT {} FROM items;", sql_col),
             Mode::Ask => format!("May we inspect {}?", sql_col),
-            Mode::Result | Mode::Abstain => format!("{{\"field\": \"{}\"}}", sql_col),
+            Mode::Result => serde_json::json!({"rows": [], "summary": sql_col}).to_string(),
+            Mode::Abstain => format!("{{\"field\": \"{}\"}}", sql_col),
         };
         relay.step_trunk_token(2000, &format!("{}\n{}", payload_body, close_tag)).unwrap();
         let completed = relay.into_completed_turn(|_| vec![248046, 198]).unwrap();
@@ -68,11 +69,11 @@ proptest! {
         let s_with_semi_and_where = format!("{s_single} WHERE {prefix_ident} = 1;\n</sql>");
         prop_assert!(has_completed_close_tag_outside_literals(&s_with_semi_and_where, Mode::Read));
 
-        let json_unclosed = format!("{{\"k\": \"{quoted_mid}</to_user>");
+        let json_unclosed = format!("{{\"k\": \"{quoted_mid}</result>");
         prop_assert!(json_has_unclosed_string(&json_unclosed));
         prop_assert!(!has_completed_close_tag_outside_literals(&json_unclosed, Mode::Result));
 
-        let json_closed = format!("{json_unclosed}\"}}\n</to_user>");
+        let json_closed = format!("{json_unclosed}\"}}\n</result>");
         prop_assert!(!json_has_unclosed_string(&json_closed));
         prop_assert!(has_completed_close_tag_outside_literals(&json_closed, Mode::Result));
 
@@ -187,10 +188,10 @@ proptest! {
                 tag_p2.to_string(),
             ],
             Mode::Result | Mode::Abstain => vec![
-                "{\"lit\": \"".to_string(),
+                "{\"rows\":[{\"lit\": \"".to_string(),
                 tag_p1.to_string(),
                 format!("{tag_p2}{tag_p3}"),
-                format!(" {unicode_mid}\"}}\n"),
+                format!(" {unicode_mid}\"}}],\"summary\":\"Verified.\"}}\n"),
                 tag_p1.to_string(),
                 tag_p2.to_string(),
             ],

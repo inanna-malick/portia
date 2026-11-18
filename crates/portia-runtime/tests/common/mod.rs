@@ -298,7 +298,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 obs.rows_affected = 1;
                 obs
             }
-            TypedTurnAction::SubmitResult { report_json } => {
+            TypedTurnAction::SubmitResult { payload } => {
                 if self.write_committed_in_task && !self.verified_after_write {
                     return MockObs::err_msg(
                         id,
@@ -315,7 +315,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                     rows_affected: 0,
                     ask_reply: None,
                     chat_cont: false,
-                    body_json: report_json.to_string(),
+                    body_json: serde_json::json!(payload).to_string(),
                 }
             }
             TypedTurnAction::AbstainTask { abstain_json } => MockObs {

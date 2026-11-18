@@ -68,6 +68,7 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 {
                     return ControlFlow::Break(e);
                 }
+                self.acc.column_refs.extend(super::scope_cols::resolved_column(None, ident, dialect, scope));
             }
             Expr::CompoundIdentifier(idents) => {
                 for ident in idents {
@@ -89,6 +90,7 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                     ) {
                         return ControlFlow::Break(e);
                     }
+                    self.acc.column_refs.extend(super::scope_cols::resolved_column(qual.as_ref(), col_ident, dialect, scope));
                 }
             }
             _ => {}

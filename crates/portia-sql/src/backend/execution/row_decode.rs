@@ -2,7 +2,7 @@
 //! cell decoding into `serde_json::Value` (`0` `sqlx::AnyPool`).
 
 use anyhow::Result;
-use sha2::{Digest, Sha256};
+pub use portia_core::format_sql_blob_cell;
 use sqlx::mysql::{MySqlPool, MySqlRow};
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::sqlite::{SqlitePool, SqliteRow};
@@ -36,35 +36,6 @@ impl LiveSqlxPool {
             Self::Postgres(pool) => pool.close().await,
             Self::MySql(pool) => pool.close().await,
         }
-    }
-}
-
-/// Deterministic context-window summary for binary `BLOB` / `BYTEA` / `VARBINARY` cells:
-/// - `0` bytes -> `"<blob: 0 bytes>"`
-/// - `1..=32` bytes -> `"<blob: N bytes, hex=...>"`
-/// - `> 32` bytes -> `"<blob: N bytes, sha256_prefix=...>"` (first 8 digest bytes = 16 hex chars)
-#[must_use]
-pub fn format_sql_blob_cell(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let to_hex = |slice: &[u8]| {
-        let mut out = String::with_capacity(slice.len() * 2);
-        for &b in slice {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    };
-    if bytes.is_empty() {
-        "<blob: 0 bytes>".to_string()
-    } else if bytes.len() <= 32 {
-        format!("<blob: {} bytes, hex={}>", bytes.len(), to_hex(bytes))
-    } else {
-        let digest = Sha256::digest(bytes);
-        format!(
-            "<blob: {} bytes, sha256_prefix={}>",
-            bytes.len(),
-            to_hex(&digest[..8])
-        )
     }
 }
 

@@ -37,7 +37,7 @@ SCRIPT_TURNS = [
     [(18104, " READ", [18104]), (60, "]", [60]), (1002, "Read items.\n", [1002, 198]),
      (2002, "SELECT id, name FROM items ORDER BY id", [2002]), (198, "\n</sql>", [198, 523])],
     [(27604, " RESULT", [27604]), (60, "]", [60]), (1003, "Return summary.\n", [1003, 198]),
-     (2003, '{"count": 1, "first": "hydrofoil"}', [2003]), (198, "\n</to_user>", [198, 523])],
+     (2003, '{"rows": [{"count": 1, "first": "hydrofoil"}], "summary": "Verified."}', [2003]), (198, "\n</result>", [198, 523])],
 ]
 turn_idx = tok_idx = 0
 
