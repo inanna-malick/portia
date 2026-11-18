@@ -7,9 +7,9 @@ use crate::nursery_cmd::scenario_tree::{
 };
 use portia_core::{domain::NeedleDepth, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, replay_lineage_on_live_driver, NodeSubmission, NurseryAct,
-    RelationalTopology, ScenarioBranchTree, StepHarvestRole, WorldIdentifierInventory,
-    WorldPartition, XHardFlavor,
+    evaluate_node_submission, replay_lineage_on_live_driver, BranchTaskKind, DmlOperationKind,
+    NodeSubmission, NurseryAct, ReadSelectShape, RelationalTopology, ScenarioBranchTree,
+    StepHarvestRole, WorldIdentifierInventory, WorldPartition, XHardFlavor,
 };
 use std::{collections::BTreeSet, path::Path};
 
@@ -30,10 +30,10 @@ fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
         })
         .expect("second hop follows a visibly truncated page");
     let broad = last_observation(&filtered[0].1).unwrap();
-    assert_eq!(
-        broad["returned_rows"],
-        portia_runtime::MAX_WIRE_OBSERVATION_ROWS
-    );
+    let returned = broad["rows"].as_array().unwrap().len();
+    assert_eq!(broad["returned_rows"], returned);
+    assert!((1..=portia_runtime::MAX_WIRE_OBSERVATION_ROWS).contains(&returned));
+    assert!(broad["total_rows_matched"].as_u64().unwrap() > returned as u64);
     let narrow = last_observation(&filtered[1].1).unwrap();
     assert_ne!(narrow["rows_truncated"], true);
     assert!(narrow["rows"].as_array().unwrap().len() <= 1);
@@ -125,6 +125,32 @@ pub(crate) fn assert_bank_distribution(
         assert_eq!(cardinalities, (1..=6).collect());
         assert_eq!(depths, BTreeSet::from(NeedleDepth::ALL));
         if partition == WorldPartition::HeldOutEval {
+            let tasks: Vec<_> = bank
+                .trees
+                .iter()
+                .flat_map(|t| t.nodes.iter().map(|n| &n.task_kind))
+                .collect();
+            for shape in [
+                ReadSelectShape::JunctionNoActiveLinks,
+                ReadSelectShape::JunctionWeightRollup,
+                ReadSelectShape::SummaryViewRollup,
+                ReadSelectShape::ActiveGroupMembers,
+            ] {
+                assert!(
+                    tasks.contains(&&BranchTaskKind::ReadSelect(shape)),
+                    "absent signature: {shape:?}"
+                );
+            }
+            for mutation in [
+                DmlOperationKind::InsertJunctionLink,
+                DmlOperationKind::UnlinkDeprecatedMapping,
+                DmlOperationKind::ReconcileSummaryDrift,
+                DmlOperationKind::UpdateActiveGroup,
+                DmlOperationKind::SoftArchive,
+            ] {
+                assert!(tasks.iter().any(|task| matches!(task, BranchTaskKind::CommitDml { op, .. } if *op == mutation)),
+                    "absent signature: {mutation:?}");
+            }
             for act in [
                 NurseryAct::MainGame,
                 NurseryAct::XHard(XHardFlavor::CursedEnterprise),

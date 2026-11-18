@@ -221,7 +221,7 @@ pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmissi
                     ask_reply: Some(reply),
                 },
             ) if s.mode == Mode::Ask => observed_ask(&s.payload, reply),
-            _ => ObservedTurnStep::accepted(s.mode, s.payload.clone()),
+            (_, StepDriverEffect::ChitchatYield | StepDriverEffect::Execute { .. }) => ObservedTurnStep::accepted(s.mode, s.payload.clone()),
         })
         .collect();
     NodeSubmission::TurnTrace {
@@ -237,7 +237,7 @@ fn observed_ask(question: &str, reply: &portia_core::SessionInterruptReply) -> O
         Reply::ClarifyAnswer(_) => AskResolution::OperatorClarified,
         Reply::PrematureAskNudge(_) => AskResolution::PrematureNudgeDelivered,
         Reply::YieldTerminalAsk => AskResolution::YieldedToUser,
-        _ => return ObservedTurnStep::rejected(Mode::Ask, question),
+        Reply::ApproveWrite | Reply::VetoWrite | Reply::ReviseWrite { .. } => return ObservedTurnStep::rejected(Mode::Ask, question),
     };
     ObservedTurnStep::Ask {
         question: question.into(),

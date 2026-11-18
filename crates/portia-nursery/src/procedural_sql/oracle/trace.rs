@@ -1,5 +1,5 @@
 //! The gradeable effects of a completed turn, including rejected wire submissions.
-use portia_core::{relay::TypedTurnAction, Mode, ResultPayload};
+use portia_core::{Mode, ResultPayload};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,9 +60,9 @@ impl ObservedTurnStep {
                 resolution: AskResolution::YieldedToUser,
             },
             Mode::Abstain => Self::Abstain { reason: text },
-            Mode::Result => match TypedTurnAction::parse_for_mode(mode, &text) {
-                Ok(TypedTurnAction::SubmitResult { payload }) => Self::Result { payload },
-                _ => Self::Rejected {
+            Mode::Result => match ResultPayload::parse_wire(&text) {
+                Ok(payload) => Self::Result { payload },
+                Err(_) => Self::Rejected {
                     attempted: mode,
                     payload: text,
                 },
@@ -108,13 +108,16 @@ impl ObservedTurnStep {
                 sql,
                 resolution: WriteResolution::Committed,
             } => Some(sql),
-            _ => None,
+            Self::Write { resolution: WriteResolution::OperatorVetoed | WriteResolution::OperatorRevised | WriteResolution::RejectedByDb, .. }
+            | Self::Read { .. } | Self::Probe { .. } | Self::Ask { .. }
+            | Self::Result { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
         }
     }
     pub fn read(&self) -> Option<&str> {
         match self {
             Self::Read { sql } => Some(sql),
-            _ => None,
+            Self::Write { .. } | Self::Probe { .. } | Self::Ask { .. }
+            | Self::Result { .. } | Self::Abstain { .. } | Self::Rejected { .. } => None,
         }
     }
     pub fn succeeded(&self) -> bool {

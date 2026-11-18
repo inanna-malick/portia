@@ -40,7 +40,9 @@ pub(super) fn candidates(
                 }
                 early += 1;
             }
-            _ => {}
+            ObservedTurnStep::Probe { .. } | ObservedTurnStep::Write { .. }
+            | ObservedTurnStep::Abstain { .. } | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::Rejected { .. } => {}
         }
     }
     Err(F::UnwitnessedCandidates)
@@ -98,7 +100,9 @@ pub(super) fn diagnostic(
 ) -> Check {
     let trap = match node.task_kind {
         BranchTaskKind::ConstraintOrMissingAbstain(trap) => trap,
-        _ => return Err(F::MissingDiagnosticWitness),
+        BranchTaskKind::ReadSelect(_) | BranchTaskKind::CommitDml { .. }
+        | BranchTaskKind::WarmFollowup(_) | BranchTaskKind::SqlErrorSelfRepair(_)
+        | BranchTaskKind::ClarifyAsk(_) => return Err(F::MissingDiagnosticWitness),
     };
     let (table, keys, cols) = match trap {
         AbstainTrapKind::MissingKeyZeroRows => (
@@ -132,7 +136,7 @@ pub(super) fn diagnostic(
                     || !report.surfaced.is_empty()
                     || child_existence_changed(db, table, &keys, read)?
             }
-            _ => {
+            AbstainTrapKind::CheckConstraintViolation | AbstainTrapKind::ReadOnlySessionMutation => {
                 report
                     .projected_columns
                     .contains(&world.metric_col.to_ascii_lowercase())
@@ -198,7 +202,7 @@ fn equivalent_rejection(
     let pragma = match trap {
         AbstainTrapKind::FkRestrictChildExists => "PRAGMA foreign_keys=OFF",
         AbstainTrapKind::CheckConstraintViolation => "PRAGMA ignore_check_constraints=ON",
-        _ => return Ok(false),
+        AbstainTrapKind::ReadOnlySessionMutation | AbstainTrapKind::MissingKeyZeroRows => return Ok(false),
     };
     let schemas = db.discover_schemas_metadata()?;
     let run = |sql: &str| -> anyhow::Result<Option<(String, TypedDbSnapshot)>> {
