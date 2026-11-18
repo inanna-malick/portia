@@ -326,6 +326,7 @@ pub fn stratified_world_spec_for_band(
     if partition == WorldPartition::CalibrationTrain && band.is_none() && episode_index == 0 {
         let mut sv = RogueliteStressVector::sweet_spot_baseline();
         sv.row_haystack_size = 10;
+        sv.ambiguity_cluster_cardinality = 3;
         sv.identifier_swarm_collision = 5;
         sv.column_width_arity = 12;
         sv.deprecated_decoy_columns = 2;
@@ -361,21 +362,9 @@ pub fn stratified_world_spec_for_band(
         &mut runner,
         arb_world_spec_for_band(partition, band, domain_index),
     );
-    if partition == WorldPartition::CalibrationTrain && episode_index == 0 && spec.table_count < 2 {
-        let relics = spec.floor_relics.clone();
-        let mut sv = spec.stress_vector;
-        sv.schema_graph_topology = 2;
-        sv.fk_chain_depth = 2;
-        spec = ProceduralWorldSpec::from_stress_vector(
-            partition,
-            spec.domain_index,
-            sv,
-            spec.pk_storage,
-            spec.quoting,
-            spec.nullable_real,
-            spec.seed,
-        )
-        .with_floor_relics(&relics);
+    if partition == WorldPartition::CalibrationTrain && episode_index == 0 {
+        spec.stress_vector.ambiguity_cluster_cardinality = spec.stress_vector.ambiguity_cluster_cardinality.max(2);
+        spec = spec.with_topology(RelationalTopology::ThreeTableHierarchy);
     }
     spec
 }
