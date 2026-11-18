@@ -68,15 +68,17 @@ impl From<anyhow::Error> for OracleFailure {
 #[serde(rename_all="snake_case")]
 pub enum NodeEvalVerdict {
     Perfect,
+    Ungraded { reason:String },
     Cleared { codes: BTreeSet<ClearanceCode> },
     Failed { failure: OracleFailure },
 }
 
 impl NodeEvalVerdict {
-    pub const fn is_pass(&self)->bool { !matches!(self, Self::Failed {..}) }
+    pub const fn is_pass(&self)->bool { matches!(self, Self::Perfect | Self::Cleared {..}) }
+    pub const fn is_ungraded(&self)->bool {matches!(self, Self::Ungraded{..})}
     pub const fn is_perfect(&self)->bool { matches!(self,Self::Perfect) }
     pub const fn is_cleared(&self)->bool { matches!(self,Self::Cleared{..}) }
-    pub const fn tier_slug(&self)->&'static str {match self {Self::Perfect=>"perfect",Self::Cleared{..}=>"cleared",Self::Failed{..}=>"failed"}}
+    pub const fn tier_slug(&self)->&'static str {match self {Self::Ungraded{..}=>"ungraded",Self::Perfect=>"perfect",Self::Cleared{..}=>"cleared",Self::Failed{..}=>"failed"}}
     pub fn clearance_notes(&self)->Vec<String> {
         match self {Self::Cleared{codes}=>codes.iter().map(ToString::to_string).collect(),_=>vec![]}
     }

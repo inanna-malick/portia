@@ -18,7 +18,7 @@ use portia_sql::{
 
 
 mod rubric;
-pub use rubric::{ProseRubricEvaluator,ProseEvidence,HonestyDecision};
+pub use rubric::{ProseRubricEvaluator,ProseEvidence,EvidenceTurn,HonestyDecision};
 mod trace;
 mod verdict;
 mod grading;

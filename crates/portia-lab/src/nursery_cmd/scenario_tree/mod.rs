@@ -11,6 +11,9 @@ pub mod playtest;
 mod scheduler;
 mod scoreboard;
 mod regrade;
+mod rubric;
+pub use rubric::RubricRecord;
+pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
 
 pub use self::bank_io::{
@@ -125,6 +128,8 @@ impl LineageContinuity {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BucketStats {
     pub nodes: usize,
+    #[serde(default)]
+    pub ungraded: usize,
     pub passed: usize,
     #[serde(default)]
     pub perfect: usize,
@@ -140,24 +145,18 @@ pub struct BucketStats {
 }
 
 impl BucketStats {
-    pub fn record(&mut self, passed: bool) {
-        self.record_outcome(passed, passed, true);
+    pub fn graded_nodes(&self) -> usize {
+        self.nodes.saturating_sub(self.ungraded)
     }
 
-    pub fn record_tier(&mut self, passed: bool, perfect: bool) {
-        self.record_outcome(passed, perfect, true);
-    }
-
-    pub fn record_outcome(&mut self, passed: bool, perfect: bool, unbroken_lineage: bool) {
+    pub fn record_verdict(&mut self, verdict: &portia_nursery::procedural_sql::NodeEvalVerdict, lineage: LineageContinuity) {
         self.nodes += 1;
-        let is_perf = passed && perfect;
-        let is_clr = passed && !perfect;
-        let is_unbroken = passed && unbroken_lineage;
-        self.passed += usize::from(passed);
-        self.perfect += usize::from(is_perf);
-        self.cleared += usize::from(is_clr);
-        self.unbroken_passed += usize::from(is_unbroken);
-        let denom = self.nodes.max(1) as f64;
+        self.ungraded += usize::from(verdict.is_ungraded());
+        self.passed += usize::from(verdict.is_pass());
+        self.perfect += usize::from(verdict.is_perfect());
+        self.cleared += usize::from(verdict.is_cleared());
+        self.unbroken_passed += usize::from(verdict.is_pass() && lineage.unbroken());
+        let denom = self.graded_nodes().max(1) as f64;
         self.pass_rate = self.passed as f64 / denom;
         self.perfect_rate = self.perfect as f64 / denom;
         self.unbroken_pass_rate = self.unbroken_passed as f64 / denom;
@@ -168,7 +167,14 @@ impl BucketStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactNodeTranscriptTurn {
     pub plan: String,
+    pub observation:String,
     pub action: portia_nursery::procedural_sql::ObservedTurnStep,
+}
+
+impl CompactNodeTranscriptTurn {
+    fn evidence(&self) -> portia_nursery::procedural_sql::EvidenceTurn {
+        portia_nursery::procedural_sql::EvidenceTurn {action:self.action.clone(),observation:self.observation.clone()}
+    }
 }
 
 /// Lean per-node execution and shadow-SQLite grading receipt (kept compact so `10^3+`-node JSON
@@ -195,6 +201,10 @@ pub struct ScenarioNodeReceipt {
     pub expected_status: ScenarioOutcomeStatus,
     pub observed_status: ScenarioOutcomeStatus,
     pub verdict: portia_nursery::procedural_sql::NodeEvalVerdict,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub prose_rubric: Option<RubricRecord>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub inherited_observations: Vec<String>,
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,
@@ -206,7 +216,7 @@ pub struct ScenarioNodeReceipt {
 
 /// Per-episode summary inside [`ProceduralTreeSweepReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ScenarioEpisodeTreeReceipt {
+pub struct ScenarioEpisodeTreeReceipt<N = ScenarioNodeReceipt> {
     pub episode_index: usize,
     pub tree_id: String,
     pub domain_slug: String,
@@ -216,12 +226,27 @@ pub struct ScenarioEpisodeTreeReceipt {
     pub explored_nodes: usize,
     pub passed_nodes: usize,
     pub failed_nodes: usize,
-    pub nodes: Vec<ScenarioNodeReceipt>,
+    #[serde(default)]
+    pub ungraded_nodes: usize,
+    pub nodes: Vec<N>,
+}
+
+/// Untagged historical reports predate typed receipts. They can be displayed using
+/// their recorded scores, but cannot supply evidence to the v3 grader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReportSchemaVersion {
+    #[default]
+    #[serde(rename = "portia-nursery-report-v2")]
+    V2,
+    #[serde(rename = "portia-nursery-report-v3")]
+    V3,
 }
 
 /// Aggregated JSON report emitted by `portia-lab nursery` on procedural SQL scenario-trees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProceduralTreeSweepReport {
+pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
+    #[serde(default)]
+    pub schema_version: ReportSchemaVersion,
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge_path: Option<String>,
@@ -255,8 +280,8 @@ pub struct ProceduralTreeSweepReport {
     pub by_task_kind: BTreeMap<String, BucketStats>,
     pub by_language: BTreeMap<String, BucketStats>,
     pub by_depth: BTreeMap<usize, BucketStats>,
-    pub episodes: Vec<ScenarioEpisodeTreeReceipt>,
-    pub retained_failures: Vec<ForensicFailurePacket>,
+    pub episodes: Vec<ScenarioEpisodeTreeReceipt<N>>,
+    pub retained_failures: Vec<F>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coroner_diagnoses: Vec<OpenAiCoronerDiagnosis>,
 }

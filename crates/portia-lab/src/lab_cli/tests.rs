@@ -275,44 +275,35 @@ fn nursery_self_check_emits_markdown_data_appendix_and_roundtrips_from_report_js
     assert!(md_a.contains("By Roguelite Act (`Early Game | Main Game | X-Hard`)"));
     assert!(md_a.contains("By Schema Archetype (`CanonicalApp | NicheSoftwareOps | WildGuildAndPhysical`)"));
 
-    // Legacy JSON reports lacking `by_act`, `by_act_flavor`, `by_archetype`, or node deck fields
-    // still deserialize cleanly via `--from-report-json` (`#[serde(default)]` backward compat):
-    let mut legacy_val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
-    let obj = legacy_val.as_object_mut().unwrap();
-    obj.remove("by_act");
-    obj.remove("by_act_flavor");
-    obj.remove("by_archetype");
-    obj.remove("act_filter");
-    for ep in obj["episodes"].as_array_mut().unwrap() {
-        for n in ep["nodes"].as_array_mut().unwrap() {
-            let n_obj = n.as_object_mut().unwrap();
-            n_obj.remove("act");
-            n_obj.remove("act_flavor");
-            n_obj.remove("schema_archetype");
-            n_obj.remove("persona");
-            n_obj.remove("modifiers");
-        }
-    }
-    let legacy_json_path = tmp.path().join("legacy_report.json");
-    let legacy_md_path = tmp.path().join("legacy_data.md");
-    std::fs::write(
-        &legacy_json_path,
-        serde_json::to_string_pretty(&legacy_val).unwrap(),
-    )
-    .unwrap();
-    let legacy_cli = LabCli::try_parse_from([
-        "portia-lab",
-        "nursery",
-        "--from-report-json",
-        legacy_json_path.to_str().unwrap(),
-        "--out-md",
-        legacy_md_path.to_str().unwrap(),
-    ])
-    .expect("parse legacy --from-report-json");
-    crate::execute_lab_command(legacy_cli.command).expect("render legacy report JSON");
-    let legacy_md = std::fs::read_to_string(&legacy_md_path).unwrap();
-    assert!(legacy_md.contains("## 4. Breakdown by Procedural Schema Stress Vector"));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+    assert_eq!(json["schema_version"], "portia-nursery-report-v3");
+}
+
+#[test]
+fn archived_v2_report_renders_and_roundtrips_without_regrading() {
+    // Captured by the original two-room museum conservation Luna self-check.
+    let raw = include_str!("../../tests/fixtures/archived_luna_report_v2.json");
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("v2.json");
+    let json = dir.path().join("out.json");
+    let md = dir.path().join("out.md");
+    std::fs::write(&archive, raw).unwrap();
+    let command = LabCli::try_parse_from([
+        "portia-lab", "nursery", "--from-report-json", archive.to_str().unwrap(),
+        "--out-json", json.to_str().unwrap(), "--out-md", md.to_str().unwrap(),
+    ]).unwrap();
+    crate::execute_lab_command(command.command).unwrap();
+    assert_eq!(raw, std::fs::read_to_string(json).unwrap());
+    let markdown = std::fs::read_to_string(md).unwrap();
+    assert!(markdown.contains("museum_conservation"));
+    assert!(markdown.contains("unrecorded"));
+    assert!(markdown.contains("`2 / 2`"));
+    let command = LabCli::try_parse_from([
+        "portia-lab", "nursery", "--from-report-json", archive.to_str().unwrap(),
+        "--load-bank-json", "unopened-bank.json",
+    ]).unwrap();
+    let err = crate::execute_lab_command(command.command).unwrap_err();
+    assert!(err.to_string().contains("archived v2 reports are read-only"));
 }
 
 #[test]

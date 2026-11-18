@@ -44,6 +44,8 @@ pub fn regrade_report_with_bank(
     mut report: super::ProceduralTreeSweepReport,
     bank: &NurseryScenarioBankJson,
 ) -> Result<super::ProceduralTreeSweepReport> {
+    ensure!(report.schema_version == super::ReportSchemaVersion::V3,
+        "archived v2 reports are read-only and cannot be regraded with a v3 bank");
     let tree_by_id: BTreeMap<&str, &ScenarioBranchTree> =
         bank.trees.iter().map(|t| (t.tree_id.as_str(), t)).collect();
     let pkt_by_key: BTreeMap<(String, usize), super::ForensicFailurePacket> = report
@@ -82,7 +84,7 @@ pub fn regrade_report_with_bank(
                 bail!("node_id {} not found in tree `{}`", rec.node_id, ep.tree_id);
             };
             let existing_pkt = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id));
-            let had_abort = existing_pkt.is_some_and(|p| p.abort_diagnostic.is_some());
+
 
             let coordinate = || format!("tree {} node {}", tree.tree_id, node.node_id());
             let steps:Vec<_> = rec.turns.iter().map(|turn|turn.action.clone()).collect();
@@ -118,25 +120,21 @@ pub fn regrade_report_with_bank(
                     post_sqlite_path: Some(&post),
                 },
             );
-            snapshots.insert(rec.node_id, post);
-            let mut reasons = Vec::new();
-            if let Some(pkt) = existing_pkt {
-                if let Some(ref ab) = pkt.abort_diagnostic {
-                    reasons.push(format!("{}: {}", ab.abort_kind, ab.message));
-                }
-            }
-            if let Some(r) = verdict.failure_reason() {
-                reasons.push(r.to_string());
-            }
-            let passed = !had_abort && verdict.is_pass();
-            let is_perfect = !had_abort && verdict.is_perfect();
-            rec.verdict=if let Some(ab)=existing_pkt.and_then(|p|p.abort_diagnostic.as_ref()) {
+
+            let verdict = if let Some(ab)=existing_pkt.and_then(|p|p.abort_diagnostic.as_ref()) {
                 portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(ab.message.clone())}
             } else {verdict};
-            rec.failure_reason = (!reasons.is_empty()).then(|| reasons.join(" | "));
-            if !passed {
+            let mut visible_node=node.clone();
+            visible_node.user_prompt=rec.user_prompt.clone();
+            let mode = if report.self_check {super::rubric::GradingMode::Structural} else {super::rubric::GradingMode::Offline(rec.prose_rubric.as_ref())};
+            (rec.verdict,rec.prose_rubric)=super::rubric::grade(verdict,mode,&tree.world,&visible_node,rec.turns.iter().map(super::CompactNodeTranscriptTurn::evidence).collect(),(&pre,&post),&rec.inherited_observations);
+            snapshots.insert(rec.node_id, post);
+            let passed=rec.verdict.is_pass();
+            let is_perfect=rec.verdict.is_perfect();
+            rec.failure_reason=rec.verdict.failure_reason();
+            if let Some(reason)=&rec.failure_reason {
                 if let Some(mut pkt) = existing_pkt.cloned() {
-                    pkt.failure_reasons = reasons;
+                    pkt.failure_reasons = vec![reason.clone()];
                     new_failures.push(pkt);
                 }
             }
@@ -150,7 +148,7 @@ pub fn regrade_report_with_bank(
             .map(|r| r.node_id)
             .collect();
         for rec in &mut ep.nodes {
-            let (passed, is_perfect) = passed_by_nid
+            let (passed, _) = passed_by_nid
                 .get(&rec.node_id)
                 .copied()
                 .unwrap_or((rec.verdict.is_pass(), false));
@@ -163,45 +161,46 @@ pub fn regrade_report_with_bank(
             rec.lineage=super::LineageContinuity::from_entry(rescued.contains(&rec.node_id),unbroken);
 
             ep_passed += usize::from(passed);
-            overall.record_outcome(passed, is_perfect, unbroken);
+            overall.record_verdict(&rec.verdict, rec.lineage);
             {
                 by_act
                     .entry(rec.act.top_tier_slug().into())
                     .or_default()
-                    .record_outcome(passed, is_perfect, unbroken);
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             {
                 by_act_flavor
                     .entry(rec.act.slug().into())
                     .or_default()
-                    .record_outcome(passed, is_perfect, unbroken);
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             {
                 by_archetype
                     .entry(rec.schema_archetype.slug().into())
                     .or_default()
-                    .record_outcome(passed, is_perfect, unbroken);
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             by_schema_trait
                 .entry(rec.schema_trait.clone())
                 .or_default()
-                .record_outcome(passed, is_perfect, unbroken);
+                .record_verdict(&rec.verdict, rec.lineage);
             by_task_kind
                 .entry(rec.task_kind.slug())
                 .or_default()
-                .record_outcome(passed, is_perfect, unbroken);
+                .record_verdict(&rec.verdict, rec.lineage);
             by_language
                 .entry(rec.language.iso_code().into())
                 .or_default()
-                .record_outcome(passed, is_perfect, unbroken);
+                .record_verdict(&rec.verdict, rec.lineage);
             by_depth
                 .entry(rec.depth)
                 .or_default()
-                .record_outcome(passed, is_perfect, unbroken);
+                .record_verdict(&rec.verdict, rec.lineage);
         }
         structural_scores.record(tree, &ep.nodes);
         ep.passed_nodes = ep_passed;
-        ep.failed_nodes = ep.explored_nodes.saturating_sub(ep_passed);
+        ep.ungraded_nodes=ep.nodes.iter().filter(|rec|rec.verdict.is_ungraded()).count();
+        ep.failed_nodes = ep.explored_nodes.saturating_sub(ep_passed+ep.ungraded_nodes);
     }
 
     report.structural_scores = Some(structural_scores);

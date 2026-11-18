@@ -209,21 +209,38 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
         } => {
             if let Some(ref src_report_path) = from_report_json {
                 let raw = std::fs::read_to_string(src_report_path)?;
-                let mut parsed: crate::nursery_cmd::ProceduralTreeSweepReport =
-                    serde_json::from_str(&raw)?;
-                if let Some(ref load_path) = load_bank_json {
-                    let bank = load_scenario_bank_json(load_path)?;
-                    parsed = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(
-                        parsed, &bank,
-                    )?;
+                use crate::nursery_cmd::scenario_tree::{render_archived_appendix, ReportSchemaVersion};
+                #[derive(serde::Deserialize)]
+                struct ReportHeader {
+                    #[serde(default)]
+                    schema_version: ReportSchemaVersion,
                 }
+                let header: ReportHeader = serde_json::from_str(&raw)?;
+                let (json, md) = match header.schema_version {
+                    ReportSchemaVersion::V2 => {
+                        anyhow::ensure!(load_bank_json.is_none(),
+                            "archived v2 reports are read-only and cannot be regraded with a v3 bank");
+                        let md = render_archived_appendix(&raw)?;
+                        (raw, md)
+                    }
+                    ReportSchemaVersion::V3 => {
+                        let mut report: crate::nursery_cmd::ProceduralTreeSweepReport =
+                            serde_json::from_str(&raw)?;
+                        if let Some(ref load_path) = load_bank_json {
+                            let bank = load_scenario_bank_json(load_path)?;
+                            report = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(
+                                report, &bank,
+                            )?;
+                        }
+                        (report.to_json_pretty()?, report.render_markdown_appendix())
+                    }
+                };
                 if let Some(ref json_path) = out_json {
                     if let Some(parent) = json_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(json_path, parsed.to_json_pretty()?)?;
+                    std::fs::write(json_path, json)?;
                 }
-                let md = parsed.render_markdown_appendix();
                 if let Some(ref md_path) = out_md {
                     if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;

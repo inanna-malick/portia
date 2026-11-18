@@ -31,7 +31,7 @@ pub use oracle::{
     evaluate_node_submission, execute_sqlite_statement,
     open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation,
     reference_submission_from_node, replay_lineage_on_live_driver,
-    ProseRubricEvaluator,ProseEvidence,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
+    ProseRubricEvaluator,ProseEvidence,EvidenceTurn,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
     TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, TwinEvidence,
 };
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};

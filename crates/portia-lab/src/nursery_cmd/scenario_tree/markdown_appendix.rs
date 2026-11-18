@@ -45,33 +45,42 @@ fn classify_failure_bucket(reason: &str) -> &'static str {
 }
 
 fn format_tier_breakdown(stats: &BucketStats) -> String {
-    let perf = if stats.perfect == 0 && stats.cleared == 0 && stats.passed > 0 {
-        stats.passed
-    } else {
-        stats.perfect
-    };
-    let clr = stats.passed.saturating_sub(perf);
-    format!("`{perf}` / `{clr}`")
+    if stats.perfect + stats.cleared != stats.passed {
+        return "unrecorded".into();
+    }
+    format!("`{}` / `{}`", stats.perfect, stats.cleared)
 }
 
-fn format_unbroken_survival(stats: &BucketStats) -> String {
+fn format_rate(graded: usize, rate: f64) -> String {
+    if graded == 0 {
+        "unmeasured".into()
+    } else {
+        format!("`{:.1}%`", rate * 100.0)
+    }
+}
+
+fn format_unbroken_survival(stats: &BucketStats, lineage_recorded: bool) -> String {
+    if !lineage_recorded {
+        return "unrecorded".into();
+    }
     format!(
-        "`{} / {}` (`{:.1}%`)",
+        "`{} / {}` ({})",
         stats.unbroken_passed,
-        stats.nodes,
-        stats.unbroken_pass_rate * 100.0
+        stats.graded_nodes(),
+        format_rate(stats.graded_nodes(), stats.unbroken_pass_rate)
     )
 }
 
-fn write_bucket_row(out: &mut String, label: &str, stats: &BucketStats) {
+fn write_bucket_row(out: &mut String, label: &str, stats: &BucketStats, lineage_recorded: bool) {
     let _ = writeln!(
         out,
-        "| `{label}` | `{} / {}` | `{:.1}%` | {} | {} |",
+        "| `{label}` | `{} / {}` | {} | {} | {} | `{}` |",
         stats.passed,
-        stats.nodes,
-        stats.pass_rate * 100.0,
+        stats.graded_nodes(),
+        format_rate(stats.graded_nodes(), stats.pass_rate),
         format_tier_breakdown(stats),
-        format_unbroken_survival(stats),
+        format_unbroken_survival(stats, lineage_recorded),
+        stats.ungraded,
     );
 }
 
@@ -95,22 +104,55 @@ fn format_archetype_display_label(slug: &str) -> &str {
     }
 }
 
-fn write_display_bucket_row(out: &mut String, display_label: &str, stats: &BucketStats) {
+fn write_display_bucket_row(out: &mut String, display_label: &str, stats: &BucketStats, lineage_recorded: bool) {
     let _ = writeln!(
         out,
-        "| {display_label} | `{} / {}` | `{:.1}%` | {} | {} |",
+        "| {display_label} | `{} / {}` | {} | {} | {} | `{}` |",
         stats.passed,
-        stats.nodes,
-        stats.pass_rate * 100.0,
+        stats.graded_nodes(),
+        format_rate(stats.graded_nodes(), stats.pass_rate),
         format_tier_breakdown(stats),
-        format_unbroken_survival(stats),
+        format_unbroken_survival(stats, lineage_recorded),
+        stats.ungraded,
     );
+}
+
+#[derive(serde::Deserialize)]
+struct ArchivedNode {
+    passed: bool,
+    unbroken_lineage: Option<bool>,
+    failure_reason: Option<String>,
+}
+
+pub(crate) fn render_archived_appendix(raw: &str) -> anyhow::Result<String> {
+    let report: ProceduralTreeSweepReport<ArchivedNode, serde::de::IgnoredAny> =
+        serde_json::from_str(raw)?;
+    Ok(report.render_appendix(
+        report.episodes.iter().flat_map(|ep| &ep.nodes).all(|node| node.unbroken_lineage.is_some()),
+        |node| node.passed && node.unbroken_lineage == Some(true),
+        |node| (!node.passed).then(|| node.failure_reason.as_deref().unwrap_or("")),
+    ))
 }
 
 impl ProceduralTreeSweepReport {
     /// Render a self-contained GitHub-Flavored Markdown data appendix directly from this sweep report.
     #[must_use]
     pub fn render_markdown_appendix(&self) -> String {
+        self.render_appendix(
+            true,
+            |node| node.verdict.is_pass() && node.lineage.unbroken(),
+            |node| matches!(node.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::Failed { .. }).then(|| node.failure_reason.as_deref().unwrap_or("")),
+        )
+    }
+}
+
+impl<N, F> ProceduralTreeSweepReport<N, F> {
+    fn render_appendix(
+        &self,
+        lineage_recorded: bool,
+        passed_unbroken: impl Fn(&N) -> bool,
+        failure_reason: impl Fn(&N) -> Option<&str>,
+    ) -> String {
         let model_display = canonicalize_display_model_id(&self.model_id);
         let mut out = String::with_capacity(8192);
 
@@ -169,17 +211,18 @@ impl ProceduralTreeSweepReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Tree Slice | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+            "| Tree Slice | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
         let _ = writeln!(
             out,
-            "| **Overall (`HeldOutEval`)** | **`{} / {}`** | **`{:.1}%`** | {} | **{}** |",
+            "| **Overall (`HeldOutEval`)** | **`{} / {}`** | **{}** | {} | **{}** | `{}` |",
             self.overall.passed,
-            self.overall.nodes,
-            self.overall.pass_rate * 100.0,
+            self.overall.graded_nodes(),
+            format_rate(self.overall.graded_nodes(), self.overall.pass_rate),
             format_tier_breakdown(&self.overall),
-            format_unbroken_survival(&self.overall),
+            format_unbroken_survival(&self.overall, lineage_recorded),
+            self.overall.ungraded,
         );
         for (&depth, stats) in &self.by_depth {
             let role = if depth == 0 {
@@ -189,12 +232,13 @@ impl ProceduralTreeSweepReport {
             };
             let _ = writeln!(
                 out,
-                "| `depth = {depth}` ({role}) | `{} / {}` | `{:.1}%` | {} | {} |",
+                "| `depth = {depth}` ({role}) | `{} / {}` | {} | {} | {} | `{}` |",
                 stats.passed,
-                stats.nodes,
-                stats.pass_rate * 100.0,
+                stats.graded_nodes(),
+                format_rate(stats.graded_nodes(), stats.pass_rate),
                 format_tier_breakdown(stats),
-                format_unbroken_survival(stats),
+                format_unbroken_survival(stats, lineage_recorded),
+                stats.ungraded,
             );
         }
         let _ = writeln!(out);
@@ -221,9 +265,9 @@ impl ProceduralTreeSweepReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Task Kind | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+            "| Task Kind | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
         let mut tasks: Vec<(&String, &BucketStats)> = self.by_task_kind.iter().collect();
         tasks.sort_by(|a, b| {
             b.1.pass_rate
@@ -233,7 +277,7 @@ impl ProceduralTreeSweepReport {
                 .then_with(|| a.0.cmp(b.0))
         });
         for (kind, stats) in tasks {
-            write_bucket_row(&mut out, kind, stats);
+            write_bucket_row(&mut out, kind, stats, lineage_recorded);
         }
         let _ = writeln!(out);
 
@@ -249,23 +293,23 @@ impl ProceduralTreeSweepReport {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Roguelite Act | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+                "| Roguelite Act | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
-            let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+            let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
             let canonical_acts = ["early_game", "main_game", "xhard"];
             for key in canonical_acts {
                 if let Some(stats) = self.by_act.get(key) {
-                    write_display_bucket_row(&mut out, format_act_display_label(key), stats);
+                    write_display_bucket_row(&mut out, format_act_display_label(key), stats, lineage_recorded);
                 }
             }
             for flavor_key in ["xhard_cursed_enterprise", "xhard_mechanical_dungeon"] {
                 if let Some(stats) = self.by_act_flavor.get(flavor_key) {
-                    write_display_bucket_row(&mut out, format_act_display_label(flavor_key), stats);
+                    write_display_bucket_row(&mut out, format_act_display_label(flavor_key), stats, lineage_recorded);
                 }
             }
             for (extra_key, stats) in &self.by_act {
                 if !canonical_acts.contains(&extra_key.as_str()) {
-                    write_bucket_row(&mut out, extra_key, stats);
+                    write_bucket_row(&mut out, extra_key, stats, lineage_recorded);
                 }
             }
             let _ = writeln!(out);
@@ -281,9 +325,9 @@ impl ProceduralTreeSweepReport {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Schema Archetype | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+                "| Schema Archetype | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
-            let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+            let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
             let canonical_archs = [
                 "canonical_app",
                 "niche_software_ops",
@@ -291,12 +335,12 @@ impl ProceduralTreeSweepReport {
             ];
             for key in canonical_archs {
                 if let Some(stats) = self.by_archetype.get(key) {
-                    write_display_bucket_row(&mut out, format_archetype_display_label(key), stats);
+                    write_display_bucket_row(&mut out, format_archetype_display_label(key), stats, lineage_recorded);
                 }
             }
             for (extra_key, stats) in &self.by_archetype {
                 if !canonical_archs.contains(&extra_key.as_str()) {
-                    write_bucket_row(&mut out, extra_key, stats);
+                    write_bucket_row(&mut out, extra_key, stats, lineage_recorded);
                 }
             }
             let _ = writeln!(out);
@@ -311,9 +355,9 @@ impl ProceduralTreeSweepReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Schema Trait (`pk__quoting__numeric__topology__tables_cols_rows`) | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+            "| Schema Trait (`pk__quoting__numeric__topology__tables_cols_rows`) | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
         let mut traits: Vec<(&String, &BucketStats)> = self.by_schema_trait.iter().collect();
         traits.sort_by(|a, b| {
             b.1.pass_rate
@@ -322,7 +366,7 @@ impl ProceduralTreeSweepReport {
                 .then_with(|| a.0.cmp(b.0))
         });
         for (trait_slug, stats) in traits {
-            write_bucket_row(&mut out, trait_slug, stats);
+            write_bucket_row(&mut out, trait_slug, stats, lineage_recorded);
         }
         let _ = writeln!(out);
 
@@ -332,9 +376,9 @@ impl ProceduralTreeSweepReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Language | Passed / Nodes | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run |"
+            "| Language | Passed / Graded | Pass Rate | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: |");
         let mut langs: Vec<(&String, &BucketStats)> = self.by_language.iter().collect();
         langs.sort_by(|a, b| {
             b.1.pass_rate
@@ -344,7 +388,7 @@ impl ProceduralTreeSweepReport {
                 .then_with(|| a.0.cmp(b.0))
         });
         for (lang, stats) in langs {
-            write_bucket_row(&mut out, lang, stats);
+            write_bucket_row(&mut out, lang, stats, lineage_recorded);
         }
         let _ = writeln!(out);
 
@@ -354,28 +398,34 @@ impl ProceduralTreeSweepReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Episode | Domain | Tables × Cols | Passed / Explored | Pass Rate | Unbroken Run |"
+            "| Episode | Domain | Tables × Cols | Passed / Graded | Pass Rate | Unbroken Run | Ungraded |"
         );
-        let _ = writeln!(out, "| :---: | :--- | :---: | :---: | :---: | :---: |");
+        let _ = writeln!(out, "| :---: | :--- | :---: | :---: | :---: | :---: | :---: |");
         for ep in &self.episodes {
-            let denom = ep.explored_nodes.max(1) as f64;
-            let rate = 100.0 * (ep.passed_nodes as f64) / denom;
+            let graded = ep.explored_nodes.saturating_sub(ep.ungraded_nodes);
+            let denom = graded.max(1) as f64;
+            let rate = format_rate(graded, ep.passed_nodes as f64 / denom);
             let ep_unbroken = ep
                 .nodes
                 .iter()
-                .filter(|n| n.verdict.is_pass() && n.lineage.unbroken())
+                .filter(|node| passed_unbroken(node))
                 .count();
-            let unbroken_rate = 100.0 * (ep_unbroken as f64) / denom;
+            let unbroken_rate = format_rate(graded, ep_unbroken as f64 / denom);
+            let survival = if lineage_recorded {
+                format!("`{ep_unbroken} / {graded}` ({unbroken_rate})")
+            } else {
+                "unrecorded".into()
+            };
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | `{} × {}` | `{} / {}` | `{rate:.1}%` | `{ep_unbroken} / {}` (`{unbroken_rate:.1}%`) |",
+                "| `{}` | `{}` | `{} × {}` | `{} / {}` | {rate} | {survival} | `{}` |",
                 ep.episode_index,
                 ep.domain_slug,
                 ep.table_count,
                 ep.columns_per_table,
                 ep.passed_nodes,
-                ep.explored_nodes,
-                ep.explored_nodes,
+                graded,
+                ep.ungraded_nodes,
             );
         }
         let _ = writeln!(out);
@@ -385,10 +435,9 @@ impl ProceduralTreeSweepReport {
         let mut total_failed = 0usize;
         for ep in &self.episodes {
             for node in &ep.nodes {
-                if !node.verdict.is_pass() {
+                if let Some(reason) = failure_reason(node) {
                     total_failed += 1;
-                    let bucket =
-                        classify_failure_bucket(node.failure_reason.as_deref().unwrap_or(""));
+                    let bucket = classify_failure_bucket(reason);
                     *fail_counts.entry(bucket).or_insert(0) += 1;
                 }
             }

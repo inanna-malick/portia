@@ -41,6 +41,7 @@ impl StructuralScores {
     pub(super) fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
         let outcomes: BTreeMap<_, _> = receipts
             .iter()
+            .filter(|r| tree.lineage_to(r.node_id).iter().all(|n| !receipts.iter().any(|a| a.node_id==n.node_id() && a.verdict.is_ungraded())))
             .map(|r| (r.node_id, r.verdict.is_pass() && r.lineage.unbroken()))
             .collect();
         for node in &tree.nodes {

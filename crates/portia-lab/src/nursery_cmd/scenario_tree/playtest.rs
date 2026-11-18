@@ -36,6 +36,8 @@ struct RecordedPlaytestTurn {
     payload: String,
     action: ObservedTurnStep,
     reply_fed: String,
+    #[serde(default)]
+    observation:String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,10 @@ struct PlaytestSessionState {
     path_node_ids: Vec<usize>,
     room_cursor: usize,
     ancestor_probes: Vec<String>,
+    #[serde(default)]
+    inherited_observations:Vec<String>,
+    #[serde(default)]
+    rubric_judgments:std::collections::BTreeMap<usize,super::RubricRecord>,
     room_turns: Vec<RecordedPlaytestTurn>,
     revise_sent: bool,
     completed: bool,
@@ -279,6 +285,8 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         path_node_ids,
         room_cursor: 0,
         ancestor_probes: Vec::new(),
+        inherited_observations:Vec::new(),
+        rubric_judgments:Default::default(),
         room_turns: Vec::new(),
         revise_sent: false,
         completed: false,
@@ -390,6 +398,7 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         payload: payload.to_owned(),
         action: super::node_runner::observed_action(mode,payload,&obs),
         reply_fed,
+        observation:format_observation_wire_chunk(&obs)?.into_string(),
     });
 
     let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
@@ -422,18 +431,22 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         },
     );
 
+    let (verdict,record)=super::rubric::grade(verdict,super::rubric::GradingMode::sweep(false),&state.tree.world,&node,state.room_turns.iter().map(|t|portia_nursery::procedural_sql::EvidenceTurn{action:t.action.clone(),observation:t.observation.clone()}).collect(),(&pre_sqlite_path,&sqlite_path),&state.inherited_observations);
+    if let Some(record)=record {state.rubric_judgments.insert(nid,record);}
     let mut out = format!(
         "[ROOM {}/{} VERDICT] tier={}",
         state.room_cursor + 1,
         state.path_node_ids.len(),
         verdict.tier_slug().to_ascii_uppercase(),
     );
+    if let portia_nursery::procedural_sql::NodeEvalVerdict::Ungraded{reason}=&verdict {out.push_str(&format!("\nRubric unavailable: {reason}"));}
     if !verdict.clearance_notes().is_empty() {
         out.push_str(&format!("\nClearance notes: {:?}", verdict.clearance_notes()));
     }
 
     if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {
         for t in &state.room_turns {
+            if matches!(t.mode,Mode::Read|Mode::Probe|Mode::Ask) {state.inherited_observations.push(t.observation.clone());}
             if t.mode == Mode::Probe && t.action.succeeded() {
                 state.ancestor_probes.push(t.payload.trim().to_string());
             }

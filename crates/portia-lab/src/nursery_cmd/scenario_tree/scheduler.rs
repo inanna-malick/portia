@@ -385,46 +385,47 @@ pub fn run_procedural_nursery_tree_sweep(
         let tree = entry.tree;
         let mut ep_passed = 0usize;
         for rec in &node_receipts {
-            let is_perfect=rec.verdict.is_perfect();
+            
             ep_passed += usize::from(rec.verdict.is_pass());
-            overall.record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+            overall.record_verdict(&rec.verdict, rec.lineage);
             {
                 by_act
                     .entry(rec.act.top_tier_slug().into())
                     .or_default()
-                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             {
                 by_act_flavor
                     .entry(rec.act.slug().into())
                     .or_default()
-                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             {
                 by_archetype
                     .entry(rec.schema_archetype.slug().into())
                     .or_default()
-                    .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                    .record_verdict(&rec.verdict, rec.lineage);
             }
             by_schema_trait
                 .entry(rec.schema_trait.clone())
                 .or_default()
-                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                .record_verdict(&rec.verdict, rec.lineage);
             by_task_kind
                 .entry(rec.task_kind.slug())
                 .or_default()
-                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                .record_verdict(&rec.verdict, rec.lineage);
             by_language
                 .entry(rec.language.iso_code().into())
                 .or_default()
-                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                .record_verdict(&rec.verdict, rec.lineage);
             by_depth
                 .entry(rec.depth)
                 .or_default()
-                .record_outcome(rec.verdict.is_pass(), is_perfect, rec.lineage.unbroken());
+                .record_verdict(&rec.verdict, rec.lineage);
         }
         structural_scores.record(&tree, &node_receipts);
         let explored = node_receipts.len();
+        let ungraded_nodes = node_receipts.iter().filter(|rec| rec.verdict.is_ungraded()).count();
         episodes.push(ScenarioEpisodeTreeReceipt {
             episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
@@ -434,7 +435,8 @@ pub fn run_procedural_nursery_tree_sweep(
             columns_per_table: tree.world.spec.columns_per_table,
             explored_nodes: explored,
             passed_nodes: ep_passed,
-            failed_nodes: explored.saturating_sub(ep_passed),
+            failed_nodes: explored.saturating_sub(ep_passed + ungraded_nodes),
+            ungraded_nodes,
             nodes: node_receipts,
         });
     }
@@ -456,6 +458,7 @@ pub fn run_procedural_nursery_tree_sweep(
     };
 
     Ok(ProceduralTreeSweepReport {
+        schema_version: super::ReportSchemaVersion::V3,
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: worker_cart_path
             .or_else(|| config.cartridge.as_ref().map(|p| p.display().to_string())),

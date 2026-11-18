@@ -561,27 +561,23 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         },
     );
 
-    let mut failure_reasons = Vec::new();
-    if let Some(ref ab) = abort_diag {
-        failure_reasons.push(format!("{}: {}", ab.abort_kind, ab.message));
-    }
-    if let Some(reason) = verdict.failure_reason() {
-        failure_reasons.push(reason.to_string());
-    }
-    let passed = abort_diag.is_none() && verdict.is_pass();
     let verdict = if let Some(abort)=&abort_diag {
         portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(abort.message.clone())}
     } else {verdict};
+    let inherited_observations: Vec<_> = effective_parent_wire.iter()
+        .filter(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation{..}) && matches!(s.inferred_mode, Some(Mode::Probe | Mode::Read | Mode::Ask)))
+        .map(|s|s.text.clone()).collect();
+    let compact_turns: Vec<_> = events.iter().zip(&observed_steps).map(|(ev,action)| {
+        Ok(CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone(), observation:portia_sql::session::format_observation_wire_chunk(&ev.observation)?.into_string()})
+    }).collect::<Result<_>>()?;
+    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_observations);
+    let failure_reasons:Vec<_> = verdict.failure_reason().into_iter().collect();
+    let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;
-
-    let compact_turns: Vec<CompactNodeTranscriptTurn> = events
-        .iter()
-        .zip(&observed_steps).map(|(ev,action)|CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone()})
-        .collect();
 
     let schema_trait = tree.world.spec.schema_trait_slug();
 
-    let failure_packet = if !passed {
+    let failure_packet = if !passed && !verdict.is_ungraded() {
         let forensic_turns: Vec<ForensicTurnRecord> = events
             .iter()
             .enumerate()
@@ -681,6 +677,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         expected_status,
         observed_status,
         verdict,
+        prose_rubric,
+        inherited_observations,
         lineage:super::LineageContinuity::from_entry(needs_checkpoint_rescue,unbroken_lineage),
         turns_executed: events.len(),
         worker_slot,

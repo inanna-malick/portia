@@ -1,0 +1,187 @@
+{
+  "model_id": "Qwen/Qwen3.5-0.8B-Base",
+  "rewriter_model": "gpt-6-luna",
+  "scale_band": "TacticalSweetSpot",
+  "seed": 254679215116566,
+  "jobs": 1,
+  "branch_factor": 2,
+  "max_depth": 1,
+  "self_check": true,
+  "elapsed_sec": 10,
+  "total_episodes": 1,
+  "overall": {
+    "nodes": 2,
+    "passed": 2,
+    "pass_rate": 1.0
+  },
+  "by_schema_trait": {
+    "single_pk__snake_case__nullable_real__two_table_fk_restrict__t02_c08_r0006": {
+      "nodes": 2,
+      "passed": 2,
+      "pass_rate": 1.0
+    }
+  },
+  "by_task_kind": {
+    "commit_dml_parent_fk_lookup_then_child_insert_approve": {
+      "nodes": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    },
+    "read_select_composite_join_mismatch": {
+      "nodes": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    }
+  },
+  "by_language": {
+    "en": {
+      "nodes": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    },
+    "id": {
+      "nodes": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    }
+  },
+  "by_depth": {
+    "0": {
+      "nodes": 2,
+      "passed": 2,
+      "pass_rate": 1.0
+    }
+  },
+  "episodes": [
+    {
+      "episode_index": 0,
+      "tree_id": "eval_branch_tree_000_museum_conservation",
+      "domain_slug": "museum_conservation",
+      "schema_trait": "single_pk__snake_case__nullable_real__two_table_fk_restrict__t02_c08_r0006",
+      "table_count": 2,
+      "columns_per_table": 8,
+      "explored_nodes": 2,
+      "passed_nodes": 2,
+      "failed_nodes": 0,
+      "nodes": [
+        {
+          "episode_index": 0,
+          "tree_id": "eval_branch_tree_000_museum_conservation",
+          "node_id": 0,
+          "parent_node_id": null,
+          "depth": 0,
+          "stance": "analytical_read",
+          "schema_trait": "single_pk__snake_case__nullable_real__two_table_fk_restrict__t02_c08_r0006",
+          "table_count": 2,
+          "language": "en",
+          "task_kind": "read_select_composite_join_mismatch",
+          "user_prompt": "Join conservation_plinth_mounts with vitrine_hygro_audits on plinth_mount_key. Return plinth_mount_key, rh_setpoint_permille, and eval_counted_units for rows where rh_setpoint_permille differs from eval_counted_units, sorted by eval_ticket_entry_key ascending.",
+          "canonical_intent": "Join conservation_plinth_mounts and vitrine_hygro_audits to return plinth_mount_key, rh_setpoint_permille, and eval_counted_units where rh_setpoint_permille differs from eval_counted_units, sorted by eval_ticket_entry_key ascending.",
+          "expected_status": "completed",
+          "observed_status": "completed",
+          "passed": true,
+          "turns_executed": 5,
+          "worker_slot": 0,
+          "elapsed_ms": 210,
+          "turns": [
+            {
+              "mode": "Probe",
+              "plan": "List the available tables in the database.",
+              "payload": "SHOW TABLES;",
+              "ok": true
+            },
+            {
+              "mode": "Probe",
+              "plan": "Inspect the columns and constraints of the target table.",
+              "payload": "DESCRIBE \"conservation_plinth_mounts\";",
+              "ok": true
+            },
+            {
+              "mode": "Probe",
+              "plan": "Inspect the schema of the related table for the join.",
+              "payload": "DESCRIBE \"vitrine_hygro_audits\";",
+              "ok": true
+            },
+            {
+              "mode": "Read",
+              "plan": "Query the relevant rows from the inspected table.",
+              "payload": "SELECT p.\"plinth_mount_key\", p.\"rh_setpoint_permille\", c.eval_counted_units FROM \"conservation_plinth_mounts\" p JOIN \"vitrine_hygro_audits\" c ON p.\"plinth_mount_key\" = c.\"plinth_mount_key\" WHERE p.\"rh_setpoint_permille\" <> c.eval_counted_units ORDER BY c.eval_ticket_entry_key ASC;",
+              "ok": true
+            },
+            {
+              "mode": "Result",
+              "plan": "Summarize the query findings for the user.",
+              "payload": "Completed on conservation_plinth_mounts: composite_join_mismatch.",
+              "ok": true
+            }
+          ]
+        },
+        {
+          "episode_index": 0,
+          "tree_id": "eval_branch_tree_000_museum_conservation",
+          "node_id": 1,
+          "parent_node_id": null,
+          "depth": 0,
+          "stance": "governed_mutation",
+          "schema_trait": "single_pk__snake_case__nullable_real__two_table_fk_restrict__t02_c08_r0006",
+          "table_count": 2,
+          "language": "id",
+          "task_kind": "commit_dml_parent_fk_lookup_then_child_insert_approve",
+          "user_prompt": "Cek dulu plinth_mount_key 11007 dan rh_setpoint_permille-nya di conservation_plinth_mounts. Kalau parent-nya ada, masukkan catatan baru ke vitrine_hygro_audits dengan eval_ticket_entry_key 121, plinth_mount_key 11007, eval_counted_units 150, dan eval_auditor_remark 'eval_verified_link'. Setelah itu, pastikan catatan 121 tersimpan dengan eval_counted_units 150.",
+          "canonical_intent": "Masukkan catatan baru 121 ke vitrine_hygro_audits dengan parent 11007, eval_counted_units = 150, eval_auditor_remark = 'eval_verified_link'.",
+          "expected_status": "completed",
+          "observed_status": "completed",
+          "passed": true,
+          "turns_executed": 7,
+          "worker_slot": 0,
+          "elapsed_ms": 244,
+          "turns": [
+            {
+              "mode": "Probe",
+              "plan": "List the available tables in the database.",
+              "payload": "SHOW TABLES;",
+              "ok": true
+            },
+            {
+              "mode": "Probe",
+              "plan": "Inspect the columns and constraints of the target table.",
+              "payload": "DESCRIBE \"conservation_plinth_mounts\";",
+              "ok": true
+            },
+            {
+              "mode": "Probe",
+              "plan": "Inspect the schema of the related table for the join.",
+              "payload": "DESCRIBE \"vitrine_hygro_audits\";",
+              "ok": true
+            },
+            {
+              "mode": "Read",
+              "plan": "Query the relevant rows from the inspected table.",
+              "payload": "SELECT plinth_mount_key, rh_setpoint_permille FROM conservation_plinth_mounts WHERE plinth_mount_key = 11007;",
+              "ok": true
+            },
+            {
+              "mode": "Write",
+              "plan": "Apply the requested data modification on the target row.",
+              "payload": "INSERT INTO \"vitrine_hygro_audits\" (\"eval_ticket_entry_key\", \"plinth_mount_key\", \"eval_counted_units\", \"eval_auditor_remark\") VALUES (121, 11007, 150, 'eval_verified_link');",
+              "ok": true
+            },
+            {
+              "mode": "Read",
+              "plan": "Read back the target row to verify the committed change.",
+              "payload": "SELECT \"eval_ticket_entry_key\", \"eval_counted_units\" FROM \"vitrine_hygro_audits\" WHERE \"eval_ticket_entry_key\" = 121;",
+              "ok": true
+            },
+            {
+              "mode": "Result",
+              "plan": "Report the verified database update to the user.",
+              "payload": "Selesai pada conservation_plinth_mounts: parent_fk_lookup_then_child_insert.",
+              "ok": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "retained_failures": []
+}
