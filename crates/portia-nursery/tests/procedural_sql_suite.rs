@@ -482,8 +482,8 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
             let verdict = evaluate_node_submission(&eval_tree.world, node, ref_sub);
             assert!(
                 verdict.is_pass(),
-                "suite {} node {} failed: {:?}",
-                eval_tree.tree_id,
+                "suite {} {} node {} failed: {:?}",
+                eval_tree.tree_id, node.task_kind.slug(),
                 node.node_id(),
                 verdict.failure_reason()
             );
@@ -961,7 +961,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
     let shrunk_tree = shrunk_enc.materialize(0, 6);
     for node in &shrunk_tree.nodes {
         let receipt = replay_lineage_on_live_driver(&shrunk_tree, node.node_id()).unwrap();
-        assert!(evaluate_node_submission(
+        let verdict = evaluate_node_submission(
             &shrunk_tree.world,
             node,
             NodeSubmission::TurnTrace {
@@ -969,8 +969,8 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
             },
-        )
-        .is_pass());
+        );
+        assert!(verdict.is_pass(), "{} {verdict:?}", node.task_kind.slug());
     }
 
     // 2. Verify blind_schema zero-leak across ALL 26 Train + 38 Eval domains (including single-word CanonicalApp tables!).
@@ -2476,5 +2476,74 @@ fn physical_catalog_matches_live_sqlite_for_every_graph_and_key() {
                 assert_eq!(diff.tables[0].removed_rows.len(), 1);
             }
         }
+    }
+}
+
+#[test]
+fn topology_signature_rooms_move_across_portfolio_seeds() {
+    use RelationalTopology::{
+        BaseTablesWithSummaryView, ManyToManyJunction, SoftDeleteAndAuditTrail,
+    };
+
+    let mut schedules = BTreeMap::<_, BTreeSet<_>>::new();
+    for seed in [0xCE11, 0x507A, 0xB19C, 0x803F] {
+        let trees = build_act_eval_suite(NurseryAct::MainGame, 80, seed, None);
+        for tree in trees {
+            let signature = match tree.world.spec.topology {
+                ManyToManyJunction => vec![
+                    ReadSelectShape::JunctionNoActiveLinks.slug(),
+                    ReadSelectShape::JunctionWeightRollup.slug(),
+                    DmlOperationKind::InsertJunctionLink.slug(),
+                    DmlOperationKind::UnlinkDeprecatedMapping.slug(),
+                ],
+                BaseTablesWithSummaryView => vec![
+                    ReadSelectShape::SummaryViewRollup.slug(),
+                    DmlOperationKind::ReconcileSummaryDrift.slug(),
+                ],
+                SoftDeleteAndAuditTrail => vec![
+                    ReadSelectShape::ActiveGroupMembers.slug(),
+                    DmlOperationKind::UpdateActiveGroup.slug(),
+                    DmlOperationKind::SoftArchive.slug(),
+                ],
+                RelationalTopology::SingleEntity
+                | RelationalTopology::ParentChildOneToMany
+                | RelationalTopology::ThreeTableHierarchy => continue,
+            };
+            let root = &tree.nodes[0];
+            let layout: Vec<_> = std::iter::once(root)
+                .chain(tree.children_of(Some(root.node_id())))
+                .map(|n| match n.task_kind {
+                    BranchTaskKind::ReadSelect(shape) => Some(shape.slug()),
+                    BranchTaskKind::CommitDml { op, .. } => Some(op.slug()),
+                    BranchTaskKind::ClarifyAsk(_)
+                    | BranchTaskKind::ConstraintOrMissingAbstain(_)
+                    | BranchTaskKind::WarmFollowup(_)
+                    | BranchTaskKind::SqlErrorSelfRepair(_) => None,
+                })
+                .map(|kind| kind.filter(|kind| signature.contains(kind)))
+                .collect();
+            for kind in signature {
+                assert!(
+                    layout.contains(&Some(kind)),
+                    "missing {kind} on seed {seed}"
+                );
+            }
+            schedules
+                .entry(tree.world.spec.topology.slug())
+                .or_default()
+                .insert(layout);
+        }
+    }
+    assert_eq!(schedules.len(), 3);
+    for (shape, layouts) in schedules {
+        let roots: BTreeSet<_> = layouts.iter().map(|layout| layout[0]).collect();
+        assert!(
+            roots.len() >= 2,
+            "{shape} repeated its opening across seeds"
+        );
+        assert!(
+            layouts.len() >= 3,
+            "{shape} repeated its sibling slots across seeds"
+        );
     }
 }

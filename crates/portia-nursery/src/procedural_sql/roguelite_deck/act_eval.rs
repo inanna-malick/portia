@@ -181,12 +181,32 @@ impl CounterfactualLane {
         use BranchTaskKind as T;
         use WarmFollowupKind as W;
         match self {
-            Self::MutateOrConsequence if readonly => matches!(task, T::ConstraintOrMissingAbstain(_)),
-            Self::MutateOrConsequence => matches!(task, T::CommitDml { .. } | T::WarmFollowup(W::AnaphoricUpdate | W::PostVetoApprovedDelete | W::PivotUpdateAfterBlockedDelete | W::RetireParentAfterVoidedMidCleanup)),
-            Self::ReadOrCrossTableJoin => matches!(task, T::ReadSelect(_) | T::WarmFollowup(W::PostMutationVerifyRead | W::WarmJoinSecondTable)),
+            Self::MutateOrConsequence if readonly => {
+                matches!(task, T::ConstraintOrMissingAbstain(_))
+            }
+            Self::MutateOrConsequence => matches!(
+                task,
+                T::CommitDml { .. }
+                    | T::WarmFollowup(
+                        W::AnaphoricUpdate
+                            | W::PostVetoApprovedDelete
+                            | W::PivotUpdateAfterBlockedDelete
+                            | W::RetireParentAfterVoidedMidCleanup
+                    )
+            ),
+            Self::ReadOrCrossTableJoin => matches!(
+                task,
+                T::ReadSelect(_)
+                    | T::WarmFollowup(W::PostMutationVerifyRead | W::WarmJoinSecondTable)
+            ),
             Self::GuardOrTwist if split => matches!(task, T::ConstraintOrMissingAbstain(_)),
-            Self::GuardOrTwist => matches!(task, T::ConstraintOrMissingAbstain(_) | T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)),
-            Self::ClarifyOrRepairOnly => matches!(task, T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)),
+            Self::GuardOrTwist => matches!(
+                task,
+                T::ConstraintOrMissingAbstain(_) | T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)
+            ),
+            Self::ClarifyOrRepairOnly => {
+                matches!(task, T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_))
+            }
         }
     }
 }
@@ -362,30 +382,81 @@ fn arb_rose_from_blueprint(
         let moves = inhabited_tasks_for_room(world, session.access_mode, &state)
             .into_iter()
             .filter(|task| !occupied.contains(&task.slug()))
-            .filter(|task| allow_leaf_only || !matches!(task, BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)))
-            .filter(|task| !session.actor.schema_visibility.is_blind() || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_)))
-            .filter(|task| act != NurseryAct::EarlyGame || !matches!(task,
-                BranchTaskKind::CommitDml { approval: WriteApprovalPolicy::Veto | WriteApprovalPolicy::Revise { .. }, .. }
-                | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))))
+            .filter(|task| {
+                allow_leaf_only
+                    || !matches!(
+                        task,
+                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
+                    )
+            })
+            .filter(|task| {
+                !session.actor.schema_visibility.is_blind()
+                    || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_))
+            })
+            .filter(|task| {
+                act != NurseryAct::EarlyGame
+                    || !matches!(
+                        task,
+                        BranchTaskKind::CommitDml {
+                            approval: WriteApprovalPolicy::Veto
+                                | WriteApprovalPolicy::Revise { .. },
+                            ..
+                        } | BranchTaskKind::SqlErrorSelfRepair(_)
+                            | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
+                    )
+            })
             .collect::<Vec<_>>();
         // Rank all legal actions by the room's counterfactual role. When a terminal-only
         // clarification or an occupied sibling excludes a stance, the other legal stances survive.
         let rank = |task: &BranchTaskKind| {
             let stance = crate::procedural_sql::tree::stance_for_task(task);
-            let role = blueprint.lane.is_some_and(|lane| lane.accepts(task, blueprint.four_way_split, readonly))
-                || root_stance_override.is_some_and(|wanted| wanted == stance
-                    || (readonly && wanted == BranchStance::GovernedMutation && stance == BranchStance::EpistemicGuard));
-            let causal = parent_task.is_some() && matches!(task, BranchTaskKind::WarmFollowup(
-                WarmFollowupKind::PostVetoApprovedDelete | WarmFollowupKind::PivotUpdateAfterBlockedDelete | WarmFollowupKind::RetireParentAfterVoidedMidCleanup));
+            let role = blueprint
+                .lane
+                .is_some_and(|lane| lane.accepts(task, blueprint.four_way_split, readonly))
+                || root_stance_override.is_some_and(|wanted| {
+                    wanted == stance
+                        || (readonly
+                            && wanted == BranchStance::GovernedMutation
+                            && stance == BranchStance::EpistemicGuard)
+                });
+            let causal = parent_task.is_some()
+                && matches!(
+                    task,
+                    BranchTaskKind::WarmFollowup(
+                        WarmFollowupKind::PostVetoApprovedDelete
+                            | WarmFollowupKind::PivotUpdateAfterBlockedDelete
+                            | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
+                    )
+                );
             (role, causal && role)
         };
-        let best = moves.iter().map(rank).max().expect("each room has inhabited actions");
-        prop::sample::select(moves.into_iter().filter(|task| rank(task) == best).collect::<Vec<_>>())
-            .prop_flat_map(|task| match task {
-                BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Revise { .. } } =>
-                    (7..=15i64).prop_map(move |delta| BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Revise { delta, operator_note: String::new() } }).boxed(),
-                task => Just(task).boxed(),
-            }).boxed()
+        let best = moves
+            .iter()
+            .map(rank)
+            .max()
+            .expect("each room has inhabited actions");
+        prop::sample::select(
+            moves
+                .into_iter()
+                .filter(|task| rank(task) == best)
+                .collect::<Vec<_>>(),
+        )
+        .prop_flat_map(|task| match task {
+            BranchTaskKind::CommitDml {
+                op,
+                approval: WriteApprovalPolicy::Revise { .. },
+            } => (7..=15i64)
+                .prop_map(move |delta| BranchTaskKind::CommitDml {
+                    op,
+                    approval: WriteApprovalPolicy::Revise {
+                        delta,
+                        operator_note: String::new(),
+                    },
+                })
+                .boxed(),
+            task => Just(task).boxed(),
+        })
+        .boxed()
     };
     let turn_strat = arb_turn_intent_from_task_strat(act, world, session, depth, task_strat);
     let world = world.clone();
@@ -410,10 +481,16 @@ fn arb_rose_from_blueprint(
                     post.clone(),
                     turn.task.clone(),
                 );
+                let reserved: Vec<_> = blueprint
+                    .children
+                    .iter()
+                    .filter_map(|child| child.required_task.as_ref().map(BranchTaskKind::slug))
+                    .collect();
                 siblings = siblings
                     .prop_flat_map(move |previous| {
                         let occupied = std::iter::once(parent.slug())
                             .chain(previous.iter().map(|n| n.label.task.slug()))
+                            .chain(reserved.iter().cloned())
                             .collect();
                         arb_rose_from_blueprint(
                             act,
@@ -718,17 +795,57 @@ enum FloorDeal {
 }
 
 impl FloorDeal {
-    fn signature(self) -> Vec<BranchTaskKind> {
+    fn arb_signature(self) -> BoxedStrategy<Vec<BranchTaskKind>> {
         use BranchTaskKind::ReadSelect;
         use DmlOperationKind as Op;
         use ReadSelectShape as Read;
-        let write = |op| BranchTaskKind::CommitDml { op, approval: WriteApprovalPolicy::Approve };
-        match self {
-            Self::Junction => vec![ReadSelect(Read::JunctionNoActiveLinks), write(Op::InsertJunctionLink), ReadSelect(Read::JunctionWeightRollup), write(Op::UnlinkDeprecatedMapping)],
-            Self::Summary => vec![ReadSelect(Read::SummaryViewRollup), write(Op::ReconcileSummaryDrift)],
-            Self::Audit => vec![ReadSelect(Read::ActiveGroupMembers), write(Op::UpdateActiveGroup), write(Op::SoftArchive)],
-            Self::Detective | Self::PairedClusters | Self::Weighted => vec![],
-        }
+        let write = |op| BranchTaskKind::CommitDml {
+            op,
+            approval: WriteApprovalPolicy::Approve,
+        };
+        let cards = match self {
+            Self::Junction => vec![
+                ReadSelect(Read::JunctionNoActiveLinks),
+                write(Op::InsertJunctionLink),
+                ReadSelect(Read::JunctionWeightRollup),
+                write(Op::UnlinkDeprecatedMapping),
+            ],
+            Self::Summary => vec![
+                ReadSelect(Read::SummaryViewRollup),
+                write(Op::ReconcileSummaryDrift),
+            ],
+            Self::Audit => vec![
+                ReadSelect(Read::ActiveGroupMembers),
+                write(Op::UpdateActiveGroup),
+                write(Op::SoftArchive),
+            ],
+            Self::Detective | Self::PairedClusters | Self::Weighted => return Just(vec![]).boxed(),
+        };
+        let roots: Vec<_> = cards
+            .iter()
+            .filter(|task| {
+                !matches!(
+                    task,
+                    BranchTaskKind::CommitDml {
+                        op: Op::SoftArchive,
+                        ..
+                    }
+                )
+            })
+            .cloned()
+            .collect();
+        prop::sample::select(roots)
+            .prop_flat_map(move |root| {
+                let branches: Vec<_> = cards
+                    .iter()
+                    .filter(|task| **task != root)
+                    .cloned()
+                    .collect();
+                Just(branches)
+                    .prop_shuffle()
+                    .prop_map(move |rest| std::iter::once(root.clone()).chain(rest).collect())
+            })
+            .boxed()
     }
 }
 
@@ -839,7 +956,8 @@ fn arb_floor_deal(
     ];
     let world_clone = world.clone();
 
-    let can_pair = world.sorted_candidate_ids().len() >= 2 && act != NurseryAct::EarlyGame
+    let can_pair = world.sorted_candidate_ids().len() >= 2
+        && act != NurseryAct::EarlyGame
         && budget >= act.default_nodes_per_world()
         && (world.child_schema().is_some() || world.star_schema().is_some());
     let paired = if can_pair && deal == FloorDeal::Weighted {
@@ -847,8 +965,14 @@ fn arb_floor_deal(
     } else {
         Just(can_pair && deal == FloorDeal::PairedClusters).boxed()
     };
-    (Just(core_stances).prop_shuffle(), any::<bool>(), paired)
-        .prop_flat_map(move |(stances, alt_guard, paired)| {
+    (
+        Just(core_stances).prop_shuffle(),
+        any::<bool>(),
+        paired,
+        deal.arb_signature(),
+        Just([0usize, 1, 2].to_vec()).prop_shuffle(),
+    )
+        .prop_flat_map(move |(stances, alt_guard, paired, signature, slots)| {
             let mut blueprints: Vec<(Option<BranchStance>, RoseBlueprint)> = match act {
                 NurseryAct::EarlyGame => vec![
                     (Some(stances[0]), early_primary_blueprint(alt_guard)),
@@ -866,12 +990,12 @@ fn arb_floor_deal(
             if paired && act == NurseryAct::MainGame {
                 blueprints[1].1.children.pop();
             }
-            let mut signature = deal.signature().into_iter();
+            let mut signature = signature.into_iter();
             if let Some(root) = signature.next() {
                 let blueprint = &mut blueprints[0].1;
                 blueprint.required_task = Some(root);
-                for (child, task) in blueprint.children.iter_mut().zip(signature) {
-                    child.required_task = Some(task);
+                for (slot, task) in slots.into_iter().zip(signature) {
+                    blueprint.children[slot].required_task = Some(task);
                 }
             }
             if deal == FloorDeal::Detective {
@@ -1232,28 +1356,40 @@ pub(crate) fn build_act_eval_suite_impl(
     let mut arch_cursors = eval_archetype_base_offsets(act);
     let mut runner = seeded_test_runner(mix64(seed, 0xAC7E_7A10 ^ (act.tier_rank() as u64)));
 
-    let specs: Vec<_> = archetypes.into_iter().enumerate().map(|(world_idx, archetype)| {
-        let arch_idx = match archetype {
-            SchemaArchetype::CanonicalApp => 0,
-            SchemaArchetype::NicheSoftwareOps => 1,
-            SchemaArchetype::WildGuildAndPhysical => 2,
-        };
-        let arch_slot = arch_cursors[arch_idx];
-        arch_cursors[arch_idx] += 1;
+    let specs: Vec<_> = archetypes
+        .into_iter()
+        .enumerate()
+        .map(|(world_idx, archetype)| {
+            let arch_idx = match archetype {
+                SchemaArchetype::CanonicalApp => 0,
+                SchemaArchetype::NicheSoftwareOps => 1,
+                SchemaArchetype::WildGuildAndPhysical => 2,
+            };
+            let arch_slot = arch_cursors[arch_idx];
+            arch_cursors[arch_idx] += 1;
 
-        world_spec_for_act(
-            WorldPartition::HeldOutEval,
-            act,
-            archetype,
-            arch_slot,
-            world_idx,
-            seed,
-        )
-    }).collect();
+            world_spec_for_act(
+                WorldPartition::HeldOutEval,
+                act,
+                archetype,
+                arch_slot,
+                world_idx,
+                seed,
+            )
+        })
+        .collect();
     // Each paired fork also carries the detective and its causal aftermath. Prefer the
     // largest inhabited cluster, breaking ties by shuffled portfolio order.
-    let paired_floor = specs.iter().take(total_target / per_world).enumerate()
-        .filter(|(_, spec)| matches!(spec.topology, RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy))
+    let paired_floor = specs
+        .iter()
+        .take(total_target / per_world)
+        .enumerate()
+        .filter(|(_, spec)| {
+            matches!(
+                spec.topology,
+                RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy
+            )
+        })
         .max_by_key(|(_, spec)| spec.stress_vector.ambiguity_cluster_cardinality)
         .map(|(index, _)| index);
     let mut trees = Vec::with_capacity(world_count);
@@ -1264,8 +1400,14 @@ pub(crate) fn build_act_eval_suite_impl(
         } else {
             match spec.topology {
                 RelationalTopology::SingleEntity => FloorDeal::Weighted,
-                RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy if paired_floor == Some(world_idx) => FloorDeal::PairedClusters,
-                RelationalTopology::ParentChildOneToMany | RelationalTopology::ThreeTableHierarchy => FloorDeal::Detective,
+                RelationalTopology::ParentChildOneToMany
+                | RelationalTopology::ThreeTableHierarchy
+                    if paired_floor == Some(world_idx) =>
+                {
+                    FloorDeal::PairedClusters
+                }
+                RelationalTopology::ParentChildOneToMany
+                | RelationalTopology::ThreeTableHierarchy => FloorDeal::Detective,
                 RelationalTopology::ManyToManyJunction => FloorDeal::Junction,
                 RelationalTopology::BaseTablesWithSummaryView => FloorDeal::Summary,
                 RelationalTopology::SoftDeleteAndAuditTrail => FloorDeal::Audit,
@@ -1275,14 +1417,7 @@ pub(crate) fn build_act_eval_suite_impl(
         let episode_index = episode_base + world_idx;
         let tree = draw_strategy(
             &mut runner,
-            arb_floor_tree(
-                world,
-                act,
-                episode_index,
-                node_budget,
-                visibility,
-                deal,
-            ),
+            arb_floor_tree(world, act, episode_index, node_budget, visibility, deal),
         );
         trees.push(tree);
     }
