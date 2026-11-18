@@ -131,6 +131,7 @@ pub fn regrade_report_with_bank(
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &rec.inherited_history,
                     steps,
                     pre_sqlite_path: Some(&pre),
                     post_sqlite_path: Some(&post),

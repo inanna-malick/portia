@@ -862,3 +862,150 @@ for line in sys.stdin:
     assert_eq!(regraded.overall.passed, 1);
     assert_eq!(regraded.overall.unbroken_passed, 0);
 }
+
+#[test]
+fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
+    use crate::nursery_cmd::scenario_tree::DEFAULT_NURSERY_TREE_SEED;
+    use portia_nursery::procedural_sql::{build_three_act_eval_portfolio, ReadSelectShape};
+
+    // Reproduce the qualified archive path without loading or rewriting the published bank.
+    let mut tree = build_three_act_eval_portfolio(DEFAULT_NURSERY_TREE_SEED, None)
+        .into_iter()
+        .find(|tree| tree.episode_index == 29)
+        .unwrap();
+    let world = &tree.world;
+    let audit = world.audit().unwrap();
+    let child = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SoftArchive,
+                    approval: WriteApprovalPolicy::Approve
+                }
+            ) && n.parent_node_id() == Some(0)
+        })
+        .unwrap();
+    let parent = &tree.nodes[0];
+    assert_eq!(
+        parent.task_kind,
+        BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers)
+    );
+    let owner = &world.primary_rows[&audit.archive_target].key;
+    let parent_steps = parent.reference_steps.clone();
+    let audit_read = format!(
+        "SELECT \"{}\", \"{}\" FROM \"{}\" WHERE {};",
+        audit.event_kind_col,
+        audit.event_epoch_col,
+        audit.audit_table,
+        audit.owner_fk_cols.where_eq(owner, world.spec.quoting)
+    );
+    let child_id = child.node_id();
+    // Before the write the player reads only the audit relation. The primary
+    // row was visible in the parent's active-group result and remains current.
+    let child = tree
+        .nodes
+        .iter_mut()
+        .find(|node| node.node_id() == child_id)
+        .unwrap();
+    let write = child
+        .reference_steps
+        .iter()
+        .position(|step| step.mode == Mode::Write)
+        .unwrap();
+    let mut audit_step = child.reference_steps[..write]
+        .iter()
+        .find(|step| step.mode == Mode::Read)
+        .unwrap()
+        .clone();
+    audit_step.payload = audit_read;
+    let mut child_steps: Vec<_> = child.reference_steps[..write]
+        .iter()
+        .filter(|step| step.mode == Mode::Probe)
+        .cloned()
+        .collect();
+    child_steps.push(audit_step);
+    child_steps.extend_from_slice(&child.reference_steps[write..]);
+    child.reference_steps = child_steps.clone();
+    let seed = DEFAULT_NURSERY_TREE_SEED;
+    let bank = NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        partition: WorldPartition::HeldOutEval,
+        seed,
+        rewriter_model: None,
+        trees: vec![tree],
+        canonical_intents_by_tree: Default::default(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    let bank_path = path.join("bank.json");
+    crate::nursery_cmd::scenario_tree::save_verified_scenario_bank_json(&bank, &bank_path).unwrap();
+    let bank = crate::nursery_cmd::scenario_tree::load_scenario_bank_json(&bank_path).unwrap();
+    init_playtest_session(
+        path,
+        PlaytestInitConfig {
+            bank_path: None,
+            loaded_bank: Some(&bank),
+            act_filter: None,
+            seed,
+            only_episode: Some(29),
+            only_node: Some(child_id),
+            blind_schema: false,
+            rewriter: None,
+            luna_concurrency: 1,
+        },
+    )
+    .unwrap();
+    let mut response = String::new();
+    for turn in parent_steps {
+        response = step_playtest_session(path, turn.mode.as_str(), &turn.payload).unwrap();
+    }
+    assert!(response.contains("tier=PERFECT"), "{response}");
+
+    let (terminal, child_actions) = child_steps.split_last().unwrap();
+    assert_eq!(terminal.mode, Mode::Result);
+    for turn in child_actions {
+        step_playtest_session(path, turn.mode.as_str(), &turn.payload).unwrap();
+    }
+    let state_path = path.join("playtest_state.json");
+    let saved = std::fs::read(&state_path).unwrap();
+    let mut without_history: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    without_history["inherited_history"] = serde_json::json!([]);
+    std::fs::write(&state_path, serde_json::to_vec(&without_history).unwrap()).unwrap();
+    let missing = step_playtest_session(path, "result", &terminal.payload).unwrap();
+    assert!(missing.contains("tier=FAILED"), "{missing}");
+
+    std::fs::write(&state_path, saved).unwrap();
+    let accepted = step_playtest_session(path, "result", &terminal.payload).unwrap();
+    assert!(
+        accepted.contains("tier=PERFECT") || accepted.contains("tier=CLEARED"),
+        "{accepted}"
+    );
+
+    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        loaded_bank: Some(bank.clone()),
+        only_episode: Some(29),
+        only_node: Some(child_id),
+        self_check: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let child = report.episodes[0]
+        .nodes
+        .iter_mut()
+        .find(|n| n.node_id == child_id)
+        .unwrap();
+    assert!(child.verdict.is_pass(), "{:?}", child.verdict);
+    let history = std::mem::take(&mut child.inherited_history);
+    assert!(!history.is_empty());
+    let regraded = regrade_report_with_bank(report, &bank).unwrap();
+    let restored = regraded.episodes[0]
+        .nodes
+        .iter()
+        .find(|n| n.node_id == child_id)
+        .unwrap();
+    assert_eq!(restored.inherited_history, history);
+    assert!(restored.verdict.is_pass(), "{:?}", restored.verdict);
+}

@@ -575,6 +575,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         &tree.world,
         node,
         NodeSubmission::TurnTrace {
+            inherited_history: &inherited_history,
             steps: observed_steps.clone(),
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&child_sqlite_path),

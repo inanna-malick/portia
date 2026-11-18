@@ -268,6 +268,7 @@ fn read_tables<'a>(
 /// Receipt returned by [`replay_lineage_on_live_driver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageReplayReceipt {
+    pub inherited_history: Vec<PublicRoomEvidence>,
     pub observed_steps: Vec<ObservedTurnStep>,
     pub harvested_prefixes: Vec<(EpistemicRuleTag, String)>,
 }
@@ -275,7 +276,7 @@ pub struct LineageReplayReceipt {
 /// Replay `tree`'s full root-to-`node_id` lineage through a real `LiveSqlSessionDriver` (`yolo = false`
 /// so `Approve`, `Veto`, and `Revise` run natively through `WriteConfirmReply`!), verifying
 /// `driver.legal_modes()` at every single turn step and returning the target node's observed trace
-/// + harvested `(EpistemicRuleTag, prefix_wire)` pairs!
+/// together with public ancestor turns and harvested `(EpistemicRuleTag, prefix_wire)` pairs.
 pub fn replay_lineage_on_live_driver(
     tree: &ScenarioBranchTree,
     node_id: usize,
@@ -320,6 +321,7 @@ pub fn replay_lineage_on_live_driver(
     let mut wire = String::new();
     let mut harvested_prefixes = Vec::new();
     let mut last_node_observed = Vec::new();
+    let mut inherited_history = Vec::new();
 
     for (wave_idx, node) in lineage.iter().enumerate() {
         if wave_idx > 0 {
@@ -356,10 +358,16 @@ pub fn replay_lineage_on_live_driver(
             node_steps.push(obs_step);
         }
         if wave_idx + 1 == lineage.len() {
-            last_node_observed = node_steps;
+            last_node_observed = node_steps.into_iter().map(|step| step.action).collect();
+        } else {
+            inherited_history.push(PublicRoomEvidence::Room {
+                request: node.user_prompt.clone(),
+                turns: node_steps,
+            });
         }
     }
     Ok(LineageReplayReceipt {
+        inherited_history,
         observed_steps: last_node_observed,
         harvested_prefixes,
     })
@@ -369,7 +377,7 @@ fn execute_reference_step_on_driver(
     driver: &mut portia_sql::session::LiveSqlSessionDriver,
     wire: &mut String,
     step: &ReferenceTurnStep,
-) -> Result<ObservedTurnStep> {
+) -> Result<EvidenceTurn> {
     let plan_line = match &step.harvest_role {
         StepHarvestRole::Harvest(rule) => rule.natural_plan_line().to_string(),
         StepHarvestRole::FastForward { plan_line, .. }
@@ -385,10 +393,11 @@ fn execute_reference_step_on_driver(
     .into_iter()
     .map(|span| span.text)
     .collect();
-    match (&step.harvest_role, &step.driver_effect) {
+    wire.push_str(&asst_turn);
+    let observation_start = wire.len();
+    let action = match (&step.harvest_role, &step.driver_effect) {
         (_, StepDriverEffect::ChitchatYield) => {
-            *wire = format!("{wire}{asst_turn}");
-            Ok(ObservedTurnStep::accepted(step.mode, step.payload.clone()))
+            ObservedTurnStep::accepted(step.mode, step.payload.clone())
         }
         (StepHarvestRole::InjectedSqlError { mode, .. }, _) => {
             let snap_before = driver.database_snapshot()?;
@@ -403,9 +412,8 @@ fn execute_reference_step_on_driver(
             {
                 bail!("InjectedSqlError unexpectedly succeeded or mutated state: {obs:?}");
             }
-            let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            *wire = format!("{wire}{asst_turn}{obs_wire}");
-            Ok(ObservedTurnStep::rejected(*mode, step.payload.clone()))
+            wire.push_str(format_observation_wire_chunk(&obs)?.as_str());
+            ObservedTurnStep::rejected(*mode, step.payload.clone())
         }
         (_, StepDriverEffect::InterceptOperatorVeto) => {
             let obs = driver.execute_turn(Mode::Write, &step.payload, |_| {
@@ -414,12 +422,11 @@ fn execute_reference_step_on_driver(
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorVeto failed on driver: {obs:?}");
             }
-            let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            *wire = format!("{wire}{asst_turn}{obs_wire}");
-            Ok(ObservedTurnStep::Write {
+            wire.push_str(format_observation_wire_chunk(&obs)?.as_str());
+            ObservedTurnStep::Write {
                 sql: step.payload.clone(),
                 resolution: WriteResolution::OperatorVetoed,
-            })
+            }
         }
         (_, StepDriverEffect::InterceptOperatorRevise { operator_note }) => {
             let reply = portia_core::SessionInterruptReply::ReviseWrite {
@@ -429,12 +436,11 @@ fn execute_reference_step_on_driver(
             if !obs.ok || obs.rows_affected != 0 {
                 bail!("InterceptOperatorRevise failed on driver: {obs:?}");
             }
-            let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-            *wire = format!("{wire}{asst_turn}{obs_wire}");
-            Ok(ObservedTurnStep::Write {
+            wire.push_str(format_observation_wire_chunk(&obs)?.as_str());
+            ObservedTurnStep::Write {
                 sql: step.payload.clone(),
                 resolution: WriteResolution::OperatorRevised,
-            })
+            }
         }
         (_, StepDriverEffect::Execute { ask_reply }) => {
             let reply_str = ask_reply
@@ -449,17 +455,15 @@ fn execute_reference_step_on_driver(
                     obs.error
                 );
             }
-            if matches!(step.mode, Mode::Result | Mode::Abstain) || obs.is_chat_continuation {
-                *wire = format!("{wire}{asst_turn}");
-            } else {
-                let obs_wire = format_observation_wire_chunk(&obs)?.as_ref().to_string();
-                *wire = format!("{wire}{asst_turn}{obs_wire}");
+            if !matches!(step.mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation {
+                wire.push_str(format_observation_wire_chunk(&obs)?.as_str());
             }
-            Ok(if step.mode == Mode::Ask {
+            if step.mode == Mode::Ask {
                 observed_ask(&step.payload, &reply_str)
             } else {
                 ObservedTurnStep::accepted(step.mode, step.payload.clone())
-            })
+            }
         }
-    }
+    };
+    Ok(EvidenceTurn::from_recorded(action, &wire[observation_start..]))
 }

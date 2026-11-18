@@ -482,6 +482,7 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         &state.tree.world,
         &node,
         NodeSubmission::TurnTrace {
+            inherited_history: &state.inherited_history,
             steps: observed_steps,
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),

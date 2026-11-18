@@ -41,6 +41,7 @@ fn verify_truncated_trajectory(tree: &ScenarioBranchTree, node_id: usize) {
         &tree.world,
         &tree.nodes[node_id],
         NodeSubmission::TurnTrace {
+            inherited_history: &receipt.inherited_history,
             steps: receipt.observed_steps,
             pre_sqlite_path: None,
             post_sqlite_path: None,

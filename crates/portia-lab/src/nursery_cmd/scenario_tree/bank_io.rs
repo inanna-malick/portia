@@ -262,6 +262,7 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
+                    inherited_history: &replay.inherited_history,
                     steps: replay.observed_steps,
                     pre_sqlite_path: None,
                     post_sqlite_path: None,
