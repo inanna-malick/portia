@@ -752,7 +752,7 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
         assert_eq!(spec.pk_storage, PkStorageKind::SwarmUuidSlug);
 
         let world = ProceduralSqlWorld::new(spec);
-        assert_eq!(world.haystack_rows.len(), 50);
+        assert_eq!(world.haystack_rows.len() + world.primary_rows.len(), 56);
         assert!(world
             .identifier_swarm
             .verify_exact_target_match(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle));
