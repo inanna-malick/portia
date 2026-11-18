@@ -2416,3 +2416,65 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
         assert!(cluster_orders.iter().filter(|(storage, _)| *storage == pk).count() == 2, "{pk:?}");
     }
 }
+
+#[test]
+fn physical_catalog_matches_live_sqlite_for_every_graph_and_key() {
+    use portia_nursery::procedural_sql::TypedDbSnapshot;
+    for topology in RelationalTopology::ALL {
+        for (index, pk) in PkStorageKind::ALL.into_iter().enumerate() {
+            let spec = ProceduralWorldSpec::new(WorldPartition::HeldOutEval, index, 5, 9, 1,
+                pk, QuotingStyle::ALL[index], true, topology, 91 + index as u64);
+            let world = ProceduralSqlWorld::new(spec);
+            let saved = serde_json::to_string(&world).unwrap();
+            let restored: ProceduralSqlWorld = serde_json::from_str(&saved).unwrap();
+            assert_eq!(world.setup_sql(), restored.setup_sql());
+            let conn = restored.open_in_memory().unwrap();
+            let before = TypedDbSnapshot::capture(&conn).unwrap();
+            assert_eq!(world.all_table_names().len(), world.spec.table_count);
+            assert_eq!(before.tables.len(), world.catalog.tables.len());
+            for table in &world.catalog.tables {
+                let physical = query_sqlite_cells(&conn, &format!("PRAGMA table_info({})", qi(&table.name))).unwrap();
+                assert_eq!(physical.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>(), table.columns);
+            }
+            assert!(query_sqlite_cells(&conn,"PRAGMA foreign_key_check;").unwrap().is_empty());
+            if let Some(view) = world.summary_view() {
+                let stored = query_sqlite_cells(&conn, "SELECT sql FROM sqlite_master WHERE type='view'").unwrap();
+                assert_eq!(stored[0][0], view.definition.trim().trim_end_matches(';'));
+                let rows = query_sqlite_cells(&conn, &format!("SELECT {} FROM {} WHERE {} <> {}",
+                    qi(&view.aggregate_col), qi(&view.name), qi(&view.aggregate_col), qi(&world.metric_col))).unwrap();
+                assert_eq!(rows, vec![vec![world.drift_counted_value().to_string()]]);
+            }
+            if let Some(a) = world.audit() {
+                let active = &world.primary_rows[&a.archive_target];
+                let archived = &world.primary_rows[&a.archived_owner];
+                assert_eq!(active.group_val, archived.group_val);
+                let archive = format!("UPDATE {} SET {}={} WHERE {} AND {} IS NULL", qi(&world.primary_table),
+                    qi(&a.archived_at_col), a.archive_epoch, world.pk.where_eq(&active.key, world.spec.quoting), qi(&a.archived_at_col));
+                execute_sqlite_statement(&conn, &archive).unwrap();
+                let after = TypedDbSnapshot::capture(&conn).unwrap();
+                let diff = before.diff(&after);
+                assert_eq!(diff.tables.len(), 2);
+                let history = diff.tables.iter().find(|t| t.table_name == a.audit_table).unwrap();
+                assert_eq!((history.added_rows.len(), history.removed_rows.len()), (1,0));
+                assert!(execute_sqlite_statement(&conn, &format!("DELETE FROM {}", qi(&a.audit_table))).is_err());
+                execute_sqlite_statement(&conn, &archive).unwrap();
+                assert_eq!(after, TypedDbSnapshot::capture(&conn).unwrap());
+            }
+            if let Some(j) = world.junction() {
+                let predicate = |owner, right| format!("{} AND {}={right}", world.pk.where_eq(&world.primary_rows[&owner].key, world.spec.quoting), qi(&j.right_fk_col));
+                let unlink = format!("DELETE FROM {} WHERE {}", qi(&j.link_table), predicate(j.unlink.owner, j.unlink.right_id));
+                let insert_rows = query_sqlite_cells(&conn, &format!("SELECT * FROM {} WHERE {}", qi(&j.link_table), predicate(j.insert.owner, j.insert.right_id))).unwrap();
+                assert!(insert_rows.is_empty());
+                assert_eq!(before.tables[&j.link_table].rows.len(), j.links.len());
+                let deprecated_only = j.links.iter().any(|l| j.links.iter()
+                    .filter(|member| member.owner == l.owner).all(|member| member.right_id == j.unlink.right_id));
+                assert!(deprecated_only, "anti-join must distinguish inactive-only memberships from an unlinked owner");
+                execute_sqlite_statement(&conn, &unlink).unwrap();
+                let diff = before.diff(&TypedDbSnapshot::capture(&conn).unwrap());
+                assert_eq!(diff.tables.len(), 1);
+                assert_eq!(diff.tables[0].table_name, j.link_table);
+                assert_eq!(diff.tables[0].removed_rows.len(), 1);
+            }
+        }
+    }
+}

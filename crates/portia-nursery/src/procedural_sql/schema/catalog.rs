@@ -91,8 +91,8 @@ impl WorldCatalog {
         primary: &str,
         handle: &str,
         metric: &str,
-        child: Option<ChildTableSchema>,
-        star: Option<StarChainSchema>,
+        child: impl FnOnce(&mut dyn FnMut(bool, usize) -> String) -> ChildTableSchema,
+        hierarchy: impl FnOnce(&mut dyn FnMut(bool, usize) -> String) -> StarChainSchema,
         opaque: &mut impl FnMut(bool, usize) -> String,
     ) -> Self {
         let pack = domain_pack(spec.partition, spec.domain_index);
@@ -107,15 +107,15 @@ impl WorldCatalog {
         let graph = match spec.topology {
             RelationalTopology::SingleEntity => SchemaGraphSpec::SingleEntity,
             RelationalTopology::ParentChildOneToMany => {
-                SchemaGraphSpec::ParentChildOneToMany(child.expect("child layout"))
+                SchemaGraphSpec::ParentChildOneToMany(child(opaque))
             }
             RelationalTopology::ThreeTableHierarchy => {
-                SchemaGraphSpec::ThreeTableHierarchy(star.expect("ledger layout"))
+                SchemaGraphSpec::ThreeTableHierarchy(hierarchy(opaque))
             }
             RelationalTopology::BaseTablesWithSummaryView => {
-                let child = child.expect("summary inputs");
                 let view = name("summary", true, 0);
                 let total = name("total", false, 1);
+                let child = child(opaque);
                 let keys = pk
                     .names()
                     .iter()
@@ -143,13 +143,15 @@ impl WorldCatalog {
                     PrimaryEntityId::LEDGER_OWNER,
                 ];
                 let owners = shuffled_ranks::<4>(spec.seed, 0x4f57_4e52);
+                let label_order = shuffled_ranks::<4>(spec.seed, 0x4c41_424c);
+                let labels = ["north", "annex", "central", "field"];
                 let id_base = 101 + (mix64(spec.seed, 0x4a55_4e43) % 1800) as i64;
                 let link = |owner: usize, endpoint: usize, offset: u64| {
                     let right_id = id_base + ord[endpoint] as i64;
                     JunctionLink {
                         owner: roles[owners[owner]],
                         right_id,
-                        right_label: format!("{}-R{right_id}", pack.slug_prefix),
+                        right_label: format!("{}-{}", pack.slug_prefix, labels[label_order[endpoint]]),
                         weight: 1 + (mix64(spec.seed, offset) % 19) as i64,
                     }
                 };
@@ -162,6 +164,7 @@ impl WorldCatalog {
                     unlink.clone(),
                     link(2, 2, 9),
                     link(2, 1, 10),
+                    link(3, 1, 11),
                 ];
                 SchemaGraphSpec::ManyToManyJunction(JunctionSchema {
                     right_table: name("channels", true, 2),
