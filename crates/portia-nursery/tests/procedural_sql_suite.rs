@@ -6,6 +6,7 @@
 //! 3. `O(b^d)` (`10^2..10^3+` node) multi-turn scenario-tree evaluation, shadow-SQLite grading,
 //!    and 100% rejection of adversarial flawed SQL mutations.
 
+use portia_nursery::procedural_sql::{PrimaryEntityRole, MidLedgerId, MidLedgerState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
 use portia_core::{GrammarCartridgeSpec, Mode, TableSchema};
 use portia_nursery::procedural_sql::{
-    adapt_task_to_world, arb_eval_encounter, arb_modifiers_for_act, arb_nursery_act,
+    arb_eval_encounter, arb_modifiers_for_act, arb_nursery_act,
     arb_persona_card, arb_procedural_sql_world, arb_scenario_branch_tree, arb_schema_archetype,
     build_act_eval_suite, build_calibration_corpus, build_calibration_corpus_v2,
     build_eval_branching_tree, build_eval_tree_from_stress_vector, build_procedural_eval_suite,
@@ -523,7 +524,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
             ));
             let state = NodeWorldState::initial(&world);
 
-            for (hint, task) in all_tasks.iter().enumerate() {
+            for (hint, task) in all_tasks.iter().enumerate().filter(|(_,task)| task.is_inhabited(&world,SessionAccessMode::ReadWrite,&state)) {
                 let make_session = |language: ScenarioLanguage, vis: SchemaVisibility| {
                     SessionEnvelope {
                         actor: UserActorProfile {
@@ -762,9 +763,9 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
         assert_eq!(world.haystack_rows.len(), 50);
         assert!(world
             .identifier_swarm
-            .verify_exact_target_match(&world.primary_rows[0].handle));
+            .verify_exact_target_match(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].handle));
         assert!(
-            char_hamming_distance(&world.primary_rows[0].handle, &world.haystack_rows[0].handle)
+            char_hamming_distance(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].handle, &world.haystack_rows[0].handle)
                 <= 2
         );
 
@@ -780,7 +781,7 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_and_hylo_
         assert_eq!(scanned.len(), 56);
         let pos = scanned
             .iter()
-            .position(|r| r[0] == world.primary_rows[0].handle)
+            .position(|r| r[0] == world.primary_rows[&PrimaryEntityRole::BaselineAlpha].handle)
             .expect("needle handle present");
         needle_positions.push(pos);
     }
@@ -1303,6 +1304,26 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                     seen_xhard_cards.insert(m);
                 }
             }
+            assert!(node.task_kind.is_inhabited(&tree.world, node.session.access_mode, &node.transition.entering));
+            if let Some(step) = node.reference_steps.iter().find(|s| s.mode == Mode::Result) {
+                let result: portia_core::ResultPayload = serde_json::from_str(&step.payload).unwrap();
+                match &node.oracle {
+                    NodeOracleSpec::ReadQuery {reference_sql,..} => {
+                        let db = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world,node).unwrap();
+                        let expected = db.query_readonly(reference_sql,Default::default(),None).unwrap();
+                        assert!((1..=10).contains(&result.rows.len()));
+                        assert_eq!(result.rows.len(),expected.rows.len());
+                        for (actual, expected) in result.rows.iter().zip(expected.rows) {
+                            assert_eq!(actual.iter().map(|(_,v)| v.to_wire_value()).collect::<Vec<_>>(), expected);
+                        }
+                    }
+                    NodeOracleSpec::CommitWrite {..} => {
+                        assert!(result.rows.is_empty());
+                        if let Some(key)=&node.transition.exiting.memory.cleared_ledger_owner { assert!(result.summary.contains(&key.label())); }
+                    }
+                    _ => panic!("unexpected result"),
+                }
+            }
             let receipt = replay_lineage_on_live_driver(tree, node.node_id())
                 .unwrap_or_else(|e| panic!("portfolio {} node {} failed replay: {e:#}", tree.tree_id, node.node_id()));
             let verdict = evaluate_node_submission(
@@ -1705,8 +1726,8 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     ));
     let session = SessionEnvelope::default();
     let init_two = NodeWorldState::initial(&two_tbl_world);
-    let drift_slot = two_tbl_world.drift_parent_slot();
-    let drift_key = match &two_tbl_world.primary_rows[drift_slot].key {
+    let drift_slot = two_tbl_world.drift_parent_role();
+    let drift_key = match &two_tbl_world.primary_rows[&drift_slot].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::TextSlug(s) => s.clone(),
         other => other.label(),
     };
@@ -1768,28 +1789,14 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         );
         if matches!(approval, WriteApprovalPolicy::Approve) {
             assert_eq!(
-                plan.post_state.db.row_metrics[drift_slot],
+                plan.post_state.db.metric(drift_slot),
                 two_tbl_world.drift_counted_value()
             );
-            assert_eq!(plan.post_state.memory.focused_row_slot, drift_slot);
-            assert!(plan.post_state.memory.focused_row_alive);
-            // Once reconciled, adapt_task_to_world adapts ReconcileDriftedParentFromChild -> SingleKeyUpdate!
-            let adapted = adapt_task_to_world(
-                &two_tbl_world,
-                SessionAccessMode::ReadWrite,
-                &plan.post_state,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
-                    approval: WriteApprovalPolicy::Approve,
-                },
-            );
-            assert_eq!(
-                adapted,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::SingleKeyUpdate,
-                    approval: WriteApprovalPolicy::Approve,
-                }
-            );
+            assert_eq!(plan.post_state.memory.focused_referent.unwrap(), drift_slot);
+            assert!(plan.post_state.memory.focused_referent.is_some());
+            assert!(!BranchTaskKind::CommitDml {
+                op: DmlOperationKind::ReconcileDriftedParentFromChild, approval: WriteApprovalPolicy::Approve,
+            }.is_inhabited(&two_tbl_world, SessionAccessMode::ReadWrite, &plan.post_state));
         }
         let det_node = make_node(
             0,
@@ -1859,7 +1866,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         pivot_plan.task_kind,
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete)
     );
-    assert!(pivot_plan.post_state.db.row_metrics[0] < two_tbl_world.primary_rows[0].metric_val);
+    assert!(pivot_plan.post_state.db.metric(PrimaryEntityRole::BaselineAlpha) < two_tbl_world.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val);
     let pivot_tree = ScenarioBranchTree {
         tree_id: "test_fk_to_pivot_arc".to_string(),
         episode_index: 0,
@@ -1927,10 +1934,10 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         "RetireVoidedZeroLeafLedger prompt must omit target mid_pk `{void_id_str}`: {}",
         retire_mid_plan.user_prompt
     );
-    assert!(retire_mid_plan.post_state.db.empty_mid_deleted);
+    assert!(matches!(retire_mid_plan.post_state.db.ledgers.get(&MidLedgerId::OwnerCleanup), Some(MidLedgerState::Retired)));
 
     let mid_post = retire_mid_plan.post_state.clone();
-    let owner_key = &star_world.primary_rows[3].key;
+    let owner_key = &star_world.primary_rows[&PrimaryEntityRole::LedgerOwner].key;
     assert_eq!(mid_post.memory.cleared_ledger_owner.as_ref(), Some(owner_key));
     let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &retire_mid_plan.oracle else {
         panic!("expected ledger cleanup write");
@@ -1974,7 +1981,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         );
         let low = blind_retire_parent.user_prompt.to_ascii_lowercase();
         assert!(!low.contains(&owner_key.label().to_ascii_lowercase()));
-        assert!(!low.contains(&star_world.primary_rows[3].handle.to_ascii_lowercase()));
+        assert!(!low.contains(&star_world.primary_rows[&PrimaryEntityRole::LedgerOwner].handle.to_ascii_lowercase()));
         for tbl in &star_inv.tables_lower {
             assert!(!low.contains(tbl), "blind RetireParent ({lang}) leaked `{tbl}`");
         }
@@ -1992,7 +1999,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             turn_hazards: Vec::new(),
         },
     );
-    assert!(retire_parent_plan.post_state.db.retired_slot3);
+    assert!(!retire_parent_plan.post_state.db.is_alive(PrimaryEntityRole::LedgerOwner));
     let star_arc_tree = ScenarioBranchTree {
         tree_id: "test_void_mid_to_retire_parent".to_string(),
         episode_index: 0,
@@ -2046,9 +2053,9 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         }
     ));
     let twin_post = twin_plan.post_state.clone();
-    let first_slot = if two_tbl_world.primary_rows[4].key < two_tbl_world.primary_rows[5].key { 4 } else { 5 };
-    assert_eq!(twin_post.memory.focused_row_slot, first_slot);
-    assert!(twin_post.memory.focused_row_alive);
+    let first_slot = two_tbl_world.sorted_twin_roles()[0];
+    assert_eq!(twin_post.memory.focused_referent.unwrap(), first_slot);
+    assert!(twin_post.memory.focused_referent.is_some());
 
     let child_anaph_plan = synthesize_node_plan(
         &two_tbl_world,
@@ -2204,7 +2211,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     {
         let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(collateral_path.clone())).unwrap();
         execute_sqlite_statement(&db, ref_ins_sql).unwrap();
-        let existing = two_tbl_world.pk.where_eq(&two_tbl_world.primary_rows[0].key, two_tbl_world.spec.quoting);
+        let existing = two_tbl_world.pk.where_eq(&two_tbl_world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, two_tbl_world.spec.quoting);
         execute_sqlite_statement(&db, &format!(
             "UPDATE {} SET {} = 42 WHERE {existing}", qi(&two_tbl_world.primary_table), qi(facet_col),
         )).unwrap();
@@ -2285,9 +2292,9 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                     .map(|s| s.payload.clone()).collect::<Vec<_>>();
                 assert_eq!(before_ask(first), before_ask(second));
                 assert_ne!(first.ask_reply, second.ask_reply);
-                let a = first.transition.exiting.memory.focused_row_slot;
-                let b = second.transition.exiting.memory.focused_row_slot;
-                assert!(tree.world.primary_rows[a].key < tree.world.primary_rows[b].key);
+                let a = first.transition.exiting.memory.focused_referent.unwrap();
+                let b = second.transition.exiting.memory.focused_referent.unwrap();
+                assert!(tree.world.primary_rows[&a].key < tree.world.primary_rows[&b].key);
                 let child_a = tree.children_of(Some(first.node_id()));
                 let child_b = tree.children_of(Some(second.node_id()));
                 assert_eq!((child_a.len(), child_b.len()), (1,1));
@@ -2305,7 +2312,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 }
                 for (child, slot) in [(child_a[0],a), (child_b[0],b)] {
                     assert_eq!(child.task_kind, BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate));
-                    assert_eq!(child.transition.exiting.memory.focused_row_slot, slot);
+                    assert_eq!(child.transition.exiting.memory.focused_referent.unwrap(), slot);
                 }
                 assert!(children.iter().any(|n| !matches!(n.task_kind, BranchTaskKind::ClarifyAsk(_))));
                 paired = true;
@@ -2403,15 +2410,15 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
             let handle = qi(&world.handle_col);
             let keys = world.pk.names().into_iter().map(qi).collect::<Vec<_>>().join(", ");
             let rows = query(format!("SELECT {handle} FROM {tbl} ORDER BY {keys};"));
-            assert_eq!(rows[depth.needle_row_index(rows.len())][0], world.primary_rows[0].handle);
+            assert_eq!(rows[depth.needle_row_index(rows.len())][0], world.primary_rows[&PrimaryEntityRole::BaselineAlpha].handle);
             assert_eq!(rows.iter().filter(|r| r[0] == world.twin_handle).count(), 2);
             let first_group = query(format!("SELECT {} FROM {tbl} WHERE {handle} = {} ORDER BY {keys} LIMIT 1;",
                 qi(&world.group_col), sql_str(&world.twin_handle)));
-            let [first, _] = world.sorted_twin_slots();
-            assert_eq!(first_group[0][0], world.primary_rows[first].group_val);
+            let [first, _] = world.sorted_twin_roles();
+            assert_eq!(first_group[0][0], world.primary_rows[&first].group_val);
             twin_orders.insert((pk, first));
             twin_ranks.insert(rows.iter().position(|r| r[0] == world.twin_handle).unwrap());
-            assert_eq!(world.identifier_swarm.identifiers[world.identifier_swarm.target_index], world.primary_rows[0].handle);
+            assert_eq!(world.identifier_swarm.identifiers[world.identifier_swarm.target_index], world.primary_rows[&PrimaryEntityRole::BaselineAlpha].handle);
 
             for d in &world.distractors {
                 let dt = qi(&d.table_name);
@@ -2437,8 +2444,8 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
                 let metric = qi(&world.metric_col);
                 let evidence = query(format!("SELECT c.{cid}, c.{count} FROM {tbl} p JOIN {child} c ON {join} WHERE c.{count} > p.{metric};"));
                 assert_eq!(evidence.len(), 1);
-                let slot = world.drift_parent_slot();
-                let condition = world.pk.where_eq(&world.primary_rows[slot].key, quoting);
+                let slot = world.drift_parent_role();
+                let condition = world.pk.where_eq(&world.primary_rows[&slot].key, quoting);
                 let under_parent = query(format!("SELECT {cid} FROM {child} WHERE {condition} AND {count} = {};", world.drift_counted_value()));
                 assert_eq!(under_parent, [[evidence[0][0].clone()]]);
                 drift_slots.insert(slot);
@@ -2454,7 +2461,7 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
                 assert!(candidates(&is_void).len() > 1);
                 assert!(candidates(&empty).len() > 1);
                 assert_eq!(candidates(&format!("{is_void} AND {empty}")), [[world.mid_void_id().to_string()]]);
-                let parent = s.mid_fk_cols.where_eq(&world.primary_rows[3].key, quoting);
+                let parent = s.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::LedgerOwner].key, quoting);
                 assert_eq!(candidates(&parent), [[world.mid_void_id().to_string()]]);
                 void_ids.insert(world.mid_void_id());
             }
@@ -2465,6 +2472,6 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
     assert_eq!(void_ids.len(), 6);
     assert!(twin_ranks.len() > 3);
     for pk in PkStorageKind::ALL {
-        assert!(twin_orders.contains(&(pk, 4)) && twin_orders.contains(&(pk, 5)), "{pk:?}");
+        assert!(twin_orders.contains(&(pk, PrimaryEntityRole::TwinFirst)) && twin_orders.contains(&(pk, PrimaryEntityRole::TwinSecond)), "{pk:?}");
     }
 }

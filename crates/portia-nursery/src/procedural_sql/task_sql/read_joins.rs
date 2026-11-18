@@ -10,7 +10,7 @@ pub(super) fn build_composite_join_mismatch(
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let q = world.spec.quoting;
-    let ch = world.child_schema.as_ref().expect("adapted child_schema");
+    let ch = world.child_schema.as_ref().expect("inhabited child_schema");
     let c_pk = sql_ident(&ch.pk_col, q);
     let c_cnt = sql_ident(&ch.counted_col, q);
     let join_on = world.pk.qualified_join_on("p", "c");
@@ -87,7 +87,7 @@ pub(super) fn build_three_table_join(
     nouns: &PromptNouns,
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
-    let st = world.star_schema.as_ref().expect("adapted star_schema");
+    let st = world.star_schema.as_ref().expect("inhabited star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
     let group_keys = world
         .pk
@@ -195,7 +195,7 @@ pub(super) fn build_left_join_empty_child(
     nouns: &PromptNouns,
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
-    let st = world.star_schema.as_ref().expect("adapted star_schema");
+    let st = world.star_schema.as_ref().expect("inhabited star_schema");
     let join_pm = world.pk.qualified_join_on("p", "m");
     let sql = format!(
         "SELECT m.{}, p.{} FROM {} m JOIN {} p ON {join_pm} LEFT JOIN {} l ON l.{} = m.{} WHERE l.{} IS NULL ORDER BY m.{} ASC;",

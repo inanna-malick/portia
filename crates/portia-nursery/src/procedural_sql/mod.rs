@@ -37,7 +37,7 @@ pub use oracle::{
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 pub use prompts::{
     render_abstain_prose, render_chitchat_exchange, render_operator_revise_note,
-    render_result_prose, render_twin_clarify_prose, sanitize_terminal_line,
+     render_twin_clarify_prose, sanitize_terminal_line,
     validate_terminal_prose_contract, validate_terminal_prose_wire_safety, EnglishPromptOpening,
 };
 pub use roguelite_deck::{
@@ -65,8 +65,8 @@ pub use schema::{
 };
 pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
-    adapt_task_to_world, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, TwinChoice,
-    DbTableState, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
+    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, TwinChoice,
+    WorldEntityGraph, PrimaryEntityRole, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
     NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };

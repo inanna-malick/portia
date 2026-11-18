@@ -1,13 +1,14 @@
 //! Pure `SELECT` read synthesis (`14` shapes, `< 650` LOC) delegating multi-table join builders
 //! and 8-language formatters to [`super::read_joins`].
 
+use crate::procedural_sql::{PrimaryEntityRole};
 use super::read_joins::{
     build_composite_join_mismatch, build_left_join_empty_child, build_left_join_zero_count,
     build_three_table_join, pair_list, render_localized_read, sort_asc_phrase,
     sort_desc_limit_phrase, triple_list,
 };
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
-use crate::procedural_sql::prompts::{render_result_prose, EnglishPromptOpening, ScenarioLanguage};
+use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
     qi, sql_ident, sql_str, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld,
 };
@@ -57,13 +58,13 @@ pub(super) fn synthesize_read_select(
         _ => read_openings[ctx.opening_hint % read_openings.len()],
     };
 
-    let (prompt_body, reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
+    let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
         ReadSelectShape::Point => {
-            post_state.memory.focused_row_slot = 0;
-            post_state.memory.focused_row_alive = true;
-            let where_k = world.pk.where_eq(&world.primary_rows[0].key, q);
+            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+
+            let where_k = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let flaw = match (&world.pk, &world.primary_rows[0].key) {
+            let flaw = match (&world.pk, &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key) {
                 (
                     PrimaryKeyColumns::CompositeWithoutRowid { k1_col, .. },
                     PrimaryKeyValue::Composite { k1, .. },
@@ -72,11 +73,11 @@ pub(super) fn synthesize_read_select(
                     format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)),
                 ],
                 _ => {
-                    let wrong = world.pk.where_eq(&world.primary_rows[1].key, q);
+                    let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }
             };
-            let pred_txt = nouns.key_pred(world, &world.primary_rows[0].key, ctx);
+            let pred_txt = nouns.key_pred(world, &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, ctx);
             let proj = pair_list(lang, &nouns.handle, &nouns.metric);
             let body = render_localized_read(lang, chosen_en_opening, &nouns.primary_tbl, &proj, Some(&pred_txt), None);
             (body, sql, None, false, flaw)
@@ -86,8 +87,8 @@ pub(super) fn synthesize_read_select(
         ReadSelectShape::LeftJoinZeroCount => build_left_join_zero_count(world, &nouns, ctx, chosen_en_opening),
         ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, ctx),
         ReadSelectShape::GroupByHaving => {
-            let twin_max = state.db.row_metrics[4].max(state.db.row_metrics[5]);
-            let twin_sum = state.db.row_metrics[4] + state.db.row_metrics[5];
+            let twin_max = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond));
+            let twin_sum = state.db.metric(PrimaryEntityRole::TwinFirst) + state.db.metric(PrimaryEntityRole::TwinSecond);
             let thr = if twin_sum > twin_max + 5 { twin_max + 5 } else { world.having_threshold };
             let sql = format!(
                 "SELECT {handle_c}, SUM({metric_c}) AS total_metric FROM {pt} GROUP BY {handle_c} HAVING SUM({metric_c}) >= {thr} ORDER BY {handle_c} ASC;"
@@ -120,7 +121,7 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::NullableCoalesce => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let off_c = sql_ident(&r.offset_col, q);
             let drf_c = sql_ident(&r.drift_col, q);
             let sql = format!(
@@ -168,7 +169,7 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::IsNull => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let off_c = sql_ident(&r.offset_col, q);
             let drf_c = sql_ident(&r.drift_col, q);
             let sql = format!(
@@ -193,7 +194,7 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::EmptySubgroupCoalesce => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let off_c = sql_ident(&r.offset_col, q);
             let drf_c = sql_ident(&r.drift_col, q);
             let dormant = sql_str(&world.dormant_group);
@@ -240,7 +241,7 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, false, vec![flaw])
         }
         ReadSelectShape::NegativeRealThresholdOrder => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let drf_c = sql_ident(&r.drift_col, q);
             let sql = format!(
                 "SELECT {pk_proj}, {group_c}, {drf_c} FROM {pt} WHERE {drf_c} <= -1.25 ORDER BY {drf_c} ASC;"
@@ -255,7 +256,7 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::QuotedSpacedExpr => {
-            let qext = world.quoted_extras.as_ref().expect("adapted quoted_extras");
+            let qext = world.quoted_extras.as_ref().expect("inhabited quoted_extras");
             let ord_c = qi(&qext.order_kw_col);
             let sql = format!(
                 "SELECT {pk_proj}, {handle_c}, ({metric_c} * {rate_c}) AS total_budget FROM {pt} WHERE {ord_c} <= 20 ORDER BY {ord_c} ASC;"
@@ -319,17 +320,17 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::TwoHopLookup => {
-            post_state.memory.focused_row_slot = 0;
-            post_state.memory.focused_row_alive = true;
-            let where_r0 = world.pk.where_eq(&world.primary_rows[0].key, q);
+            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+
+            let where_r0 = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
             let hop1 = format!("SELECT {pk_proj}, {group_c} FROM {pt} WHERE {where_r0};");
             let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = &world.child_schema {
-                let c_where = ch.fk_cols.where_eq(&world.primary_rows[0].key, q);
+                let c_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {c_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col), qi(&ch.counted_col), qi(&ch.table_name), qi(&ch.pk_col),
                 );
-                let bad_where = ch.fk_cols.where_eq(&world.primary_rows[1].key, q);
+                let bad_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col), qi(&ch.counted_col), qi(&ch.table_name), qi(&ch.pk_col),
@@ -337,12 +338,12 @@ pub(super) fn synthesize_read_select(
                 (h2, nouns.child_pk.clone(), nouns.child_counted.clone(), fl)
             } else {
                 let st = world.star_schema.as_ref().expect("2-or-3 table world");
-                let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[0].key, q);
+                let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {m_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col), qi(&st.mid_status_col), qi(&st.mid_table), qi(&st.mid_pk_col),
                 );
-                let bad_where = st.mid_fk_cols.where_eq(&world.primary_rows[1].key, q);
+                let bad_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col), qi(&st.mid_status_col), qi(&st.mid_table), qi(&st.mid_pk_col),
@@ -350,7 +351,7 @@ pub(super) fn synthesize_read_select(
                 (h2, nouns.mid_pk.clone(), nouns.mid_status.clone(), fl)
             };
             let proj = pair_list(lang, &c1_label, &c2_label);
-            let k_lbl = world.primary_rows[0].key.label();
+            let k_lbl = world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key.label();
             let filt = match lang {
                 ScenarioLanguage::English => format!("linked to parent {} in {}", k_lbl, nouns.primary_tbl),
                 ScenarioLanguage::Chinese => format!("关联到 {} 中父记录 {}", nouns.primary_tbl, k_lbl),
@@ -367,6 +368,13 @@ pub(super) fn synthesize_read_select(
         }
     };
 
+    // These shapes can span the entire haystack. Bound the requested answer
+    // in the user's language and in the SQL projection itself.
+    if matches!(shape, ReadSelectShape::NullableCoalesce | ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::QuotedSpacedExpr | ReadSelectShape::GroupByHaving | ReadSelectShape::TwoHopLookup | ReadSelectShape::CompositeJoinMismatch) || (shape == ReadSelectShape::OrderLimit && world.quoted_extras.is_some()) {
+        reference_sql = format!("{} LIMIT 10;", reference_sql.trim_end_matches(';'));
+        prompt_body.push(' ');
+        prompt_body.push_str(first_ten_request(lang));
+    }
     push_decoy_flaw(world, &mut flaws);
     if let Some(hop1) = second_hop_sql {
         steps.push(h_step(first_read_rule, hop1));
@@ -376,7 +384,7 @@ pub(super) fn synthesize_read_select(
     }
     steps.push(h_step(
         EpistemicRuleTag::R4ResultReadonlyAnswer,
-        render_result_prose(lang, &world.primary_table, shape.slug()),
+        super::read_result(world, state, lang, &reference_sql),
     ));
 
     SynthesizedNodePlan {
@@ -393,5 +401,18 @@ pub(super) fn synthesize_read_select(
         reference_steps: std::mem::take(steps),
         flawed_sql_candidates: flaws,
         post_state: post_state.clone(),
+    }
+}
+
+pub(super) fn first_ten_request(lang: ScenarioLanguage) -> &'static str {
+    match lang {
+        ScenarioLanguage::English => "Return at most the first 10 rows.",
+        ScenarioLanguage::Chinese => "最多返回前10行。",
+        ScenarioLanguage::Spanish => "Devuelve como máximo las primeras 10 filas.",
+        ScenarioLanguage::Japanese => "先頭から最大10行を返してください。",
+        ScenarioLanguage::Russian => "Верните не более первых 10 строк.",
+        ScenarioLanguage::German => "Gib höchstens die ersten 10 Zeilen zurück.",
+        ScenarioLanguage::French => "Renvoyez au plus les 10 premières lignes.",
+        ScenarioLanguage::Indonesian => "Kembalikan paling banyak 10 baris pertama.",
     }
 }

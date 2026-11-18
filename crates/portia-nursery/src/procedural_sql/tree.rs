@@ -22,7 +22,7 @@ use super::roguelite_deck::{
     SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, TurnHazardContext,
     UserActorProfile, XHardFlavor,
 };
-use super::schema::{PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle};
+use super::schema::{PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, RelationalTopology};
 use super::task_sql::{synthesize_node_plan, TurnIntentSpec};
 use super::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
@@ -613,6 +613,7 @@ pub fn build_calibration_fanout_on_world(
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
             fast_forward_distractor_probes: wide_ff && slot == 1,
         };
+        if !BranchTaskKind::ReadSelect(shape).is_inhabited(&world,input.access_mode,&init_state) { continue; }
         let res = push_calibration_node(
             &world,
             &mut nodes,
@@ -693,6 +694,7 @@ pub fn build_calibration_fanout_on_world(
     let mut veto_root_out: Option<(usize, NodeWorldState)> = None;
     let mut void_mid_cleanup_out: Option<(usize, NodeWorldState)> = None;
     for (op, approval, emit_select_star_twin) in dml_specs {
+        if !(BranchTaskKind::CommitDml {op,approval:approval.clone()}).is_inhabited(&world,SessionAccessMode::ReadWrite,&init_state) {continue;}
         let narrow_slot = nodes.len();
         let is_void_mid_cleanup = op == DmlOperationKind::RetireVoidedZeroLeafLedger
             && matches!(approval, WriteApprovalPolicy::Approve);
@@ -751,6 +753,7 @@ pub fn build_calibration_fanout_on_world(
     //    narrow `SELECT {pk}, {col}` AND matched `SELECT *` siblings!
     let mut fk_restrict_root_out: Option<(usize, NodeWorldState)> = None;
     for trap in AbstainTrapKind::ALL {
+        if trap == AbstainTrapKind::FkRestrictChildExists && world.spec.topology == RelationalTopology::SingleTable { continue; }
         let narrow_slot = nodes.len();
         let narrow_trap_res = push_calibration_node(
             &world,
@@ -931,6 +934,7 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
+        if world.spec.topology != RelationalTopology::SingleTable {
         push_calibration_node(
             &world,
             &mut nodes,
@@ -949,6 +953,7 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
+        }
         push_calibration_node(
             &world,
             &mut nodes,

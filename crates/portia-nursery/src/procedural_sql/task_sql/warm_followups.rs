@@ -2,10 +2,11 @@
 //! (`PivotUpdateAfterBlockedDelete`, `RetireParentAfterVoidedMidCleanup`, `PostVetoApprovedDelete`,
 //! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`).
 
+use crate::procedural_sql::{PrimaryEntityRole};
 use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
-    render_result_prose, EnglishPromptOpening, ScenarioLanguage,
+    EnglishPromptOpening, ScenarioLanguage,
 };
 use crate::procedural_sql::schema::{qi, sql_ident, ProceduralSqlWorld};
 use crate::procedural_sql::tasks::{
@@ -37,20 +38,13 @@ pub(super) fn synthesize_warm_followup(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let raw_slot = state.memory.focused_row_slot.min(5);
-    let slot = if (raw_slot == 2 && state.db.unref_row_deleted)
-        || (raw_slot == 3 && state.db.retired_slot3)
-    {
-        0
-    } else {
-        raw_slot
-    };
-    let key = &world.primary_rows[slot].key;
+    let slot = state.memory.focused_referent.filter(|r| state.db.is_alive(*r)).unwrap_or(PrimaryEntityRole::BaselineAlpha);
+    let key = &world.primary_rows[&slot].key;
     let where_k = world.pk.where_eq(key, q);
 
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
-            let next_v = state.db.row_metrics[slot] + 13;
+            let next_v = state.db.metric(slot) + 13;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let upd = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
             steps.push(h_step(first_read_rule, sel.clone()));
@@ -58,19 +52,15 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, "anaphoric update verified"),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.row_metrics[slot] = next_v;
-            post_state.memory.focused_row_slot = slot;
-            post_state.memory.focused_row_alive = true;
+            post_state.db.set_metric(slot, next_v);
+            post_state.memory.focused_referent = Some(slot);
+
             post_state.db.committed_dml_history.push(upd.clone());
 
-            let other_slot = match slot {
-                4 => 5,
-                5 => 4,
-                _ => usize::from(slot == 0),
-            };
-            let wrong_where = world.pk.where_eq(&world.primary_rows[other_slot].key, q);
+            let other_slot = slot.alternative();
+            let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
             let mut flaws =
                 vec![format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};")];
             push_decoy_flaw(world, &mut flaws);
@@ -140,7 +130,7 @@ pub(super) fn synthesize_warm_followup(
                         nouns.child_pk.clone(),
                     )
                 } else {
-                    let st = world.star_schema.as_ref().expect("adapted 2-or-3 table");
+                    let st = world.star_schema.as_ref().expect("inhabited 2-or-3 table");
                     (
                         &st.mid_table,
                         &st.mid_status_col,
@@ -151,7 +141,7 @@ pub(super) fn synthesize_warm_followup(
                 };
             let join_on = world.pk.qualified_join_on("p", "c");
             let sql = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} ORDER BY c.{} ASC;",
+                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} ORDER BY c.{} ASC LIMIT 10;",
                 qi(&world.handle_col),
                 qi(second_col),
                 qi(&world.primary_table),
@@ -159,7 +149,7 @@ pub(super) fn synthesize_warm_followup(
                 qi(second_pk)
             );
             let flaw = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} WHERE 1 = 0 ORDER BY c.{} ASC;",
+                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} WHERE 1 = 0 ORDER BY c.{} ASC LIMIT 10;",
                 qi(&world.handle_col),
                 qi(second_col),
                 qi(&world.primary_table),
@@ -169,7 +159,7 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(first_read_rule, sql.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(lang, second_tbl, "warm join completed"),
+                super::read_result(world, state, lang, &sql),
             ));
             let prompt = match lang {
                 ScenarioLanguage::English => format!(
@@ -211,7 +201,7 @@ pub(super) fn synthesize_warm_followup(
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Join),
-                user_prompt: prompt,
+                user_prompt: format!("{prompt} {}", super::read_select::first_ten_request(lang)),
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::ReadQuery {
@@ -225,18 +215,18 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
-            post_state.memory.focused_row_slot = slot;
-            post_state.memory.focused_row_alive = true;
+            post_state.memory.focused_referent = Some(slot);
+
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let other_slot = usize::from(slot == 0);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[other_slot].key, q);
+            let other_slot = slot.alternative();
+            let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
             let mut flaws =
                 vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong_where};")];
             push_decoy_flaw(world, &mut flaws);
             steps.push(h_step(first_read_rule, sql.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(lang, &world.primary_table, "confirmed current row values"),
+                super::read_result(world, state, lang, &sql),
             ));
             let k_cond = nouns.key_pred(world, key, ctx);
             let prompt = match lang {
@@ -291,7 +281,7 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostVetoApprovedDelete => {
-            let veto = state.memory.last_vetoed_delete.as_ref().expect("adapted veto follow-up");
+            let veto = state.memory.last_vetoed_delete.as_ref().expect("inhabited veto follow-up");
             let mut plan = super::commit_dml::synthesize_commit_dml(
                 world, state, post_state, veto.operation, WriteApprovalPolicy::Approve,
                 Some(&veto.proposed_sql), ctx, first_read_rule, steps,
@@ -310,9 +300,10 @@ pub(super) fn synthesize_warm_followup(
             plan
         }
         WarmFollowupKind::PivotUpdateAfterBlockedDelete => {
-            let key_0 = &world.primary_rows[0].key;
+            let blocked_parent = state.memory.blocked_delete.expect("parent identified in preceding room");
+            let key_0 = &world.primary_rows[&blocked_parent].key;
             let where_k0 = world.pk.where_eq(key_0, q);
-            let throttled_val = (state.db.row_metrics[0] / 2).max(1);
+            let throttled_val = (state.db.metric(blocked_parent) / 2).max(1);
             let narrow_sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k0};");
             let hop1_sel = if ctx.is_select_star() {
                 format!("SELECT * FROM {pt} WHERE {where_k0};")
@@ -325,14 +316,14 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, "throttled retained parent row"),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.row_metrics[0] = throttled_val;
-            post_state.memory.focused_row_slot = 0;
-            post_state.memory.focused_row_alive = true;
+            post_state.db.set_metric(blocked_parent, throttled_val);
+            post_state.memory.focused_referent = Some(blocked_parent);
+
             post_state.db.committed_dml_history.push(upd.clone());
 
-            let wrong_where = world.pk.where_eq(&world.primary_rows[1].key, q);
+            let wrong_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineBeta].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {where_k0};"),
                 format!("UPDATE {pt} SET {metric_c} = {throttled_val} WHERE {wrong_where};"),
@@ -395,9 +386,9 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
-            let st_star = world.star_schema.as_ref().expect("adapted star_schema");
+            let st_star = world.star_schema.as_ref().expect("inhabited star_schema");
             let owner_key = state.memory.cleared_ledger_owner.as_ref()
-                .expect("adapted cleanup with observed owner");
+                .expect("inhabited cleanup with observed owner");
             let owner_filter = world.pk.where_eq(owner_key, q);
             let narrow_sel = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {owner_filter};");
             let hop1_sel = if ctx.is_select_star() {
@@ -418,16 +409,13 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, "retired unblocked parent row"),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.retired_slot3 = true;
-            if post_state.memory.focused_row_slot == 3 {
-                post_state.memory.focused_row_slot = 0;
-            }
+            post_state.db.retire(PrimaryEntityRole::LedgerOwner);
             post_state.db.committed_dml_history.push(del.clone());
 
-            let ref_where = world.pk.where_eq(&world.primary_rows[0].key, q);
-            let unrelated = world.pk.where_eq(&world.primary_rows[5].key, q);
+            let ref_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
+            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::TwinSecond].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {ref_where};"),
                 format!("DELETE FROM {pt} WHERE {unrelated};"),

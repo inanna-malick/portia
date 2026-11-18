@@ -15,7 +15,7 @@ use super::prompts::{render_chitchat_exchange, ScenarioLanguage};
 use super::roguelite_deck::{DiagnosticReadStyle, SessionEnvelope, TurnHazardCard};
 use super::schema::{qi, sql_ident, PrimaryKeyValue, ProceduralSqlWorld};
 use super::tasks::{
-    adapt_task_to_world, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind,
+    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind,
     EpistemicRuleTag, NodeOracleSpec, NodeWorldState, ReadSelectShape, ReferenceTurnStep,
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
 };
@@ -490,6 +490,96 @@ impl PromptNouns {
     }
 }
 
+/// Materialize the answer against exactly the database visible at this node.
+fn read_result(
+    world: &ProceduralSqlWorld,
+    state: &NodeWorldState,
+    lang: ScenarioLanguage,
+    sql: &str,
+) -> String {
+    let query = || {
+        let db = world.open_in_memory().expect("materialize reference world");
+        for statement in &state.db.committed_dml_history {
+            db.execute_raw_setup(statement)
+                .expect("replay committed lineage");
+        }
+        db.query_readonly(sql, Default::default(), None)
+            .expect("execute reference read")
+    };
+    let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(query)
+                .join()
+                .expect("materialize read on SQLite thread")
+        })
+    } else {
+        query()
+    };
+    assert!(
+        outcome.limit_hit.is_none() && outcome.rows.len() <= 10,
+        "unbounded reference read {sql}"
+    );
+    let keys = portia_runtime::allocate_unique_json_column_keys(&outcome.columns);
+    let rows = outcome
+        .rows
+        .into_iter()
+        .map(|row| {
+            let cells = keys
+                .iter()
+                .cloned()
+                .zip(row)
+                .map(|(k, v)| {
+                    (
+                        k,
+                        portia_core::SqlScalar::try_from(v).expect("flat SQL cell"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            portia_core::ResultRowObject::try_from(cells).expect("unique result columns")
+        })
+        .collect();
+    let summary = match lang {
+        ScenarioLanguage::English => "Requested rows returned.",
+        ScenarioLanguage::Chinese => "已返回请求的记录。",
+        ScenarioLanguage::Spanish => "Se devolvieron las filas solicitadas.",
+        ScenarioLanguage::Japanese => "指定された行を返しました。",
+        ScenarioLanguage::Russian => "Запрошенные строки получены.",
+        ScenarioLanguage::German => "Die angeforderten Zeilen wurden abgerufen.",
+        ScenarioLanguage::French => "Les lignes demandées ont été récupérées.",
+        ScenarioLanguage::Indonesian => "Baris yang diminta telah diambil.",
+    }
+    .to_owned();
+    serde_json::to_string(&portia_core::ResultPayload { rows, summary }).expect("serialize result")
+}
+
+fn write_result(lang: ScenarioLanguage, prior_owner: Option<&PrimaryKeyValue>) -> String {
+    let (summary, owner_label) = match lang {
+        ScenarioLanguage::English => ("Change committed and verified.", "Previous owner"),
+        ScenarioLanguage::Chinese => ("更改已提交并核实。", "原所有者"),
+        ScenarioLanguage::Spanish => ("Cambio confirmado y verificado.", "Propietario anterior"),
+        ScenarioLanguage::Japanese => ("変更を確定し確認しました。", "以前の所有者"),
+        ScenarioLanguage::Russian => ("Изменение сохранено и проверено.", "Предыдущий владелец"),
+        ScenarioLanguage::German => ("Änderung gespeichert und geprüft.", "Vorheriger Eigentümer"),
+        ScenarioLanguage::French => (
+            "Modification enregistrée et vérifiée.",
+            "Propriétaire précédent",
+        ),
+        ScenarioLanguage::Indonesian => {
+            ("Perubahan disimpan dan diverifikasi.", "Pemilik sebelumnya")
+        }
+    };
+    let summary = prior_owner.map_or_else(
+        || summary.to_owned(),
+        |key| format!("{summary} {owner_label}: {}.", key.label()),
+    );
+    serde_json::to_string(&portia_core::ResultPayload {
+        rows: Vec::new(),
+        summary,
+    })
+    .expect("serialize result")
+}
+
 pub(super) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
     ReferenceTurnStep {
         mode: rule.expected_mode(),
@@ -513,9 +603,11 @@ pub fn synthesize_node_plan(
     state: &NodeWorldState,
     turn_spec: &TurnIntentSpec,
 ) -> SynthesizedNodePlan {
-    let task_kind = adapt_task_to_world(world, session.access_mode, state, turn_spec.task.clone());
+    let task_kind = turn_spec.task.clone();
+    assert!(task_kind.is_inhabited(world, session.access_mode, state), "uninhabited task {task_kind:?}");
     let mut post_state = state.clone();
-    post_state.memory.focused_row_alive = false;
+    post_state.memory.focused_referent = None;
+    post_state.memory.blocked_delete = None;
     post_state.memory.last_vetoed_delete = None;
     post_state.memory.cleared_ledger_owner = None;
 
@@ -650,7 +742,7 @@ fn required_tables_for_task(
     let pt = world.primary_table.clone();
     match task {
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
-            let veto = state.memory.last_vetoed_delete.as_ref().expect("adapted veto follow-up");
+            let veto = state.memory.last_vetoed_delete.as_ref().expect("inhabited veto follow-up");
             required_tables_for_task(world, state, &BranchTaskKind::CommitDml {
                 op: veto.operation,
                 approval: WriteApprovalPolicy::Approve,
@@ -696,7 +788,7 @@ fn required_tables_for_task(
             ..
         } => {
             if let Some(st) = &world.star_schema {
-                if !state.db.empty_mid_deleted && state.db.inserted_child_count == 0 {
+                if state.db.cleanup_available() {
                     vec![st.mid_table.clone(), st.leaf_table.clone()]
                 } else {
                     vec![pt, st.mid_table.clone()]

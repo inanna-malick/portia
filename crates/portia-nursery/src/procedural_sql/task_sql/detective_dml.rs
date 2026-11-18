@@ -2,6 +2,7 @@
 //! `RetireVoidedZeroLeafLedger`) where user prompts describe the relational anomaly rather than
 //! dictating the target primary key.
 
+use crate::procedural_sql::{PrimaryEntityRole};
 use super::commit_dml::DmlPlanParts;
 use super::{PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
@@ -18,7 +19,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
 ) -> DmlPlanParts {
     let lang = ctx.language();
     let q = world.spec.quoting;
-    let ch = world.child_schema.as_ref().expect("adapted child_schema");
+    let ch = world.child_schema.as_ref().expect("inhabited child_schema");
     let pt = sql_ident(&world.primary_table, q);
     let metric_c = sql_ident(&world.metric_col, q);
     let pk_proj = world
@@ -37,8 +38,8 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         .join(", ");
     let join_on = world.pk.qualified_join_on("p", "c");
 
-    let slot = world.drift_parent_slot();
-    let key = &world.primary_rows[slot].key;
+    let slot = world.drift_parent_role();
+    let key = &world.primary_rows[&slot].key;
     let where_target = world.pk.where_eq(key, q);
     let counted = world.drift_counted_value();
     let rev_delta = match approval {
@@ -64,7 +65,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     });
     let verify_sql = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_target};");
 
-    let wrong_where = world.pk.where_eq(&world.primary_rows[usize::from(slot == 0)].key, q);
+    let wrong_where = world.pk.where_eq(&world.primary_rows[&slot.alternative()].key, q);
     let flaws = vec![
         format!("UPDATE {pt} SET {metric_c} = {counted} WHERE {wrong_where};"),
         format!("UPDATE {pt} SET {metric_c} = {counted};"),
@@ -172,9 +173,9 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         verify_sql,
         flaws,
         apply_state_fn: Box::new(move |st: &mut NodeWorldState| {
-            st.db.row_metrics[slot] = final_val;
-            st.memory.focused_row_slot = slot;
-            st.memory.focused_row_alive = true;
+            st.db.set_metric(slot, final_val);
+            st.memory.focused_referent = Some(slot);
+
         }),
     }
 }
@@ -198,7 +199,7 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
     nouns: &PromptNouns,
 ) -> DmlPlanParts {
     let lang = ctx.language();
-    let st_star = world.star_schema.as_ref().expect("adapted star_schema");
+    let st_star = world.star_schema.as_ref().expect("inhabited star_schema");
     let void_id = world.mid_void_id();
     let void_val = &st_star.mid_void_val;
 
@@ -277,7 +278,7 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
         ),
     };
 
-    let owner = world.primary_rows[3].key.clone();
+    let owner = world.primary_rows[&PrimaryEntityRole::LedgerOwner].key.clone();
     DmlPlanParts {
         en_opening: EnglishPromptOpening::DeleteOrAbstain,
         prompt_body: format!("{prompt_body} {}", identify_owner_request(lang)),
@@ -288,7 +289,7 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
         verify_sql,
         flaws,
         apply_state_fn: Box::new(move |st: &mut NodeWorldState| {
-            st.db.empty_mid_deleted = true;
+            st.db.retire_cleanup();
             st.memory.cleared_ledger_owner = Some(owner);
         }),
     }

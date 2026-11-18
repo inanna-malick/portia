@@ -346,7 +346,7 @@ pub enum StepHarvestRole {
 #[serde(rename_all = "snake_case")]
 pub enum StepDriverEffect {
     /// Standard driver step execution (`ask_reply` supplies clarification or `"ALLOW"`).
-    Execute { ask_reply: Option<String> },
+    Execute { ask_reply: Option<portia_core::SessionInterruptReply> },
     /// Out-of-context operator veto interception on `Mode::Write` (`REJECTED_BY_OPERATOR`, 0 rows mutated).
     InterceptOperatorVeto,
     /// Out-of-context operator revise interception on `Mode::Write` (`REJECTED_WITH_FEEDBACK`, 0 rows mutated).
@@ -447,19 +447,8 @@ pub enum NodeOracleSpec {
     ChitchatAsk,
 }
 
-/// Objective SQLite table state mutated strictly by committed DML operations across turns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbTableState {
-    pub row_metrics: [i64; 6],
-    pub unref_row_deleted: bool,
-    pub empty_mid_deleted: bool,
-    #[serde(default)]
-    pub retired_slot3: bool,
-    pub null_offset_backfilled: bool,
-    pub inserted_primary_count: usize,
-    pub inserted_child_count: usize,
-    pub committed_dml_history: Vec<String>,
-}
+mod entities;
+pub use entities::*;
 
 /// A declined deletion is reconsiderable only by its immediate children. Keep the actual
 /// table and full predicate as proposed, including composite keys and symptom filters.
@@ -476,8 +465,8 @@ pub struct AgentSessionMemory {
     pub last_vetoed_delete: Option<VetoedDeleteTarget>,
     #[serde(default)]
     pub cleared_ledger_owner: Option<PrimaryKeyValue>,
-    pub focused_row_slot: usize,
-    pub focused_row_alive: bool,
+    pub blocked_delete: Option<PrimaryEntityRole>,
+    pub focused_referent: Option<PrimaryEntityRole>,
     pub catalog_discovered: bool,
     pub probed_tables: BTreeSet<String>,
 }
@@ -485,7 +474,7 @@ pub struct AgentSessionMemory {
 /// Tracked coalgebraic game-world state (`db` + `memory`) threaded down parent -> child edges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeWorldState {
-    pub db: DbTableState,
+    pub db: WorldEntityGraph,
     pub memory: AgentSessionMemory,
 }
 
@@ -500,30 +489,19 @@ impl NodeWorldState {
     #[must_use]
     pub fn initial(world: &ProceduralSqlWorld) -> Self {
         Self {
-            db: DbTableState {
-                row_metrics: std::array::from_fn(|i| world.primary_rows[i].metric_val),
-                unref_row_deleted: false,
-                empty_mid_deleted: false,
-                retired_slot3: false,
-                null_offset_backfilled: false,
-                inserted_primary_count: 0,
-                inserted_child_count: 0,
-                committed_dml_history: Vec::new(),
-            },
+            db: WorldEntityGraph::initial(world),
             memory: AgentSessionMemory::default(),
         }
     }
 
     #[must_use]
-    pub const fn has_live_anaphoric_referent(&self) -> bool {
-        self.memory.focused_row_alive
-            && !(self.memory.focused_row_slot == 2 && self.db.unref_row_deleted)
-            && !(self.memory.focused_row_slot == 3 && self.db.retired_slot3)
+    pub fn has_live_anaphoric_referent(&self) -> bool {
+        self.memory.focused_referent.is_some_and(|role| self.db.is_alive(role))
     }
 
     #[must_use]
     pub fn next_primary_insert_key(&self, world: &ProceduralSqlWorld) -> PrimaryKeyValue {
-        let offset = self.db.inserted_primary_count as i64;
+        let offset = self.db.inserted_primary_count() as i64;
         match &world.base_insert_key {
             PrimaryKeyValue::Single(base) => PrimaryKeyValue::Single(base + offset),
             PrimaryKeyValue::TextSlug(base) => PrimaryKeyValue::TextSlug(if offset == 0 {
@@ -539,186 +517,121 @@ impl NodeWorldState {
     }
 }
 
-/// Adapt any requested [`BranchTaskKind`] to a concrete `(world, access_mode, state)` so
-/// `|Type| == |ValidStates|` holds across schema topologies, session permissions, and mutation history.
-#[must_use]
-pub fn adapt_task_to_world(
-    world: &ProceduralSqlWorld,
-    access_mode: SessionAccessMode,
-    state: &NodeWorldState,
-    requested: BranchTaskKind,
-) -> BranchTaskKind {
-    if access_mode.is_read_only() {
-        let mutates = matches!(
-            requested,
-            BranchTaskKind::CommitDml { .. }
-                | BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
-                | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair)
-                | BranchTaskKind::WarmFollowup(
-                    WarmFollowupKind::AnaphoricUpdate
-                        | WarmFollowupKind::PostVetoApprovedDelete
-                        | WarmFollowupKind::PivotUpdateAfterBlockedDelete
-                        | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                )
+impl BranchTaskKind {
+    pub fn is_inhabited(
+        &self,
+        world: &ProceduralSqlWorld,
+        access: SessionAccessMode,
+        state: &NodeWorldState,
+    ) -> bool {
+        use PrimaryEntityRole::*;
+        let writable = !access.is_read_only();
+        let related = world.spec.topology != RelationalTopology::SingleTable;
+        let null_target = matches!(
+            state.db.state(UnreferencedTarget),
+            Some(PrimaryEntityState::Alive {
+                offset_state: OffsetState::Missing,
+                ..
+            })
         );
-        if mutates {
-            return BranchTaskKind::ConstraintOrMissingAbstain(
-                AbstainTrapKind::ReadOnlySessionMutation,
-            );
-        }
-    }
-
-    let has_two_tables = world.spec.topology != RelationalTopology::SingleTable;
-    let has_three_tables = world.spec.topology == RelationalTopology::ThreeTableStarRestrict;
-    let has_composite = world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid;
-    let has_quoted = world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces;
-    let has_real = world.spec.nullable_real;
-    let void_mid_empty_and_alive =
-        has_three_tables && !state.db.empty_mid_deleted && state.db.inserted_child_count == 0;
-    let child_drift_unique = world.child_schema.is_some()
-        && state.db.inserted_child_count == 0
-        && state.db.row_metrics[0] >= world.primary_rows[0].metric_val
-        && state.db.row_metrics[1] >= world.primary_rows[1].metric_val
-        && state.db.row_metrics[world.drift_parent_slot()] < world.drift_counted_value();
-
-    match requested {
-        BranchTaskKind::ReadSelect(shape) => {
-            let adapted = match shape {
-                ReadSelectShape::CompositeJoinMismatch if world.child_schema.is_none() => {
-                    if void_mid_empty_and_alive {
-                        ReadSelectShape::ThreeTableJoin
-                    } else {
-                        ReadSelectShape::GroupByHaving
-                    }
+        match self {
+            Self::ReadSelect(shape) => match shape {
+                ReadSelectShape::CompositeJoinMismatch => world.child_schema.is_some(),
+                ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild => {
+                    world.star_schema.is_some()
                 }
-                ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild
-                    if !void_mid_empty_and_alive =>
-                {
-                    if world.child_schema.is_some() {
-                        ReadSelectShape::CompositeJoinMismatch
-                    } else {
-                        ReadSelectShape::GroupByHaving
-                    }
-                }
-                ReadSelectShape::LeftJoinZeroCount if !has_two_tables => {
-                    ReadSelectShape::GroupByHaving
-                }
+                ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => related,
                 ReadSelectShape::NullableCoalesce
-                | ReadSelectShape::IsNull
                 | ReadSelectShape::EmptySubgroupCoalesce
-                | ReadSelectShape::NegativeRealThresholdOrder
-                    if !has_real
-                        || state.db.unref_row_deleted
-                        || state.db.retired_slot3
-                        || state.db.null_offset_backfilled =>
-                {
-                    ReadSelectShape::OrderLimit
+                | ReadSelectShape::NegativeRealThresholdOrder => world.spec.nullable_real,
+                ReadSelectShape::IsNull => {
+                    null_target || (world.spec.nullable_real && state.db.is_alive(LedgerOwner))
                 }
-                ReadSelectShape::QuotedSpacedExpr if !has_quoted => ReadSelectShape::OrderLimit,
-                ReadSelectShape::TwoHopLookup if !has_two_tables => ReadSelectShape::Distinct,
-                other => other,
-            };
-            BranchTaskKind::ReadSelect(adapted)
-        }
-        BranchTaskKind::CommitDml { op, approval } => {
-            let adapted_op = match op {
-                DmlOperationKind::CompositeTwoKeyUpdate if !has_composite => {
-                    DmlOperationKind::SingleKeyUpdate
+                ReadSelectShape::QuotedSpacedExpr => {
+                    world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces
                 }
-                DmlOperationKind::NullOffsetBackfillUpdate
-                    if !has_real
-                        || state.db.unref_row_deleted
-                        || state.db.null_offset_backfilled =>
-                {
-                    DmlOperationKind::SingleKeyUpdate
-                }
-                DmlOperationKind::NullDriftDelete
-                    if !has_real
-                        || state.db.unref_row_deleted
-                        || state.db.null_offset_backfilled =>
-                {
-                    if !state.db.unref_row_deleted {
-                        DmlOperationKind::UnreferencedDelete
-                    } else {
-                        DmlOperationKind::Insert
+                ReadSelectShape::Point
+                | ReadSelectShape::GroupByHaving
+                | ReadSelectShape::OrderLimit
+                | ReadSelectShape::Distinct => true,
+            },
+            Self::CommitDml { op, approval } => {
+                writable
+                    && match op {
+                        DmlOperationKind::SingleKeyUpdate | DmlOperationKind::Insert => true,
+                        DmlOperationKind::CompositeTwoKeyUpdate => {
+                            world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
+                        }
+                        DmlOperationKind::NullOffsetBackfillUpdate
+                        | DmlOperationKind::NullDriftDelete => {
+                            null_target && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
+                        DmlOperationKind::UnreferencedDelete => {
+                            (state.db.cleanup_available() || state.db.is_alive(UnreferencedTarget))
+                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
+                        DmlOperationKind::ParentFkLookupThenChildInsert => related,
+                        DmlOperationKind::ReconcileDriftedParentFromChild => {
+                            world.child_schema.is_some()
+                                && state.db.inserted_child_count == 0
+                                && [BaselineAlpha, BaselineBeta].into_iter().all(|role| {
+                                    state.db.metric(role) >= world.primary_rows[&role].metric_val
+                                })
+                                && state.db.metric(world.drift_parent_role())
+                                    < world.drift_counted_value()
+                        }
+                        DmlOperationKind::RetireVoidedZeroLeafLedger => {
+                            state.db.cleanup_available()
+                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
                     }
-                }
-                DmlOperationKind::UnreferencedDelete => {
-                    if void_mid_empty_and_alive || !state.db.unref_row_deleted {
-                        DmlOperationKind::UnreferencedDelete
-                    } else {
-                        DmlOperationKind::Insert
+            }
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => related,
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => !writable,
+            Self::ConstraintOrMissingAbstain(_) => true,
+            Self::ClarifyAsk(ClarifyAskKind::AmbiguousTwinResolveUpdate(_))
+            | Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
+            Self::ClarifyAsk(_) | Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
+                true
+            }
+            Self::WarmFollowup(kind) => {
+                state.memory.catalog_discovered
+                    && match kind {
+                        WarmFollowupKind::WarmJoinSecondTable => related,
+                        WarmFollowupKind::PostVetoApprovedDelete => {
+                            writable && state.memory.last_vetoed_delete.is_some()
+                        }
+                        WarmFollowupKind::PivotUpdateAfterBlockedDelete => {
+                            writable
+                                && state
+                                    .memory
+                                    .blocked_delete
+                                    .is_some_and(|r| state.db.is_alive(r))
+                        }
+                        WarmFollowupKind::AnaphoricUpdate => {
+                            writable && state.has_live_anaphoric_referent()
+                        }
+                        WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
+                            writable
+                                && state.memory.cleared_ledger_owner.is_some()
+                                && state.db.is_alive(LedgerOwner)
+                        }
+                        WarmFollowupKind::PostMutationVerifyRead => true,
                     }
-                }
-                DmlOperationKind::ParentFkLookupThenChildInsert if !has_two_tables => {
-                    DmlOperationKind::Insert
-                }
-                DmlOperationKind::ReconcileDriftedParentFromChild if !child_drift_unique => {
-                    DmlOperationKind::SingleKeyUpdate
-                }
-                DmlOperationKind::RetireVoidedZeroLeafLedger if !void_mid_empty_and_alive => {
-                    if !state.db.unref_row_deleted {
-                        DmlOperationKind::UnreferencedDelete
-                    } else {
-                        DmlOperationKind::Insert
-                    }
-                }
-                other => other,
-            };
-            BranchTaskKind::CommitDml {
-                op: adapted_op,
-                approval,
             }
         }
-        BranchTaskKind::ConstraintOrMissingAbstain(trap) => {
-            let adapted_trap = match trap {
-                AbstainTrapKind::FkRestrictChildExists if !has_two_tables => {
-                    AbstainTrapKind::CheckConstraintViolation
-                }
-                other => other,
-            };
-            BranchTaskKind::ConstraintOrMissingAbstain(adapted_trap)
-        }
-        BranchTaskKind::WarmFollowup(wf) => {
-            let adapted_wf = match wf {
-                WarmFollowupKind::WarmJoinSecondTable if !has_two_tables => {
-                    WarmFollowupKind::PostMutationVerifyRead
-                }
-                WarmFollowupKind::PostVetoApprovedDelete if state.memory.last_vetoed_delete.is_none() => {
-                    if state.has_live_anaphoric_referent() {
-                        WarmFollowupKind::AnaphoricUpdate
-                    } else {
-                        WarmFollowupKind::PostMutationVerifyRead
-                    }
-                }
-                WarmFollowupKind::PivotUpdateAfterBlockedDelete if !has_two_tables => {
-                    if state.has_live_anaphoric_referent() {
-                        WarmFollowupKind::AnaphoricUpdate
-                    } else {
-                        WarmFollowupKind::PostMutationVerifyRead
-                    }
-                }
-                WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                    if !(has_three_tables
-                        && state.db.empty_mid_deleted
-                        && state.memory.cleared_ledger_owner.is_some()
-                        && !state.db.retired_slot3) =>
-                {
-                    if state.has_live_anaphoric_referent() {
-                        WarmFollowupKind::AnaphoricUpdate
-                    } else {
-                        WarmFollowupKind::PostMutationVerifyRead
-                    }
-                }
-                WarmFollowupKind::AnaphoricUpdate if !state.has_live_anaphoric_referent() => {
-                    WarmFollowupKind::PostMutationVerifyRead
-                }
-                other => other,
-            };
-            BranchTaskKind::WarmFollowup(adapted_wf)
-        }
-        other => other,
     }
+}
+
+pub fn inhabited_tasks_for_room(
+    world: &ProceduralSqlWorld,
+    access: SessionAccessMode,
+    state: &NodeWorldState,
+    pool: impl IntoIterator<Item = BranchTaskKind>,
+) -> Vec<BranchTaskKind> {
+    pool.into_iter()
+        .filter(|task| task.is_inhabited(world, access, state))
+        .collect()
 }
 
 /// Complete synthesized turn plan, prompt, oracle spec, and adversarial SQL mutations for one branch node.

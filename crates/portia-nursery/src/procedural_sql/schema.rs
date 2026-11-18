@@ -7,6 +7,7 @@
 //! `ON DELETE RESTRICT` + `CHECK` constraints across strict `CalibrationTrain` / `HeldOutEval`
 //! lexical partitions.
 
+use crate::procedural_sql::{PrimaryEntityRole, MidLedgerId, MidStatus};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -524,9 +525,9 @@ impl ProceduralWorldSpec {
 /// Physical key ranks and child evidence captured in the serialized floor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SeededRowLayout {
-    mid_ranks: [usize; 6],
+    mid_ranks: std::collections::BTreeMap<MidLedgerId,usize>,
     child_ranks: [usize; 4],
-    drift_slot: usize,
+    drift_role: PrimaryEntityRole,
     drift_excess: i64,
 }
 
@@ -564,8 +565,8 @@ pub struct ProceduralSqlWorld {
     pub star_schema: Option<StarChainSchema>,
     pub distractors: Vec<DistractorTableSchema>,
     /// Six canonical primary rows: `[0]=allow, [1]=ask, [2]=unref(NULL/-3.75), [3]=empty_mid_owner(NULL/+2.25), [4]=twin_a, [5]=twin_b`.
-    pub primary_rows: [SeededPrimaryRow; 6],
-    /// Near-colliding entity handle swarm centered on `primary_rows[0].handle`.
+    pub primary_rows: std::collections::BTreeMap<PrimaryEntityRole,SeededPrimaryRow>,
+    /// Near-colliding entity handle swarm centered on `primary_rows[&PrimaryEntityRole::BaselineAlpha].handle`.
     pub identifier_swarm: IdentifierSwarm,
     /// Additional haystack rows (`row_haystack_size - 6`) positioned around `primary_rows` by `NeedleDepth`.
     pub haystack_rows: Vec<SeededPrimaryRow>,
@@ -1289,9 +1290,9 @@ impl ProceduralSqlWorld {
         ];
 
         let layout = SeededRowLayout {
-            mid_ranks: shuffled_ranks(spec.seed, 0x4d49_4453),
+            mid_ranks: MidLedgerId::ALL.into_iter().zip(shuffled_ranks::<6>(spec.seed, 0x4d49_4453)).collect(),
             child_ranks: shuffled_ranks(spec.seed, 0x4348_4944),
-            drift_slot: [0, 1, 4, 5][(mix64(spec.seed, 0x4452_4946) % 4) as usize],
+            drift_role: [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond][(mix64(spec.seed, 0x4452_4946) % 4) as usize],
             drift_excess: 1 + (mix64(spec.seed, 0x4558_4353) % 9) as i64,
         };
         let domain_idx = spec.domain_index as i64;
@@ -1314,7 +1315,7 @@ impl ProceduralSqlWorld {
             child_schema,
             star_schema,
             distractors,
-            primary_rows,
+            primary_rows: PrimaryEntityRole::SEEDED.into_iter().zip(primary_rows).collect(),
             identifier_swarm,
             haystack_rows,
             group_alpha,
@@ -1508,7 +1509,7 @@ impl ProceduralSqlWorld {
 
         // A text PK does not control SQLite rowid order. Insert the same physical
         // sequence for all storage kinds so a table scan respects NeedleDepth.
-        let mut ordered_primary_rows: Vec<_> = self.primary_rows.iter().chain(&self.haystack_rows).collect();
+        let mut ordered_primary_rows: Vec<_> = self.primary_rows.values().chain(&self.haystack_rows).collect();
         ordered_primary_rows.sort_by(|a, b| a.key.cmp(&b.key));
         for chunk in ordered_primary_rows.chunks(64) {
             let tuples: Vec<String> = chunk
@@ -1561,11 +1562,11 @@ impl ProceduralSqlWorld {
                 WorldPartition::CalibrationTrain => format!("{clean_owner}_log"),
                 WorldPartition::HeldOutEval => format!("{clean_owner}_audit"),
             };
-            let parents = [0, 0, 1, self.drift_parent_slot()];
+            let parents = [PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineAlpha, PrimaryEntityRole::BaselineBeta, self.drift_parent_role()];
             let counts = [
-                (self.primary_rows[0].metric_val - 2).max(1),
-                self.primary_rows[0].metric_val,
-                self.primary_rows[1].metric_val,
+                (self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val - 2).max(1),
+                self.primary_rows[&PrimaryEntityRole::BaselineAlpha].metric_val,
+                self.primary_rows[&PrimaryEntityRole::BaselineBeta].metric_val,
                 self.drift_counted_value(),
             ];
             let mut child_roles = [0, 1, 2, 3];
@@ -1574,7 +1575,7 @@ impl ProceduralSqlWorld {
             for role in child_roles {
                 let rank = ranks[role];
                 let cid = self.child_base_id + 1 + rank as i64;
-                let parent_key = &self.primary_rows[parents[role]].key;
+                let parent_key = &self.primary_rows[&parents[role]].key;
                 let counted = counts[role];
                 let note = format!("{note_prefix}_{}", ["a", "b", "c", "d"][rank]);
                 let mut vals = vec![cid.to_string()];
@@ -1599,16 +1600,16 @@ impl ProceduralSqlWorld {
             // Each clue alone also matches a credible alternative: a referenced
             // void ledger and an empty open ledger. The owner of the actual target
             // has no other ledger, so the next room can retire that owner.
-            let parents = [0, 0, 1, 3, 1, 0];
-            let statuses = [&star.mid_open_val, &star.mid_settled_val, &star.mid_open_val,
-                &star.mid_void_val, &star.mid_void_val, &star.mid_open_val];
-            let mut roles = [0, 1, 2, 3, 4, 5];
-            roles.sort_by_key(|&role| self.mid_id(role));
-            for role in roles {
-                let mid_id = self.mid_id(role);
-                let parent_key = &self.primary_rows[parents[role]].key;
-                let status = statuses[role];
-                let dt = dates[self.layout.mid_ranks[role]];
+            let mut ids = MidLedgerId::ALL;
+            ids.sort_by_key(|&id| self.mid_id(id));
+            for id in ids {
+                let mid_id = self.mid_id(id);
+                let (parent,status,_) = id.initial();
+                let parent_key = &self.primary_rows[&parent].key;
+                let status = match status {
+                    MidStatus::Open => &star.mid_open_val, MidStatus::Settled => &star.mid_settled_val, MidStatus::Voided => &star.mid_void_val,
+                };
+                let dt = dates[self.layout.mid_ranks[&id]];
                 let mut vals = vec![mid_id.to_string()];
                 vals.extend(key_sql_literals(parent_key));
                 vals.push(sql_str(status));
@@ -1642,12 +1643,12 @@ impl ProceduralSqlWorld {
             ]
             .join(", ");
             let leaf_rows = [
-                (self.leaf_base_id + 1, self.mid_id(0), item_a.as_str(), 3, 500),
-                (self.leaf_base_id + 2, self.mid_id(0), item_b.as_str(), 1, 250),
-                (self.leaf_base_id + 3, self.mid_id(1), item_a.as_str(), 2, 500),
-                (self.leaf_base_id + 4, self.mid_id(2), item_b.as_str(), 4, 180),
-                (self.leaf_base_id + 5, self.mid_id(2), item_c.as_str(), 1, 300),
-                (self.leaf_base_id + 6, self.mid_id(4), item_c.as_str(), 2, 300),
+                (self.leaf_base_id + 1, self.mid_id(MidLedgerId::AlphaOperating), item_a.as_str(), 3, 500),
+                (self.leaf_base_id + 2, self.mid_id(MidLedgerId::AlphaOperating), item_b.as_str(), 1, 250),
+                (self.leaf_base_id + 3, self.mid_id(MidLedgerId::AlphaSettled), item_a.as_str(), 2, 500),
+                (self.leaf_base_id + 4, self.mid_id(MidLedgerId::BetaOperating), item_b.as_str(), 4, 180),
+                (self.leaf_base_id + 5, self.mid_id(MidLedgerId::BetaOperating), item_c.as_str(), 1, 300),
+                (self.leaf_base_id + 6, self.mid_id(MidLedgerId::BetaVoided), item_c.as_str(), 2, 300),
             ];
             for (lid, mid_fk, item, qty, unit) in leaf_rows {
                 sql.push_str(&format!(
@@ -1681,9 +1682,9 @@ impl ProceduralSqlWorld {
 
     /// Candidate order in the diagnostic SELECT ordered by the complete primary key.
     #[must_use]
-    pub fn sorted_twin_slots(&self) -> [usize; 2] {
-        let mut slots = [4, 5];
-        slots.sort_by_key(|&slot| &self.primary_rows[slot].key);
+    pub fn sorted_twin_roles(&self) -> [PrimaryEntityRole; 2] {
+        let mut slots = [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond];
+        slots.sort_by_key(|&slot| &self.primary_rows[&slot].key);
         slots
     }
 
@@ -1694,31 +1695,31 @@ impl ProceduralSqlWorld {
         }
     }
 
-    fn mid_id(&self, role: usize) -> i64 {
-        self.mid_base_id + 1 + self.layout.mid_ranks[role] as i64
+    pub fn mid_id(&self, role: MidLedgerId) -> i64 {
+        self.mid_base_id + 1 + self.layout.mid_ranks[&role] as i64
     }
 
     pub(crate) fn mid_referenced_id(&self) -> i64 {
-        self.mid_id(0)
+        self.mid_id(MidLedgerId::AlphaOperating)
     }
 
     pub(crate) fn mid_empty_open_id(&self) -> i64 {
-        self.mid_id(5)
+        self.mid_id(MidLedgerId::AlphaReserve)
     }
 
     #[must_use]
     pub fn mid_void_id(&self) -> i64 {
-        self.mid_id(3)
+        self.mid_id(MidLedgerId::OwnerCleanup)
     }
 
     #[must_use]
-    pub fn drift_parent_slot(&self) -> usize {
-        self.layout.drift_slot
+    pub fn drift_parent_role(&self) -> PrimaryEntityRole {
+        self.layout.drift_role
     }
 
     #[must_use]
     pub fn drift_counted_value(&self) -> i64 {
-        self.primary_rows[self.drift_parent_slot()].metric_val
+        self.primary_rows[&self.drift_parent_role()].metric_val
             + self.layout.drift_excess
     }
 
@@ -1868,7 +1869,7 @@ impl ProceduralSqlWorld {
                 inv.columns_lower.insert(c.to_ascii_lowercase());
             }
         }
-        for row in self.primary_rows.iter().chain(&self.haystack_rows) {
+        for row in self.primary_rows.values().chain(&self.haystack_rows) {
             match &row.key {
                 PrimaryKeyValue::Composite { k1, .. } => {
                     inv.slugs_lower.insert(k1.to_ascii_lowercase());
