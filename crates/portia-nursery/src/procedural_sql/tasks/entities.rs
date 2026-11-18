@@ -110,6 +110,8 @@ pub struct PrimaryEntity {
     pub handle: String,
     pub group_val: String,
     pub state: PrimaryEntityState,
+    #[serde(default)]
+    pub archived_at: Option<i64>,
 }
 
 /// Persist identities alongside lifecycle states, including dynamically inserted records.
@@ -117,6 +119,8 @@ pub struct PrimaryEntity {
 pub struct WorldEntityGraph {
     primary: BTreeMap<PrimaryEntityId, PrimaryEntity>,
     seeded_count: usize,
+    #[serde(default)]
+    pub junction_links: BTreeMap<PrimaryEntityId, BTreeMap<i64,i64>>,
     pub ledgers: BTreeMap<MidLedgerId, MidLedgerState>,
     pub inserted_child_count: usize,
     pub committed_dml_history: Vec<String>,
@@ -131,6 +135,7 @@ impl WorldEntityGraph {
                     id,
                     PrimaryEntity {
                         id,
+                        archived_at: world.audit().filter(|a| a.archived_owner == id).map(|a| a.archived_epoch),
                         key: row.key.clone(),
                         handle: row.handle.clone(),
                         group_val: row.group_val.clone(),
@@ -156,12 +161,36 @@ impl WorldEntityGraph {
                 (id, MidLedgerState::Present { status, leaf_count })
             })
             .collect();
+        let mut junction_links: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+        if let Some(junction) = world.junction() {
+            for link in &junction.links {
+                junction_links.entry(link.owner).or_default().insert(link.right_id, link.weight);
+            }
+        }
         Self {
             seeded_count: world.primary_rows.len(),
             primary,
+            junction_links,
             ledgers,
             inserted_child_count: 0,
             committed_dml_history: Vec::new(),
+        }
+    }
+    pub fn link_weight(&self, owner: PrimaryEntityId, right_id: i64) -> Option<i64> {
+        self.junction_links.get(&owner)?.get(&right_id).copied()
+    }
+
+    pub(crate) fn archive(&mut self, owner: PrimaryEntityId, epoch: i64) {
+        self.primary.get_mut(&owner).expect("inhabited archive target").archived_at = Some(epoch);
+    }
+
+    pub(crate) fn set_active_group_metric(&mut self, group: &str, value: i64) {
+        for entity in self.primary.values_mut() {
+            if entity.archived_at.is_none() && entity.group_val == group {
+                if let PrimaryEntityState::Alive { metric, .. } = &mut entity.state {
+                    *metric = value;
+                }
+            }
         }
     }
     pub fn primary_entity(&self, role: PrimaryEntityId) -> Option<&PrimaryEntity> {
@@ -217,6 +246,7 @@ impl WorldEntityGraph {
             role,
             PrimaryEntity {
                 id: role,
+                archived_at: None,
                 key,
                 handle,
                 group_val,

@@ -59,6 +59,58 @@ pub(super) fn synthesize_read_select(
     };
 
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
+        ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => {
+            let j = world.junction().expect("inhabited junction read");
+            let keys = world.pk.names().iter().map(|c| format!("p.{}",qi(c))).collect::<Vec<_>>().join(", ");
+            let links = qi(&j.link_table);
+            let right = qi(&j.right_table);
+            let on_left = world.pk.qualified_join_on("p", "j");
+            let on_right = format!("j.{} = r.{}", qi(&j.right_fk_col), qi(&j.right_pk_col));
+            let active = qi(&j.right_active_col);
+            let (text, query, flaw) = if shape == ReadSelectShape::JunctionNoActiveLinks {
+                let instruction = ["List the keys with no active linked counterpart, smallest keys first.",
+                    "列出没有关联到任何活跃对象的记录键，按键升序。","Devuelve las claves sin ningún vínculo activo, en orden ascendente.",
+                    "有効な関連先が一つもないレコードのキーを昇順で返してください。","Перечислите ключи без активных связанных объектов по возрастанию.",
+                    "Liste die Schlüssel ohne aktives Gegenstück aufsteigend auf.","Liste les clés sans aucun correspondant actif, par ordre croissant.",
+                    "Tampilkan kunci tanpa pasangan aktif, urutkan dari yang terkecil."][lang.index()];
+                let sql = format!("SELECT {keys} FROM {pt} p WHERE NOT EXISTS (SELECT 1 FROM {links} j JOIN {right} r ON {on_right} WHERE {on_left} AND r.{active} = 1) ORDER BY {keys};");
+                let flaw = format!("SELECT {keys} FROM {pt} p WHERE EXISTS (SELECT 1 FROM {links} j JOIN {right} r ON {on_right} WHERE {on_left} AND r.{active} = 1) ORDER BY {keys};");
+                (instruction,sql,flaw)
+            } else {
+                let instruction = ["For each owner linked to an active counterpart, return the owner key and sum of active link weights as total_weight, in key order.",
+                    "按所有者键升序返回有活跃关联的所有者键与其活跃关联权重之和 total_weight。","Por cada titular con vínculos activos, devuelve su clave y la suma de pesos activos como total_weight, ordenados por clave.",
+                    "有効な関連先がある所有者のキーと有効な関連の重み合計 total_weight をキー順で返してください。","Для владельцев с активными связями верните ключ и сумму весов активных связей total_weight в порядке ключа.",
+                    "Gib je Besitzer mit aktiver Zuordnung Schlüssel und Gewichtssumme der aktiven Zuordnungen als total_weight aus, nach Schlüssel sortiert.","Pour chaque propriétaire avec un lien actif, donne sa clé et la somme des poids actifs total_weight par ordre de clé.",
+                    "Untuk setiap pemilik dengan relasi aktif, tampilkan kunci pemilik dan jumlah bobot relasi aktif sebagai total_weight, berurutan menurut kunci."][lang.index()];
+                let weight = qi(&j.weight_col);
+                let sql = format!("SELECT {keys}, SUM(j.{weight}) AS total_weight FROM {pt} p JOIN {links} j ON {on_left} JOIN {right} r ON {on_right} WHERE r.{active} = 1 GROUP BY {keys} ORDER BY {keys};");
+                let flaw = format!("SELECT {keys}, SUM(j.{weight}) AS total_weight FROM {pt} p JOIN {links} j ON {on_left} GROUP BY {keys} ORDER BY {keys};");
+                (instruction,sql,flaw)
+            };
+            (format!("{} — {text}", nouns.primary_tbl), query, None, true, vec![flaw])
+        }
+        ReadSelectShape::SummaryViewRollup => {
+            let view = world.summary_view().expect("inhabited summary read");
+            let total = qi(&view.aggregate_col);
+            let query = format!("SELECT {pk_proj}, {total} FROM {} ORDER BY {pk_proj};",qi(&view.name));
+            let instruction = ["Return each owner key with its total recorded by the linked entries, ordered by key. Include only owners with entries.",
+                "返回有明细的所有者键及关联明细总量，按键排序。","Devuelve cada clave con el total de sus apuntes, ordenada por clave. Incluye solo titulares con apuntes.",
+                "明細を持つ所有者のキーと明細の合計をキー順で返してください。","Покажите по ключу владельцев с записями и итог по связанным записям.",
+                "Gib für jeden Besitzer mit Einträgen Schlüssel und Summe der Einträge in Schlüsselreihenfolge aus.","Donne la clé de chaque propriétaire ayant des écritures et leur total, par ordre de clé.",
+                "Tampilkan kunci setiap pemilik yang memiliki entri beserta total entri terkait, urut menurut kunci."][lang.index()];
+            (format!("{} — {instruction}", nouns.primary_tbl), query, None, true, vec![format!("SELECT {pk_proj}, {metric_c} FROM {pt} ORDER BY {pk_proj};")])
+        }
+        ReadSelectShape::ActiveGroupMembers => {
+            let audit = world.audit().expect("inhabited archive-aware read");
+            let group = &world.primary_rows[&audit.archive_target].group_val;
+            let base = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {group_c} = {}",sql_str(group));
+            let query = format!("{base} AND {} IS NULL ORDER BY {pk_proj};", qi(&audit.archived_at_col));
+            let instruction = ["List the keys and current metric of active members only, in key order.","仅列出活跃成员的键和当前指标，按键排序。",
+                "Lista las claves y la métrica actual de los miembros activos por clave.","有効なメンバーのキーと現在の指標をキー順で返してください。",
+                "Выведите ключи и текущий показатель только активных участников по ключу.","Liste Schlüssel und aktuellen Wert der aktiven Mitglieder nach Schlüssel auf.",
+                "Liste les clés et la mesure actuelle des membres actifs, par ordre de clé.","Daftarkan kunci dan metrik anggota aktif saja, urut menurut kunci."][lang.index()];
+            (format!("{} · {} = {group}. {instruction}", nouns.primary_tbl, nouns.group), query,None,true,vec![format!("{base} AND {} IS NOT NULL ORDER BY {pk_proj};", qi(&audit.archived_at_col))])
+        }
         ReadSelectShape::Point => {
             post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
 
@@ -371,7 +423,7 @@ pub(super) fn synthesize_read_select(
 
     // These shapes can span the entire haystack. Bound the requested answer
     // in the user's language and in the SQL projection itself.
-    if matches!(shape, ReadSelectShape::NullableCoalesce | ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::QuotedSpacedExpr | ReadSelectShape::GroupByHaving | ReadSelectShape::TwoHopLookup | ReadSelectShape::CompositeJoinMismatch) || (shape == ReadSelectShape::OrderLimit && world.quoted_extras.is_some()) {
+    if matches!(shape, ReadSelectShape::ActiveGroupMembers | ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::NullableCoalesce | ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::QuotedSpacedExpr | ReadSelectShape::GroupByHaving | ReadSelectShape::TwoHopLookup | ReadSelectShape::CompositeJoinMismatch) || (shape == ReadSelectShape::OrderLimit && world.quoted_extras.is_some()) {
         reference_sql = format!("{} LIMIT 10;", reference_sql.trim_end_matches(';'));
         prompt_body.push(' ');
         prompt_body.push_str(first_ten_request(lang));
