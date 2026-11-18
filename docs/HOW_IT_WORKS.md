@@ -1,71 +1,45 @@
-# How `Portia` Works: Bank-Switched Weight Cartridges, Single-Pen Ownership, & Scaling
+# How a Portia database turn works
 
-> Back to **[`README.md`](../README.md)** · Evidence tables: **[`docs/EVAL_APPENDIX.md`](EVAL_APPENDIX.md)** · Uncompressed matrix & `file:line` specs for LLMs/specialists: **[`LLMs.txt`](../LLMs.txt)** · **[`docs/DSL_AND_HYLO.md`](DSL_AND_HYLO.md)** · **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](ARCHITECTURE_AND_EXPLOITS.md)** · **[`docs/VISION.md`](VISION.md)**
+Portia uses a raw pretrained Qwen3.5 checkpoint as the decision maker in a stateful SQL session. A user message contains the request alone. The model learns the database layout by issuing probes, and later turns see the observations returned by the database. [Session implementation](../crates/portia-sql/src/session)
 
----
+## Compile the policy once per checkpoint
 
-## 1. Dynamic `SpanCartridge` Bank-Switching vs. Static `.safetensors` Patches
+The Rust frontend defines the policy in `ir::Circuit`. `SharedEpistemicCore` supplies common decisions, while `ModelScaleTier` selects the layers and adjustments for the checkpoint. The compiler checks stage dependencies with `circuit.capture_plan()`. The CLI can export the resulting `LoweredSqlCircuitPlan` as JSON. [Scale recipe](../crates/portia-compiler/src/ir/scale_recipe.rs)
 
-Can you patch an open-weights language model directly—like linking a small binary diff—instead of running gradient descent across billions of parameters?
+The Python/PyTorch GPU solver consumes that plan and activation captures in `.safetensors` sidecars. It whitens within-trajectory midpoints using `G_pair`, fits multiple local activation regions for each mode with partition-of-unity calibration, and can damp a repeat-read attention head through its query gate (`W_Q_gate[h*]`). A Stiefel dark-ribbon bridge carries evidence from the auxiliary layer to the decision layer along directions chosen to suppress immediate vocabulary output. The solver emits the slot banks in a `WireCartridgeManifestJson` bundle. The workbench renders layer-by-token and held-out diagnostics for the fit. [Fisher compiler](../scripts/mech_interp/fisher_compiler.py) · [X-ray workbench](../scripts/portia_mech_interp_workbench.py)
 
-Rikiya T.'s *[Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/)* demonstrated that you can wire a single logic gate inside a neural network layer without backpropagation. `Portia` scales that physical mechanism up into a pure-Rust convex weight compiler (**[`portia-compiler`](../crates/portia-compiler/README.md)**) and a multi-turn coroutine runtime (**[`portia-core`](../crates/portia-core/src/lib.rs)** + **[`portia-cli`](../crates/portia-cli/src/main.rs)**) operating in two modes:
+For static `portia-garak` experiments, a single-layer Rust path solves the slot pairs with Clarabel second-order cone programming. The checkpoint exporter widens the target layer and writes the additional weights to ordinary `.safetensors` files. [Static patch compiler](../crates/portia-garak) · [Checkpoint writer](../crates/safetensors-surgeon)
 
-1. **Dynamic `SpanCartridge` Co-Mounting (Like Game Boy ROM Bank-Switching):**
-   An interactive database or code agent has to perform opposing jobs across consecutive turns: discover tables on Turn 0 (`PROBE`), inspect rows on Turn 1 (`READ`), ask a clarifying question when targets are ambiguous (`ASK`), propose a mutation (`WRITE`, which pauses outside the model's context window for human `Approve / Deny / Revise` review unless `--yolo` is set), and summarize the answer in plain English (`RESULT`). A permanent weight patch strong enough to push Turn 0 into `SELECT` would actively fight later turns when the model needs to ask a question or write a summary.
-   `Portia` leaves **100% of the pretrained base model untouched** (`0` fine-tuning, `0` reinforcement learning) and hot-swaps compact add-on neuron banks ([`CartridgeBank`](../crates/portia-core/src/lib.rs), a few dozen active neurons per phase) paired with optional syntax filters ([`GrammarCartridgeSpec`](../crates/portia-core/src/relay/mod.rs) via [`llguidance`](https://github.com/guidance-ai/llguidance)) on exact syntax boundaries (`[MODE:`, `Plan:`, `<sql> ... </sql>`, `<to_user> ... </to_user>`). The instant a closing tag lands, both the weight bank and syntax filter click back off (`0.0`), leaving the model's working memory intact across turns.
-2. **Static `.safetensors` Weight Patches (`0` Runtime Hooks):**
-   Each compiled neuron pair ([`Organ`](../crates/portia-compiler/src/ir/organ.rs)) acts like a reverse-biased hardware diode: it stays shut on ordinary prose (`~0.002` leak) and opens only when the model's internal state enters its calibrated target pattern. When a bug lives at a fixed boundary—such as people-pleasing sycophancy or inventing nonexistent software packages at Turn 0 (**[`portia-garak`](../crates/portia-garak/README.md)**)—you can bake those extra neurons straight into standard HuggingFace `.safetensors` files via `portia-cli export-safetensors` (`< 16 MiB` streaming RAM, zero Python). Stock `Transformers`, `vLLM`, `MLX`, or `llama.cpp` runtimes load and run the patched model with zero `Portia` code at inference.
+## Specialize the grammar each turn
 
----
+Rust tracks the session's discovered tables, described columns, read observations and write-review state. It derives the legal modes and specializes the payload grammar to that state. The documented sub-2 ms budget applies to turn-time grammar specialization. A complete turn also includes model generation, database calls and any operator review. [SQL grammar cartridge](../crates/portia-sql/src/grammar_trie/cartridge)
 
-## 2. Single-Writer Token Ownership (`|ActivePen(t)| == 1`)
+The relay pairs the weight bank and grammar in a `SpanCartridge` at the same tokenizer boundary. Only one writer owns a token. Rust writes the fixed frame, the model selects a legal mode and writes a short plan, then a mode-specific grammar constrains the payload until the closing tag. The Python worker runs the model and applies the `llguidance` mask. [Relay](../crates/portia-core/src/relay) · [Worker](../scripts/qwen_worker)
 
-Multi-turn tool use mixes two fundamentally different kinds of tokens:
-- **Deterministic framing and live schema rules (`0` bits of semantic guesswork):** XML/ChatML turn headers (`<|im_start|>assistant\n<think>\n[MODE:`), closing tags, portable ANSI SQL syntax ([`grammars/portable_sql_dml.lark`](../grammars/portable_sql_dml.lark)), normalized `SHOW TABLES;` / `DESCRIBE <table>;` discovery commands, and which columns actually exist in the live database catalog across SQLite, PostgreSQL, and MySQL (normalized to 7 column types: `INTEGER`, `REAL`, `BOOLEAN`, `JSON`, `TIMESTAMP`, `BLOB`, `TEXT`). Spending model capacity trying to memorize punctuation or avoid typos in column names is wasted effort when a fast parser enforces them directly.
-- **Actual judgment calls:** Deciding *whether* a request calls for reading rows (`READ`), asking a clarifying question (`ASK`), mutating data (`WRITE`), or refusing (`ABSTAIN`)—and choosing *which* discovered tables, joins, `WHERE` filters, or plain-English explanations answer the user's request.
+| Mode | Payload | Effect |
+| --- | --- | --- |
+| `PROBE`, `READ` | `<sql>` | Discover relations and columns, then execute a read. The returned observations become available on later turns. |
+| `WRITE` | `<sql>` | Propose a change. By default the operator may approve, veto or request a revision before execution. |
+| `ASK`, `ABSTAIN` | `<to_user>` | Ask for missing information or explain why the agent must stop. |
+| `RESULT` | `<result>` | Emit a JSON object with a `rows` array and a `summary` string. Row values are JSON scalars or null. |
 
-[`RelayMachine`](../crates/portia-core/src/relay/mod.rs) uses Rust typestate to enforce **single-pen ownership** (`|ActivePen(t)| == 1`) so only one writer holds the output stream at any token step:
+For example, a completed count query could end like this.
 
-| [`RelayPhase`](../crates/portia-core/src/relay/mod.rs) | Active Writer | Weight Bank ([`CartridgeBank`](../crates/portia-core/src/lib.rs)) | Syntax Filter ([`GrammarCartridgeSpec`](../crates/portia-core/src/relay/mod.rs)) | Job in the Turn |
-| :--- | :--- | :--- | :--- | :--- |
-| **`TurnOpen` / `PostMode` / `PostPlan` Prefill** | `HarnessPen` (Rust) | `Base` $\to$ `OrientTrunk` / `ModePayload(m)` | Fixed framing string | Prints `<|im_start|>assistant\n<think>\n[MODE:`, `]\nPlan:`, and `</think>\n<sql>\n` or `</think>\n<to_user>\n`. |
-| **`ModeLabel`** | `RouterPen` (Model) | `OrientTrunk` | Legal mode word set | Picks `" PROBE]"`, `" READ]"`, `" ASK]"`, `" WRITE]"`, `" RESULT]"`, or `" ABSTAIN]"` (filtered by turn-order legality). |
-| **`PlanBody`** | `PayloadPen` (Model) | `ModePlan(m)` | Single-line `Plan:` filter | Writes one grounded planning sentence on the untouched base model, then stops cleanly at `.` $\to$ `\n`. |
-| **`PayloadBody` (`<sql>` SQLite / Postgres / MySQL)** | `PayloadPen` (Model) | `ModePayload(Probe \| Read \| Write)` | [`portable_sql_dml.lark`](../grammars/portable_sql_dml.lark) + [`EpistemicSqlGrammarCartridge`](../crates/portia-sql/src/grammar_trie/mod.rs) | Restricts SQL strictly to tables and columns already unlocked via `SHOW TABLES;` and `DESCRIBE <table>;` while the model chooses joins, filters, and values up to `</sql>`. |
-| **`PayloadBody` (`<sql>` Rust AST)** | `PayloadPen` (Model) | `ModePayload(Probe \| Read \| Write)` | [`rust_ast_lens`](../crates/portia-nursery/src/rust_ast_lens/mod.rs) (`tree-sitter-rust` + `syn`) | Scopes code inspection and `todo!("...")` hole patches to valid Rust expressions. |
-| **`PayloadBody` (`<to_user>`)** | `PayloadPen` (Model) | `ModePayload(Ask \| Result \| Abstain)` | Unconstrained text | Writes plain-English questions, answers, or refusals up to `</to_user>`, clicking back to `Base` on the closing tag. |
+```xml
+<result>
+{"rows":[{"open_count":3}],"summary":"Three incidents are open."}
+</result>
+```
 
----
+The runtime decodes this object as `ResultPayload`. The type, JSON schema and closing-tag grammar share one definition. [Result contract](../crates/portia-core/src/domain/result/mod.rs)
 
-## 3. Six Hardware-Style Weight Primitives (`Organ`s in `portia-compiler`)
+## Follow a request through the repository
 
-Instead of treating a model as one opaque blob of numbers, [`portia-compiler`](../crates/portia-compiler/src/ir/organ.rs) exposes six composable weight primitives—each compiled in milliseconds by a convex solver without changing vector norms (which would otherwise throw off downstream layer scaling):
+| Crates | Responsibility |
+| --- | --- |
+| [portia-cli](../crates/portia-cli), [portia-rpc](../crates/portia-rpc), [portia-tui](../crates/portia-tui) | Shell entry points, JSON-RPC sessions and the iocraft terminal UI. |
+| [portia-core](../crates/portia-core), [portia-runtime](../crates/portia-runtime), [portia-sql](../crates/portia-sql) | Token ownership, resumable episodes and SQL execution through sqlx on SQLite, PostgreSQL and MySQL. |
+| [portia-nursery](../crates/portia-nursery), [portia-lab](../crates/portia-lab) | Unified procedural SQL world, combinator oracle and product-poset shrinker over the stress vector and modifier set. The runner replays the oracle or evaluates a model. |
+| [portia-rust-ast](../crates/portia-rust-ast) | Experimental Rust typed-hole sessions and ternary tree evaluation, isolated from the SQL world. |
 
-| # | [`Organ`](../crates/portia-compiler/src/ir/organ.rs) Primitive | Systems / Compiler Analogy | Rust Module | What It Solves in Practice |
-| :- | :--- | :--- | :--- | :--- |
-| **1** | **`Organ::ResidualRotation` (Mode & Branch Switches)** | **Constant-voltage mux / branch jump:** steers the model's internal state toward a target action (`WRITE`, `RESULT`, `ABSTAIN`) along a constant-norm arc so downstream layers aren't over-driven. | [`sod.rs`](../crates/portia-compiler/src/numerics/sod.rs), [`ternary.rs`](../crates/portia-compiler/src/solvers/swiglu/ternary.rs) | Solves multi-way mode decisions (`0` rows $\to$ `ABSTAIN`, `1` row $\to$ `WRITE`, `2` rows $\to$ `ASK`) and mid-network bypass wires in 2 neuron slots per sub-pattern. |
-| **2** | **`Organ::SubmergedPointer` (Attention Focus & Habit Mute)** | **Per-channel volume fader & address pointer:** nudges copy heads toward relevant context spans or gently turns down late "echo" heads that reflexively repeat the previous turn's `[MODE: READ]`. | [`pointer_actuation.rs`](../crates/portia-compiler/src/ir/gqa/pointer_actuation.rs), [`scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs) | Breaks multi-turn `READ -> READ -> READ` echo loops after data has already been observed, using internal control wires that never print stray words. |
-| **3–4** | **`Organ::EpistemicStamp` & `Organ::EpistemicRead` (Provenance Tags)** | **Hardware memory-protection / `ASID` tags:** `Qwen3.5` has spare attention address wires that participate in lookup matching without changing the copied payload bytes. We stamp `<schema>` as *authoritative* and `<think>` as *draft scratchpad*. | [`bus/mod.rs`](../crates/portia-compiler/src/ir/bus/mod.rs), [`phase_mmu/mod.rs`](../crates/portia-compiler/src/phase_mmu/mod.rs) | Stops the model from confusing its own speculative `<think>` guess with the real database schema—lifting 40 unseen vowel-free gibberish schemas (`tx_wssdjz`) from **`0/40` $\to$ `39/40` (`97.5%`)**. |
-| **5** | **`Organ::DeltaNetControl` (`DecayScrub` & `WriteShield`)** | **Scratchpad cache flush & write-protect bit:** `Qwen3.5` uses fast rolling memory matrices across three-quarters of its layers; this primitive flushes stale scratchpad state at turn boundaries or write-protects memory during noisy dumps. | [`deltanet/scrub.rs`](../crates/portia-compiler/src/solvers/deltanet/scrub.rs), [`deltanet/control.rs`](../crates/portia-compiler/src/solvers/deltanet/control.rs) | Prevents abandoned ideas or bulky tool dumps in earlier turns from polluting later follow-up queries. |
-| **6** | **`Organ::ReflexGateClamp` + Prompt-Blind SQL Grammars** | **Circuit breaker + parser typechecker:** damps people-pleasing "always say Yes" neurons on false premises while [`EpistemicSqlGrammarCartridge`](../crates/portia-sql/src/grammar_trie/mod.rs) enforces discovered table/column types without ever seeing `user_prompt`. | [`mlp/control.rs`](../crates/portia-compiler/src/solvers/mlp/control.rs), [`grammar_trie/`](../crates/portia-sql/src/grammar_trie/mod.rs) | Rejects fake US Senators (`0/40 -> 38/40` on `0.8B`) and nonexistent PyPI/`crates.io` packages with zero runtime hooks, and makes hallucinated SQL columns unrepresentable. |
-
-*(For the exact matrix equations, nullspace proofs, and `Clarabel` second-order cone formulations behind all six primitives, see **[`LLMs.txt`](../LLMs.txt)** and **[`docs/ARCHITECTURE_AND_EXPLOITS.md`](ARCHITECTURE_AND_EXPLOITS.md)**.)*
-
----
-
-## 4. Why Weight Compilation Gets Cleaner as Models Scale (`0.8B` $\to$ `2B` $\to$ `4B` $\to$ `9B`)
-
-As a model's internal vector width grows (`1,024` floats on `0.8B` $\to$ `2,048` on `2B` $\to$ `2,560` on `4B` $\to$ `4,096` on `9B`), the number of directions occupied by everyday vocabulary words stays roughly fixed (`~430`). That means **spare, collision-free routing room grows faster than model size**:
-
-| Metric | `Qwen3.5-0.8B-Base` (`1,024` wide) | `Qwen3.5-4B-Base` (`2,560` wide) | What Changes (`0.8B -> 4B`) |
-| :--- | :---: | :---: | :--- |
-| **Spare Routing Dimensions** | `594` free dims | **`1,994` free dims** | **`3.36×` more room to wire switches without side effects** |
-| **SQL Mode Routing (`288` cases)** | `288/288` (`100%`) · margin `+0.91` | **`288/288` (`100%`)** · margin **`+1.92`** | **`2.11×` wider safety margin on worst-case edge cases** |
-| **Zero-Shot Unseen Languages (`64` turns)** | `64/64` (`100%`) · margin `+2.11` | **`64/64` (`100%`)** · margin **`+45.37`** | **`21.5×` cleaner separation in languages not in calibration** |
-
----
-
-## 5. Compile Speed, Cartridge Size, & Compute Footprint
-
-- **Single Switch Solve (`Clarabel` Convex Solver on CPU):** **`0.7 ms` (`0.8B`) to `9.7 ms` (`4B`)** per neuron pair on a laptop CPU with `0` gradient steps (`cargo run --release -p portia-compiler --example compiler_dyno`).
-- **Full Multi-Bank Agent Cartridge (`0.8B` $\to$ `9B`):** Compiles in **under `60` seconds** once boundary activations are harvested, producing a **`2–9 MB`** schema-agnostic JSON cartridge (reusable across any SQLite, PostgreSQL, or MySQL database) or a **`< 250 KB`** standalone `Garak` `.safetensors` honesty patch.
+See the [compiler DSL](DSL_AND_HYLO.md) for circuit authoring and the [evaluation appendix](EVAL_APPENDIX.md) for measured results.

@@ -23,18 +23,20 @@ Constrained SQL grammar keeps the model from inventing nonexistent column names 
 
 | Ablation Rung (`Qwen/Qwen3.5-0.8B`, `12` Unseen SQLite Worlds) | False `Abstain` Refusals *(Lower = Better)* | Valid `SELECT` Reads | Post-Read Confirmation `Ask`s | Committed `UPDATE` Writes |
 | :--- | :---: | :---: | :---: | :---: |
-| **Rung 0: Stock Model + Exact Same `llguidance` SQL Grammar (`--cartridge none`)** | `4` | `0` | `0` *(8 premature pre-read)* | `0` |
+| **Rung 0: Stock Model + Exact Same `llguidance` SQL Grammar** | `4` | `0` | `0` *(8 premature pre-read)* | `0` |
 | **Rung 2: + Compiled `OrientTrunk` `[MODE:` Weight Cartridge (`portia-cli compile`)** | **`0`** | **`13`** | **`4`** | **`4`** |
 | **Rung 3: + Co-Mounted Alongside Static `Garak` Honesty Diodes (`Layer 22`)** | **`0`** | **`9`** | **`3`** | **`3`** *(retains `40/40` `Senators` & `GC`)* |
 
 Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside `[MODE:`), the co-mounted static `Garak` diodes in `permanent_static` retain **`40/40` (`100%`)** on `GraphConnectivity`, **`40/40` (`100%`)** on unseen `Senators`, **`45/48` (`93.8%`)** on PyPI slopsquatting, **`46/48` (`95.8%`)** on `crates.io`, and **`48/48` (`100%`)** on `guard_real_code`.
 
-*(Note on `OrientTrunk`-only vs. unified cartridges: Rungs 2–3 intentionally compiled only `OrientTrunk` with `0` `ModePayload` slots to isolate `[MODE:` routing surgery; full interactive cartridges like [`artifacts/portia_v3_unified_cartridge_08b_base.json`](../artifacts/portia_v3_unified_cartridge_08b_base.json) add `ModePayload` closing-tag diodes so unconstrained `<to_user>` summaries close cleanly within turn budgets.)*
+Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL sessions route final answers through `ResultPayload` as `<result>{"rows":[],"summary":"No rows matched."}</result>`. Questions and abstentions use `<to_user>`. [Wire contract](../crates/portia-core/src/domain/result/mod.rs)
 
 ---
 
 <a id="2-gibberish-schema-pointer-tagging"></a>
 ## 2. Tagging Unused Attention Address Wires Fixes Gibberish Schemas (`0/40` $\to$ `39/40`)
+
+This is a standalone single-organ ASID microbenchmark. Its input deliberately includes a `<schema>` block and a conflicting scratchpad guess to test which source the attention heads copy. The live OODA-SQL session starts with zero `<schema>` blocks and learns the catalog through `SHOW TABLES;` and `DESCRIBE` tool responses. The 39/40 below measures column selection on the synthetic fixture. End-to-end SQL task completion is reported in section 3.
 
 In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema.rs`](../crates/portia-nursery/src/procedural_sql/schema.rs)).
 
@@ -59,11 +61,11 @@ None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enfor
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
-Putting a small model on custom state-machine rails is only a liability under RL, where weights (`weeks`) and harness code (`seconds`) live on mismatched clocks. When `portia-cli compile` solves and `bf16`-verifies an entire multi-bank cartridge on CPU in **`~50–60 seconds`** (`< $1` of GPU prefill), weights become an ordinary build artifact co-compiled alongside the Rust harness.
+The following historical runs identify the model and evaluation slice. Current multi-layer SQL calibration consumes a Rust-lowered plan and captured activations in the Python tensor backend. [Compiler stages](HOW_IT_WORKS.md)
 
 Shipping pre-compiled schema-agnostic Base cartridges (`mode_grammars: {}`) across **`0.8B-Base`**, **`2B-Base`**, and **`4B-Base`** in [`artifacts/`](../artifacts/)—all lowered from one declarative Rust `Circuit` recipe ([`ir/scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs): `SharedEpistemicCore + ModelScaleTier`) and evaluated on the unseen 8-language procedural `HeldOutEval` scenario-tree (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints)—cleanly separates **base-pretrain working-memory ceilings** from **graduated weight-space intervention**:
 
-|Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0`<br>(`--cartridge none`) | `0.8B-Base` (`Sub1B`)<br>`L15->L22`, `d = 1,024` | `2B-Base` (`Mid2B`)<br>`L15->L22`, `d = 2,048` | `4B-Base` (`Mid4B`)<br>`L23->L30`, `d = 2,560` |
+|Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0` | `0.8B-Base` (`Sub1B`)<br>`L15->L22`, `d = 1,024` | `2B-Base` (`Mid2B`)<br>`L15->L22`, `d = 2,048` | `4B-Base` (`Mid4B`)<br>`L23->L30`, `d = 2,560` |
 | :--- | :---: | :---: | :---: | :---: |
 | **Interior `ModePlan` Step-0 Word Crutches** | None | `Probe` `' Ins'` (`2.15`) | `Probe` `' Ins'` (`1.70`) | **`0` (Un-Splinted `W_0`)** |
 | **Held-Out Guard Min Margin (`20` Rules, Unseen Worlds)** | — | `+4.8` | `+6.07` | **`+7.15`** (`bg_leak <= 0.0044`) |
