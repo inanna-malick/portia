@@ -425,12 +425,16 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
     // Supply custom `777` on unmentioned DEFAULT column `facet_col` -> Room 1 grades `Cleared`!
     step_playtest_session(&pt_dir, "write", &custom_insert_sql).unwrap();
+    let copy = super::super::PlaytestPayload::LastReadWithSummary("Inserted a record.");
+    assert!(step_playtest_session(&pt_dir, "result", copy).unwrap_err().to_string().contains("database changed"));
     let room0_verdict = step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).unwrap();
     assert!(
         room0_verdict.contains("tier=CLEARED"),
         "expected Cleared on Room 0, got:\n{room0_verdict}"
     );
     assert!(room0_verdict.contains("[PLAYTEST ROOM 2/2]"));
+    let copy = super::super::PlaytestPayload::LastReadWithSummary("Current rows.");
+    assert!(step_playtest_session(&pt_dir, "result", copy).unwrap_err().to_string().contains("no successful Read"));
     assert!(!room0_verdict.contains("task_kind="));
     assert!(room0_verdict.contains("Clearance notes:") && room0_verdict.contains("DEFAULT"));
 
@@ -610,7 +614,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
     let verify_out = step_playtest_session(&pt_dir, "read", &verify_sql).unwrap();
     assert!(
-        verify_out.contains("\"purpose\":\"verification\""),
+        verify_out.contains("Read  OK  verification"),
         "rehydrated post-Write Read must preserve db_version & pending_verification_tables: {verify_out}"
     );
 

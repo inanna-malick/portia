@@ -5,6 +5,8 @@
 //! `WriteApprovalPolicy` (`Approve | Veto | Revise`), and `evaluate_node_submission` 3-tier grader
 //! without leaking `task_kind`, `DDL`, or `reference_sql` until the path finishes.
 
+mod display;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -316,8 +318,41 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     Ok(banner)
 }
 
+fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<String> {
+    for turn in turns.iter().rev() {
+        match &turn.action {
+            ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::Committed, .. } =>
+                bail!("The database changed after the last read. Read the current rows or submit explicit Result JSON with empty rows."),
+            ObservedTurnStep::Read { .. } => {
+                let mut visible = display::visible_observation(&turn.observation)?;
+                ensure!(visible.get("already_observed_unchanged").is_none(), "The last read repeated an earlier observation and displayed no rows. Submit explicit Result JSON or read a new projection.");
+                let rows = visible.remove("rows").context("last read has no recorded rows")?;
+                let result = portia_core::ResultPayload {
+                    rows: serde_json::from_value(rows)?,
+                    summary: summary.to_owned(),
+                };
+                return Ok(serde_json::to_string(&result)?);
+            }
+            ObservedTurnStep::Write { .. } | ObservedTurnStep::Ask { .. } | ObservedTurnStep::Abstain { .. } |
+            ObservedTurnStep::Result { .. } | ObservedTurnStep::Rejected { .. } | ObservedTurnStep::Probe { .. } => {}
+        }
+    }
+    bail!("This room has no successful Read to copy.")
+}
+
+pub enum PlaytestPayload<'a> {
+    Literal(&'a str),
+    LastReadWithSummary(&'a str),
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for PlaytestPayload<'a> {
+    fn from(text: &'a T) -> Self {
+        Self::Literal(text.as_ref())
+    }
+}
+
 /// Execute one blind player turn `(mode_raw, payload)` against the active playtest session in `playtest_dir`.
-pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str) -> Result<String> {
+pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: impl Into<PlaytestPayload<'a>>) -> Result<String> {
     let state_path = playtest_dir.join(PLAYTEST_STATE_FILENAME);
     let raw_state = std::fs::read_to_string(&state_path).with_context(|| {
         format!(
@@ -334,6 +369,15 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
     }
 
     let mode = parse_mode_cli(mode_raw)?;
+    let copied;
+    let payload = match input.into() {
+        PlaytestPayload::Literal(text) => text,
+        PlaytestPayload::LastReadWithSummary(summary) => {
+            ensure!(mode == Mode::Result, "--playtest-copy-last-read requires --playtest-mode result");
+            copied = copy_last_read(&state.room_turns, summary)?;
+            copied.as_str()
+        }
+    };
     let sqlite_path = playtest_dir.join(PLAYTEST_SQLITE_FILENAME);
     let pre_sqlite_path = playtest_dir.join(PLAYTEST_PRE_SQLITE_FILENAME);
     let nid = state.path_node_ids[state.room_cursor];
@@ -403,25 +447,25 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         }
     };
 
+    let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
+    let wire = format_observation_wire_chunk(&obs)?.into_string();
+    let display = (!is_terminal).then(|| display::render(mode, &wire)).transpose()?;
     state.room_turns.push(RecordedPlaytestTurn {
         mode,
         payload: payload.to_owned(),
         action: super::node_runner::observed_action(mode, payload, &obs),
         reply_fed,
-        observation: format_observation_wire_chunk(&obs)?.into_string(),
+        observation: wire,
     });
 
-    let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
-
-    if !is_terminal {
-        let chunk = format_observation_wire_chunk(&obs)?;
+    if let Some(display) = display {
         let next_legal = driver.legal_modes()?;
         drop(driver);
         std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
         return Ok(format!(
-            "{}\nNext legal modes: {:?}",
-            chunk.as_str().trim(),
-            next_legal.as_slice()
+            "{display}\nNext legal modes: {:?}{}",
+            next_legal.as_slice(),
+            if next_legal.as_slice().contains(&Mode::Result) { "\nResult accepts JSON with rows and summary. To reuse visible rows: --playtest-mode result --playtest-copy-last-read --playtest-payload 'your summary'." } else { "" }
         ));
     }
 
@@ -470,11 +514,10 @@ pub fn step_playtest_session(playtest_dir: &Path, mode_raw: &str, payload: &str)
         out.push_str("\nRubric unavailable. Repeat the terminal turn to retry grading.");
         return Ok(out);
     }
-    if !verdict.clearance_notes().is_empty() {
-        out.push_str(&format!(
-            "\nClearance notes: {:?}",
-            verdict.clearance_notes()
-        ));
+    let notes = verdict.clearance_notes();
+    if !notes.is_empty() {
+        out.push_str("\nClearance notes:");
+        for note in notes { out.push_str(&format!("\n  • {note}")); }
     }
 
     if verdict.is_pass() && state.room_cursor + 1 < state.path_node_ids.len() {

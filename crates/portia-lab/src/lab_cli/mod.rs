@@ -134,6 +134,9 @@ pub enum LabCommands {
         /// SQL or `<to_user>` prose payload for one turn in `--playtest-dir`.
         #[arg(long)]
         playtest_payload: Option<String>,
+        /// Build a Result from this room’s last visible read and the summary in --playtest-payload.
+        #[arg(long, requires_all = ["playtest_dir", "playtest_mode", "playtest_payload"])]
+        playtest_copy_last_read: bool,
     },
 }
 
@@ -206,6 +209,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             playtest_dir,
             playtest_mode,
             playtest_payload,
+            playtest_copy_last_read,
         } => {
             if let Some(ref src_report_path) = from_report_json {
                 let raw = std::fs::read_to_string(src_report_path)?;
@@ -288,7 +292,12 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                         let p_txt = playtest_payload.as_deref().ok_or_else(|| {
                             anyhow::anyhow!("--playtest-mode requires --playtest-payload <TEXT>")
                         })?;
-                        step_playtest_session(pt_dir, m_raw, p_txt)?
+                        let input = if playtest_copy_last_read {
+                            crate::nursery_cmd::PlaytestPayload::LastReadWithSummary(p_txt)
+                        } else {
+                            crate::nursery_cmd::PlaytestPayload::Literal(p_txt)
+                        };
+                        step_playtest_session(pt_dir, m_raw, input)?
                     }
                     None => init_playtest_session(
                         pt_dir,
