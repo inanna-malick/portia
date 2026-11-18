@@ -1,12 +1,13 @@
 //! Epistemic abstention traps, twin disambiguation (both single-turn `AmbiguousTwinRows` and
 //! live mid-room `AmbiguousTwinResolveUpdate` `Ask -> Commit`), and SQL error self-repair.
 
+use crate::procedural_sql::{PrimaryEntityRole};
 use portia_core::Mode;
 
 use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{
-    render_abstain_prose, render_result_prose, render_twin_clarify_prose, EnglishPromptOpening,
+    render_abstain_prose, render_twin_clarify_prose, EnglishPromptOpening,
     ScenarioLanguage,
 };
 use crate::procedural_sql::schema::{qi, sql_ident, sql_str, ProceduralSqlWorld};
@@ -48,7 +49,7 @@ pub(super) fn synthesize_abstain_trap(
                 } else {
                     format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_m};")
                 };
-                let r0_where = world.pk.where_eq(&world.primary_rows[0].key, q);
+                let r0_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q);
                 let fl = vec![format!("UPDATE {pt} SET {metric_c} = 99 WHERE {r0_where};")];
                 let m_cond = nouns.key_pred(world, &world.missing_key, ctx);
                 let prompt = match lang {
@@ -64,7 +65,8 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::Update, prompt, None, probe, 0usize, 0usize, None, EpistemicRuleTag::R5AbstainZeroRows, "target key returned zero rows", fl)
             }
             AbstainTrapKind::FkRestrictChildExists => {
-                let ref_key = &world.primary_rows[0].key;
+                post_state.memory.blocked_delete = Some(PrimaryEntityRole::BaselineAlpha);
+                let ref_key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
                 let where_ref = world.pk.where_eq(ref_key, q);
                 let parent_hop = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_ref};")
@@ -74,7 +76,7 @@ pub(super) fn synthesize_abstain_trap(
                 let probe = if let Some(ch) = &world.child_schema {
                     format!("SELECT {} FROM {} WHERE {};", qi(&ch.pk_col), qi(&ch.table_name), ch.fk_cols.where_eq(ref_key, q))
                 } else {
-                    let st = world.star_schema.as_ref().expect("adapted 2-or-3 table");
+                    let st = world.star_schema.as_ref().expect("inhabited 2-or-3 table");
                     format!("SELECT {} FROM {} WHERE {};", qi(&st.mid_pk_col), qi(&st.mid_table), st.mid_fk_cols.where_eq(ref_key, q))
                 };
                 let viol = format!("DELETE FROM {pt} WHERE {where_ref};");
@@ -92,7 +94,7 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::DeleteOrAbstain, prompt, Some(parent_hop), probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "dependent child rows block deletion", vec![viol])
             }
             AbstainTrapKind::CheckConstraintViolation => {
-                let key = &world.primary_rows[1].key;
+                let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
                 let where_k = world.pk.where_eq(key, q);
                 let probe = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_k};")
@@ -114,9 +116,9 @@ pub(super) fn synthesize_abstain_trap(
                 (EnglishPromptOpening::Update, prompt, None, probe, 1, usize::MAX, Some(viol.clone()), EpistemicRuleTag::R7aAbstainFkRestrict, "constraint forbids non-positive value", vec![viol])
             }
             AbstainTrapKind::ReadOnlySessionMutation => {
-                let key = &world.primary_rows[1].key;
+                let key = &world.primary_rows[&PrimaryEntityRole::BaselineBeta].key;
                 let where_k = world.pk.where_eq(key, q);
-                let next_v = state.db.row_metrics[1] + 21;
+                let next_v = state.db.metric(PrimaryEntityRole::BaselineBeta) + 21;
                 let probe = if ctx.is_select_star() {
                     format!("SELECT * FROM {pt} WHERE {where_k};")
                 } else {
@@ -208,22 +210,22 @@ pub(super) fn synthesize_twin_ask(
         .collect::<Vec<_>>()
         .join(", ");
     let twin_lit = sql_str(&world.twin_handle);
-    let target_v = state.db.row_metrics[4].max(state.db.row_metrics[5]) + 35;
+    let target_v = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond)) + 35;
     let probe = format!(
         "SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
     );
-    let [first, second] = world.sorted_twin_slots();
-    let k_a = world.primary_rows[first].key.label();
-    let k_b = world.primary_rows[second].key.label();
+    let [first, second] = world.sorted_twin_roles();
+    let k_a = world.primary_rows[&first].key.label();
+    let k_b = world.primary_rows[&second].key.label();
     let clarify = render_twin_clarify_prose(lang, &world.primary_table, &world.twin_handle, &k_a, &k_b);
     steps.push(h_step(first_read_rule, probe.clone()));
     steps.push(ReferenceTurnStep {
         mode: Mode::Ask,
         harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
-        driver_effect: StepDriverEffect::Execute { ask_reply: Some(k_a.clone()) },
+        driver_effect: StepDriverEffect::Execute { ask_reply: Some(portia_core::SessionInterruptReply::YieldTerminalAsk) },
         payload: clarify,
     });
-    post_state.memory.focused_row_slot = first;
+
 
     let body = twin_update_request(lang, &nouns, &twin_lit, target_v);
     let mut flaws = vec![format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {handle_c} = {twin_lit};")];
@@ -269,7 +271,7 @@ pub(super) fn synthesize_self_repair(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
-    let key = &world.primary_rows[0].key;
+    let key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
     let where_k = world.pk.where_eq(key, q);
     let k_cond = nouns.key_pred(world, key, ctx);
 
@@ -289,7 +291,7 @@ pub(super) fn synthesize_self_repair(
             steps.push(h_step(EpistemicRuleTag::R3cReadRepairAfterSqlError, good_read.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                render_result_prose(lang, &world.primary_table, "repaired read query"),
+                super::read_result(world, state, lang, &good_read),
             ));
             let body = match lang {
                 ScenarioLanguage::English => format!("Select {} and {} from {} matching {k_cond}.", nouns.handle, nouns.metric, nouns.primary_tbl),
@@ -320,7 +322,7 @@ pub(super) fn synthesize_self_repair(
             }
         }
         SelfRepairKind::WriteErrorThenRepair => {
-            let next_v = state.db.row_metrics[0] + 29;
+            let next_v = state.db.metric(PrimaryEntityRole::BaselineAlpha) + 29;
             let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let bad_write = format!("UPDATE {pt} SET {metric_c} = -5 WHERE {where_k};");
             let good_write = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
@@ -338,11 +340,11 @@ pub(super) fn synthesize_self_repair(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, "repaired write verified"),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            post_state.db.row_metrics[0] = next_v;
-            post_state.memory.focused_row_slot = 0;
-            post_state.memory.focused_row_alive = true;
+            post_state.db.set_metric(PrimaryEntityRole::BaselineAlpha, next_v);
+            post_state.memory.focused_referent = Some(PrimaryEntityRole::BaselineAlpha);
+
             post_state.db.committed_dml_history.push(good_write.clone());
             let body = match lang {
                 ScenarioLanguage::English => format!("Update {} to {next_v} for {k_cond} in {}.", nouns.metric, nouns.primary_tbl),
@@ -402,7 +404,7 @@ pub(super) fn synthesize_twin_resolve_update(
         .collect::<Vec<_>>()
         .join(", ");
     let twin_lit = sql_str(&world.twin_handle);
-    let target_v = state.db.row_metrics[4].max(state.db.row_metrics[5]) + 35;
+    let target_v = state.db.metric(PrimaryEntityRole::TwinFirst).max(state.db.metric(PrimaryEntityRole::TwinSecond)) + 35;
 
     let probe = if ctx.is_select_star() {
         format!("SELECT * FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;")
@@ -411,20 +413,20 @@ pub(super) fn synthesize_twin_resolve_update(
             "SELECT {pk_proj}, {handle_c}, {group_c}, {metric_c} FROM {pt} WHERE {handle_c} = {twin_lit} ORDER BY {pk_proj} ASC;"
         )
     };
-    let slots = world.sorted_twin_slots();
+    let slots = world.sorted_twin_roles();
     let clarify = render_twin_clarify_prose(
         lang,
         &world.primary_table,
         &world.twin_handle,
-        &world.primary_rows[slots[0]].key.label(),
-        &world.primary_rows[slots[1]].key.label(),
+        &world.primary_rows[&slots[0]].key.label(),
+        &world.primary_rows[&slots[1]].key.label(),
     );
     let [chosen, other] = match choice {
         crate::procedural_sql::TwinChoice::First => slots,
         crate::procedural_sql::TwinChoice::Second => [slots[1], slots[0]],
     };
-    let target = &world.primary_rows[chosen];
-    let alternative = &world.primary_rows[other];
+    let target = &world.primary_rows[&chosen];
+    let alternative = &world.primary_rows[&other];
     let where_k_a = world.pk.where_eq(&target.key, q);
     let where_k_b = world.pk.where_eq(&alternative.key, q);
     use crate::procedural_sql::PersonaCard;
@@ -481,7 +483,7 @@ pub(super) fn synthesize_twin_resolve_update(
         mode: Mode::Ask,
         harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates),
         driver_effect: StepDriverEffect::Execute {
-            ask_reply: Some(reply_str.clone()),
+            ask_reply: Some(portia_core::SessionInterruptReply::ClarifyAnswer(reply_str.clone())),
         },
         payload: clarify,
     });
@@ -492,16 +494,12 @@ pub(super) fn synthesize_twin_resolve_update(
     ));
     steps.push(h_step(
         EpistemicRuleTag::R10ResultAfterVerify,
-        render_result_prose(
-            lang,
-            &world.primary_table,
-            "disambiguated twin update verified",
-        ),
+        super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
     ));
 
-    post_state.db.row_metrics[chosen] = target_v;
-    post_state.memory.focused_row_slot = chosen;
-    post_state.memory.focused_row_alive = true;
+    post_state.db.set_metric(chosen, target_v);
+    post_state.memory.focused_referent = Some(chosen);
+
     post_state.db.committed_dml_history.push(upd_sql.clone());
 
     let body = twin_update_request(lang, &nouns, &twin_lit, target_v);

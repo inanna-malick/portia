@@ -1,4 +1,5 @@
 //! Relate the visible projection to its source primary rows before an operator answers.
+use crate::procedural_sql::{PrimaryEntityRole};
 use portia_sql::session::{strip_markdown_code_fence, truncate_wire_cell_value};
 use portia_sql::{SqlExecutionBudget, SqlxMultiDbBackend};
 use serde_json::Value;
@@ -141,7 +142,7 @@ impl TwinEvidence {
             return;
         }
 
-        for twin in &world.primary_rows[4..6] {
+        for twin in [PrimaryEntityRole::TwinFirst, PrimaryEntityRole::TwinSecond].map(|r| &world.primary_rows[&r]) {
             let predicate = world
                 .pk
                 .names()

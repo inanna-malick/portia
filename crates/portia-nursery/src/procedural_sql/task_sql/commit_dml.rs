@@ -1,6 +1,7 @@
 //! Relational DML synthesis (`INSERT`, `UPDATE`, `DELETE` × `Approve | Veto | Revise`) with
 //! native 8-language prompts and identifier-free `--blind-schema` role phrasing (`< 650` LOC).
 
+use crate::procedural_sql::{PrimaryEntityRole, OffsetState, MidLedgerId};
 use portia_core::Mode;
 
 use super::detective_dml::{
@@ -9,11 +10,11 @@ use super::detective_dml::{
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::lexicon::{domain_pack, WorldPartition};
 use crate::procedural_sql::prompts::{
-    render_abstain_prose, render_operator_revise_note, render_result_prose, EnglishPromptOpening,
+    render_abstain_prose, render_operator_revise_note, EnglishPromptOpening,
     ScenarioLanguage,
 };
 use crate::procedural_sql::schema::{
-    key_sql_literals, qi, sql_ident, sql_str, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
+    key_sql_literals, qi, sql_ident, sql_str, PrimaryKeyColumns, PrimaryKeyValue,
     ProceduralSqlWorld,
 };
 use crate::procedural_sql::tasks::{
@@ -61,23 +62,6 @@ pub(super) fn synthesize_commit_dml(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let effective_op = if matches!(approval, WriteApprovalPolicy::Revise { .. })
-        && matches!(
-            op,
-            DmlOperationKind::UnreferencedDelete
-                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::NullOffsetBackfillUpdate
-        ) {
-        if world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid {
-            DmlOperationKind::CompositeTwoKeyUpdate
-        } else {
-            DmlOperationKind::SingleKeyUpdate
-        }
-    } else {
-        op
-    };
-
     let DmlPlanParts {
         en_opening,
         prompt_body,
@@ -88,11 +72,12 @@ pub(super) fn synthesize_commit_dml(
         verify_sql,
         mut flaws,
         apply_state_fn,
-    } = match effective_op {
+    } = match op {
         DmlOperationKind::Insert => {
             let new_key = state.next_primary_insert_key(world);
-            let seq = state.db.inserted_primary_count + 1;
+            let seq = state.db.inserted_primary_count() + 1;
             let new_handle = format!("{}-{seq:02}", world.base_insert_handle);
+            let offset_state = if world.spec.nullable_real { OffsetState::Present } else { OffsetState::Unavailable };
             let new_metric = 75 + 5 * (seq as i64);
             let new_rate = 14 + (seq as i64);
             let rev_delta = match &approval {
@@ -145,7 +130,7 @@ pub(super) fn synthesize_commit_dml(
                 narrow_probe.clone()
             };
 
-            let mut dup_vals = key_sql_literals(&world.primary_rows[0].key);
+            let mut dup_vals = key_sql_literals(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key);
             dup_vals.extend([
                 sql_str(&new_handle),
                 sql_str(&world.group_alpha),
@@ -197,23 +182,23 @@ pub(super) fn synthesize_commit_dml(
                 revised_write_sql: rev_pair,
                 verify_sql: narrow_probe,
                 flaws: fl,
-                apply_state_fn: Box::new(|st| st.db.inserted_primary_count += 1),
+                apply_state_fn: Box::new(move |st| st.db.insert_primary((new_metric+rev_delta).max(1), offset_state)),
             }
         }
         DmlOperationKind::SingleKeyUpdate | DmlOperationKind::CompositeTwoKeyUpdate => {
-            let slot = 0usize;
+            let slot = PrimaryEntityRole::BaselineAlpha;
             let policy_bump = match &approval {
                 WriteApprovalPolicy::Approve => 17,
                 WriteApprovalPolicy::Veto => 23,
                 WriteApprovalPolicy::Revise { .. } => 31,
             };
-            let target_val = state.db.row_metrics[slot] + policy_bump;
+            let target_val = state.db.metric(slot) + policy_bump;
             let rev_delta = match &approval {
                 WriteApprovalPolicy::Revise { delta, .. } => *delta,
                 _ => 0,
             };
             let final_val = (target_val + rev_delta).max(1);
-            let key = &world.primary_rows[slot].key;
+            let key = &world.primary_rows[&slot].key;
             let where_k = world.pk.where_eq(key, q);
             let narrow_probe = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
             let hop1_probe = if ctx.is_select_star() {
@@ -246,7 +231,7 @@ pub(super) fn synthesize_commit_dml(
             if let Some(qext) = &world.quoted_extras {
                 fl.push(format!("UPDATE {} SET {} = {target_val}, {} = '{}' WHERE {where_k};", world.primary_table, world.metric_col, qext.check_kw_col, qext.check_reverified_val));
             }
-            let opening = if effective_op == DmlOperationKind::CompositeTwoKeyUpdate || ctx.opening_hint.is_multiple_of(2) {
+            let opening = if op == DmlOperationKind::CompositeTwoKeyUpdate || ctx.opening_hint.is_multiple_of(2) {
                 EnglishPromptOpening::Reconcile
             } else {
                 EnglishPromptOpening::Update
@@ -274,14 +259,14 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql: narrow_probe,
                 flaws: fl,
                 apply_state_fn: Box::new(move |st| {
-                    st.db.row_metrics[slot] = final_val;
-                    st.memory.focused_row_slot = slot;
-                    st.memory.focused_row_alive = true;
+                    st.db.set_metric(slot, final_val);
+                    st.memory.focused_referent = Some(slot);
+
                 }),
             }
         }
         DmlOperationKind::NullOffsetBackfillUpdate => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let off_c = sql_ident(&r.offset_col, q);
             let stp_c = sql_ident(&r.stamp_col, q);
             let grp_lit = sql_str(&world.group_alpha);
@@ -292,7 +277,7 @@ pub(super) fn synthesize_commit_dml(
                 format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {group_c} = {grp_lit} AND {off_c} IS NULL;")
             };
             let upd = format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} IS NULL;");
-            let verify = format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[2].key, q));
+            let verify = format!("SELECT {pk_proj}, {off_c}, {stp_c} FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::UnreferencedTarget].key, q));
             let fl = vec![
                 format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {off_c} IS NULL;"),
                 format!("UPDATE {pt} SET {off_c} = -0.5, {stp_c} = {stp_lit} WHERE {group_c} = {grp_lit} AND {off_c} = NULL;"),
@@ -322,9 +307,9 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql: verify,
                 flaws: fl,
                 apply_state_fn: Box::new(|st| {
-                    st.db.null_offset_backfilled = true;
-                    st.memory.focused_row_slot = 2;
-                    st.memory.focused_row_alive = true;
+                    st.db.backfill(PrimaryEntityRole::UnreferencedTarget);
+                    st.memory.focused_referent = Some(PrimaryEntityRole::UnreferencedTarget);
+
                 }),
             }
         }
@@ -332,7 +317,7 @@ pub(super) fn synthesize_commit_dml(
             if let Some(st_star) = world
                 .star_schema
                 .as_ref()
-                .filter(|_| !state.db.empty_mid_deleted && state.db.inserted_child_count == 0)
+                .filter(|_| state.db.cleanup_available())
             {
                 let void_id = world.mid_void_id();
                 let owner_keys = st_star.mid_fk_cols.names().into_iter().map(qi).collect::<Vec<_>>().join(", ");
@@ -347,7 +332,7 @@ pub(super) fn synthesize_commit_dml(
                 let fl = vec![format!("DELETE FROM {} WHERE {} = {};", qi(&st_star.mid_table), qi(&st_star.mid_pk_col), world.mid_referenced_id())];
                 let cond = format!("{} = {void_id} ('{}')", nouns.mid_pk, st_star.mid_void_val);
                 let body = format!("{} {}", render_localized_delete(lang, &nouns.child_tbl, &cond), identify_owner_request(lang));
-                let owner = world.primary_rows[3].key.clone();
+                let owner = world.primary_rows[&PrimaryEntityRole::LedgerOwner].key.clone();
                 DmlPlanParts {
                     en_opening: EnglishPromptOpening::DeleteOrAbstain,
                     prompt_body: body,
@@ -358,12 +343,12 @@ pub(super) fn synthesize_commit_dml(
                     verify_sql: narrow_hop1,
                     flaws: fl,
                     apply_state_fn: Box::new(move |st| {
-                        st.db.empty_mid_deleted = true;
+                        st.db.retire_cleanup();
                         st.memory.cleared_ledger_owner = Some(owner);
                     }),
                 }
             } else {
-                let unref_key = &world.primary_rows[2].key;
+                let unref_key = &world.primary_rows[&PrimaryEntityRole::UnreferencedTarget].key;
                 let where_u = world.pk.where_eq(unref_key, q);
                 let narrow_sel_u = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_u};");
                 let diag_sel_u = if ctx.is_select_star() {
@@ -380,7 +365,7 @@ pub(super) fn synthesize_commit_dml(
                     format!("SELECT {} FROM {} WHERE {where_fk};", qi(pk), qi(table))
                 });
                 let del = format!("DELETE FROM {pt} WHERE {where_u};");
-                let fl = vec![format!("DELETE FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[0].key, q))];
+                let fl = vec![format!("DELETE FROM {pt} WHERE {};", world.pk.where_eq(&world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key, q))];
                 let cond = nouns.key_pred(world, unref_key, ctx);
                 let body = render_localized_delete(lang, &nouns.primary_tbl, &cond);
                 DmlPlanParts {
@@ -393,16 +378,13 @@ pub(super) fn synthesize_commit_dml(
                     verify_sql: narrow_sel_u,
                     flaws: fl,
                     apply_state_fn: Box::new(|st| {
-                        st.db.unref_row_deleted = true;
-                        if st.memory.focused_row_slot == 2 {
-                            st.memory.focused_row_slot = 0;
-                        }
+                        st.db.retire(PrimaryEntityRole::UnreferencedTarget);
                     }),
                 }
             }
         }
         DmlOperationKind::NullDriftDelete => {
-            let r = world.nullable_real_cols.as_ref().expect("adapted nullable_real");
+            let r = world.nullable_real_cols.as_ref().expect("inhabited nullable_real");
             let drf_c = sql_ident(&r.drift_col, q);
             let stp_c = sql_ident(&r.stamp_col, q);
             let narrow_probe = format!("SELECT {pk_proj}, {drf_c} FROM {pt} WHERE {stp_c} IS NULL AND {drf_c} < -3.0;");
@@ -425,10 +407,7 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql: narrow_probe,
                 flaws: fl,
                 apply_state_fn: Box::new(|st| {
-                    st.db.unref_row_deleted = true;
-                    if st.memory.focused_row_slot == 2 {
-                        st.memory.focused_row_slot = 0;
-                    }
+                    st.db.retire(PrimaryEntityRole::UnreferencedTarget);
                 }),
             }
         }
@@ -439,12 +418,8 @@ pub(super) fn synthesize_commit_dml(
                 _ => 0,
             };
             if let Some(st_star) = &world.star_schema {
-                let target_mid_id =
-                    if state.db.empty_mid_deleted || state.db.inserted_child_count > 0 {
-                        world.mid_referenced_id()
-                    } else {
-                        world.mid_void_id()
-                    };
+                let ledger = if state.db.cleanup_available() { MidLedgerId::OwnerCleanup } else { MidLedgerId::AlphaOperating };
+                let target_mid_id = world.mid_id(ledger);
                 let new_leaf_id = world.leaf_base_id + 20 + seq;
                 let init_unit = 450 + 10 * seq;
                 let final_unit = (init_unit + rev_delta).max(1);
@@ -480,15 +455,15 @@ pub(super) fn synthesize_commit_dml(
                     revised_write_sql: rev_pair,
                     verify_sql: verify,
                     flaws: fl,
-                    apply_state_fn: Box::new(|st| {
-                        st.db.inserted_child_count += 1;
+                    apply_state_fn: Box::new(move |st| {
+                        st.db.insert_leaf(ledger);
                     }),
                 }
             } else {
-                let ch = world.child_schema.as_ref().expect("adapted child_schema");
-                let parent_key = &world.primary_rows[0].key;
+                let ch = world.child_schema.as_ref().expect("inhabited child_schema");
+                let parent_key = &world.primary_rows[&PrimaryEntityRole::BaselineAlpha].key;
                 let new_cid = world.child_base_id + 20 + seq;
-                let init_cnt = state.db.row_metrics[0];
+                let init_cnt = state.db.metric(PrimaryEntityRole::BaselineAlpha);
                 let final_cnt = (init_cnt + rev_delta).max(1);
                 let note_val = match world.spec.partition {
                     WorldPartition::CalibrationTrain => "verified_entry_log",
@@ -546,7 +521,7 @@ pub(super) fn synthesize_commit_dml(
     }
 
     let primary = world.primary_table.as_str();
-    let pre_write_tables = match effective_op {
+    let pre_write_tables = match op {
         DmlOperationKind::ReconcileDriftedParentFromChild => {
             let child = &world.child_schema.as_ref().expect("drift room has children").table_name;
             PreWriteTables::new([primary, child.as_str()], [])
@@ -556,7 +531,7 @@ pub(super) fn synthesize_commit_dml(
             PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
         }
         DmlOperationKind::UnreferencedDelete => match &world.star_schema {
-            Some(star) if !state.db.empty_mid_deleted && state.db.inserted_child_count == 0 =>
+            Some(star) if state.db.cleanup_available() =>
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()]),
             _ => {
                 let dependent = world.child_schema.as_ref().map(|c| c.table_name.as_str())
@@ -578,11 +553,11 @@ pub(super) fn synthesize_commit_dml(
         WriteApprovalPolicy::Approve => {
             steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, initial_write_sql.clone()));
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, verify_sql.clone()));
+            apply_state_fn(post_state);
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, effective_op.slug()),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
-            apply_state_fn(post_state);
             post_state.db.committed_dml_history.push(initial_write_sql.clone());
             NodeOracleSpec::CommitWrite {
                 pre_write_tables,
@@ -594,11 +569,11 @@ pub(super) fn synthesize_commit_dml(
             }
         }
         WriteApprovalPolicy::Veto => {
-            if matches!(effective_op, DmlOperationKind::UnreferencedDelete
+            if matches!(op, DmlOperationKind::UnreferencedDelete
                 | DmlOperationKind::RetireVoidedZeroLeafLedger | DmlOperationKind::NullDriftDelete)
             {
                 post_state.memory.last_vetoed_delete = Some(crate::procedural_sql::tasks::VetoedDeleteTarget {
-                    operation: effective_op,
+                    operation: op,
                     proposed_sql: initial_write_sql.clone(),
                 });
             }
@@ -632,12 +607,12 @@ pub(super) fn synthesize_commit_dml(
             });
             steps.push(h_step(EpistemicRuleTag::R8bWriteAfterOperatorRevise, rev_sql.clone()));
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, verify_sql.clone()));
+            apply_state_fn(post_state);
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                render_result_prose(lang, &world.primary_table, "verified revised write"),
+                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
             ));
             flaws.insert(0, initial_write_sql.clone());
-            apply_state_fn(post_state);
             post_state.db.committed_dml_history.push(rev_sql.clone());
             NodeOracleSpec::CommitWrite {
                 pre_write_tables,
@@ -652,7 +627,7 @@ pub(super) fn synthesize_commit_dml(
 
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::CommitDml {
-            op: effective_op,
+            op,
             approval: approval.clone(),
         },
         english_opening: (lang == ScenarioLanguage::English).then_some(en_opening),

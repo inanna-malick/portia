@@ -154,7 +154,7 @@ fn apply_driver_effect(
             } else {
                 "CLARIFY"
             };
-            let reply = ask_reply.as_deref().unwrap_or(default_reply);
+            let reply = match ask_reply { Some(portia_core::SessionInterruptReply::ClarifyAnswer(answer)) => answer.as_str(), _ => default_reply };
             let (_, obs_wire) =
                 execute_verified_driver_step(driver, step.mode, &step.payload, Some(reply))?;
             if matches!(step.mode, Mode::Result | Mode::Abstain) {

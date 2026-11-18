@@ -6,6 +6,7 @@
 //! into idiomatic 8-language human requests with zero SQL syntax coaching and strict
 //! `blind_schema` identifier isolation.
 
+use portia_nursery::procedural_sql::{PrimaryEntityRole};
 use super::forensics::ForensicFailurePacket;
 use crate::nursery_cmd::NurserySynthMode;
 use crate::synth_user::{
@@ -286,8 +287,8 @@ fn is_memory_task(node: &ScenarioBranchNode) -> bool {
 fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
     let entering = &node.transition.entering;
     let mut hidden = Vec::new();
-    let mut hide_row = |slot: usize| {
-        let row = &world.primary_rows[slot];
+    let mut hide_row = |slot: PrimaryEntityRole| {
+        let row = &world.primary_rows[&slot];
         match &row.key {
             PrimaryKeyValue::Composite { k1, .. } => hidden.push(k1.clone()),
             PrimaryKeyValue::TextSlug(slug) => hidden.push(slug.clone()),
@@ -303,7 +304,7 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
             op: DmlOperationKind::ReconcileDriftedParentFromChild,
             ..
         } => {
-            hide_row(world.drift_parent_slot());
+            hide_row(world.drift_parent_role());
         }
         BranchTaskKind::CommitDml {
             op: DmlOperationKind::RetireVoidedZeroLeafLedger,
@@ -314,17 +315,17 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
         BranchTaskKind::ClarifyAsk(
             ClarifyAskKind::AmbiguousTwinRows | ClarifyAskKind::AmbiguousTwinResolveUpdate(_),
         ) => {
-            hide_row(4);
-            hide_row(5);
+            hide_row(PrimaryEntityRole::TwinFirst);
+            hide_row(PrimaryEntityRole::TwinSecond);
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
-            hide_row(entering.memory.focused_row_slot);
+            hide_row(entering.memory.focused_referent.unwrap());
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
             if let Some(slot) = world
                 .primary_rows
                 .iter()
-                .position(|row| Some(&row.key) == entering.memory.cleared_ledger_owner.as_ref())
+                .find_map(|(&role,row)| (Some(&row.key) == entering.memory.cleared_ledger_owner.as_ref()).then_some(role))
             {
                 hide_row(slot);
             }
@@ -336,13 +337,11 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                         hidden.push(world.mid_void_id().to_string())
                     }
                     DmlOperationKind::UnreferencedDelete
-                        if world.star_schema.is_some()
-                            && !entering.db.empty_mid_deleted
-                            && entering.db.inserted_child_count == 0 =>
+                        if entering.db.cleanup_available() =>
                     {
                         hidden.push(world.mid_void_id().to_string())
                     }
-                    _ => hide_row(2),
+                    _ => hide_row(PrimaryEntityRole::UnreferencedTarget),
                 }
             }
         }

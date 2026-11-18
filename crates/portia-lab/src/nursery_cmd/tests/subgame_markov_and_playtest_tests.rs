@@ -457,8 +457,8 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
         PrimaryKeyColumns::Single { col } => col.clone(),
         _ => unreachable!(),
     };
-    let [first, _] = tree.world.sorted_twin_slots();
-    let target_key = match &tree.world.primary_rows[first].key {
+    let [first, _] = tree.world.sorted_twin_roles();
+    let target_key = match &tree.world.primary_rows[&first].key {
         portia_nursery::procedural_sql::PrimaryKeyValue::Single(k) => *k,
         _ => unreachable!(),
     };
