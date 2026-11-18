@@ -183,6 +183,18 @@ impl WorldEntityGraph {
             && self.junction_links.get(&target).is_none_or(BTreeMap::is_empty)
     }
 
+    pub(crate) fn other_metrics_with_key_prefix<'a>(
+        &'a self,
+        target: PrimaryEntityId,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = i64> + 'a {
+        self.primary.values().filter_map(move |entity| {
+            let PrimaryKeyValue::Composite { k1, .. } = &entity.key else { return None };
+            let PrimaryEntityState::Alive { metric, .. } = entity.state else { return None };
+            (entity.id != target && k1 == prefix).then_some(metric)
+        })
+    }
+
     pub(crate) fn missing_offset_outside_group(&self, group: &str) -> bool {
         self.primary.values().any(|row| row.group_val != group &&
             matches!(row.state, PrimaryEntityState::Alive { offset_state: OffsetState::Missing, .. }))

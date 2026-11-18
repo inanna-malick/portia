@@ -124,10 +124,13 @@ pub(super) fn synthesize_read_select(
                 (
                     PrimaryKeyColumns::CompositeWithoutRowid { k1_col, .. },
                     PrimaryKeyValue::Composite { k1, .. },
-                ) => vec![
-                    format!("SELECT rowid, {handle_c}, {metric_c} FROM {pt} WHERE {where_k};"),
-                    format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)),
-                ],
+                ) => {
+                    let mut flaws = vec![format!("SELECT rowid, {handle_c}, {metric_c} FROM {pt} WHERE {where_k};")];
+                    if state.db.other_metrics_with_key_prefix(PrimaryEntityId::BASELINE_ALPHA, k1).next().is_some() {
+                        flaws.push(format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {} = {};", sql_ident(k1_col, q), sql_str(k1)));
+                    }
+                    flaws
+                }
                 (PrimaryKeyColumns::Single { .. } | PrimaryKeyColumns::TextSlug { .. }, _)
                 | (PrimaryKeyColumns::CompositeWithoutRowid { .. }, PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_)) => {
                     let wrong = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
