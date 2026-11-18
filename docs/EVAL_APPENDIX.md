@@ -4,6 +4,8 @@
 
 This appendix preserves the complete multi-row benchmark tables, controlled ablations, scope footnotes, and copy-paste reproduction scripts referenced on the front page.
 
+The six blind SQL nursery playtests, their original failures, and the qualified evaluation and calibration banks are documented in the [pre-GPU playtest record](eval_data/pre_gpu_blind_playtest.md).
+
 ### Quick Navigation
 1. [Grammar Masking Alone Scores `0` Reads & `0` Writes (`Rung 0` vs. `Rung 2` & `Rung 3`)](#1-grammar-masking-ablation)
 2. [Submerged `EpistemicBus` (`ker(W_V)`) Tagging on `40` Unseen Gibberish Schemas (`0/40` $\to$ `39/40`)](#2-gibberish-schema-pointer-tagging)
