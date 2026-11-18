@@ -737,6 +737,17 @@ fn required_tables_for_task(
 ) -> Vec<String> {
     let pt = world.primary_table.clone();
     match task {
+        BranchTaskKind::ReadSelect(ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup)
+        | BranchTaskKind::CommitDml { op: DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping, .. } => {
+            let j = world.junction().expect("inhabited junction");
+            vec![pt, j.link_table.clone(), j.right_table.clone()]
+        }
+        BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) =>
+            vec![world.summary_view().expect("inhabited summary read").name.clone()],
+        BranchTaskKind::CommitDml { op: DmlOperationKind::ReconcileSummaryDrift, .. } =>
+            vec![pt,world.summary_view().expect("inhabited summary write").name.clone()],
+        BranchTaskKind::CommitDml { op: DmlOperationKind::SoftArchive, .. } =>
+            vec![pt, world.audit().expect("inhabited archive").audit_table.clone()],
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
             let veto = state.memory.last_vetoed_delete.as_ref().expect("inhabited veto follow-up");
             required_tables_for_task(world, state, &BranchTaskKind::CommitDml {

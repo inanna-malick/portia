@@ -73,6 +73,11 @@ pub(super) fn synthesize_commit_dml(
         mut flaws,
         apply_state_fn,
     } = match op {
+        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping =>
+            super::detective_dml::junction_change(world,ctx,&nouns,op == DmlOperationKind::InsertJunctionLink),
+        DmlOperationKind::ReconcileSummaryDrift => super::detective_dml::reconcile_summary(world,ctx,&nouns),
+        DmlOperationKind::SoftArchive | DmlOperationKind::UpdateActiveGroup =>
+            super::detective_dml::change_active_members(world,state,ctx,&nouns,op == DmlOperationKind::SoftArchive),
         DmlOperationKind::Insert => {
             let new_key = state.next_primary_insert_key(world);
             let seq = state.db.inserted_primary_count() + 1;
@@ -532,6 +537,13 @@ pub(super) fn synthesize_commit_dml(
 
     let primary = world.primary_table.as_str();
     let pre_write_tables = match op {
+        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+            let j = world.junction().expect("inhabited junction");
+            PreWriteTables::new([primary, j.right_table.as_str()], [])
+        }
+        DmlOperationKind::ReconcileSummaryDrift =>
+            PreWriteTables::new([primary,world.child_schema().expect("summary backing entries").table_name.as_str()],[]),
+        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => PreWriteTables::new([primary],[]),
         DmlOperationKind::ReconcileDriftedParentFromChild => {
             let child = &world.child_schema().expect("drift room has children").table_name;
             PreWriteTables::new([primary, child.as_str()], [])
