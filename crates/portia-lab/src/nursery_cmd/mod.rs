@@ -242,3 +242,5 @@ mod oracle_capture;
 pub mod scenario_tree;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::bank_distribution::assert_bank_distribution;

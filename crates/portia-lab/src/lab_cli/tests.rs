@@ -457,4 +457,5 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     let cal_bank = load_scenario_bank_json(&cal_bank_path).expect("load 24-world calibration bank");
     assert_eq!(cal_bank.partition, WorldPartition::CalibrationTrain);
     assert_eq!(cal_bank.trees.len(), 24);
+    crate::nursery_cmd::assert_bank_distribution(&eval_bank, &cal_bank);
 }

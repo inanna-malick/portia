@@ -38,7 +38,7 @@ pub(super) fn opposite_cluster_arms(a: &ScenarioBranchNode, b: &ScenarioBranchNo
 }
 
 impl StructuralScores {
-    pub(super) fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
+    pub(in crate::nursery_cmd) fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
         let ungraded: std::collections::BTreeSet<_> = receipts
             .iter()
             .filter(|r| r.verdict.is_ungraded())

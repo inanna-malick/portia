@@ -6,6 +6,7 @@ pub(super) use portia_core::Mode;
 pub(super) use portia_runtime::StdioQwenWorkerClient;
 pub(super) use portia_rust_ast::offline_sweep::*;
 
+pub(crate) mod bank_distribution;
 mod live_clarification;
 mod luna_rewriter_tests;
 mod offline_sweep_tests;

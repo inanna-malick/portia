@@ -228,6 +228,9 @@ fn alternate_calibration_paths_replay_on_the_same_world() {
                         assert_eq!(steps.len() + 1, original.len());
                         saw_direct_commit = true;
                     }
+                    TruncatedBroadReadThenFilteredRead => {
+                        assert_eq!(steps.len(), original.len() + 1);
+                    }
                     CanonicalPrimary => unreachable!(),
                 }
                 tree.nodes[id].reference_steps = steps;

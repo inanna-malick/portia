@@ -11,7 +11,7 @@ use portia_core::domain::BiasedScaleBand;
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    calibration_corpus, qi, BranchTaskKind,
+    calibration_corpus, qi, AbstainTrapKind, BranchTaskKind,
     DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
     ReferenceTurnStep, WarmFollowupKind,
     ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole, WorldPartition,
@@ -210,6 +210,7 @@ pub enum CalibrationTrajectoryVariant {
     CanonicalPrimary,
     TwoHopScratchpadRead,
     WarmMemoryDirectCommit,
+    TruncatedBroadReadThenFilteredRead,
 }
 
 pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
@@ -221,6 +222,25 @@ pub(in crate::nursery_cmd) fn calibration_trajectories<'a>(
     let mut variants = vec![(CanonicalPrimary, Cow::Borrowed(canonical))];
     if world.spec.partition != WorldPartition::CalibrationTrain {
         return variants;
+    }
+
+    // The original keyed query supplies either the requested answer, a write witness, or
+    // evidence of absence. A truncated first page cannot settle any of these obligations.
+    let keyed = matches!(
+        node.task_kind,
+        BranchTaskKind::ReadSelect(ReadSelectShape::Point)
+            | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
+            | BranchTaskKind::CommitDml { op: DmlOperationKind::SingleKeyUpdate, .. }
+    );
+    if keyed && (65..=140).contains(&world.spec.haystack_row_count) {
+        if let Some(index) = canonical.iter().position(|s| s.mode == Mode::Read) {
+            let mut steps = canonical.to_vec();
+            let mut broad = steps[index].clone();
+            broad.payload = format!("SELECT * FROM {};", qi(&world.primary_table));
+            steps[index].harvest_role = StepHarvestRole::Harvest(EpistemicRuleTag::R3dReadSecondHop);
+            steps.insert(index, broad);
+            variants.push((TruncatedBroadReadThenFilteredRead, Cow::Owned(steps)));
+        }
     }
 
     // Direct commit is only valid for inherited evidence and optional safety reads.
