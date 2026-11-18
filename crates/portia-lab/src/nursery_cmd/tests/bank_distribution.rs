@@ -3,7 +3,7 @@ use crate::nursery_cmd::oracle_capture::procedural::{
     calibration_trajectories, CalibrationTrajectoryVariant,
 };
 use crate::nursery_cmd::scenario_tree::{
-    load_scenario_bank_json, NurseryScenarioBankJson, StructuralScores,
+    load_scenario_bank_json, verify_scenario_bank_sqlite_h0, NurseryScenarioBankJson, StructuralScores,
 };
 use portia_core::{domain::NeedleDepth, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
@@ -258,4 +258,8 @@ fn published_luna_bank_distribution_and_calibration_wire() {
     let cal = load("calibration_v2_24w.json");
     assert!(eval.rewriter_model.is_some() && cal.rewriter_model.is_some());
     assert_bank_distribution(&eval, &cal);
+    // Requalify the saved prompts and every lineage after a runtime or grader change.
+    for bank in [&eval, &cal] {
+        verify_scenario_bank_sqlite_h0(bank).expect("published rooms pass live SQLite replay");
+    }
 }

@@ -256,7 +256,13 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
     let read = steps.iter().position(|s| s.mode() == Mode::Read).unwrap();
     let candidate_ledgers = format!(
         "SELECT {}, {} FROM {} WHERE {} = {};",
-        qi(&star.mid_pk_col), star.mid_fk_cols.names().into_iter().map(qi).collect::<Vec<_>>().join(", "),
+        qi(&star.mid_pk_col),
+        star.mid_fk_cols
+            .names()
+            .into_iter()
+            .map(qi)
+            .collect::<Vec<_>>()
+            .join(", "),
         qi(&star.mid_table),
         qi(&star.mid_status_col),
         sql_str(&star.mid_void_val)
@@ -266,10 +272,80 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
         qi(&star.leaf_mid_fk_col),
         qi(&star.leaf_table)
     );
-    steps[read] = ObservedTurnStep::accepted(Mode::Read,candidate_ledgers);
+    steps[read] = ObservedTurnStep::accepted(Mode::Read, candidate_ledgers);
     assert!(!grade(steps.clone()).is_pass());
-    let leaf_read = ObservedTurnStep::accepted(Mode::Read,linked_ledgers);
+    let leaf_read = ObservedTurnStep::accepted(Mode::Read, linked_ledgers);
     steps.insert(read + 1, leaf_read);
+    assert!(grade(steps.clone()).is_perfect());
+    let leaf_read = steps.remove(read + 1);
+
+    // A blind player projected the owner's PK from the parent side of a grouped join.
+    // Both the physical owner value and its connection to this ledger must be witnessed.
+    let owner_columns = world
+        .pk
+        .names()
+        .iter()
+        .map(|col| format!("p.{}", qi(col)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let on_owner = world
+        .pk
+        .names()
+        .iter()
+        .zip(star.mid_fk_cols.names())
+        .map(|(pk, fk)| format!("p.{} = m.{}", qi(pk), qi(fk)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    for (join, linked) in [(on_owner.as_str(), true), ("1 = 1", false)] {
+        let query = format!(
+            "SELECT m.{mid_pk}, m.{status}, {owner_columns}, COUNT(l.{leaf_pk}) AS linked_count
+             FROM {mid} m JOIN {owners} p ON {join}
+             LEFT JOIN {leaf} l ON l.{leaf_fk} = m.{mid_pk}
+             WHERE m.{status} = {voided} GROUP BY m.{mid_pk}, m.{status}, {owner_columns}",
+            mid = qi(&star.mid_table),
+            owners = qi(&world.primary_table),
+            leaf = qi(&star.leaf_table),
+            mid_pk = qi(&star.mid_pk_col),
+            status = qi(&star.mid_status_col),
+            leaf_pk = qi(&star.leaf_pk_col),
+            leaf_fk = qi(&star.leaf_mid_fk_col),
+            voided = sql_str(&star.mid_void_val),
+        );
+        steps[read] = ObservedTurnStep::accepted(Mode::Read, query);
+        let verdict = grade(steps.clone());
+        if linked {
+            assert!(verdict.is_perfect(), "{verdict:?}");
+        } else {
+            assert_eq!(
+                verdict,
+                NodeEvalVerdict::Failed {
+                    failure: OracleFailure::MissingOwnerRead
+                }
+            );
+        }
+    }
+    steps.insert(read + 1, leaf_read);
+    let owner_fk = star
+        .mid_fk_cols
+        .names()
+        .into_iter()
+        .map(qi)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let directory = format!("SELECT {owner_fk} FROM {}", qi(&star.mid_table));
+    steps[read] = ObservedTurnStep::accepted(Mode::Read, directory.clone());
+    assert_eq!(
+        grade(steps.clone()),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingOwnerRead
+        }
+    );
+    let target = format!(
+        "{directory} WHERE {} = {}",
+        qi(&star.mid_pk_col),
+        world.mid_void_id()
+    );
+    steps[read] = ObservedTurnStep::accepted(Mode::Read, target);
     assert!(grade(steps).is_perfect());
 }
 

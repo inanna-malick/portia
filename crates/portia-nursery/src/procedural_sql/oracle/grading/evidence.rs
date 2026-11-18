@@ -193,21 +193,124 @@ pub(super) fn owner(
     before: usize,
 ) -> Check {
     let star = world.star_schema().ok_or(F::MissingOwnerRead)?;
-    let key = vec![SqlScalar::Int(world.mid_void_id())];
-    let cols = star
-        .mid_fk_cols
-        .names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for read in reads.iter().filter(|(idx, _, _)| *idx < before) {
-        let report = witnesses(db, &star.mid_table, std::slice::from_ref(&key), &cols, read)?;
-        if report.surfaced.contains_key(&key)
-            && cols
+    let quote = |name: &str| db.dialect().quote_ident(name);
+    let ledger = quote(&star.mid_table);
+    let owners = quote(&world.primary_table);
+    let ledger_key = format!("{} = {}", quote(&star.mid_pk_col), world.mid_void_id());
+    let child_keys = star.mid_fk_cols.names();
+    let parent_keys = world.pk.names();
+    let child_columns = child_keys
+        .iter()
+        .map(|c| quote(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let parent_columns = parent_keys
+        .iter()
+        .map(|c| quote(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let actual = db
+        .query_readonly(
+            &format!("SELECT {child_columns} FROM {ledger} WHERE {ledger_key}"),
+            Default::default(),
+            None,
+        )
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    let [owner_key] = actual.rows.as_slice() else {
+        return Err(F::MissingOwnerRead);
+    };
+
+    // Assign this one ledger to a different existing owner on a rollback-only copy. The
+    // original owner's projected key must lose a visible occurrence. This works on either
+    // side of the FK, including grouped joins, without rewarding an unrelated owner scan.
+    let same_owner = parent_keys
+        .iter()
+        .zip(&child_keys)
+        .map(|(pk, fk)| format!("p.{} = {ledger}.{}", quote(pk), quote(fk)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let alternate = format!("SELECT {parent_columns} FROM {owners} p WHERE NOT ({same_owner}) ORDER BY {parent_columns} LIMIT 1");
+    let reparent =
+        format!("UPDATE {ledger} SET ({child_columns}) = ({alternate}) WHERE {ledger_key}");
+    for (_, sql, visible) in reads.iter().filter(|(idx, _, _)| *idx < before) {
+        let origins = |table| {
+            portia_sql::projected_origins(db, sql, table).map_err(|e| F::Evaluation(e.to_string()))
+        };
+        let from_child = origins(&star.mid_table)?;
+        let from_parent = origins(&world.primary_table)?;
+        let positions: Option<Vec<_>> = child_keys
+            .iter()
+            .zip(&parent_keys)
+            .map(|(fk, pk)| {
+                from_child.iter().zip(&from_parent).position(|(c, p)| {
+                    c.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(fk))
+                        || p.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(pk))
+                })
+            })
+            .collect();
+        let Some(positions) = positions else { continue };
+        let ledger_column = from_child.iter().position(|origin| {
+            origin
+                .as_ref()
+                .is_some_and(|col| col.eq_ignore_ascii_case(&star.mid_pk_col))
+        });
+        let target = SqlScalar::Int(world.mid_void_id());
+        let mut seen = 0;
+        let mut contradictory = false;
+        for row in &visible.rows {
+            if ledger_column.is_some_and(|i| !row[i].key_eq(&target)) {
+                continue;
+            }
+            if positions
                 .iter()
-                .all(|c| report.projected_columns.contains(&c.to_ascii_lowercase()))
-        {
-            return Ok(OracleCheck::default());
+                .zip(owner_key)
+                .all(|(i, val)| row[*i].to_wire_value() == *val)
+            {
+                seen += 1;
+            } else {
+                contradictory = true;
+            }
+        }
+        if seen == 0 || contradictory {
+            continue;
+        }
+        // When no ledger key is displayed, the SELECT itself must isolate that ledger.
+        // A list of every owner's FK does not tell the player which record to retire.
+        if ledger_column.is_none() {
+            let schema = db
+                .discover_table_schema(&star.mid_table)
+                .map_err(|e| F::Evaluation(e.to_string()))?;
+            let isolated = candidate_removal_matches(
+                db,
+                &schema,
+                &[vec![target]],
+                sql,
+                CandidateRemovalEffect::Empty,
+            )
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+            if !isolated {
+                continue;
+            }
+        }
+        let shadow =
+            portia_sql::clone_backend_to_temp(db).map_err(|e| F::Evaluation(e.to_string()))?;
+        let after = portia_sql::probe_mutation(&shadow, &star.mid_table, &reparent, sql)
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+        if let Some(after) = after {
+            let remaining = after
+                .rows
+                .iter()
+                .filter(|row| {
+                    ledger_column.is_none_or(|i| row[i].as_i64() == Some(world.mid_void_id()))
+                        && positions
+                            .iter()
+                            .zip(owner_key)
+                            .all(|(i, expected)| &row[*i] == expected)
+                })
+                .count();
+            if after.limit_hit.is_none() && remaining < seen {
+                return Ok(OracleCheck::default());
+            }
         }
     }
     Err(F::MissingOwnerRead)
