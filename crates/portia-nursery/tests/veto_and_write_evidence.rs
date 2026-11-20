@@ -53,6 +53,18 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
             let inserted = parent.post_state.focused_primary().unwrap();
             assert_eq!(inserted.key, key);
             handles.push(inserted.handle.clone());
+            let check = format!(
+                "SELECT {}, {} FROM {} WHERE {}",
+                qi(&world.handle_col),
+                qi(&world.metric_col),
+                qi(&world.primary_table),
+                world.pk.where_eq(&key, world.spec.quoting)
+            );
+            let portia_core::SqlScalar::Int(inserted_metric) =
+                query_sqlite_relation(&db, &check).unwrap().rows[0][1]
+            else {
+                panic!("expected integer metric")
+            };
             let child = synthesize_node_plan(
                 &world,
                 &session,
@@ -65,18 +77,11 @@ fn anaphoric_update_targets_the_latest_committed_insert_for_each_key_shape() {
                 panic!("expected update")
             };
             assert_eq!(execute_sqlite_statement(&db, committed_sql).unwrap(), 1);
-            let check = format!(
-                "SELECT {}, {} FROM {} WHERE {}",
-                qi(&world.handle_col),
-                qi(&world.metric_col),
-                qi(&world.primary_table),
-                world.pk.where_eq(&key, world.spec.quoting)
-            );
             assert_eq!(
                 query_sqlite_relation(&db, &check).unwrap().rows,
                 vec![vec![
                     portia_core::SqlScalar::Text(inserted.handle.clone()),
-                    portia_core::SqlScalar::Int(parent.post_state.db.metric(inserted.id) + 13),
+                    portia_core::SqlScalar::Int(inserted_metric + 13),
                 ]]
             );
             state = child.post_state;

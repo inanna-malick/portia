@@ -770,12 +770,13 @@ fn build_verified_outcome_fact(
             blocker: ColleagueBlockerFact::VetoedByYou,
         }),
         NodeOracleSpec::DiagnosticAbstain {
+            trap,
             diagnostic_probe_sql,
             ..
         } => {
             let blocker = build_colleague_blocker_fact(
                 world,
-                node,
+                *trap,
                 pre_db,
                 diagnostic_probe_sql,
                 is_blind,
@@ -790,17 +791,13 @@ fn build_verified_outcome_fact(
 
 fn build_colleague_blocker_fact(
     world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
+    trap: AbstainTrapKind,
     pre_db: &SqlxMultiDbBackend,
     diagnostic_probe_sql: &str,
     is_blind: bool,
 ) -> Result<ColleagueBlockerFact> {
     use crate::procedural_sql::schema::qi;
 
-    let trap = match node.task_kind {
-        BranchTaskKind::ConstraintOrMissingAbstain(trap) => trap,
-        _ => AbstainTrapKind::MissingKeyZeroRows,
-    };
     match trap {
         AbstainTrapKind::MissingKeyZeroRows => Ok(ColleagueBlockerFact::TargetRecordMissing {
             target_key: primary_key(&world.missing_key),

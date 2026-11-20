@@ -256,6 +256,7 @@ pub(super) fn synthesize_abstain_trap(
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::DiagnosticAbstain {
+            trap,
             diagnostic_probe_sql: probe_sql,
             violating_sql,
         },

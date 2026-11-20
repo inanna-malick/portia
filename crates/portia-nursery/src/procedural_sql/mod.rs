@@ -28,16 +28,7 @@ pub use lexicon::{
     quoted_column_pack, DomainLexiconPack, QuotedColumnPack, WorldIdentifierInventory,
     DOMAIN_COUNT_PER_PARTITION, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
 };
-pub use oracle::{
-    evaluate_node_submission, execute_sqlite_statement,
-    open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation, query_wire_relation,
-    reference_submission_from_node, replay_lineage_on_live_driver,
-    ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom, ClientVisibleSession,
-    ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
-    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, MentionedObservedRow, OutcomeFact,
-    ProseRubricEvaluator,ProseEvidence,EvidenceTurn, PublicRoomEvidence,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
-    TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, CandidateCluster,
-};
+pub use oracle::*;
 pub use prompt_contract::{
     ColleagueInterruptSpec, PromptContract, RequiredIdent, SqlLiteralToken,
     SqlPromptLexemeScanner, TargetCardinality,
@@ -64,19 +55,24 @@ pub use roguelite_deck::{
     TurnHazardCard, TurnHazardContext, UserActorProfile, XHardFlavor,
 };
 pub use schema::{
-    qi, sql_ident, sql_str, AuditTrailSchema, JunctionLink, JunctionSchema, PrimaryReferrer, WorldCatalog, TableBlueprint, ViewBlueprint, ChildTableSchema, DistractorTableSchema, NullableRealColumns,
-    PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld, ProceduralWorldSpec,
-    QuotedKeywordExtraColumns, QuotingStyle, RelationalTopology, SeededPrimaryRow, StarChainSchema,
+    qi, sql_ident, sql_str, AuditTrailSchema, ChildTableSchema, DistractorTableSchema,
+    JunctionLink, JunctionSchema, MidLedgerId, MidStatus, NullableRealColumns, PkStorageKind,
+    PrimaryEntityId, PrimaryKeyColumns, PrimaryKeyValue, PrimaryReferrer, ProceduralSqlWorld,
+    ProceduralWorldSpec, QuotedKeywordExtraColumns, QuotingStyle, RelationalTopology,
+    SeededPrimaryRow, StarChainSchema, TableBlueprint, ViewBlueprint, WorldCatalog,
     DEFAULT_DRIVER_MAX_WRITE_ROWS, MAX_PROCEDURAL_COLUMNS, MAX_PROCEDURAL_DECOYS,
     MAX_PROCEDURAL_HAYSTACK_ROWS, MAX_PROCEDURAL_TABLES, MIN_PROCEDURAL_COLUMNS,
     MIN_PROCEDURAL_TABLES,
 };
 pub use task_sql::{synthesize_node_plan, TurnIntentSpec};
 pub use tasks::{
-    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind, ClusterChoiceIndex,
-    WorldEntityGraph, PrimaryEntity, PrimaryEntityId, PrimaryEntityState, OffsetState, MidLedgerRole, MidLedgerId, MidLedgerState, MidStatus, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
-    NodeWorldState, PreWriteReadRank, PreWriteTables, ReadSelectShape, ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind,
-    StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
+    inhabited_tasks_for_room, AbstainTrapKind, AgentSessionMemory, BranchTaskKind, ClarifyAskKind,
+    ClusterChoiceIndex, DmlOperationKind, EpistemicRuleTag, FocusedPrimaryRecord, MidLedgerRole,
+    MidLedgerState, NodeOracleSpec, NodeStateTransition, NodeWorldState, OffsetState,
+    PreWriteReadRank, PreWriteTables, PrimaryEntity, PrimaryEntityState, ReadSelectShape,
+    ReferenceTurnStep, ScenarioOutcomeStatus, SelfRepairKind, StepDriverEffect, StepHarvestRole,
+    SynthesizedNodePlan, VetoedDeleteSpec, VetoedDeleteTarget, WarmFollowupKind, WorldEntityGraph,
+    WriteApprovalPolicy,
 };
 pub use tree::{
     build_act_eval_suite, build_act_eval_suite_excluding_domains, calibration_corpus,

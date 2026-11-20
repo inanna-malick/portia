@@ -45,7 +45,7 @@ pub fn open_node_pre_state_backend(
     node: &ScenarioBranchNode,
 ) -> Result<SqlxMultiDbBackend> {
     let conn = world.open_in_memory()?;
-    for stmt in &node.transition.entering.db.committed_dml_history {
+    for stmt in node.transition.entering.committed_dml_history() {
         execute_sqlite_statement(&conn, stmt)?;
     }
     Ok(conn)
@@ -85,9 +85,9 @@ pub fn write_node_pre_state_sqlite_file(
     path: &Path,
 ) -> Result<()> {
     world.write_sqlite_file(path)?;
-    if !node.transition.entering.db.committed_dml_history.is_empty() {
+    if !node.transition.entering.committed_dml_history().is_empty() {
         let conn = SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.to_path_buf()))?;
-        for stmt in &node.transition.entering.db.committed_dml_history {
+        for stmt in node.transition.entering.committed_dml_history() {
             execute_sqlite_statement(&conn, stmt)?;
         }
     }

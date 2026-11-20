@@ -613,6 +613,7 @@ pub(super) fn finalize_node_contract(
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
             violating_sql,
+            ..
         } => format!(
             "{diagnostic_probe_sql} {}",
             violating_sql.as_deref().unwrap_or("")
@@ -642,8 +643,8 @@ pub(super) fn finalize_node_contract(
             }
         }
     }
-    // Numeric SQL literals present in both `sql_source` and `user_prompt`:
-    let sql_nums = SqlPromptLexemeScanner::extract_normalized_numbers(&sql_source);
+    // Numeric SQL literals present in both unquoted `sql_source` and `user_prompt`:
+    let sql_nums = SqlPromptLexemeScanner::extract_unquoted_sql_numbers(&sql_source);
     for num in prompt_nums.intersection(&sql_nums) {
         let tok = SqlLiteralToken::SignedNumber(num.clone());
         if seen_lit.insert(tok.clone()) {

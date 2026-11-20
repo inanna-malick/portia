@@ -176,26 +176,70 @@ impl SqlPromptLexemeScanner {
         out
     }
 
+    /// Replace single-quoted SQL text literals (`'...'` with `''` escapes) and double-quoted SQL
+    /// identifiers (`"..."` with `""` escapes) with spaces so SQL numeric scanning only sees
+    /// true unquoted SQL numeric literals.
+    #[must_use]
+    pub fn strip_sql_quoted_spans(sql: &str) -> String {
+        let chars: Vec<char> = sql.chars().collect();
+        let mut out = String::with_capacity(sql.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let quote = chars[i];
+            if quote == '\'' || quote == '"' {
+                out.push(' ');
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote {
+                        if i + 1 < chars.len() && chars[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(' ');
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Extract normalized signed numeric literals from unquoted SQL spans (`'...'` and `"..."` stripped).
+    #[must_use]
+    pub fn extract_unquoted_sql_numbers(sql: &str) -> BTreeSet<String> {
+        Self::extract_normalized_numbers(&Self::strip_sql_quoted_spans(sql))
+    }
+
     /// Extract normalized signed numeric literals from multilingual prose, normalizing European
     /// decimal commas (`-3,0` -> `-3.0`) and thousands grouping (`1,000,017` / `41\u{00a0}002`
-    /// -> `1000017` / `41002`) while keeping `"-3.0"` and `"13.0"` distinct from `"3.0"`.
+    /// -> `1000017` / `41002`) while keeping `"-3.0"` and `"13.0"` distinct from `"3.0"` and
+    /// skipping digits attached to underscore/hyphenated identifiers (`crash_cls_018e6a50_43`,
+    /// `CLN-VIS-70-U22-01`).
     #[must_use]
     pub fn extract_normalized_numbers(text: &str) -> BTreeSet<String> {
         let chars: Vec<char> = text.chars().collect();
         let mut out = BTreeSet::new();
         let mut i = 0;
         while i < chars.len() {
+            let prev_is_slug_char = i > 0
+                && (Self::is_word_script_char(chars[i - 1])
+                    || (chars[i - 1] == '-'
+                        && i >= 2
+                        && Self::is_word_script_char(chars[i - 2])));
             let neg = (chars[i] == '-' || chars[i] == '\u{2212}')
                 && i + 1 < chars.len()
                 && chars[i + 1].is_ascii_digit()
-                && (i == 0 || !chars[i - 1].is_ascii_alphanumeric());
+                && (i == 0 || !Self::is_word_script_char(chars[i - 1]));
             if !neg && !chars[i].is_ascii_digit() {
                 i += 1;
                 continue;
             }
-            // Skip digits embedded inside an identifier/handle like `U27` or `tx_01` unless it is
-            // pure numeric after a separator: Still record standalone numbers cleanly.
-            let prev_alpha = !neg && i > 0 && chars[i - 1].is_alphabetic();
+            let prev_attached = !neg && prev_is_slug_char;
             let start = i;
             if neg {
                 i += 1;
@@ -216,8 +260,12 @@ impl SqlPromptLexemeScanner {
                     break;
                 }
             }
-            let next_alpha = i < chars.len() && chars[i].is_alphabetic();
-            if !prev_alpha && !next_alpha {
+            let next_attached = i < chars.len()
+                && (Self::is_word_script_char(chars[i])
+                    || (chars[i] == '-'
+                        && i + 1 < chars.len()
+                        && chars[i + 1].is_ascii_alphanumeric()));
+            if !prev_attached && !next_attached {
                 for norm in Self::normalize_number_interpretations(&raw) {
                     out.insert(norm);
                 }
@@ -402,11 +450,21 @@ mod tests {
     #[test]
     fn localized_decimal_and_grouped_thousands_normalize_cleanly() {
         let nums = SqlPromptLexemeScanner::extract_normalized_numbers(
-            "drift below -3,0 bp on ID 1,000,017 (not 13.0)",
+            "drift below -3,0 bp on ID 1,000,017 (not 13.0) for 'crash_cls_018e6a50_43' and 'CLN-VIS-70-U22-01' or 注文の25772を更新",
         );
         assert!(nums.contains("-3"));
         assert!(nums.contains("1000017"));
         assert!(nums.contains("13"));
+        assert!(nums.contains("25772"));
         assert!(!nums.contains("3"));
+        assert!(!nums.contains("43"));
+        assert!(!nums.contains("70"));
+        assert!(!nums.contains("-70"));
+        assert!(!nums.contains("1"));
+
+        let sql_nums = SqlPromptLexemeScanner::extract_unquoted_sql_numbers(
+            "UPDATE \"col_2\" SET v = 52 WHERE k = 'crash_cls_018e6a50_43' AND h = 'CLN-VIS-70-U22-01';",
+        );
+        assert_eq!(sql_nums, BTreeSet::from(["52".to_string()]));
     }
 }

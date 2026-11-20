@@ -14,7 +14,6 @@ use portia_sql::session::LiveSqlSessionDriver;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::{MidLedgerId, PrimaryEntityId};
 use crate::roguelite_lattice::IdentifierSwarm;
 
 use super::lexicon::{self, domain_pack, mix64};

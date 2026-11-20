@@ -1,17 +1,7 @@
+pub use crate::procedural_sql::schema::{MidLedgerId, MidStatus, PrimaryEntityId};
 use super::{PrimaryKeyValue, ProceduralSqlWorld};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PrimaryEntityId(pub usize);
-
-impl PrimaryEntityId {
-    pub const BASELINE_ALPHA: Self = Self(0);
-    pub const BASELINE_BETA: Self = Self(1);
-    pub const UNREFERENCED_TARGET: Self = Self(2);
-    pub const LEDGER_OWNER: Self = Self(3);
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OffsetState {
@@ -27,24 +17,6 @@ pub enum PrimaryEntityState {
         offset_state: OffsetState,
     },
     Retired,
-}
-
-/// Stable record identity. Current status and child multiplicity live in the lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum MidLedgerId {
-    AlphaOperating,
-    AlphaSettled,
-    BetaOperating,
-    OwnerCleanup,
-    BetaVoided,
-    AlphaReserve,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MidStatus {
-    Open,
-    Settled,
-    Voided,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,28 +51,6 @@ impl MidLedgerState {
             } => Some(MidLedgerRole::VoidedWithLeaves),
             Self::Present { leaf_count: 0, .. } => Some(MidLedgerRole::OpenZeroLeaves),
             Self::Present { .. } => Some(MidLedgerRole::ActiveWithLeaves),
-        }
-    }
-}
-
-impl MidLedgerId {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::AlphaOperating,
-        Self::AlphaSettled,
-        Self::BetaOperating,
-        Self::OwnerCleanup,
-        Self::BetaVoided,
-        Self::AlphaReserve,
-    ];
-    pub(crate) fn initial(self) -> (PrimaryEntityId, MidStatus, usize) {
-        use MidStatus::*;
-        match self {
-            Self::AlphaOperating => (PrimaryEntityId::BASELINE_ALPHA, Open, 2),
-            Self::AlphaSettled => (PrimaryEntityId::BASELINE_ALPHA, Settled, 1),
-            Self::BetaOperating => (PrimaryEntityId::BASELINE_BETA, Open, 2),
-            Self::OwnerCleanup => (PrimaryEntityId::LEDGER_OWNER, Voided, 0),
-            Self::BetaVoided => (PrimaryEntityId::BASELINE_BETA, Voided, 1),
-            Self::AlphaReserve => (PrimaryEntityId::BASELINE_ALPHA, Open, 0),
         }
     }
 }

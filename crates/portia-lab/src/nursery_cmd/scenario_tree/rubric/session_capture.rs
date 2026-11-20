@@ -836,6 +836,7 @@ pub(super) fn capture_client_visible_session(
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
             violating_sql,
+            ..
         } => build_diagnostic_blocker_outcome(
             world,
             node,

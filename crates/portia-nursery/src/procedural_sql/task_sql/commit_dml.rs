@@ -40,7 +40,7 @@ pub(super) struct DmlPlanParts {
 
 pub(crate) fn pre_write_tables_for_dml(
     world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
+    star_cleanup_available: bool,
     op: DmlOperationKind,
 ) -> PreWriteTables {
     let primary = world.primary_table.as_str();
@@ -72,7 +72,7 @@ pub(crate) fn pre_write_tables_for_dml(
             PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
         }
         DmlOperationKind::UnreferencedDelete => match world.star_schema() {
-            Some(star) if state.db.cleanup_available() => {
+            Some(star) if star_cleanup_available => {
                 PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()])
             }
             Some(_) | None => {
@@ -811,7 +811,7 @@ pub(super) fn synthesize_commit_dml(
         steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, h2));
     }
 
-    let pre_write_tables = pre_write_tables_for_dml(world, state, op);
+    let pre_write_tables = pre_write_tables_for_dml(world, state.db.cleanup_available(), op);
     let pre_write_tables = if reconsidered_sql.is_some() {
         PreWriteTables::new([], pre_write_tables.ideal().map(String::as_str))
     } else {

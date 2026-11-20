@@ -651,8 +651,12 @@ fn cluster_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and
     }
     // The transport is called on the first arm. Its first sample would be legal
     // for that arm alone but discloses the other arm's selected group.
-    let other_slot = followups[1].transition.entering.memory.focused_referent.unwrap();
-    let peer_group = tree.world.primary_rows[&other_slot].group_val.clone();
+    let peer_group = followups[1]
+        .transition
+        .entering
+        .focused_primary()
+        .unwrap()
+        .group_val;
     let peer_leaker = SharedRewriteTransport::new(LeakOnce {
         secret: peer_group.clone(), calls: 0, captured: vec![],
     }, "mock");

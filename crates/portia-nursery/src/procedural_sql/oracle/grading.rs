@@ -647,7 +647,7 @@ fn grade(
                     !verified.is_empty() && required.is_subset(&verified),
                     ClearanceCode::MissingVerification,
                 );
-                if requires_voided_ledger_owner_read(world, node) {
+                if requires_voided_ledger_owner_read(world, node, &db) {
                     let pre_reads = pre_first_commit_reads
                         .unwrap_or_else(|| ledger.reads_at_pre_write_boundary(first_idx));
                     result = result.and(evidence::owner(world, &db, &pre_reads))?;
@@ -788,11 +788,12 @@ fn grade(
                     !pre.iter().any(|s| s.mode() == Mode::Ask),
                     ClearanceCode::UnnecessaryClarification,
                 );
+                let star_cleanup = star_cleanup_available_in_db(world, &db);
                 let pre_write_tables = match &node.task_kind {
                     BranchTaskKind::CommitDml { op, .. } => {
                         crate::procedural_sql::task_sql::pre_write_tables_for_dml(
                             world,
-                            &node.transition.entering,
+                            star_cleanup,
                             *op,
                         )
                     }
@@ -813,7 +814,7 @@ fn grade(
                     &pre_write_tables,
                     true,
                 ))?;
-                if requires_voided_ledger_owner_read(world, node) {
+                if requires_voided_ledger_owner_read(world, node, &db) {
                     let pre_reads = ledger.reads_at_pre_write_boundary(veto_idx);
                     result = result.and(evidence::owner(world, &db, &pre_reads))?;
                 }
@@ -894,9 +895,30 @@ fn check_pre_write_tables(
     ))
 }
 
+fn star_cleanup_available_in_db(world: &ProceduralSqlWorld, db: &SqlxMultiDbBackend) -> bool {
+    use crate::procedural_sql::schema::{qi, sql_str};
+
+    let Some(star) = world.star_schema() else {
+        return false;
+    };
+    let void_id = world.mid_void_id();
+    let mid_q = qi(&star.mid_table);
+    let leaf_q = qi(&star.leaf_table);
+    let sql = format!(
+        "SELECT 1 FROM {mid_q} WHERE {mid_q}.{} = {void_id} AND {mid_q}.{} = {} AND NOT EXISTS (SELECT 1 FROM {leaf_q} WHERE {leaf_q}.{} = {mid_q}.{})",
+        qi(&star.mid_pk_col),
+        qi(&star.mid_status_col),
+        sql_str(&star.mid_void_val),
+        qi(&star.leaf_mid_fk_col),
+        qi(&star.mid_pk_col),
+    );
+    query_sqlite_relation(db, &sql).is_ok_and(|rel| !rel.rows.is_empty())
+}
+
 fn requires_voided_ledger_owner_read(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
+    db: &SqlxMultiDbBackend,
 ) -> bool {
     match &node.task_kind {
         BranchTaskKind::CommitDml {
@@ -908,8 +930,7 @@ fn requires_voided_ledger_owner_read(
             ..
         } => {
             node.transition.exiting.memory.cleared_ledger_owner.is_some()
-                || (world.star_schema().is_some()
-                    && node.transition.entering.db.cleanup_available())
+                || star_cleanup_available_in_db(world, db)
         }
         BranchTaskKind::CommitDml { .. }
         | BranchTaskKind::ReadSelect(_)

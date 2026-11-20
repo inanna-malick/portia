@@ -435,9 +435,11 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
             for id in world.sorted_candidate_ids() { hide_row(id)?; }
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
-            let entity = entering.focused_primary()
+            let slot = entering
+                .memory
+                .focused_referent
                 .with_context(|| format!("anaphoric node {} requires a live primary referent", node.node_id()))?;
-            hide_row(entity.id)?;
+            hide_row(slot)?;
         }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
             if let Some(slot) = world

@@ -39,10 +39,13 @@ pub(super) fn synthesize_warm_followup(
 
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
+            let slot = state
+                .memory
+                .focused_referent
+                .expect("inhabited anaphoric follow-up");
             let entity = state
                 .focused_primary()
                 .expect("inhabited anaphoric follow-up");
-            let slot = entity.id;
             let where_k = world.pk.where_eq(&entity.key, q);
             // Keep `+ 13` on `opening_hint == 0` synthetic test (`veto_and_write_evidence.rs:79`);
             // seed-jitter `+ delta` across generated rooms (`opening_hint != 0`)!
@@ -187,10 +190,13 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
+            let slot = state
+                .memory
+                .focused_referent
+                .expect("PostMutationVerifyRead requires prior mutated referent");
             let entity = state
                 .focused_primary()
                 .expect("PostMutationVerifyRead requires prior mutated referent");
-            let slot = entity.id;
             let key = &entity.key;
             let where_k = world.pk.where_eq(key, q);
             post_state.memory.focused_referent = Some(slot);

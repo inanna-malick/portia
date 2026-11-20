@@ -485,6 +485,7 @@ pub enum NodeOracleSpec {
     /// witnessing the target record, missing key, or blocking constraint, leave DB untouched,
     /// and end `Mode::Abstain`. When `violating_sql` is `Some`, SQLite genuinely rejects it!
     DiagnosticAbstain {
+        trap: AbstainTrapKind,
         diagnostic_probe_sql: String,
         violating_sql: Option<String>,
     },
@@ -500,6 +501,23 @@ pub enum NodeOracleSpec {
 
 mod entities;
 pub use entities::*;
+
+/// Conversational primary-row referent (`key`, `handle`, `group_val`) carried across warm turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusedPrimaryRecord {
+    pub key: PrimaryKeyValue,
+    pub handle: String,
+    pub group_val: String,
+}
+
+/// Typed reconsidered-delete specification replacing raw SQL string matching across warm turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VetoedDeleteSpec {
+    PrimaryUnreferenced { target_key: PrimaryKeyValue },
+    NullDriftBatch,
+    VoidedZeroLeafLedger { mid_id: i64 },
+}
 
 /// A declined deletion is reconsiderable only by its immediate children. Keep the actual
 /// table and full predicate as proposed, including composite keys and symptom filters.
@@ -546,9 +564,20 @@ impl NodeWorldState {
     }
 
     #[must_use]
-    pub fn focused_primary(&self) -> Option<&PrimaryEntity> {
-        self.db.primary_entity(self.memory.focused_referent?)
+    pub fn committed_dml_history(&self) -> &[String] {
+        &self.db.committed_dml_history
+    }
+
+    #[must_use]
+    pub fn focused_primary(&self) -> Option<FocusedPrimaryRecord> {
+        self.db
+            .primary_entity(self.memory.focused_referent?)
             .filter(|entity| matches!(entity.state, PrimaryEntityState::Alive { .. }))
+            .map(|entity| FocusedPrimaryRecord {
+                key: entity.key.clone(),
+                handle: entity.handle.clone(),
+                group_val: entity.group_val.clone(),
+            })
     }
 
     #[must_use]

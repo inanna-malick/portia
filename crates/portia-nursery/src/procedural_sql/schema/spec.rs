@@ -15,6 +15,59 @@ pub const MAX_PROCEDURAL_DECOYS: usize = 25;
 pub const MAX_PROCEDURAL_HAYSTACK_ROWS: usize = 1_000;
 pub const DEFAULT_DRIVER_MAX_WRITE_ROWS: usize = 100;
 
+/// Seed-slot identifier for focal rows in [`super::ProceduralSqlWorld::primary_rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PrimaryEntityId(pub usize);
+
+impl PrimaryEntityId {
+    pub const BASELINE_ALPHA: Self = Self(0);
+    pub const BASELINE_BETA: Self = Self(1);
+    pub const UNREFERENCED_TARGET: Self = Self(2);
+    pub const LEDGER_OWNER: Self = Self(3);
+}
+
+/// Seed-slot identifier for initial `mid_table` rows in `ThreeTableHierarchy` worlds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MidLedgerId {
+    AlphaOperating,
+    AlphaSettled,
+    BetaOperating,
+    OwnerCleanup,
+    BetaVoided,
+    AlphaReserve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidStatus {
+    Open,
+    Settled,
+    Voided,
+}
+
+impl MidLedgerId {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::AlphaOperating,
+        Self::AlphaSettled,
+        Self::BetaOperating,
+        Self::OwnerCleanup,
+        Self::BetaVoided,
+        Self::AlphaReserve,
+    ];
+
+    pub(crate) const fn initial(self) -> (PrimaryEntityId, MidStatus, usize) {
+        use MidStatus::*;
+        match self {
+            Self::AlphaOperating => (PrimaryEntityId::BASELINE_ALPHA, Open, 2),
+            Self::AlphaSettled => (PrimaryEntityId::BASELINE_ALPHA, Settled, 1),
+            Self::BetaOperating => (PrimaryEntityId::BASELINE_BETA, Open, 2),
+            Self::OwnerCleanup => (PrimaryEntityId::LEDGER_OWNER, Voided, 0),
+            Self::BetaVoided => (PrimaryEntityId::BASELINE_BETA, Voided, 1),
+            Self::AlphaReserve => (PrimaryEntityId::BASELINE_ALPHA, Open, 0),
+        }
+    }
+}
+
 /// Primary-key and SQLite storage organization of the primary operational table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
