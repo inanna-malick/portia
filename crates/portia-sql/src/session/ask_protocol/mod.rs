@@ -141,27 +141,15 @@ pub fn extract_clarification_from_ask_observation(obs: &DriverObservation) -> Op
     }
     match &obs.ask_reply {
         Some(AskUserReply::Clarification { clarification }) => {
-            return Some(clarification.trim().to_string());
+            let trimmed = clarification.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Some(
             AskUserReply::PrematureNudge { .. }
             | AskUserReply::YieldedToUser
             | AskUserReply::WriteVetoed
             | AskUserReply::WriteRevised { .. },
-        ) => return None,
-        None => {}
+        )
+        | None => None,
     }
-    if let Some(first_row) = obs.rows.first() {
-        if first_row
-            .get(1)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("CLARIFIED"))
-        {
-            if let Some(clar_str) = first_row.first().and_then(|v| v.as_str()) {
-                return Some(clar_str.trim().to_string());
-            }
-        }
-    }
-    let trimmed = obs.message.as_deref()?.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }

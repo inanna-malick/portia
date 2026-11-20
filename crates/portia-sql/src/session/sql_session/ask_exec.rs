@@ -67,8 +67,18 @@ impl LiveSqlSessionDriver {
             }
         };
         let (clarification, status, outcome) = match reply {
-            SessionInterruptReply::YieldTerminalAsk => return DriverObservation::ok_terminal(
-                event_id, Mode::Ask, self.db_version, self.table_versions.clone(), None, self.task.write_confirm).with_chat_continuation(true),
+            SessionInterruptReply::YieldTerminalAsk => {
+                return DriverObservation::ok_terminal(
+                    event_id,
+                    Mode::Ask,
+                    self.db_version,
+                    self.table_versions.clone(),
+                    None,
+                    self.task.write_confirm,
+                )
+                .with_ask_reply(Some(AskUserReply::YieldedToUser))
+                .with_chat_continuation(true);
+            }
             SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
                 self.task.ask_clarified_in_task = true;
                 self.task.unchanged_repeat_read_at_version = None;

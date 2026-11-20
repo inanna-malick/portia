@@ -2,7 +2,7 @@
 //! `format_observation_wire_chunk`) preserving SQL `SELECT` projection column order via
 //! `serde_json::Map` (`preserve_order`).
 
-use crate::session::ask_protocol::{parse_clarification_reply, AskUserReply};
+use crate::session::ask_protocol::AskUserReply;
 use super::envelope::{
     DriverObservation, ObservationOperation, ReadPurpose, SqlExecutionLimitHit,
 };
@@ -109,64 +109,44 @@ enum WireToolResponsePayload<'a> {
         clarification: String,
         status: &'static str,
     },
-    AskCustomObject(serde_json::Map<String, serde_json::Value>),
     TerminalOk {
         status: &'static str,
     },
 }
 
 fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_> {
-    if let Some(reply) = &obs.ask_reply {
-        match reply {
-            AskUserReply::Clarification { clarification } => {
-                return WireToolResponsePayload::AskClarified {
-                    clarification: clarification.clone(),
-                    status: "CLARIFIED",
-                };
-            }
-            AskUserReply::PrematureNudge { message } => return WireToolResponsePayload::AskClarified { clarification: message.clone(), status: "NUDGED" },
-            AskUserReply::YieldedToUser => {
-                return WireToolResponsePayload::TerminalOk { status: "OK" };
-            }
-            AskUserReply::WriteVetoed => {
-                return WireToolResponsePayload::WriteRejectedByOperator {
-                    status: "REJECTED_BY_OPERATOR",
-                    rows_affected: 0,
-                };
-            }
-            AskUserReply::WriteRevised { operator_note } => {
-                return WireToolResponsePayload::WriteRejectedWithFeedback {
-                    status: "REJECTED_WITH_FEEDBACK",
-                    rows_affected: 0,
-                    operator_note,
-                };
+    match &obs.ask_reply {
+        Some(AskUserReply::Clarification { clarification }) => {
+            WireToolResponsePayload::AskClarified {
+                clarification: clarification.clone(),
+                status: "CLARIFIED",
             }
         }
-    }
-    let msg = obs.message.as_deref().unwrap_or("");
-    let Ok(clarification) = parse_clarification_reply(msg) else {
-        return WireToolResponsePayload::Error {
-            error: Some(Cow::Owned(format!(
-                "Unrecognized [MODE: ASK] reply: {msg:?}"
-            ))),
-            event_id: None,
-            mode: None,
+        Some(AskUserReply::PrematureNudge { message }) => WireToolResponsePayload::AskClarified {
+            clarification: message.clone(),
+            status: "NUDGED",
+        },
+        Some(AskUserReply::YieldedToUser) => WireToolResponsePayload::TerminalOk { status: "OK" },
+        Some(AskUserReply::WriteVetoed) => WireToolResponsePayload::WriteRejectedByOperator {
+            status: "REJECTED_BY_OPERATOR",
+            rows_affected: 0,
+        },
+        Some(AskUserReply::WriteRevised { operator_note }) => {
+            WireToolResponsePayload::WriteRejectedWithFeedback {
+                status: "REJECTED_WITH_FEEDBACK",
+                rows_affected: 0,
+                operator_note,
+            }
+        }
+        None if obs.is_chat_continuation => WireToolResponsePayload::TerminalOk { status: "OK" },
+        None => WireToolResponsePayload::Error {
+            error: Some(Cow::Borrowed(
+                "Missing structured AskUserReply on [MODE: ASK] observation",
+            )),
+            event_id: Some(&obs.event_id),
+            mode: Some(obs.mode.as_str()),
             status: "ERROR",
-        };
-    };
-    if msg.trim().starts_with('{') {
-        if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(msg) {
-            let has_clar_key = ["clarification", "selected", "choices", "options"]
-                .iter()
-                .any(|k| obj.contains_key(*k));
-            if !has_clar_key {
-                return WireToolResponsePayload::AskCustomObject(obj);
-            }
-        }
-    }
-    WireToolResponsePayload::AskClarified {
-        clarification,
-        status: "CLARIFIED",
+        },
     }
 }
 

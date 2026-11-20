@@ -171,4 +171,45 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
         "use USD"
     );
     assert!(parse_clarification_reply("   ").is_err());
+
+    // Outbound ParseOnceAtDoor: YieldTerminalAsk records AskUserReply::YieldedToUser,
+    // emits TerminalOk {"status":"OK"}, and never reparses `obs.message` when `ask_reply` is None:
+    let mut drv = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);",
+        5,
+    )
+    .unwrap();
+    let yield_obs = drv.execute_turn(Mode::Ask, "Hello! How can I help?", |_| {
+        Ok(portia_core::SessionInterruptReply::YieldTerminalAsk)
+    });
+    assert!(yield_obs.ok && yield_obs.is_chat_continuation);
+    assert_eq!(yield_obs.ask_reply, Some(AskUserReply::YieldedToUser));
+    assert!(!portia_runtime::EpisodeObservation::has_ask_reply(&yield_obs));
+    assert_eq!(extract_clarification_from_ask_observation(&yield_obs), None);
+    let yield_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&yield_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert!(yield_wire.contains(r#"{"status":"OK"}"#), "{yield_wire}");
+
+    let untyped_ask_obs = crate::session::observation::DriverObservation::ok_ask(
+        "obs-untyped",
+        0,
+        std::collections::BTreeMap::new(),
+        vec![],
+        vec![],
+        0,
+        Some(r#"{"selected":["101","102"]}"#.to_string()),
+        None,
+        WriteConfirmState::Ready,
+    );
+    assert_eq!(
+        extract_clarification_from_ask_observation(&untyped_ask_obs),
+        None
+    );
+    let untyped_wire = portia_runtime::EpisodeObservation::format_wire_chunk(&untyped_ask_obs)
+        .unwrap()
+        .as_str()
+        .to_string();
+    assert!(untyped_wire.contains(r#""status":"ERROR""#), "{untyped_wire}");
 }

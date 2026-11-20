@@ -329,11 +329,35 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     let mut m_seal = EpisodeMachine::new("Check 101.", cfg.clone());
     assert!(matches!(m_seal.poll_step(&mut drv_seal, &mut w_seal).unwrap(), EpisodeYield::Finished { .. }));
 
-    // 2. Repeated rolled-back Write at unchanged db_version (after DataObserved) trips TurnCycleDetector:
+    // 2a. With `audit_log` still unprobed (`probe_available() == true`), a rolled-back `INSERT`
+    //     seals `Mode::Write` at H=0 until a remaining table (`DESCRIBE audit_log;`) is probed:
+    let tmp_partial = tempfile::NamedTempFile::new().unwrap();
+    let mut drv_partial = make_seeded_driver(tmp_partial.path());
+    drv_partial.set_yolo(true);
+    assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!()).ok);
+    assert!(drv_partial.execute_turn(Mode::Read, "SELECT account_id FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);
+    let partial_ins = drv_partial.execute_turn(
+        Mode::Write,
+        "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');",
+        |_| unreachable!(),
+    );
+    assert!(!partial_ins.ok);
+    assert!(
+        !drv_partial.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "rolled-back INSERT with unprobed sibling table must seal Mode::Write"
+    );
+    assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE audit_log;", |_| unreachable!()).ok);
+    assert!(
+        drv_partial.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "probing a new table must unseal Mode::Write"
+    );
+
+    // 2b. Repeated rolled-back Write at unchanged db_version (once catalog is fully probed) trips TurnCycleDetector:
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let mut drv = make_seeded_driver(tmp.path());
     let mut w = QueueWorker::new();
-    w.enqueue_turn(Mode::Probe, "Probe.", "DESCRIBE accounts;", false);
+    w.enqueue_turn(Mode::Probe, "Probe accounts.", "DESCRIBE accounts;", false);
+    w.enqueue_turn(Mode::Probe, "Probe audit_log.", "DESCRIBE audit_log;", false);
     w.enqueue_turn(Mode::Read, "Read 101.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
     w.enqueue_turn(Mode::Write, "Dup PK 1.", "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');", false);
     w.enqueue_turn(Mode::Write, "Dup PK 2.", "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');", false);

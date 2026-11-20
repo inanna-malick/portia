@@ -93,6 +93,7 @@ impl LiveSqlSessionDriver {
                 SessionInterruptReply::ApproveWrite => {}
                 SessionInterruptReply::VetoWrite => {
                     self.task.record_operator_veto();
+                    self.task.unchanged_repeat_read_at_version = None;
                     return DriverObservation::ok_write_vetoed(
                         event_id,
                         self.db_version,
@@ -122,6 +123,7 @@ impl LiveSqlSessionDriver {
             }
         }
 
+        let pre_db_version = self.db_version;
         let pre_epoch = self.sqlite_epoch_fingerprint();
         let max_write_rows = self.max_write_rows();
         let write_res = {
@@ -137,7 +139,6 @@ impl LiveSqlSessionDriver {
         };
         let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
         self.task.ask_nudged_since_last_db_step = false;
-        self.task.unchanged_repeat_read_at_version = None;
 
         match write_res {
             Ok(outcome) => {
@@ -149,6 +150,8 @@ impl LiveSqlSessionDriver {
                     dialect == SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
                 });
                 let target_tbl_name = self.dialect_table_name(&target_ref.table);
+                let committed =
+                    affected > 0 || (pre_epoch.is_none() && !outcome.mutated_tables.is_empty());
                 if affected > 0 {
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
@@ -201,6 +204,9 @@ impl LiveSqlSessionDriver {
                             + 1;
                         self.table_versions.insert(target_tbl_name, next_ver);
                     }
+                }
+                if committed || self.db_version != pre_db_version {
+                    self.task.unchanged_repeat_read_at_version = None;
                 }
                 DriverObservation::ok_write(
                     event_id,

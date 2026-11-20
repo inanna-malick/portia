@@ -241,6 +241,7 @@ struct CompiledReadRelationSpec {
     untyped_any: bool,
     has_self_fk: bool,
     unscoped_wildcard_seen: bool,
+    allowed_single: bool,
 }
 
 fn extract_unscoped_wildcard_read_table(sql: &str, dialect: SqlDialectKind) -> Option<TableName> {
@@ -338,6 +339,12 @@ pub(super) struct QualifiedColumnRules {
     pub has_qual_any: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EpochReadScope<'a> {
+    pub executed_reads: &'a [String],
+    pub required_unread_tables: Option<&'a BTreeSet<TableName>>,
+}
+
 /// Emit exact `TBL_i "." col` rules (`qual_num_col`, `qual_non_num_col`, `qual_any_col`) and, when
 /// `emit_full_select_scoping` is `true`, emit `select_core` over single-table vs. multi-join branches.
 pub(super) fn emit_select_scoping_rules(
@@ -347,8 +354,10 @@ pub(super) fn emit_select_scoping_rules(
     partition: &SelectExprColumnPartition,
     dialect: SqlDialectKind,
     emit_full_select_scoping: bool,
-    executed_epoch_reads: &[String],
+    epoch_scope: EpochReadScope<'_>,
 ) -> QualifiedColumnRules {
+    let executed_epoch_reads = epoch_scope.executed_reads;
+    let required_unread_tables = epoch_scope.required_unread_tables;
     let unscoped_wildcard_tables = if emit_full_select_scoping && !executed_epoch_reads.is_empty() {
         collect_unscoped_wildcard_read_tables(executed_epoch_reads, dialect)
     } else {
@@ -372,6 +381,7 @@ pub(super) fn emit_select_scoping_rules(
 
         let self_tbl_key = TableName::for_dialect(&sc.table_name, dialect);
         let unscoped_wildcard_seen = unscoped_wildcard_tables.contains(&self_tbl_key);
+        let allowed_single = required_unread_tables.is_none_or(|u| u.contains(&self_tbl_key));
         let has_self_fk = sc
             .foreign_keys
             .iter()
@@ -393,6 +403,7 @@ pub(super) fn emit_select_scoping_rules(
                 untyped_any: true,
                 has_self_fk,
                 unscoped_wildcard_seen,
+                allowed_single,
             });
             continue;
         }
@@ -453,6 +464,7 @@ pub(super) fn emit_select_scoping_rules(
             untyped_any: false,
             has_self_fk,
             unscoped_wildcard_seen,
+            allowed_single,
         });
     }
 
@@ -476,7 +488,9 @@ pub(super) fn emit_select_scoping_rules(
 
     if !emit_full_select_scoping || rel_specs.is_empty() {
         out.push_str(concat!(
-            "select_stmt\t: select_core ( compound_operator select_core ){0,1} ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?\n",
+            "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
+            "select_stmt\t: select_core ( ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail? | compound_tail )\n",
             "select_core\t: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( \",\" result_column )* K_FROM join_clause ( K_WHERE sc_expr )? ( K_GROUP K_BY sc_proj_expr ( \",\" sc_proj_expr )* ( K_HAVING having_expr )? )?\n",
         ));
         return QualifiedColumnRules {
@@ -509,7 +523,9 @@ pub(super) fn emit_select_scoping_rules(
 
     if n_rels == 1 && !any_self_fk {
         out.push_str(concat!(
-            "select_stmt\t: select_core ( compound_operator select_core ){0,1} ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?\n",
+            "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
+            "select_stmt\t: select_core ( ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail? | compound_tail )\n",
             "select_core\t: select_single_core\n",
         ));
         emit_single_rel_core(out, rel_specs[0].unscoped_wildcard_seen);
@@ -536,7 +552,7 @@ pub(super) fn emit_select_scoping_rules(
     if use_per_table_single_order && has_join_using {
         out.push_str(concat!(
             "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-            "compound_tail\t: compound_operator select_core ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
             "select_stmt\t: select_join_multi ( ( K_ORDER K_BY jn_ordering_term ( \",\" jn_ordering_term )* )? limit_tail? | compound_tail )\n",
             "            | select_join_using_ordered\n",
             "            | select_single_ordered\n",
@@ -545,7 +561,7 @@ pub(super) fn emit_select_scoping_rules(
     } else if use_per_table_single_order {
         out.push_str(concat!(
             "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-            "compound_tail\t: compound_operator select_core ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
             "select_stmt\t: select_join_multi ( ( K_ORDER K_BY jn_ordering_term ( \",\" jn_ordering_term )* )? limit_tail? | compound_tail )\n",
             "            | select_single_ordered\n",
             "select_core\t: select_single_core | select_join_multi\n",
@@ -553,7 +569,7 @@ pub(super) fn emit_select_scoping_rules(
     } else {
         out.push_str(concat!(
             "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
-            "compound_tail\t: compound_operator select_core ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
             "select_stmt\t: select_join_multi ( ( K_ORDER K_BY jn_ordering_term ( \",\" jn_ordering_term )* )? limit_tail? | compound_tail )\n",
             "            | select_single_core ( ( K_ORDER K_BY ordering_term ( \",\" ordering_term )* )? limit_tail? | compound_tail )\n",
             "select_core\t: select_single_core | select_join_multi\n",
@@ -563,14 +579,28 @@ pub(super) fn emit_select_scoping_rules(
         out.push_str(&using_rules_buf);
     }
 
+    let mut allowed_indices: Vec<usize> = (0..n_rels)
+        .filter(|&i| rel_specs[i].allowed_single)
+        .collect();
+    if allowed_indices.is_empty() {
+        allowed_indices.extend(0..n_rels);
+    }
+
     if n_rels == 1 {
         emit_single_rel_core(out, rel_specs[0].unscoped_wildcard_seen);
     } else if n_rels <= MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS {
-        let branches: Vec<String> = (0..n_rels).map(|i| format!("select_single_t{i}")).collect();
-        let ord_branches: Vec<String> = (0..n_rels).map(|i| format!("select_single_ord_t{i}")).collect();
+        let branches: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("select_single_t{i}"))
+            .collect();
+        let ord_branches: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("select_single_ord_t{i}"))
+            .collect();
         let _ = writeln!(out, "select_single_core\t: {}", branches.join(" | "));
         let _ = writeln!(out, "select_single_ordered\t: {}", ord_branches.join(" | "));
-        for (i, rspec) in rel_specs.iter().enumerate() {
+        for &i in &allowed_indices {
+            let rspec = &rel_specs[i];
             let p = format!("s{i}_");
             let p_sc = format!("s{i}_sc_");
             let typing = rspec.scoped_typing();
@@ -615,10 +645,14 @@ pub(super) fn emit_select_scoping_rules(
                 );
             }
         }
-    } else if rel_specs.iter().any(|r| r.unscoped_wildcard_seen) {
-        let tails: Vec<String> = (0..n_rels).map(|i| format!("single_tail_t{i}")).collect();
-        let wild_tails: Vec<String> = (0..n_rels)
-            .map(|i| {
+    } else if allowed_indices.iter().any(|&i| rel_specs[i].unscoped_wildcard_seen) {
+        let tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("single_tail_t{i}"))
+            .collect();
+        let wild_tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|&i| {
                 if rel_specs[i].unscoped_wildcard_seen {
                     format!("single_wild_tail_t{i}")
                 } else {
@@ -638,7 +672,8 @@ pub(super) fn emit_select_scoping_rules(
             tails = tails.join(" | "),
             wild_tails = wild_tails.join(" | "),
         );
-        for (i, rspec) in rel_specs.iter().enumerate() {
+        for &i in &allowed_indices {
+            let rspec = &rel_specs[i];
             let p = format!("s{i}_");
             let p_sc = format!("s{i}_sc_");
             let typing = rspec.scoped_typing();
@@ -668,13 +703,17 @@ pub(super) fn emit_select_scoping_rules(
             }
         }
     } else {
-        let tails: Vec<String> = (0..n_rels).map(|i| format!("single_tail_t{i}")).collect();
+        let tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("single_tail_t{i}"))
+            .collect();
         let _ = writeln!(
             out,
             "select_single_core\t: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( \",\" result_column )* K_FROM ( {} )",
             tails.join(" | ")
         );
-        for (i, rspec) in rel_specs.iter().enumerate() {
+        for &i in &allowed_indices {
+            let rspec = &rel_specs[i];
             let p = format!("s{i}_");
             let p_sc = format!("s{i}_sc_");
             let typing = rspec.scoped_typing();
@@ -1028,13 +1067,66 @@ fn emit_homonym_qualified_join_rules(
     emit_scoped_expr_family(out, "jn_sc_", &join_typing, true, false);
 
     let mut join_clause_branches = Vec::new();
+    let require_unread_in_join =
+        rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
+    let unread_join_terms = if require_unread_in_join && multi_table_available {
+        let unread_names: Vec<&str> = rel_specs
+            .iter()
+            .filter(|r| r.allowed_single)
+            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
+            .collect();
+        let read_names: Vec<&str> = rel_specs
+            .iter()
+            .filter(|r| !r.allowed_single)
+            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
+            .collect();
+        compile_schema_ident_terminal(unread_names, "UNREAD_JOIN_TBL_IDENT", dialect).map(|u_def| {
+            terminal_defs.push(u_def);
+            let r_term = compile_schema_ident_terminal(read_names, "READ_JOIN_TBL_IDENT", dialect)
+                .map(|r_def| {
+                    terminal_defs.push(r_def);
+                    "READ_JOIN_TBL_IDENT"
+                });
+            ("UNREAD_JOIN_TBL_IDENT", r_term)
+        })
+    } else {
+        None
+    };
+
     if multi_table_available {
-        join_clause_branches
-            .push("table_or_subquery ( join_operator table_or_subquery jn_join_constraint )+".to_string());
+        if let Some((u_term, r_term_opt)) = unread_join_terms {
+            join_clause_branches.push(format!(
+                "{u_term} ( join_operator table_or_subquery jn_join_constraint )+"
+            ));
+            if let Some(r_term) = r_term_opt {
+                join_clause_branches.push(format!(
+                    "{r_term} ( join_operator {r_term} jn_join_constraint )* join_operator {u_term} jn_join_constraint ( join_operator table_or_subquery jn_join_constraint )*"
+                ));
+            }
+        } else {
+            join_clause_branches.push(
+                "table_or_subquery ( join_operator table_or_subquery jn_join_constraint )+"
+                    .to_string(),
+            );
+        }
     }
     for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
         let tbl = &rspec.tbl_term_name;
-        if multi_table_available {
+        if let Some((u_term, r_term_opt)) = unread_join_terms {
+            if rspec.allowed_single {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint ( join_operator table_or_subquery jn_join_constraint )*"
+                ));
+            } else if let Some(r_term) = r_term_opt {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint ( join_operator {r_term} jn_join_constraint )* join_operator {u_term} jn_join_constraint ( join_operator table_or_subquery jn_join_constraint )*"
+                ));
+            } else {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint join_operator {u_term} jn_join_constraint ( join_operator table_or_subquery jn_join_constraint )*"
+                ));
+            }
+        } else if multi_table_available {
             join_clause_branches.push(format!(
                 "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint ( join_operator table_or_subquery jn_join_constraint )*"
             ));

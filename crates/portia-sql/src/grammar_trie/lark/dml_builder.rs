@@ -13,7 +13,9 @@ use super::keywords_and_idents::{
 use super::numeric_exprs::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
 };
-use super::select_scoping::{emit_scoped_expr_family, emit_select_scoping_rules, ScopedColumnTyping};
+use super::select_scoping::{
+    emit_scoped_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
+};
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use crate::TableName;
@@ -466,6 +468,7 @@ pub(super) fn assemble_specialized_portable_lark(
     mode: Mode,
     dialect: SqlDialectKind,
     executed_epoch_reads: &[String],
+    required_unread_tables: Option<&BTreeSet<TableName>>,
 ) -> GrammarCartridgeSpec {
     let Some(table_term_def) = compile_schema_ident_terminal(
         schemas.iter().map(|sc| sc.table_name.as_str()),
@@ -524,7 +527,10 @@ pub(super) fn assemble_specialized_portable_lark(
         &partition,
         dialect,
         emit_full_select,
-        executed_epoch_reads,
+        EpochReadScope {
+            executed_reads: executed_epoch_reads,
+            required_unread_tables,
+        },
     );
     emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition, &qual_rules);
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));

@@ -134,15 +134,63 @@ impl EpistemicSqlGrammarCartridge<'_> {
         }
     }
 
+    /// Probed relations not yet referenced by any query in `executed_epoch_reads` at the active
+    /// `db_version`. Returns an empty set when `executed_epoch_reads` is empty so pure
+    /// `EpistemicPhaseState` callers without SQL history treat `unchanged_repeat_read_exhausted`
+    /// as zero remaining unread probed tables.
+    #[must_use]
+    pub fn unread_probed_tables_after_epoch_reads(&self) -> BTreeSet<crate::TableName> {
+        if self.executed_epoch_reads.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut epoch_read_tables = BTreeSet::new();
+        for sql in self.executed_epoch_reads {
+            if let Ok(crate::bound_sql::BoundSqlStatement::Read(q)) =
+                crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None)
+            {
+                for tbl in q.referenced_table_strings(self.dialect) {
+                    epoch_read_tables.insert(crate::TableName::for_dialect(tbl, self.dialect));
+                }
+            }
+        }
+        self.probed_table_set()
+            .into_iter()
+            .filter(|t| !epoch_read_tables.contains(t))
+            .collect()
+    }
+
+    /// True iff `Mode::Write` is sealed because catalog discovery is still incomplete
+    /// (`probe_available()`) and the active epoch recorded a rolled-back `INSERT`/`DELETE`
+    /// (or any rolled-back write after `unchanged_repeat_read_exhausted`) with no new table
+    /// probed since the rollback. Preserves single-read `UPDATE` `CHECK` self-repair (`R8c`)
+    /// even when distractor/child tables remain unprobed.
+    #[must_use]
+    pub fn has_unprobed_rollback_seal(&self) -> bool {
+        if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
+            return false;
+        }
+        if self.phase.unchanged_repeat_read_exhausted {
+            return true;
+        }
+        self.rejected_epoch_writes.iter().any(|sql| {
+            matches!(
+                crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None),
+                Ok(crate::bound_sql::BoundSqlStatement::Write(w))
+                    if matches!(w.op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
+            )
+        })
+    }
+
     /// `Mode::Read` requires at least one probed relation and seals once an identical
-    /// non-verification `SELECT` was just re-observed unchanged at the current `db_version` —
-    /// provided at least one sibling mode is legal.
+    /// non-verification `SELECT` was just re-observed unchanged at the current `db_version`
+    /// with zero unread probed relations — provided at least one sibling mode is legal.
     #[must_use]
     pub fn read_legal(&self) -> bool {
         if self.probed_schemas().is_empty() {
             return false;
         }
         if self.phase.unchanged_repeat_read_exhausted
+            && self.unread_probed_tables_after_epoch_reads().is_empty()
             && (self.probe_available()
                 || self.write_legal()
                 || self.result_legal()
@@ -156,7 +204,8 @@ impl EpistemicSqlGrammarCartridge<'_> {
 
     /// `Mode::Write` requires a writable session, at least one probed writable base table,
     /// `WriteConfirmState::Ready`, no unverified committed write awaiting a `Mode::Read` check,
-    /// and no blind pre-`DataObserved` rollback (`UnresolvedRollback` before any `Read` succeeded).
+    /// no blind pre-`DataObserved` rollback (`UnresolvedRollback` before any `Read` succeeded),
+    /// and no unprobed-catalog `INSERT`/`DELETE` (or repeat-read-exhausted) rollback latch.
     #[must_use]
     pub fn write_legal(&self) -> bool {
         !self.mutability.is_read_only()
@@ -166,6 +215,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 .any(|schema| schema.relation_kind == portia_core::RelationKind::BaseTable)
             && !self.phase.write_confirm.is_vetoed()
             && !self.phase.unverified_committed_write
+            && !self.has_unprobed_rollback_seal()
             && (self.phase.pending_write != PendingWriteObligation::UnresolvedRollback
                 || matches!(self.phase.discovery, DiscoveryPhase::DataObserved))
     }
