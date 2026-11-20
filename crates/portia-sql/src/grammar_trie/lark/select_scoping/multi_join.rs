@@ -1,0 +1,389 @@
+//! Cross-table homonym-qualified `JOIN` column scoping (`JOIN_UNIQ_*`, closed `self_a`/`self_b`
+//! self-FK joins, `UNREAD_JOIN_TBL_IDENT` repeat-read exhaustion joins, and multi-join dispatch).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use portia_core::TableSchema;
+
+use crate::backend::SqlDialectKind;
+use crate::TableName;
+
+use super::super::keywords_and_idents::compile_schema_ident_terminal;
+use super::super::numeric_exprs::{
+    column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
+};
+use super::expr_family::{
+    agg_value_nonterminal, emit_agg_expr_rules_dual, emit_scoped_expr_family,
+};
+use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select};
+use super::using_pairs::emit_shared_using_pair_rules;
+use super::{
+    CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules, ScopedColumnTyping,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_homonym_qualified_join_rules(
+    out: &mut String,
+    terminal_defs: &mut Vec<String>,
+    dedup_schemas: &[&TableSchema],
+    rel_specs: &[CompiledReadRelationSpec],
+    partition: &SelectExprColumnPartition,
+    dialect: SqlDialectKind,
+    qual_rules: &QualifiedColumnRules,
+    multi_using_clause: Option<&str>,
+    discovered_pairs: &[DiscoveredUsingPair],
+) {
+    let multi_table_available = rel_specs.len() >= 2;
+    let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
+
+    let allow_unqualified_unique =
+        multi_table_available && dedup_schemas.iter().all(|sc| !sc.columns.is_empty());
+
+    let mut key_table_count: BTreeMap<String, usize> = BTreeMap::new();
+    if allow_unqualified_unique {
+        for sc in dedup_schemas {
+            let self_tbl_key = TableName::for_dialect(&sc.table_name, dialect);
+            let weight = if sc
+                .foreign_keys
+                .iter()
+                .any(|fk| TableName::for_dialect(&fk.parent_table, dialect) == self_tbl_key)
+            {
+                2
+            } else {
+                1
+            };
+            let mut seen_in_table = BTreeSet::new();
+            for col in &sc.columns {
+                let trimmed = col.name.trim();
+                if !trimmed.is_empty() {
+                    let key = column_homonym_key(trimmed, dialect);
+                    if seen_in_table.insert(key.clone()) {
+                        *key_table_count.entry(key).or_insert(0) += weight;
+                    }
+                }
+            }
+        }
+    }
+
+    let cross_sets = partition_columns_by_homonym(
+        dedup_schemas.iter().flat_map(|sc| sc.columns.iter()),
+        dialect,
+    );
+
+    let uniq_num_term = if allow_unqualified_unique {
+        let uniq_nums = cross_sets.strictly_numeric.iter().copied().filter(|c| {
+            key_table_count
+                .get(&column_homonym_key(c, dialect))
+                .copied()
+                == Some(1)
+        });
+        compile_schema_ident_terminal(uniq_nums, "JOIN_UNIQ_NUM_COL_IDENT", dialect).map(|def| {
+            terminal_defs.push(def);
+            "JOIN_UNIQ_NUM_COL_IDENT"
+        })
+    } else {
+        None
+    };
+
+    let uniq_non_num_term = if allow_unqualified_unique {
+        let uniq_non_nums = cross_sets
+            .strictly_non_numeric
+            .iter()
+            .copied()
+            .chain(cross_sets.homonym_mixed.iter().copied())
+            .filter(|c| {
+                key_table_count
+                    .get(&column_homonym_key(c, dialect))
+                    .copied()
+                    == Some(1)
+            });
+        compile_schema_ident_terminal(uniq_non_nums, "JOIN_UNIQ_NON_NUM_COL_IDENT", dialect).map(
+            |def| {
+                terminal_defs.push(def);
+                "JOIN_UNIQ_NON_NUM_COL_IDENT"
+            },
+        )
+    } else {
+        None
+    };
+
+    let uniq_bool_term = if allow_unqualified_unique {
+        let uniq_bools = cross_sets.strictly_boolean.iter().copied().filter(|c| {
+            key_table_count
+                .get(&column_homonym_key(c, dialect))
+                .copied()
+                == Some(1)
+        });
+        compile_schema_ident_terminal(uniq_bools, "JOIN_UNIQ_BOOL_COL_IDENT", dialect).map(|def| {
+            terminal_defs.push(def);
+            "JOIN_UNIQ_BOOL_COL_IDENT"
+        })
+    } else {
+        None
+    };
+
+    let (self_a_lit, self_b_lit) = match dialect {
+        SqlDialectKind::Sqlite | SqlDialectKind::Postgres => ("\"self_a\"i", "\"self_b\"i"),
+        SqlDialectKind::MySql => ("\"self_a\"", "\"self_b\""),
+    };
+    let self_prefix = format!("( {self_a_lit} \".\" | {self_b_lit} \".\" )");
+
+    let mut self_num_parts = Vec::new();
+    let mut self_non_num_parts = Vec::new();
+    let mut self_bool_parts = Vec::new();
+    let mut self_any_parts = Vec::new();
+    for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
+        if let Some(ref nt) = rspec.num_term_name {
+            self_num_parts.push(format!("{self_prefix} {nt}"));
+        }
+        if let Some(ref bt) = rspec.bool_term_name {
+            self_bool_parts.push(format!("{self_prefix} {bt}"));
+        }
+        if rspec.untyped_any {
+            self_non_num_parts.push(format!("{self_prefix} any_name"));
+            self_any_parts.push(format!("{self_prefix} any_name"));
+        } else {
+            if let Some(ref nnt) = rspec.non_num_term_name {
+                self_non_num_parts.push(format!("{self_prefix} {nnt}"));
+            }
+            let mut any_t = Vec::with_capacity(3);
+            if let Some(ref nt) = rspec.num_term_name {
+                any_t.push(nt.as_str());
+            }
+            if let Some(ref nnt) = rspec.non_num_term_name {
+                any_t.push(nnt.as_str());
+            }
+            if let Some(ref bt) = rspec.bool_term_name {
+                any_t.push(bt.as_str());
+            }
+            match any_t.as_slice() {
+                [] => self_any_parts.push(format!("{self_prefix} any_name")),
+                [single] => self_any_parts.push(format!("{self_prefix} {single}")),
+                many => self_any_parts.push(format!("{self_prefix} ( {} )", many.join(" | "))),
+            }
+        }
+    }
+
+    let join_typing = match partition {
+        SelectExprColumnPartition::AllUntyped => {
+            let mut parts = Vec::new();
+            if multi_table_available && qual_rules.has_qual_any {
+                parts.push("qual_any_col".to_string());
+            }
+            parts.extend(self_any_parts);
+            if let Some(u_nn) = uniq_non_num_term {
+                parts.push(u_nn.to_string());
+            } else if multi_table_available && dedup_schemas.iter().any(|sc| sc.columns.is_empty())
+            {
+                parts.push("non_num_column_name".to_string());
+            }
+            ScopedColumnTyping {
+                num_col_ref_rhs: None,
+                non_num_col_ref_rhs: Some(parts.join(" | ")),
+                bool_col_ref_rhs: None,
+            }
+        }
+        SelectExprColumnPartition::Typed { .. } => {
+            let mut num_parts = Vec::new();
+            if multi_table_available && qual_rules.has_qual_num {
+                num_parts.push("qual_num_col".to_string());
+            }
+            num_parts.extend(self_num_parts);
+            if let Some(u_n) = uniq_num_term {
+                num_parts.push(u_n.to_string());
+            }
+
+            let mut non_num_parts = Vec::new();
+            if multi_table_available && qual_rules.has_qual_non_num {
+                non_num_parts.push("qual_non_num_col".to_string());
+            }
+            non_num_parts.extend(self_non_num_parts);
+            if let Some(u_nn) = uniq_non_num_term {
+                non_num_parts.push(u_nn.to_string());
+            }
+
+            let mut bool_parts = Vec::new();
+            if multi_table_available && qual_rules.has_qual_bool {
+                bool_parts.push("qual_bool_col".to_string());
+            }
+            bool_parts.extend(self_bool_parts);
+            if let Some(u_b) = uniq_bool_term {
+                bool_parts.push(u_b.to_string());
+            }
+
+            if num_parts.is_empty() && non_num_parts.is_empty() && bool_parts.is_empty() {
+                ScopedColumnTyping {
+                    num_col_ref_rhs: None,
+                    non_num_col_ref_rhs: Some(format!("{self_prefix} any_name")),
+                    bool_col_ref_rhs: None,
+                }
+            } else {
+                ScopedColumnTyping {
+                    num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
+                    non_num_col_ref_rhs: (!non_num_parts.is_empty())
+                        .then(|| non_num_parts.join(" | ")),
+                    bool_col_ref_rhs: (!bool_parts.is_empty()).then(|| bool_parts.join(" | ")),
+                }
+            }
+        }
+    };
+
+    emit_scoped_expr_family(out, "jn_", &join_typing, true, true);
+    emit_scoped_expr_family(out, "jn_sc_", &join_typing, true, false);
+    let jn_agg_val_nt = agg_value_nonterminal("jn_", "jn_sc_", &join_typing);
+    let _ = writeln!(out, "jn_agg_val_in\t: {jn_agg_val_nt}");
+    emit_agg_expr_rules_dual(out, "jn_", "jn_sc_expr", "jn_agg_val_in");
+
+    let _ = writeln!(
+        out,
+        concat!(
+            "jn_hop\t: join_operator table_or_subquery jn_join_constraint\n",
+            "jn_hop_opt2\t: ( jn_hop ( jn_hop )? )?\n",
+            "jn_hop_1to3\t: jn_hop jn_hop_opt2"
+        )
+    );
+
+    let mut join_clause_branches = Vec::new();
+    let require_unread_in_join =
+        rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
+    let unread_join_terms = if require_unread_in_join && multi_table_available {
+        let unread_names: Vec<&str> = rel_specs
+            .iter()
+            .filter(|r| r.allowed_single)
+            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
+            .collect();
+        let read_names: Vec<&str> = rel_specs
+            .iter()
+            .filter(|r| !r.allowed_single)
+            .map(|r| dedup_schemas[r.schema_idx].table_name.as_str())
+            .collect();
+        compile_schema_ident_terminal(unread_names, "UNREAD_JOIN_TBL_IDENT", dialect).map(|u_def| {
+            terminal_defs.push(u_def);
+            let r_term = compile_schema_ident_terminal(read_names, "READ_JOIN_TBL_IDENT", dialect)
+                .map(|r_def| {
+                    terminal_defs.push(r_def);
+                    "READ_JOIN_TBL_IDENT"
+                });
+            ("UNREAD_JOIN_TBL_IDENT", r_term)
+        })
+    } else {
+        None
+    };
+
+    if multi_table_available {
+        if let Some((u_term, r_term_opt)) = unread_join_terms {
+            join_clause_branches.push(format!("{u_term} jn_hop_1to3"));
+            if let Some(r_term) = r_term_opt {
+                let _ = writeln!(
+                    out,
+                    "jn_rhop_opt2\t: ( join_operator {r_term} jn_join_constraint ( join_operator {r_term} jn_join_constraint )? )?"
+                );
+                join_clause_branches.push(format!(
+                    "{r_term} jn_rhop_opt2 join_operator {u_term} jn_join_constraint jn_hop_opt2"
+                ));
+            }
+        } else {
+            join_clause_branches.push("table_or_subquery jn_hop_1to3".to_string());
+        }
+    }
+    for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
+        let tbl = &rspec.tbl_term_name;
+        if let Some((u_term, r_term_opt)) = unread_join_terms {
+            if rspec.allowed_single {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_hop_opt2"
+                ));
+            } else if r_term_opt.is_some() {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_rhop_opt2 join_operator {u_term} jn_join_constraint jn_hop_opt2"
+                ));
+            } else {
+                join_clause_branches.push(format!(
+                    "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint join_operator {u_term} jn_join_constraint jn_hop_opt2"
+                ));
+            }
+        } else if multi_table_available {
+            join_clause_branches.push(format!(
+                "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint jn_hop_opt2"
+            ));
+        } else {
+            join_clause_branches.push(format!(
+                "{tbl} K_AS {self_a_lit} join_operator {tbl} K_AS {self_b_lit} jn_join_constraint"
+            ));
+        }
+    }
+
+    let wildcard_qual = match (multi_table_available, any_self_fk) {
+        (true, true) => format!("( table_name | {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
+        (true, false) => "table_name \".\" \"*\"".to_string(),
+        (false, true) => format!("( {self_a_lit} | {self_b_lit} ) \".\" \"*\""),
+        (false, false) => "table_name \".\" \"*\"".to_string(),
+    };
+
+    let jn_constraint_rhs = match multi_using_clause {
+        Some(u_clause) => format!("K_ON jn_sc_expr | {u_clause}"),
+        None => "K_ON jn_sc_expr".to_string(),
+    };
+
+    let _ = writeln!(
+        out,
+        concat!(
+            "join_multi_clause\t: {join_branches}\n",
+            "jn_join_constraint\t: {jn_constraint}\n",
+            "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_proj_expr col_alias_opt\n",
+            "jn_res_col\t: \"*\" | {wildcard_qual} | jn_proj_expr col_alias_opt\n",
+            "jn_having_expr\t: jn_expr\n",
+            "jn_sc_ordering_term\t: jn_sc_expr ( K_ASC | K_DESC )?\n",
+            "jn_ordering_term\t: jn_expr ( K_ASC | K_DESC )?"
+        ),
+        join_branches = join_clause_branches.join("\n                  | "),
+        jn_constraint = jn_constraint_rhs,
+        wildcard_qual = wildcard_qual,
+    );
+    emit_from_tails_ord_and_core(
+        out,
+        "jn_",
+        "join_multi_clause",
+        "jn_sc_expr",
+        "jn_sc_proj_expr",
+        "jn_having_expr",
+        "jn_agg_having_expr",
+        "jn_sc_ordering_term",
+        "jn_agg_ordering_term",
+        "jn_ordering_term",
+        false,
+    );
+    let using_groups = emit_shared_using_pair_rules(
+        out,
+        dedup_schemas,
+        rel_specs,
+        partition,
+        dialect,
+        &join_typing,
+        &wildcard_qual,
+        discovered_pairs,
+    );
+    emit_integrated_join_mealy_select(
+        out,
+        "select_join_multi_ordered",
+        "jno_",
+        "o_",
+        "jn_f_sc_ord",
+        "jn_f_agg_ord",
+        "jn_f_grp_ord",
+        &using_groups.head_prefixes,
+        &using_groups.from_prefixes,
+    );
+    emit_integrated_join_mealy_select(
+        out,
+        "select_join_multi",
+        "jnc_",
+        "c_",
+        "jn_f_sc_core",
+        "jn_f_agg_core",
+        "jn_f_grp_core",
+        &using_groups.head_prefixes,
+        &using_groups.from_prefixes,
+    );
+}

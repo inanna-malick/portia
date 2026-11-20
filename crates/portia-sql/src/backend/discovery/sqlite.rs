@@ -191,7 +191,10 @@ async fn query_pragma_unique_constraints(
         let mut has_expr_col = false;
         for ir in info_rows {
             let seqno: i64 = ir.try_get(0).unwrap_or(0);
-            match ir.try_get::<Option<String>, _>(2)?.filter(|s| !s.is_empty()) {
+            match ir
+                .try_get::<Option<String>, _>(2)?
+                .filter(|s| !s.is_empty())
+            {
                 Some(col_name) => cols.push((seqno, col_name)),
                 None => {
                     has_expr_col = true;
@@ -230,8 +233,7 @@ pub(super) async fn discover_sqlite_schemas(
         "SELECT tbl_name, name, sql FROM sqlite_master WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' ORDER BY tbl_name, name",
     )
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut triggers_by_lower_tbl: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (tbl_name, trig_name, trig_sql) in trigger_rows {
         let rendered = trig_sql
@@ -259,10 +261,11 @@ pub(super) async fn discover_sqlite_schemas(
 
         let cnt: i64 = if include_counts {
             let q = SqlDialectKind::Sqlite.quote_ident(name);
-            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM (SELECT 1 FROM {q} LIMIT 100000)"))
-                .fetch_one(pool)
-                .await
-                .unwrap_or(0)
+            sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {q} LIMIT 100000)"
+            ))
+            .fetch_one(pool)
+            .await?
         } else {
             0
         };
@@ -273,7 +276,8 @@ pub(super) async fn discover_sqlite_schemas(
             .unwrap_or_default();
         let uniques = query_pragma_unique_constraints(pool, name).await?;
         let triggers = triggers_by_lower_tbl
-            .remove(&name.to_ascii_lowercase())
+            .get(&name.to_ascii_lowercase())
+            .cloned()
             .unwrap_or_default();
 
         pk_map.insert(name.to_lowercase(), first_pk);
@@ -315,8 +319,15 @@ pub(super) async fn discover_sqlite_schemas(
             if !kind.eq_ignore_ascii_case("view") {
                 continue;
             }
-            let Ok((raw_cols, _)) = query_pragma_table_info_raw(pool, name).await else {
-                continue;
+            let (raw_cols, _) = match query_pragma_table_info_raw(pool, name).await {
+                Ok(info) => info,
+                Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("1") => {
+                    // Tolerate broken legacy SQLite view definitions (`SQLITE_ERROR` code 1,
+                    // e.g. referencing a dropped table/column) while propagating pool, I/O,
+                    // lock, and cancellation (`SQLITE_INTERRUPT` code 9) errors.
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
             };
             if raw_cols.is_empty() {
                 continue;
@@ -338,8 +349,10 @@ pub(super) async fn discover_sqlite_schemas(
             if pending.is_empty() {
                 break;
             }
-            let unresolved_names: BTreeSet<String> =
-                pending.iter().map(|v| v.name.to_ascii_lowercase()).collect();
+            let unresolved_names: BTreeSet<String> = pending
+                .iter()
+                .map(|v| v.name.to_ascii_lowercase())
+                .collect();
             let mut still_pending = Vec::with_capacity(pending.len());
             let mut progressed = false;
 
@@ -353,12 +366,10 @@ pub(super) async fn discover_sqlite_schemas(
                     still_pending.push(view);
                 } else {
                     let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
-                    let view_def = view
-                        .ddl_opt
-                        .map(compact_sql_ddl)
-                        .filter(|s| !s.is_empty());
+                    let view_def = view.ddl_opt.map(compact_sql_ddl).filter(|s| !s.is_empty());
                     let triggers = triggers_by_lower_tbl
-                        .remove(&lower_self)
+                        .get(&lower_self)
+                        .cloned()
                         .unwrap_or_default();
                     by_name.insert(
                         view.name.to_string(),
@@ -378,12 +389,10 @@ pub(super) async fn discover_sqlite_schemas(
 
         for view in pending {
             let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
-            let view_def = view
-                .ddl_opt
-                .map(compact_sql_ddl)
-                .filter(|s| !s.is_empty());
+            let view_def = view.ddl_opt.map(compact_sql_ddl).filter(|s| !s.is_empty());
             let triggers = triggers_by_lower_tbl
-                .remove(&view.name.to_ascii_lowercase())
+                .get(&view.name.to_ascii_lowercase())
+                .cloned()
                 .unwrap_or_default();
             by_name.insert(
                 view.name.to_string(),

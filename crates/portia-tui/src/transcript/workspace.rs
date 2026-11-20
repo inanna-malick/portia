@@ -83,9 +83,11 @@ pub(super) fn build_clean_workspace_lines(
         return out;
     }
 
+    let mut has_committed_write_in_task = false;
     for item in &state.interactions {
         match item {
             InteractionItem::UserPrompt { user_text, .. } => {
+                has_committed_write_in_task = false;
                 let cleaned_user = sanitize_terminal_text(&strip_wire_route_tags(user_text));
                 out.push(TranscriptLine::wrapped(vec![
                     MixedTextContent::new("❯ ")
@@ -121,7 +123,19 @@ pub(super) fn build_clean_workspace_lines(
                 out.push(TranscriptLine::blank());
             }
             InteractionItem::Observation { observation, .. } => {
-                render_workspace_observation(state, observation, inner_width, &mut out);
+                render_workspace_observation(
+                    state,
+                    observation,
+                    has_committed_write_in_task,
+                    inner_width,
+                    &mut out,
+                );
+                if observation.mode == Mode::Write
+                    && observation.ok
+                    && observation.rows_affected > 0
+                {
+                    has_committed_write_in_task = true;
+                }
             }
             InteractionItem::HarnessNote { title, detail } => {
                 let safe_title = sanitize_terminal_single_line(title);
@@ -147,6 +161,7 @@ pub(super) fn build_clean_workspace_lines(
 fn render_workspace_observation(
     state: &TwoPaneTuiState,
     observation: &portia_sql::DriverObservation,
+    has_committed_write_in_task: bool,
     inner_width: usize,
     out: &mut Vec<TranscriptLine>,
 ) {
@@ -187,7 +202,7 @@ fn render_workspace_observation(
             });
         }
     } else if observation.mode == Mode::Write {
-        for line in build_write_confirm_card_lines(observation) {
+        for line in build_write_confirm_card_lines(observation, has_committed_write_in_task) {
             out.push(TranscriptLine::wrapped(line));
         }
     } else if matches!(observation.mode, Mode::Read | Mode::Probe) {
@@ -225,8 +240,7 @@ fn render_workspace_payload(
         }
         Mode::Abstain => {
             let clean_abs = strip_wire_route_tags(payload);
-            let formatted =
-                strip_wire_route_tags(&format_abstain_payload_for_display(&clean_abs));
+            let formatted = strip_wire_route_tags(&format_abstain_payload_for_display(&clean_abs));
             for block in format_user_prose_blocks(&formatted, true) {
                 out.push(TranscriptLine::wrapped(block));
             }

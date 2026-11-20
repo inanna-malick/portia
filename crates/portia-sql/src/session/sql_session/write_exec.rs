@@ -81,12 +81,7 @@ impl LiveSqlSessionDriver {
                 Ok(r) => r,
                 Err(e) => {
                     self.rollback_event_id();
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Write,
-                        format!("{e:#}"),
-                        Some(write_op),
-                    );
+                    return self.fail_obs(event_id, Mode::Write, format!("{e:#}"), Some(write_op));
                 }
             };
             match raw_reply {
@@ -101,7 +96,9 @@ impl LiveSqlSessionDriver {
                         Some(write_op),
                     );
                 }
-                SessionInterruptReply::ReviseWrite { operator_note: note } if !note.trim().is_empty() => {
+                SessionInterruptReply::ReviseWrite {
+                    operator_note: note,
+                } if !note.trim().is_empty() => {
                     self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
                     self.task.ask_nudged_since_last_db_step = false;
                     self.task.unchanged_repeat_read_at_version = None;
@@ -118,7 +115,12 @@ impl LiveSqlSessionDriver {
                 | SessionInterruptReply::PrematureAskNudge(_)
                 | SessionInterruptReply::YieldTerminalAsk => {
                     self.rollback_event_id();
-                    return self.fail_obs(event_id, Mode::Write, "Invalid or empty write confirmation reply".into(), Some(write_op));
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Write,
+                        "Invalid or empty write confirmation reply".into(),
+                        Some(write_op),
+                    );
                 }
             }
         }
@@ -152,7 +154,7 @@ impl LiveSqlSessionDriver {
                 let target_tbl_name = self.dialect_table_name(&target_ref.table);
                 let committed =
                     affected > 0 || (pre_epoch.is_none() && !outcome.mutated_tables.is_empty());
-                if affected > 0 {
+                if committed {
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
                     if target_in_active_schema {
@@ -160,9 +162,6 @@ impl LiveSqlSessionDriver {
                             .pending_verification_tables
                             .insert(target_tbl_name.clone());
                     }
-                } else if pre_epoch.is_none() && !outcome.mutated_tables.is_empty() {
-                    self.task.writes_committed += 1;
-                    self.task.pending_write = PendingWriteObligation::None;
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
                     self.task.record_rejected_write(self.db_version, sql);
@@ -179,8 +178,7 @@ impl LiveSqlSessionDriver {
                         self.db_version += 1;
                         for tbl in touched {
                             let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
-                            self.table_versions.insert(tbl.clone(), next_ver);
-                            self.task.pending_verification_tables.insert(tbl);
+                            self.table_versions.insert(tbl, next_ver);
                         }
                     }
                 } else if !outcome.mutated_tables.is_empty() {
@@ -190,7 +188,9 @@ impl LiveSqlSessionDriver {
                             let tbl = self.dialect_table_name(qref.table);
                             let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
                             self.table_versions.insert(tbl.clone(), next_ver);
-                            self.task.pending_verification_tables.insert(tbl);
+                            if committed && tbl == target_tbl_name {
+                                self.task.pending_verification_tables.insert(tbl);
+                            }
                         }
                     }
                 } else if affected > 0 {

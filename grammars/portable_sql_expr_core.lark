@@ -77,10 +77,6 @@ insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CA
 
 table_or_subquery : table_name
 
-join_clause	: table_or_subquery join_c_t1
-join_c_t1	: ( join_operator table_or_subquery join_constraint join_c_t2 )?
-join_c_t2	: ( join_operator table_or_subquery join_constraint ( join_operator table_or_subquery join_constraint )? )?
-
 join_operator	: JOIN_OP
 
 cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="

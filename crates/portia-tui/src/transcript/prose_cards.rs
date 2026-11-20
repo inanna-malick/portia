@@ -6,19 +6,31 @@ use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
 use portia_sql::{AskUserReply, DriverObservation};
 
 /// Build write-confirmation & SQL mutation diff lines for `Mode::Write` observations.
+///
+/// When an operator vetoes a proposed write after an earlier write already committed in the
+/// active task (`has_committed_write_in_task == true`), `ABSTAIN` is sealed while `RESULT`
+/// remains legal once verified (`automaton.rs`).
 #[must_use]
-pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedTextContent>> {
+pub fn build_write_confirm_card_lines(
+    obs: &DriverObservation,
+    has_committed_write_in_task: bool,
+) -> Vec<Vec<MixedTextContent>> {
     let mut out = Vec::new();
     let op_label = obs.operation.map_or("WRITE", |op| op.as_str());
 
     match &obs.ask_reply {
         Some(AskUserReply::WriteVetoed) => {
+            let seal_badge = if has_committed_write_in_task {
+                "WRITE/ASK/ABSTAIN sealed · RESULT open"
+            } else {
+                "WRITE/ASK/RESULT sealed"
+            };
             out.push(vec![
                 MixedTextContent::new(format!("  ✗ {op_label} vetoed by operator"))
                     .color(Color::Red)
                     .weight(Weight::Bold),
                 MixedTextContent::new(format!(
-                    " · 0 rows modified · db v{} · WRITE/ASK/RESULT sealed",
+                    " · 0 rows modified · db v{} · {seal_badge}",
                     obs.db_version
                 ))
                 .color(Color::Yellow),
@@ -139,4 +151,27 @@ pub fn format_user_prose_blocks(cleaned: &str, is_abstain: bool) -> Vec<Vec<Mixe
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn write_veto_badge_distinguishes_zero_commit_vs_partial_commit_seal() {
+        let obs = DriverObservation::ok_write_vetoed("ev-1", 1, BTreeMap::new(), None);
+        let zero_commit_text: String = build_write_confirm_card_lines(&obs, false)[0]
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(zero_commit_text.contains("WRITE/ASK/RESULT sealed"));
+
+        let partial_commit_text: String = build_write_confirm_card_lines(&obs, true)[0]
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(partial_commit_text.contains("WRITE/ASK/ABSTAIN sealed · RESULT open"));
+        assert!(!partial_commit_text.contains("WRITE/ASK/RESULT sealed"));
+    }
 }

@@ -1,6 +1,7 @@
 //! Programmatic ANSI SQL Lark assembler with per-table scoped `UPDATE`, arity- & type-matched
-//! `INSERT` (including 2-state required non-integer PK tracking and Postgres `Boolean` typing),
-//! and `DELETE` rules.
+//! `INSERT` (supporting wide `> 32`-column tables via linear `insert_val_chain_*` rules, Kleene-`*`
+//! `VALUES` lists, bitmask tracking requiring ALL non-auto-rowid composite/non-integer PK columns,
+//! and Postgres `Boolean` typing), and `DELETE` rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -9,11 +10,11 @@ use portia_core::{CanonicalSqlType, ColumnSchema, GrammarCartridgeSpec, Mode, Ta
 
 use super::keywords_and_idents::{
     cast_type_rule_for_dialect, compile_non_reserved_identifier_terminal,
-    compile_schema_ident_terminal,
+    compile_schema_ident_terminal, PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR,
 };
 use super::numeric_exprs::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
-    is_postgres_strict_boolean,
+    is_postgres_strict_boolean, partition_columns_by_homonym,
 };
 use super::select_scoping::{
     emit_scoped_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
@@ -22,10 +23,9 @@ use crate::backend::SqlDialectKind;
 use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use crate::TableName;
 
-const PORTABLE_SQL_EXPR_CORE_LARK: &str =
-    include_str!("../../../../../grammars/portable_sql_expr_core.lark");
-const MAX_POSITIONAL_INSERT_ARITY: usize = 32;
-const MAX_EXACT_EXPLICIT_INSERT_ARITY: usize = 32;
+const MAX_POSITIONAL_INSERT_ARITY: usize = 80;
+const MAX_EXACT_EXPLICIT_INSERT_ARITY: usize = 80;
+const MAX_TRACKED_REQUIRED_PK_BITS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PositionalSlotKind {
@@ -59,10 +59,13 @@ impl TableUpdateAssignSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequiredPkInsertTerms {
-    pk_term_name: String,
-    pk_term_def: String,
-    other_term_name: String,
-    other_term_def: String,
+    /// Distinct bitmask slots (`1..=MAX_TRACKED_REQUIRED_PK_BITS`): `(term_name, term_def)`.
+    pk_bit_terms: Vec<(String, String)>,
+    /// Non-required columns (`None` when every column on the table is a required PK column).
+    other_term: Option<(String, String)>,
+    /// `true` when each bit in `pk_bit_terms` corresponds to a single required PK column
+    /// (so repeating that bit's column is forbidden after the bit is set).
+    exact_one_col_per_bit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +75,7 @@ enum TableInsertSpec {
         col_term_name: String,
         col_term_def: String,
         positional_slots: Vec<PositionalSlotKind>,
-        required_non_int_pk: Option<RequiredPkInsertTerms>,
+        required_pk: Option<RequiredPkInsertTerms>,
     },
 }
 
@@ -115,42 +118,22 @@ fn compile_table_update_assign(
     if cols.is_empty() {
         return TableUpdateAssignSpec::default();
     }
-    let mut seen_num = BTreeSet::new();
-    let mut seen_bool = BTreeSet::new();
-    let mut seen_other = BTreeSet::new();
-    for col in cols {
-        let key = column_homonym_key(col.name.trim(), dialect);
-        if col.col_type.is_numeric() {
-            seen_num.insert(key);
-        } else if is_postgres_strict_boolean(col.col_type, dialect) {
-            seen_bool.insert(key);
-        } else {
-            seen_other.insert(key);
-        }
-    }
-    let (mut num_names, mut non_num_names, mut bool_names) = (Vec::new(), Vec::new(), Vec::new());
-    for col in cols {
-        let trimmed = col.name.trim();
-        let key = column_homonym_key(trimmed, dialect);
-        match (
-            seen_num.contains(&key),
-            seen_bool.contains(&key),
-            seen_other.contains(&key),
-        ) {
-            (true, false, false) => num_names.push(trimmed),
-            (false, true, false) => bool_names.push(trimmed),
-            _ => non_num_names.push(trimmed),
-        }
-    }
+    let col_sets = partition_columns_by_homonym(cols.iter().copied(), dialect);
+    let non_num_names = col_sets
+        .strictly_non_numeric
+        .into_iter()
+        .chain(col_sets.homonym_mixed);
     let num_term_name = format!("SCHEMA_T{table_idx}_NUM_COL_IDENT");
     let non_num_term_name = format!("SCHEMA_T{table_idx}_NON_NUM_COL_IDENT");
     let bool_term_name = format!("SCHEMA_T{table_idx}_BOOL_COL_IDENT");
-    let num_term = compile_schema_ident_terminal(num_names, &num_term_name, dialect)
-        .map(|def| (num_term_name, def));
+    let num_term =
+        compile_schema_ident_terminal(col_sets.strictly_numeric, &num_term_name, dialect)
+            .map(|def| (num_term_name, def));
     let non_num_term = compile_schema_ident_terminal(non_num_names, &non_num_term_name, dialect)
         .map(|def| (non_num_term_name, def));
-    let bool_term = compile_schema_ident_terminal(bool_names, &bool_term_name, dialect)
-        .map(|def| (bool_term_name, def));
+    let bool_term =
+        compile_schema_ident_terminal(col_sets.strictly_boolean, &bool_term_name, dialect)
+            .map(|def| (bool_term_name, def));
     TableUpdateAssignSpec {
         num_term,
         non_num_term,
@@ -158,39 +141,76 @@ fn compile_table_update_assign(
     }
 }
 
-fn compile_required_non_int_pk_terms(
+/// Compile bitmask terminals for all required non-auto-rowid PK columns:
+/// - Single-column `INTEGER PRIMARY KEY` auto-generates a rowid when omitted (unless another PK
+///   column makes the primary key composite!).
+/// - On composite PKs (`pk_cols.len() >= 2`, e.g. `CompositeWithoutRowid` `(k1 TEXT, k2 INTEGER)`
+///   or junction `link_table (left_id INTEGER, right_id INTEGER)`), SQLite/Postgres/MySQL do **not**
+///   auto-generate `INTEGER` PK members without an explicit `DEFAULT`, so **all** `!has_default`
+///   PK columns are required in `INSERT`.
+fn compile_required_pk_terms(
     table_idx: usize,
     valid_cols: &[&ColumnSchema],
     dialect: SqlDialectKind,
 ) -> Option<RequiredPkInsertTerms> {
-    let req_pk_keys: BTreeSet<String> = valid_cols
-        .iter()
-        .filter(|c| {
-            c.is_primary_key() && c.col_type != CanonicalSqlType::Integer && !c.has_default
-        })
-        .map(|c| column_homonym_key(c.name.trim(), dialect))
+    let mut seen_pk_keys = BTreeSet::new();
+    let mut unique_pk_cols = Vec::new();
+    for col in valid_cols {
+        if col.is_primary_key() {
+            let key = column_homonym_key(col.name.trim(), dialect);
+            if seen_pk_keys.insert(key) {
+                unique_pk_cols.push(*col);
+            }
+        }
+    }
+    let is_composite_pk = unique_pk_cols.len() >= 2;
+    let req_pk_cols: Vec<&ColumnSchema> = unique_pk_cols
+        .into_iter()
+        .filter(|c| !c.has_default && (is_composite_pk || c.col_type != CanonicalSqlType::Integer))
         .collect();
-    if req_pk_keys.is_empty() {
+    if req_pk_cols.is_empty() {
         return None;
     }
-    let (mut pk_names, mut other_names) = (Vec::new(), Vec::new());
+
+    let req_keys_vec: Vec<String> = req_pk_cols
+        .iter()
+        .map(|c| column_homonym_key(c.name.trim(), dialect))
+        .collect();
+    let req_key_set: BTreeSet<&str> = req_keys_vec.iter().map(String::as_str).collect();
+    let exact_one_col_per_bit = req_keys_vec.len() <= MAX_TRACKED_REQUIRED_PK_BITS;
+    let bit_count = req_keys_vec.len().min(MAX_TRACKED_REQUIRED_PK_BITS);
+
+    let mut names_by_bit: Vec<Vec<&str>> = vec![Vec::new(); bit_count];
+    let mut other_names: Vec<&str> = Vec::new();
     for col in valid_cols {
         let trimmed = col.name.trim();
-        if req_pk_keys.contains(&column_homonym_key(trimmed, dialect)) {
-            pk_names.push(trimmed);
+        let key = column_homonym_key(trimmed, dialect);
+        if req_key_set.contains(key.as_str()) {
+            let pos = req_keys_vec
+                .iter()
+                .position(|rk| rk == &key)
+                .unwrap_or(0)
+                .min(bit_count - 1);
+            names_by_bit[pos].push(trimmed);
         } else {
             other_names.push(trimmed);
         }
     }
-    let pk_term_name = format!("SCHEMA_T{table_idx}_REQ_PK_COL_IDENT");
+
+    let mut pk_bit_terms = Vec::with_capacity(bit_count);
+    for (b, names) in names_by_bit.into_iter().enumerate() {
+        let tname = format!("SCHEMA_T{table_idx}_REQ_PK_{b}_COL_IDENT");
+        let tdef = compile_schema_ident_terminal(names, &tname, dialect)?;
+        pk_bit_terms.push((tname, tdef));
+    }
     let other_term_name = format!("SCHEMA_T{table_idx}_OTHER_COL_IDENT");
-    let pk_term_def = compile_schema_ident_terminal(pk_names, &pk_term_name, dialect)?;
-    let other_term_def = compile_schema_ident_terminal(other_names, &other_term_name, dialect)?;
+    let other_term = compile_schema_ident_terminal(other_names, &other_term_name, dialect)
+        .map(|def| (other_term_name, def));
+
     Some(RequiredPkInsertTerms {
-        pk_term_name,
-        pk_term_def,
-        other_term_name,
-        other_term_def,
+        pk_bit_terms,
+        other_term,
+        exact_one_col_per_bit,
     })
 }
 
@@ -238,13 +258,12 @@ fn compile_table_dml_specs(
                         }
                     })
                     .collect();
-                let required_non_int_pk =
-                    compile_required_non_int_pk_terms(idx, &valid_cols, dialect);
+                let required_pk = compile_required_pk_terms(idx, &valid_cols, dialect);
                 TableInsertSpec::TypedColumns {
                     col_term_name,
                     col_term_def,
                     positional_slots,
-                    required_non_int_pk,
+                    required_pk,
                 }
             }
             None => TableInsertSpec::UntypedAnyColumns,
@@ -257,6 +276,168 @@ fn compile_table_dml_specs(
         });
     }
     specs
+}
+
+fn emit_required_pk_insert_dfa(
+    out: &mut String,
+    terminal_defs: &mut Vec<String>,
+    i: usize,
+    col_count: usize,
+    exact_cap: usize,
+    col_term_name: &str,
+    req_pk: &RequiredPkInsertTerms,
+) -> bool {
+    for (_, def) in &req_pk.pk_bit_terms {
+        terminal_defs.push(def.clone());
+    }
+    if let Some((_, ref def)) = req_pk.other_term {
+        terminal_defs.push(def.clone());
+    }
+    let k_bits = req_pk.pk_bit_terms.len();
+    let all_mask: usize = (1usize << k_bits) - 1;
+    let has_overflow = col_count > exact_cap;
+    let has_extra_cols_beyond_bits = req_pk.other_term.is_some() || !req_pk.exact_one_col_per_bit;
+    let filler_term_after_set: Option<&str> = if req_pk.exact_one_col_per_bit {
+        req_pk.other_term.as_ref().map(|(n, _)| n.as_str())
+    } else {
+        Some(col_term_name)
+    };
+
+    let mask_reachable_at = |n: usize, mask: usize| -> bool {
+        let ones = mask.count_ones() as usize;
+        let rem = k_bits - ones;
+        if ones > n - 1 {
+            return false;
+        }
+        if !has_extra_cols_beyond_bits && ones != n - 1 {
+            return false;
+        }
+        rem <= col_count.saturating_sub(n - 1)
+    };
+    let can_advance_to = |next_n: usize, next_mask: usize| -> bool {
+        next_n <= col_count && mask_reachable_at(next_n, next_mask)
+    };
+
+    for n in 1..=exact_cap {
+        let next_n = n + 1;
+        for mask in 0..=all_mask {
+            if !mask_reachable_at(n, mask) {
+                continue;
+            }
+            let lhs = if n == 1 && mask == 0 {
+                format!("insert_open_1_t{i}")
+            } else {
+                format!("insert_open_m{mask}_{n}_t{i}")
+            };
+            let mut branches = Vec::with_capacity(k_bits + 1);
+
+            for (bit, (pk_term, _)) in req_pk.pk_bit_terms.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    continue;
+                }
+                let next_mask = mask | (1 << bit);
+                let can_close = next_mask == all_mask;
+                let can_cont = can_advance_to(next_n, next_mask);
+                let next_nt = if n < exact_cap {
+                    format!("insert_open_m{next_mask}_{next_n}_t{i}")
+                } else {
+                    format!("insert_open_ov_m{next_mask}_t{i}")
+                };
+                match (can_close, can_cont) {
+                    (true, true) => branches.push(format!(
+                        "{pk_term} ( \")\" insert_after_cols_{n} | \",\" {next_nt} )"
+                    )),
+                    (true, false) => {
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_{n}"))
+                    }
+                    (false, true) => branches.push(format!("{pk_term} \",\" {next_nt}")),
+                    (false, false) => {}
+                }
+            }
+
+            let filler_opt = if mask == all_mask {
+                filler_term_after_set
+            } else {
+                req_pk
+                    .other_term
+                    .as_ref()
+                    .map(|(n, _)| n.as_str())
+                    .or((!req_pk.exact_one_col_per_bit).then_some(col_term_name))
+            };
+            if let Some(ft) = filler_opt {
+                let can_close = mask == all_mask;
+                let can_cont = can_advance_to(next_n, mask);
+                let next_nt = if n < exact_cap {
+                    format!("insert_open_m{mask}_{next_n}_t{i}")
+                } else {
+                    format!("insert_open_ov_m{mask}_t{i}")
+                };
+                match (can_close, can_cont) {
+                    (true, true) => branches.push(format!(
+                        "{ft} ( \")\" insert_after_cols_{n} | \",\" {next_nt} )"
+                    )),
+                    (true, false) => branches.push(format!("{ft} \")\" insert_after_cols_{n}")),
+                    (false, true) => branches.push(format!("{ft} \",\" {next_nt}")),
+                    (false, false) => {}
+                }
+            }
+
+            if !branches.is_empty() {
+                let _ = writeln!(out, "{lhs}\t: {}", branches.join(" | "));
+            }
+        }
+    }
+
+    if has_overflow {
+        for mask in 0..=all_mask {
+            if !can_advance_to(exact_cap + 1, mask) {
+                continue;
+            }
+            let lhs = format!("insert_open_ov_m{mask}_t{i}");
+            let mut branches = Vec::with_capacity(k_bits + 1);
+            for (bit, (pk_term, _)) in req_pk.pk_bit_terms.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    continue;
+                }
+                let next_mask = mask | (1 << bit);
+                let next_nt = format!("insert_open_ov_m{next_mask}_t{i}");
+                if next_mask == all_mask {
+                    if filler_term_after_set.is_some() {
+                        branches.push(format!(
+                            "{pk_term} ( \")\" insert_after_cols_overflow | \",\" {next_nt} )"
+                        ));
+                    } else {
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_overflow"));
+                    }
+                } else {
+                    branches.push(format!("{pk_term} \",\" {next_nt}"));
+                }
+            }
+            let filler_opt = if mask == all_mask {
+                filler_term_after_set
+            } else {
+                req_pk
+                    .other_term
+                    .as_ref()
+                    .map(|(n, _)| n.as_str())
+                    .or((!req_pk.exact_one_col_per_bit).then_some(col_term_name))
+            };
+            if let Some(ft) = filler_opt {
+                let self_nt = format!("insert_open_ov_m{mask}_t{i}");
+                if mask == all_mask {
+                    branches.push(format!(
+                        "{ft} ( \")\" insert_after_cols_overflow | \",\" {self_nt} )"
+                    ));
+                } else {
+                    branches.push(format!("{ft} \",\" {self_nt}"));
+                }
+            }
+            if !branches.is_empty() {
+                let _ = writeln!(out, "{lhs}\t: {}", branches.join(" | "));
+            }
+        }
+    }
+    has_overflow
 }
 
 fn emit_per_table_write_dml_rules(
@@ -274,7 +455,7 @@ fn emit_per_table_write_dml_rules(
     let _ = writeln!(out, "insert_stmt\t: {}", join_idx("insert_t"));
     let _ = writeln!(out, "delete_stmt\t: {}", join_idx("delete_t"));
 
-    let (mut max_exact_arity, mut needs_nine_plus) = (0usize, false);
+    let (mut max_exact_arity, mut has_arity_overflow) = (0usize, false);
 
     for (i, spec) in dml_specs.iter().enumerate() {
         terminal_defs.push(spec.tbl_term_def.clone());
@@ -310,7 +491,15 @@ fn emit_per_table_write_dml_rules(
 
         let _ = writeln!(
             out,
-            "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} ){{0,3}} K_WHERE {wp}expr"
+            concat!(
+                "assign_tail_3_t{i}\t: ( \",\" assign_t{i} )?\n",
+                "assign_tail_2_t{i}\t: ( \",\" assign_t{i} assign_tail_3_t{i} )?\n",
+                "assign_tail_1_t{i}\t: ( \",\" assign_t{i} assign_tail_2_t{i} )?\n",
+                "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}expr"
+            ),
+            i = i,
+            tbl = tbl,
+            wp = wp,
         );
         if spec.update_assign.is_untyped() {
             let _ = writeln!(out, "assign_t{i}\t: any_name \"=\" {wp}expr");
@@ -329,7 +518,7 @@ fn emit_per_table_write_dml_rules(
             if let Some((ref bool_term_name, ref bool_term_def)) = spec.update_assign.bool_term {
                 let _ = writeln!(
                     out,
-                    "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}expr K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}bool_assign_expr ( \",\" {wp}bool_assign_expr ){{1,3}} \")\" )"
+                    "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}expr K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}bool_assign_expr ( \",\" {wp}bool_assign_expr )+ \")\" )"
                 );
                 assign_branches.push(format!("{bool_term_name} \"=\" {wp}bool_assign_expr"));
                 terminal_defs.push(bool_term_def.clone());
@@ -341,14 +530,19 @@ fn emit_per_table_write_dml_rules(
             TableInsertSpec::UntypedAnyColumns => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name ){{0,31}} \")\" )? K_VALUES \"(\" insert_any_val ( \",\" insert_any_val ){{0,31}} \")\" ( \",\" \"(\" insert_any_val ( \",\" insert_any_val ){{0,31}} \")\" ){{0,15}}"
+                    concat!(
+                        "untyped_val_tuple\t: \"(\" insert_any_val ( \",\" insert_any_val )* \")\"\n",
+                        "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES untyped_val_tuple ( \",\" untyped_val_tuple )*"
+                    ),
+                    i = i,
+                    tbl = tbl,
                 );
             }
             TableInsertSpec::TypedColumns {
                 col_term_name,
                 col_term_def,
                 positional_slots,
-                required_non_int_pk,
+                required_pk,
             } => {
                 terminal_defs.push(col_term_def.clone());
                 let col_count = positional_slots.len();
@@ -364,7 +558,20 @@ fn emit_per_table_write_dml_rules(
                         full_slots.join(" \",\" ")
                     );
                     tail_branches.push(format!(
-                        "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} ){{0,15}}"
+                        "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"
+                    ));
+                } else {
+                    let prefix_slots: Vec<&str> = positional_slots[..MAX_POSITIONAL_INSERT_ARITY]
+                        .iter()
+                        .map(|s| s.lark_nonterminal())
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "tuple_full_t{i}\t: \"(\" {} ( \",\" insert_any_val )+ \")\"",
+                        prefix_slots.join(" \",\" ")
+                    );
+                    tail_branches.push(format!(
+                        "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"
                     ));
                 }
                 tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
@@ -374,45 +581,17 @@ fn emit_per_table_write_dml_rules(
                 let exact_cap = col_count.min(MAX_EXACT_EXPLICIT_INSERT_ARITY);
                 max_exact_arity = max_exact_arity.max(exact_cap);
 
-                if let Some(req_pk) = required_non_int_pk {
-                    terminal_defs.push(req_pk.pk_term_def.clone());
-                    terminal_defs.push(req_pk.other_term_def.clone());
-                    let pk_t = &req_pk.pk_term_name;
-                    let oth_t = &req_pk.other_term_name;
-                    let _ = writeln!(
+                if let Some(req_pk) = required_pk {
+                    if emit_required_pk_insert_dfa(
                         out,
-                        "insert_open_1_t{i}\t: {pk_t} ( \")\" insert_after_cols_1 | \",\" insert_open_seen_2_t{i} ) | {oth_t} \",\" insert_open_unseen_2_t{i}"
-                    );
-                    for n in 2..exact_cap {
-                        let next = n + 1;
-                        let _ = writeln!(
-                            out,
-                            "insert_open_unseen_{n}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{n} | \",\" insert_open_seen_{next}_t{i} ) | {oth_t} \",\" insert_open_unseen_{next}_t{i}"
-                        );
-                        let _ = writeln!(
-                            out,
-                            "insert_open_seen_{n}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{n} | \",\" insert_open_seen_{next}_t{i} )"
-                        );
-                    }
-                    if col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
-                        needs_nine_plus = true;
-                        let _ = writeln!(
-                            out,
-                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow ) | {oth_t} \",\" ( {oth_t} \",\" ){{0,15}} {pk_t} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow"
-                        );
-                        let _ = writeln!(
-                            out,
-                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow )"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} \")\" insert_after_cols_{exact_cap}"
-                        );
-                        let _ = writeln!(
-                            out,
-                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}"
-                        );
+                        terminal_defs,
+                        i,
+                        col_count,
+                        exact_cap,
+                        col_term_name,
+                        req_pk,
+                    ) {
+                        has_arity_overflow = true;
                     }
                 } else {
                     for n in 1..exact_cap {
@@ -423,10 +602,16 @@ fn emit_per_table_write_dml_rules(
                         );
                     }
                     if col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
-                        needs_nine_plus = true;
+                        has_arity_overflow = true;
                         let _ = writeln!(
                             out,
-                            "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow )"
+                            concat!(
+                                "insert_open_{cap}_t{i}\t: {col} ( \")\" insert_after_cols_{cap} | \",\" insert_open_ov_t{i} )\n",
+                                "insert_open_ov_t{i}\t: {col} ( \")\" insert_after_cols_overflow | \",\" insert_open_ov_t{i} )"
+                            ),
+                            cap = exact_cap,
+                            i = i,
+                            col = col_term_name,
                         );
                     } else {
                         let _ = writeln!(
@@ -437,29 +622,38 @@ fn emit_per_table_write_dml_rules(
                 }
             }
         }
-        let _ = writeln!(
-            out,
-            "delete_t{i}\t: K_DELETE K_FROM {tbl} K_WHERE {wp}expr"
-        );
+        let _ = writeln!(out, "delete_t{i}\t: K_DELETE K_FROM {tbl} K_WHERE {wp}expr");
     }
 
-    for n in 1..=max_exact_arity {
-        let expr_slots = vec!["insert_any_val"; n].join(" \",\" ");
-        let _ = writeln!(
-            out,
-            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} ){{0,15}}"
-        );
-        let _ = writeln!(out, "insert_tuple_{n}\t: \"(\" {expr_slots} \")\"");
+    if max_exact_arity >= 1 {
+        let _ = writeln!(out, "insert_val_chain_1\t: insert_any_val \")\"");
+        for n in 2..=max_exact_arity {
+            let prev = n - 1;
+            let _ = writeln!(
+                out,
+                "insert_val_chain_{n}\t: insert_any_val \",\" insert_val_chain_{prev}"
+            );
+        }
+        for n in 1..=max_exact_arity {
+            let _ = writeln!(
+                out,
+                concat!(
+                    "insert_tuple_{n}\t: \"(\" insert_val_chain_{n}\n",
+                    "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )*"
+                ),
+                n = n,
+            );
+        }
     }
-    if needs_nine_plus {
-        let cap_slots = ["insert_any_val"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
+    if has_arity_overflow {
         let _ = writeln!(
             out,
-            "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow ){{0,15}}"
-        );
-        let _ = writeln!(
-            out,
-            "insert_tuple_overflow\t: \"(\" {cap_slots} ( \",\" insert_any_val ){{1,16}} \")\""
+            concat!(
+                "insert_val_overflow_plus\t: insert_any_val \",\" ( insert_val_chain_{cap} | insert_val_overflow_plus )\n",
+                "insert_tuple_overflow\t: \"(\" insert_val_overflow_plus\n",
+                "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow )*"
+            ),
+            cap = MAX_EXACT_EXPLICIT_INSERT_ARITY,
         );
     }
 }
@@ -499,7 +693,7 @@ pub(super) fn assemble_specialized_portable_lark(
         "any_name"
     };
 
-    let mut out = String::with_capacity(PORTABLE_SQL_EXPR_CORE_LARK.len() + 4096);
+    let mut out = String::with_capacity(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.len() + 4096);
     let _ = writeln!(out, "{start_rule}\n");
 
     let mut terminal_defs = vec![table_term_def];
@@ -536,7 +730,7 @@ pub(super) fn assemble_specialized_portable_lark(
     );
     emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition, &qual_rules);
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
-    out.push_str(PORTABLE_SQL_EXPR_CORE_LARK);
+    out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
     let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal());
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");

@@ -92,10 +92,15 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
             .unwrap_or_else(|e| panic!("SQLite rejected {valid_sql}: {e}"));
     }
 
-    assert!(validate_completed_sql_against_schemas("PRAGMA table_info(\"order\");", &schemas).is_err());
+    assert!(
+        validate_completed_sql_against_schemas("PRAGMA table_info(\"order\");", &schemas).is_err()
+    );
     for invalid_sql in ["SELECT select FROM \"order\";", "SELECT * FROM order;"] {
         assert!(validate_completed_sql_against_schemas(invalid_sql, &schemas).is_err());
-        assert!(conn.runtime.block_on(sqlite_pool.prepare(invalid_sql)).is_err());
+        assert!(conn
+            .runtime
+            .block_on(sqlite_pool.prepare(invalid_sql))
+            .is_err());
     }
     assert!(validate_completed_sql_against_schemas_for_dialect(
         SqlDialectKind::MySql,
@@ -107,9 +112,11 @@ fn sql_keyword_and_special_identifier_grammars_align_with_sqlite_parser() {
 
 #[test]
 fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_valid() {
-    assert!(!PORTABLE_SQL_DML_LARK_GRAMMAR.trim().is_empty());
+    assert!(!PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.trim().is_empty());
     assert!(SQLITE_RESERVED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
-    assert!(PORTABLE_SQL_RESERVED_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+    assert!(PORTABLE_SQL_RESERVED_KEYWORDS
+        .windows(2)
+        .all(|w| w[0] < w[1]));
     for sqlite_kw in SQLITE_RESERVED_KEYWORDS {
         assert!(is_portable_sql_reserved_keyword(sqlite_kw));
     }
@@ -121,7 +128,7 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_v
     }
 
     let mut k_count = 0usize;
-    for line in PORTABLE_SQL_DML_LARK_GRAMMAR.lines() {
+    for line in PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("K_") {
             if let Some((name, _rhs)) = rest.split_once(':') {
@@ -131,7 +138,7 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_v
             }
         }
     }
-    assert!((45..=60).contains(&k_count), "got {k_count}");
+    assert!((35..=50).contains(&k_count), "got {k_count}");
     assert_eq!(crate::SqlIdent::new("match").render_sql(), "\"match\"");
     assert_eq!(
         crate::SqlIdent::new("materialized").render_sql(),
@@ -166,7 +173,10 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             catalog: CatalogDiscovery::Discovered {
                 probed: &only_lower_probed,
             },
-            phase: EpistemicPhaseState { discovery: DiscoveryPhase::Probing, ..Default::default() },
+            phase: EpistemicPhaseState {
+                discovery: DiscoveryPhase::Probing,
+                ..Default::default()
+            },
             mutability: SessionMutability::ReadWrite,
             executed_epoch_reads: &[],
             rejected_epoch_writes: &[],
@@ -208,7 +218,10 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
 
     let users_schema = [TableSchema::new(
         "users",
-        vec![col_new("id", "INTEGER", true), col_new("name", "TEXT", false)],
+        vec![
+            col_new("id", "INTEGER", true),
+            col_new("name", "TEXT", false),
+        ],
     )];
     let GrammarCartridgeSpec::LarkGrammar(mysql_read_lark) =
         compile_portable_lark_grammar_for_schemas_for_dialect(
@@ -260,9 +273,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
     verify_lark_suite(
         "pg_mixed_case_read",
         pg_read_lark,
-        vec![
-            "SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into(),
-        ],
+        vec!["SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into()],
         vec![
             "SELECT CAST(id AS SIGNED) FROM users;".into(),
             "WITH cte_u AS (SELECT id FROM users) SELECT * FROM cte_u;".into(),
@@ -297,10 +308,12 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         }
         let fwd_cte = "WITH a AS (SELECT * FROM b), b AS (SELECT id FROM users) SELECT * FROM a;";
         match dialect {
-            SqlDialectKind::Sqlite => assert!(
-                validate_completed_sql_against_schemas_for_dialect(dialect, fwd_cte, &users_schema)
-                    .is_ok()
-            ),
+            SqlDialectKind::Sqlite => assert!(validate_completed_sql_against_schemas_for_dialect(
+                dialect,
+                fwd_cte,
+                &users_schema
+            )
+            .is_ok()),
             SqlDialectKind::Postgres | SqlDialectKind::MySql => assert!(
                 validate_completed_sql_against_schemas_for_dialect(dialect, fwd_cte, &users_schema)
                     .is_err()

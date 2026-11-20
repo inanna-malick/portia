@@ -25,9 +25,9 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
     let schemas = vec![bgp_schema, audit_schema];
 
-    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("expr : or_expr"));
-    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("atom_expr : literal_value"));
-    assert!(PORTABLE_SQL_DML_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
+    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("subquery_stmt"));
+    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("insert_num_val"));
+    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
 
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
@@ -216,7 +216,10 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     // Warm follow-up `begin_new_task()` (`TaskStart` with previously probed schema) keeps `Ask`
     // (`R0` chitchat) legal while sealing `Result` and writable non-vetoed `Abstain` until data is observed:
     let warm_task_start_cart = EpistemicSqlGrammarCartridge {
-        phase: EpistemicPhaseState { discovery: DiscoveryPhase::TaskStart, ..Default::default() },
+        phase: EpistemicPhaseState {
+            discovery: DiscoveryPhase::TaskStart,
+            ..Default::default()
+        },
         ..probing_partial_cart
     };
     assert_eq!(
@@ -264,7 +267,9 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         panic!("expected LarkGrammar for Mode::Write");
     };
     assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
-    assert!(write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log"));
+    assert!(
+        write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log")
+    );
 
     let both_probed = [bgp_schema, audit_schema];
     let all_probed_cart = EpistemicSqlGrammarCartridge {
@@ -275,13 +280,22 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     };
     assert_eq!(
         all_probed_cart.legal_modes(),
-        vec![Mode::Read, Mode::Ask, Mode::Write, Mode::Result, Mode::Abstain]
+        vec![
+            Mode::Read,
+            Mode::Ask,
+            Mode::Write,
+            Mode::Result,
+            Mode::Abstain
+        ]
     );
     assert!(compile_epistemic_span_grammar(&all_probed_cart, Mode::Probe).is_err());
 
     // OperatorVetoed seals Write, Ask, and Result while keeping Probe, Read, and Abstain legal!
     let vetoed_partial_cart = EpistemicSqlGrammarCartridge {
-        phase: EpistemicPhaseState { write_confirm: WriteConfirmState::OperatorVetoed, ..partial_probed_cart.phase },
+        phase: EpistemicPhaseState {
+            write_confirm: WriteConfirmState::OperatorVetoed,
+            ..partial_probed_cart.phase
+        },
         ..partial_probed_cart
     };
     assert_eq!(
@@ -296,7 +310,10 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     }
 
     let vetoed_all_probed_cart = EpistemicSqlGrammarCartridge {
-        phase: EpistemicPhaseState { write_confirm: WriteConfirmState::OperatorVetoed, ..all_probed_cart.phase },
+        phase: EpistemicPhaseState {
+            write_confirm: WriteConfirmState::OperatorVetoed,
+            ..all_probed_cart.phase
+        },
         ..all_probed_cart
     };
     assert_eq!(
@@ -310,13 +327,20 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         else {
             panic!("expected LarkGrammar for {user_mode:?}");
         };
-        assert!(prose_lark.lines().next().unwrap().ends_with(&format!("\"\\n{}\"", user_mode.route_tag().close_tag())));
+        assert!(prose_lark
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(&format!("\"\\n{}\"", user_mode.route_tag().close_tag())));
     }
 
     for wc in [WriteConfirmState::Ready, WriteConfirmState::OperatorVetoed] {
         let ro_cart = EpistemicSqlGrammarCartridge {
             mutability: SessionMutability::ReadOnly,
-            phase: EpistemicPhaseState { write_confirm: wc, ..partial_probed_cart.phase },
+            phase: EpistemicPhaseState {
+                write_confirm: wc,
+                ..partial_probed_cart.phase
+            },
             ..partial_probed_cart
         };
         assert!(!ro_cart.legal_modes().contains(&Mode::Write));

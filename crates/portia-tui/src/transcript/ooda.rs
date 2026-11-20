@@ -58,9 +58,11 @@ pub(super) fn build_ooda_trace_lines(
         return out;
     }
 
+    let mut has_committed_write_in_task = false;
     for item in &state.interactions {
         match item {
             InteractionItem::UserPrompt { user_text, .. } => {
+                has_committed_write_in_task = false;
                 let safe_user = sanitize_terminal_text(user_text);
                 out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
                     "┌─ [OODA: INQUIRE] You:",
@@ -172,9 +174,17 @@ pub(super) fn build_ooda_trace_lines(
                         });
                     }
                 } else if observation.mode == Mode::Write {
-                    for line in build_write_confirm_card_lines(observation) {
+                    for line in
+                        build_write_confirm_card_lines(observation, has_committed_write_in_task)
+                    {
                         out.push(TranscriptLine::wrapped(line));
                     }
+                }
+                if observation.mode == Mode::Write
+                    && observation.ok
+                    && observation.rows_affected > 0
+                {
+                    has_committed_write_in_task = true;
                 }
                 out.push(TranscriptLine::blank());
             }
@@ -223,32 +233,32 @@ fn render_trace_payload(
             }
         }
         Mode::Ask => {
-            out.push(TranscriptLine::wrapped(vec![
-                MixedTextContent::new("╰─ [OODA: ASK -> to_user] Assistant:")
-                    .color(Color::Green)
-                    .weight(Weight::Bold),
-            ]));
+            out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                "╰─ [OODA: ASK -> to_user] Assistant:",
+            )
+            .color(Color::Green)
+            .weight(Weight::Bold)]));
             let formatted_ask = strip_wire_route_tags(&format_ask_payload_for_display(payload));
             for block in format_user_prose_blocks(&formatted_ask, false) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }
         Mode::Result => {
-            out.push(TranscriptLine::wrapped(vec![
-                MixedTextContent::new("╰─ [OODA: RESULT -> result] Assistant:")
-                    .color(Color::Green)
-                    .weight(Weight::Bold),
-            ]));
+            out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                "╰─ [OODA: RESULT -> result] Assistant:",
+            )
+            .color(Color::Green)
+            .weight(Weight::Bold)]));
             for block in format_clean_result_blocks(result, payload) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }
         Mode::Abstain => {
-            out.push(TranscriptLine::wrapped(vec![
-                MixedTextContent::new("╰─ [OODA: ABSTAIN -> to_user] Refusal:")
-                    .color(Color::Red)
-                    .weight(Weight::Bold),
-            ]));
+            out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                "╰─ [OODA: ABSTAIN -> to_user] Refusal:",
+            )
+            .color(Color::Red)
+            .weight(Weight::Bold)]));
             let clean_abs = strip_wire_route_tags(payload);
             let formatted_abs =
                 strip_wire_route_tags(&format_abstain_payload_for_display(&clean_abs));

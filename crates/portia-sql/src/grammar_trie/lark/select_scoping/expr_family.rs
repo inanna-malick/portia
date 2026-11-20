@@ -1,0 +1,370 @@
+//! Scoped SQL expression families (`{p}expr`, `{p}proj_expr`, `{p}bool_cmp_expr`) and
+//! aggregate-only `SELECT` / `HAVING` / `ORDER BY` rule emitters (`{p}agg_*`).
+
+use std::fmt::Write as _;
+
+use portia_core::{ColumnSchema, TableSchema};
+
+use crate::backend::SqlDialectKind;
+
+use super::super::numeric_exprs::{
+    column_homonym_key, partition_columns_by_homonym, SelectExprColumnPartition,
+};
+use super::ScopedColumnTyping;
+
+/// Extend `base` cross-table typing with coalesced `USING (...)` column terminals `(col_key, term_name)`,
+/// returning `(extended_typing, non_postgres_bool_term_names)`.
+pub(super) fn extend_typing_with_using_terms<'a>(
+    base: &ScopedColumnTyping,
+    partition: &SelectExprColumnPartition,
+    involved_schemas: &[&TableSchema],
+    using_cols: &[(&str, &'a str)],
+    dialect: SqlDialectKind,
+) -> (ScopedColumnTyping, Vec<&'a str>) {
+    let (mut ex_num, mut ex_non, mut ex_bool, mut non_bool) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &(col_key, term_name) in using_cols {
+        if matches!(partition, SelectExprColumnPartition::AllUntyped) {
+            ex_non.push(term_name);
+            non_bool.push(term_name);
+            continue;
+        }
+        let matching: Vec<&ColumnSchema> = involved_schemas
+            .iter()
+            .flat_map(|sc| sc.columns.iter())
+            .filter(|c| column_homonym_key(c.name.trim(), dialect) == col_key)
+            .collect();
+        let sets = partition_columns_by_homonym(matching, dialect);
+        if !sets.strictly_numeric.is_empty() {
+            ex_num.push(term_name);
+            non_bool.push(term_name);
+        } else if !sets.strictly_boolean.is_empty() {
+            ex_bool.push(term_name);
+        } else {
+            ex_non.push(term_name);
+            non_bool.push(term_name);
+        }
+    }
+    (base.with_extra_terms(&ex_num, &ex_non, &ex_bool), non_bool)
+}
+
+/// Resolve the inner value nonterminal fed into `SUM`/`AVG`/`MIN`/`MAX` (`AGG_OPEN`) so strict
+/// PostgreSQL `Boolean` columns cannot be passed directly into numeric aggregates.
+pub(super) fn agg_value_nonterminal(p: &str, p_sc: &str, typing: &ScopedColumnTyping) -> String {
+    if typing.bool_col_ref_rhs.is_some() {
+        if typing.num_col_ref_rhs.is_some() || typing.non_num_col_ref_rhs.is_some() {
+            format!("{p}agg_val_sc_expr")
+        } else {
+            format!("{p_sc}non_num_add")
+        }
+    } else {
+        format!("{p_sc}expr")
+    }
+}
+
+/// Emit aggregate-only projection, `HAVING`, and `ORDER BY` rules prefixed by `p`.
+pub(super) fn emit_agg_expr_rules_dual(
+    out: &mut String,
+    p: &str,
+    count_inner_nt: &str,
+    agg_inner_nt: &str,
+) {
+    let _ = writeln!(
+        out,
+        concat!(
+            "{p}agg_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {cnt_nt} ) \")\"\n",
+            "            \t| AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
+            "            \t| FUNC1_OPEN {p}agg_inner \")\"\n",
+            "            \t| ROUND_OPEN {p}agg_inner ( \",\" {p}agg_arg )? \")\"\n",
+            "            \t| NULLIF_OPEN ( {p}agg_inner \",\" {p}agg_arg | literal_value \",\" {p}agg_inner ) \")\"\n",
+            "            \t| COALESCE_OPEN ( {p}agg_inner ( \",\" {p}agg_arg )+ | literal_value \",\" {p}agg_inner ( \",\" {p}agg_arg )* ) \")\"\n",
+            "{p}agg_atom\t: {p}agg_call\n",
+            "            \t| \"(\" {p}agg_inner \")\"\n",
+            "            \t| CAST_OPEN {p}agg_inner K_AS type_name \")\"\n",
+            "            \t| K_CASE WHEN_HEAD {p}agg_having_expr K_THEN {p}agg_arg ( K_WHEN {p}agg_having_expr K_THEN {p}agg_arg )* ( K_ELSE {p}agg_arg )? K_END\n",
+            "{p}agg_proj_expr\t: ( \"-\" | \"+\" )? {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )* ( cmp_op {p}agg_arg | IS_PRED )?\n",
+            "{p}agg_inner\t: {p}agg_proj_expr\n",
+            "            \t| ( \"-\" | \"+\" )? NUMERIC_LITERAL ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg )*\n",
+            "{p}agg_arg\t: ( \"-\" | \"+\" )? {p}agg_arg_atom ( ( \"*\" | \"/\" | \"%\" | \"+\" | \"-\" ) {p}agg_arg_atom )*\n",
+            "{p}agg_arg_atom\t: literal_value | {p}agg_atom | \"(\" {p}agg_arg \")\" | CAST_OPEN {p}agg_arg K_AS type_name \")\"\n",
+            "{p}agg_having_cmp\t: K_NOT? {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED )?\n",
+            "{p}agg_having_and\t: {p}agg_having_cmp ( K_AND {p}agg_having_cmp {p}agg_ha_t2 )?\n",
+            "{p}agg_ha_t2\t: ( K_AND {p}agg_having_cmp ( K_AND {p}agg_having_cmp )? )?\n",
+            "{p}agg_having_expr\t: {p}agg_having_and ( K_OR {p}agg_having_and ( K_OR {p}agg_having_and )? )?\n",
+            "{p}agg_res_col\t: {p}agg_proj_expr col_alias_opt\n",
+            "{p}agg_ordering_term\t: {p}agg_proj_expr ( K_ASC | K_DESC )?"
+        ),
+        p = p,
+        cnt_nt = count_inner_nt,
+        agg_nt = agg_inner_nt,
+    );
+}
+
+#[inline]
+pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
+    out: &mut String,
+    p: &str,
+    sc_expr_nt: &str,
+) {
+    emit_agg_expr_rules_dual(out, p, sc_expr_nt, sc_expr_nt);
+}
+
+/// Emit paired `{p}` (aggregate-capable) and `{p_sc}` (scalar-only) expression families plus
+/// `{p}agg_*`, `{p}res_col`, `{p_sc}res_col`, `{p}having_expr`, and `{p}ordering_term` rules.
+pub(super) fn emit_full_scoped_select_exprs(
+    out: &mut String,
+    p: &str,
+    p_sc: &str,
+    typing: &ScopedColumnTyping,
+    wildcard_qual: &str,
+) {
+    emit_scoped_expr_family(out, p, typing, true, true);
+    emit_scoped_expr_family(out, p_sc, typing, true, false);
+    let agg_val_nt = agg_value_nonterminal(p, p_sc, typing);
+    emit_agg_expr_rules_dual(out, p, &format!("{p_sc}expr"), &agg_val_nt);
+    let _ = writeln!(
+        out,
+        concat!(
+            "{p}res_col\t: \"*\" | {wq} | {p}proj_expr col_alias_opt\n",
+            "{p_sc}res_col\t: \"*\" | {wq} | {p_sc}proj_expr col_alias_opt\n",
+            "{p}having_expr\t: {p}expr\n",
+            "{p}ordering_term\t: {p}expr ( K_ASC | K_DESC )?\n",
+            "{p_sc}ordering_term\t: {p_sc}expr ( K_ASC | K_DESC )?"
+        ),
+        p = p,
+        p_sc = p_sc,
+        wq = wildcard_qual,
+    );
+}
+
+pub(in crate::grammar_trie::lark) fn emit_scoped_expr_family(
+    out: &mut String,
+    p: &str,
+    typing: &ScopedColumnTyping,
+    include_proj: bool,
+    allow_agg: bool,
+) {
+    let has_num = typing.num_col_ref_rhs.is_some();
+    let has_non_num = typing.non_num_col_ref_rhs.is_some();
+    let has_bool = typing.bool_col_ref_rhs.is_some();
+    let has_arith_col = has_num || has_non_num;
+
+    if allow_agg {
+        let agg_arg_nt = if has_bool && has_arith_col {
+            let _ = writeln!(
+                out,
+                "{p}agg_val_sc_expr : {p}sc_non_num_add | {p}sc_col_ref",
+                p = p
+            );
+            format!("{p}agg_val_sc_expr")
+        } else if has_bool && !has_arith_col {
+            format!("{p}sc_non_num_add")
+        } else {
+            format!("{p}sc_expr")
+        };
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}function_call\t: COUNT_OPEN ( \"*\" | K_DISTINCT? {p}sc_expr ) \")\"\n",
+                "                | AGG_OPEN K_DISTINCT? {agg_nt} \")\"\n",
+                "                | FUNC1_OPEN {p}expr \")\"\n",
+                "                | ROUND_OPEN {p}expr ( \",\" {p}expr )? \")\"\n",
+                "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
+                "                | SUBSTR_OPEN {p}expr \",\" {p}expr ( \",\" {p}expr )? \")\"\n",
+                "                | REPLACE_OPEN {p}expr \",\" {p}expr \",\" {p}expr \")\"\n",
+                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
+            ),
+            p = p,
+            agg_nt = agg_arg_nt,
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}function_call\t: FUNC1_OPEN {p}expr \")\"\n",
+                "                | ROUND_OPEN {p}expr ( \",\" {p}expr )? \")\"\n",
+                "                | NULLIF_OPEN {p}expr \",\" {p}expr \")\"\n",
+                "                | SUBSTR_OPEN {p}expr \",\" {p}expr ( \",\" {p}expr )? \")\"\n",
+                "                | REPLACE_OPEN {p}expr \",\" {p}expr \",\" {p}expr \")\"\n",
+                "                | COALESCE_OPEN {p}expr ( \",\" {p}expr )+ \")\""
+            ),
+            p = p
+        );
+    }
+
+    let arith_col_piece = if has_arith_col {
+        format!(" | {p}col_ref")
+    } else {
+        String::new()
+    };
+
+    let _ = writeln!(
+        out,
+        concat!(
+            "{p}expr : {p}or_expr\n",
+            "{p}or_expr : {p}and_expr {p}or_t1\n",
+            "{p}or_t1 : ( K_OR {p}and_expr {p}or_t2 )?\n",
+            "{p}or_t2 : ( K_OR {p}and_expr ( K_OR {p}and_expr )? )?\n",
+            "{p}and_expr : {p}not_expr {p}and_t1\n",
+            "{p}and_t1 : ( K_AND {p}not_expr {p}and_t2 )?\n",
+            "{p}and_t2 : ( K_AND {p}not_expr {p}and_t3 )?\n",
+            "{p}and_t3 : ( K_AND {p}not_expr {p}and_t4 )?\n",
+            "{p}and_t4 : ( K_AND {p}not_expr ( K_AND {p}not_expr )? )?\n",
+            "{p}not_expr : K_NOT? {p}cmp_expr\n",
+            "{p}non_str_expr : {p}non_str_or\n",
+            "{p}non_str_or : {p}non_str_and {p}or_t1\n",
+            "{p}non_str_and : {p}non_str_not {p}and_t1\n",
+            "{p}non_str_not : K_NOT {p}cmp_expr | {p}non_str_cmp\n",
+            "{p}gen_cmp_tail : cmp_op {p}add_expr | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}add_expr K_AND {p}add_expr | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}num_cmp_tail : cmp_op {p}non_str_add | IS_PRED | BETWEEN_OP {p}non_str_add K_AND {p}non_str_add | IN_OP \"(\" ( subquery_stmt | {p}non_str_expr ( \",\" {p}non_str_expr )* ) \")\"\n",
+            "{p}str_cmp_tail : cmp_op {p}non_num_add | IS_PRED | LIKE_OP {p}add_expr ( K_ESCAPE {p}add_expr )? | BETWEEN_OP {p}non_num_add K_AND {p}non_num_add | IN_OP \"(\" ( subquery_stmt | {p}expr ( \",\" {p}expr )* ) \")\"\n",
+            "{p}arith_op_expr : ( \"-\" | \"+\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
+            "              | {p}arith_atom ( \"*\" | \"/\" | \"%\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
+            "              | {p}arith_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )*\n",
+            "{p}arith_mul : {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )*\n",
+            "{p}case_expr : K_CASE ( WHEN_HEAD {p}expr K_THEN {p}expr | {p}expr K_WHEN {p}expr K_THEN {p}expr ) ( K_WHEN {p}expr K_THEN {p}expr )* ( K_ELSE {p}expr )? K_END\n",
+            "{p}arith_atom : non_str_literal | {p}function_call{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr\n",
+            "{p}non_col_other_atom : non_str_literal | {p}function_call | \"(\" {p}expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr\n",
+            "{p}gen_non_str : {p}arith_op_expr | {p}other_atom\n",
+            "{p}concat_lhs : {p}arith_op_expr | {p}atom_expr\n",
+            "{p}concat_expr : {p}concat_lhs ( \"||\" {p}concat_lhs )+\n",
+            "{p}str_val_expr : STRING_LITERAL | {p}concat_expr\n",
+            "{p}non_num_add : {p}str_val_expr | {p}gen_non_str\n",
+            "{p}atom_expr : literal_value | {p}function_call{col_piece} | \"(\" {p}expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+        ),
+        p = p,
+        col_piece = arith_col_piece,
+    );
+
+    if include_proj {
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}proj_expr\t: {p}proj_or_expr\n",
+                "{p}proj_or_expr\t: {p}proj_and_expr {p}or_t1\n",
+                "{p}proj_and_expr\t: {p}proj_not_expr {p}and_t1\n",
+                "{p}proj_not_expr\t: K_NOT? {p}proj_cmp_expr\n",
+                "{p}proj_op_add\t: ( \"-\" | \"+\" ) {p}proj_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )* ( \"||\" {p}concat_lhs )*\n",
+                "                | {p}proj_atom ( \"*\" | \"/\" | \"%\" ) {p}arith_atom ( ( \"*\" | \"/\" | \"%\" ) {p}arith_atom )* ( ( \"+\" | \"-\" ) {p}arith_mul )* ( \"||\" {p}concat_lhs )*\n",
+                "                | {p}proj_atom ( \"+\" | \"-\" ) {p}arith_mul ( ( \"+\" | \"-\" ) {p}arith_mul )* ( \"||\" {p}concat_lhs )*\n",
+                "                | {p}proj_atom ( \"||\" {p}concat_lhs )+\n",
+                "{p}proj_gen_add\t: {p}proj_op_add | {p}proj_other_atom\n",
+                "{p}proj_non_col_atom : {p}function_call | \"(\" {p}proj_expr \")\" | CAST_OPEN {p}expr K_AS type_name \")\" | EXISTS_OPEN exists_subquery_stmt \")\" | \"(\" subquery_stmt \")\" | {p}case_expr"
+            ),
+            p = p
+        );
+    }
+
+    if let Some(ref num) = typing.num_col_ref_rhs {
+        let _ = writeln!(out, "{p}num_col_ref : {num}");
+    }
+    if let Some(ref non_num) = typing.non_num_col_ref_rhs {
+        let _ = writeln!(out, "{p}non_num_col_ref : {non_num}");
+    }
+    if let Some(ref b) = typing.bool_col_ref_rhs {
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}bool_col_ref : {b}\n",
+                "{p}bool_rhs : K_TRUE | K_FALSE | K_NULL | {p}bool_col_ref | \"(\" {p}bool_rhs \")\" | CAST_OPEN {p}expr K_AS \"BOOLEAN\"i \")\"\n",
+                "{p}bool_cmp_tail : ( \"=\" | \"!=\" | \"<>\" ) {p}bool_rhs | IS_PRED | IN_OP \"(\" ( subquery_stmt | {p}bool_rhs ( \",\" {p}bool_rhs )* ) \")\"\n",
+                "{p}bool_cmp_expr : {p}bool_col_ref {p}bool_cmp_tail? | ( K_TRUE | K_FALSE ) ( \"=\" | \"!=\" | \"<>\" ) {p}bool_col_ref"
+            ),
+            p = p,
+            b = b,
+        );
+    }
+
+    match (has_num, has_non_num) {
+        (true, true) => {
+            let _ = writeln!(out, "{p}col_ref : {p}num_col_ref | {p}non_num_col_ref");
+        }
+        (true, false) => {
+            let _ = writeln!(out, "{p}col_ref : {p}num_col_ref");
+        }
+        (false, true) => {
+            let _ = writeln!(out, "{p}col_ref : {p}non_num_col_ref");
+        }
+        (false, false) => {}
+    }
+
+    let other_atom_rhs = if has_non_num {
+        format!("{p}non_num_col_ref | {p}non_col_other_atom")
+    } else {
+        format!("{p}non_col_other_atom")
+    };
+    let non_str_add_rhs = if has_num {
+        format!("{p}num_col_ref | {p}gen_non_str")
+    } else {
+        format!("{p}gen_non_str")
+    };
+    let add_expr_rhs = if has_num {
+        format!("{p}num_col_ref | {p}non_num_add")
+    } else {
+        format!("{p}non_num_add")
+    };
+
+    let mut cmp_branches = Vec::with_capacity(4);
+    let mut non_str_cmp_branches = Vec::with_capacity(2);
+    if has_num {
+        cmp_branches.push(format!("{p}num_col_ref {p}num_cmp_tail?"));
+        non_str_cmp_branches.push(format!("{p}num_col_ref {p}num_cmp_tail?"));
+    }
+    if has_bool {
+        cmp_branches.push(format!("{p}bool_cmp_expr"));
+    }
+    cmp_branches.push(format!("{p}str_val_expr {p}str_cmp_tail?"));
+    cmp_branches.push(format!("{p}gen_non_str {p}gen_cmp_tail?"));
+    non_str_cmp_branches.push(format!("{p}gen_non_str {p}gen_cmp_tail?"));
+
+    let _ = writeln!(
+        out,
+        concat!(
+            "{p}other_atom : {other}\n",
+            "{p}non_str_add : {ns_add}\n",
+            "{p}add_expr : {add}\n",
+            "{p}cmp_expr : {cmp}\n",
+            "{p}non_str_cmp : {ns_cmp}"
+        ),
+        p = p,
+        other = other_atom_rhs,
+        ns_add = non_str_add_rhs,
+        add = add_expr_rhs,
+        cmp = cmp_branches.join(" | "),
+        ns_cmp = non_str_cmp_branches.join(" | "),
+    );
+
+    if include_proj {
+        let mut proj_cmp_branches = Vec::with_capacity(3);
+        if has_num {
+            proj_cmp_branches.push(format!("{p}num_col_ref {p}num_cmp_tail?"));
+        }
+        if has_bool {
+            proj_cmp_branches.push(format!("{p}bool_cmp_expr"));
+        }
+        proj_cmp_branches.push(format!("{p}proj_gen_add {p}gen_cmp_tail?"));
+
+        let proj_other_rhs = if has_non_num {
+            format!("{p}non_num_col_ref | {p}proj_non_col_atom")
+        } else {
+            format!("{p}proj_non_col_atom")
+        };
+        let proj_atom_rhs = if has_num {
+            format!("{p}num_col_ref | {p}proj_other_atom")
+        } else {
+            format!("{p}proj_other_atom")
+        };
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}proj_cmp_expr\t: {proj_cmp}\n",
+                "{p}proj_other_atom\t: {proj_other}\n",
+                "{p}proj_atom\t: {proj_atom}"
+            ),
+            p = p,
+            proj_cmp = proj_cmp_branches.join(" | "),
+            proj_other = proj_other_rhs,
+            proj_atom = proj_atom_rhs,
+        );
+    }
+}

@@ -12,8 +12,9 @@ pub mod table_name;
 pub mod v2_pointer_bridge;
 
 pub use bound_sql::{
-    bind_query_ast, bind_sql_for_dialect, is_sql_utterance, inspect_sql_for_dialect, BoundReadQuery, BoundSqlStatement, BoundWriteStatement,
-    InsertColumnCheck, SqlBindError, WriteScopeProbe,
+    bind_query_ast, bind_sql_for_dialect, inspect_sql_for_dialect, is_sql_utterance,
+    BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck, SqlBindError,
+    WriteScopeProbe,
 };
 
 pub use grammar_trie::{
@@ -22,10 +23,11 @@ pub use grammar_trie::{
     inspect_all_table_schemas, inspect_table_schema, inspect_top_level_sql_clauses,
     is_portable_sql_reserved_keyword, is_quarantined_grammar_trie_decoy_column,
     sealed_mode_empty_payload_spec, validate_completed_sql_against_schemas,
-    validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery,
-    EpistemicSqlGrammarCartridge, SessionMutability, SqlJoinClauseShape, SqlQuoteBalance,
-    SqlSelectProjectionShape, SqlStatementVerb, SqlWhereClauseShape, DiscoveryPhase, PendingWriteObligation, EpistemicPhaseState,
-    TopLevelSqlClauseSummary, PORTABLE_SQL_DML_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
+    validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery, DiscoveryPhase,
+    EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability,
+    SqlJoinClauseShape, SqlQuoteBalance, SqlSelectProjectionShape, SqlStatementVerb,
+    SqlWhereClauseShape, TopLevelSqlClauseSummary, PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR,
+    PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{
     ColumnConstraint, ColumnSchema, TableSchema, WriteConfirmReply, WriteConfirmState,
@@ -35,9 +37,9 @@ pub use table_name::{IdentifierCaseSemantics, TableName};
 pub use backend::{
     clone_sqlite_via_sqlx_or_backup, format_describe_table_rows, format_show_tables_rows,
     format_sql_blob_cell, normalize_sql_type_name, redact_db_url_credentials, scrub_db_url_error,
-    CanonicalSqlType, DbAccessMode, DbTarget, GuardedWriteError, GuardedWriteOutcome,
-    LiveSqlxPool, ReadonlyQueryError, ReadonlyQueryOutcome, RedactedDbDisplay, SqlDialectKind,
-    SqlQueryBudget, SqlStreamLimitHit, SqlxMultiDbBackend,
+    CanonicalSqlType, DbAccessMode, DbTarget, GuardedWriteError, GuardedWriteOutcome, LiveSqlxPool,
+    ReadonlyQueryError, ReadonlyQueryOutcome, RedactedDbDisplay, SqlDialectKind, SqlQueryBudget,
+    SqlStreamLimitHit, SqlxMultiDbBackend,
 };
 pub use engine::{
     candidate_removal_matches, clone_backend_to_temp, collect_read_tables_via_sqlite_authorizer,
@@ -58,13 +60,13 @@ pub use relational_ast::{
 pub use session::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,
     format_abstain_payload_for_display, format_ask_payload_for_display, format_live_schema_summary,
-    format_observation_wire_chunk,
-    parse_ask_user_reply, parse_clarification_reply, strip_markdown_code_fence,
-    synthesize_step_grounded_plan_line, AskChitchatPolicy, AskInteractionMode, AskUserReply,
-    AskWidgetKind, CachedTurnGrammar, ColumnSchemaInfo, CoroutineStepEffect, DatabaseSnapshot,
-    DriverInterruptHandle, DriverObservation, EpistemicDomainEnv, EpisodeObservation,
-    LiveSqlSessionDriver, ObservationOperation, ObservationWireChunk, ReadPreviewSnapshot,
-    ReadPurpose, SqlExecutionBudget, SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState,
-    TurnStepDisposition, DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS,
-    DEFAULT_MAX_QUERY_ELAPSED, MAX_REPEATED_READ_INLINE_ROWS, MAX_SYNTHESIZED_PLAN_CHARS,
+    format_observation_wire_chunk, parse_ask_user_reply, parse_clarification_reply,
+    strip_markdown_code_fence, synthesize_step_grounded_plan_line, AskChitchatPolicy,
+    AskInteractionMode, AskUserReply, AskWidgetKind, CachedTurnGrammar, ColumnSchemaInfo,
+    CoroutineStepEffect, DatabaseSnapshot, DriverInterruptHandle, DriverObservation,
+    EpisodeObservation, EpistemicDomainEnv, LiveSqlSessionDriver, ObservationOperation,
+    ObservationWireChunk, ReadPreviewSnapshot, ReadPurpose, SqlExecutionBudget,
+    SqlExecutionLimitHit, TableSchemaInfo, TaskEpistemicState, TurnStepDisposition,
+    DEFAULT_MAX_MATERIALIZED_BYTES, DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
+    MAX_REPEATED_READ_INLINE_ROWS, MAX_SYNTHESIZED_PLAN_CHARS,
 };

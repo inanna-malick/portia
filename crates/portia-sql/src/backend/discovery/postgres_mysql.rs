@@ -56,8 +56,7 @@ pub(super) async fn discover_postgres_schemas(
     )
     .bind(&pg_schema)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut uniques_by_table: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
     for (tbl, _idx_name, cols) in pg_index_uniques {
         if !cols.is_empty() {
@@ -73,18 +72,19 @@ pub(super) async fn discover_postgres_schemas(
     )
     .bind(&pg_schema)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut triggers_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (tbl, name, timing, manip, stmt) in pg_triggers {
-        triggers_by_table.entry(tbl).or_default().push(compact_ws(
-            &format!("{name}: {timing} {manip} {stmt}"),
-        ));
+        triggers_by_table
+            .entry(tbl)
+            .or_default()
+            .push(compact_ws(&format!("{name}: {timing} {manip} {stmt}")));
     }
 
-    let discovered = sea_schema::postgres::discovery::SchemaDiscovery::new(pool.clone(), &pg_schema)
-        .discover()
-        .await?;
+    let discovered =
+        sea_schema::postgres::discovery::SchemaDiscovery::new(pool.clone(), &pg_schema)
+            .discover()
+            .await?;
     let mut out = Vec::with_capacity(discovered.tables.len());
     for tdef in discovered.tables {
         let pk_cols: BTreeSet<&str> = tdef
@@ -131,9 +131,8 @@ pub(super) async fn discover_postgres_schemas(
             .into_iter()
             .map(|chk| chk.expr)
             .collect();
-        let mut uniques: Vec<Vec<String>> = uniques_by_table
-            .remove(&tdef.info.name)
-            .unwrap_or_default();
+        let mut uniques: Vec<Vec<String>> =
+            uniques_by_table.remove(&tdef.info.name).unwrap_or_default();
         for uc in tdef.unique_constraints {
             if !uc.columns.is_empty() {
                 uniques.push(uc.columns);
@@ -170,8 +169,7 @@ pub(super) async fn discover_postgres_schemas(
         )
         .bind(&pg_schema)
         .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let defs_by_name: BTreeMap<String, String> = view_defs
             .into_iter()
             .map(|(n, d)| (n, compact_ws(&d)))
@@ -221,8 +219,7 @@ pub(super) async fn discover_mysql_schemas(
     )
     .bind(&db_name)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut checks_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (tbl, expr) in check_rows {
         checks_by_table.entry(tbl).or_default().push(expr);
@@ -236,13 +233,13 @@ pub(super) async fn discover_mysql_schemas(
     )
     .bind(&db_name)
     .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut triggers_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (tbl, name, timing, manip, stmt) in mysql_triggers {
-        triggers_by_table.entry(tbl).or_default().push(compact_ws(
-            &format!("{name}: {timing} {manip} {stmt}"),
-        ));
+        triggers_by_table
+            .entry(tbl)
+            .or_default()
+            .push(compact_ws(&format!("{name}: {timing} {manip} {stmt}")));
     }
 
     let discovered = sea_schema::mysql::discovery::SchemaDiscovery::new(pool.clone(), &db_name)
@@ -335,8 +332,7 @@ pub(super) async fn discover_mysql_schemas(
         )
         .bind(&db_name)
         .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let defs_by_name: BTreeMap<String, String> = view_defs
             .into_iter()
             .map(|(n, d)| (n, compact_ws(&d)))

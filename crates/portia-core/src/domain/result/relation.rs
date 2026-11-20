@@ -96,18 +96,16 @@ impl TypedRelation {
                     .iter()
                     .enumerate()
                     .any(|(other_j, other_key)| {
-                        other_j != exp_idx
-                            && recognized[other_j].is_none()
-                            && {
-                                let ok = other_key.to_ascii_lowercase();
-                                let act_low = self.columns[*only].to_ascii_lowercase();
-                                act_low
+                        other_j != exp_idx && recognized[other_j].is_none() && {
+                            let ok = other_key.to_ascii_lowercase();
+                            let act_low = self.columns[*only].to_ascii_lowercase();
+                            act_low
+                                .split(|c: char| !c.is_ascii_alphanumeric())
+                                .any(|tok| !tok.is_empty() && tok == ok)
+                                || ok
                                     .split(|c: char| !c.is_ascii_alphanumeric())
-                                    .any(|tok| !tok.is_empty() && tok == ok)
-                                    || ok
-                                        .split(|c: char| !c.is_ascii_alphanumeric())
-                                        .any(|tok| !tok.is_empty() && tok == act_low)
-                            }
+                                    .any(|tok| !tok.is_empty() && tok == act_low)
+                        }
                     });
                 if !competes {
                     used[*only] = true;
@@ -248,7 +246,7 @@ impl TypedRelation {
             let next_alias = match known[j] {
                 Some(k) if k == i => first_alias,
                 None if i >= first_alias && !known.contains(&Some(i)) => i + 1,
-                _ => continue,
+                Some(_) | None => continue,
             };
             chosen.push(i);
             if self.projected_rows_match(expected, chosen, ordered)

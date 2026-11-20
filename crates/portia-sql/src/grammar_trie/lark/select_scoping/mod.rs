@@ -1,0 +1,369 @@
+//! Prompt-blind (`∀prompt`) context-free `SELECT` / `JOIN` column scoping, single-head
+//! Mealy projection-list DFA (`Scalar ⊥ Aggregate`, max 12 columns), pair- and chain-scoped
+//! `JOIN ... USING (...)` across arbitrary probed relation counts and subqueries, lazy
+//! right-recursive `AND`/`OR`/`GROUP BY`/`ORDER BY` bounds, and Postgres `Boolean` type safety.
+
+mod epoch_anti_replay;
+mod expr_family;
+mod mealy_heads;
+mod multi_join;
+mod single_table;
+mod using_pairs;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use portia_core::TableSchema;
+
+use crate::backend::SqlDialectKind;
+use crate::TableName;
+
+use super::keywords_and_idents::compile_schema_ident_terminal;
+use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
+
+use epoch_anti_replay::CompiledReadRelationSpec;
+pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
+pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
+
+pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
+pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
+const MAX_USING_PAIRS: usize = 16;
+const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
+
+/// Column-reference typing for a scoped expression family across numeric, general non-numeric,
+/// and (on PostgreSQL) strict `Boolean` columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ScopedColumnTyping {
+    pub num_col_ref_rhs: Option<String>,
+    pub non_num_col_ref_rhs: Option<String>,
+    pub bool_col_ref_rhs: Option<String>,
+}
+
+impl ScopedColumnTyping {
+    pub(super) fn with_extra_terms(
+        &self,
+        extra_num: &[&str],
+        extra_non_num: &[&str],
+        extra_bool: &[&str],
+    ) -> Self {
+        fn append_rhs(base: Option<&str>, extras: &[&str]) -> Option<String> {
+            match (base, extras.is_empty()) {
+                (None, true) => None,
+                (Some(b), true) => Some(b.to_string()),
+                (None, false) => Some(extras.join(" | ")),
+                (Some(b), false) => Some(format!("{b} | {}", extras.join(" | "))),
+            }
+        }
+        Self {
+            num_col_ref_rhs: append_rhs(self.num_col_ref_rhs.as_deref(), extra_num),
+            non_num_col_ref_rhs: append_rhs(self.non_num_col_ref_rhs.as_deref(), extra_non_num),
+            bool_col_ref_rhs: append_rhs(self.bool_col_ref_rhs.as_deref(), extra_bool),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DiscoveredUsingCol {
+    pub col_key: String,
+    pub term_name: String,
+}
+
+pub(super) struct DiscoveredUsingPair {
+    pub i: usize,
+    pub j: usize,
+    pub group_idx: usize,
+    pub cols: Vec<DiscoveredUsingCol>,
+    pub col_keys: BTreeSet<String>,
+    pub using_clause: String,
+}
+
+pub(super) fn format_using_clause(terms: &[String]) -> String {
+    match terms {
+        [only] => format!("K_USING \"(\" {only} \")\""),
+        [t0, t1, ..] => {
+            format!("K_USING \"(\" ( {t0} | {t1} | {t0} \",\" {t1} | {t1} \",\" {t0} ) \")\"")
+        }
+        [] => unreachable!("non-empty USING terms"),
+    }
+}
+
+fn discover_all_schemas_using_clause(
+    terminal_defs: &mut Vec<String>,
+    dedup_schemas: &[&TableSchema],
+    rel_specs: &[CompiledReadRelationSpec],
+    any_self_fk: bool,
+    dialect: SqlDialectKind,
+) -> Option<String> {
+    if dedup_schemas.iter().any(|s| s.columns.is_empty())
+        && !any_self_fk
+        && dedup_schemas.len() >= 2
+    {
+        return Some("K_USING \"(\" column_name \")\"".to_string());
+    }
+    if any_self_fk || rel_specs.len() < 2 || rel_specs.iter().any(|r| r.untyped_any) {
+        return None;
+    }
+    let common: Vec<&String> = rel_specs[0]
+        .col_keys
+        .iter()
+        .filter(|k| rel_specs[1..].iter().all(|r| r.col_keys.contains(*k)))
+        .collect();
+    if !(1..=2).contains(&common.len()) {
+        return None;
+    }
+    let first_sc = dedup_schemas[rel_specs[0].schema_idx];
+    let mut terms = Vec::with_capacity(common.len());
+    for (k, key) in common.into_iter().enumerate() {
+        let spelling = first_sc
+            .columns
+            .iter()
+            .map(|c| c.name.trim())
+            .find(|t| !t.is_empty() && column_homonym_key(t, dialect) == *key)?;
+        let tname = format!("ALL_USING_C_{k}_IDENT");
+        terminal_defs.push(compile_schema_ident_terminal(
+            std::iter::once(spelling),
+            &tname,
+            dialect,
+        )?);
+        terms.push(tname);
+    }
+    Some(format_using_clause(&terms))
+}
+
+fn discover_pair_using_columns(
+    sc_a: &TableSchema,
+    sc_b: &TableSchema,
+    keys_b: &BTreeSet<String>,
+    dialect: SqlDialectKind,
+    allow_undeclared: bool,
+) -> (Vec<String>, bool) {
+    let mut cols_a = BTreeMap::new();
+    for c in &sc_a.columns {
+        let t = c.name.trim();
+        if !t.is_empty() {
+            cols_a.entry(column_homonym_key(t, dialect)).or_insert(t);
+        }
+    }
+    let (key_a, key_b) = (
+        TableName::for_dialect(&sc_a.table_name, dialect),
+        TableName::for_dialect(&sc_b.table_name, dialect),
+    );
+    let mut fk_shared = BTreeSet::new();
+    for (fks, tgt) in [(&sc_a.foreign_keys, &key_b), (&sc_b.foreign_keys, &key_a)] {
+        for fk in fks {
+            if TableName::for_dialect(&fk.parent_table, dialect) == *tgt {
+                let ck = column_homonym_key(fk.child_fk_column.trim(), dialect);
+                let pk = column_homonym_key(fk.parent_pk_column.trim(), dialect);
+                if !ck.is_empty() && ck == pk && cols_a.contains_key(&ck) && keys_b.contains(&ck) {
+                    fk_shared.insert(ck);
+                }
+            }
+        }
+    }
+    if (1..=2).contains(&fk_shared.len()) {
+        return (
+            fk_shared
+                .into_iter()
+                .filter_map(|k| cols_a.get(&k).map(|s| (*s).to_string()))
+                .collect(),
+            true,
+        );
+    }
+    if !allow_undeclared {
+        return (Vec::new(), false);
+    }
+    let pks: BTreeSet<String> = sc_a
+        .columns
+        .iter()
+        .chain(&sc_b.columns)
+        .filter(|c| c.is_primary_key() && !c.name.trim().is_empty())
+        .map(|c| column_homonym_key(c.name.trim(), dialect))
+        .collect();
+    let pk_shared: Vec<String> = cols_a
+        .keys()
+        .filter(|k| keys_b.contains(*k) && pks.contains(*k))
+        .cloned()
+        .collect();
+    let chosen = if (1..=2).contains(&pk_shared.len()) {
+        pk_shared
+    } else {
+        let all: Vec<String> = cols_a
+            .keys()
+            .filter(|k| keys_b.contains(*k))
+            .cloned()
+            .collect();
+        if (1..=2).contains(&all.len()) {
+            all
+        } else {
+            Vec::new()
+        }
+    };
+    (
+        chosen
+            .into_iter()
+            .filter_map(|k| cols_a.get(&k).map(|s| (*s).to_string()))
+            .collect(),
+        false,
+    )
+}
+
+fn discover_using_pairs(
+    terminal_defs: &mut Vec<String>,
+    dedup_schemas: &[&TableSchema],
+    rel_specs: &[CompiledReadRelationSpec],
+    dialect: SqlDialectKind,
+) -> Vec<DiscoveredUsingPair> {
+    if rel_specs.len() < 2 {
+        return Vec::new();
+    }
+    let allow_undeclared = rel_specs.len() <= MAX_USING_UNDECLARED_RELATIONS;
+    let mut cands = Vec::new();
+    for i in 0..rel_specs.len() {
+        for j in (i + 1)..rel_specs.len() {
+            let (ri, rj) = (&rel_specs[i], &rel_specs[j]);
+            if ri.has_self_fk || rj.has_self_fk || ri.untyped_any || rj.untyped_any {
+                continue;
+            }
+            let (cols, is_fk) = discover_pair_using_columns(
+                dedup_schemas[ri.schema_idx],
+                dedup_schemas[rj.schema_idx],
+                &rj.col_keys,
+                dialect,
+                allow_undeclared,
+            );
+            if !cols.is_empty() {
+                cands.push((is_fk, i, j, cols));
+            }
+        }
+    }
+    cands.sort_by_key(|(is_fk, i, j, _)| (!*is_fk, *i, *j));
+    cands.truncate(MAX_USING_PAIRS);
+    cands.sort_by_key(|(_, i, j, _)| (*i, *j));
+
+    let mut group_by_keys: BTreeMap<BTreeSet<String>, (usize, Vec<DiscoveredUsingCol>, String)> =
+        BTreeMap::new();
+    let mut pairs = Vec::with_capacity(cands.len());
+    for (_, i, j, using_cols) in cands {
+        let col_keys: BTreeSet<String> = using_cols
+            .iter()
+            .map(|u| column_homonym_key(u, dialect))
+            .collect();
+        let (group_idx, cols, using_clause) = if let Some(existing) = group_by_keys.get(&col_keys) {
+            existing.clone()
+        } else {
+            let (g_idx, mut cols, mut term_names, mut ok) =
+                (group_by_keys.len(), Vec::new(), Vec::new(), true);
+            for (k, u_col) in using_cols.iter().enumerate() {
+                let tname = format!("USING_K_{g_idx}_{k}_IDENT");
+                let Some(tdef) =
+                    compile_schema_ident_terminal(std::iter::once(u_col.as_str()), &tname, dialect)
+                else {
+                    ok = false;
+                    break;
+                };
+                terminal_defs.push(tdef);
+                term_names.push(tname.clone());
+                cols.push(DiscoveredUsingCol {
+                    col_key: column_homonym_key(u_col, dialect),
+                    term_name: tname,
+                });
+            }
+            if !ok || cols.is_empty() {
+                continue;
+            }
+            let u_clause = format_using_clause(&term_names);
+            group_by_keys.insert(col_keys.clone(), (g_idx, cols.clone(), u_clause.clone()));
+            (g_idx, cols, u_clause)
+        };
+        pairs.push(DiscoveredUsingPair {
+            i,
+            j,
+            group_idx,
+            cols,
+            col_keys,
+            using_clause,
+        });
+    }
+    pairs
+}
+
+pub(super) fn emit_select_scoping_rules(
+    out: &mut String,
+    terminal_defs: &mut Vec<String>,
+    dedup_schemas: &[&TableSchema],
+    partition: &SelectExprColumnPartition,
+    dialect: SqlDialectKind,
+    emit_full_select_scoping: bool,
+    epoch_scope: EpochReadScope<'_>,
+) -> QualifiedColumnRules {
+    let (rel_specs, qual_rules) = epoch_anti_replay::compile_read_relation_specs(
+        out,
+        terminal_defs,
+        dedup_schemas,
+        dialect,
+        emit_full_select_scoping,
+        epoch_scope,
+    );
+
+    let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
+    let all_shared_using_clause = discover_all_schemas_using_clause(
+        terminal_defs,
+        dedup_schemas,
+        &rel_specs,
+        any_self_fk,
+        dialect,
+    );
+    match &all_shared_using_clause {
+        Some(u_clause) => {
+            let _ = writeln!(out, "join_constraint\t: K_ON sc_expr | {u_clause}");
+        }
+        None => out.push_str("join_constraint\t: K_ON sc_expr\n"),
+    }
+
+    let discovered_pairs = discover_using_pairs(terminal_defs, dedup_schemas, &rel_specs, dialect);
+    using_pairs::emit_subquery_join_clause(out, &rel_specs, &discovered_pairs);
+
+    if !emit_full_select_scoping || rel_specs.is_empty() {
+        if emit_full_select_scoping {
+            mealy_heads::emit_fallback_select_rules(out);
+        }
+        return qual_rules;
+    }
+
+    if rel_specs.len() == 1 && !any_self_fk {
+        out.push_str(concat!(
+            "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+            "compound_tail\t: compound_operator select_core limit_tail?\n",
+            "select_stmt\t: select_single_ordered\n",
+            "select_core\t: select_single_core\n",
+        ));
+        single_table::emit_single_rel_core_and_ordered(out, rel_specs[0].unscoped_wildcard_seen);
+        return qual_rules;
+    }
+
+    out.push_str(concat!(
+        "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+        "compound_tail\t: compound_operator select_core limit_tail?\n",
+        "select_stmt\t: select_join_multi_ordered\n",
+        "            | select_single_ordered\n",
+        "select_core\t: select_single_core | select_join_multi\n",
+    ));
+    single_table::emit_single_table_select_rules(out, &rel_specs);
+    let multi_using_clause = if !discovered_pairs.is_empty() {
+        None
+    } else {
+        all_shared_using_clause.as_deref()
+    };
+    multi_join::emit_homonym_qualified_join_rules(
+        out,
+        terminal_defs,
+        dedup_schemas,
+        &rel_specs,
+        partition,
+        dialect,
+        &qual_rules,
+        multi_using_clause,
+        &discovered_pairs,
+    );
+    qual_rules
+}

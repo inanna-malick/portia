@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use portia_core::{CanonicalSqlType, TableSchema};
+use portia_core::{CanonicalSqlType, ColumnSchema, TableSchema};
 
 use crate::backend::SqlDialectKind;
 
@@ -50,59 +50,73 @@ pub(super) fn column_homonym_key(trimmed: &str, _dialect: SqlDialectKind) -> Str
 }
 
 #[inline]
-pub(super) fn is_postgres_strict_boolean(col_type: CanonicalSqlType, dialect: SqlDialectKind) -> bool {
+pub(super) fn is_postgres_strict_boolean(
+    col_type: CanonicalSqlType,
+    dialect: SqlDialectKind,
+) -> bool {
     dialect == SqlDialectKind::Postgres && col_type == CanonicalSqlType::Boolean
+}
+
+/// Partition an iterator of [`ColumnSchema`] references into disjoint homonym-safe column buckets
+/// with exhaustive `(seen_num, seen_bool, seen_other)` matching (`0` `_ =>` wildcards).
+pub(super) fn partition_columns_by_homonym<'a, I>(
+    cols: I,
+    dialect: SqlDialectKind,
+) -> CrossTableColumnSets<'a>
+where
+    I: IntoIterator<Item = &'a ColumnSchema> + Clone,
+{
+    let mut seen_num_keys = BTreeSet::new();
+    let mut seen_bool_keys = BTreeSet::new();
+    let mut seen_other_keys = BTreeSet::new();
+
+    for col in cols.clone() {
+        let trimmed = col.name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = column_homonym_key(trimmed, dialect);
+        if col.col_type.is_numeric() {
+            seen_num_keys.insert(key);
+        } else if is_postgres_strict_boolean(col.col_type, dialect) {
+            seen_bool_keys.insert(key);
+        } else {
+            seen_other_keys.insert(key);
+        }
+    }
+
+    let mut sets = CrossTableColumnSets::default();
+    for col in cols {
+        let trimmed = col.name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = column_homonym_key(trimmed, dialect);
+        match (
+            seen_num_keys.contains(&key),
+            seen_bool_keys.contains(&key),
+            seen_other_keys.contains(&key),
+        ) {
+            (true, false, false) => sets.strictly_numeric.push(trimmed),
+            (false, true, false) => sets.strictly_boolean.push(trimmed),
+            (false, false, true) => sets.strictly_non_numeric.push(trimmed),
+            (true, true, false)
+            | (true, false, true)
+            | (false, true, true)
+            | (true, true, true) => sets.homonym_mixed.push(trimmed),
+            (false, false, false) => {
+                unreachable!("every non-empty column inserted into at least one set")
+            }
+        }
+    }
+    sets
 }
 
 pub(super) fn partition_cross_table_columns<'a>(
     schemas: &'a [TableSchema],
     dialect: SqlDialectKind,
 ) -> CrossTableColumnSets<'a> {
-    let mut seen_num_keys = BTreeSet::new();
-    let mut seen_bool_keys = BTreeSet::new();
-    let mut seen_other_keys = BTreeSet::new();
-
-    for sc in schemas {
-        for col in &sc.columns {
-            let trimmed = col.name.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = column_homonym_key(trimmed, dialect);
-            if col.col_type.is_numeric() {
-                seen_num_keys.insert(key);
-            } else if is_postgres_strict_boolean(col.col_type, dialect) {
-                seen_bool_keys.insert(key);
-            } else {
-                seen_other_keys.insert(key);
-            }
-        }
-    }
-
-    let mut sets = CrossTableColumnSets::default();
-    for sc in schemas {
-        for col in &sc.columns {
-            let trimmed = col.name.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = column_homonym_key(trimmed, dialect);
-            match (
-                seen_num_keys.contains(&key),
-                seen_bool_keys.contains(&key),
-                seen_other_keys.contains(&key),
-            ) {
-                (true, false, false) => sets.strictly_numeric.push(trimmed),
-                (false, true, false) => sets.strictly_boolean.push(trimmed),
-                (false, false, true) => sets.strictly_non_numeric.push(trimmed),
-                (false, false, false) => {
-                    unreachable!("every non-empty column inserted into at least one set")
-                }
-                _ => sets.homonym_mixed.push(trimmed),
-            }
-        }
-    }
-    sets
+    partition_columns_by_homonym(schemas.iter().flat_map(|sc| sc.columns.iter()), dialect)
 }
 
 pub(super) fn classify_typed_column_partition(
@@ -143,7 +157,12 @@ pub(super) fn classify_typed_column_partition(
     }
 }
 
-fn compose_top_col_ref_rhs(has_unquoted_term: bool, has_qual: bool, qual_nt: &str, bare_nt: &str) -> Option<String> {
+fn compose_top_col_ref_rhs(
+    has_unquoted_term: bool,
+    has_qual: bool,
+    qual_nt: &str,
+    bare_nt: &str,
+) -> Option<String> {
     match (has_unquoted_term, has_qual) {
         (true, true) => Some(format!("{qual_nt} | {bare_nt}")),
         (true, false) => Some(format!("( table_name \".\" )? {bare_nt}")),

@@ -9,7 +9,9 @@ fn reply_for(decision: WriteDecisionSpec, step_idx: usize) -> portia_core::Sessi
     match decision {
         WriteDecisionSpec::Approve => portia_core::SessionInterruptReply::ApproveWrite,
         WriteDecisionSpec::Veto => portia_core::SessionInterruptReply::VetoWrite,
-        WriteDecisionSpec::Revise => portia_core::SessionInterruptReply::ReviseWrite {operator_note:format!("refine step {step_idx}")},
+        WriteDecisionSpec::Revise => portia_core::SessionInterruptReply::ReviseWrite {
+            operator_note: format!("refine step {step_idx}"),
+        },
     }
 }
 
@@ -22,7 +24,10 @@ fn check_blocked_or_rejected(
     decision: WriteDecisionSpec,
 ) -> Result<bool, TestCaseError> {
     if shadow.read_only || shadow.operator_vetoed {
-        prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
+        prop_assert!(
+            !obs.ok && obs.rows_affected == 0,
+            "step {step_idx}: {obs:?}"
+        );
         prop_assert_eq!(before_snap, after_snap);
         return Ok(true);
     }
@@ -30,7 +35,10 @@ fn check_blocked_or_rejected(
         match decision {
             WriteDecisionSpec::Approve => {}
             WriteDecisionSpec::Veto => {
-                prop_assert!(obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+                prop_assert!(
+                    obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(),
+                    "step {step_idx}: {obs:?}"
+                );
                 prop_assert_eq!(before_snap, after_snap);
                 shadow.operator_vetoed = true;
                 shadow.unchanged_repeat_read_at_version = None;
@@ -39,7 +47,10 @@ fn check_blocked_or_rejected(
             WriteDecisionSpec::Revise => {
                 shadow.pending_write = crate::PendingWriteObligation::PendingOperatorRevise;
                 shadow.unchanged_repeat_read_at_version = None;
-                prop_assert!(obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+                prop_assert!(
+                    obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(),
+                    "step {step_idx}: {obs:?}"
+                );
                 prop_assert_eq!(before_snap, after_snap);
                 return Ok(true);
             }
@@ -64,17 +75,28 @@ pub(super) fn step_write_op(
                 |_| Ok(reply.clone()),
             );
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
-            prop_assert!(obs.ok && obs.rows_affected == 2 && !obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+            prop_assert!(
+                obs.ok && obs.rows_affected == 2 && !obs.has_ask_reply(),
+                "step {step_idx}: {obs:?}"
+            );
             prop_assert_ne!(before_snap, after_snap);
             shadow.db_version += 1;
             shadow.unchanged_repeat_read_at_version = None;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow.pending_verification_tables.insert(TableName::from("accounts"));
-            shadow.pending_verification_tables.insert(TableName::from("audit_log"));
+            shadow
+                .pending_verification_tables
+                .insert(TableName::from("accounts"));
         }
         DriverTestOp::WriteInsertAuditRow { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -84,16 +106,28 @@ pub(super) fn step_write_op(
                 |_| Ok(reply.clone()),
             );
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
-            prop_assert!(obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+            prop_assert!(
+                obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(),
+                "step {step_idx}: {obs:?}"
+            );
             prop_assert_ne!(before_snap, after_snap);
             shadow.db_version += 1;
             shadow.unchanged_repeat_read_at_version = None;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow.pending_verification_tables.insert(TableName::from("audit_log"));
+            shadow
+                .pending_verification_tables
+                .insert(TableName::from("audit_log"));
         }
         DriverTestOp::WriteInsertPlainNote { decision } => {
             let nid = shadow.next_note_id;
@@ -102,10 +136,20 @@ pub(super) fn step_write_op(
             let reply = reply_for(decision, step_idx);
             let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
-            prop_assert!(obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(), "step {step_idx}: {obs:?}");
+            prop_assert!(
+                obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(),
+                "step {step_idx}: {obs:?}"
+            );
             prop_assert_ne!(before_snap, after_snap);
             shadow.notes_rows.insert(nid, body);
             shadow.next_note_id += 1;
@@ -113,7 +157,9 @@ pub(super) fn step_write_op(
             shadow.unchanged_repeat_read_at_version = None;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow.pending_verification_tables.insert(TableName::from("notes"));
+            shadow
+                .pending_verification_tables
+                .insert(TableName::from("notes"));
         }
         DriverTestOp::WriteUpdatePlainNote { decision } => {
             let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
@@ -122,7 +168,14 @@ pub(super) fn step_write_op(
             let reply = reply_for(decision, step_idx);
             let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
             if let Some(slot) = shadow.notes_rows.get_mut(&target_id) {
@@ -133,7 +186,9 @@ pub(super) fn step_write_op(
                 shadow.unchanged_repeat_read_at_version = None;
                 shadow.task_write_executed = true;
                 shadow.pending_write = crate::PendingWriteObligation::None;
-                shadow.pending_verification_tables.insert(TableName::from("notes"));
+                shadow
+                    .pending_verification_tables
+                    .insert(TableName::from("notes"));
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -147,7 +202,14 @@ pub(super) fn step_write_op(
             let reply = reply_for(decision, step_idx);
             let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
             if shadow.notes_rows.remove(&target_id).is_some() {
@@ -157,7 +219,9 @@ pub(super) fn step_write_op(
                 shadow.unchanged_repeat_read_at_version = None;
                 shadow.task_write_executed = true;
                 shadow.pending_write = crate::PendingWriteObligation::None;
-                shadow.pending_verification_tables.insert(TableName::from("notes"));
+                shadow
+                    .pending_verification_tables
+                    .insert(TableName::from("notes"));
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -173,10 +237,20 @@ pub(super) fn step_write_op(
                 |_| Ok(reply.clone()),
             );
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
-            prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
+            prop_assert!(
+                !obs.ok && obs.rows_affected == 0,
+                "step {step_idx}: {obs:?}"
+            );
             prop_assert_eq!(before_snap, after_snap);
             shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
             shadow.observe_rejected_write(crate::SqlWriteOp::Update, "accounts");
@@ -189,10 +263,20 @@ pub(super) fn step_write_op(
                 |_| Ok(reply.clone()),
             );
             let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(step_idx, &obs, &before_snap, &after_snap, shadow, decision)? {
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
                 return Ok(());
             }
-            prop_assert!(!obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
+            prop_assert!(
+                !obs.ok && obs.rows_affected == 0,
+                "step {step_idx}: {obs:?}"
+            );
             prop_assert_eq!(before_snap, after_snap);
             shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
             shadow.observe_rejected_write(crate::SqlWriteOp::Insert, "audit_log");

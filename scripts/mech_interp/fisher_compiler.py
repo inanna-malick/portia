@@ -62,16 +62,19 @@ def _resolve_final_norm_scale(geom: Dict[str, Any], d: int) -> torch.Tensor:
     return torch.ones(d, dtype=torch.float32)
 
 
-def _find_portia_cli_binary() -> Optional[Path]:
+def _find_portia_cli_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
     env_bin = os.environ.get("PORTIA_CLI_BIN")
-    if env_bin and Path(env_bin).is_file():
+    if repo_root is None and env_bin and Path(env_bin).is_file():
         return Path(env_bin)
-    repo_root = Path(__file__).resolve().parents[2]
-    for rel in ("target/release/portia-cli", "target/debug/portia-cli"):
-        cand = repo_root / rel
-        if cand.is_file():
-            return cand
-    return None
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    candidates = [
+        root / rel
+        for rel in ("target/release/portia-cli", "target/debug/portia-cli")
+        if (root / rel).is_file()
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def resolve_lowered_circuit_plan(
@@ -2247,7 +2250,7 @@ def compile_fisher_cartridge_from_captures(
         neg_res_pos1: List[int] = []
         neg_res_int3: List[int] = []
         cand_r4_runs: List[Tuple[int, int]] = []
-        r10_runs: List[Tuple[int, int]] = []
+        raw_r10_runs: List[Tuple[int, int]] = []
         for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
             if bname_r != "ModePayload:Result" or hi_r - lo_r < 7:
                 continue
@@ -2264,24 +2267,70 @@ def compile_fisher_cartridge_from_captures(
             if is_r4:
                 cand_r4_runs.append((lo_r, hi_r))
             else:
-                # `R10_result_after_verify` (including `0`-row `DELETE` verify) -> hard `pos=2` negative!
+                raw_r10_runs.append((lo_r, hi_r))
+
+        # Guard `R10_result_after_verify` empty-rows selection so any `R10` span carrying
+        # non-empty `rows` (`[{"...`) never contaminates `U_r10_p3`, `neg_r10_pos2`, or
+        # `neg_plan_r10_pos0`:
+        explicit_empty_pos2 = {int(i) for i in (meta.get("empty_result_pos2_indices") or [])}
+        explicit_nonempty_pos2 = {int(i) for i in (meta.get("nonempty_result_pos2_indices") or [])}
+        row_tok_ids = meta.get("capture_row_token_ids") or meta.get("row_token_ids") or []
+        has_row_tok_ids = isinstance(row_tok_ids, list) and len(row_tok_ids) == n_rows
+        prom_tok_id = int(res_diode["promote_token_id"])
+        supp_tok_set = {int(t) for t in res_diode.get("suppress_token_ids", [])}
+
+        undecided_r10_runs: List[Tuple[int, int]] = []
+        r10_runs: List[Tuple[int, int]] = []
+        nonempty_r10_starts: set[int] = set()
+        for lo_r, hi_r in raw_r10_runs:
+            p2_idx = lo_r + 2
+            if p2_idx in explicit_nonempty_pos2 or (has_row_tok_ids and int(row_tok_ids[p2_idx]) == prom_tok_id):
+                nonempty_r10_starts.add(lo_r)
+                continue
+            if p2_idx in explicit_empty_pos2 or (has_row_tok_ids and int(row_tok_ids[p2_idx]) in supp_tok_set):
                 r10_runs.append((lo_r, hi_r))
-                neg_r10_pos2.append(lo_r + 2)
+                continue
+            undecided_r10_runs.append((lo_r, hi_r))
+
+        if len(undecided_r10_runs) >= 3:
+            U_cand_p3 = F.normalize(
+                X_all[[lo + 3 for lo, _ in undecided_r10_runs]].float(), dim=1
+            )
+            sim_mat = U_cand_p3 @ U_cand_p3.T
+            medoid_idx = int(torch.median(sim_mat, dim=1).values.argmax().item())
+            medoid_sims = sim_mat[medoid_idx]
+            if float(medoid_sims.median().item()) >= 0.80:
+                for idx_u, (lo_u, hi_u) in enumerate(undecided_r10_runs):
+                    if float(medoid_sims[idx_u].item()) >= 0.72:
+                        r10_runs.append((lo_u, hi_u))
+                    else:
+                        nonempty_r10_starts.add(lo_u)
+            else:
+                r10_runs.extend(undecided_r10_runs)
+        else:
+            r10_runs.extend(undecided_r10_runs)
+
+        neg_r10_pos2.extend(lo_r + 2 for lo_r, _ in r10_runs)
 
         # Filter `pos_res` strictly to non-empty `<result>` spans (routing any `0`-row `R4`
         # `{"rows":[]}` span whose post-`pos=2` token matches the empty-`rows` `R10` manifold
         # or explicit `empty_result_pos2_indices` into `neg_r10_pos2`):
-        explicit_empty_pos2 = {int(i) for i in (meta.get("empty_result_pos2_indices") or [])}
         U_r10_p3 = (
             F.normalize(X_all[[lo + 3 for lo, _ in r10_runs]].float(), dim=1)
             if r10_runs
             else None
         )
-        filtered_pos_res: List[int] = []
+        filtered_pos_res: List[int] = [lo_r + 2 for lo_r in sorted(nonempty_r10_starts)]
         inferred_empty_r4_pos2: List[int] = []
+        matched_r4_count = 0
         for lo_r, _hi_r in cand_r4_runs:
             if (lo_r + 2) in explicit_empty_pos2:
                 neg_r10_pos2.append(lo_r + 2)
+                continue
+            if (lo_r + 2) in explicit_nonempty_pos2 or (
+                has_row_tok_ids and int(row_tok_ids[lo_r + 2]) == prom_tok_id
+            ):
+                filtered_pos_res.append(lo_r + 2)
                 continue
             if U_r10_p3 is not None and U_r10_p3.shape[0] > 0:
                 v_p3 = F.normalize(X_all[lo_r + 3].float().unsqueeze(0), dim=1)
@@ -2289,11 +2338,18 @@ def compile_fisher_cartridge_from_captures(
                     inferred_empty_r4_pos2.append(lo_r + 2)
                     continue
             filtered_pos_res.append(lo_r + 2)
-        if filtered_pos_res or explicit_empty_pos2:
+            matched_r4_count += 1
+        if matched_r4_count > 0 or explicit_empty_pos2 or not cand_r4_runs:
             pos_res = filtered_pos_res
             neg_r10_pos2.extend(inferred_empty_r4_pos2)
         else:
-            pos_res = [lo_r + 2 for lo_r, _ in cand_r4_runs]
+            # Every `R4` run collided with `U_r10_p3` without explicit empty tags -> `r10_runs`
+            # was non-empty rather than `{"rows":[]}`; drop tainted `r10_runs` from `neg_r10_pos2`!
+            pos_res = [lo_r + 2 for lo_r, _ in cand_r4_runs] + [
+                lo_r + 2 for lo_r in sorted(nonempty_r10_starts)
+            ]
+            nonempty_r10_starts.update(lo_r for lo_r, _ in r10_runs)
+            neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_pos2]
         v_prom_res = _tok_eff(int(res_diode["promote_token_id"]))
         supp_vs_res = [
             _tok_eff(int(t))
@@ -2390,7 +2446,12 @@ def compile_fisher_cartridge_from_captures(
                     and _row_bytes(runs_r[r_idx - 1][1]) in r4_keys
                 )
                 neg_plan_int.extend(range(lo_r + 1, hi_r))
-                if is_r4_plan:
+                next_is_nonempty_r10 = (
+                    r_idx + 1 < len(runs_r)
+                    and runs_r[r_idx + 1][0] == "ModePayload:Result"
+                    and runs_r[r_idx + 1][1] in nonempty_r10_starts
+                )
+                if is_r4_plan or next_is_nonempty_r10:
                     pos_plan_r4.append(lo_r)
                 else:
                     neg_plan_r10_pos0.append(lo_r)

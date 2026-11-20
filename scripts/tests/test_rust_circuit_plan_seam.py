@@ -529,6 +529,119 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertGreater(float((xt[1] @ wg_pr4).item()), 3.0)
             self.assertLess(float((xt[27] @ wg_pr4).item()), -4.0)
 
+    def test_find_portia_cli_binary_prefers_newer_mtime_and_guards_nonempty_r10_outliers(self) -> None:
+        import os
+        import mech_interp.fisher_compiler as fc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel_bin = root / "target" / "release" / "portia-cli"
+            dbg_bin = root / "target" / "debug" / "portia-cli"
+            rel_bin.parent.mkdir(parents=True)
+            dbg_bin.parent.mkdir(parents=True)
+            rel_bin.write_text("#!/bin/sh\n")
+            dbg_bin.write_text("#!/bin/sh\n")
+
+            os.utime(rel_bin, (1000.0, 1000.0))
+            os.utime(dbg_bin, (2000.0, 2000.0))
+            self.assertEqual(fc._find_portia_cli_binary(root), dbg_bin)
+
+            os.utime(rel_bin, (3000.0, 3000.0))
+            self.assertEqual(fc._find_portia_cli_binary(root), rel_bin)
+
+            # Verify a non-empty R10 outlier among empty R10 episodes does not poison U_r10_p3
+            # or misclassify non-empty R4 spans into neg_r10_pos2:
+            rng = np.random.default_rng(19)
+            d = 32
+            # 5 episodes × 13 rows = 65 rows:
+            # ep0 = non-empty R4, ep1..ep3 = 3 empty R10s, ep4 = 1 non-empty R10 sharing ep0's pos=3!
+            x = rng.normal(0.0, 1.0, size=(65, d))
+            empty_p3 = rng.normal(0.0, 1.0, size=(d,))
+            empty_p3 /= np.linalg.norm(empty_p3)
+            nonempty_p3 = rng.normal(0.0, 1.0, size=(d,))
+            nonempty_p3 /= np.linalg.norm(nonempty_p3)
+            for ep_empty in (1, 2, 3):
+                x[ep_empty * 13 + 8] = 5.0 * empty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
+            x[0 * 13 + 8] = 5.0 * nonempty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
+            x[4 * 13 + 8] = 5.0 * nonempty_p3 + 0.02 * rng.normal(0.0, 1.0, size=(d,))
+
+            named = {}
+            for idx, key in enumerate(
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "763", "3301", "8631", "24624", "32451", "64331", "353"]
+            ):
+                v = [0.0] * d
+                v[idx % d] = 1.0
+                named[key] = v
+            row_banks = (["OrientTrunk"] + ["ModePlan:Result"] * 4 + ["ModePayload:Result"] * 8) * 5
+            traj_ids = [ep for ep in range(5) for _ in range(13)]
+            bundle = {
+                "status": "activations",
+                "model_family": "Qwen/Qwen3.5-0.8B-Base",
+                "checkpoint_revision": "test-rev",
+                "base_intermediate_size": 3584,
+                "widened_slots": 64,
+                "activations": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
+                "residuals": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
+                "row_trajectory_ids": traj_ids,
+                "capture_row_banks": row_banks,
+                "compiler_weight_geometry": {"norm_weight": [0.05] * d, "named_token_unembeddings": named},
+                "obligations": [
+                    {
+                        "obligation_id": "R1_probe_catalog_initial",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Probe",
+                        "layer": 22,
+                        "slot_lo": 3584,
+                        "slot_hi": 3586,
+                        "positive_prompt_indices": [0],
+                        "negative_prompt_indices": [13, 26, 39, 52],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                    {
+                        "obligation_id": "R4_result_readonly_answer",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Result",
+                        "layer": 22,
+                        "slot_lo": 3586,
+                        "slot_hi": 3588,
+                        "positive_prompt_indices": [0],
+                        "negative_prompt_indices": [],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                    {
+                        "obligation_id": "R10_result_after_verify",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Result",
+                        "layer": 22,
+                        "slot_lo": 3588,
+                        "slot_hi": 3590,
+                        "positive_prompt_indices": [13, 26, 39, 52],
+                        "negative_prompt_indices": [],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                ],
+            }
+            cpath = root / "r10_outlier.json"
+            cpath.write_text(json.dumps(bundle))
+            res = compile_fisher_cartridge_from_captures(cpath, include_mode_plan=True)
+            wg_res = torch.tensor(res["manifest"]["banks"]["ModePayload:Result"]["22"][0]["w_gate"][0], dtype=torch.float32)
+            xt = torch.tensor(x, dtype=torch.float32)
+            self.assertGreater(float((xt[7] @ wg_res).item()), 3.0)
+            self.assertGreater(float((xt[59] @ wg_res).item()), 3.0)
+            self.assertLess(float((xt[20] @ wg_res).item()), -4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,346 @@
+//! Single-head Mealy projection-list DFA (`Scalar ⊥ Ungrouped-Aggregate ⊥ Mandatory-GROUP-BY`)
+//! and bounded post-`FROM` `WHERE` / `GROUP BY` / `HAVING` / `ORDER BY` tail emitters.
+
+use std::fmt::Write as _;
+
+use super::MAX_SELECT_PROJECTION_COLS;
+
+pub(super) fn emit_bounded_comma_tail(
+    out: &mut String,
+    rule_prefix: &str,
+    item_nt: &str,
+    max_extra: usize,
+) {
+    for k in 1..max_extra {
+        let next = k + 1;
+        let _ = writeln!(
+            out,
+            "{rule_prefix}_{k}\t: ( \",\" {item_nt} {rule_prefix}_{next} )?"
+        );
+    }
+    let _ = writeln!(out, "{rule_prefix}_{max_extra}\t: ( \",\" {item_nt} )?");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_single_head_mealy_select(
+    out: &mut String,
+    stmt_rule: &str,
+    p: &str,
+    sc_col: &str,
+    agg_col: &str,
+    any_col: &str,
+    from_sc_nt: &str,
+    from_agg_nt: &str,
+    from_grp_nt: &str,
+) {
+    let _ = writeln!(
+        out,
+        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {sc_col} {p}ms_1 | {agg_col} {p}ma_1 )"
+    );
+    for k in 1..MAX_SELECT_PROJECTION_COLS {
+        let next = k + 1;
+        let _ = writeln!(
+            out,
+            "{p}ms_{k}\t: \",\" {sc_col} {p}ms_{next} | \",\" {agg_col} {p}mm_{next} | {from_sc_nt}"
+        );
+        let _ = writeln!(
+            out,
+            "{p}ma_{k}\t: \",\" {agg_col} {p}ma_{next} | \",\" {sc_col} {p}mm_{next} | {from_agg_nt}"
+        );
+        if k >= 2 {
+            let _ = writeln!(
+                out,
+                "{p}mm_{k}\t: \",\" {any_col} {p}mm_{next} | {from_grp_nt}"
+            );
+        }
+    }
+    let cap = MAX_SELECT_PROJECTION_COLS;
+    let _ = writeln!(out, "{p}ms_{cap}\t: {from_sc_nt}");
+    let _ = writeln!(out, "{p}ma_{cap}\t: {from_agg_nt}");
+    let _ = writeln!(out, "{p}mm_{cap}\t: {from_grp_nt}");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_wildcard_gated_mealy_select(
+    out: &mut String,
+    stmt_rule: &str,
+    p: &str,
+    non_wild_sc_col: &str,
+    wild_atom: &str,
+    agg_col: &str,
+    any_col: &str,
+    from_sc_nt: &str,
+    from_wild_sc_nt: &str,
+    from_agg_nt: &str,
+    from_grp_nt: &str,
+) {
+    let sc_any = format!("{p}mw_sc_any");
+    let _ = writeln!(out, "{sc_any}\t: {wild_atom} | {non_wild_sc_col}");
+    let _ = writeln!(
+        out,
+        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {non_wild_sc_col} {p}ms_1 | {wild_atom} {p}mw_1 | {agg_col} {p}ma_1 )"
+    );
+    for k in 1..MAX_SELECT_PROJECTION_COLS {
+        let next = k + 1;
+        let _ = writeln!(
+            out,
+            "{p}ms_{k}\t: \",\" {non_wild_sc_col} {p}ms_{next} | \",\" {wild_atom} {p}mw_{next} | \",\" {agg_col} {p}mm_{next} | {from_sc_nt}"
+        );
+        let _ = writeln!(
+            out,
+            "{p}mw_{k}\t: \",\" {sc_any} {p}mw_{next} | \",\" {agg_col} {p}mm_{next} | {from_wild_sc_nt}"
+        );
+        let _ = writeln!(
+            out,
+            "{p}ma_{k}\t: \",\" {agg_col} {p}ma_{next} | \",\" {sc_any} {p}mm_{next} | {from_agg_nt}"
+        );
+        if k >= 2 {
+            let _ = writeln!(
+                out,
+                "{p}mm_{k}\t: \",\" {any_col} {p}mm_{next} | {from_grp_nt}"
+            );
+        }
+    }
+    let cap = MAX_SELECT_PROJECTION_COLS;
+    let _ = writeln!(out, "{p}ms_{cap}\t: {from_sc_nt}");
+    let _ = writeln!(out, "{p}mw_{cap}\t: {from_wild_sc_nt}");
+    let _ = writeln!(out, "{p}ma_{cap}\t: {from_agg_nt}");
+    let _ = writeln!(out, "{p}mm_{cap}\t: {from_grp_nt}");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_from_tails_ord_and_core(
+    out: &mut String,
+    p: &str,
+    from_target_rhs: &str,
+    where_expr_nt: &str,
+    grp_term_nt: &str,
+    having_nt: &str,
+    agg_having_nt: &str,
+    sc_ord_nt: &str,
+    agg_ord_nt: &str,
+    any_ord_nt: &str,
+    emit_wild_req_where: bool,
+) {
+    emit_bounded_comma_tail(out, &format!("{p}gt"), grp_term_nt, 5);
+    emit_bounded_comma_tail(out, &format!("{p}osc"), sc_ord_nt, 4);
+    emit_bounded_comma_tail(out, &format!("{p}oag"), agg_ord_nt, 4);
+    emit_bounded_comma_tail(out, &format!("{p}oan"), any_ord_nt, 4);
+
+    let _ = writeln!(
+        out,
+        concat!(
+            "{p}grp_clause\t: K_GROUP K_BY {grp} {p}gt_1 ( K_HAVING {hav} )?\n",
+            "{p}end_sc\t: ( K_ORDER K_BY {osc} {p}osc_1 )? limit_tail? | compound_tail\n",
+            "{p}end_agg\t: ( K_ORDER K_BY {oag} {p}oag_1 )? limit_tail? | compound_tail\n",
+            "{p}end_any\t: ( K_ORDER K_BY {oan} {p}oan_1 )? limit_tail? | compound_tail\n",
+            "{p}f_sc_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | {p}end_sc )\n",
+            "{p}f_agg_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause {p}end_any | ( K_HAVING {ahav} )? {p}end_agg )\n",
+            "{p}f_grp_ord\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause {p}end_any\n",
+            "{p}f_sc_core\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause?\n",
+            "{p}f_agg_core\t: K_FROM {tgt} ( K_WHERE {whr} )? ( {p}grp_clause | ( K_HAVING {ahav} )? )\n",
+            "{p}f_grp_core\t: K_FROM {tgt} ( K_WHERE {whr} )? {p}grp_clause"
+        ),
+        p = p,
+        tgt = from_target_rhs,
+        whr = where_expr_nt,
+        grp = grp_term_nt,
+        hav = having_nt,
+        ahav = agg_having_nt,
+        osc = sc_ord_nt,
+        oag = agg_ord_nt,
+        oan = any_ord_nt,
+    );
+    if emit_wild_req_where {
+        let _ = writeln!(
+            out,
+            concat!(
+                "{p}f_wsc_ord\t: K_FROM {tgt} ( K_WHERE {whr} ( {p}grp_clause {p}end_any | {p}end_sc ) | {p}grp_clause {p}end_any )\n",
+                "{p}f_wsc_core\t: K_FROM {tgt} ( K_WHERE {whr} {p}grp_clause? | {p}grp_clause )"
+            ),
+            p = p,
+            tgt = from_target_rhs,
+            whr = where_expr_nt,
+        );
+    }
+}
+
+pub(super) fn emit_fallback_select_rules(out: &mut String) {
+    out.push_str(concat!(
+        "limit_tail\t: K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )?\n",
+        "compound_tail\t: compound_operator select_core limit_tail?\n",
+        "select_stmt\t: select_single_ordered\n",
+        "select_core\t: select_single_core\n",
+    ));
+    emit_from_tails_ord_and_core(
+        out,
+        "fb_",
+        "join_clause",
+        "sc_expr",
+        "sc_proj_expr",
+        "having_expr",
+        "agg_having_expr",
+        "sc_ordering_term",
+        "agg_ordering_term",
+        "ordering_term",
+        false,
+    );
+    emit_single_head_mealy_select(
+        out,
+        "select_single_ordered",
+        "fbo_",
+        "sc_result_column",
+        "agg_res_col",
+        "result_column",
+        "fb_f_sc_ord",
+        "fb_f_agg_ord",
+        "fb_f_grp_ord",
+    );
+    emit_single_head_mealy_select(
+        out,
+        "select_single_core",
+        "fbc_",
+        "sc_result_column",
+        "agg_res_col",
+        "result_column",
+        "fb_f_sc_core",
+        "fb_f_agg_core",
+        "fb_f_grp_core",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_integrated_join_mealy_select(
+    out: &mut String,
+    stmt_rule: &str,
+    p: &str,
+    tag: &str,
+    from_sc_nt: &str,
+    from_agg_nt: &str,
+    from_grp_nt: &str,
+    head_using_prefixes: &[String],
+    from_using_prefixes: &[String],
+) {
+    let mut head_branches = vec![
+        format!("jn_sc_res_col {p}ms_1"),
+        format!("jn_agg_res_col {p}ma_1"),
+    ];
+    for up in head_using_prefixes {
+        head_branches.push(format!("{up}only_col {up}{tag}ms_1"));
+        head_branches.push(format!("{up}only_agg {up}{tag}ma_1"));
+    }
+    let _ = writeln!(
+        out,
+        "{stmt_rule}\t: K_SELECT ( K_DISTINCT | K_ALL )? ( {} )",
+        head_branches.join(" | ")
+    );
+
+    let f_suffix = if tag == "o_" { "_ord" } else { "_core" };
+    let mut all_f_sc = vec![from_sc_nt.to_string()];
+    let mut all_f_agg = vec![from_agg_nt.to_string()];
+    let mut all_f_grp = vec![from_grp_nt.to_string()];
+    for up in from_using_prefixes {
+        all_f_sc.push(format!("{up}f_sc{f_suffix}"));
+        all_f_agg.push(format!("{up}f_agg{f_suffix}"));
+        all_f_grp.push(format!("{up}f_grp{f_suffix}"));
+    }
+    let (f_sc_u, f_agg_u, f_grp_u) = (
+        all_f_sc.join(" | "),
+        all_f_agg.join(" | "),
+        all_f_grp.join(" | "),
+    );
+
+    for k in 1..MAX_SELECT_PROJECTION_COLS {
+        let next = k + 1;
+        let mut ms_b = vec![
+            format!("\",\" jn_sc_res_col {p}ms_{next}"),
+            format!("\",\" jn_agg_res_col {p}mm_{next}"),
+        ];
+        let mut ma_b = vec![
+            format!("\",\" jn_agg_res_col {p}ma_{next}"),
+            format!("\",\" jn_sc_res_col {p}mm_{next}"),
+        ];
+        for up in head_using_prefixes {
+            ms_b.push(format!("\",\" {up}only_col {up}{tag}ms_{next}"));
+            ms_b.push(format!("\",\" {up}only_agg {up}{tag}mm_{next}"));
+            ma_b.push(format!("\",\" {up}only_agg {up}{tag}ma_{next}"));
+            ma_b.push(format!("\",\" {up}only_col {up}{tag}mm_{next}"));
+        }
+        ms_b.push(f_sc_u.clone());
+        ma_b.push(f_agg_u.clone());
+        let _ = writeln!(out, "{p}ms_{k}\t: {}", ms_b.join(" | "));
+        let _ = writeln!(out, "{p}ma_{k}\t: {}", ma_b.join(" | "));
+
+        if k >= 2 {
+            let mut mm_b = vec![format!("\",\" jn_res_col {p}mm_{next}")];
+            for up in head_using_prefixes {
+                mm_b.push(format!(
+                    "\",\" ( {up}only_col | {up}only_agg ) {up}{tag}mm_{next}"
+                ));
+            }
+            mm_b.push(f_grp_u.clone());
+            let _ = writeln!(out, "{p}mm_{k}\t: {}", mm_b.join(" | "));
+        }
+    }
+    let cap = MAX_SELECT_PROJECTION_COLS;
+    let _ = writeln!(out, "{p}ms_{cap}\t: {f_sc_u}");
+    let _ = writeln!(out, "{p}ma_{cap}\t: {f_agg_u}");
+    let _ = writeln!(out, "{p}mm_{cap}\t: {f_grp_u}");
+}
+
+pub(super) fn emit_post_handoff_mealy_tails(
+    out: &mut String,
+    up: &str,
+    up_sc: &str,
+    chain_handoffs: &[(String, String)],
+) {
+    for (tag, suf) in [("o_", "_ord"), ("c_", "_core")] {
+        let mut f_sc_list = vec![format!("{up}f_sc{suf}")];
+        let mut f_agg_list = vec![format!("{up}f_agg{suf}")];
+        let mut f_grp_list = vec![format!("{up}f_grp{suf}")];
+        for (_, ch_up) in chain_handoffs {
+            f_sc_list.push(format!("{ch_up}f_sc{suf}"));
+            f_agg_list.push(format!("{ch_up}f_agg{suf}"));
+            f_grp_list.push(format!("{ch_up}f_grp{suf}"));
+        }
+        let (f_sc, f_agg, f_grp) = (
+            f_sc_list.join(" | "),
+            f_agg_list.join(" | "),
+            f_grp_list.join(" | "),
+        );
+        for k in 1..MAX_SELECT_PROJECTION_COLS {
+            let next = k + 1;
+            let mut ms_b = vec![
+                format!("\",\" {up_sc}res_col {up}{tag}ms_{next}"),
+                format!("\",\" {up}agg_res_col {up}{tag}mm_{next}"),
+            ];
+            let mut ma_b = vec![
+                format!("\",\" {up}agg_res_col {up}{tag}ma_{next}"),
+                format!("\",\" {up_sc}res_col {up}{tag}mm_{next}"),
+            ];
+            let mut mm_b = vec![format!("\",\" {up}res_col {up}{tag}mm_{next}")];
+            for (oth_up, ch_up) in chain_handoffs {
+                ms_b.push(format!("\",\" {oth_up}only_col {ch_up}{tag}ms_{next}"));
+                ms_b.push(format!("\",\" {oth_up}only_agg {ch_up}{tag}mm_{next}"));
+                ma_b.push(format!("\",\" {oth_up}only_agg {ch_up}{tag}ma_{next}"));
+                ma_b.push(format!("\",\" {oth_up}only_col {ch_up}{tag}mm_{next}"));
+                mm_b.push(format!(
+                    "\",\" ( {oth_up}only_col | {oth_up}only_agg ) {ch_up}{tag}mm_{next}"
+                ));
+            }
+            ms_b.push(f_sc.clone());
+            ma_b.push(f_agg.clone());
+            mm_b.push(f_grp.clone());
+            let _ = writeln!(out, "{up}{tag}ms_{k}\t: {}", ms_b.join(" | "));
+            let _ = writeln!(out, "{up}{tag}ma_{k}\t: {}", ma_b.join(" | "));
+            if k >= 2 {
+                let _ = writeln!(out, "{up}{tag}mm_{k}\t: {}", mm_b.join(" | "));
+            }
+        }
+        let cap = MAX_SELECT_PROJECTION_COLS;
+        let _ = writeln!(
+            out,
+            "{up}{tag}ms_{cap}\t: {f_sc}\n{up}{tag}ma_{cap}\t: {f_agg}\n{up}{tag}mm_{cap}\t: {f_grp}"
+        );
+    }
+}

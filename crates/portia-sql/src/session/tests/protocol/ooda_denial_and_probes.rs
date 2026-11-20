@@ -45,7 +45,11 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     let revised = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 999 WHERE account_id = 102;",
-        |_| Ok(portia_core::SessionInterruptReply::ReviseWrite { operator_note: "update account 101 first".into() }),
+        |_| {
+            Ok(portia_core::SessionInterruptReply::ReviseWrite {
+                operator_note: "update account 101 first".into(),
+            })
+        },
     );
     assert!(revised.ok && revised.rows_affected == 0 && revised.has_ask_reply());
     let check_db =
@@ -91,7 +95,9 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
     assert!(driver.sync_external_mutations());
     assert!(driver.task_epistemic_phase().unverified_committed_write);
     let stale_rows = driver.execute_turn(
-        Mode::Result, r#"{"rows":[{"balance":500}],"summary":"Updated"}"#, |_| unreachable!(),
+        Mode::Result,
+        r#"{"rows":[{"balance":500}],"summary":"Updated"}"#,
+        |_| unreachable!(),
     );
     assert!(!stale_rows.ok);
     let post_ext_write = driver.execute_turn(
@@ -127,39 +133,65 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
     )
     .unwrap();
 
-    assert!(driver
-        .execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!())
-        .ok);
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!())
+            .ok
+    );
 
     // `Mode::Probe` remains legal for `notes` even after a committed write:
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Write,
+                "UPDATE accounts SET balance = 525 WHERE account_id = 101;",
+                |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+            )
+            .ok
+    );
     assert!(driver
-        .execute_turn(
-            Mode::Write,
-            "UPDATE accounts SET balance = 525 WHERE account_id = 101;",
-            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
-        )
-        .ok);
-    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
-    assert!(driver
-        .execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!())
-        .ok);
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Probe));
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Probe));
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE notes;", |_| unreachable!())
+            .ok
+    );
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Probe));
 
     // Plain `notes` supports INSERT / UPDATE / DELETE on a clean task:
     driver.begin_new_task();
-    assert!(driver
-        .execute_turn(Mode::Write, "INSERT INTO notes VALUES (2, 'added');", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
-        .ok);
-    assert!(driver
-        .execute_turn(
-            Mode::Write,
-            "UPDATE notes SET body = 'edited' WHERE note_id = 2;",
-            |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
-        )
-        .ok);
-    assert!(driver
-        .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok(portia_core::SessionInterruptReply::ApproveWrite))
-        .ok);
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Write,
+                "INSERT INTO notes VALUES (2, 'added');",
+                |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            )
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Write,
+                "UPDATE notes SET body = 'edited' WHERE note_id = 2;",
+                |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
+            )
+            .ok
+    );
+    assert!(
+        driver
+            .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok(
+                portia_core::SessionInterruptReply::ApproveWrite
+            ))
+            .ok
+    );
 
     // Explicit `VETO` on `[MODE: WRITE]` latches `OperatorVetoed`, sealing `Write`, `Ask`, `Result`
     // and refusing to un-latch across subsequent `Mode::Read` calls until `begin_new_task()`:
@@ -188,12 +220,150 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
         driver.write_confirm_state(),
         WriteConfirmState::OperatorVetoed
     );
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
-    assert!(driver
-        .execute_turn(Mode::Abstain, "Mutation vetoed by operator.", |_| unreachable!())
-        .ok);
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Result));
+    assert!(
+        driver
+            .execute_turn(
+                Mode::Abstain,
+                "Mutation vetoed by operator.",
+                |_| unreachable!()
+            )
+            .ok
+    );
 
     driver.begin_new_task();
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
-    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Write));
+}
+
+#[test]
+fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_table_read() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE primary_records (
+            record_id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL,
+            archived_at INTEGER
+         );
+         CREATE TABLE audit_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            record_id INTEGER NOT NULL REFERENCES primary_records(record_id),
+            event_kind TEXT NOT NULL
+         );
+         CREATE TRIGGER audit_events_log
+         AFTER UPDATE ON primary_records
+         BEGIN
+            INSERT INTO audit_events (record_id, event_kind)
+            VALUES (NEW.record_id, 'soft_archive');
+         END;
+         INSERT INTO primary_records VALUES (10, 'ARCHIVE-ME', NULL), (11, 'KEEP-LIVE', NULL);",
+        4,
+    )
+    .unwrap()
+    .with_yolo(true);
+
+    assert!(
+        driver
+            .execute_turn(Mode::Probe, "DESCRIBE primary_records;", |_| unreachable!())
+            .ok
+    );
+
+    let write_obs = driver.execute_turn(
+        Mode::Write,
+        "UPDATE primary_records SET archived_at = 1700000000 WHERE record_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(
+        write_obs.ok && write_obs.rows_affected == 2,
+        "{write_obs:?}"
+    );
+    assert_eq!(
+        write_obs
+            .table_versions
+            .get(&TableName::from("primary_records")),
+        Some(&1)
+    );
+    assert_eq!(
+        write_obs
+            .table_versions
+            .get(&TableName::from("audit_events")),
+        Some(&1)
+    );
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Write));
+
+    // Reading only the trigger-touched `audit_events` table does NOT verify `primary_records`:
+    let audit_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT event_id, record_id, event_kind FROM audit_events;",
+        |_| unreachable!(),
+    );
+    assert!(audit_read.ok && audit_read.rows.len() == 1);
+    assert_eq!(
+        audit_read.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+
+    // Reading the explicit target table `primary_records` discharges `unverified_committed_write`,
+    // unlocks follow-up `Mode::Write`s, and unlocks `(0, None)` non-empty `Mode::Result` payloads:
+    let verify_read = driver.execute_turn(
+        Mode::Read,
+        "SELECT record_id, slug, archived_at FROM primary_records WHERE record_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(verify_read.ok && verify_read.rows.len() == 1);
+    assert_eq!(
+        verify_read.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver
+        .legal_modes()
+        .unwrap()
+        .as_slice()
+        .contains(&Mode::Write));
+
+    let res_obs = driver.execute_turn(
+        Mode::Result,
+        r#"{"rows":[{"record_id":10,"archived_at":1700000000}],"summary":"Archived record 10."}"#,
+        |_| unreachable!(),
+    );
+    assert!(
+        res_obs.ok,
+        "non-empty Result must succeed after verifying primary_records: {res_obs:?}"
+    );
+
+    let second_write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE primary_records SET archived_at = 1700000001 WHERE record_id = 11;",
+        |_| unreachable!(),
+    );
+    assert!(
+        second_write.ok && second_write.rows_affected == 2,
+        "{second_write:?}"
+    );
+    assert_eq!(
+        second_write
+            .table_versions
+            .get(&TableName::from("primary_records")),
+        Some(&2)
+    );
+    assert_eq!(
+        second_write
+            .table_versions
+            .get(&TableName::from("audit_events")),
+        Some(&2)
+    );
 }

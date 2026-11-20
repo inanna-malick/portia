@@ -115,14 +115,17 @@ fn collect_twj_relations(
     for join in &twj.joins {
         collect_table_factor_relations(&join.relation, local_ctes, out);
         let on_expr = match &join.join_operator {
-            JoinOperator::Inner(JoinConstraint::On(e))
-            | JoinOperator::LeftOuter(JoinConstraint::On(e))
-            | JoinOperator::RightOuter(JoinConstraint::On(e))
-            | JoinOperator::FullOuter(JoinConstraint::On(e))
-            | JoinOperator::LeftSemi(JoinConstraint::On(e))
-            | JoinOperator::RightSemi(JoinConstraint::On(e))
-            | JoinOperator::LeftAnti(JoinConstraint::On(e))
-            | JoinOperator::RightAnti(JoinConstraint::On(e)) => Some(e),
+            JoinOperator::Inner(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c) => match c {
+                JoinConstraint::On(e) => Some(e),
+                JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => None,
+            },
             JoinOperator::AsOf {
                 match_condition,
                 constraint,
@@ -130,10 +133,12 @@ fn collect_twj_relations(
                 collect_expr_relations(match_condition, local_ctes, out);
                 match constraint {
                     JoinConstraint::On(e) => Some(e),
-                    _ => None,
+                    JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => {
+                        None
+                    }
                 }
             }
-            _ => None,
+            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => None,
         };
         if let Some(e) = on_expr {
             collect_expr_relations(e, local_ctes, out);
@@ -288,9 +293,8 @@ fn bind_table_factor_scope(
         TableFactor::Derived {
             subquery, alias, ..
         } => {
-            let sub_cols =
-                infer_query_projection(subquery, local_ctes, outer_scope, known_schemas)
-                    .unwrap_or_default();
+            let sub_cols = infer_query_projection(subquery, local_ctes, outer_scope, known_schemas)
+                .unwrap_or_default();
             let qualifier = alias.as_ref().map(|a| a.name.value.to_ascii_lowercase());
             out.push(ScopedViewRelation {
                 qualifier,
@@ -426,16 +430,17 @@ fn infer_expr_type(
         Expr::Nested(inner) => infer_expr_type(inner, local_ctes, scope, known_schemas),
         Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => infer_expr_type(inner, local_ctes, scope, known_schemas),
-            UnaryOperator::Minus => match infer_expr_type(inner, local_ctes, scope, known_schemas)
-            {
-                InferredViewColType::Known(CanonicalSqlType::Real) => {
-                    InferredViewColType::Known(CanonicalSqlType::Real)
+            UnaryOperator::Minus => {
+                match infer_expr_type(inner, local_ctes, scope, known_schemas) {
+                    InferredViewColType::Known(CanonicalSqlType::Real) => {
+                        InferredViewColType::Known(CanonicalSqlType::Real)
+                    }
+                    InferredViewColType::NullLiteral => InferredViewColType::NullLiteral,
+                    InferredViewColType::Known(_) | InferredViewColType::Unknown => {
+                        InferredViewColType::Known(CanonicalSqlType::Integer)
+                    }
                 }
-                InferredViewColType::NullLiteral => InferredViewColType::NullLiteral,
-                InferredViewColType::Known(_) | InferredViewColType::Unknown => {
-                    InferredViewColType::Known(CanonicalSqlType::Integer)
-                }
-            },
+            }
             UnaryOperator::Not => InferredViewColType::Known(CanonicalSqlType::Boolean),
             UnaryOperator::PGBitwiseNot => InferredViewColType::Known(CanonicalSqlType::Integer),
             _ => InferredViewColType::Unknown,
@@ -534,15 +539,21 @@ fn infer_expr_type(
                             arg: FunctionArgExpr::Expr(e),
                             ..
                         } => Some(e),
-                        _ => None,
+                        FunctionArg::Unnamed(
+                            FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
+                        )
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_),
+                            ..
+                        } => None,
                     })
                     .collect(),
                 FunctionArguments::None | FunctionArguments::Subquery(_) => Vec::new(),
             };
             match fn_upper.as_str() {
                 "COUNT" | "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
-                | "INSTR" | "SIGN" | "UNICODE" | "ROW_NUMBER" | "RANK" | "DENSE_RANK"
-                | "NTILE" | "RANDOM" => InferredViewColType::Known(CanonicalSqlType::Integer),
+                | "INSTR" | "SIGN" | "UNICODE" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
+                | "RANDOM" => InferredViewColType::Known(CanonicalSqlType::Integer),
                 "AVG" | "TOTAL" | "ROUND" | "JULIANDAY" => {
                     InferredViewColType::Known(CanonicalSqlType::Real)
                 }
@@ -596,13 +607,7 @@ fn infer_set_expr_projection(
         SetExpr::Select(sel) => {
             let mut from_scope = Vec::new();
             for twj in &sel.from {
-                bind_twj_scope(
-                    twj,
-                    local_ctes,
-                    outer_scope,
-                    known_schemas,
-                    &mut from_scope,
-                );
+                bind_twj_scope(twj, local_ctes, outer_scope, known_schemas, &mut from_scope);
             }
             let mut combined_scope = from_scope.clone();
             combined_scope.extend_from_slice(outer_scope);
@@ -611,8 +616,7 @@ fn infer_set_expr_projection(
             for item in &sel.projection {
                 match item {
                     SelectItem::Wildcard(_) => {
-                        if from_scope.is_empty()
-                            || from_scope.iter().any(|r| r.columns.is_empty())
+                        if from_scope.is_empty() || from_scope.iter().any(|r| r.columns.is_empty())
                         {
                             return None;
                         }
@@ -633,18 +637,16 @@ fn infer_set_expr_projection(
                     SelectItem::UnnamedExpr(expr) => {
                         let name = match expr {
                             Expr::Identifier(id) => id.value.clone(),
-                            Expr::CompoundIdentifier(ids) => {
-                                ids.last().map_or_else(|| expr.to_string(), |i| i.value.clone())
-                            }
+                            Expr::CompoundIdentifier(ids) => ids
+                                .last()
+                                .map_or_else(|| expr.to_string(), |i| i.value.clone()),
                             _ => expr.to_string(),
                         };
-                        let ty =
-                            infer_expr_type(expr, local_ctes, &combined_scope, known_schemas);
+                        let ty = infer_expr_type(expr, local_ctes, &combined_scope, known_schemas);
                         projected.push((name, ty));
                     }
                     SelectItem::ExprWithAlias { expr, alias } => {
-                        let ty =
-                            infer_expr_type(expr, local_ctes, &combined_scope, known_schemas);
+                        let ty = infer_expr_type(expr, local_ctes, &combined_scope, known_schemas);
                         projected.push((alias.value.clone(), ty));
                     }
                 }
@@ -652,8 +654,7 @@ fn infer_set_expr_projection(
             Some(projected)
         }
         SetExpr::SetOperation { left, right, .. } => {
-            let left_cols =
-                infer_set_expr_projection(left, local_ctes, outer_scope, known_schemas);
+            let left_cols = infer_set_expr_projection(left, local_ctes, outer_scope, known_schemas);
             let right_cols =
                 infer_set_expr_projection(right, local_ctes, outer_scope, known_schemas);
             match (left_cols, right_cols) {
@@ -670,9 +671,7 @@ fn infer_set_expr_projection(
                 (None, None) => None,
             }
         }
-        SetExpr::Query(sub) => {
-            infer_query_projection(sub, local_ctes, outer_scope, known_schemas)
-        }
+        SetExpr::Query(sub) => infer_query_projection(sub, local_ctes, outer_scope, known_schemas),
         SetExpr::Values(values) => {
             let first = values.rows.first()?;
             let arity = first.len();
@@ -682,7 +681,12 @@ fn infer_set_expr_projection(
                     return None;
                 }
                 for (slot, expr) in cols.iter_mut().zip(row) {
-                    slot.push(infer_expr_type(expr, local_ctes, outer_scope, known_schemas));
+                    slot.push(infer_expr_type(
+                        expr,
+                        local_ctes,
+                        outer_scope,
+                        known_schemas,
+                    ));
                 }
             }
             Some(
@@ -745,8 +749,7 @@ pub(super) fn infer_sqlite_view_column_types_from_ddl(
     let stmts = sqlparser::parser::Parser::parse_sql(&dialect, ddl).ok()?;
     for stmt in stmts {
         if let sqlparser::ast::Statement::CreateView { query, .. } = stmt {
-            let projected =
-                infer_query_projection(&query, &BTreeMap::new(), &[], known_schemas)?;
+            let projected = infer_query_projection(&query, &BTreeMap::new(), &[], known_schemas)?;
             return Some(
                 projected
                     .into_iter()

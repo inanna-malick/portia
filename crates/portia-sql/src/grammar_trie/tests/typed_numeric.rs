@@ -48,7 +48,10 @@ fn synthetic_sql_tokenizer() -> TokenizerHarness {
 fn discover_qwen35_tokenizer_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let hub = PathBuf::from(home).join(".cache/huggingface/hub");
-    for model_dir in ["models--Qwen--Qwen3.5-0.8B-Base", "models--Qwen--Qwen3.5-0.8B"] {
+    for model_dir in [
+        "models--Qwen--Qwen3.5-0.8B-Base",
+        "models--Qwen--Qwen3.5-0.8B",
+    ] {
         let Ok(entries) = std::fs::read_dir(hub.join(model_dir).join("snapshots")) else {
             continue;
         };
@@ -182,7 +185,8 @@ fn typed_numeric_columns_reject_string_literal_and_like_while_preserving_valid_s
             ],
             must_reject: vec![
                 "UPDATE t SET record_id = 'abc';".into(),
-                "UPDATE t SET balance_credits = '1750' WHERE entity_slug = 'levain-rye-01a';".into(),
+                "UPDATE t SET balance_credits = '1750' WHERE entity_slug = 'levain-rye-01a';"
+                    .into(),
                 "UPDATE t SET balance_credits = 1750 WHERE record_id = 'levain-rye-01a';".into(),
                 "DELETE FROM t WHERE record_id = 'levain-rye-01a';".into(),
             ],
@@ -201,8 +205,18 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
         assert!(cached_qwen35_tokenizer().is_some());
     }
     let schemas = vec![
-        TableSchema::new("t", vec![col_pk("c1", "INTEGER"), col_nn("c2", "TEXT"), col_nn("c3", "INTEGER")]),
-        TableSchema::new("t2", vec![col_pk("col_only_in_t2", "INTEGER"), col_nn("label", "TEXT")]),
+        TableSchema::new(
+            "t",
+            vec![
+                col_pk("c1", "INTEGER"),
+                col_nn("c2", "TEXT"),
+                col_nn("c3", "INTEGER"),
+            ],
+        ),
+        TableSchema::new(
+            "t2",
+            vec![col_pk("col_only_in_t2", "INTEGER"), col_nn("label", "TEXT")],
+        ),
     ];
 
     for dialect in SqlDialectKind::ALL {
@@ -222,7 +236,8 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
                 "INSERT INTO t VALUES (1, 'ok', 3);".into(),
                 "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
                 "INSERT INTO t2 VALUES (10, 'alpha');".into(),
-                "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;".into(),
+                "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;"
+                    .into(),
             ],
             must_reject: vec![
                 "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
@@ -261,7 +276,11 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
         TableSchema::new("t1", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
         TableSchema::new(
             "t2",
-            vec![col_pk("id", "INTEGER"), col_nn("v", "TEXT"), col_nn("col_only_in_t2", "INTEGER")],
+            vec![
+                col_pk("id", "INTEGER"),
+                col_nn("v", "TEXT"),
+                col_nn("col_only_in_t2", "INTEGER"),
+            ],
         ),
     ];
 
@@ -310,17 +329,23 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
     };
     verify_suite_on_synthetic_and_qwen35(&write_suite);
 
-    let wide_cols: Vec<ColumnSchema> = (0..10).map(|k| col_nn(&format!("c{k}"), "INTEGER")).collect();
+    let wide_cols: Vec<ColumnSchema> = (0..10)
+        .map(|k| col_nn(&format!("c{k}"), "INTEGER"))
+        .collect();
     let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
         &[TableSchema::new("wide", wide_cols)],
         Mode::Write,
     ));
     assert!(wide
-        .verify_string_greedy("INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8,9);")
+        .verify_string_greedy(
+            "INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8,9);"
+        )
         .unwrap()
         .is_accepted());
     assert!(!wide
-        .verify_string_greedy("INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8);")
+        .verify_string_greedy(
+            "INSERT INTO wide (c0,c1,c2,c3,c4,c5,c6,c7,c8) VALUES (1,2,3,4,5,6,7,8);"
+        )
         .unwrap()
         .is_accepted());
 }
@@ -387,14 +412,27 @@ fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
     for limit in [None, Some(0)] {
         let grammar = portia_core::ResultPayload::span_grammar_with_row_limit(limit);
         let verifier = GrammarVerifier::new(
-            synthetic_sql_tokenizer(), GrammarUnderTest::Lark(extract_lark(grammar)),
-        ).unwrap();
+            synthetic_sql_tokenizer(),
+            GrammarUnderTest::Lark(extract_lark(grammar)),
+        )
+        .unwrap();
         let accepts = |body: &str, suffix: &str| {
-            verifier.verify_string_greedy(&format!("{body}{suffix}")).unwrap().is_accepted()
+            verifier
+                .verify_string_greedy(&format!("{body}{suffix}"))
+                .unwrap()
+                .is_accepted()
         };
         assert!(accepts(empty, "\n</result>"));
         assert_eq!(accepts(stale, "\n</result>"), limit.is_none());
-        for malformed in ["", "</result>", " \n</result>", "\n\n</result>", "\n</sql>", "\nextra\n</result>", "}\n</result>"] {
+        for malformed in [
+            "",
+            "</result>",
+            " \n</result>",
+            "\n\n</result>",
+            "\n</sql>",
+            "\nextra\n</result>",
+            "}\n</result>",
+        ] {
             assert!(!accepts(empty, malformed), "accepted suffix {malformed:?}");
         }
         assert!(
@@ -421,11 +459,19 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
     let empty = "{\"rows\":[],\"summary\":\"Change committed and verified.\"}\n</result>";
 
     // Always verify under synthetic BPE, and additionally assert exact Qwen3.5 token IDs when cached.
-    let synth_verifier =
-        GrammarVerifier::new(synthetic_sql_tokenizer(), GrammarUnderTest::Lark(grammar.clone()))
-            .unwrap();
-    assert!(synth_verifier.verify_string_greedy(non_empty).unwrap().is_accepted());
-    assert!(synth_verifier.verify_string_greedy(empty).unwrap().is_accepted());
+    let synth_verifier = GrammarVerifier::new(
+        synthetic_sql_tokenizer(),
+        GrammarUnderTest::Lark(grammar.clone()),
+    )
+    .unwrap();
+    assert!(synth_verifier
+        .verify_string_greedy(non_empty)
+        .unwrap()
+        .is_accepted());
+    assert!(synth_verifier
+        .verify_string_greedy(empty)
+        .unwrap()
+        .is_accepted());
 
     if let Some(qwen_tok) = cached_qwen35_tokenizer() {
         let non_empty_ids = qwen_tok.tokenize_str(non_empty);
@@ -466,17 +512,30 @@ fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2()
         let min1_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
             1, None,
         ));
-        let min1_v = GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(min1_lark)).unwrap();
-        assert!(min1_v.verify_token_sequence_canonical(&non_empty_ids).unwrap().is_accepted());
-        assert!(!min1_v.verify_token_sequence_canonical(&empty_ids).unwrap().is_accepted());
+        let min1_v =
+            GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(min1_lark)).unwrap();
+        assert!(min1_v
+            .verify_token_sequence_canonical(&non_empty_ids)
+            .unwrap()
+            .is_accepted());
+        assert!(!min1_v
+            .verify_token_sequence_canonical(&empty_ids)
+            .unwrap()
+            .is_accepted());
 
         let max0_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
             0,
             Some(0),
         ));
         let max0_v = GrammarVerifier::new(qwen_tok, GrammarUnderTest::Lark(max0_lark)).unwrap();
-        assert!(max0_v.verify_token_sequence_canonical(&empty_ids).unwrap().is_accepted());
-        assert!(!max0_v.verify_token_sequence_canonical(&non_empty_ids).unwrap().is_accepted());
+        assert!(max0_v
+            .verify_token_sequence_canonical(&empty_ids)
+            .unwrap()
+            .is_accepted());
+        assert!(!max0_v
+            .verify_token_sequence_canonical(&non_empty_ids)
+            .unwrap()
+            .is_accepted());
     }
 }
 
@@ -585,9 +644,11 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         !single_lark.contains("select_join_multi"),
         "1-table schema without self-FK must emit `select_core : select_single_core` only"
     );
-    let no_self_fk_verifier =
-        GrammarVerifier::new(synthetic_sql_tokenizer(), GrammarUnderTest::Lark(single_lark))
-            .unwrap();
+    let no_self_fk_verifier = GrammarVerifier::new(
+        synthetic_sql_tokenizer(),
+        GrammarUnderTest::Lark(single_lark),
+    )
+    .unwrap();
     assert!(!no_self_fk_verifier
         .verify_string_greedy("SELECT a.id, b.t1_only_txt FROM t1 a JOIN t1 b ON a.id = b.id;")
         .unwrap()
@@ -837,4 +898,238 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
         .unwrap()
         .verify_batch_suite(&pg_write_suite)
         .unwrap();
+}
+
+#[test]
+fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqueries_hold() {
+    let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
+        portia_core::domain::ForeignKeyEdge {
+            child_table: child.into(),
+            child_fk_column: fk_col.into(),
+            parent_table: parent.into(),
+            parent_pk_column: pk_col.into(),
+            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+        }
+    };
+
+    // 6-table schema (`>= 5` probed relations: `left_nodes`, `node_links`, `right_targets`,
+    // `leaf_details`, plus 2 distractors) covering `ThreeTableHierarchy`, `ManyToManyJunction`,
+    // `MainGame`/`XHard` distractor tables, and `JunctionNoActiveLinks` correlated `NOT EXISTS`:
+    let six_tables = vec![
+        TableSchema::new(
+            "left_nodes",
+            vec![
+                col_pk("left_id", "INTEGER"),
+                col_nn("left_label", "TEXT"),
+                col_nn("shared_note", "TEXT"),
+            ],
+        ),
+        TableSchema::new(
+            "node_links",
+            vec![
+                col_pk("left_id", "INTEGER"),
+                col_pk("right_id", "INTEGER"),
+                col_nn("link_weight", "INTEGER"),
+                col_nn("shared_note", "TEXT"),
+            ],
+        )
+        .with_foreign_keys(vec![
+            fk_edge("node_links", "left_id", "left_nodes", "left_id"),
+            fk_edge("node_links", "right_id", "right_targets", "right_id"),
+        ]),
+        TableSchema::new(
+            "right_targets",
+            vec![
+                col_pk("right_id", "INTEGER"),
+                col_nn("right_slug", "TEXT"),
+                col_nn("target_cap", "INTEGER"),
+            ],
+        ),
+        TableSchema::new(
+            "leaf_details",
+            vec![
+                col_pk("leaf_id", "INTEGER"),
+                col_nn("right_id", "INTEGER"),
+                col_nn("leaf_score", "INTEGER"),
+            ],
+        )
+        .with_foreign_keys(vec![fk_edge(
+            "leaf_details",
+            "right_id",
+            "right_targets",
+            "right_id",
+        )]),
+        TableSchema::new(
+            "distractor_alpha",
+            vec![col_pk("alpha_id", "INTEGER"), col_nn("alpha_txt", "TEXT")],
+        ),
+        TableSchema::new(
+            "distractor_beta",
+            vec![col_pk("beta_id", "INTEGER"), col_nn("beta_val", "INTEGER")],
+        ),
+    ];
+
+    let read_suite = GrammarAuditSuite {
+        name: "using_all_four_dead_ends_6tbl_read".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &six_tables,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            // (a) & (b): Unqualified `USING (left_id)` in `WHERE`, `HAVING`, `ORDER BY`, and scalar/agg functions with `>= 5` tables probed:
+            "SELECT COALESCE(left_id, 0) AS lid, left_label, link_weight FROM left_nodes JOIN node_links USING (left_id) WHERE left_id >= 10 AND COALESCE(left_id, 0) > 0 ORDER BY left_id DESC;".into(),
+            "SELECT left_id, COALESCE(SUM(link_weight), 0) AS total_w FROM left_nodes LEFT JOIN node_links USING (left_id) WHERE left_id > 0 GROUP BY left_id HAVING COUNT(left_id) >= 1 AND left_id < 500 ORDER BY left_id ASC;".into(),
+            // (c): 3-table join continuation after `USING` (`USING` -> `ON`, `ON` -> `USING`, and `USING` -> `USING` junction chain):
+            "SELECT left_id, left_label, right_targets.right_slug FROM left_nodes JOIN node_links USING (left_id) JOIN right_targets ON node_links.right_id = right_targets.right_id WHERE left_id = 1;".into(),
+            "SELECT left_nodes.left_label, right_id, right_slug FROM left_nodes JOIN node_links ON left_nodes.left_id = node_links.left_id JOIN right_targets USING (right_id) WHERE right_id = 5;".into(),
+            "SELECT left_id, right_id, left_label, right_slug FROM left_nodes JOIN node_links USING (left_id) JOIN right_targets USING (right_id) WHERE left_id = 1 AND right_id = 5;".into(),
+            // (d): `USING` on shared FK/PK columns inside `exists_subquery_stmt` and `subquery_stmt` when `>= 3` (here `6`) tables are probed:
+            "SELECT left_id, left_label FROM left_nodes WHERE NOT EXISTS (SELECT 1 FROM node_links JOIN right_targets USING (right_id) WHERE node_links.left_id = left_nodes.left_id AND right_targets.target_cap > 0);".into(),
+            "SELECT left_id FROM left_nodes WHERE left_id IN (SELECT node_links.left_id FROM node_links JOIN right_targets USING (right_id) WHERE right_targets.right_slug = 'LIVE');".into(),
+        ],
+        must_reject: vec![
+            // Non-USING homonym `shared_note` must remain rejected unqualified even under `USING (left_id)`:
+            "SELECT left_id, shared_note FROM left_nodes JOIN node_links USING (left_id);".into(),
+            "SELECT left_id FROM left_nodes JOIN node_links USING (left_id) WHERE shared_note = 'x';".into(),
+            // Unqualified `left_id` without `USING (left_id)` (`ON` join) must still be rejected:
+            "SELECT left_id, left_label FROM left_nodes JOIN node_links ON left_nodes.left_id = node_links.left_id;".into(),
+            "SELECT left_nodes.left_label FROM left_nodes JOIN node_links ON left_nodes.left_id = node_links.left_id WHERE left_id = 1;".into(),
+            // Unshared `USING` column rejected both top-level and inside `EXISTS` subquery:
+            "SELECT left_nodes.left_label FROM left_nodes JOIN right_targets USING (right_id);".into(),
+            "SELECT left_id FROM left_nodes WHERE EXISTS (SELECT 1 FROM left_nodes JOIN right_targets USING (right_id));".into(),
+            // Numeric typing preserved on unqualified `USING` column (`left_id = 'str'` rejected):
+            "SELECT left_id FROM left_nodes JOIN node_links USING (left_id) WHERE left_id = 'not_int';".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&read_suite);
+}
+
+#[test]
+fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
+    let make_wide_table = |name: &str, ncols: usize| {
+        let mut cols = Vec::with_capacity(ncols);
+        cols.push(col_pk("row_id", "INTEGER"));
+        for idx in 1..ncols {
+            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_has_default(true));
+        }
+        TableSchema::new(name, cols)
+    };
+
+    let wide_36 = make_wide_table("deep_dungeon_36", 36);
+    let wide_55 = make_wide_table("boss_floor_55", 55);
+    let wide_85 = make_wide_table("mega_overflow_85", 85);
+    let composite_without_rowid = TableSchema::new(
+        "composite_kv",
+        vec![
+            col_pk("k1_slug", "TEXT"),
+            col_pk("k2_epoch", "INTEGER"),
+            col_nn("payload", "TEXT").with_has_default(true),
+        ],
+    );
+    let pure_junction = TableSchema::new(
+        "link_junction",
+        vec![col_pk("left_id", "INTEGER"), col_pk("right_id", "INTEGER")],
+    );
+
+    let schemas = vec![
+        wide_36,
+        wide_55,
+        wide_85,
+        composite_without_rowid,
+        pure_junction,
+    ];
+    let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas(
+        &schemas,
+        Mode::Write,
+    ));
+    assert!(
+        !write_lark.contains("{0,15}") && !write_lark.contains("{1,16}"),
+        "DML grammar must use Kleene `*` / right-recursive chains instead of `{{0,15}}` counter unrolling"
+    );
+
+    let explicit_cols = |n: usize| -> String {
+        let mut names = vec!["row_id".to_string()];
+        for idx in 1..n {
+            names.push(format!("c{idx:02}"));
+        }
+        names.join(", ")
+    };
+    let explicit_vals = |n: usize| -> String {
+        (1..=n)
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let eighteen_tuples = (1..=18)
+        .map(|k| format!("('slug-{k}', {k}, 'ok')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let suite = GrammarAuditSuite {
+        name: "wide_insert_kleene_and_composite_pk_write".into(),
+        grammar: GrammarUnderTest::Lark(write_lark),
+        must_accept: vec![
+            // 36-col (`DeepDungeon`) & 55-col (`ExtremeBossFloor`) positional and explicit INSERTs:
+            format!(
+                "INSERT INTO deep_dungeon_36 VALUES ({});",
+                explicit_vals(36)
+            ),
+            format!(
+                "INSERT INTO deep_dungeon_36 ({}) VALUES ({});",
+                explicit_cols(36),
+                explicit_vals(36)
+            ),
+            format!(
+                "INSERT INTO boss_floor_55 ({}) VALUES ({});",
+                explicit_cols(52),
+                explicit_vals(52)
+            ),
+            format!("INSERT INTO boss_floor_55 VALUES ({});", explicit_vals(55)),
+            // 85-col (`> 80` overflow) explicit & positional INSERTs:
+            format!(
+                "INSERT INTO mega_overflow_85 ({}) VALUES ({});",
+                explicit_cols(85),
+                explicit_vals(85)
+            ),
+            // Kleene `*` multi-row `VALUES` (`18 > 16` rows):
+            format!(
+                "INSERT INTO composite_kv (k1_slug, k2_epoch, payload) VALUES {eighteen_tuples};"
+            ),
+            // Composite PK `(k1_slug TEXT, k2_epoch INTEGER)` requires BOTH PK cols in any order:
+            "INSERT INTO composite_kv (k1_slug, k2_epoch) VALUES ('a', 1);".into(),
+            "INSERT INTO composite_kv (payload, k2_epoch, k1_slug) VALUES ('v', 1, 'a');".into(),
+            // Junction `(left_id INTEGER, right_id INTEGER)` requires BOTH integer PK cols:
+            "INSERT INTO link_junction (left_id, right_id) VALUES (10, 20);".into(),
+            "INSERT INTO link_junction (right_id, left_id) VALUES (20, 10);".into(),
+        ],
+        must_reject: vec![
+            // Exact column/value arity mismatch on `> 32`-col tables (`36` cols vs `35` or `40` vals, `52` cols vs `48` vals):
+            format!(
+                "INSERT INTO deep_dungeon_36 ({}) VALUES ({});",
+                explicit_cols(36),
+                explicit_vals(35)
+            ),
+            format!(
+                "INSERT INTO deep_dungeon_36 ({}) VALUES ({});",
+                explicit_cols(36),
+                explicit_vals(40)
+            ),
+            format!(
+                "INSERT INTO boss_floor_55 ({}) VALUES ({});",
+                explicit_cols(52),
+                explicit_vals(48)
+            ),
+            // CompositeWithoutRowid missing `INTEGER` PK member `k2_epoch`, missing `k1_slug`, or duplicating `k1_slug`:
+            "INSERT INTO composite_kv (k1_slug, payload) VALUES ('a', 'v');".into(),
+            "INSERT INTO composite_kv (k2_epoch, payload) VALUES (1, 'v');".into(),
+            "INSERT INTO composite_kv (k1_slug, k1_slug, payload) VALUES ('a', 'b', 'v');".into(),
+            // Junction table missing either integer PK column or duplicating one:
+            "INSERT INTO link_junction (left_id) VALUES (10);".into(),
+            "INSERT INTO link_junction (right_id) VALUES (20);".into(),
+            "INSERT INTO link_junction (left_id, left_id) VALUES (10, 10);".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&suite);
 }
